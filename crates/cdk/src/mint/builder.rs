@@ -83,6 +83,9 @@ pub struct MintBuilder {
     /// deployment that owns its database; set an interval only to run several
     /// mints/signatories against one shared database.
     keyset_refresh_interval: Option<std::time::Duration>,
+    /// Age at which the embedded signatory rotates an active keyset
+    /// automatically. The default is `None`, and `None` is off.
+    keyset_rotation_interval: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for MintBuilder {
@@ -128,6 +131,7 @@ impl MintBuilder {
             max_outputs: 1000,
             max_batch_size: None,
             keyset_refresh_interval: None,
+            keyset_rotation_interval: None,
         }
     }
 
@@ -167,6 +171,20 @@ impl MintBuilder {
     /// rotations without a restart. A few seconds is a reasonable cadence.
     pub fn with_keyset_refresh_interval(mut self, interval: Option<std::time::Duration>) -> Self {
         self.keyset_refresh_interval = interval;
+        self
+    }
+
+    /// Rotate an active keyset automatically at the age `interval`.
+    ///
+    /// Only the embedded signatory from [`MintBuilder::build_with_seed`] runs
+    /// the loop. A remote signatory keeps its own schedule. `None` and a zero
+    /// interval are both off, so an upgrade rotates no keyset of an existing
+    /// mint.
+    ///
+    /// [`Mint::start`] spawns the loop and [`Mint::stop`] halts it. A later
+    /// `start()` spawns it again, like the other background services.
+    pub fn with_keyset_rotation_interval(mut self, interval: Option<std::time::Duration>) -> Self {
+        self.keyset_rotation_interval = interval.filter(|i| !i.is_zero());
         self
     }
 
@@ -341,6 +359,10 @@ impl MintBuilder {
     }
 
     /// Set custom derivation paths for mint units
+    ///
+    /// Keyset auto-rotation excludes a unit with a pin. The path is fixed, so a
+    /// rotation derives the keys that the unit has. Rotate such a unit
+    /// explicitly, or remove the pin.
     pub fn with_custom_derivation_paths(
         mut self,
         custom_paths: HashMap<CurrencyUnit, DerivationPath>,
@@ -799,10 +821,15 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
+        let keyset_rotation = self
+            .keyset_rotation_interval
+            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
+
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 
         let mut mint = self.build_mint_with_signatory(signatory).await?;
         mint.keyset_refresh = keyset_refresh;
+        mint.keyset_rotation = keyset_rotation;
         Ok(Arc::new(mint))
     }
 }

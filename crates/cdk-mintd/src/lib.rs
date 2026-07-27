@@ -1195,8 +1195,30 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
             .filter(|interval_ms| *interval_ms > 0)
             .map(Duration::from_millis),
     );
+    builder = builder.with_keyset_rotation_interval(keyset_rotation_interval(settings));
 
     builder
+}
+
+/// Keyset auto-rotation interval of the embedded signatory, or `None` when
+/// rotation is off.
+///
+/// `0` is the documented off value and also the default, so a mint rotates a
+/// keyset only when its operator asks for it.
+fn keyset_rotation_interval(settings: &config::Settings) -> Option<Duration> {
+    match settings.info.keyset_rotation_interval_seconds {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
+/// Whether a configured keyset rotation interval can have no effect.
+///
+/// Only the embedded signatory makes a rotation loop from the interval, so a
+/// remote `[signatory]` drops it. The operator who sets the interval expects a
+/// rotation, so mintd must give a warning.
+fn keyset_rotation_interval_is_ignored(settings: &config::Settings) -> bool {
+    settings.enabled_signatory().is_some() && keyset_rotation_interval(settings).is_some()
 }
 /// Configures payment backends based on the specified backend types
 async fn configure_payment_backends(
@@ -1854,6 +1876,13 @@ async fn build_mint(
             tracing::warn!(
                 "No gRPC signatory TLS directory configured; connecting without TLS because \
                  allow_insecure is true"
+            );
+        }
+
+        if keyset_rotation_interval_is_ignored(settings) {
+            tracing::warn!(
+                "[info].keyset_rotation_interval_seconds is ignored with a remote [signatory]; \
+                 configure rotation on the signatory host with --rotation-interval-secs"
             );
         }
 
@@ -3788,6 +3817,70 @@ engine = "sqlite"
         assert_eq!(settings.database.engine, DatabaseEngine::Sqlite);
         assert!(settings.database.postgres.is_none());
         clear_mintd_env();
+    }
+
+    /// An upgrade of a mint whose configuration omits the setting must rotate
+    /// no keyset without the operator's request. The default of the setting is
+    /// `0`, which is also the documented off value in the README, in
+    /// `example.config.toml` and in the signatory CLI.
+    #[test]
+    fn keyset_rotation_interval_defaults_to_off() {
+        assert_eq!(keyset_rotation_interval(&config::Settings::default()), None);
+    }
+
+    #[test]
+    fn keyset_rotation_interval_uses_the_configured_value() {
+        let settings = config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            keyset_rotation_interval(&settings),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    fn remote_signatory_settings(keyset_rotation_interval_seconds: u64) -> config::Settings {
+        config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds,
+                ..Default::default()
+            },
+            signatory: Some(config::Signatory {
+                enabled: true,
+                address: "127.0.0.1".to_string(),
+                port: 15060,
+                tls_dir: Some("/tmp/certs".into()),
+                allow_insecure: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Only the embedded signatory makes a rotation loop from the interval. An
+    /// operator who sets the interval with a remote signatory gets no rotation,
+    /// so mintd must report it. A `[signatory]` section with `enabled = false`
+    /// runs the embedded signatory, which honours the interval.
+    #[test]
+    fn keyset_rotation_interval_is_ignored_only_by_an_enabled_signatory() {
+        assert!(keyset_rotation_interval_is_ignored(
+            &remote_signatory_settings(3600)
+        ));
+
+        let mut disabled = remote_signatory_settings(3600);
+        disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
+            enabled: false,
+            ..signatory
+        });
+        assert!(!keyset_rotation_interval_is_ignored(&disabled));
+
+        assert!(!keyset_rotation_interval_is_ignored(
+            &remote_signatory_settings(0)
+        ));
     }
 
     #[test]
