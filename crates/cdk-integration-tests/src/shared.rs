@@ -260,6 +260,7 @@ pub fn create_fake_wallet_settings(
             keyset_version: None,
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
+            keyset_rotation_interval_seconds: 0,
             http_cache: cache::Config::default(),
             logging: cdk_mintd::config::LoggingConfig {
                 output: cdk_mintd::config::LoggingOutput::Both,
@@ -334,6 +335,7 @@ pub fn create_cln_settings(
             keyset_version: None,
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
+            keyset_rotation_interval_seconds: 0,
             http_cache: cache::Config::default(),
             logging: cdk_mintd::config::LoggingConfig {
                 output: cdk_mintd::config::LoggingOutput::Both,
@@ -390,6 +392,7 @@ pub fn create_lnd_settings(
             keyset_version: None,
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
+            keyset_rotation_interval_seconds: 0,
             http_cache: cache::Config::default(),
             logging: cdk_mintd::config::LoggingConfig {
                 output: cdk_mintd::config::LoggingOutput::Both,

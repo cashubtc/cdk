@@ -635,6 +635,33 @@ fn validate_listen_config(settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+/// A remote signatory keeps its own keyset schedule, so the daemon reports the
+/// settings it ignores. `run_mintd_from_database` calls this after the tracing
+/// guard exists, because validation runs before any subscriber.
+fn warn_ignored_signatory_settings(settings: &config::Settings) {
+    if settings.enabled_signatory().is_none() {
+        return;
+    }
+
+    if settings
+        .info
+        .keyset_refresh_interval_ms
+        .is_some_and(|interval_ms| interval_ms > 0)
+    {
+        tracing::warn!(
+            "[info].keyset_refresh_interval_ms has no effect with a remote signatory; \
+             set --keyset-refresh-interval-ms on the signatory process instead"
+        );
+    }
+
+    if settings.info.keyset_rotation_interval_seconds > 0 {
+        tracing::warn!(
+            "[info].keyset_rotation_interval_seconds is ignored with a remote [signatory]; \
+             configure rotation on the signatory host with --rotation-interval-secs"
+        );
+    }
+}
+
 fn validate_signing_config(settings: &config::Settings) -> Result<()> {
     if let Some(signatory) = settings.enabled_signatory() {
         let has_local_seed = settings
@@ -661,16 +688,7 @@ fn validate_signing_config(settings: &config::Settings) -> Result<()> {
             );
         }
 
-        if settings
-            .info
-            .keyset_refresh_interval_ms
-            .is_some_and(|interval_ms| interval_ms > 0)
-        {
-            tracing::warn!(
-                "[info].keyset_refresh_interval_ms has no effect with a remote signatory; \
-                 set --keyset-refresh-interval-ms on the signatory process instead"
-            );
-        }
+        warn_ignored_signatory_settings(settings);
 
         return Ok(());
     }
@@ -1198,9 +1216,23 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
             .filter(|interval_ms| *interval_ms > 0)
             .map(Duration::from_millis),
     );
+    builder = builder.with_keyset_rotation_interval(keyset_rotation_interval(settings));
 
     builder
 }
+
+/// Keyset auto-rotation interval of the embedded signatory, or `None` when
+/// rotation is off.
+///
+/// `0` is the documented off value and also the default, so a mint rotates a
+/// keyset only when its operator asks for it.
+fn keyset_rotation_interval(settings: &config::Settings) -> Option<Duration> {
+    match settings.info.keyset_rotation_interval_seconds {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
 /// Configures payment backends based on the specified backend types
 async fn configure_payment_backends(
     settings: &config::Settings,
@@ -2928,6 +2960,8 @@ pub async fn run_mintd_from_database(
         None
     };
 
+    warn_ignored_signatory_settings(&settings);
+
     let result = run_mintd_with_database_and_shutdown(
         work_dir,
         &settings,
@@ -2956,8 +2990,12 @@ pub async fn run_mintd_from_database(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{self, Write};
+    use std::sync::Mutex;
 
     use cdk::nuts::{CurrencyUnit, MintMethodSettings, PaymentMethod};
+    use tracing::subscriber;
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
 
@@ -3791,6 +3829,143 @@ engine = "sqlite"
         assert_eq!(settings.database.engine, DatabaseEngine::Sqlite);
         assert!(settings.database.postgres.is_none());
         clear_mintd_env();
+    }
+
+    /// An upgrade of a mint whose configuration omits the setting must rotate
+    /// no keyset without the operator's request. The default of the setting is
+    /// `0`, which is also the documented off value in the README, in
+    /// `example.config.toml` and in the signatory CLI.
+    #[test]
+    fn keyset_rotation_interval_defaults_to_off() {
+        assert_eq!(keyset_rotation_interval(&config::Settings::default()), None);
+    }
+
+    #[test]
+    fn keyset_rotation_interval_uses_the_configured_value() {
+        let settings = config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            keyset_rotation_interval(&settings),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    fn remote_signatory_settings(keyset_rotation_interval_seconds: u64) -> config::Settings {
+        config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds,
+                ..Default::default()
+            },
+            signatory: Some(config::Signatory {
+                enabled: true,
+                address: "127.0.0.1".to_string(),
+                port: 15060,
+                tls_dir: Some("/tmp/certs".into()),
+                allow_insecure: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// An interval with a remote signatory is a configuration that gets no
+    /// rotation, and validation reports it with a warning instead of an error,
+    /// so a mint with such a document still starts. A `[signatory]` section
+    /// with `enabled = false` runs the embedded signatory, which honours the
+    /// interval.
+    #[test]
+    fn a_rotation_interval_with_a_remote_signatory_stays_valid() {
+        validate_signing_config(&remote_signatory_settings(3600))
+            .expect("a remote signatory with an interval is a warning, not an error");
+
+        let mut disabled = remote_signatory_settings(3600);
+        disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
+            enabled: false,
+            ..signatory
+        });
+        disabled.info.mnemonic = Some(TEST_MNEMONIC.to_string());
+        validate_signing_config(&disabled)
+            .expect("the embedded signatory honours the interval and needs a local secret");
+    }
+
+    /// A scoped subscriber keeps the capture buffer out of the global
+    /// dispatcher, which another test can hold.
+    fn captured_signatory_warnings(settings: &config::Settings) -> String {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .without_time()
+            .finish();
+        subscriber::with_default(subscriber, || warn_ignored_signatory_settings(settings));
+        logs.output()
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs {
+        buffer: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl CapturedLogs {
+        fn output(&self) -> String {
+            String::from_utf8(self.buffer.lock().expect("lock").clone()).expect("utf8")
+        }
+    }
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.buffer.lock().expect("lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn a_rotation_interval_with_a_remote_signatory_warns() {
+        let mut settings = remote_signatory_settings(3600);
+        settings.info.keyset_refresh_interval_ms = Some(500);
+
+        let output = captured_signatory_warnings(&settings);
+
+        assert!(
+            output.contains("[info].keyset_rotation_interval_seconds is ignored"),
+            "the rotation interval needs a warning: {output}"
+        );
+        assert!(
+            output.contains("[info].keyset_refresh_interval_ms has no effect"),
+            "the refresh interval needs a warning: {output}"
+        );
+    }
+
+    #[test]
+    fn an_embedded_signatory_or_an_interval_of_zero_stays_quiet() {
+        assert!(captured_signatory_warnings(&remote_signatory_settings(0)).is_empty());
+
+        let mut disabled = remote_signatory_settings(3600);
+        disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
+            enabled: false,
+            ..signatory
+        });
+        assert!(captured_signatory_warnings(&disabled).is_empty());
+
+        let mut absent = remote_signatory_settings(3600);
+        absent.signatory = None;
+        assert!(captured_signatory_warnings(&absent).is_empty());
     }
 
     #[test]
