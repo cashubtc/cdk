@@ -82,8 +82,11 @@ pub(crate) struct ReceiveSaga<'a, S> {
 impl<'a> ReceiveSaga<'a, Initial> {
     /// Create a new receive saga in the Initial state.
     pub fn new(wallet: &'a Wallet) -> Self {
-        let operation_id = uuid::Uuid::now_v7();
+        Self::with_operation_id(wallet, uuid::Uuid::now_v7())
+    }
 
+    /// Use an operation ID persisted by a higher-level receive workflow.
+    pub(crate) fn with_operation_id(wallet: &'a Wallet, operation_id: uuid::Uuid) -> Self {
         Self {
             wallet,
             compensations: new_compensations(),
@@ -469,11 +472,13 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             .into_iter()
             .zip(&pre_swap.pre_mint_secrets.secrets)
             .map(|(proof, premint)| {
-                let proof_info = ProofInfo::new(
+                let proof_info = ProofInfo::new_with_operations(
                     proof,
                     self.wallet.mint_url.clone(),
-                    State::Unspent,
+                    State::Pending,
                     self.wallet.unit.clone(),
+                    None,
+                    Some(operation_id),
                 )?;
                 Ok::<_, Error>(match premint.derivation_index {
                     Some(index) => proof_info.with_derivation_index(index),
@@ -482,12 +487,11 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             })
             .collect::<Result<Vec<ProofInfo>, _>>()?;
 
+        // Retain the inputs until completion is durable so an interrupted write
+        // can still replay or restore this operation.
         self.wallet
             .localstore
-            .update_proofs(
-                recv_proof_infos,
-                proofs_info.into_iter().map(|p| p.y).collect(),
-            )
+            .update_proofs(recv_proof_infos, vec![])
             .await?;
 
         self.wallet
@@ -509,6 +513,8 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 status: TransactionStatus::Completed,
             })
             .await?;
+
+        self.wallet.complete_receive_proofs(&operation_id).await?;
 
         clear_compensations(&mut self.compensations).await;
 

@@ -179,6 +179,7 @@ required-features = ["wallet"]
 
 [dev-dependencies]
 rusqlite = { version = "0.31", default-features = false }
+tokio-tungstenite = { workspace = true, default-features = false, features = ["handshake"] }
 rand.workspace = true
 cdk-sqlite.workspace = true
 cdk-postgres.workspace = true

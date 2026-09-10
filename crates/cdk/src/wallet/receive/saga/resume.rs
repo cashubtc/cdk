@@ -17,7 +17,7 @@ use cdk_common::wallet::{
     OperationData, ReceiveOperationData, ReceiveSagaState, Transaction, TransactionDirection,
     TransactionId, TransactionStatus, WalletSaga,
 };
-use cdk_common::{Amount, ProofsMethods};
+use cdk_common::{Amount, ProofsMethods, State};
 use tracing::instrument;
 
 use crate::util::unix_time;
@@ -58,6 +58,19 @@ impl Wallet {
             }
         };
 
+        // Completion is written before removing input reservations. Never replay
+        // a completed receipt: its outputs may already have been spent.
+        if self
+            .localstore
+            .get_transaction(TransactionId::from_saga_id(saga.id))
+            .await?
+            .is_some_and(|tx| tx.status == TransactionStatus::Completed)
+        {
+            self.complete_receive_proofs(&saga.id).await?;
+            self.localstore.delete_saga(&saga.id).await?;
+            return Ok(RecoveryAction::Recovered);
+        }
+
         match state {
             ReceiveSagaState::ProofsPending => {
                 tracing::info!(
@@ -90,14 +103,24 @@ impl Wallet {
         let pending_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
 
         if pending_proofs.is_empty() {
-            tracing::warn!(
-                "No pending proofs found for receive saga {} - cleaning up orphaned saga",
-                saga_id
-            );
-            self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
+            // Missing inputs are not evidence of payment: another operation may
+            // have replaced their ownership. Only an already terminal transaction
+            // permits orphan cleanup; retain uncertain operations for recovery.
+            let transaction = self
+                .localstore
+                .get_transaction(TransactionId::from_saga_id(*saga_id))
                 .await?;
-            self.localstore.delete_saga(saga_id).await?;
-            return Ok(RecoveryAction::Recovered);
+            if transaction.is_some_and(|tx| {
+                matches!(
+                    tx.status,
+                    TransactionStatus::Completed | TransactionStatus::Failed
+                )
+            }) {
+                self.localstore.delete_saga(saga_id).await?;
+                return Ok(RecoveryAction::Recovered);
+            }
+            tracing::warn!(%saga_id, "Receive inputs missing; retaining uncertain saga");
+            return Ok(RecoveryAction::Skipped);
         }
 
         let proof_ys: Vec<_> = pending_proofs.iter().map(|proof| proof.y).collect();
@@ -151,7 +174,7 @@ impl Wallet {
             .await?;
         }
 
-        if let Some(new_proofs) = self
+        if let Some(mut new_proofs) = self
             .try_replay_swap_request(
                 saga_id,
                 "Receive",
@@ -162,10 +185,14 @@ impl Wallet {
             )
             .await?
         {
-            let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
-            self.localstore.update_proofs(new_proofs, input_ys).await?;
+            for proof in &mut new_proofs {
+                proof.state = State::Pending;
+                proof.created_by_operation = Some(*saga_id);
+            }
+            self.localstore.update_proofs(new_proofs, vec![]).await?;
             self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
                 .await?;
+            self.complete_receive_proofs(saga_id).await?;
             self.localstore.delete_saga(saga_id).await?;
             return Ok(RecoveryAction::Recovered);
         }
@@ -176,9 +203,7 @@ impl Wallet {
                     "Receive saga {} - input proofs spent, recovering outputs via /restore",
                     saga_id
                 );
-                self.complete_receive_from_restore(saga_id, data, &pending_proofs)
-                    .await?;
-                Ok(RecoveryAction::Recovered)
+                self.complete_receive_from_restore(saga_id, data).await
             }
             Ok(false) => {
                 tracing::info!(
@@ -205,8 +230,7 @@ impl Wallet {
         &self,
         saga_id: &uuid::Uuid,
         data: &ReceiveOperationData,
-        pending_proofs: &[cdk_common::wallet::ProofInfo],
-    ) -> Result<(), Error> {
+    ) -> Result<RecoveryAction, Error> {
         let new_proofs = self
             .restore_outputs(
                 saga_id,
@@ -217,26 +241,60 @@ impl Wallet {
             )
             .await?;
 
-        let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
-
         match new_proofs {
-            Some(proofs) => {
-                self.localstore.update_proofs(proofs, input_ys).await?;
+            Some(mut proofs) => {
+                for proof in &mut proofs {
+                    proof.state = State::Pending;
+                    proof.created_by_operation = Some(*saga_id);
+                }
+                self.localstore.update_proofs(proofs, vec![]).await?;
             }
             None => {
                 tracing::warn!(
-                    "Receive saga {} - couldn't restore outputs, removing spent inputs. \
-                     Run wallet.restore() to recover any missing proofs.",
+                    "Receive saga {} - couldn't restore outputs, preserving the saga \
+                     and pending proofs for retry",
                     saga_id
                 );
-                self.localstore.update_proofs(vec![], input_ys).await?;
+                return Ok(RecoveryAction::Skipped);
             }
         }
 
         self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
             .await?;
+        self.complete_receive_proofs(saga_id).await?;
         self.localstore.delete_saga(saga_id).await?;
 
+        Ok(RecoveryAction::Recovered)
+    }
+
+    // Outputs stay unavailable until their transaction is durable. Repeating
+    // cleanup only releases this receipt's pending outputs, never spent proofs.
+    pub(super) async fn complete_receive_proofs(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+        let outputs = self
+            .localstore
+            .get_proofs(
+                Some(self.mint_url.clone()),
+                Some(self.unit.clone()),
+                Some(vec![State::Pending]),
+                None,
+            )
+            .await?;
+        let ys: Vec<_> = outputs
+            .into_iter()
+            .filter(|proof| {
+                proof.created_by_operation == Some(*saga_id) && proof.used_by_operation.is_none()
+            })
+            .map(|proof| proof.y)
+            .collect();
+        if !ys.is_empty() {
+            self.localstore
+                .update_proofs_state(ys, State::Unspent)
+                .await?;
+        }
+        let inputs = self.localstore.get_reserved_proofs(saga_id).await?;
+        self.localstore
+            .update_proofs(vec![], inputs.into_iter().map(|proof| proof.y).collect())
+            .await?;
         Ok(())
     }
 
@@ -380,6 +438,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_receive_without_inputs_is_not_marked_paid() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some("test_token".to_string()),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                amount: Some(Amount::from(100)),
+                blinded_messages: Some(vec![]),
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+        db.add_transaction(Transaction {
+            mint_url,
+            direction: TransactionDirection::Incoming,
+            amount: Amount::from(100),
+            fee: Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: vec![],
+            timestamp: 0,
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(saga_id),
+            status: TransactionStatus::Pending,
+        })
+        .await
+        .unwrap();
+
+        let wallet =
+            create_test_wallet_with_mock(db.clone(), Arc::new(MockMintConnector::new())).await;
+        let action = wallet
+            .resume_receive_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
+            .await
+            .expect("uncertain saga should be retained");
+
+        assert_eq!(action, RecoveryAction::Skipped);
+        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].status, TransactionStatus::Pending);
+    }
+
+    #[tokio::test]
     async fn test_recover_receive_swap_requested_replay_succeeds() {
         // Mock: post_swap succeeds → recovered
         let db = create_test_db().await;
@@ -445,8 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_recover_receive_swap_requested_proofs_spent() {
-        // Mock: check_state returns Spent, restore succeeds → recovered
+    async fn test_recover_receive_preserves_spent_inputs_without_recovery_parameters() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
         let keyset_id = test_keyset_id();
@@ -475,8 +587,7 @@ mod tests {
         );
         db.add_saga(saga).await.unwrap();
 
-        // Mock: check_state returns Spent (swap happened at mint)
-        // and restore returns new proofs
+        // Spent inputs alone cannot prove that outputs were recovered.
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.set_check_state_response(Ok(CheckStateResponse {
             states: vec![ProofState {
@@ -495,22 +606,20 @@ mod tests {
             .resume_receive_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
             .await;
 
-        // Should recover via restore
+        // Missing output messages prevent recovery; keep the operation pending.
         assert!(result.is_ok());
         let recovery_action = result.unwrap();
-        assert_eq!(recovery_action, RecoveryAction::Recovered);
+        assert_eq!(recovery_action, RecoveryAction::Skipped);
 
-        // Saga should be deleted
-        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
 
-        // Proof marked spent/removed
         let proofs = db.get_proofs(None, None, None, None).await.unwrap();
-        assert!(proofs.is_empty());
+        assert_eq!(proofs.len(), 1);
         let reserved = db.get_reserved_proofs(&saga_id).await.unwrap();
-        assert!(reserved.is_empty());
+        assert_eq!(reserved.len(), 1);
 
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
-        assert_eq!(transactions[0].status, TransactionStatus::Completed);
+        assert_eq!(transactions[0].status, TransactionStatus::Pending);
     }
 }
