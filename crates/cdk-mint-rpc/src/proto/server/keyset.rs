@@ -28,6 +28,8 @@ impl MintRPCServer {
                 amounts,
                 input_fee_ppk.unwrap_or(0),
                 keyset_version,
+                None,
+                None,
                 final_expiry,
             )
             .await
@@ -264,7 +266,15 @@ mod tests {
         ] {
             let keyset = server
                 .mint
-                .rotate_keyset(CurrencyUnit::Sat, vec![1, 2, 4], 0, legacy, None)
+                .rotate_keyset(
+                    CurrencyUnit::Sat,
+                    vec![1, 2, 4],
+                    0,
+                    legacy,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(keyset.id.get_version(), expected);
@@ -320,13 +330,29 @@ mod tests {
         let inactive_sat = server.mint.keysets().keysets[0].id;
         let active_sat = server
             .mint
-            .rotate_keyset(CurrencyUnit::Sat, vec![1, 2, 4, 8], 0, true, None)
+            .rotate_keyset(
+                CurrencyUnit::Sat,
+                vec![1, 2, 4, 8],
+                0,
+                true,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap()
             .id;
         let usd = server
             .mint
-            .rotate_keyset(CurrencyUnit::Usd, vec![1, 2, 4, 8], 0, true, None)
+            .rotate_keyset(
+                CurrencyUnit::Usd,
+                vec![1, 2, 4, 8],
+                0,
+                true,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap()
             .id;
@@ -366,7 +392,7 @@ mod tests {
         let server = create_test_rpc_server().await;
         let auth = server
             .mint
-            .rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None)
+            .rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None, None, None)
             .await
             .unwrap()
             .id;

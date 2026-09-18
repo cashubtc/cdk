@@ -425,7 +425,7 @@ mod tests {
         .await
         .expect("active auth outputs must be accepted");
 
-        mint.rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None)
+        mint.rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None, None, None)
             .await
             .expect("rotate auth keyset");
         assert!(!mint.get_keyset_info(&keyset_id).unwrap().active);
@@ -486,7 +486,7 @@ mod tests {
         let mint = create_auth_enabled_mint().await;
 
         for rotation in 1..=10 {
-            mint.rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None)
+            mint.rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None, None, None)
                 .await
                 .expect("rotate auth keyset");
 

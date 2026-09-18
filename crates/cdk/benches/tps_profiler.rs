@@ -681,6 +681,8 @@ async fn run_suite_signatory() {
             amounts: (0..32).map(|i| 1u64 << i).collect(),
             input_fee_ppk: 0,
             keyset_id_type: cdk::nuts::nut02::KeySetVersion::Version00,
+            active_from: None,
+            active_until: None,
             final_expiry: None,
         })
         .await

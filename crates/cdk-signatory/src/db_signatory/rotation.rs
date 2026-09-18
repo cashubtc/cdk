@@ -81,6 +81,8 @@ impl DbSignatory {
             args.unit.clone(),
             &amounts,
             args.input_fee_ppk,
+            args.active_from,
+            args.active_until,
             args.final_expiry,
             args.keyset_id_type,
         );
@@ -136,6 +138,8 @@ impl DbSignatory {
             amounts: vec![],
             input_fee_ppk: active.input_fee_ppk,
             keyset_id_type: active.id.get_version(),
+            active_from: None,
+            active_until: None,
             final_expiry: active.final_expiry,
         };
 
@@ -645,6 +649,8 @@ mod test {
             unit.clone(),
             amounts,
             input_fee_ppk,
+            None,
+            None,
             final_expiry,
             version,
         );
@@ -1248,6 +1254,8 @@ mod test {
             CurrencyUnit::Sat,
             &[1, 2, 4, 8],
             0,
+            None,
+            None,
             None,
             cdk_common::nut02::KeySetVersion::Version00,
         );

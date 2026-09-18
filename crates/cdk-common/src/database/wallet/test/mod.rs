@@ -77,6 +77,8 @@ fn test_keyset_info(keyset_id: Id, _mint_url: &MintUrl) -> KeySetInfo {
         unit: CurrencyUnit::Sat,
         active: true,
         input_fee_ppk: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
     }
 }
@@ -310,6 +312,8 @@ where
         active: false,
         input_fee_ppk: 100,
         // Past 2038 (> i32::MAX) to verify 64-bit storage on all backends.
+        active_from: None,
+        active_until: None,
         final_expiry: Some(4_000_000_000),
     };
     db.add_mint_keysets(mint_url.clone(), vec![updated.clone()])
@@ -356,6 +360,8 @@ where
         active: None,
         keys: keys.clone(),
         input_fee_ppk: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
     };
 
@@ -382,6 +388,8 @@ where
         active: None,
         keys: keys.clone(),
         input_fee_ppk: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
     };
 
@@ -408,6 +416,8 @@ where
         active: None,
         keys,
         input_fee_ppk: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
     };
 

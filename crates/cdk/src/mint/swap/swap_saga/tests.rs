@@ -152,6 +152,8 @@ async fn test_swap_signs_accepted_outputs_after_keyset_rotation() {
         0,
         true,
         None,
+        None,
+        None,
     )
     .await
     .unwrap();
