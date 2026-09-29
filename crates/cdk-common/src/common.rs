@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::amount::Error as AmountError;
 use crate::error::Error;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::{CurrencyUnit, MeltQuoteState, PaymentMethod, Proofs};
@@ -197,30 +198,77 @@ impl Default for QuoteTTL {
 }
 
 /// Mint Fee Reserve
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeReserve {
     /// Absolute expected min fee
     pub min_fee_reserve: Amount,
-    /// Percentage expected fee
-    pub percent_fee_reserve: f32,
+    /// Relative expected fee in parts per million, so 20_000 is 2%
+    ///
+    /// Parts per million rather than a percentage, because an `f32` holds a
+    /// decimal percentage only approximately: 0.1 widens to 0.10000000149, and
+    /// a reserve that rounds up then charges a unit more than the rate it was
+    /// configured with.
+    pub ppm_fee_reserve: u32,
 }
 
+/// Parts per million in the whole, the scale of [`FeeReserve::ppm_fee_reserve`].
+pub const FEE_RESERVE_PPM: u32 = 1_000_000;
+
 impl FeeReserve {
-    /// Calculate the fee reserve for an amount.
+    /// Parts per million for a rate written as a decimal percentage, 0.02 for
+    /// 2%.
     ///
-    /// Returns `percent_fee_reserve` of `amount`, rounded up to the next whole
-    /// unit, or `min_fee_reserve` if that is larger. Rounding up means the
-    /// reserve always covers the full proportional fee, e.g. 1% of 1,550 is 16,
-    /// not 15. Uses whole-number maths only.
-    pub fn fee_for_amount(&self, amount: u64) -> u64 {
-        // Turn the percentage into parts per million, e.g. 0.01 (1%) -> 10_000
-        let parts_per_million = (f64::from(self.percent_fee_reserve) * 1_000_000.0).round() as u64;
+    /// Rounding recovers the rate an operator wrote, because the `f32` error
+    /// over this range is at most 0.06 ppm. A percentage that is not finite,
+    /// is negative, or is beyond `u32::MAX` parts per million has no rate.
+    pub fn ppm_from_percent(percent: f32) -> Result<u32, AmountError> {
+        if !percent.is_finite() || percent < 0.0 {
+            return Err(AmountError::InvalidAmount(format!(
+                "fee reserve percent {percent} is not finite and non-negative"
+            )));
+        }
 
-        let relative_fee_reserve =
-            (u128::from(amount) * u128::from(parts_per_million)).div_ceil(1_000_000);
-        let relative_fee_reserve = u64::try_from(relative_fee_reserve).unwrap_or(u64::MAX);
+        let ppm = (f64::from(percent) * f64::from(FEE_RESERVE_PPM)).round();
+        if ppm > f64::from(u32::MAX) {
+            return Err(AmountError::InvalidAmount(format!(
+                "fee reserve percent {percent} is above the largest rate"
+            )));
+        }
 
-        relative_fee_reserve.max(u64::from(self.min_fee_reserve))
+        Ok(ppm as u32)
+    }
+
+    /// Fee reserve for `amount`: the larger of the absolute minimum and the
+    /// relative rate on `amount`, rounded up.
+    pub fn for_amount(&self, amount: Amount) -> Result<Amount, AmountError> {
+        let relative = self.relative(amount.to_u64())?;
+
+        Ok(Amount::from(relative).max(self.min_fee_reserve))
+    }
+
+    /// `amount` inflated by the relative rate, rounded up, floored by the
+    /// absolute minimum.
+    ///
+    /// For a backend that reserves on top of an estimate it already quotes,
+    /// rather than in place of it.
+    pub fn pad_amount(&self, amount: Amount) -> Result<Amount, AmountError> {
+        let relative = self.relative(amount.to_u64())?;
+        let padded = amount
+            .checked_add(Amount::from(relative))
+            .ok_or(AmountError::AmountOverflow)?;
+
+        Ok(padded.max(self.min_fee_reserve))
+    }
+
+    /// The configured rate on `amount`, rounded up.
+    ///
+    /// A `u64` amount times a `u32` rate always fits in `u128`, so the
+    /// narrowing back to `u64` is the only step that can fail.
+    fn relative(&self, amount: u64) -> Result<u64, AmountError> {
+        let scale = u128::from(FEE_RESERVE_PPM);
+        let relative = (u128::from(amount) * u128::from(self.ppm_fee_reserve)).div_ceil(scale);
+
+        u64::try_from(relative).map_err(|_| AmountError::AmountOverflow)
     }
 }
 
@@ -337,10 +385,155 @@ impl<'de> Deserialize<'de> for IssuerVersion {
 mod tests {
     use std::str::FromStr;
 
-    use super::FinalizedMelt;
+    use super::{FeeReserve, FinalizedMelt};
+    use crate::amount::Error as AmountError;
     use crate::nuts::{Id, Proof, PublicKey};
     use crate::secret::Secret;
     use crate::Amount;
+
+    /// A percentage is rounded to parts per million before it becomes a rate,
+    /// so an `f32` sitting above its decimal neither inflates the reserve by a
+    /// unit nor loses precision on a large amount.
+    #[test]
+    fn fee_reserve_applies_the_configured_rate() {
+        let reserve = |percent| FeeReserve {
+            min_fee_reserve: Amount::from(1),
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(percent).unwrap(),
+        };
+
+        assert_eq!(
+            reserve(0.001).for_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(1)
+        );
+        assert_eq!(
+            reserve(0.002).for_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(2)
+        );
+        assert_eq!(
+            reserve(0.05).for_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(50)
+        );
+        assert_eq!(
+            reserve(0.1).for_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(100)
+        );
+        assert_eq!(
+            reserve(0.2).for_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(200)
+        );
+
+        assert_eq!(
+            reserve(0.01).for_amount(Amount::from(12_345)).unwrap(),
+            Amount::from(124)
+        );
+        assert_eq!(
+            reserve(0.2).for_amount(Amount::from(12_345)).unwrap(),
+            Amount::from(2_469)
+        );
+
+        assert_eq!(
+            reserve(0.01)
+                .for_amount(Amount::from(1_000_000_000))
+                .unwrap(),
+            Amount::from(10_000_000)
+        );
+
+        assert_eq!(
+            reserve(1.0).for_amount(Amount::from(u64::MAX)).unwrap(),
+            Amount::from(u64::MAX)
+        );
+        assert_eq!(
+            reserve(0.01).for_amount(Amount::from(u64::MAX)).unwrap(),
+            Amount::from(184_467_440_737_095_517)
+        );
+    }
+
+    /// The rate a percentage becomes, for the decimals an operator writes.
+    #[test]
+    fn ppm_from_percent_rounds_to_the_configured_rate() {
+        for (percent, ppm) in [
+            (0.0, 0),
+            (0.001, 1_000),
+            (0.002, 2_000),
+            (0.02, 20_000),
+            (0.05, 50_000),
+            (0.1, 100_000),
+            (0.2, 200_000),
+            (1.0, 1_000_000),
+        ] {
+            assert_eq!(FeeReserve::ppm_from_percent(percent).unwrap(), ppm);
+        }
+    }
+
+    #[test]
+    fn fee_reserve_floors_at_the_absolute_minimum() {
+        let reserve = FeeReserve {
+            min_fee_reserve: Amount::from(10),
+            ppm_fee_reserve: 10_000,
+        };
+
+        assert_eq!(
+            reserve.for_amount(Amount::from(100)).unwrap(),
+            Amount::from(10)
+        );
+        assert_eq!(
+            reserve.pad_amount(Amount::from(5)).unwrap(),
+            Amount::from(10)
+        );
+    }
+
+    /// A reserve over 100% is applied while it fits, and reported rather than
+    /// clamped to `u64::MAX` once it does not.
+    #[test]
+    fn fee_reserve_over_one_hundred_percent() {
+        let reserve = FeeReserve {
+            min_fee_reserve: Amount::from(1),
+            ppm_fee_reserve: 2_000_000,
+        };
+
+        assert_eq!(
+            reserve.for_amount(Amount::from(10)).unwrap(),
+            Amount::from(20)
+        );
+        assert!(matches!(
+            reserve.for_amount(Amount::from(u64::MAX)),
+            Err(AmountError::AmountOverflow)
+        ));
+    }
+
+    /// A percentage that cannot be a rate is reported at the point it is read,
+    /// where clamping it to zero would quietly charge only the absolute
+    /// minimum.
+    #[test]
+    fn ppm_from_percent_rejects_an_unusable_percentage() {
+        for percent in [-1.0, f32::NAN, f32::INFINITY, 1e30] {
+            assert!(matches!(
+                FeeReserve::ppm_from_percent(percent),
+                Err(AmountError::InvalidAmount(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn fee_reserve_pads_an_estimate() {
+        let reserve = |ppm| FeeReserve {
+            min_fee_reserve: Amount::from(1),
+            ppm_fee_reserve: ppm,
+        };
+
+        assert_eq!(
+            reserve(20_000).pad_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(1_020)
+        );
+        assert_eq!(
+            reserve(100_000).pad_amount(Amount::from(1_000)).unwrap(),
+            Amount::from(1_100)
+        );
+        assert_eq!(
+            reserve(10_000).pad_amount(Amount::from(12_345)).unwrap(),
+            Amount::from(12_469)
+        );
+    }
 
     #[test]
     fn test_finalized_melt() {
@@ -513,66 +706,5 @@ mod tests {
         let v2 = IssuerVersion::from_str("nutshell/0.15.0").unwrap();
 
         assert_eq!(v1.partial_cmp(&v2), None);
-    }
-
-    use super::FeeReserve;
-
-    fn fee_reserve(min: u64, percent: f32) -> FeeReserve {
-        FeeReserve {
-            min_fee_reserve: Amount::from(min),
-            percent_fee_reserve: percent,
-        }
-    }
-
-    #[test]
-    fn fee_for_amount_rounds_fractional_reserve_up() {
-        // 1% of 1,550 is 15.5, rounded up to 16
-        assert_eq!(fee_reserve(0, 0.01).fee_for_amount(1_550), 16);
-        // 1% of 1 is 0.01, rounded up to 1
-        assert_eq!(fee_reserve(0, 0.01).fee_for_amount(1), 1);
-    }
-
-    #[test]
-    fn fee_for_amount_exact_multiple_is_not_rounded() {
-        assert_eq!(fee_reserve(0, 0.01).fee_for_amount(1_500), 15);
-        assert_eq!(fee_reserve(0, 0.02).fee_for_amount(1_000_000), 20_000);
-    }
-
-    #[test]
-    fn fee_for_amount_zero() {
-        // Zero amount gives zero reserve
-        assert_eq!(fee_reserve(0, 0.01).fee_for_amount(0), 0);
-        // Zero percent falls back to the minimum
-        assert_eq!(fee_reserve(5, 0.0).fee_for_amount(1_000_000), 5);
-    }
-
-    #[test]
-    fn fee_for_amount_uses_minimum_when_larger() {
-        // 1% of 50 is 0.5, rounded up to 1, so the minimum of 2 wins
-        assert_eq!(fee_reserve(2, 0.01).fee_for_amount(50), 2);
-    }
-
-    #[test]
-    fn fee_for_amount_does_not_overflow() {
-        // 1% of u64::MAX is not a whole number, so it rounds up by one
-        assert_eq!(
-            fee_reserve(0, 0.01).fee_for_amount(u64::MAX),
-            u64::MAX / 100 + 1
-        );
-    }
-
-    #[test]
-    fn fee_for_amount_is_previous_float_result_or_one_more() {
-        for percent in [0.001_f32, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1] {
-            let reserve = fee_reserve(0, percent);
-            for amount in 0..=100_000_u64 {
-                let previous = (percent * amount as f32) as u64;
-                let fee = reserve.fee_for_amount(amount);
-                assert!(
-                    fee == previous || fee == previous + 1,
-                    "{percent} of {amount}: {fee} vs {previous}"
-                );
-            }
-        }
     }
 }

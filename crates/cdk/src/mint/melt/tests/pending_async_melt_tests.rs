@@ -44,7 +44,7 @@ impl NoEventPendingBackend {
     fn new(settle_after_checks: usize, final_status: Option<MeltQuoteState>) -> Self {
         let fee_reserve = FeeReserve {
             min_fee_reserve: 1.into(),
-            percent_fee_reserve: 1.0,
+            ppm_fee_reserve: 1_000_000,
         };
 
         Self {

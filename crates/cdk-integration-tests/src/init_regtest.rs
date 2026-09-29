@@ -172,7 +172,7 @@ pub async fn create_cln_backend_with_options(
 
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let kv_store: DynKVStore = Arc::new(memory::empty().await?);
@@ -182,7 +182,7 @@ pub async fn create_cln_backend_with_options(
 pub async fn create_lnd_backend(lnd_client: &LndClient) -> Result<CdkLnd> {
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let kv_store: DynKVStore = Arc::new(memory::empty().await?);

@@ -709,7 +709,7 @@ mod tests {
         let fake = FakeWallet::new(
             FeeReserve {
                 min_fee_reserve: 1.into(),
-                percent_fee_reserve: 0.0,
+                ppm_fee_reserve: 0,
             },
             HashMap::default(),
             HashSet::default(),
@@ -758,7 +758,7 @@ mod tests {
             let fake = FakeWallet::new(
                 FeeReserve {
                     min_fee_reserve: 1.into(),
-                    percent_fee_reserve: 0.0,
+                    ppm_fee_reserve: 0,
                 },
                 HashMap::default(),
                 HashSet::default(),

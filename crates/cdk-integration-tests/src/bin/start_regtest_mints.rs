@@ -745,7 +745,7 @@ fn main() -> Result<()> {
             ldk_work_dir.to_string_lossy().to_string(),
             cdk_common::common::FeeReserve {
                 min_fee_reserve: Amount::ZERO,
-                percent_fee_reserve: 0.0,
+                ppm_fee_reserve: 0,
             },
             vec![SocketAddress::TcpIpV4 {
                 addr: [127, 0, 0, 1],
@@ -778,7 +778,7 @@ fn main() -> Result<()> {
                     ldk_work_dir.to_string_lossy().to_string(),
                     cdk_common::common::FeeReserve {
                         min_fee_reserve: Amount::ZERO,
-                        percent_fee_reserve: 0.0,
+                        ppm_fee_reserve: 0,
                     },
                     vec![SocketAddress::TcpIpV4 {
                         addr: [127, 0, 0, 1],

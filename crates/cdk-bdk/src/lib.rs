@@ -977,7 +977,13 @@ impl MintPayment for CdkBdk {
                 crate::send::payment_intent::record::SendIntentState::AwaitingConfirmation {
                     fee_contribution_sat,
                     ..
-                } => Amount::new(record.amount_sat + fee_contribution_sat, CurrencyUnit::Sat),
+                } => Amount::new(
+                    record
+                        .amount_sat
+                        .checked_add(*fee_contribution_sat)
+                        .ok_or(cdk_common::amount::Error::AmountOverflow)?,
+                    CurrencyUnit::Sat,
+                ),
                 crate::send::payment_intent::record::SendIntentState::Failed { .. } => {
                     Amount::new(0, CurrencyUnit::Sat)
                 }
@@ -1112,7 +1118,7 @@ mod tests {
             tempdir.path().to_string_lossy().into_owned(),
             FeeReserve {
                 min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
-                percent_fee_reserve: 0.02,
+                ppm_fee_reserve: 20_000,
             },
             Arc::new(kv),
             None,
@@ -1232,7 +1238,7 @@ mod tests {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
-            percent_fee_reserve: 0.02,
+            ppm_fee_reserve: 20_000,
         };
 
         let backend = CdkBdk::new(
@@ -1271,7 +1277,7 @@ mod tests {
         });
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
-            percent_fee_reserve: 0.02,
+            ppm_fee_reserve: 20_000,
         };
 
         let backend = CdkBdk::new(

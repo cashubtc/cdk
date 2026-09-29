@@ -289,9 +289,10 @@ impl SecondaryRepaymentQueue {
                     // Create amount based on unit, ensuring minimum of 1 sat worth
                     let secondary_amount = match &unit {
                         CurrencyUnit::Sat => Amount::new(random_amount, unit.clone()),
-                        CurrencyUnit::Msat => {
-                            Amount::new(u64::max(random_amount * 1000, 1000), unit.clone())
-                        }
+                        CurrencyUnit::Msat => Amount::new(
+                            u64::max(random_amount.saturating_mul(1000), 1000),
+                            unit.clone(),
+                        ),
                         _ => Amount::new(u64::max(random_amount, 1), unit.clone()), // fallback
                     };
 
@@ -443,11 +444,14 @@ impl FakeWallet {
         Ok(())
     }
 
-    fn fee_for_amount(&self, amount: &Amount<CurrencyUnit>) -> Amount<CurrencyUnit> {
-        Amount::new(
-            self.fee_reserve.fee_for_amount(amount.value()),
+    fn fee_for_amount(
+        &self,
+        amount: &Amount<CurrencyUnit>,
+    ) -> Result<Amount<CurrencyUnit>, payment::Error> {
+        Ok(Amount::new(
+            self.fee_reserve.for_amount(amount.clone().into())?.to_u64(),
             amount.unit().clone(),
-        )
+        ))
     }
 
     async fn custom_outgoing_amount(
@@ -625,7 +629,7 @@ impl MintPayment for FakeWallet {
                         Uuid::new_v4().to_string(),
                     )),
                     amount: amount.clone(),
-                    fee: self.fee_for_amount(&amount),
+                    fee: self.fee_for_amount(&amount)?,
                     state: MeltQuoteState::Unpaid,
                     extra_json: custom_options
                         .extra_json
@@ -636,7 +640,7 @@ impl MintPayment for FakeWallet {
                 });
             }
             OutgoingPaymentOptions::Onchain(onchain_options) => {
-                let fee = self.fee_for_amount(&onchain_options.amount);
+                let fee = self.fee_for_amount(&onchain_options.amount)?;
 
                 return Ok(PaymentQuoteResponse {
                     request_lookup_id: Some(PaymentIdentifier::QuoteId(
@@ -666,7 +670,7 @@ impl MintPayment for FakeWallet {
 
         Ok(PaymentQuoteResponse {
             request_lookup_id,
-            fee: self.fee_for_amount(&amount),
+            fee: self.fee_for_amount(&amount)?,
             amount,
             state: MeltQuoteState::Unpaid,
             extra_json: None,
@@ -763,7 +767,7 @@ impl MintPayment for FakeWallet {
                     ),
                     payment_proof: Some("".to_string()),
                     status: payment_status,
-                    total_spent: Amount::new(total_spent.value() + 1, unit.clone()),
+                    total_spent: Amount::new(total_spent.value().saturating_add(1), unit.clone()),
                 })
             }
             OutgoingPaymentOptions::Bolt12(bolt12_options) => {
@@ -791,7 +795,7 @@ impl MintPayment for FakeWallet {
                     payment_lookup_id: PaymentIdentifier::CustomId(Uuid::new_v4().to_string()),
                     payment_proof: Some("".to_string()),
                     status: MeltQuoteState::Paid,
-                    total_spent: Amount::new(total_spent.value() + 1, unit.clone()),
+                    total_spent: Amount::new(total_spent.value().saturating_add(1), unit.clone()),
                 })
             }
             OutgoingPaymentOptions::Custom(custom_options) => {
@@ -809,15 +813,18 @@ impl MintPayment for FakeWallet {
                     payment_lookup_id: PaymentIdentifier::CustomId(Uuid::new_v4().to_string()),
                     payment_proof: Some(custom_options.request),
                     status: MeltQuoteState::Paid,
-                    total_spent: Amount::new(total_spent.value() + 1, unit.clone()),
+                    total_spent: Amount::new(total_spent.value().saturating_add(1), unit.clone()),
                 })
             }
             OutgoingPaymentOptions::Onchain(onchain_options) => {
                 let amount = onchain_options.amount;
                 let quote_id = onchain_options.quote_id;
-                let fee = self.fee_for_amount(&amount);
+                let fee = self.fee_for_amount(&amount)?;
 
-                let total_spent = Amount::new(amount.value() + fee.value(), amount.unit().clone());
+                let total_spent = Amount::new(
+                    amount.value().saturating_add(fee.value()),
+                    amount.unit().clone(),
+                );
                 let payment_proof = fake_onchain_outpoint(&quote_id.to_string());
 
                 self.payment_states.lock().await.insert(
@@ -1126,7 +1133,7 @@ mod tests {
         FakeWallet::new(
             FeeReserve {
                 min_fee_reserve: 0.into(),
-                percent_fee_reserve: 0.0,
+                ppm_fee_reserve: 0,
             },
             HashMap::new(),
             HashSet::new(),

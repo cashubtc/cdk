@@ -1288,7 +1288,7 @@ mod batch_mint_tests {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: 1.into(),
-            percent_fee_reserve: 1.0,
+            ppm_fee_reserve: 1_000_000,
         };
 
         let fake_payment_backend = Arc::new(FakeWallet::new(

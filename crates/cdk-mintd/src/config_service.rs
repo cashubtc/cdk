@@ -987,7 +987,7 @@ mod tests {
                 work_dir.to_string_lossy().into_owned(),
                 cdk::types::FeeReserve {
                     min_fee_reserve: cdk::Amount::new(1, cdk_common::CurrencyUnit::Sat).into(),
-                    percent_fee_reserve: 0.02,
+                    ppm_fee_reserve: 20_000,
                 },
                 kv.clone(),
                 None,

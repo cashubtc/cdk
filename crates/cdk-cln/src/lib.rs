@@ -368,14 +368,14 @@ impl MintPayment for Cln {
                     Amount::new(amount_msat.into(), CurrencyUnit::Msat).convert_to_ceil(unit)?;
 
                 // Calculate fee
-                let fee = self.fee_reserve.fee_for_amount(amount.value());
+                let fee = self.fee_reserve.for_amount(amount.clone().into())?;
 
                 Ok(PaymentQuoteResponse {
                     request_lookup_id: Some(PaymentIdentifier::PaymentHash(
                         *bolt11_options.bolt11.payment_hash().as_ref(),
                     )),
                     amount,
-                    fee: Amount::new(fee, unit.clone()),
+                    fee: Amount::new(fee.to_u64(), unit.clone()),
                     state: MeltQuoteState::Unpaid,
                     extra_json: None,
                     estimated_blocks: None,
@@ -403,12 +403,12 @@ impl MintPayment for Cln {
                 let amount = Amount::new(amount_msat, CurrencyUnit::Msat).convert_to_ceil(unit)?;
 
                 // Calculate fee
-                let fee = self.fee_reserve.fee_for_amount(amount.value());
+                let fee = self.fee_reserve.for_amount(amount.clone().into())?;
 
                 Ok(PaymentQuoteResponse {
                     request_lookup_id: Some(PaymentIdentifier::QuoteId(quote_id)),
                     amount,
-                    fee: Amount::new(fee, unit.clone()),
+                    fee: Amount::new(fee.to_u64(), unit.clone()),
                     state: MeltQuoteState::Unpaid,
                     extra_json: None,
                     estimated_blocks: None,
@@ -1736,7 +1736,7 @@ mod tests {
             rpc_socket: PathBuf::new(),
             fee_reserve: FeeReserve {
                 min_fee_reserve: Amount::ZERO,
-                percent_fee_reserve: 0.0,
+                ppm_fee_reserve: 0,
             },
             expose_private_channels: false,
             bolt12: true,

@@ -63,7 +63,12 @@ impl CdkBdk {
                 payment_lookup_id: PaymentIdentifier::QuoteId(quote_id.clone()),
                 payment_proof: Some(outpoint),
                 status: MeltQuoteState::Paid,
-                total_spent: Amount::new(amount + fee, CurrencyUnit::Sat),
+                total_spent: Amount::new(
+                    amount
+                        .checked_add(fee)
+                        .ok_or(cdk_common::amount::Error::AmountOverflow)?,
+                    CurrencyUnit::Sat,
+                ),
             };
 
             if let Err(err) = self
@@ -131,13 +136,6 @@ impl CdkBdk {
                  reaches the required depth"
             );
         }
-    }
-
-    pub(crate) fn fee_reserve_for_estimate(&self, estimated_sat: u64) -> u64 {
-        let percent_padded =
-            (estimated_sat as f64 * (1.0 + self.fee_reserve.percent_fee_reserve as f64)) as u64;
-        let min_reserve = self.fee_reserve.min_fee_reserve.into();
-        std::cmp::max(percent_padded, min_reserve)
     }
 
     /// Derive the `intent_id -> vout` mapping for a freshly built batch
@@ -1205,7 +1203,7 @@ mod tests {
 
             let fee_reserve = FeeReserve {
                 min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
-                percent_fee_reserve: 0.02,
+                ppm_fee_reserve: 20_000,
             };
 
             CdkBdk::new(

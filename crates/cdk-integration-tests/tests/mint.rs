@@ -31,7 +31,7 @@ async fn test_correct_keyset() {
     let mnemonic = Mnemonic::generate(12).unwrap();
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let database = memory::empty().await.expect("valid db instance");
@@ -137,7 +137,7 @@ async fn test_concurrent_duplicate_payment_handling() {
     let mnemonic = Mnemonic::generate(12).unwrap();
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let database = Arc::new(memory::empty().await.expect("valid db instance"));
@@ -303,7 +303,7 @@ async fn test_rotate_keyset_with_expiry() {
     let mnemonic = Mnemonic::generate(12).unwrap();
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let database = memory::empty().await.expect("valid db instance");
@@ -406,7 +406,7 @@ async fn test_builder_does_not_replace_all_expired_keysets() {
     let mnemonic = Mnemonic::generate(12).unwrap();
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let database = memory::empty().await.expect("valid db instance");
