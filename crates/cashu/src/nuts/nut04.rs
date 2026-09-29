@@ -134,8 +134,8 @@ impl Serialize for MintMethodSettings {
         match &self.options {
             // NUT-23 (bolt11) and NUT-25 (bolt12) advertise description support
             // in a nested options object.
-            Some(MintMethodOptions::Bolt11 { description })
-            | Some(MintMethodOptions::Bolt12 { description }) => {
+            Some(MintMethodOptions::Bolt11 { description, .. })
+            | Some(MintMethodOptions::Bolt12 { description, .. }) => {
                 nested_description = Some(*description);
                 num_fields += 1; // for the "options" field
             }
@@ -301,12 +301,20 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
         // keys or custom method option schemas are never cross-checked.
         let options = match &method {
             PaymentMethod::Known(KnownMethod::Bolt11) => {
-                resolve_description_option(top_level_description, raw_options)?
-                    .map(|description| MintMethodOptions::Bolt11 { description })
+                resolve_description_option(top_level_description, raw_options)?.map(|description| {
+                    MintMethodOptions::Bolt11 {
+                        description,
+                        max_expiry_seconds: None,
+                    }
+                })
             }
             PaymentMethod::Known(KnownMethod::Bolt12) => {
-                resolve_description_option(top_level_description, raw_options)?
-                    .map(|description| MintMethodOptions::Bolt12 { description })
+                resolve_description_option(top_level_description, raw_options)?.map(|description| {
+                    MintMethodOptions::Bolt12 {
+                        description,
+                        max_expiry_seconds: None,
+                    }
+                })
             }
             PaymentMethod::Known(KnownMethod::Onchain) => match raw_options {
                 Some(map) => map
@@ -346,11 +354,17 @@ pub enum MintMethodOptions {
     Bolt11 {
         /// Mint supports setting bolt11 description
         description: bool,
+        /// Maximum requested quote lifetime in seconds (NUT-23, nuts#415)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_expiry_seconds: Option<u64>,
     },
     /// Bolt12 Options
     Bolt12 {
         /// Mint supports setting bolt12 description
         description: bool,
+        /// Maximum requested quote lifetime in seconds (NUT-25, nuts#415)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_expiry_seconds: Option<u64>,
     },
     /// Onchain Options
     Onchain {
@@ -825,7 +839,10 @@ mod tests {
             method_name: None,
             min_amount: Some(Amount::from(1)),
             max_amount: Some(Amount::from(1000)),
-            options: Some(MintMethodOptions::Bolt11 { description: true }),
+            options: Some(MintMethodOptions::Bolt11 {
+                description: true,
+                max_expiry_seconds: None,
+            }),
         });
 
         assert_mint_method_settings_field_count(&MintMethodSettings {
@@ -852,7 +869,10 @@ mod tests {
             method_name: None,
             min_amount: None,
             max_amount: None,
-            options: Some(MintMethodOptions::Bolt11 { description: true }),
+            options: Some(MintMethodOptions::Bolt11 {
+                description: true,
+                max_expiry_seconds: None,
+            }),
         });
 
         assert_mint_method_settings_field_count(&MintMethodSettings {
@@ -896,7 +916,10 @@ mod tests {
         assert_eq!(settings.max_amount, Some(Amount::from(10000)));
 
         match settings.options {
-            Some(MintMethodOptions::Bolt11 { description }) => {
+            Some(MintMethodOptions::Bolt11 {
+                description,
+                max_expiry_seconds: None,
+            }) => {
                 assert!(description);
             }
             _ => panic!("Expected Bolt11 options with description = true"),
@@ -918,7 +941,10 @@ mod tests {
             method_name: None,
             min_amount: None,
             max_amount: None,
-            options: Some(MintMethodOptions::Bolt11 { description: false }),
+            options: Some(MintMethodOptions::Bolt11 {
+                description: false,
+                max_expiry_seconds: None,
+            }),
         };
 
         let serialized = to_string(&settings).unwrap();
@@ -944,7 +970,10 @@ mod tests {
         let settings: MintMethodSettings = from_str(json_str).unwrap();
 
         match settings.options {
-            Some(MintMethodOptions::Bolt11 { description }) => {
+            Some(MintMethodOptions::Bolt11 {
+                description,
+                max_expiry_seconds: None,
+            }) => {
                 assert!(description);
             }
             _ => panic!("Expected Bolt11 options with description = true"),
@@ -983,7 +1012,8 @@ mod tests {
             assert_eq!(
                 settings.options,
                 Some(MintMethodOptions::Bolt11 {
-                    description: expected
+                    description: expected,
+                    max_expiry_seconds: None,
                 }),
                 "case: {json_str}"
             );
@@ -1250,7 +1280,10 @@ mod tests {
         assert_eq!(settings.unit, CurrencyUnit::Sat);
 
         match settings.options {
-            Some(MintMethodOptions::Bolt12 { description }) => {
+            Some(MintMethodOptions::Bolt12 {
+                description,
+                max_expiry_seconds: None,
+            }) => {
                 assert!(description);
             }
             _ => panic!("Expected Bolt12 options with description = true"),
@@ -1280,7 +1313,10 @@ mod tests {
 
         assert_eq!(settings.method, PaymentMethod::Known(KnownMethod::Bolt12));
         match settings.options {
-            Some(MintMethodOptions::Bolt12 { description }) => {
+            Some(MintMethodOptions::Bolt12 {
+                description,
+                max_expiry_seconds: None,
+            }) => {
                 assert!(description);
             }
             _ => panic!("Expected Bolt12 options with description = true"),
@@ -1318,7 +1354,10 @@ mod tests {
             ),
             (
                 r#"{"options":{"description":true,"confirmations":"n/a","extra":1,"extra":2},"method":"bolt11","unit":"sat"}"#,
-                Some(MintMethodOptions::Bolt11 { description: true }),
+                Some(MintMethodOptions::Bolt11 {
+                    description: true,
+                    max_expiry_seconds: None,
+                }),
             ),
         ];
 
@@ -1370,7 +1409,10 @@ mod tests {
                 method_name: Some("Lightning".to_string()),
                 min_amount: Some(Amount::from(1)),
                 max_amount: Some(Amount::from(1000)),
-                options: Some(MintMethodOptions::Bolt11 { description: true }),
+                options: Some(MintMethodOptions::Bolt11 {
+                    description: true,
+                    max_expiry_seconds: None,
+                }),
             },
             MintMethodSettings {
                 method: PaymentMethod::Known(KnownMethod::Bolt12),
@@ -1378,7 +1420,10 @@ mod tests {
                 method_name: None,
                 min_amount: None,
                 max_amount: None,
-                options: Some(MintMethodOptions::Bolt12 { description: false }),
+                options: Some(MintMethodOptions::Bolt12 {
+                    description: false,
+                    max_expiry_seconds: None,
+                }),
             },
             MintMethodSettings {
                 method: PaymentMethod::Known(KnownMethod::Onchain),
