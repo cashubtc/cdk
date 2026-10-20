@@ -658,7 +658,7 @@ mod tests {
             if self.list_only_inactive_keyset {
                 keysets.retain(|keyset| !keyset.active);
             }
-            Ok(KeysetResponse { keysets })
+            Ok(KeysetResponse::new(keysets))
         }
 
         async fn post_mint_blind_auth(

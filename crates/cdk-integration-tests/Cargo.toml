@@ -13,6 +13,7 @@ name = "signatory_rotation"
 path = "tests/signatory_rotation.rs"
 
 [features]
+experimental-unit-metadata = ["cdk/experimental-unit-metadata"]
 http_subscription = ["cdk/http_subscription"]
 bdk = ["cdk-mintd/bdk"]
 

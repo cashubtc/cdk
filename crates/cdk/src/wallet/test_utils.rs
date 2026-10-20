@@ -991,8 +991,8 @@ impl MintConnector for MockMintConnector {
         self.check_keysets_available()?;
         let keysets = self.keysets.lock().unwrap();
 
-        Ok(KeysetResponse {
-            keysets: keysets
+        Ok(KeysetResponse::new(
+            keysets
                 .iter()
                 .map(|ks| KeySetInfo {
                     id: ks.id,
@@ -1002,7 +1002,7 @@ impl MintConnector for MockMintConnector {
                     final_expiry: ks.final_expiry,
                 })
                 .collect(),
-        })
+        ))
     }
 
     async fn post_mint_quote(
