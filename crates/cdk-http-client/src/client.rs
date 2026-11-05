@@ -24,6 +24,7 @@ mod tests {
     fn test_client_new() {
         let client = HttpClient::new();
         let _ = format!("{:?}", client);
+        #[cfg(not(target_arch = "wasm32"))]
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
