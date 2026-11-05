@@ -13,9 +13,9 @@ pub enum Error {
     #[error("Parsing Error {0}")]
     ParsingError(String),
 
-    /// Internal error
-    #[error("Internal")]
-    Internal(Box<dyn std::error::Error + Send + Sync>),
+    /// Internal error, carrying the failure it wraps so a log line names it.
+    #[error("Internal error {0}")]
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// Internal error
     #[error("Internal error {0}")]
@@ -44,5 +44,26 @@ impl<T> From<TrySendError<T>> for Error {
             TrySendError::Closed(_) => Error::ChannelClosed,
             TrySendError::Full(_) => Error::ChannelFull,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+
+    use super::*;
+
+    /// A bus logs this error with `Display`, so a cause missing from the
+    /// message is a cause nobody can read.
+    #[test]
+    fn an_internal_error_names_the_failure_it_wraps() {
+        let error = Error::Internal(Box::new(io::Error::other("the mint refused the request")));
+
+        assert!(
+            error.to_string().contains("the mint refused the request"),
+            "rendered as {error}"
+        );
+        assert!(error.source().is_some());
     }
 }

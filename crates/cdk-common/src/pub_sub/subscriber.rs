@@ -1,13 +1,13 @@
 //! Active subscription
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use super::pubsub::{SubReceiver, TopicTree};
+use super::pubsub::{topic_has_subscriber, Shared, SubReceiver};
 use super::{Error, Event, Spec};
 
 /// Subscription request
@@ -33,8 +33,7 @@ where
 {
     id: usize,
     name: Arc<S::SubscriptionId>,
-    active_subscribers: Arc<AtomicUsize>,
-    topics: TopicTree<S>,
+    shared: Arc<Shared<S>>,
     subscribed_to: Vec<S::Topic>,
     receiver: Option<SubReceiver<S>>,
 }
@@ -44,20 +43,18 @@ where
     S: Spec + 'static,
 {
     /// Creates a new instance
-    pub fn new(
+    pub(super) fn new(
         id: usize,
         name: Arc<S::SubscriptionId>,
-        active_subscribers: Arc<AtomicUsize>,
-        topics: TopicTree<S>,
+        shared: Arc<Shared<S>>,
         subscribed_to: Vec<S::Topic>,
         receiver: Option<SubReceiver<S>>,
     ) -> Self {
         Self {
             id,
             name,
-            active_subscribers,
+            shared,
             subscribed_to,
-            topics,
             receiver,
         }
     }
@@ -87,16 +84,25 @@ where
     S: Spec + 'static,
 {
     fn drop(&mut self) {
-        // remove the listener
-        let mut topics = self.topics.write();
+        let track = self.shared.tracks_topics();
+        let mut undemanded = Vec::new();
+
+        let mut topics = self.shared.topics.write();
         for index in self.subscribed_to.drain(..) {
-            topics.remove(&(index, self.id));
+            topics.remove(&(index.clone(), self.id));
+
+            if track && !topic_has_subscriber::<S>(&topics, &index) {
+                undemanded.push(index);
+            }
         }
+
+        self.shared.retire_topics(&topics, &undemanded);
 
         // Decrement while holding the write lock and with SeqCst so publishers
         // checking active_subscribers() synchronize with index removal.
-        self.active_subscribers
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.shared
+            .active_subscribers
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -195,6 +195,10 @@ serde_urlencoded = { version = "0.7", default-features = false }
 ureq = { version = "3.1.0", features = ["json"] }
 tokio = { workspace = true, features = ["full"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio-tungstenite = { workspace = true }
+futures.workspace = true
+
 
 [[bench]]
 name = "dhke_benchmarks"
