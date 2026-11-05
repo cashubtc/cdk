@@ -1,0 +1,917 @@
+//! The NUT-17 WebSocket loop.
+//!
+//! One connection carries every topic this process is subscribed to. The set of
+//! topics is read from the bus's [`DemandHandle`] rather than pushed in, so a
+//! reconnect re-subscribes to what is wanted now instead of replaying changes
+//! it never saw.
+
+use std::collections::{BTreeSet, HashMap};
+
+use cdk_common::nut17::ws::{
+    RawNotificationInner, RawWsMessageOrResponse, WsMethodRequest, WsRequest, WsUnsubscribeRequest,
+    JSON_RPC_VERSION,
+};
+use cdk_common::nut17::{deserialize_payload_for_kind, Kind, NotificationId};
+use cdk_common::pub_sub::{DemandHandle, Error as PubsubError, LocalDelivery, ShutdownSignal};
+use cdk_common::subscription::WalletParams;
+use cdk_common::ws_client::{WsError, WsSender};
+use cdk_common::{Method, RoutePath};
+use uuid::Uuid;
+
+use super::bus::MintBus;
+use super::{MintSubTopics, NotificationPayload};
+use crate::event::MintEvent;
+use crate::wallet::util::escape_log_value;
+
+/// Topic this client is subscribed to, and the id the mint knows it by.
+type Subscribed = HashMap<NotificationId<String>, String>;
+
+/// Hold a WebSocket open, delivering notifications until nothing is
+/// subscribed, it fails, or shutdown.
+pub(super) async fn run(
+    bus: &MintBus,
+    demand: &mut DemandHandle<MintSubTopics>,
+    delivery: &LocalDelivery<MintSubTopics>,
+    shutdown: ShutdownSignal,
+) -> Result<(), PubsubError> {
+    let mut subscribed: Subscribed = HashMap::new();
+    let mut sub_id_to_kind = HashMap::new();
+    let mut pending_requests = HashMap::new();
+    let mut req_id = 0;
+
+    let url = websocket_url(bus)?;
+
+    let shutdown = shutdown.wait();
+    tokio::pin!(shutdown);
+
+    tracing::debug!("Connecting to {}", url);
+    let connected = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        connected = async {
+            let headers = auth_headers(bus).await;
+            let header_refs: Vec<(&str, &str)> =
+                headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+            bus.connector.connect_websocket(&url, &header_refs).await
+        } => connected,
+    };
+
+    let (mut sender, mut receiver) = connected.map_err(|err| {
+        tracing::error!("Error connecting: {err:?}");
+        map_ws_error(err)
+    })?;
+
+    tracing::debug!("Connected to {}", url);
+
+    let wanted = demand.topics();
+    let stopped = tokio::select! {
+        biased;
+        _ = &mut shutdown => true,
+        reconciled = reconcile(
+            &mut sender,
+            &wanted,
+            &mut subscribed,
+            &mut sub_id_to_kind,
+            &mut pending_requests,
+            &mut req_id,
+        ) => {
+            reconciled?;
+            false
+        }
+    };
+
+    if stopped {
+        if let Err(err) = sender.close().await {
+            tracing::error!("Closing error {err:?}");
+        }
+        return Ok(());
+    }
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                if let Err(err) = sender.close().await {
+                    tracing::error!("Closing error {err:?}");
+                }
+                return Ok(());
+            }
+            changed = demand.changed() => {
+                let Some(wanted) = changed else {
+                    if let Err(err) = sender.close().await {
+                        tracing::error!("Closing error {err:?}");
+                    }
+                    return Ok(());
+                };
+                reconcile(
+                    &mut sender,
+                    &wanted,
+                    &mut subscribed,
+                    &mut sub_id_to_kind,
+                    &mut pending_requests,
+                    &mut req_id,
+                )
+                .await?;
+
+                if wanted.is_empty() {
+                    if let Err(err) = sender.close().await {
+                        tracing::error!("Closing error {err:?}");
+                    }
+                    return Ok(());
+                }
+            }
+            msg = receiver.recv() => {
+                let msg = match msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(err)) => {
+                        if let Err(err) = sender.close().await {
+                            tracing::error!("Closing error {err:?}");
+                        }
+                        return Err(map_ws_error(err));
+                    }
+                    None => {
+                        return Err(PubsubError::InternalStr(
+                            "WebSocket stream closed unexpectedly".to_string(),
+                        ));
+                    }
+                };
+                match handle_server_message(&msg, &sub_id_to_kind, &mut pending_requests) {
+                    ServerMessageAction::Ignore => continue,
+                    ServerMessageAction::Deliver(payload) => {
+                        delivery.deliver(MintEvent::new(*payload));
+                    }
+                    ServerMessageAction::Fail(err) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
+/// Bring the mint's view of this connection in line with what is wanted now.
+///
+/// Diffing against what is already subscribed is what keeps many local
+/// subscribers to one topic on a single upstream subscription.
+async fn reconcile(
+    sender: &mut WsSender,
+    wanted: &BTreeSet<NotificationId<String>>,
+    subscribed: &mut Subscribed,
+    sub_id_to_kind: &mut HashMap<String, Kind>,
+    pending_requests: &mut HashMap<usize, PendingRequest>,
+    req_id: &mut usize,
+) -> Result<(), PubsubError> {
+    let added = wanted
+        .iter()
+        .filter(|topic| !subscribed.contains_key(*topic))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    for topic in added {
+        let sub_id = new_subscription_id();
+        let kind = subscription_kind(&topic);
+        let Some((request_id, frame)) = subscribe_frame(req_id, sub_id.clone(), topic.clone())
+        else {
+            continue;
+        };
+
+        subscribed.insert(topic, sub_id.clone());
+        sub_id_to_kind.insert(sub_id.clone(), kind);
+        sender.send(frame).await.map_err(map_ws_error)?;
+        pending_requests.insert(request_id, PendingRequest::Subscribe { sub_id });
+    }
+
+    let dropped = subscribed
+        .keys()
+        .filter(|topic| !wanted.contains(*topic))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    for topic in dropped {
+        let Some(sub_id) = subscribed.remove(&topic) else {
+            continue;
+        };
+        sub_id_to_kind.remove(&sub_id);
+
+        let Some((request_id, frame)) = unsubscribe_frame(req_id, sub_id.clone()) else {
+            continue;
+        };
+        sender.send(frame).await.map_err(map_ws_error)?;
+        pending_requests.insert(request_id, PendingRequest::Unsubscribe { sub_id });
+    }
+
+    Ok(())
+}
+
+/// A subscription id no other subscription on this connection shares.
+fn new_subscription_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// The subscription kind that produced a topic.
+///
+/// NUT-17 payloads are not self-describing, so the kind has to be kept
+/// alongside the subscription id to decode what arrives on it.
+fn subscription_kind(params: &NotificationId<String>) -> Kind {
+    match params {
+        NotificationId::ProofState(_) => Kind::ProofState,
+        NotificationId::MeltQuoteBolt11(_) => Kind::Bolt11MeltQuote,
+        NotificationId::MeltQuoteBolt12(_) => Kind::Bolt12MeltQuote,
+        NotificationId::MintQuoteBolt11(_) => Kind::Bolt11MintQuote,
+        NotificationId::MintQuoteBolt12(_) => Kind::Bolt12MintQuote,
+        NotificationId::MintQuoteOnchain(_) => Kind::OnchainMintQuote,
+        NotificationId::MeltQuoteOnchain(_) => Kind::OnchainMeltQuote,
+        NotificationId::MintQuoteCustom(method, _) => {
+            Kind::Custom(format!("{}_mint_quote", method))
+        }
+        NotificationId::MeltQuoteCustom(method, _) => {
+            Kind::Custom(format!("{}_melt_quote", method))
+        }
+    }
+}
+
+/// A subscribe frame, with the request id to match its answer against.
+fn subscribe_frame(
+    req_id: &mut usize,
+    id: String,
+    params: NotificationId<String>,
+) -> Option<(usize, String)> {
+    let kind = subscription_kind(&params);
+    let filter = match params {
+        NotificationId::ProofState(x) => x.to_string(),
+        NotificationId::MeltQuoteBolt11(q)
+        | NotificationId::MeltQuoteBolt12(q)
+        | NotificationId::MintQuoteBolt11(q)
+        | NotificationId::MintQuoteBolt12(q)
+        | NotificationId::MintQuoteOnchain(q)
+        | NotificationId::MeltQuoteOnchain(q)
+        | NotificationId::MintQuoteCustom(_, q)
+        | NotificationId::MeltQuoteCustom(_, q) => q,
+    };
+
+    let request: WsRequest<_> = (
+        WsMethodRequest::Subscribe(WalletParams {
+            kind,
+            filters: vec![filter],
+            id: id.into(),
+        }),
+        next_request_id(req_id),
+    )
+        .into();
+
+    serde_json::to_string(&request)
+        .inspect_err(|err| {
+            tracing::error!("Could not serialize subscribe message: {:?}", err);
+        })
+        .map(|json| (request.id, json))
+        .ok()
+}
+
+/// An unsubscribe frame, with the request id to match its answer against.
+fn unsubscribe_frame(req_id: &mut usize, sub_id: String) -> Option<(usize, String)> {
+    let request: WsRequest<_> = (
+        WsMethodRequest::Unsubscribe(WsUnsubscribeRequest { sub_id }),
+        next_request_id(req_id),
+    )
+        .into();
+
+    serde_json::to_string(&request)
+        .inspect_err(|err| {
+            tracing::error!("Could not serialize unsubscribe message: {:?}", err);
+        })
+        .map(|json| (request.id, json))
+        .ok()
+}
+
+/// Take the next JSON-RPC request id, which only has to be unique within this
+/// connection.
+fn next_request_id(req_id: &mut usize) -> usize {
+    let id = *req_id;
+    *req_id += 1;
+    id
+}
+
+/// The mint's `/v1/ws` endpoint, on the scheme matching its HTTP one.
+fn websocket_url(bus: &MintBus) -> Result<String, PubsubError> {
+    let mut url = bus
+        .mint_url
+        .join_paths(&["v1", "ws"])
+        .map_err(|err| PubsubError::InternalStr(format!("could not build the ws url: {err}")))?;
+
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|()| PubsubError::InternalStr(format!("could not set the {scheme} scheme")))?;
+
+    Ok(url.to_string())
+}
+
+/// NUT-22 auth headers for the upgrade request, when the wallet has a token.
+///
+/// A missing token is not fatal: an unauthenticated mint needs none, and one
+/// that does will reject the upgrade and say so.
+async fn auth_headers(bus: &MintBus) -> Vec<(&'static str, String)> {
+    let auth_wallet = bus.connector.get_auth_wallet().await;
+
+    let token = match auth_wallet.as_ref() {
+        Some(auth_wallet) => {
+            let endpoint = cdk_common::ProtectedEndpoint::new(Method::Get, RoutePath::Ws);
+            match auth_wallet.get_auth_for_request(&endpoint).await {
+                Ok(token) => token,
+                Err(err) => {
+                    tracing::warn!("Failed to get auth token: {:?}", err);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    match token {
+        Some(cdk_common::AuthToken::ClearAuth(token)) => {
+            vec![(
+                "Clear-auth",
+                cdk_common::AuthToken::ClearAuth(token).to_string(),
+            )]
+        }
+        Some(cdk_common::AuthToken::BlindAuth(token)) => {
+            vec![(
+                "Blind-auth",
+                cdk_common::AuthToken::BlindAuth(token).to_string(),
+            )]
+        }
+        None => Vec::new(),
+    }
+}
+
+pub(super) enum ServerMessageAction {
+    Deliver(Box<NotificationPayload>),
+    Ignore,
+    Fail(PubsubError),
+}
+
+/// Decide what a frame from the server means for the websocket loop.
+///
+/// Only an error answering a request this client is still waiting on ends the
+/// stream. An error carrying a `null` or unknown id says nothing about the
+/// running subscriptions, and ending the stream over one would interrupt every
+/// subscription sharing the connection until the bus's backoff elapses.
+pub(super) fn handle_server_message(
+    raw: &str,
+    sub_id_to_kind: &HashMap<String, Kind>,
+    pending_requests: &mut HashMap<usize, PendingRequest>,
+) -> ServerMessageAction {
+    let msg = match serde_json::from_str::<RawWsMessageOrResponse<String>>(raw) {
+        Ok(msg) => msg,
+        Err(err) => {
+            tracing::debug!("Dropping an unparsable websocket frame: {}", err);
+            return ServerMessageAction::Ignore;
+        }
+    };
+
+    if msg.jsonrpc() != JSON_RPC_VERSION {
+        tracing::warn!(
+            "Ending the stream, the mint sent JSON-RPC version {}",
+            escape_log_value(msg.jsonrpc())
+        );
+        return ServerMessageAction::Fail(PubsubError::InternalStr(
+            "unsupported JSON-RPC version".to_string(),
+        ));
+    }
+
+    match msg {
+        RawWsMessageOrResponse::Notification(notification) => {
+            let RawNotificationInner { sub_id, payload } = notification.params;
+
+            let Some(kind) = sub_id_to_kind.get(&sub_id) else {
+                tracing::warn!(
+                    "Received websocket notification for unknown subId {}",
+                    sub_id
+                );
+                return ServerMessageAction::Ignore;
+            };
+
+            match decode_notification_payload_for_stream(kind, &sub_id, payload) {
+                Some(payload) => ServerMessageAction::Deliver(Box::new(payload)),
+                None => ServerMessageAction::Ignore,
+            }
+        }
+        RawWsMessageOrResponse::Response(response) => {
+            let Some(request) = pending_requests.remove(&response.id) else {
+                tracing::warn!(
+                    "Received websocket response for unknown request id {}",
+                    response.id
+                );
+                return ServerMessageAction::Ignore;
+            };
+
+            if response.result.sub_id != request.sub_id() {
+                tracing::warn!(
+                    "Received {} response for subId {}, expected {}",
+                    request.method(),
+                    response.result.sub_id,
+                    request.sub_id()
+                );
+                return ServerMessageAction::Ignore;
+            }
+
+            tracing::debug!(
+                "Received {} response from server for subId {} with status {}",
+                request.method(),
+                response.result.sub_id,
+                response.result.status
+            );
+
+            ServerMessageAction::Ignore
+        }
+        RawWsMessageOrResponse::ErrorResponse(error) => {
+            match error.id.and_then(|id| pending_requests.remove(&id)) {
+                Some(request) => {
+                    tracing::debug!(
+                        "Received an error from server for {} request and subId {}: {}",
+                        request.method(),
+                        request.sub_id(),
+                        error.error.message
+                    );
+                    ServerMessageAction::Fail(PubsubError::InternalStr(error.error.message))
+                }
+                None => {
+                    tracing::debug!(
+                        "Ignoring a server error that answers no pending request, id {:?}: {}",
+                        error.id,
+                        error.error.message
+                    );
+                    ServerMessageAction::Ignore
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PendingRequest {
+    Subscribe { sub_id: String },
+    Unsubscribe { sub_id: String },
+}
+
+impl PendingRequest {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Subscribe { .. } => "subscribe",
+            Self::Unsubscribe { .. } => "unsubscribe",
+        }
+    }
+
+    fn sub_id(&self) -> &str {
+        match self {
+            Self::Subscribe { sub_id } | Self::Unsubscribe { sub_id } => sub_id,
+        }
+    }
+}
+
+fn decode_notification_payload_for_stream(
+    kind: &Kind,
+    sub_id: &str,
+    payload: serde_json::Value,
+) -> Option<NotificationPayload> {
+    match deserialize_payload_for_kind::<String, serde_json::Error>(kind, payload) {
+        Ok(payload) => Some(payload),
+        Err(err) => {
+            tracing::warn!(
+                "Dropping unsupported websocket notification for subId {}: {}",
+                sub_id,
+                err
+            );
+            None
+        }
+    }
+}
+
+/// Classify a websocket failure, so the bus knows whether to retry it.
+pub(super) fn map_ws_error(err: WsError) -> PubsubError {
+    match err {
+        WsError::Transient(message) => PubsubError::InternalStr(message),
+        WsError::NotSupported(_) => PubsubError::NotSupported,
+        WsError::Terminal(message) => PubsubError::Terminal(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cdk_common::nut17::Kind;
+    use cdk_common::PaymentMethod;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn nut17_subscription_ids_use_uuid_v7() {
+        let id = Uuid::parse_str(&new_subscription_id()).expect("valid subscription UUID");
+
+        assert_eq!(id.get_version_num(), 7);
+    }
+
+    #[test]
+    fn unsupported_notification_does_not_block_the_next_notification() {
+        let unsupported = json!({
+            "Y": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "state": "FUTURE_STATE",
+            "witness": null
+        });
+        let supported = json!({
+            "Y": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "state": "UNSPENT",
+            "witness": null
+        });
+
+        assert!(
+            decode_notification_payload_for_stream(&Kind::ProofState, "sub-id", unsupported)
+                .is_none()
+        );
+        assert!(matches!(
+            decode_notification_payload_for_stream(&Kind::ProofState, "sub-id", supported),
+            Some(NotificationPayload::ProofState(_))
+        ));
+    }
+
+    fn proof_state_notification(sub_id: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "subscribe",
+            "params": {
+                "subId": sub_id,
+                "payload": {
+                    "Y": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+                    "state": "UNSPENT",
+                    "witness": null
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn subscribe_response(id: usize, sub_id: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "result": { "status": "OK", "subId": sub_id },
+            "id": id
+        })
+        .to_string()
+    }
+
+    fn with_version(frame: &str, version: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(frame).expect("a json frame");
+        value["jsonrpc"] = json!(version);
+        value.to_string()
+    }
+
+    fn error_frame(id: serde_json::Value) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32700, "message": "Parse error" },
+            "id": id
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn error_without_an_id_does_not_stop_the_stream() {
+        let sub_id_to_kind = HashMap::from([("sub-id".to_string(), Kind::ProofState)]);
+        let mut pending_requests = HashMap::from([(
+            1,
+            PendingRequest::Subscribe {
+                sub_id: "sub-id".to_string(),
+            },
+        )]);
+
+        assert!(matches!(
+            handle_server_message(
+                &error_frame(json!(null)),
+                &sub_id_to_kind,
+                &mut pending_requests
+            ),
+            ServerMessageAction::Ignore
+        ));
+        assert!(pending_requests.contains_key(&1));
+
+        match handle_server_message(
+            &proof_state_notification("sub-id"),
+            &sub_id_to_kind,
+            &mut pending_requests,
+        ) {
+            ServerMessageAction::Deliver(payload) => {
+                assert!(matches!(*payload, NotificationPayload::ProofState(_)));
+            }
+            _ => panic!("expected the notification to be delivered"),
+        }
+    }
+
+    #[test]
+    fn error_for_an_unknown_request_does_not_stop_the_stream() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::new();
+
+        assert!(matches!(
+            handle_server_message(
+                &error_frame(json!(42)),
+                &sub_id_to_kind,
+                &mut pending_requests
+            ),
+            ServerMessageAction::Ignore
+        ));
+    }
+
+    #[test]
+    fn error_for_a_pending_request_stops_the_stream() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::from([(
+            1,
+            PendingRequest::Subscribe {
+                sub_id: "sub-id".to_string(),
+            },
+        )]);
+
+        assert!(matches!(
+            handle_server_message(
+                &error_frame(json!(1)),
+                &sub_id_to_kind,
+                &mut pending_requests
+            ),
+            ServerMessageAction::Fail(PubsubError::InternalStr(_))
+        ));
+        assert!(pending_requests.is_empty());
+    }
+
+    #[test]
+    fn notification_for_an_unknown_sub_id_is_ignored() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::new();
+
+        assert!(matches!(
+            handle_server_message(
+                &proof_state_notification("sub-id"),
+                &sub_id_to_kind,
+                &mut pending_requests
+            ),
+            ServerMessageAction::Ignore
+        ));
+    }
+
+    #[test]
+    fn unsupported_jsonrpc_version_stops_the_stream() {
+        let sub_id_to_kind = HashMap::from([("sub-id".to_string(), Kind::ProofState)]);
+
+        for frame in [
+            proof_state_notification("sub-id"),
+            subscribe_response(1, "sub-id"),
+            error_frame(json!(1)),
+        ] {
+            let mut pending_requests = HashMap::from([(
+                1,
+                PendingRequest::Subscribe {
+                    sub_id: "sub-id".to_string(),
+                },
+            )]);
+
+            assert!(
+                matches!(
+                    handle_server_message(
+                        &with_version(&frame, "1.0"),
+                        &sub_id_to_kind,
+                        &mut pending_requests
+                    ),
+                    ServerMessageAction::Fail(PubsubError::InternalStr(_))
+                ),
+                "{frame} should end the stream at version 1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn unparsable_frame_is_ignored() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::new();
+
+        assert!(matches!(
+            handle_server_message("not json", &sub_id_to_kind, &mut pending_requests),
+            ServerMessageAction::Ignore
+        ));
+    }
+
+    #[test]
+    fn transient_websocket_failure_keeps_streaming_enabled() {
+        let error = map_ws_error(WsError::Transient("temporary disconnect".to_string()));
+
+        assert!(matches!(error, PubsubError::InternalStr(_)));
+    }
+
+    #[test]
+    fn unsupported_websocket_failure_disables_streaming() {
+        let error = map_ws_error(WsError::NotSupported("404".to_string()));
+
+        assert!(matches!(error, PubsubError::NotSupported));
+    }
+
+    #[test]
+    fn terminal_websocket_failure_disables_streaming() {
+        let error = map_ws_error(WsError::Terminal("attestation failed".to_string()));
+
+        assert!(matches!(error, PubsubError::Terminal(_)));
+    }
+
+    #[test]
+    fn decode_proof_state_notification() {
+        let payload = json!({
+            "Y": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "state": "UNSPENT",
+            "witness": null
+        });
+
+        let decoded =
+            deserialize_payload_for_kind::<String, serde_json::Error>(&Kind::ProofState, payload)
+                .unwrap();
+
+        assert!(matches!(decoded, NotificationPayload::ProofState(_)));
+    }
+
+    #[test]
+    fn decode_bolt11_notifications() {
+        let mint_payload = json!({
+            "quote": "mint-quote",
+            "request": "lnbc1...",
+            "method": "bolt11",
+            "state": "PAID",
+            "expiry": 1234,
+            "paid": true
+        });
+        let melt_payload = json!({
+            "quote": "melt-quote",
+            "amount": 21,
+            "fee_reserve": 1,
+            "method": "bolt11",
+            "state": "PAID",
+            "expiry": 1234,
+            "payment_proof": "abc"
+        });
+
+        let mint_decoded = deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Bolt11MintQuote,
+            mint_payload,
+        )
+        .unwrap();
+        let melt_decoded = deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Bolt11MeltQuote,
+            melt_payload,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            mint_decoded,
+            NotificationPayload::MintQuoteBolt11Response(_)
+        ));
+        assert!(matches!(
+            melt_decoded,
+            NotificationPayload::MeltQuoteBolt11Response(_)
+        ));
+    }
+
+    #[test]
+    fn decode_bolt12_notification() {
+        let mint_payload = json!({
+            "quote": "quote-id",
+            "request": "lni1...",
+            "amount": null,
+            "unit": "sat",
+            "method": "bolt12",
+            "expiry": 1234,
+            "pubkey": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "amount_paid": 0,
+            "amount_issued": 0
+        });
+        let melt_payload = json!({
+            "quote": "melt-quote",
+            "amount": 21,
+            "fee_reserve": 1,
+            "state": "PAID",
+            "expiry": 1234,
+            "request": "lni1...",
+            "unit": "sat"
+        });
+
+        let mint_decoded = deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Bolt12MintQuote,
+            mint_payload,
+        )
+        .unwrap();
+        let melt_decoded = deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Bolt12MeltQuote,
+            melt_payload,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            mint_decoded,
+            NotificationPayload::MintQuoteBolt12Response(_)
+        ));
+        match melt_decoded {
+            NotificationPayload::MeltQuoteBolt12Response(response) => {
+                assert_eq!(response.method, PaymentMethod::BOLT12);
+            }
+            _ => panic!("expected bolt12 melt response"),
+        }
+    }
+
+    #[test]
+    fn decode_onchain_mint_notification_uses_subscription_kind() {
+        let payload = json!({
+            "quote": "onchain-quote",
+            "request": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+            "unit": "sat",
+            "expiry": 1234,
+            "pubkey": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "amount_paid": 0,
+            "amount_issued": 0,
+            "state": "future-extension"
+        });
+
+        let decoded = deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::OnchainMintQuote,
+            payload,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            decoded,
+            NotificationPayload::MintQuoteOnchainResponse(_)
+        ));
+    }
+
+    #[test]
+    fn decode_custom_notifications() {
+        let mint_method = "foo".to_string();
+        let melt_method = "foo".to_string();
+        let mint_kind = Kind::Custom(format!("{}_mint_quote", mint_method));
+        let melt_kind = Kind::Custom(format!("{}_melt_quote", melt_method));
+        let mint_payload = json!({
+            "quote": "mint-custom",
+            "request": "custom-request",
+            "amount": 42,
+            "unit": "sat",
+            "amount_paid": 0,
+            "amount_issued": 0,
+            "expiry": 1234,
+            "pubkey": null,
+            "extra_field": "value"
+        });
+        let melt_payload = json!({
+            "quote": "melt-custom",
+            "amount": 42,
+            "fee_reserve": 1,
+            "state": "PAID",
+            "expiry": 1234,
+            "payment_proof": null,
+            "request": "custom-request",
+            "unit": "sat",
+            "extra_field": "value"
+        });
+
+        let mint_decoded =
+            deserialize_payload_for_kind::<String, serde_json::Error>(&mint_kind, mint_payload)
+                .unwrap();
+        let melt_decoded =
+            deserialize_payload_for_kind::<String, serde_json::Error>(&melt_kind, melt_payload)
+                .unwrap();
+
+        assert!(matches!(
+            mint_decoded,
+            NotificationPayload::CustomMintQuoteResponse(method, response)
+                if method == mint_method && response.method == "foo"
+        ));
+        assert!(matches!(
+            melt_decoded,
+            NotificationPayload::CustomMeltQuoteResponse(method, response)
+                if method == melt_method && response.method == "foo"
+        ));
+    }
+
+    #[test]
+    fn decode_unknown_custom_kind_errors() {
+        assert!(deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Custom("foo_status".to_string()),
+            json!({}),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn decode_wrong_kind_errors() {
+        let payload = json!({
+            "Y": "02194603ffa062682c4f10e2dfe8f53e17d5d0329db51c8d3935cc74a4c0e0d4cb",
+            "state": "UNSPENT",
+            "witness": null
+        });
+
+        assert!(deserialize_payload_for_kind::<String, serde_json::Error>(
+            &Kind::Bolt12MintQuote,
+            payload,
+        )
+        .is_err());
+    }
+}

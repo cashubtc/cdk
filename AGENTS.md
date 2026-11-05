@@ -331,6 +331,7 @@ as part of the pull request.
 | Security policy | `SECURITY.md` |
 | v0.15 migration guide | `docs/migrations/v0.15.md` |
 | Wallet architecture | `crates/cdk/src/wallet/README.md` |
+| Pub/sub architecture | `crates/cdk-common/src/pub_sub/README.md` |
 | Mint daemon example config | `crates/cdk-mintd/example.config.toml` |
 | LDK Node networking | `crates/cdk-ldk-node/NETWORK_GUIDE.md` |
 | TLS/certificate setup | `crates/cdk-mint-rpc/CERTIFICATES.md` |
