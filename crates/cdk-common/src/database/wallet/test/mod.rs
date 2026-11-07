@@ -260,6 +260,522 @@ where
         .unwrap();
 }
 
+/// Test that renaming a mint carries every table that references it
+pub async fn update_mint_url_renames_all_tables<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let old_url = test_mint_url();
+    let new_url = test_mint_url_2();
+    let keyset_id = test_keyset_id();
+
+    db.add_mint(old_url.clone(), None).await.unwrap();
+    db.add_mint_keysets(old_url.clone(), vec![test_keyset_info(keyset_id, &old_url)])
+        .await
+        .unwrap();
+
+    let proof_info = test_proof_info(keyset_id, 100, old_url.clone());
+    db.update_proofs(vec![proof_info.clone()], vec![])
+        .await
+        .unwrap();
+
+    let mint_quote = test_mint_quote(old_url.clone());
+    db.add_mint_quote(mint_quote.clone()).await.unwrap();
+
+    let mut melt_quote = test_melt_quote();
+    melt_quote.mint_url = Some(old_url.clone());
+    db.add_melt_quote(melt_quote.clone()).await.unwrap();
+
+    let transaction = test_transaction(old_url.clone(), TransactionDirection::Incoming);
+    let transaction_id = transaction.id();
+    db.add_transaction(transaction).await.unwrap();
+
+    let saga = test_wallet_saga(old_url.clone());
+    db.add_saga(saga.clone()).await.unwrap();
+
+    db.update_mint_url(old_url.clone(), new_url.clone())
+        .await
+        .unwrap();
+
+    assert!(db.get_mint(new_url.clone()).await.unwrap().is_some());
+    assert!(db.get_mint(old_url.clone()).await.unwrap().is_none());
+
+    let mints = db.get_mints().await.unwrap();
+    assert!(mints.contains_key(&new_url));
+    assert!(!mints.contains_key(&old_url));
+
+    assert!(db
+        .get_mint_keysets(new_url.clone())
+        .await
+        .unwrap()
+        .is_some_and(|keysets| !keysets.is_empty()));
+    assert!(db
+        .get_mint_keysets(old_url.clone())
+        .await
+        .unwrap()
+        .is_none());
+
+    let proofs = db
+        .get_proofs(Some(new_url.clone()), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert!(db
+        .get_proofs(Some(old_url.clone()), None, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(
+        db.get_balance(Some(new_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        100
+    );
+    assert_eq!(
+        db.get_balance(Some(old_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let stored_mint_quote = db.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored_mint_quote.mint_url, new_url);
+
+    let stored_melt_quote = db.get_melt_quote(&melt_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored_melt_quote.mint_url, Some(new_url.clone()));
+
+    assert!(!db
+        .list_transactions(Some(new_url.clone()), None, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .list_transactions(Some(old_url.clone()), None, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let stored_transaction = db.get_transaction(transaction_id).await.unwrap().unwrap();
+    assert_eq!(stored_transaction.mint_url, new_url);
+
+    let stored_saga = db.get_saga(&saga.id).await.unwrap().unwrap();
+    assert_eq!(stored_saga.mint_url, new_url);
+}
+
+/// Test that renaming onto an already stored URL merges the two mints into one
+pub async fn update_mint_url_merges_colliding_mint<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let old_url = test_mint_url();
+    let new_url = test_mint_url_2();
+    let keyset_id = test_keyset_id();
+
+    db.add_mint(old_url.clone(), None).await.unwrap();
+    db.add_mint(new_url.clone(), None).await.unwrap();
+
+    let before = db.get_mints().await.unwrap().len();
+
+    db.update_proofs(
+        vec![
+            test_proof_info(keyset_id, 100, old_url.clone()),
+            test_proof_info(keyset_id, 200, new_url.clone()),
+        ],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    db.update_mint_url(old_url.clone(), new_url.clone())
+        .await
+        .unwrap();
+
+    let mints = db.get_mints().await.unwrap();
+    assert!(mints.contains_key(&new_url));
+    assert!(!mints.contains_key(&old_url));
+    assert_eq!(mints.len(), before - 1);
+
+    let proofs = db
+        .get_proofs(Some(new_url.clone()), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(proofs.len(), 2);
+    assert!(db
+        .get_proofs(Some(old_url.clone()), None, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.get_balance(Some(new_url), None, None, None)
+            .await
+            .unwrap(),
+        300
+    );
+}
+
+/// Test that renaming a mint that was never stored changes nothing
+pub async fn update_mint_url_unknown_mint_is_noop<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    db.update_mint_url(test_mint_url(), test_mint_url_2())
+        .await
+        .unwrap();
+
+    assert!(db.get_mints().await.unwrap().is_empty());
+}
+
+/// Test that removing a mint hides it without discarding its recorded value
+pub async fn remove_mint_keeps_proofs<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+
+    db.add_mint(mint_url.clone(), None).await.unwrap();
+    db.update_proofs(
+        vec![test_proof_info(keyset_id, 100, mint_url.clone())],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    db.remove_mint(mint_url.clone()).await.unwrap();
+
+    assert!(db.get_mint(mint_url.clone()).await.unwrap().is_none());
+    assert!(!db.get_mints().await.unwrap().contains_key(&mint_url));
+
+    let proofs = db
+        .get_proofs(Some(mint_url.clone()), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(
+        db.get_balance(Some(mint_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        100
+    );
+
+    db.add_mint(mint_url.clone(), None).await.unwrap();
+    assert!(db.get_mint(mint_url.clone()).await.unwrap().is_some());
+    assert_eq!(
+        db.get_proofs(Some(mint_url), None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Test that a merge carries every mint-scoped table, not only the proofs
+pub async fn update_mint_url_merge_carries_every_table<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let old_url = test_mint_url();
+    let new_url = test_mint_url_2();
+
+    db.add_mint(old_url.clone(), None).await.unwrap();
+    db.add_mint(new_url.clone(), None).await.unwrap();
+
+    let before = db.get_mints().await.unwrap().len();
+
+    for (url, keyset_id, amount) in [
+        (old_url.clone(), test_keyset_id(), 100),
+        (new_url.clone(), test_keyset_id_2(), 200),
+    ] {
+        db.add_mint_keysets(url.clone(), vec![test_keyset_info(keyset_id, &url)])
+            .await
+            .unwrap();
+        db.update_proofs(
+            vec![test_proof_info(keyset_id, amount, url.clone())],
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut mint_quotes = Vec::new();
+    let mut melt_quotes = Vec::new();
+    let mut transactions = Vec::new();
+    let mut sagas = Vec::new();
+
+    for url in [old_url.clone(), new_url.clone()] {
+        let mint_quote = test_mint_quote(url.clone());
+        mint_quotes.push(mint_quote.id.clone());
+        db.add_mint_quote(mint_quote).await.unwrap();
+
+        let mut melt_quote = test_melt_quote();
+        melt_quote.mint_url = Some(url.clone());
+        melt_quotes.push(melt_quote.id.clone());
+        db.add_melt_quote(melt_quote).await.unwrap();
+
+        let transaction = test_transaction(url.clone(), TransactionDirection::Incoming);
+        transactions.push(transaction.id());
+        db.add_transaction(transaction).await.unwrap();
+
+        let saga = test_wallet_saga(url.clone());
+        sagas.push(saga.id);
+        db.add_saga(saga).await.unwrap();
+    }
+
+    db.update_mint_url(old_url.clone(), new_url.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(db.get_mints().await.unwrap().len(), before - 1);
+    assert_eq!(
+        db.get_mint_keysets(new_url.clone())
+            .await
+            .unwrap()
+            .map(|keysets| keysets.len()),
+        Some(2)
+    );
+    assert_eq!(
+        db.get_balance(Some(new_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        300
+    );
+    assert_eq!(
+        db.list_transactions(Some(new_url.clone()), None, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    for id in mint_quotes {
+        assert_eq!(
+            db.get_mint_quote(&id).await.unwrap().unwrap().mint_url,
+            new_url
+        );
+    }
+    for id in melt_quotes {
+        assert_eq!(
+            db.get_melt_quote(&id).await.unwrap().unwrap().mint_url,
+            Some(new_url.clone())
+        );
+    }
+    for id in transactions {
+        assert_eq!(
+            db.get_transaction(id).await.unwrap().unwrap().mint_url,
+            new_url
+        );
+    }
+    for id in sagas {
+        assert_eq!(db.get_saga(&id).await.unwrap().unwrap().mint_url, new_url);
+    }
+
+    assert!(db
+        .get_mint_keysets(old_url.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .list_transactions(Some(old_url), None, None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// Test that rows written for a URL the wallet never added stay readable
+pub async fn unregistered_mint_rows_stay_readable<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+
+    db.update_proofs(
+        vec![test_proof_info(keyset_id, 100, mint_url.clone())],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let transaction = test_transaction(mint_url.clone(), TransactionDirection::Incoming);
+    let transaction_id = transaction.id();
+    db.add_transaction(transaction).await.unwrap();
+
+    assert!(db.get_mints().await.unwrap().is_empty());
+    assert!(db.get_mint(mint_url.clone()).await.unwrap().is_none());
+
+    assert_eq!(
+        db.get_proofs(Some(mint_url.clone()), None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_balance(Some(mint_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        100
+    );
+    assert_eq!(
+        db.list_transactions(Some(mint_url.clone()), None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_transaction(transaction_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .mint_url,
+        mint_url
+    );
+
+    db.add_mint(mint_url.clone(), None).await.unwrap();
+
+    assert!(db.get_mints().await.unwrap().contains_key(&mint_url));
+    assert_eq!(
+        db.get_proofs(Some(mint_url), None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Test that removing a mint discards the metadata that a later add does not set
+pub async fn remove_mint_clears_metadata<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let pubkey = crate::nuts::PublicKey::from_hex(
+        "02836c831cfff541ba17fbca32dd0f6a54d06305893cbcb2af0d7143e66a609147",
+    )
+    .unwrap();
+    let mint_info = MintInfo {
+        pubkey: Some(pubkey),
+        name: Some("before removal".to_string()),
+        ..MintInfo::default()
+    };
+
+    db.add_mint(mint_url.clone(), Some(mint_info))
+        .await
+        .unwrap();
+    db.update_proofs(
+        vec![test_proof_info(test_keyset_id(), 100, mint_url.clone())],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    db.remove_mint(mint_url.clone()).await.unwrap();
+    db.add_mint(mint_url.clone(), None).await.unwrap();
+
+    let stored = db.get_mint(mint_url.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.pubkey, None);
+    assert_eq!(stored.name, None);
+    assert_eq!(
+        db.get_proofs(Some(mint_url), None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Test that a merge keeps the registration and the metadata of the row it removes
+pub async fn update_mint_url_merge_keeps_registration<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let old_url = test_mint_url();
+    let new_url = test_mint_url_2();
+    let pubkey = crate::nuts::PublicKey::from_hex(
+        "02836c831cfff541ba17fbca32dd0f6a54d06305893cbcb2af0d7143e66a609147",
+    )
+    .unwrap();
+    let mint_info = MintInfo {
+        name: Some("destination".to_string()),
+        pubkey: Some(pubkey),
+        ..MintInfo::default()
+    };
+
+    db.update_proofs(
+        vec![test_proof_info(test_keyset_id(), 100, old_url.clone())],
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.add_mint(new_url.clone(), Some(mint_info)).await.unwrap();
+
+    assert!(!db.get_mints().await.unwrap().contains_key(&old_url));
+
+    db.update_mint_url(old_url.clone(), new_url.clone())
+        .await
+        .unwrap();
+
+    let mints = db.get_mints().await.unwrap();
+    assert_eq!(mints.len(), 1);
+    assert!(mints.contains_key(&new_url));
+    assert_eq!(
+        db.get_balance(Some(new_url.clone()), None, None, None)
+            .await
+            .unwrap(),
+        100
+    );
+
+    let stored = db.get_mint(new_url).await.unwrap().unwrap();
+    assert_eq!(stored.name, Some("destination".to_string()));
+    assert_eq!(stored.pubkey, Some(pubkey));
+}
+
+/// Test that a merge of two described mints keeps every field of both descriptions
+pub async fn update_mint_url_merge_folds_mint_info<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let old_url = test_mint_url();
+    let new_url = test_mint_url_2();
+    let pubkey = crate::nuts::PublicKey::from_hex(
+        "02836c831cfff541ba17fbca32dd0f6a54d06305893cbcb2af0d7143e66a609147",
+    )
+    .unwrap();
+
+    db.add_mint(
+        old_url.clone(),
+        Some(MintInfo {
+            name: Some("source".to_string()),
+            description: Some("only the source knows this".to_string()),
+            ..MintInfo::default()
+        }),
+    )
+    .await
+    .unwrap();
+    db.add_mint(
+        new_url.clone(),
+        Some(MintInfo {
+            name: Some("destination".to_string()),
+            pubkey: Some(pubkey),
+            ..MintInfo::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    db.update_mint_url(old_url, new_url.clone()).await.unwrap();
+
+    let stored = db.get_mint(new_url).await.unwrap().unwrap();
+    assert_eq!(stored.name, Some("destination".to_string()));
+    assert_eq!(stored.pubkey, Some(pubkey));
+    assert_eq!(
+        stored.description,
+        Some("only the source knows this".to_string())
+    );
+}
+
 // =============================================================================
 // Keyset Management Tests
 // =============================================================================
@@ -2614,6 +3130,7 @@ where
 macro_rules! wallet_db_test {
     ($make_db_fn:ident) => {
         wallet_db_test!(
+            mod wallet_db_tests,
             $make_db_fn,
             add_and_get_mint,
             add_mint_without_info,
@@ -2683,8 +3200,11 @@ macro_rules! wallet_db_test {
         );
     };
     ($make_db_fn:ident, $($name:ident),+ $(,)?) => {
+        wallet_db_test!(mod wallet_db_tests, $make_db_fn, $($name),+);
+    };
+    (mod $mod_name:ident, $make_db_fn:ident, $($name:ident),+ $(,)?) => {
         /// Generated wallet database conformance tests
-        mod wallet_db_tests {
+        mod $mod_name {
             $(
                 #[tokio::test]
                 async fn $name() {

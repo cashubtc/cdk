@@ -33,6 +33,7 @@ thiserror.workspace = true
 [dev-dependencies]
 cdk-prometheus.workspace = true
 cdk-common = { workspace = true, features = ["test"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

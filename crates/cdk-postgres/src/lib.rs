@@ -469,7 +469,387 @@ mod test {
         assert_eq!(points, 0);
     }
 
+    /// Every wallet write resolves the mint row, so a write must not wait on a
+    /// row lock that another writer holds on it.
+    #[tokio::test]
+    async fn a_wallet_write_does_not_wait_on_the_mint_row() {
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::mint_url::MintUrl;
+        use cdk_common::wallet::{Transaction, TransactionDirection, TransactionStatus};
+        use cdk_common::{Amount, CurrencyUnit, SecretKey};
+
+        let test_id = format!("test_mint_row_lock_{}", uuid::Uuid::new_v4().simple());
+        let db = provide_wallet_db(test_id.clone()).await;
+        let mint_url: MintUrl = "https://mint.example".parse().expect("mint url");
+        db.add_mint(mint_url.clone(), None).await.expect("add mint");
+
+        let db_url = std::env::var("CDK_MINTD_DATABASE_URL")
+            .or_else(|_| std::env::var("PG_DB_URL"))
+            .unwrap_or(
+                "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
+                    .to_owned(),
+            );
+        let (client, connection) = tokio_postgres::connect(&db_url, NoTls)
+            .await
+            .expect("control connection");
+        tokio::spawn(connection);
+
+        client
+            .batch_execute(&format!(r#"SET search_path TO "{test_id}"; BEGIN"#))
+            .await
+            .expect("open the control transaction");
+        client
+            .query_one(
+                "SELECT mint_id FROM mint WHERE mint_url = $1 FOR NO KEY UPDATE",
+                &[&mint_url.to_string()],
+            )
+            .await
+            .expect("lock the mint row");
+
+        let transaction = Transaction {
+            mint_url,
+            direction: TransactionDirection::Incoming,
+            amount: Amount::from(1),
+            fee: Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: vec![SecretKey::generate().public_key()],
+            timestamp: 123,
+            memo: None,
+            metadata: Default::default(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: None,
+            status: TransactionStatus::Pending,
+        };
+
+        let write = tokio::time::timeout(
+            Duration::from_secs(5),
+            db.add_transaction(transaction.clone()),
+        )
+        .await;
+        client.batch_execute("COMMIT").await.expect("release");
+
+        write
+            .expect("the write must not wait on the locked mint row")
+            .expect("add transaction");
+        assert!(db
+            .get_transaction(transaction.id())
+            .await
+            .expect("get transaction")
+            .is_some());
+    }
+
     wallet_db_test!(provide_wallet_db);
+
+    wallet_db_test!(
+        mod wallet_mint_id_tests,
+        provide_wallet_db,
+        update_mint_url_renames_all_tables,
+        update_mint_url_merges_colliding_mint,
+        update_mint_url_unknown_mint_is_noop,
+        remove_mint_keeps_proofs,
+        update_mint_url_merge_carries_every_table,
+        update_mint_url_merge_keeps_registration,
+        update_mint_url_merge_folds_mint_info,
+        unregistered_mint_rows_stay_readable,
+        remove_mint_clears_metadata,
+    );
+
+    /// The mint_id migration is the first to need a populated legacy database:
+    /// rows whose mint_url had no `mint` row must survive it.
+    #[tokio::test]
+    async fn wallet_mint_id_migration_backfills_referenced_mints() {
+        use std::str::FromStr;
+
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::mint_url::MintUrl;
+        use cdk_common::nuts::MintQuoteState;
+        use cdk_common::wallet::{
+            OperationData, SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
+        };
+        use cdk_common::{Amount, CurrencyUnit};
+
+        const MINT_ID_MIGRATION: &str = "20261107000000_wallet_mint_id.sql";
+
+        let test_id = format!("test_wallet_mint_id_{}", uuid::Uuid::new_v4().simple());
+        let db_url = std::env::var("CDK_MINTD_DATABASE_URL")
+            .or_else(|_| std::env::var("PG_DB_URL"))
+            .unwrap_or(
+                "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
+                    .to_owned(),
+            );
+
+        let (client, connection) = tokio_postgres::connect(&db_url, NoTls)
+            .await
+            .expect("fixture connection");
+        tokio::spawn(connection);
+
+        let known = MintUrl::from_str("https://known.test").unwrap();
+        let orphan = MintUrl::from_str("https://orphan.test").unwrap();
+        let mint_quote_mint = MintUrl::from_str("https://mint-quote.test").unwrap();
+        let melt_quote_mint = MintUrl::from_str("https://melt-quote.test").unwrap();
+        let saga_mint = MintUrl::from_str("https://saga.test").unwrap();
+
+        let saga = WalletSaga::new(
+            uuid::Uuid::new_v4(),
+            WalletSagaState::Swap(SwapSagaState::ProofsReserved),
+            Amount::from(1000),
+            saga_mint,
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(1000),
+                output_amount: Amount::from(990),
+                counter_start: Some(0),
+                counter_end: Some(10),
+                blinded_messages: None,
+            }),
+        );
+
+        client
+            .batch_execute(&format!(
+                r#"CREATE SCHEMA "{test_id}";
+                   SET search_path TO "{test_id}";
+                   CREATE TABLE migrations (
+                       name TEXT PRIMARY KEY,
+                       applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                   );"#
+            ))
+            .await
+            .expect("fixture schema");
+
+        for (prefix, name, sql) in cdk_sql_common::wallet::migrations::MIGRATIONS {
+            if (!prefix.is_empty() && *prefix != "postgres") || *name == MINT_ID_MIGRATION {
+                continue;
+            }
+            client.batch_execute(sql).await.expect("legacy migration");
+            client
+                .execute("INSERT INTO migrations (name) VALUES ($1)", &[name])
+                .await
+                .expect("legacy migration record");
+        }
+
+        client
+            .batch_execute(
+                r#"
+                INSERT INTO mint (mint_url, name) VALUES ('https://known.test', 'Known');
+                INSERT INTO proof (y, mint_url, state, unit, amount, keyset_id, secret, c)
+                VALUES (
+                    decode('0203eaee4db749b0fc7c49870d082024b2c31d889f9bc3b32473d4f1dfa3625788', 'hex'),
+                    'https://known.test', 'UNSPENT', 'sat', 10, '00916bbf7ef91a36', 'secret-1',
+                    decode('0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41', 'hex')
+                );
+                INSERT INTO proof (y, mint_url, state, unit, amount, keyset_id, secret, c)
+                VALUES (
+                    decode('02095e3e443d98ca3dfabcebc2f9154f3656b889783f7edb8290cfb01f497e63cf', 'hex'),
+                    'https://orphan.test', 'UNSPENT', 'sat', 7, '00916bbf7ef91a36', 'secret-2',
+                    decode('02174667f98114abeb741f4964bdc88a3b86efde0afa38f791094c1e07e5df3beb', 'hex')
+                );
+                INSERT INTO transactions (id, mint_url, direction, amount, fee, unit, timestamp)
+                VALUES (decode('05', 'hex'), 'https://orphan.test', 'Incoming', 5, 0, 'sat', 1);
+                INSERT INTO transaction_ys (transaction_id, position, y)
+                VALUES (
+                    decode('05', 'hex'), 0,
+                    decode('02194603ffa36356f4a56b7df9371fc3192472351453ec7398b8da8117e7c3e104', 'hex')
+                );
+                INSERT INTO melt_quote (id, unit, amount, request, fee_reserve, expiry)
+                VALUES ('lq_no_mint', 'sat', 1, 'r', 0, 0);
+                INSERT INTO melt_quote (id, mint_url, unit, amount, request, fee_reserve, expiry)
+                VALUES ('lq_orphan', 'https://melt-quote.test', 'sat', 2, 'r', 0, 0);
+                INSERT INTO mint_quote (
+                    id, mint_url, unit, amount, request, state, expiry, amount_paid,
+                    amount_issued, updated_at
+                )
+                VALUES ('mq_known', 'https://known.test', 'sat', 100, 'r', 'PAID', 9, 100, 0, 7);
+                INSERT INTO mint_quote (
+                    id, mint_url, unit, amount, request, state, expiry, amount_paid,
+                    amount_issued, updated_at
+                )
+                VALUES (
+                    'mq_orphan', 'https://mint-quote.test', 'sat', 50, 'r', 'UNPAID', 9, 0, 0, 0
+                );"#,
+            )
+            .await
+            .expect("fixture rows");
+
+        client
+            .execute(
+                "INSERT INTO wallet_sagas (
+                     id, kind, state, amount, mint_url, unit, quote_id, created_at,
+                     updated_at, data, version
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                &[
+                    &saga.id.to_string(),
+                    &saga.kind.to_string(),
+                    &serde_json::to_string(&saga.state).unwrap(),
+                    &i64::try_from(u64::from(saga.amount)).unwrap(),
+                    &saga.mint_url.to_string(),
+                    &saga.unit.to_string(),
+                    &saga.quote_id,
+                    &i64::try_from(saga.created_at).unwrap(),
+                    &i64::try_from(saga.updated_at).unwrap(),
+                    &serde_json::to_string(&saga.data).unwrap(),
+                    &i32::try_from(saga.version).unwrap(),
+                ],
+            )
+            .await
+            .expect("fixture saga");
+
+        let db = WalletPgDatabase::new(format!("{db_url} schema={test_id}").as_str())
+            .await
+            .expect("database");
+
+        assert_eq!(
+            db.get_proofs(None, None, None, None).await.unwrap().len(),
+            2
+        );
+        assert_eq!(
+            db.get_proofs(Some(orphan.clone()), None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_transactions(Some(orphan.clone()), None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.get_balance(Some(orphan.clone()), None, None, None)
+                .await
+                .unwrap(),
+            7
+        );
+
+        let mints = db.get_mints().await.unwrap();
+        assert!(mints.contains_key(&known));
+        assert!(!mints.contains_key(&orphan));
+        assert!(db.get_mint(orphan.clone()).await.unwrap().is_none());
+
+        assert_eq!(
+            db.get_melt_quote("lq_no_mint")
+                .await
+                .unwrap()
+                .unwrap()
+                .mint_url,
+            None
+        );
+        assert_eq!(
+            db.get_melt_quote("lq_orphan")
+                .await
+                .unwrap()
+                .unwrap()
+                .mint_url,
+            Some(melt_quote_mint)
+        );
+
+        let mint_quote = db.get_mint_quote("mq_known").await.unwrap().unwrap();
+        assert_eq!(mint_quote.mint_url, known);
+        assert_eq!(mint_quote.state, MintQuoteState::Paid);
+        assert_eq!(mint_quote.amount, Some(Amount::from(100)));
+        assert_eq!(mint_quote.amount_paid, Amount::from(100));
+        assert_eq!(mint_quote.updated_at, 7);
+        assert_eq!(
+            db.get_mint_quote("mq_orphan")
+                .await
+                .unwrap()
+                .unwrap()
+                .mint_url,
+            mint_quote_mint
+        );
+
+        assert_eq!(db.get_saga(&saga.id).await.unwrap(), Some(saga.clone()));
+
+        // A mint added after the backfill proves the identity column kept
+        // allocating past the ids the migration wrote.
+        let fresh = MintUrl::from_str("https://fresh.test").unwrap();
+        db.add_mint(fresh.clone(), None).await.unwrap();
+        assert!(db.get_mint(fresh).await.unwrap().is_some());
+
+        let nullable: Vec<(String, String)> = client
+            .query(
+                "SELECT table_name, is_nullable FROM information_schema.columns
+                 WHERE table_schema = $1 AND column_name = 'mint_id' AND table_name <> 'mint'
+                 ORDER BY table_name",
+                &[&test_id],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            nullable,
+            vec![
+                ("keyset".to_owned(), "NO".to_owned()),
+                ("melt_quote".to_owned(), "YES".to_owned()),
+                ("mint_quote".to_owned(), "NO".to_owned()),
+                ("proof".to_owned(), "NO".to_owned()),
+                ("transactions".to_owned(), "NO".to_owned()),
+                ("wallet_sagas".to_owned(), "NO".to_owned()),
+            ]
+        );
+
+        let constraints: Vec<String> = client
+            .query(
+                "SELECT conname FROM pg_constraint
+                 WHERE conrelid = format('%I.mint', $1::text)::regclass
+                 ORDER BY conname",
+                &[&test_id],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            constraints,
+            vec!["mint_mint_url_key".to_owned(), "mint_pkey".to_owned()]
+        );
+
+        assert!(client
+            .query("SELECT mint_url FROM proof", &[])
+            .await
+            .is_err());
+
+        drop(db);
+
+        async fn migration_rows(client: &Client) -> i64 {
+            client
+                .query_one(
+                    "SELECT count(*) FROM migrations WHERE name = $1",
+                    &[&MINT_ID_MIGRATION],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        }
+        assert_eq!(migration_rows(&client).await, 1);
+
+        let db = WalletPgDatabase::new(format!("{db_url} schema={test_id}").as_str())
+            .await
+            .expect("database");
+        assert_eq!(migration_rows(&client).await, 1);
+        assert_eq!(
+            db.get_proofs(None, None, None, None).await.unwrap().len(),
+            2
+        );
+        assert_eq!(db.get_saga(&saga.id).await.unwrap(), Some(saga));
+        assert!(db.get_mint_quote("mq_orphan").await.unwrap().is_some());
+        assert!(db.get_melt_quote("lq_no_mint").await.unwrap().is_some());
+        assert_eq!(
+            db.list_transactions(Some(orphan), None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn large_wallet_balance_filter_uses_one_snapshot() {
@@ -482,14 +862,19 @@ mod test {
         writer
             .batch_execute(&format!(
                 "SET search_path TO {schema};
-                 INSERT INTO proof (y, mint_url, state, unit, amount, keyset_id, secret, c)
-                 VALUES ('\\x01', 'https://mint.example.com', 'UNSPENT', 'sat',
-                         100, '0000000000000001', 'kept', '\\x01'),
-                        ('\\x02', 'https://mint.example.com', 'UNSPENT', 'sat',
-                         200, '00ffffffffff0000', 'excluded', '\\x02');
+                 INSERT INTO mint (mint_url) VALUES ('https://mint.example.com');
+                 INSERT INTO proof (y, mint_id, state, unit, amount, keyset_id, secret, c)
+                 SELECT y, mint.mint_id, 'UNSPENT', 'sat', amount, keyset_id, secret, c
+                     FROM mint,
+                          (VALUES ('\\x01'::bytea, 100, '0000000000000001', 'kept',
+                                   '\\x01'::bytea),
+                                  ('\\x02'::bytea, 200, '00ffffffffff0000', 'excluded',
+                                   '\\x02'::bytea))
+                          AS rows (y, amount, keyset_id, secret, c)
+                     WHERE mint.mint_url = 'https://mint.example.com';
                  ALTER TABLE proof RENAME TO proof_rows;
                  CREATE VIEW proof AS
-                     SELECT mint_url, state, unit, amount,
+                     SELECT mint_id, state, unit, amount,
                             CASE WHEN keyset_id = '00ffffffffff0000'
                                  THEN keyset_id || (SELECT '' FROM pg_advisory_xact_lock(
                                      hashtextextended(current_schema(), 0)))

@@ -30,8 +30,10 @@ use crate::{
     column_as_nullable_string, column_as_number, column_as_string, unpack_into,
 };
 
+/// Wallet schema migrations, embedded at build time and public so a backend can
+/// test an upgrade from an older schema.
 #[rustfmt::skip]
-mod migrations {
+pub mod migrations {
     include!(concat!(env!("OUT_DIR"), "/migrations_wallet.rs"));
 }
 
@@ -151,7 +153,8 @@ where
         let mut where_clauses = Vec::new();
 
         if mint_url.is_some() {
-            where_clauses.push("mint_url = :mint_url");
+            where_clauses
+                .push("mint_id IN (SELECT mint.mint_id FROM mint WHERE mint.mint_url = :mint_url)");
         }
         if unit.is_some() {
             where_clauses.push("unit = :unit");
@@ -182,6 +185,137 @@ where
     }
 }
 
+/// Every table that keys its rows by `mint_id`.
+const MINT_SCOPED_TABLES: [&str; 6] = [
+    "keyset",
+    "proof",
+    "mint_quote",
+    "melt_quote",
+    "transactions",
+    "wallet_sagas",
+];
+
+/// Every column that holds a piece of the stored `MintInfo`.
+const MINT_INFO_COLUMNS: [&str; 12] = [
+    "name",
+    "pubkey",
+    "version",
+    "description",
+    "description_long",
+    "contact",
+    "nuts",
+    "icon_url",
+    "urls",
+    "motd",
+    "mint_time",
+    "tos_url",
+];
+
+/// Folds the `loser` mint row into `survivor`, carrying its registration and its
+/// stored `MintInfo` across.
+///
+/// The loser holds what the wallet last read from the destination URL, so its value
+/// wins per column and the survivor only fills the gaps. The children are repointed
+/// before the delete so the foreign keys hold, and the delete precedes any rename of
+/// the survivor so the unique URL holds.
+async fn merge_mint_rows<T>(conn: &T, survivor: i64, loser: i64) -> Result<(), Error>
+where
+    T: DatabaseExecutor,
+{
+    for table in MINT_SCOPED_TABLES {
+        query(&format!(
+            r#"
+            UPDATE {table}
+            SET mint_id = :survivor
+            WHERE mint_id = :loser
+            "#
+        ))?
+        .bind("survivor", survivor)
+        .bind("loser", loser)
+        .execute(conn)
+        .await?;
+    }
+
+    let folded_info = MINT_INFO_COLUMNS
+        .iter()
+        .map(|column| {
+            format!(
+                "{column} = COALESCE((SELECT {column} FROM mint WHERE mint_id = :loser), {column})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n            ");
+
+    query(&format!(
+        r#"
+        UPDATE mint
+        SET {folded_info},
+            registered = registered OR (SELECT registered FROM mint WHERE mint_id = :loser)
+        WHERE mint_id = :survivor
+        "#
+    ))?
+    .bind("survivor", survivor)
+    .bind("loser", loser)
+    .execute(conn)
+    .await?;
+
+    query(r#"DELETE FROM mint WHERE mint_id = :loser"#)?
+        .bind("loser", loser)
+        .execute(conn)
+        .await?;
+
+    Ok(())
+}
+
+/// Resolves the surrogate id of a stored mint, returning `None` when the URL is unknown.
+async fn resolve_mint_id<T>(conn: &T, mint_url: &MintUrl) -> Result<Option<i64>, Error>
+where
+    T: DatabaseExecutor,
+{
+    query(r#"SELECT mint_id FROM mint WHERE mint_url = :mint_url"#)?
+        .bind("mint_url", mint_url.to_string())
+        .pluck(conn)
+        .await?
+        .map(|id| Ok::<_, Error>(column_as_number!(id)))
+        .transpose()
+}
+
+/// Resolves the surrogate id of a mint, recording an unregistered row when the URL is new.
+///
+/// Every wallet write needs the id, so the read comes first: an upsert would take a
+/// row lock on the shared mint row and hold it until the transaction ends. `DO NOTHING`
+/// yields no row to `RETURNING`, so a writer that loses the race re-reads the row the
+/// winner committed.
+async fn get_or_create_mint_id<T>(conn: &T, mint_url: &MintUrl) -> Result<i64, Error>
+where
+    T: DatabaseExecutor,
+{
+    if let Some(mint_id) = resolve_mint_id(conn, mint_url).await? {
+        return Ok(mint_id);
+    }
+
+    let inserted = query(
+        r#"
+        INSERT INTO mint (mint_url)
+        VALUES (:mint_url)
+        ON CONFLICT(mint_url) DO NOTHING
+        RETURNING mint_id
+        "#,
+    )?
+    .bind("mint_url", mint_url.to_string())
+    .pluck(conn)
+    .await?
+    .map(|id| Ok::<_, Error>(column_as_number!(id)))
+    .transpose()?;
+
+    match inserted {
+        Some(mint_id) => Ok(mint_id),
+        None => resolve_mint_id(conn, mint_url)
+            .await?
+            .ok_or_else(|| Error::Internal("Mint upsert returned no id".to_owned())),
+    }
+}
+
 #[async_trait]
 impl<RM> WalletDatabase<database::Error> for SQLWalletDatabase<RM>
 where
@@ -198,22 +332,23 @@ where
         Ok(query(
             r#"
               SELECT
-                  id,
-                  unit,
-                  amount,
-                  request,
-                  fee_reserve,
-                  state,
-                  expiry,
-                  payment_proof,
-                  payment_method,
-                  estimated_blocks,
-                  fee_index,
-                  used_by_operation,
-                  version,
-                  mint_url
+                  mq.id,
+                  mq.unit,
+                  mq.amount,
+                  mq.request,
+                  mq.fee_reserve,
+                  mq.state,
+                  mq.expiry,
+                  mq.payment_proof,
+                  mq.payment_method,
+                  mq.estimated_blocks,
+                  mq.fee_index,
+                  mq.used_by_operation,
+                  mq.version,
+                  mint.mint_url
               FROM
-                  melt_quote
+                  melt_quote mq
+                  LEFT JOIN mint ON mint.mint_id = mq.mint_id
               "#,
         )?
         .fetch_all(&conn)
@@ -243,7 +378,7 @@ where
                 tos_url
             FROM
                 mint
-            WHERE mint_url = :mint_url
+            WHERE mint_url = :mint_url AND registered = TRUE
             "#,
         )?
         .bind("mint_url", mint_url.to_string())
@@ -274,6 +409,7 @@ where
                     mint_url
                 FROM
                     mint
+                WHERE registered = TRUE
                 "#,
         )?
         .fetch_all(&conn)
@@ -300,14 +436,15 @@ where
         let keysets = query(
             r#"
             SELECT
-                id,
-                unit,
-                active,
-                input_fee_ppk,
-                final_expiry
+                k.id,
+                k.unit,
+                k.active,
+                k.input_fee_ppk,
+                k.final_expiry
             FROM
-                keyset
-            WHERE mint_url = :mint_url
+                keyset k
+                JOIN mint ON mint.mint_id = k.mint_id
+            WHERE mint.mint_url = :mint_url
             "#,
         )?
         .bind("mint_url", mint_url.to_string())
@@ -355,25 +492,26 @@ where
         query(
             r#"
             SELECT
-                id,
-                mint_url,
-                amount,
-                unit,
-                request,
-                state,
-                expiry,
-                secret_key,
-                payment_method,
-                amount_issued,
-                amount_paid,
-                updated_at,
-                estimated_blocks,
-                used_by_operation,
-                version
+                mq.id,
+                mint.mint_url,
+                mq.amount,
+                mq.unit,
+                mq.request,
+                mq.state,
+                mq.expiry,
+                mq.secret_key,
+                mq.payment_method,
+                mq.amount_issued,
+                mq.amount_paid,
+                mq.updated_at,
+                mq.estimated_blocks,
+                mq.used_by_operation,
+                mq.version
             FROM
-                mint_quote
+                mint_quote mq
+                JOIN mint ON mint.mint_id = mq.mint_id
             WHERE
-                id = :id
+                mq.id = :id
             "#,
         )?
         .bind("id", quote_id.to_string())
@@ -389,23 +527,24 @@ where
         Ok(query(
             r#"
             SELECT
-                id,
-                mint_url,
-                amount,
-                unit,
-                request,
-                state,
-                expiry,
-                secret_key,
-                payment_method,
-                amount_issued,
-                amount_paid,
-                updated_at,
-                estimated_blocks,
-                used_by_operation,
-                version
+                mq.id,
+                mint.mint_url,
+                mq.amount,
+                mq.unit,
+                mq.request,
+                mq.state,
+                mq.expiry,
+                mq.secret_key,
+                mq.payment_method,
+                mq.amount_issued,
+                mq.amount_paid,
+                mq.updated_at,
+                mq.estimated_blocks,
+                mq.used_by_operation,
+                mq.version
             FROM
-                mint_quote
+                mint_quote mq
+                JOIN mint ON mint.mint_id = mq.mint_id
             "#,
         )?
         .fetch_all(&conn)
@@ -421,29 +560,30 @@ where
         Ok(query(
             r#"
             SELECT
-                id,
-                mint_url,
-                amount,
-                unit,
-                request,
-                state,
-                expiry,
-                secret_key,
-                payment_method,
-                amount_issued,
-                amount_paid,
-                updated_at,
-                estimated_blocks,
-                used_by_operation,
-                version
+                mq.id,
+                mint.mint_url,
+                mq.amount,
+                mq.unit,
+                mq.request,
+                mq.state,
+                mq.expiry,
+                mq.secret_key,
+                mq.payment_method,
+                mq.amount_issued,
+                mq.amount_paid,
+                mq.updated_at,
+                mq.estimated_blocks,
+                mq.used_by_operation,
+                mq.version
             FROM
-                mint_quote
+                mint_quote mq
+                JOIN mint ON mint.mint_id = mq.mint_id
             WHERE
-                amount_issued = 0
+                mq.amount_issued = 0
                 OR
-                amount_paid > amount_issued
+                mq.amount_paid > mq.amount_issued
                 OR
-                payment_method <> 'bolt11'
+                mq.payment_method <> 'bolt11'
             "#,
         )?
         .fetch_all(&conn)
@@ -462,24 +602,25 @@ where
         query(
             r#"
             SELECT
-                id,
-                unit,
-                amount,
-                request,
-                fee_reserve,
-                state,
-                expiry,
-                payment_proof,
-                payment_method,
-                estimated_blocks,
-                fee_index,
-                used_by_operation,
-                version,
-                mint_url
+                mq.id,
+                mq.unit,
+                mq.amount,
+                mq.request,
+                mq.fee_reserve,
+                mq.state,
+                mq.expiry,
+                mq.payment_proof,
+                mq.payment_method,
+                mq.estimated_blocks,
+                mq.fee_index,
+                mq.used_by_operation,
+                mq.version,
+                mint.mint_url
             FROM
-                melt_quote
+                melt_quote mq
+                LEFT JOIN mint ON mint.mint_id = mq.mint_id
             WHERE
-                id=:id
+                mq.id=:id
             "#,
         )?
         .bind("id", quote_id.to_owned())
@@ -526,35 +667,36 @@ where
         let conn = self.pool.acquire().await?;
 
         let mut query_str = "SELECT \
-                amount, \
-                unit, \
-                keyset_id, \
-                secret, \
-                c, \
-                witness, \
-                dleq_e, \
-                dleq_s, \
-                dleq_r, \
-                y, \
-                mint_url, \
-                state, \
-                spending_condition, \
-                used_by_operation, \
-                created_by_operation, \
-                derivation_index, \
-                p2pk_e \
-             FROM proof"
+                p.amount, \
+                p.unit, \
+                p.keyset_id, \
+                p.secret, \
+                p.c, \
+                p.witness, \
+                p.dleq_e, \
+                p.dleq_s, \
+                p.dleq_r, \
+                p.y, \
+                mint.mint_url, \
+                p.state, \
+                p.spending_condition, \
+                p.used_by_operation, \
+                p.created_by_operation, \
+                p.derivation_index, \
+                p.p2pk_e \
+             FROM proof p \
+                JOIN mint ON mint.mint_id = p.mint_id"
             .to_owned();
 
         let mut where_clauses: Vec<&'static str> = Vec::with_capacity(4);
         if mint_url.is_some() {
-            where_clauses.push("mint_url = :mint_url");
+            where_clauses.push("mint.mint_url = :mint_url");
         }
         if unit.is_some() {
-            where_clauses.push("unit = :unit");
+            where_clauses.push("p.unit = :unit");
         }
         if state.is_some() {
-            where_clauses.push("state IN (:states)");
+            where_clauses.push("p.state IN (:states)");
         }
         // Only push down non-empty spending_conditions (`IS NOT NULL`).
         // Leave `Some(vec![])` to `matches_conditions` so rows whose stored
@@ -563,7 +705,7 @@ where
             .as_ref()
             .is_some_and(|sc| !sc.is_empty())
         {
-            where_clauses.push("spending_condition IS NOT NULL");
+            where_clauses.push("p.spending_condition IS NOT NULL");
         }
 
         if !where_clauses.is_empty() {
@@ -606,25 +748,26 @@ where
         Ok(query(
             r#"
             SELECT
-                amount,
-                unit,
-                keyset_id,
-                secret,
-                c,
-                witness,
-                dleq_e,
-                dleq_s,
-                dleq_r,
-                y,
-                mint_url,
-                state,
-                spending_condition,
-                used_by_operation,
-                created_by_operation,
-                derivation_index,
-                p2pk_e
-            FROM proof
-            WHERE y IN (:ys)
+                p.amount,
+                p.unit,
+                p.keyset_id,
+                p.secret,
+                p.c,
+                p.witness,
+                p.dleq_e,
+                p.dleq_s,
+                p.dleq_r,
+                p.y,
+                mint.mint_url,
+                p.state,
+                p.spending_condition,
+                p.used_by_operation,
+                p.created_by_operation,
+                p.derivation_index,
+                p.p2pk_e
+            FROM proof p
+                JOIN mint ON mint.mint_id = p.mint_id
+            WHERE p.y IN (:ys)
         "#,
         )?
         .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
@@ -720,27 +863,28 @@ where
         let rows = query(
             r#"
             SELECT
-                mint_url,
-                direction,
-                unit,
-                amount,
-                fee,
-                timestamp,
-                memo,
-                metadata,
-                quote_id,
-                payment_request,
-                payment_proof,
-                payment_method,
-                saga_id,
-                status,
-                transactions.id,
+                mint.mint_url,
+                t.direction,
+                t.unit,
+                t.amount,
+                t.fee,
+                t.timestamp,
+                t.memo,
+                t.metadata,
+                t.quote_id,
+                t.payment_request,
+                t.payment_proof,
+                t.payment_method,
+                t.saga_id,
+                t.status,
+                t.id,
                 transaction_ys.y
             FROM
-                transactions
-            LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id
+                transactions t
+                JOIN mint ON mint.mint_id = t.mint_id
+                LEFT JOIN transaction_ys ON transaction_ys.transaction_id = t.id
             WHERE
-                transactions.id = :id
+                t.id = :id
             ORDER BY transaction_ys.position
             "#,
         )?
@@ -760,41 +904,42 @@ where
         let conn = self.pool.acquire().await?;
 
         let mut query_str = "SELECT \
-                mint_url, \
-                direction, \
-                unit, \
-                amount, \
-                fee, \
-                timestamp, \
-                memo, \
-                metadata, \
-                quote_id, \
-                payment_request, \
-                payment_proof, \
-                payment_method, \
-                saga_id, \
-                status, \
-                transactions.id, \
+                mint.mint_url, \
+                t.direction, \
+                t.unit, \
+                t.amount, \
+                t.fee, \
+                t.timestamp, \
+                t.memo, \
+                t.metadata, \
+                t.quote_id, \
+                t.payment_request, \
+                t.payment_proof, \
+                t.payment_method, \
+                t.saga_id, \
+                t.status, \
+                t.id, \
                 transaction_ys.y \
-             FROM transactions \
-             LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id"
+             FROM transactions t \
+                JOIN mint ON mint.mint_id = t.mint_id \
+                LEFT JOIN transaction_ys ON transaction_ys.transaction_id = t.id"
             .to_owned();
 
         let mut where_clauses: Vec<&'static str> = Vec::with_capacity(3);
         if mint_url.is_some() {
-            where_clauses.push("transactions.mint_url = :mint_url");
+            where_clauses.push("mint.mint_url = :mint_url");
         }
         if direction.is_some() {
-            where_clauses.push("transactions.direction = :direction");
+            where_clauses.push("t.direction = :direction");
         }
         if unit.is_some() {
-            where_clauses.push("transactions.unit = :unit");
+            where_clauses.push("t.unit = :unit");
         }
         if !where_clauses.is_empty() {
             query_str.push_str(" WHERE ");
             query_str.push_str(&where_clauses.join(" AND "));
         }
-        query_str.push_str(" ORDER BY transactions.id, transaction_ys.position");
+        query_str.push_str(" ORDER BY t.id, transaction_ys.position");
 
         let mut q = query(&query_str)?;
         if let Some(ref url) = mint_url {
@@ -854,11 +999,21 @@ where
             }
         };
 
+        // `proof.mint_id` is a foreign key, so a mint the wallet never registered
+        // still needs its row before the batch can reference it.
+        let mut mint_ids: HashMap<MintUrl, i64> = HashMap::new();
+        for proof in &deduped_added {
+            if !mint_ids.contains_key(&proof.mint_url) {
+                let mint_id = get_or_create_mint_id(&tx, &proof.mint_url).await?;
+                mint_ids.insert(proof.mint_url.clone(), mint_id);
+            }
+        }
+
         for chunk in deduped_added.chunks(INSERT_BATCH_SIZE) {
             let mut sql = String::with_capacity(640 + chunk.len() * 72);
             sql.push_str(
                 "INSERT INTO proof \
-                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
+                 (y, mint_id, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
                  VALUES ",
             );
             let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 17);
@@ -892,7 +1047,11 @@ where
                 p += 17;
 
                 values.push(Value::from(proof.y.to_bytes().to_vec()));
-                values.push(Value::from(proof.mint_url.to_string()));
+                values.push(Value::from(
+                    *mint_ids
+                        .get(&proof.mint_url)
+                        .ok_or_else(|| Error::Internal("Missing mint id".to_owned()))?,
+                ));
                 values.push(Value::from(proof.state.to_string()));
                 values.push(Value::from(
                     proof
@@ -947,7 +1106,7 @@ where
 
             sql.push_str(
                 " ON CONFLICT(y) DO UPDATE SET \
-                    mint_url = excluded.mint_url, \
+                    mint_id = excluded.mint_id, \
                     state = excluded.state, \
                     spending_condition = excluded.spending_condition, \
                     unit = excluded.unit, \
@@ -1011,23 +1170,23 @@ where
         )
     )]
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), database::Error> {
-        let mint_url = transaction.mint_url.to_string();
+        let tx = self.pool.begin_transaction().await?;
+        let mint_id = get_or_create_mint_id(&tx, &transaction.mint_url).await?;
         let direction = transaction.direction.to_string();
         let unit = transaction.unit.to_string();
         let amount = i64::try_from(u64::from(transaction.amount))?;
         let fee = i64::try_from(u64::from(transaction.fee))?;
-        let tx = self.pool.begin_transaction().await?;
 
         let id = transaction.id();
 
         query(
                r#"
    INSERT INTO transactions
-   (id, mint_url, direction, unit, amount, fee, timestamp, memo, metadata, quote_id, payment_request, payment_proof, payment_method, saga_id, status)
+   (id, mint_id, direction, unit, amount, fee, timestamp, memo, metadata, quote_id, payment_request, payment_proof, payment_method, saga_id, status)
    VALUES
-   (:id, :mint_url, :direction, :unit, :amount, :fee, :timestamp, :memo, :metadata, :quote_id, :payment_request, :payment_proof, :payment_method, :saga_id, :status)
+   (:id, :mint_id, :direction, :unit, :amount, :fee, :timestamp, :memo, :metadata, :quote_id, :payment_request, :payment_proof, :payment_method, :saga_id, :status)
    ON CONFLICT(id) DO UPDATE SET
-       mint_url = excluded.mint_url,
+       mint_id = excluded.mint_id,
        direction = excluded.direction,
        unit = excluded.unit,
        amount = excluded.amount,
@@ -1045,7 +1204,7 @@ where
            "#,
            )?
            .bind("id", id.as_slice().to_vec())
-           .bind("mint_url", mint_url)
+           .bind("mint_id", mint_id)
            .bind("direction", direction)
            .bind("unit", unit)
            .bind("amount", amount)
@@ -1094,6 +1253,7 @@ where
             Statement::from_positional(sql, values).execute(&tx).await?;
         }
         tx.commit().await?;
+
         Ok(())
     }
 
@@ -1104,21 +1264,28 @@ where
         new_mint_url: MintUrl,
     ) -> Result<(), database::Error> {
         let tx = self.pool.begin_transaction().await?;
-        let tables = ["mint_quote", "proof"];
 
-        for table in &tables {
-            query(&format!(
-                r#"
-                UPDATE {table}
-                SET mint_url = :new_mint_url
-                WHERE mint_url = :old_mint_url
-            "#
-            ))?
-            .bind("new_mint_url", new_mint_url.to_string())
-            .bind("old_mint_url", old_mint_url.to_string())
-            .execute(&tx)
-            .await?;
+        let Some(old_mint_id) = resolve_mint_id(&tx, &old_mint_url).await? else {
+            return Ok(());
+        };
+
+        match resolve_mint_id(&tx, &new_mint_url).await? {
+            Some(id) if id == old_mint_id => return Ok(()),
+            Some(loser_mint_id) => merge_mint_rows(&tx, old_mint_id, loser_mint_id).await?,
+            None => {}
         }
+
+        query(
+            r#"
+            UPDATE mint
+            SET mint_url = :new_mint_url
+            WHERE mint_id = :old_mint_id
+            "#,
+        )?
+        .bind("new_mint_url", new_mint_url.to_string())
+        .bind("old_mint_id", old_mint_id)
+        .execute(&tx)
+        .await?;
 
         tx.commit().await?;
 
@@ -1328,14 +1495,15 @@ where
    INSERT INTO mint
    (
        mint_url, name, pubkey, version, description, description_long,
-       contact, nuts, icon_url, urls, motd, mint_time, tos_url
+       contact, nuts, icon_url, urls, motd, mint_time, tos_url, registered
    )
    VALUES
    (
        :mint_url, :name, :pubkey, :version, :description, :description_long,
-       :contact, :nuts, :icon_url, :urls, :motd, :mint_time, :tos_url
+       :contact, :nuts, :icon_url, :urls, :motd, :mint_time, :tos_url, TRUE
    )
    ON CONFLICT(mint_url) DO UPDATE SET
+       registered = TRUE,
        name = excluded.name,
        pubkey = excluded.pubkey,
        version = excluded.version,
@@ -1374,10 +1542,19 @@ where
     async fn remove_mint(&self, mint_url: MintUrl) -> Result<(), database::Error> {
         let conn = self.pool.acquire().await?;
 
-        query(r#"DELETE FROM mint WHERE mint_url=:mint_url"#)?
-            .bind("mint_url", mint_url.to_string())
-            .execute(&conn)
-            .await?;
+        query(
+            r#"
+            UPDATE mint
+            SET registered = FALSE, name = NULL, pubkey = NULL, version = NULL,
+                description = NULL, description_long = NULL, contact = NULL,
+                nuts = NULL, icon_url = NULL, urls = NULL, motd = NULL,
+                mint_time = NULL, tos_url = NULL
+            WHERE mint_url = :mint_url
+            "#,
+        )?
+        .bind("mint_url", mint_url.to_string())
+        .execute(&conn)
+        .await?;
 
         Ok(())
     }
@@ -1389,14 +1566,15 @@ where
         keysets: Vec<KeySetInfo>,
     ) -> Result<(), database::Error> {
         let tx = self.pool.begin_transaction().await?;
+        let mint_id = get_or_create_mint_id(&tx, &mint_url).await?;
 
         for keyset in keysets {
             query(
                 r#"
         INSERT INTO keyset
-        (mint_url, id, unit, active, input_fee_ppk, final_expiry, keyset_u32)
+        (mint_id, id, unit, active, input_fee_ppk, final_expiry, keyset_u32)
         VALUES
-        (:mint_url, :id, :unit, :active, :input_fee_ppk, :final_expiry, :keyset_u32)
+        (:mint_id, :id, :unit, :active, :input_fee_ppk, :final_expiry, :keyset_u32)
         ON CONFLICT(id) DO UPDATE SET
             unit = excluded.unit,
             active = excluded.active,
@@ -1404,7 +1582,7 @@ where
             final_expiry = excluded.final_expiry
         "#,
             )?
-            .bind("mint_url", mint_url.to_string())
+            .bind("mint_id", mint_id)
             .bind("id", keyset.id.to_string())
             .bind("unit", keyset.unit.to_string())
             .bind("active", keyset.active)
@@ -1425,7 +1603,8 @@ where
 
     #[instrument(skip_all)]
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), database::Error> {
-        let conn = self.pool.acquire().await?;
+        let tx = self.pool.begin_transaction().await?;
+        let mint_id = get_or_create_mint_id(&tx, &quote.mint_url).await?;
 
         let expected_version = quote.version;
         let new_version = expected_version.wrapping_add(1);
@@ -1433,11 +1612,11 @@ where
         let rows_affected = query(
                 r#"
     INSERT INTO mint_quote
-    (id, mint_url, amount, unit, request, state, expiry, secret_key, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
+    (id, mint_id, amount, unit, request, state, expiry, secret_key, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
     VALUES
-    (:id, :mint_url, :amount, :unit, :request, :state, :expiry, :secret_key, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
+    (:id, :mint_id, :amount, :unit, :request, :state, :expiry, :secret_key, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
     ON CONFLICT(id) DO UPDATE SET
-        mint_url = excluded.mint_url,
+        mint_id = excluded.mint_id,
         amount = excluded.amount,
         unit = excluded.unit,
         request = excluded.request,
@@ -1456,7 +1635,7 @@ where
             "#,
             )?
             .bind("id", quote.id.to_string())
-            .bind("mint_url", quote.mint_url.to_string())
+            .bind("mint_id", mint_id)
             .bind("amount", quote.amount.map(|a| i64::try_from(a.to_u64())).transpose()?)
             .bind("unit", quote.unit.to_string())
             .bind("request", quote.request)
@@ -1475,11 +1654,13 @@ where
             .bind("new_version", i64::from(new_version))
             .bind("expected_version", i64::from(expected_version))
             .bind("used_by_operation", quote.used_by_operation)
-            .execute(&conn).await?;
+            .execute(&tx).await?;
 
         if rows_affected == 0 {
             return Err(database::Error::ConcurrentUpdate);
         }
+
+        tx.commit().await?;
 
         Ok(())
     }
@@ -1498,7 +1679,11 @@ where
 
     #[instrument(skip_all)]
     async fn add_melt_quote(&self, quote: wallet::MeltQuote) -> Result<(), database::Error> {
-        let conn = self.pool.acquire().await?;
+        let tx = self.pool.begin_transaction().await?;
+        let mint_id = match quote.mint_url.as_ref() {
+            Some(mint_url) => Some(get_or_create_mint_id(&tx, mint_url).await?),
+            None => None,
+        };
 
         let expected_version = quote.version;
         let new_version = expected_version.wrapping_add(1);
@@ -1506,9 +1691,9 @@ where
         let rows_affected = query(
             r#"
  INSERT INTO melt_quote
- (id, unit, amount, request, fee_reserve, state, expiry, payment_proof, payment_method, estimated_blocks, fee_index, version, mint_url, used_by_operation)
+ (id, unit, amount, request, fee_reserve, state, expiry, payment_proof, payment_method, estimated_blocks, fee_index, version, mint_id, used_by_operation)
  VALUES
- (:id, :unit, :amount, :request, :fee_reserve, :state, :expiry, :payment_proof, :payment_method, :estimated_blocks, :fee_index, :version, :mint_url, :used_by_operation)
+ (:id, :unit, :amount, :request, :fee_reserve, :state, :expiry, :payment_proof, :payment_method, :estimated_blocks, :fee_index, :version, :mint_id, :used_by_operation)
  ON CONFLICT(id) DO UPDATE SET
      unit = excluded.unit,
      amount = excluded.amount,
@@ -1521,7 +1706,7 @@ where
      estimated_blocks = excluded.estimated_blocks,
      fee_index = excluded.fee_index,
      version = :new_version,
-     mint_url = excluded.mint_url,
+     mint_id = excluded.mint_id,
      used_by_operation = excluded.used_by_operation
  WHERE melt_quote.version = :expected_version
  ;
@@ -1541,14 +1726,16 @@ where
         .bind("version", i64::from(quote.version))
         .bind("new_version", i64::from(new_version))
         .bind("expected_version", i64::from(expected_version))
-        .bind("mint_url", quote.mint_url.map(|m| m.to_string()))
+        .bind("mint_id", mint_id)
         .bind("used_by_operation", quote.used_by_operation)
-        .execute(&conn)
+        .execute(&tx)
         .await?;
 
         if rows_affected == 0 {
             return Err(database::Error::ConcurrentUpdate);
         }
+
+        tx.commit().await?;
 
         Ok(())
     }
@@ -1627,8 +1814,6 @@ where
 
     #[instrument(skip(self))]
     async fn add_saga(&self, saga: wallet::WalletSaga) -> Result<(), database::Error> {
-        let conn = self.pool.acquire().await?;
-
         let state_json = serde_json::to_string(&saga.state).map_err(|e| {
             Error::Database(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1643,27 +1828,32 @@ where
             )))
         })?;
 
+        let tx = self.pool.begin_transaction().await?;
+        let mint_id = get_or_create_mint_id(&tx, &saga.mint_url).await?;
+
         query(
             r#"
             INSERT INTO wallet_sagas
-            (id, kind, state, amount, mint_url, unit, quote_id, created_at, updated_at, data, version)
+            (id, kind, state, amount, mint_id, unit, quote_id, created_at, updated_at, data, version)
             VALUES
-            (:id, :kind, :state, :amount, :mint_url, :unit, :quote_id, :created_at, :updated_at, :data, :version)
+            (:id, :kind, :state, :amount, :mint_id, :unit, :quote_id, :created_at, :updated_at, :data, :version)
             "#,
         )?
         .bind("id", saga.id.to_string())
         .bind("kind", saga.kind.to_string())
         .bind("state", state_json)
         .bind("amount", i64::try_from(u64::from(saga.amount))?)
-        .bind("mint_url", saga.mint_url.to_string())
+        .bind("mint_id", mint_id)
         .bind("unit", saga.unit.to_string())
         .bind("quote_id", saga.quote_id)
         .bind("created_at", i64::try_from(saga.created_at)?)
         .bind("updated_at", i64::try_from(saga.updated_at)?)
         .bind("data", data_json)
         .bind("version", i64::from(saga.version))
-        .execute(&conn)
+        .execute(&tx)
         .await?;
+
+        tx.commit().await?;
 
         Ok(())
     }
@@ -1677,9 +1867,10 @@ where
 
         let rows = query(
             r#"
-            SELECT id, kind, state, amount, mint_url, unit, quote_id, created_at, updated_at, data, version
-            FROM wallet_sagas
-            WHERE id = :id
+            SELECT s.id, s.kind, s.state, s.amount, mint.mint_url, s.unit, s.quote_id, s.created_at, s.updated_at, s.data, s.version
+            FROM wallet_sagas s
+                JOIN mint ON mint.mint_id = s.mint_id
+            WHERE s.id = :id
             "#,
         )?
         .bind("id", id.to_string())
@@ -1694,8 +1885,6 @@ where
 
     #[instrument(skip(self))]
     async fn update_saga(&self, saga: wallet::WalletSaga) -> Result<bool, database::Error> {
-        let conn = self.pool.acquire().await?;
-
         let state_json = serde_json::to_string(&saga.state).map_err(|e| {
             Error::Database(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1715,10 +1904,13 @@ where
         // for (saga.version - 1) in the WHERE clause.
         let expected_version = saga.version.saturating_sub(1);
 
+        let tx = self.pool.begin_transaction().await?;
+        let mint_id = get_or_create_mint_id(&tx, &saga.mint_url).await?;
+
         let rows_affected = query(
             r#"
             UPDATE wallet_sagas
-            SET kind = :kind, state = :state, amount = :amount, mint_url = :mint_url,
+            SET kind = :kind, state = :state, amount = :amount, mint_id = :mint_id,
                 unit = :unit, quote_id = :quote_id, updated_at = :updated_at, data = :data,
                 version = :new_version
             WHERE id = :id AND version = :expected_version
@@ -1728,18 +1920,23 @@ where
         .bind("kind", saga.kind.to_string())
         .bind("state", state_json)
         .bind("amount", i64::try_from(u64::from(saga.amount))?)
-        .bind("mint_url", saga.mint_url.to_string())
+        .bind("mint_id", mint_id)
         .bind("unit", saga.unit.to_string())
         .bind("quote_id", saga.quote_id)
         .bind("updated_at", i64::try_from(saga.updated_at)?)
         .bind("data", data_json)
         .bind("new_version", i64::from(saga.version))
         .bind("expected_version", i64::from(expected_version))
-        .execute(&conn)
+        .execute(&tx)
         .await?;
 
-        // Return true if the update succeeded (version matched), false if version mismatch
-        Ok(rows_affected > 0)
+        if rows_affected == 0 {
+            return Ok(false);
+        }
+
+        tx.commit().await?;
+
+        Ok(true)
     }
 
     #[instrument(skip(self))]
@@ -1760,9 +1957,10 @@ where
 
         let rows = query(
             r#"
-            SELECT id, kind, state, amount, mint_url, unit, quote_id, created_at, updated_at, data, version
-            FROM wallet_sagas
-            ORDER BY created_at ASC
+            SELECT s.id, s.kind, s.state, s.amount, mint.mint_url, s.unit, s.quote_id, s.created_at, s.updated_at, s.data, s.version
+            FROM wallet_sagas s
+                JOIN mint ON mint.mint_id = s.mint_id
+            ORDER BY s.created_at ASC
             "#,
         )?
         .fetch_all(&conn)
@@ -1837,25 +2035,26 @@ where
         let rows = query(
             r#"
             SELECT
-                amount,
-                unit,
-                keyset_id,
-                secret,
-                c,
-                witness,
-                dleq_e,
-                dleq_s,
-                dleq_r,
-                y,
-                mint_url,
-                state,
-                spending_condition,
-                used_by_operation,
-                created_by_operation,
-                derivation_index,
-                p2pk_e
-            FROM proof
-            WHERE used_by_operation = :operation_id
+                p.amount,
+                p.unit,
+                p.keyset_id,
+                p.secret,
+                p.c,
+                p.witness,
+                p.dleq_e,
+                p.dleq_s,
+                p.dleq_r,
+                p.y,
+                mint.mint_url,
+                p.state,
+                p.spending_condition,
+                p.used_by_operation,
+                p.created_by_operation,
+                p.derivation_index,
+                p.p2pk_e
+            FROM proof p
+                JOIN mint ON mint.mint_id = p.mint_id
+            WHERE p.used_by_operation = :operation_id
             "#,
         )?
         .bind("operation_id", operation_id.to_string())
