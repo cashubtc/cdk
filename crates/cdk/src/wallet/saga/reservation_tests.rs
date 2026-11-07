@@ -26,6 +26,8 @@ type SqliteTransaction = <Sqlite as DatabaseConnector>::Transaction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Boundary {
+    /// Observed at the commit of `add_saga`'s transaction, which the saga
+    /// insert shares with the mint row it references.
     SagaSaved,
     BeforeCommit,
     AfterCommit,
@@ -70,6 +72,7 @@ impl DatabasePool for Manager {
             inner: SqliteConnectionManager::new_resource(&config.sqlite, stale, timeout)?,
             gate: config.gate.clone(),
             writes_proofs: AtomicBool::new(false),
+            writes_saga: AtomicBool::new(false),
         })
     }
 }
@@ -79,6 +82,7 @@ struct Connection {
     inner: Sqlite,
     gate: Arc<Mutex<Option<Gate>>>,
     writes_proofs: AtomicBool,
+    writes_saga: AtomicBool,
 }
 
 impl Connection {
@@ -105,15 +109,20 @@ impl DatabaseConnector for Connection {
 impl DatabaseTransaction<Self> for Connection {
     async fn begin(conn: &mut Self) -> Result<(), Error> {
         conn.writes_proofs.store(false, Ordering::SeqCst);
+        conn.writes_saga.store(false, Ordering::SeqCst);
         SqliteTransaction::begin(&mut conn.inner).await
     }
 
     async fn commit(conn: &mut Self) -> Result<(), Error> {
         let writes_proofs = conn.writes_proofs.load(Ordering::SeqCst);
+        let writes_saga = conn.writes_saga.load(Ordering::SeqCst);
         if writes_proofs {
             conn.pause(Boundary::BeforeCommit).await;
         }
         SqliteTransaction::commit(&mut conn.inner).await?;
+        if writes_saga {
+            conn.pause(Boundary::SagaSaved).await;
+        }
         if writes_proofs {
             // Withhold the acknowledgement after the actual SQLite COMMIT.
             // Cancellation must not rely on rolling this write back.
@@ -147,11 +156,10 @@ impl DatabaseExecutor for Connection {
         {
             self.writes_proofs.store(true, Ordering::SeqCst);
         }
-        let result = self.inner.execute(statement).await?;
         if sql.starts_with("INSERT INTO wallet_sagas ") {
-            self.pause(Boundary::SagaSaved).await;
+            self.writes_saga.store(true, Ordering::SeqCst);
         }
-        Ok(result)
+        self.inner.execute(statement).await
     }
 
     async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
