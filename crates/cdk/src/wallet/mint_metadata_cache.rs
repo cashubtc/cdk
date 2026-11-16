@@ -32,7 +32,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cdk_common::database::{self, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
-use cdk_common::nuts::nut02::{self, KeySetVersion};
+use cdk_common::nuts::nut02;
 use cdk_common::nuts::{KeySetInfo, Keys};
 use cdk_common::parking_lot::RwLock;
 use cdk_common::{CurrencyUnit, KeySet, MintInfo};
@@ -117,22 +117,17 @@ impl MintMetadata {
     }
 }
 
-/// Verify that a keyset's listed ID is derived from `keys` and, for IDs that
-/// commit to it, the listed metadata.
+/// Verify that a keyset's listed ID is derived from `keys`, that its unit and
+/// key curve match the keyset version, and that IDs that commit to metadata
+/// match it.
 fn verify_keyset_info(keyset_info: &KeySetInfo, keys: &Keys) -> Result<(), Error> {
-    let derived_id = match keyset_info.id.get_version() {
-        KeySetVersion::Version00 => Id::v1_from_keys(keys),
-        KeySetVersion::Version01 => Id::v2_from_data(
-            keys,
-            &keyset_info.unit,
-            keyset_info.input_fee_ppk,
-            keyset_info.final_expiry,
-        ),
-    };
-
-    if derived_id != keyset_info.id {
-        return Err(nut02::Error::IncorrectKeysetId.into());
-    }
+    KeySet::verify_parts(
+        keyset_info.id,
+        &keyset_info.unit,
+        keys,
+        keyset_info.input_fee_ppk,
+        keyset_info.final_expiry,
+    )?;
 
     Ok(())
 }
@@ -812,6 +807,22 @@ impl MintMetadataCache {
         // Fetch keys for each keyset
         new_metadata.active_keysets.clear();
         for mut keyset_info in keysets_to_fetch {
+            // Skip a keyset that violates its version's unit rules rather than
+            // failing the whole refresh, so the mint's other keysets stay usable.
+            if let Err(err) = keyset_info
+                .id
+                .get_version()
+                .validate_unit(&keyset_info.unit)
+            {
+                tracing::warn!(
+                    "Skipping keyset {} from {}: {}",
+                    keyset_info.id,
+                    escape_log_value(&self.mint_url),
+                    escape_log_value(&err)
+                );
+                continue;
+            }
+
             normalize_final_expiry(&mut keyset_info);
 
             // A keyset with cached keys never changes unit. Its keys are not
@@ -825,7 +836,6 @@ impl MintMetadataCache {
                     }
                 }
             }
-
             let keyset_arc = Arc::new(keyset_info.clone());
             new_metadata
                 .keysets
@@ -906,6 +916,8 @@ impl MintMetadataCache {
 
 #[cfg(test)]
 mod tests {
+    use cdk_common::nuts::nut02::KeySetVersion;
+
     use super::*;
     use crate::wallet::test_utils::{
         create_test_db, make_inactive_keyset, test_keyset, test_mint_url, MockMintConnector,
@@ -963,6 +975,80 @@ mod tests {
                 Err(Error::NUT02(nut02::Error::IncorrectKeysetId))
             ));
         }
+    }
+
+    fn bls_keys() -> Keys {
+        serde_json::from_str(
+            r#"{
+                "1": "8d0273f6bf31ed37c3b8d68083ec3d8e20b5f2cc170fa24b9b5be35b34ed013f9a921f1cad1644d4bdb14674247234c8049cd1dbb2d2c3581e54c088135fef36505a6823d61b859437bfc79b617030dc8b40e32bad1fa85b9c0f368af6d38d3c"
+            }"#,
+        )
+        .expect("valid BLS keys")
+    }
+
+    #[test]
+    fn verify_keyset_info_rejects_mismatched_key_curve() {
+        let secp_keys = test_keyset().keys;
+        let bls_keys = bls_keys();
+
+        // v3 ID derived over secp256k1 keys
+        let v3_with_secp = KeySetInfo {
+            id: Id::v3_from_data(&secp_keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            verify_keyset_info(&v3_with_secp, &secp_keys),
+            Err(Error::NUT02(nut02::Error::InvalidPublicKeyVersion {
+                version: KeySetVersion::Version02
+            }))
+        ));
+
+        // v1 ID derived over BLS keys
+        let v1_with_bls = KeySetInfo {
+            id: Id::v1_from_keys(&bls_keys),
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            verify_keyset_info(&v1_with_bls, &bls_keys),
+            Err(Error::NUT02(nut02::Error::InvalidPublicKeyVersion {
+                version: KeySetVersion::Version00
+            }))
+        ));
+
+        // v2 ID derived over BLS keys
+        let v2_with_bls = KeySetInfo {
+            id: Id::v2_from_data(&bls_keys, &CurrencyUnit::Sat, 0, None),
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            verify_keyset_info(&v2_with_bls, &bls_keys),
+            Err(Error::NUT02(nut02::Error::InvalidPublicKeyVersion {
+                version: KeySetVersion::Version01
+            }))
+        ));
+
+        // v3 ID derived over an invalid unit
+        let invalid_unit = CurrencyUnit::custom("usd cents");
+        let v3_with_invalid_unit = KeySetInfo {
+            id: Id::v3_from_data(&bls_keys, &invalid_unit, 0),
+            unit: invalid_unit,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            verify_keyset_info(&v3_with_invalid_unit, &bls_keys),
+            Err(Error::NUT02(nut02::Error::InvalidUnit { .. }))
+        ));
     }
 
     fn active_v2_keyset() -> KeySet {
