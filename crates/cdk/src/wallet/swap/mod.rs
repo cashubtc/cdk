@@ -9,6 +9,7 @@ use tracing::instrument;
 use crate::amount::SplitTarget;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
+use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::{PreMintSecrets, PreSwap, ProofId, Proofs, SpendingConditions, SwapRequest};
 use crate::{Amount, Error, Wallet};
 
@@ -173,6 +174,17 @@ impl Wallet {
 
         // Desired amount is either amount passed or value of all proof
         let proofs_total = proofs.total_amount()?;
+
+        // A v3 secret is a curve point, so it cannot encode spending
+        // conditions. Fail before reserving: nothing releases a reservation
+        // made here until the saga is persisted.
+        if spending_conditions.is_some()
+            && active_keyset_id.get_version() == KeySetVersion::Version02
+        {
+            return Err(Error::InvalidSpendConditions(
+                "spending conditions are not supported on v3 keysets".to_string(),
+            ));
+        }
 
         if proof_reservation == ProofReservation::Reserve {
             let ys: Vec<ProofId> = proofs.ys()?;
@@ -455,6 +467,71 @@ mod tests {
         let stored = db.get_proofs_by_ys(proof_ys).await.unwrap();
         assert!(stored.iter().all(|proof| proof.state == State::Reserved));
         assert!(stored.iter().all(|proof| proof.used_by_operation.is_some()));
+    }
+
+    /// A v3 keyset cannot carry spending conditions. The swap must fail
+    /// before it reserves the inputs, since nothing would release them.
+    #[tokio::test]
+    async fn swap_with_conditions_on_v3_keyset_leaves_inputs_unspent() {
+        use crate::nuts::{Id, KeySet, Keys, MintSecretKey, SecretKey, SpendingConditions};
+        use crate::Amount;
+
+        let keys = Keys::new(
+            [1u64, 2, 4]
+                .into_iter()
+                .map(|amount| {
+                    let key = MintSecretKey::generate_bls().expect("OS randomness");
+                    (Amount::from(amount), key.public_key())
+                })
+                .collect(),
+        );
+        let v3_keyset = KeySet {
+            id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let mut legacy_keyset = test_keyset();
+        legacy_keyset.active = Some(false);
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![legacy_keyset, v3_keyset]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let proof = test_proof(test_keyset_id(), 4);
+        let info =
+            ProofInfo::new(proof.clone(), mint_url, State::Unspent, CurrencyUnit::Sat).unwrap();
+        let proof_ys = vec![info.y];
+        db.update_proofs(vec![info], vec![]).await.unwrap();
+
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let result = wallet
+            .swap(
+                Some(Amount::from(2)),
+                SplitTarget::default(),
+                vec![proof],
+                Some(conditions),
+                false,
+                false,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::InvalidSpendConditions(_))),
+            "expected InvalidSpendConditions, got: {result:?}"
+        );
+        assert!(mock.captured_swap_requests().is_empty());
+
+        let stored = db.get_proofs_by_ys(proof_ys).await.unwrap();
+        assert!(stored.iter().all(|proof| proof.state == State::Unspent));
+        assert!(stored.iter().all(|proof| proof.used_by_operation.is_none()));
     }
 
     #[tokio::test]

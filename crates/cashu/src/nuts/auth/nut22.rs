@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::nut21::ProtectedEndpoint;
-use crate::dhke::hash_to_curve_for_version;
+use crate::dhke::hash_secret_to_curve;
 use crate::nuts::nut01::{DhkePoint, ProofId};
 use crate::secret::Secret;
 use crate::util::hex;
@@ -159,6 +159,7 @@ pub struct AuthProof {
     #[serde(rename = "C")]
     pub c: DhkePoint,
     /// Auth Proof Dleq
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dleq: Option<ProofDleq>,
 }
 
@@ -193,7 +194,7 @@ impl<'de> Deserialize<'de> for AuthProof {
 impl AuthProof {
     /// Y of AuthProof
     pub fn y(&self) -> Result<ProofId, Error> {
-        Ok(hash_to_curve_for_version(self.secret.as_bytes(), self.keyset_id.get_version())?.into())
+        Ok(hash_secret_to_curve(&self.secret, self.keyset_id.get_version())?.into())
     }
 }
 
@@ -315,6 +316,12 @@ mod tests {
             c: secret_key.public_key().into(),
             dleq: None,
         }
+    }
+
+    #[test]
+    fn auth_proof_without_dleq_omits_the_field() {
+        let json = serde_json::to_value(test_auth_proof()).expect("serialize");
+        assert!(json.get("dleq").is_none());
     }
 
     #[test]
