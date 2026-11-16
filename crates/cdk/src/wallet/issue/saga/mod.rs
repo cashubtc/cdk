@@ -45,8 +45,9 @@ use tracing::instrument;
 use self::compensation::{MintCompensation, ReleaseMintQuote};
 use self::state::{Finalized, Initial, Prepared, PreparedMintRequest};
 use crate::amount::SplitTarget;
-use crate::dhke::{construct_proofs, hash_to_curve_for_version};
+use crate::dhke::{construct_proofs, hash_secret_to_curve};
 use crate::nuts::nut00::ProofsMethods;
+use crate::nuts::nut02::{Id, KeySetVersion};
 use crate::nuts::{MintRequest, PreMintSecrets, Proofs, SpendingConditions, State};
 use crate::util::unix_time;
 use crate::wallet::blind_signature::{
@@ -61,6 +62,22 @@ use crate::{Amount, Error, Wallet};
 pub(crate) mod compensation;
 pub(crate) mod resume;
 pub(crate) mod state;
+
+/// Reject spending conditions on a v3 keyset
+///
+/// A v3 secret is a curve point, so it cannot encode spending conditions.
+fn ensure_conditions_supported(
+    keyset_id: Id,
+    spending_conditions: Option<&SpendingConditions>,
+) -> Result<(), Error> {
+    if spending_conditions.is_some() && keyset_id.get_version() == KeySetVersion::Version02 {
+        return Err(Error::InvalidSpendConditions(
+            "spending conditions are not supported on v3 keysets".to_string(),
+        ));
+    }
+
+    Ok(())
+}
 
 fn should_retry_with_legacy_quote_signature(error: &Error) -> bool {
     matches!(
@@ -315,6 +332,8 @@ impl<'a> MintSaga<'a, Initial> {
         fee_and_amounts: cdk_common::amount::FeeAndAmounts,
         active_keyset_id: cdk_common::nut02::Id,
     ) -> Result<MintSaga<'a, Prepared>, Error> {
+        ensure_conditions_supported(active_keyset_id, spending_conditions.as_ref())?;
+
         // Reserve the quote to prevent concurrent operations from using it
         self.wallet
             .localstore
@@ -758,6 +777,7 @@ impl<'a> MintSaga<'a, Initial> {
             .active_keyset_with_policy(keyset_policy)
             .await?
             .id;
+        ensure_conditions_supported(active_keyset_id, spending_conditions.as_ref())?;
         let fee_and_amounts = self
             .wallet
             .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
@@ -1003,8 +1023,8 @@ impl<'a> MintSaga<'a, Prepared> {
                 .secrets
                 .iter()
                 .map(|pre_mint| {
-                    hash_to_curve_for_version(
-                        pre_mint.secret.as_bytes(),
+                    hash_secret_to_curve(
+                        &pre_mint.secret,
                         pre_mint.blinded_message.keyset_id.get_version(),
                     )
                     .map(Into::into)
@@ -1652,6 +1672,94 @@ mod tests {
             assert!(
                 quote.used_by_operation.is_none(),
                 "failed batch prepare left {quote_id} reserved by {:?}",
+                quote.used_by_operation
+            );
+        }
+    }
+
+    /// A v3 keyset cannot carry spending conditions. Both mint paths must
+    /// reject them with a clear error and leave the quotes free for a retry.
+    #[tokio::test]
+    async fn prepare_with_conditions_on_v3_keyset_leaves_quotes_unreserved() {
+        use cdk_common::wallet::KeysetLoadPolicy;
+        use cdk_common::CurrencyUnit;
+
+        use crate::nuts::{KeySet, Keys, MintSecretKey};
+        use crate::wallet::test_utils::test_keyset;
+
+        let keys = Keys::new(
+            [1u64, 2, 4, 8, 16, 32, 64]
+                .into_iter()
+                .map(|amount| {
+                    let key = MintSecretKey::generate_bls().expect("OS randomness");
+                    (Amount::from(amount), key.public_key())
+                })
+                .collect(),
+        );
+        let v3_keyset = KeySet {
+            id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let mut legacy_keyset = test_keyset();
+        legacy_keyset.active = Some(false);
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_mint_keys_response(Ok(vec![legacy_keyset, v3_keyset]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        wallet
+            .keysets(KeysetLoadPolicy::Refresh)
+            .await
+            .expect("refresh keysets");
+
+        let first =
+            paid_signed_mint_quote(mint_url.clone(), Amount::from(64), SecretKey::generate());
+        let second = paid_signed_mint_quote(mint_url, Amount::from(32), SecretKey::generate());
+        let quote_ids = [first.id.clone(), second.id.clone()];
+        db.add_mint_quote(first).await.expect("add mint quote");
+        db.add_mint_quote(second).await.expect("add mint quote");
+
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+
+        let single = MintSaga::new(&wallet)
+            .prepare(&quote_ids[0], SplitTarget::None, Some(conditions.clone()))
+            .await;
+        assert!(
+            matches!(single, Err(Error::InvalidSpendConditions(_))),
+            "{:?}",
+            single.err()
+        );
+
+        let batch = MintSaga::new(&wallet)
+            .prepare_batch(
+                &[quote_ids[0].as_str(), quote_ids[1].as_str()],
+                SplitTarget::None,
+                Some(conditions),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(batch, Err(Error::InvalidSpendConditions(_))),
+            "{:?}",
+            batch.err()
+        );
+
+        assert!(mock_client.post_mint_requests().is_empty());
+        assert!(mock_client.post_batch_mint_requests().is_empty());
+        for quote_id in &quote_ids {
+            let quote = db
+                .get_mint_quote(quote_id)
+                .await
+                .expect("get mint quote")
+                .expect("mint quote exists");
+            assert!(
+                quote.used_by_operation.is_none(),
+                "failed prepare left {quote_id} reserved by {:?}",
                 quote.used_by_operation
             );
         }

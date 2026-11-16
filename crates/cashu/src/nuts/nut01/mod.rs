@@ -18,6 +18,7 @@ mod public_key;
 mod scalar;
 mod secret_key;
 
+pub use self::bls::{BlsG1PublicKey, BlsG2PublicKey, BlsSecretKey};
 pub use self::dhke_point::DhkePoint;
 pub use self::mint_key::MintPublicKey;
 pub use self::proof_id::ProofId;
@@ -27,6 +28,8 @@ pub use self::secret_key::SecretKey;
 use super::nut02::KeySet;
 use crate::amount::Amount;
 use crate::util::serde_helpers::deserialize_vec_skip_invalid;
+
+pub(crate) mod bls;
 
 /// Nut01 Error
 #[derive(Debug, Error)]
@@ -68,6 +71,9 @@ pub enum Error {
     /// Wrong key kind for operation
     #[error("Wrong key kind for operation")]
     WrongKeyKind,
+    /// BLS12-381 point hex is not lowercase (NUT-00)
+    #[error("BLS12-381 point hex must be lowercase")]
+    NonLowercaseHex,
 }
 
 /// Mint public keys per amount.
@@ -187,7 +193,7 @@ pub struct KeysResponse {
 /// fn assert_serialize<T: serde::Serialize>() {}
 /// assert_serialize::<cashu::nuts::nut01::MintKeys>();
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintKeys(BTreeMap<Amount, MintKeyPair>);
 
 impl Deref for MintKeys {
@@ -221,7 +227,7 @@ impl MintKeys {
 /// fn assert_serialize<T: serde::Serialize>() {}
 /// assert_serialize::<cashu::nuts::nut01::MintKeyPair>();
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintKeyPair {
     /// Publickey
     pub public_key: MintPublicKey,
