@@ -136,3 +136,33 @@ where
 
     Ok(())
 }
+
+#[cfg(all(test, any(feature = "mint", feature = "wallet")))]
+mod tests {
+    use std::str::FromStr;
+
+    use cdk_common::nuts::nut01::BlsG1PublicKey;
+    use cdk_common::{DhkePoint, Id, SecretKey};
+
+    use super::column_as_point;
+    use crate::stmt::Column;
+
+    #[test]
+    fn column_as_point_refuses_a_point_on_another_curve() {
+        let legacy_id = Id::from_str("009a1f293253e41e").expect("valid id");
+        let v3_id = Id::from_str(&format!("02{}", "11".repeat(32))).expect("valid id");
+        let secp = DhkePoint::from(SecretKey::generate().public_key());
+        let bls = DhkePoint::from(BlsG1PublicKey::hash_to_curve(b"stored point"));
+
+        for (point, own_id, other_id) in [(secp, legacy_id, v3_id), (bls, v3_id, legacy_id)] {
+            for column in [Column::Blob(point.to_bytes()), Column::Text(point.to_hex())] {
+                assert_eq!(
+                    column_as_point(&column, &own_id).expect("matching curve"),
+                    point
+                );
+                assert!(column_as_point(&column, &other_id).is_err());
+            }
+        }
+        assert!(column_as_point(&Column::Null, &legacy_id).is_err());
+    }
+}

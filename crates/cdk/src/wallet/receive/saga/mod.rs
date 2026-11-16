@@ -142,7 +142,8 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
 
-        // Verify the mint's signatures: DLEQ proofs where present.
+        // Verify the mint's signatures: DLEQ proofs where present on legacy
+        // proofs, and one batched pairing check for all v3 proofs.
         self.wallet
             .verify_received_signatures(&proofs, keyset_policy, LegacyDleq::Optional)
             .await?;

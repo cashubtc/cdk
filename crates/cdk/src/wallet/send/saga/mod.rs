@@ -77,6 +77,7 @@ use super::{split_proofs_for_send, SendMemo, SendOptions};
 use crate::amount::SplitTarget;
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
+use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
 use crate::wallet::saga::{
@@ -638,6 +639,18 @@ impl<'a> SendSaga<'a, Initial> {
             },
         )?;
 
+        // A v3 secret is a curve point, so it cannot encode spending
+        // conditions. The swap that would apply them is certain to fail, so
+        // fail before the saga is persisted and the proofs are reserved.
+        if opts.conditions.is_some()
+            && !split_result.proofs_to_swap.is_empty()
+            && active_keyset_id.get_version() == KeySetVersion::Version02
+        {
+            return Err(Error::InvalidSpendConditions(
+                "spending conditions are not supported on v3 keysets".to_string(),
+            ));
+        }
+
         let mut proof_ys = split_result.proofs_to_swap.ys()?;
         proof_ys.extend(split_result.proofs_to_send.ys()?);
 
@@ -1168,6 +1181,7 @@ impl std::fmt::Debug for SendSaga<'_, Prepared> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::str::FromStr;
     use std::sync::Arc;
 
     use cdk_common::amount::KeysetFeeAndAmounts;
@@ -1179,6 +1193,7 @@ mod tests {
     use cdk_common::{CurrencyUnit, ProofsMethods};
 
     use super::{ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga};
+    use crate::nuts::nut02::KeySetVersion;
     use crate::nuts::{Proof, SecretKey, SpendingConditions};
     use crate::wallet::send::SendOptions;
     use crate::wallet::test_utils::{
@@ -1393,6 +1408,73 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].state, State::PendingSpent);
         assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_internal_prepare_rejects_conditions_on_v3_keyset_before_reserving() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let v3_keyset_id = crate::nuts::Id::from_str(&format!("02{}", "ab".repeat(32))).unwrap();
+        assert_eq!(v3_keyset_id.get_version(), KeySetVersion::Version02);
+
+        let proof_8 = test_proof(keyset_id, 8);
+        let proof_4 = test_proof(keyset_id, 4);
+        let infos = [&proof_8, &proof_4]
+            .into_iter()
+            .map(|proof| {
+                ProofInfo::new(
+                    proof.clone(),
+                    mint_url.clone(),
+                    State::Unspent,
+                    CurrencyUnit::Sat,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let ys = infos.iter().map(|info| info.y).collect::<Vec<_>>();
+        db.update_proofs(infos, vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+
+        let mut keyset_fees = keyset_fees_with_ppk(0);
+        keyset_fees.insert(
+            v3_keyset_id,
+            (0, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
+        );
+
+        let saga = SendSaga::new(&wallet);
+        let operation_id = saga.state_data.operation_id;
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+
+        // 12 in, 10 out: the send needs a swap onto the active v3 keyset.
+        let result = saga
+            .internal_prepare(
+                Amount::from(10),
+                SendOptions {
+                    conditions: Some(conditions),
+                    ..Default::default()
+                },
+                vec![proof_8, proof_4],
+                true,
+                v3_keyset_id,
+                &keyset_fees,
+            )
+            .await;
+
+        match result {
+            Err(crate::Error::InvalidSpendConditions(_)) => {}
+            Err(err) => panic!("unexpected error: {err}"),
+            Ok(_) => panic!("conditions on a v3 keyset must be rejected"),
+        }
+
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        for stored in db.get_proofs_by_ys(ys).await.unwrap() {
+            assert_eq!(stored.state, State::Unspent);
+            assert_eq!(stored.used_by_operation, None);
+        }
     }
 
     #[tokio::test]

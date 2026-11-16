@@ -157,17 +157,32 @@ pub fn proof_verify_htlc(proof: &Proof) -> Result<(), FfiError> {
     cdk_proof.verify_htlc().map_err(FfiError::internal)
 }
 
-/// Verify DLEQ proof on a proof
+/// Verify the mint's signature on a proof using only the mint's public key
+///
+/// A proof from a secp256k1 keyset must carry a valid DLEQ proof. A proof from
+/// a v3 (BLS12-381) keyset is verified with a pairing check and never carries
+/// a DLEQ proof.
 #[uniffi::export]
-pub fn proof_verify_dleq(
+pub fn proof_verify_signature(
     proof: &Proof,
     mint_pubkey: super::keys::PublicKey,
 ) -> Result<(), FfiError> {
     let cdk_proof: cdk::nuts::Proof = proof.clone().try_into()?;
     let cdk_pubkey: cdk::nuts::MintPublicKey = mint_pubkey.try_into()?;
     cdk_proof
-        .verify_dleq(cdk_pubkey)
+        .verify_signature(cdk_pubkey, cdk::nuts::LegacyDleq::Required)
         .map_err(FfiError::internal)
+}
+
+/// Verify DLEQ proof on a proof
+///
+/// Deprecated: use `proof_verify_signature` instead.
+#[uniffi::export]
+pub fn proof_verify_dleq(
+    proof: &Proof,
+    mint_pubkey: super::keys::PublicKey,
+) -> Result<(), FfiError> {
+    proof_verify_signature(proof, mint_pubkey)
 }
 
 /// Sign a P2PK proof with a secret key, returning a new signed proof
