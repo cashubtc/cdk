@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{deserialize_v4_pubkey_option, Error, Proof, ProofV3, ProofV4, Proofs, Witness};
 use crate::mint_url::MintUrl;
-use crate::nut02::ShortKeysetId;
+use crate::nut02::{KeySetVersion, ShortKeysetId};
 use crate::nuts::nut10::SpendingConditions;
 use crate::nuts::nut12::ProofDleq;
 use crate::nuts::{CurrencyUnit, DhkePoint, Id, Kind, PublicKey};
