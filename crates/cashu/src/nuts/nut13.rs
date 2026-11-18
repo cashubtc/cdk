@@ -60,24 +60,30 @@ pub enum V3DerivationType {
     SecretKey = 0x00,
     /// Blinding factor `r`, sampled against the BLS12-381 scalar order. Keyset scope.
     BlindingFactor = 0x01,
+    /// NUMS offset `u` of a script-only secret. Keyset scope.
+    NumsOffset = 0x02,
+    /// A wallet's own leaf key at an index. Keyset scope, suffix `u32_BE(i)`.
+    LeafKey = 0x03,
 }
 
 /// Build the V3 KDF message for one attempt
 ///
-/// `DOMAIN || u32_BE(len(scope)) || scope || u64_BE(counter) || type || u32_BE(attempt)`
+/// `DOMAIN || u32_BE(len(scope)) || scope || u64_BE(counter) || type || u32_BE(attempt) || suffix`
 fn v3_message(
     scope: &[u8; 33],
     counter: u64,
     derivation_type: V3DerivationType,
     attempt: u32,
+    suffix: &[u8],
 ) -> Vec<u8> {
-    let mut message = Vec::with_capacity(KDF_DOMAIN.len() + 4 + 33 + 8 + 1 + 4);
+    let mut message = Vec::with_capacity(KDF_DOMAIN.len() + 4 + 33 + 8 + 1 + 4 + suffix.len());
     message.extend_from_slice(KDF_DOMAIN);
     message.extend_from_slice(&(scope.len() as u32).to_be_bytes());
     message.extend_from_slice(scope);
     message.extend_from_slice(&counter.to_be_bytes());
     message.push(derivation_type as u8);
     message.extend_from_slice(&attempt.to_be_bytes());
+    message.extend_from_slice(suffix);
     message
 }
 
@@ -93,13 +99,17 @@ fn v3_sample<T, F>(
     scope: &[u8; 33],
     counter: u64,
     derivation_type: V3DerivationType,
+    suffix: &[u8],
     accept: F,
 ) -> Result<(T, u32), Error>
 where
     F: Fn(&[u8; 32]) -> Option<T>,
 {
     for attempt in 0..=u32::MAX {
-        let digest = hmac_sha256(seed, &v3_message(scope, counter, derivation_type, attempt));
+        let digest = hmac_sha256(
+            seed,
+            &v3_message(scope, counter, derivation_type, attempt, suffix),
+        );
         if let Some(value) = accept(&digest) {
             return Ok((value, attempt));
         }
@@ -113,8 +123,9 @@ fn v3_sample_secp(
     scope: &[u8; 33],
     counter: u64,
     derivation_type: V3DerivationType,
+    suffix: &[u8],
 ) -> Result<(SecretKey, u32), Error> {
-    v3_sample(seed, scope, counter, derivation_type, |digest| {
+    v3_sample(seed, scope, counter, derivation_type, suffix, |digest| {
         SecretKey::from_slice(digest).ok()
     })
 }
@@ -143,7 +154,40 @@ fn derive_v3_secret_key_with_attempt(
         &v3_keyset_scope(keyset_id)?,
         u64::from(counter),
         V3DerivationType::SecretKey,
+        &[],
     )
+}
+
+/// Derive the V3 NUMS offset `u` (type `0x02`) for a proof counter
+pub fn derive_v3_nums_offset(seed: &[u8], keyset_id: Id, counter: u32) -> Result<SecretKey, Error> {
+    v3_sample_secp(
+        seed,
+        &v3_keyset_scope(keyset_id)?,
+        u64::from(counter),
+        V3DerivationType::NumsOffset,
+        &[],
+    )
+    .map(|(key, _)| key)
+}
+
+/// Derive a wallet's own V3 leaf key at `index` (type `0x03`) for a proof counter
+///
+/// `index` is not a leaf's position in a tree: a receiver recovers it by
+/// deriving candidates and matching the tree's keys by value.
+pub fn derive_v3_leaf_key(
+    seed: &[u8],
+    keyset_id: Id,
+    counter: u32,
+    index: u32,
+) -> Result<SecretKey, Error> {
+    v3_sample_secp(
+        seed,
+        &v3_keyset_scope(keyset_id)?,
+        u64::from(counter),
+        V3DerivationType::LeafKey,
+        &index.to_be_bytes(),
+    )
+    .map(|(key, _)| key)
 }
 
 impl Secret {
@@ -237,6 +281,7 @@ impl BlindingFactor {
             &v3_keyset_scope(keyset_id)?,
             u64::from(counter),
             V3DerivationType::BlindingFactor,
+            &[],
             |digest| Self::bls_from_slice(digest).ok(),
         )
     }
@@ -653,35 +698,39 @@ mod tests {
 
         #[test]
         fn counters_0_to_3() {
-            // (secret_key, secret, blinding_factor, r attempt)
+            // (secret_key, secret, blinding_factor, nums_offset, r attempt)
             let vectors = [
                 (
                     "930c88ad9dc8531c147862d4ef9c0981200ff1f510c0a9e1c024db725a1d56c6",
                     "0240c186f3e19f6f8cd00db81c5266d5c74ddca48ff848efd0e3e125b2846f30d9",
                     "4381a54d5fb006bf9cd63a30e857f0ef4b58a5a123c7cd8909099abe77d5736e",
+                    "c4b697b346799e55a80ba7a0b6f7670a7f62a985c97de685dc693e87dc6d137a",
                     0,
                 ),
                 (
                     "a2ac179175fc3bb7c8cf05542193017a0d33b3316ea5d8a97777c7660d2a55b6",
                     "0385fe6eb0608c6b5241e0fd86ebbd5dd30a6a97a0014a110c0c6297001147e5be",
                     "2349fa461401f98e1ffa80d34baf1c11bbe62014bbd076985229f0706cda83f1",
+                    "1b864ba8bba906c1bd1b56e58c1b0fe4ee8d3bea42849309102c81a8854f312d",
                     3,
                 ),
                 (
                     "fec1f9c77a85ea144b6ea2ecd90a61a226855b4ed692a7e8c7db7afb600f7205",
                     "0390617487ad222beef9f247dbfbd5993313a2d5235add388bd868969c594794a2",
                     "7121cd4ce638011afaea356eefe1834b03a86080064c7c28f1eab45c32d7b06e",
+                    "b19ab48593e7ad6fc3c68c23697b6b2544920a1949ca234a6d10a2cdb6455922",
                     0,
                 ),
                 (
                     "1aa7018e67ac4655d3d6dd120a2c715adb6bcd6b54dbf90a685ae452916edb61",
                     "039e49f114e0ab5f616b996e93f04ae265e29282df093c08996c093f1fcbb4385f",
                     "46186ec0f98f00aaf51a7cb59472c65e35a33f94e2785b6b384d1666b9c1759c",
+                    "3ee8a5612ad8ff4a6f5b7bcf5b6bef7c7a2379fc789401e8e03afbf32da6dfad",
                     1,
                 ),
             ];
             let seed = seed();
-            for (counter, (k, secret, r, r_attempt)) in vectors.into_iter().enumerate() {
+            for (counter, (k, secret, r, u, r_attempt)) in vectors.into_iter().enumerate() {
                 let counter = counter as u32;
                 let (secret_key, k_attempt) =
                     derive_v3_secret_key_with_attempt(&seed, keyset_id(), counter).unwrap();
@@ -703,6 +752,12 @@ mod tests {
                         .to_secret_hex(),
                     r
                 );
+                assert_eq!(
+                    derive_v3_nums_offset(&seed, keyset_id(), counter)
+                        .unwrap()
+                        .to_secret_hex(),
+                    u
+                );
             }
         }
 
@@ -717,20 +772,45 @@ mod tests {
         }
 
         #[test]
+        fn leaf_keys() {
+            let vectors = [
+                (
+                    "e6573de10fb740e60350346f7a90e15dfff01efb476c745018f59b6ab5132644",
+                    "036ed2c40140c79e5080a15e88cb55f7c08c0107b465cfef8ddcfe66a2ba3532f9",
+                ),
+                (
+                    "2ab582bed4c0a4c0d746b8bfbe906cf7d7becf88f4dfe66cd194851c64d44bb1",
+                    "0369e4632867bd810a4a7065494b48c7fda2dd6ec4eba4fd93ce545bd32d5c45df",
+                ),
+                (
+                    "520f39607492fad03cf0b2c44929680ef3b0955adf20a9b2d9b64b18bffaeaa4",
+                    "037864253663cfeadc8bd3d5d573ca1858378951bbd7fe971712940f38c4c47c86",
+                ),
+            ];
+            for (index, (privkey, pubkey)) in vectors.into_iter().enumerate() {
+                let key = derive_v3_leaf_key(&seed(), keyset_id(), 0, index as u32).unwrap();
+                assert_eq!(key.to_secret_hex(), privkey);
+                assert_eq!(key.public_key().to_hex(), pubkey);
+            }
+        }
+
+        #[test]
         fn message_layout() {
             let scope = [0xaa; 33];
             let message = v3_message(
                 &scope,
                 0x0102_0304_0506_0708,
-                V3DerivationType::BlindingFactor,
+                V3DerivationType::LeafKey,
                 7,
+                &9u32.to_be_bytes(),
             );
             let mut expected = b"Cashu_KDF_HMAC_SHA256".to_vec();
             expected.extend_from_slice(&[0, 0, 0, 33]);
             expected.extend_from_slice(&scope);
             expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-            expected.push(0x01);
+            expected.push(0x03);
             expected.extend_from_slice(&[0, 0, 0, 7]);
+            expected.extend_from_slice(&[0, 0, 0, 9]);
             assert_eq!(message, expected);
         }
 
