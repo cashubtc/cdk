@@ -52,7 +52,7 @@ pub struct SwapRequest {
 impl SwapRequest {
     /// Create new [`SwapRequest`]
     ///
-    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
+    /// Strips wallet-only proof metadata (`dleq`, `p2pk_e`, and `spend_info`) from `inputs`.
     pub fn new(inputs: Proofs, outputs: Vec<BlindedMessage>) -> Self {
         Self {
             inputs: strip_wallet_metadata(inputs),

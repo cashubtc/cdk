@@ -17,6 +17,7 @@ use cdk_common::wallet::{
 use cdk_common::{
     database, Amount, BlindingFactor, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo,
     PaymentMethod, Proof, ProofDleq, ProofId, PublicKey, SecretKey, SpendingConditions, State,
+    Witness,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -2214,14 +2215,14 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
         amount: Amount::from(amount),
         keyset_id,
         secret: column_as_string!(secret, Secret::from_str),
-        witness: column_as_nullable_string!(witness, |v| { serde_json::from_str(&v).ok() }, |v| {
-            serde_json::from_slice(&v).ok()
-        }),
+        witness: column_as_nullable_string!(witness)
+            .and_then(|w| Witness::from_stored_json(&w, &keyset_id).ok()),
         c: column_as_point(&c, &keyset_id)?,
         dleq,
         p2pk_e: column_as_nullable_binary!(p2pk_e)
             .map(|bytes| PublicKey::from_slice(&bytes))
             .transpose()?,
+        spend_info: None,
     };
 
     let used_by_operation =
