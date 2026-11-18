@@ -517,6 +517,7 @@ fn run_suite_crypto() {
         witness: None,
         dleq: Some(cdk::nuts::nut12::ProofDleq::new(dleq.e, dleq.s, r.clone())),
         p2pk_e: None,
+        spend_info: None,
     };
 
     bench_micro("dhke::hash_to_curve", 10_000, || {
@@ -617,6 +618,7 @@ fn run_suite_crypto() {
                 witness: None,
                 dleq: None,
                 p2pk_e: None,
+                spend_info: None,
             })
             .collect();
         let outputs: Vec<BlindedMessage> = (0..n)
@@ -1216,6 +1218,7 @@ async fn run_suite_wallet() {
                     witness: None,
                     dleq: None,
                     p2pk_e: None,
+                    spend_info: None,
                 };
                 batch.push(
                     ProofInfo::new(p, mint_url.clone(), State::Spent, CurrencyUnit::Sat).unwrap(),
