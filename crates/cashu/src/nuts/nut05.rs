@@ -176,7 +176,7 @@ where
 {
     /// Create new [`MeltRequest`]
     ///
-    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
+    /// Strips wallet-only proof metadata (`dleq`, `p2pk_e`, and `spend_info`) from `inputs`.
     pub fn new(quote: Q, inputs: Proofs, outputs: Option<Vec<BlindedMessage>>) -> Self {
         Self {
             quote,
