@@ -5776,3 +5776,255 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
 
     mint.stop().await.unwrap();
 }
+
+/// v3 inputs melt only with witnesses over the melt transcript, whose melt
+/// quote output binds the quote amount plus the fee reserve
+#[tokio::test]
+async fn test_v3_melt_requires_witnesses_over_the_quote_and_reserve() {
+    use cdk_common::nuts::nut02::KeySetVersion;
+    use cdk_common::nuts::CheckStateRequest;
+
+    use crate::test_helpers::mint::{mint_v3_test_proofs, sign_v3_inputs};
+
+    let mint = create_test_mint().await.unwrap();
+    mint.rotate_keyset_by_version(
+        CurrencyUnit::Sat,
+        (0..32).map(|i| 2u64.pow(i)).collect(),
+        0,
+        KeySetVersion::Version02,
+        None,
+    )
+    .await
+    .unwrap();
+    let (proofs, keys) = mint_v3_test_proofs(&mint, Amount::from(16)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(4_000)).await;
+    let quote_amount: Amount = quote
+        .amount()
+        .checked_add(&quote.fee_reserve())
+        .unwrap()
+        .into();
+    assert!(quote.fee_reserve().value() > 0);
+
+    // Unsigned.
+    let unsigned = create_test_melt_request(&proofs, &quote);
+    let result = mint.melt(&unsigned).await;
+    assert!(
+        matches!(result, Err(cdk_common::Error::SignatureMissingOrInvalid)),
+        "{:?}",
+        result.err()
+    );
+
+    // Signed over the quote amount without the reserve.
+    let mut short = create_test_melt_request(&proofs, &quote);
+    let transaction = short.transaction(quote.amount().into()).unwrap();
+    sign_v3_inputs(&transaction, short.inputs_mut(), &keys).unwrap();
+    let result = mint.melt(&short).await;
+    assert!(
+        matches!(result, Err(cdk_common::Error::SignatureMissingOrInvalid)),
+        "{:?}",
+        result.err()
+    );
+
+    // A full work pool refuses the witness check before the quote is locked.
+    let result = crate::test_helpers::mint::with_busy_work_pool(mint.melt(&unsigned)).await;
+    assert!(
+        matches!(result, Err(cdk_common::Error::Busy)),
+        "{:?}",
+        result.err()
+    );
+
+    // No attempt left the inputs pending.
+    let ys = proofs.ys().unwrap();
+    let states = mint
+        .check_state(&CheckStateRequest { ys: ys.clone() })
+        .await
+        .unwrap()
+        .states;
+    assert!(states.iter().all(|s| s.state == State::Unspent));
+
+    // Signed over amount + fee reserve: the melt proceeds.
+    let mut request = create_test_melt_request(&proofs, &quote);
+    let transaction = request.transaction(quote_amount).unwrap();
+    sign_v3_inputs(&transaction, request.inputs_mut(), &keys).unwrap();
+    let pending = mint.melt(&request).await.unwrap();
+    let _ = pending.into_pending_response();
+
+    let states = mint
+        .check_state(&CheckStateRequest { ys })
+        .await
+        .unwrap()
+        .states;
+    for (index, state) in states.iter().enumerate() {
+        assert!(matches!(state.state, State::Pending | State::Spent));
+        assert!(state.witness.is_some());
+        assert_eq!(
+            state.input_digest,
+            Some(transaction.input_digest(index).unwrap())
+        );
+    }
+}
+
+/// A blank change output on a v3 keyset carries amount 0 (NUT-08)
+#[tokio::test]
+async fn test_v3_melt_rejects_blank_outputs_with_an_amount() {
+    use cdk_common::nuts::nut02::KeySetVersion;
+    use cdk_common::nuts::{MeltRequest, PreMintSecrets};
+    use cdk_common::secret::Secret;
+
+    use crate::test_helpers::mint::mint_v3_test_proofs;
+
+    let mint = create_test_mint().await.unwrap();
+    mint.rotate_keyset_by_version(
+        CurrencyUnit::Sat,
+        (0..32).map(|i| 2u64.pow(i)).collect(),
+        0,
+        KeySetVersion::Version02,
+        None,
+    )
+    .await
+    .unwrap();
+    let (proofs, _keys) = mint_v3_test_proofs(&mint, Amount::from(16)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(4_000)).await;
+    let keyset_id = proofs[0].keyset_id;
+    let request = |amount: u64| {
+        let outputs = PreMintSecrets::from_secrets(
+            keyset_id,
+            vec![Amount::from(amount)],
+            vec![Secret::generate_v3().0],
+        )
+        .unwrap()
+        .blinded_messages();
+        MeltRequest::new(quote.id.clone(), proofs.clone(), Some(outputs))
+    };
+
+    let result = mint.melt(&request(1)).await;
+    assert!(
+        matches!(result, Err(cdk_common::Error::BlankOutputAmount)),
+        "{:?}",
+        result.err()
+    );
+
+    // Amount 0 passes the check; the unsigned request then fails on its
+    // missing witnesses.
+    let result = mint.melt(&request(0)).await;
+    assert!(
+        matches!(result, Err(cdk_common::Error::SignatureMissingOrInvalid)),
+        "{:?}",
+        result.err()
+    );
+}
+
+/// An internally settled melt finalizes through the already-Paid path. Its
+/// spent notification carries the witness and input digest, as check-state
+/// reports them (NUT-07, NUT-17).
+#[tokio::test]
+async fn test_v3_internal_melt_spent_notification_carries_witness() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cdk_common::nut17::Kind;
+    use cdk_common::nuts::nut02::KeySetVersion;
+    use cdk_common::nuts::CheckStateRequest;
+    use cdk_common::subscription::{Params, SubId};
+    use cdk_common::NotificationPayload;
+
+    use crate::test_helpers::mint::{mint_v3_test_proofs, sign_v3_inputs};
+
+    let mint = create_test_mint().await.unwrap();
+    mint.rotate_keyset_by_version(
+        CurrencyUnit::Sat,
+        (0..32).map(|i| 2u64.pow(i)).collect(),
+        0,
+        KeySetVersion::Version02,
+        None,
+    )
+    .await
+    .unwrap();
+    let (proofs, keys) = mint_v3_test_proofs(&mint, Amount::from(64)).await.unwrap();
+    let ys = proofs.ys().unwrap();
+
+    // A melt quote for the mint's own invoice settles internally.
+    let mint_quote_response: cdk_common::MintQuoteBolt11Response<_> = mint
+        .get_mint_quote(
+            MintQuoteBolt11Request {
+                amount: Amount::from(8),
+                unit: CurrencyUnit::Sat,
+                description: None,
+                pubkey: Some(cdk_common::SecretKey::generate().public_key()),
+            }
+            .into(),
+        )
+        .await
+        .unwrap()
+        .into();
+    let melt_quote_response = mint
+        .get_melt_quote(MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+            request: mint_quote_response.request.parse().unwrap(),
+            unit: CurrencyUnit::Sat,
+            options: None,
+        }))
+        .await
+        .unwrap();
+    let quote = mint
+        .localstore
+        .get_melt_quote(melt_quote_response.quote().expect("single-quote method"))
+        .await
+        .unwrap()
+        .expect("melt quote exists");
+    let quote_amount: Amount = quote
+        .amount()
+        .checked_add(&quote.fee_reserve())
+        .unwrap()
+        .into();
+
+    let manager = mint.pubsub_manager();
+    let mut subscription = manager
+        .subscribe(Params {
+            kind: Kind::ProofState,
+            filters: ys.iter().map(|y| y.to_string()).collect(),
+            id: Arc::new(SubId::from("internal-melt")),
+        })
+        .unwrap();
+
+    let mut request = create_test_melt_request(&proofs, &quote);
+    let transaction = request.transaction(quote_amount).unwrap();
+    sign_v3_inputs(&transaction, request.inputs_mut(), &keys).unwrap();
+    let pending = mint.melt(&request).await.unwrap();
+    let _ = pending.into_pending_response();
+
+    // Every input's spent notification matches check-state.
+    let mut spent = Vec::new();
+    while spent.len() < ys.len() {
+        let event = tokio::time::timeout(Duration::from_secs(10), subscription.recv())
+            .await
+            .expect("notification")
+            .expect("open subscription");
+        let NotificationPayload::ProofState(state) = event.inner().clone() else {
+            panic!("unexpected payload");
+        };
+        if state.state == State::Spent {
+            spent.push(state);
+        }
+    }
+    let stored = mint
+        .localstore
+        .get_melt_quote(&quote.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, MeltQuoteState::Paid);
+    let states = mint
+        .check_state(&CheckStateRequest { ys: ys.clone() })
+        .await
+        .unwrap()
+        .states;
+    for (index, http) in states.iter().enumerate() {
+        assert_eq!(http.state, State::Spent);
+        assert!(http.witness.is_some());
+        assert_eq!(
+            http.input_digest,
+            Some(transaction.input_digest(index).unwrap())
+        );
+        assert!(spent.contains(http), "input {index}");
+    }
+}
