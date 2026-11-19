@@ -2369,15 +2369,7 @@ impl PreparedMintd {
         )
         .await?;
 
-        let mut mint_service = Router::new()
-            .merge(v1_service)
-            .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
-            .layer(
-                ServiceBuilder::new()
-                    .layer(RequestDecompressionLayer::new())
-                    .layer(CompressionLayer::new()),
-            )
-            .layer(TraceLayer::new_for_http());
+        let mut mint_service = layer_mint_service(v1_service);
 
         for router in routers {
             mint_service = mint_service.merge(router);
@@ -3033,6 +3025,47 @@ pub async fn run_mintd_from_database(
 
     tracing::info!("Mintd shutdown");
     result
+}
+
+/// Strip `Content-Encoding` when every listed coding is case-insensitive
+/// `identity` (RFC 9110) so `RequestDecompressionLayer` does not reject
+/// capitalized `Identity` tokens with 415.
+async fn normalize_identity_content_encoding(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = req.headers();
+    if headers.contains_key(axum::http::header::CONTENT_ENCODING)
+        && headers
+            .get_all(axum::http::header::CONTENT_ENCODING)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+            .all(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"identity"))
+    {
+        req.headers_mut()
+            .remove(axum::http::header::CONTENT_ENCODING);
+    }
+    next.run(req).await
+}
+
+/// Wrap the mint router in mintd's HTTP layers
+///
+/// Decompression runs before `DefaultBodyLimit` and the mint router's
+/// `blind_auth_request_context` middleware, so v3 blind-auth tokens are
+/// verified over the decoded body bytes (NUT-22) within `REQUEST_BODY_LIMIT_BYTES`.
+fn layer_mint_service(v1_service: Router) -> Router {
+    Router::new()
+        .merge(v1_service)
+        .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
+        .layer(
+            ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(
+                    normalize_identity_content_encoding,
+                ))
+                .layer(RequestDecompressionLayer::new())
+                .layer(CompressionLayer::new()),
+        )
+        .layer(TraceLayer::new_for_http())
 }
 
 #[cfg(test)]
@@ -6039,5 +6072,191 @@ backend = "fakewallet"
                 "{key} should be named, got {err}"
             );
         }
+    }
+
+    /// Encode `payload` as a valid RFC 1952 gzip stream using stored deflate blocks.
+    fn gzip_stored(payload: &[u8]) -> Vec<u8> {
+        // Standard IEEE 802.3 CRC32 (polynomial 0xedb8_8320).
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in payload {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        crc = !crc;
+
+        let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        let mut offset = 0;
+        loop {
+            let remaining = payload.len() - offset;
+            let chunk_len = remaining.min(u16::MAX as usize);
+            let is_final = offset + chunk_len == payload.len();
+            out.push(if is_final { 0x01 } else { 0x00 });
+            let len = chunk_len as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&payload[offset..offset + chunk_len]);
+            offset += chunk_len;
+            if is_final {
+                break;
+            }
+        }
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    /// NUT-22 defines the v3 blind-auth body hash over bytes after content
+    /// coding is removed. Sending the same JSON plain and gzip-compressed with
+    /// separate v3 BATs must both authenticate against the real mint router,
+    /// while decoded bodies over `REQUEST_BODY_LIMIT_BYTES` fail with 413 and
+    /// unsupported codings fail with 415.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn v3_blind_auth_verifies_plain_and_gzip_decoded_bodies() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use cdk::nuts::nut02::KeySetVersion;
+        use cdk::nuts::nut22::AuthorizedRequest;
+        use cdk::nuts::{BlindedMessage, Method, ProtectedEndpoint, RoutePath};
+        use tower::ServiceExt;
+
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        #[cfg(feature = "sqlcipher")]
+        let auth_path = (
+            ":memory:",
+            "test".parse::<cdk_sqlite::SqlcipherKey>().unwrap(),
+        );
+        #[cfg(not(feature = "sqlcipher"))]
+        let auth_path = ":memory:";
+        let auth_db: cdk_common::database::DynMintAuthDatabase =
+            Arc::new(MintSqliteAuthDatabase::new(auth_path).await.unwrap());
+        let mut builder = MintBuilder::new(db.clone());
+        builder
+            .configure_unit(CurrencyUnit::Sat, Default::default())
+            .unwrap();
+        let builder = builder
+            .with_auth(
+                auth_db,
+                "https://openid.example.com".to_owned(),
+                "cdk-test".to_owned(),
+                vec![],
+            )
+            .with_blind_auth(
+                10,
+                vec![ProtectedEndpoint::new(Method::Post, RoutePath::Checkstate)],
+            );
+        let mint = builder.build_with_seed(db, &[77; 32]).await.unwrap();
+        let auth_keyset = mint
+            .rotate_keyset_by_version(
+                CurrencyUnit::Auth,
+                vec![1],
+                0,
+                KeySetVersion::Version02,
+                None,
+            )
+            .await
+            .unwrap();
+        let auth_keys = mint
+            .auth_pubkeys()
+            .unwrap()
+            .keysets
+            .into_iter()
+            .find(|ks| ks.id == auth_keyset.id)
+            .unwrap()
+            .keys;
+
+        let mint_signed_bat = |body: &[u8]| {
+            let mint = mint.clone();
+            let auth_keyset_id = auth_keyset.id;
+            let auth_keys = auth_keys.clone();
+            let body = body.to_vec();
+            async move {
+                let (secret, spend_key) = cdk::secret::Secret::generate_v3();
+                let (blinded, r) =
+                    cdk::dhke::blind_secret(&secret, None, KeySetVersion::Version02).unwrap();
+                let blinded_message =
+                    BlindedMessage::new(cdk::Amount::from(1), auth_keyset_id, blinded);
+                let signature = mint.auth_blind_sign(&blinded_message).await.unwrap();
+                let proof =
+                    cdk::dhke::construct_proofs(vec![signature], vec![r], vec![secret], &auth_keys)
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                let mut auth_proof: cdk::nuts::AuthProof = proof.try_into().unwrap();
+                let authorized = AuthorizedRequest::new("POST", "/v1/checkstate", &body);
+                auth_proof.sign_request(&authorized, &spend_key).unwrap();
+                cdk::nuts::BlindAuthToken::new(auth_proof).to_string()
+            }
+        };
+
+        let v1_router = cdk_axum::create_mint_router(mint.clone(), vec![])
+            .await
+            .unwrap();
+        let service = layer_mint_service(v1_router);
+
+        let json_body = br#"{"Ys":[]}"#;
+        let gzip_body = gzip_stored(json_body);
+
+        // Plain JSON with v3 BAT #1 authenticates.
+        let token1 = mint_signed_bat(json_body).await;
+        let plain_req = Request::post("/v1/checkstate")
+            .header("Content-Type", "application/json")
+            .header("Blind-auth", token1)
+            .body(Body::from(json_body.to_vec()))
+            .unwrap();
+        let plain_resp = service.clone().oneshot(plain_req).await.unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+
+        // Gzip-compressed JSON with separate v3 BAT #2 (signed over decoded JSON) authenticates.
+        let token2 = mint_signed_bat(json_body).await;
+        let gzip_req = Request::post("/v1/checkstate")
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "gzip")
+            .header("Blind-auth", token2)
+            .body(Body::from(gzip_body))
+            .unwrap();
+        let gzip_resp = service.clone().oneshot(gzip_req).await.unwrap();
+        assert_eq!(gzip_resp.status(), StatusCode::OK);
+
+        // Case-insensitive `Identity` coding also authenticates.
+        let token3 = mint_signed_bat(json_body).await;
+        let identity_req = Request::post("/v1/checkstate")
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "Identity")
+            .header("Blind-auth", token3)
+            .body(Body::from(json_body.to_vec()))
+            .unwrap();
+        let identity_resp = service.clone().oneshot(identity_req).await.unwrap();
+        assert_eq!(identity_resp.status(), StatusCode::OK);
+
+        // Unsupported content-coding is refused with 415 without consuming the BAT.
+        let token4 = mint_signed_bat(json_body).await;
+        let unsupported_req = Request::post("/v1/checkstate")
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "x-unsupported")
+            .header("Blind-auth", token4.clone())
+            .body(Body::from(json_body.to_vec()))
+            .unwrap();
+        let unsupported_resp = service.clone().oneshot(unsupported_req).await.unwrap();
+        assert_eq!(
+            unsupported_resp.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        // Gzip body whose decoded size exceeds REQUEST_BODY_LIMIT_BYTES is rejected with 413.
+        let oversized_plain = vec![b'a'; REQUEST_BODY_LIMIT_BYTES + 1];
+        let oversized_gzip = gzip_stored(&oversized_plain);
+        let oversized_req = Request::post("/v1/checkstate")
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "gzip")
+            .header("Blind-auth", token4)
+            .body(Body::from(oversized_gzip))
+            .unwrap();
+        let oversized_resp = service.oneshot(oversized_req).await.unwrap();
+        assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

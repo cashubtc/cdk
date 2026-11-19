@@ -19,7 +19,7 @@ use cdk_common::pub_sub::{DemandHandle, Error as PubsubError, LocalDelivery, Shu
 use cdk_common::subscription::WalletParams;
 use cdk_common::task::{sleep, Instant};
 use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
-use cdk_common::{Method, RoutePath};
+use cdk_common::{AuthToken, Method, RoutePath};
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use uuid::Uuid;
@@ -27,6 +27,8 @@ use uuid::Uuid;
 use super::bus::MintBus;
 use super::{poll, MintSubTopics, NotificationPayload};
 use crate::event::MintEvent;
+use crate::mint_url::MintUrl;
+use crate::wallet::mint_connector::http_client::authorize_request;
 use crate::wallet::util::escape_log_value;
 
 /// Topic this client is subscribed to, and what it is subscribed under.
@@ -89,20 +91,23 @@ pub(super) async fn run(
         biased;
         _ = &mut shutdown => return Outcome::Done,
         connected = async {
-            let headers = auth_headers(bus).await;
+            let headers = auth_headers(bus, &url).await?;
             let header_refs: Vec<(&str, &str)> =
                 headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-            bus.connector.connect_websocket(&url, &header_refs).await
+            bus.connector
+                .connect_websocket(url.as_str(), &header_refs)
+                .await
+                .map_err(|err| {
+                    tracing::error!("Error connecting: {err:?}");
+                    map_ws_error(err)
+                })
         } => connected,
     };
 
     let (sender, receiver) = match connected {
         Ok(pair) => pair,
-        Err(err) => {
-            tracing::error!("Error connecting: {err:?}");
-            return Outcome::ConnectFailed(map_ws_error(err));
-        }
+        Err(err) => return Outcome::ConnectFailed(err),
     };
 
     tracing::debug!("Connected to {}", url);
@@ -512,7 +517,7 @@ fn next_request_id(req_id: &mut usize) -> usize {
 }
 
 /// The mint's `/v1/ws` endpoint, on the scheme matching its HTTP one.
-fn websocket_url(bus: &MintBus) -> Result<String, PubsubError> {
+fn websocket_url(bus: &MintBus) -> Result<url::Url, PubsubError> {
     let mut url = bus
         .mint_url
         .join_paths(&["v1", "ws"])
@@ -522,14 +527,35 @@ fn websocket_url(bus: &MintBus) -> Result<String, PubsubError> {
     url.set_scheme(scheme)
         .map_err(|()| PubsubError::InternalStr(format!("could not set the {scheme} scheme")))?;
 
-    Ok(url.to_string())
+    Ok(url)
+}
+
+/// The auth header for the websocket handshake to `url`
+///
+/// A v3 BAT signs the handshake as the mint records it (NUT-22): `GET`, the
+/// path relative to the mint URL, and an empty body.
+fn ws_auth_header(
+    mint_url: &MintUrl,
+    url: &url::Url,
+    auth_token: AuthToken,
+) -> Result<(&'static str, String), crate::Error> {
+    let auth_token = authorize_request(mint_url, Some(auth_token), "GET", url, &[])?
+        .ok_or_else(|| crate::Error::Custom("Authorization dropped the auth token".to_string()))?;
+    let header_key = match &auth_token {
+        AuthToken::ClearAuth(_) => "Clear-auth",
+        AuthToken::BlindAuth(_) => "Blind-auth",
+    };
+    Ok((header_key, auth_token.to_string()))
 }
 
 /// NUT-22 auth headers for the upgrade request, when the wallet has a token.
 ///
 /// A missing token is not fatal: an unauthenticated mint needs none, and one
 /// that does will reject the upgrade and say so.
-async fn auth_headers(bus: &MintBus) -> Vec<(&'static str, String)> {
+async fn auth_headers(
+    bus: &MintBus,
+    url: &url::Url,
+) -> Result<Vec<(&'static str, String)>, PubsubError> {
     let auth_wallet = bus.connector.get_auth_wallet().await;
 
     let token = match auth_wallet.as_ref() {
@@ -547,19 +573,14 @@ async fn auth_headers(bus: &MintBus) -> Vec<(&'static str, String)> {
     };
 
     match token {
-        Some(cdk_common::AuthToken::ClearAuth(token)) => {
-            vec![(
-                "Clear-auth",
-                cdk_common::AuthToken::ClearAuth(token).to_string(),
-            )]
+        Some(auth_token) => {
+            let header = ws_auth_header(&bus.mint_url, url, auth_token).map_err(|err| {
+                tracing::error!("Could not authorize websocket request: {err}");
+                PubsubError::InternalStr(err.to_string())
+            })?;
+            Ok(vec![header])
         }
-        Some(cdk_common::AuthToken::BlindAuth(token)) => {
-            vec![(
-                "Blind-auth",
-                cdk_common::AuthToken::BlindAuth(token).to_string(),
-            )]
-        }
-        None => Vec::new(),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -798,6 +819,56 @@ mod tests {
             started.elapsed() >= CLOSE_TIMEOUT,
             "the close returned after {:?}, so it never waited on the socket",
             started.elapsed()
+        );
+    }
+
+    /// A v3 BAT on the websocket handshake signs the request the mint
+    /// records for it: `GET /v1/ws` relative to the mint URL, empty body
+    #[test]
+    fn ws_handshake_signs_v3_blind_auth() {
+        use std::str::FromStr;
+
+        use cdk_common::nuts::nut01::BlsG1PublicKey;
+        use cdk_common::nuts::nut22::AuthorizedRequest;
+        use cdk_common::{AuthProof, BlindAuthToken, Id};
+
+        for mint in ["https://mint.example", "https://mint.example/Bitcoin"] {
+            let mint_url = MintUrl::from_str(mint).expect("mint url");
+            let mut url = mint_url.join_paths(&["v1", "ws"]).expect("ws url");
+            url.set_scheme("wss").expect("scheme");
+
+            let (secret, key) = crate::secret::Secret::generate_v3();
+            let mut token = BlindAuthToken::new(AuthProof {
+                keyset_id: Id::from_bytes(&[[2u8].as_slice(), &[1; 32]].concat()).expect("v3 id"),
+                secret,
+                c: BlsG1PublicKey::hash_to_curve(b"c").into(),
+                dleq: None,
+                witness: None,
+            });
+            token.signing_key = Some(key);
+
+            let (header_key, header_value) =
+                ws_auth_header(&mint_url, &url, AuthToken::BlindAuth(Box::new(token)))
+                    .expect("authorized");
+            assert_eq!(header_key, "Blind-auth");
+
+            let sent = BlindAuthToken::from_str(&header_value).expect("token");
+            sent.auth_proof
+                .verify_request(&AuthorizedRequest::new("GET", "/v1/ws", b""))
+                .expect("witness signs the handshake the mint records");
+            assert!(sent
+                .auth_proof
+                .verify_request(&AuthorizedRequest::new("POST", "/v1/ws", b""))
+                .is_err());
+        }
+
+        // Clear auth passes through unchanged.
+        let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");
+        let url = mint_url.join_paths(&["v1", "ws"]).expect("ws url");
+        assert_eq!(
+            ws_auth_header(&mint_url, &url, AuthToken::ClearAuth("cat".to_string()))
+                .expect("clear auth"),
+            ("Clear-auth", "cat".to_string())
         );
     }
 
