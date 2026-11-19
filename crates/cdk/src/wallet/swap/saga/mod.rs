@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 
+use cdk_common::nut00::SpendInfo;
+use cdk_common::nuts::nut13::derive_v3_secret_key;
 use cdk_common::wallet::{
     KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
     WalletSagaState,
@@ -43,6 +45,7 @@ use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
+use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::{nut10, Proofs, SpendingConditions, State};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -205,6 +208,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 input_ys,
                 spending_conditions,
                 pre_swap,
+                proof_reservation,
                 saga,
             },
         })
@@ -227,6 +231,17 @@ impl<'a> SwapSaga<'a, Prepared> {
         let unit = &self.wallet.unit;
         let operation_id = self.state_data.operation_id;
 
+        let mut swap_request = self.state_data.pre_swap.swap_request.clone();
+        if let Err(err) = self
+            .wallet
+            .sign_v3_swap(&mut swap_request, &Default::default())
+            .await
+        {
+            tracing::error!("Failed to sign v3 swap inputs: {}", err);
+            execute_compensations(&mut self.compensations).await?;
+            return Err(err);
+        }
+
         let mut saga = self.state_data.saga.clone();
         saga.update_state(WalletSagaState::Swap(SwapSagaState::SwapRequested));
         if let OperationData::Swap(ref mut data) = saga.data {
@@ -237,12 +252,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             return Err(Error::ConcurrentUpdate);
         }
 
-        let swap_response = match self
-            .wallet
-            .client
-            .post_swap(self.state_data.pre_swap.swap_request.clone())
-            .await
-        {
+        let swap_response = match self.wallet.client.post_swap(swap_request).await {
             Ok(response) => response,
             Err(err) => {
                 if err.is_definitive_failure() {
@@ -340,6 +350,31 @@ impl<'a> SwapSaga<'a, Prepared> {
                     })
                     .collect::<Result<Vec<ProofInfo>, _>>()?;
                 added_proofs = send_proofs_info;
+
+                // Standalone swaps hand `send_proofs` directly to the caller, so
+                // unlocked v3 outputs need their bearer `k` attached (NUT-00),
+                // while `localstore` and nested sagas keep `spend_info: None`.
+                if self.state_data.proof_reservation == ProofReservation::Reserve
+                    && active_keyset_id.get_version() == KeySetVersion::Version02
+                {
+                    for proof in &mut proofs_to_send {
+                        if proof.spend_info.is_none() {
+                            let index = self
+                                .state_data
+                                .pre_swap
+                                .pre_mint_secrets
+                                .secrets
+                                .iter()
+                                .find(|premint| premint.secret == proof.secret)
+                                .and_then(|premint| premint.derivation_index)
+                                .ok_or(Error::V3ProofNotSpendable)?;
+                            let key =
+                                derive_v3_secret_key(&self.wallet.seed, proof.keyset_id, index)?;
+                            proof.spend_info = Some(SpendInfo::bearer(key));
+                        }
+                        proof.witness = None;
+                    }
+                }
 
                 change_proofs = proofs_to_keep;
                 send_proofs = Some(proofs_to_send);
@@ -789,6 +824,137 @@ mod tests {
                     .unwrap(),
                 None
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v3_standalone_swap_attaches_bearer_spend_info_without_persisting_keys() {
+        use std::collections::BTreeMap;
+
+        use cdk_common::wallet::KeysetLoadPolicy;
+        use cdk_common::CurrencyUnit;
+
+        use crate::nuts::{Id, KeySet, Keys, MintSecretKey};
+        use crate::wallet::test_utils::test_keyset;
+
+        let mut signing_keys = BTreeMap::new();
+        let mut public_keys = BTreeMap::new();
+        for power in 0..8u8 {
+            let amount = Amount::from(1u64 << power);
+            let key = MintSecretKey::generate_bls().expect("OS randomness");
+            public_keys.insert(amount, key.public_key());
+            signing_keys.insert(amount, key);
+        }
+        let keys = Keys::new(public_keys);
+        let v3_keyset = KeySet {
+            id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let mut legacy_keyset = test_keyset();
+        legacy_keyset.active = Some(false);
+
+        for reservation in [ProofReservation::Reserve, ProofReservation::Skip] {
+            let db = create_test_db().await;
+            let mint_url = test_mint_url();
+            db.add_mint(mint_url.clone(), None).await.unwrap();
+
+            let mock_client = Arc::new(MockMintConnector::new());
+            mock_client.set_mint_keys_response(Ok(vec![legacy_keyset.clone(), v3_keyset.clone()]));
+            let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+            wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+            let input_info = test_proof_info(test_keyset_id(), 16, mint_url);
+            let input_y = input_info.y;
+            let input_proof = input_info.proof.clone();
+            db.update_proofs(vec![input_info], vec![]).await.unwrap();
+            if reservation == ProofReservation::Skip {
+                let parent_op = uuid::Uuid::new_v4();
+                db.reserve_proofs(vec![input_y], &parent_op).await.unwrap();
+            }
+
+            let prepared = SwapSaga::new(&wallet)
+                .prepare(
+                    Some(Amount::from(10)),
+                    SplitTarget::default(),
+                    vec![input_proof],
+                    None,
+                    false,
+                    false,
+                    reservation,
+                )
+                .await
+                .expect("prepare v3 swap");
+
+            let signatures = prepared
+                .state_data
+                .pre_swap
+                .swap_request
+                .outputs()
+                .iter()
+                .map(|output| BlindSignature {
+                    amount: output.amount,
+                    keyset_id: output.keyset_id,
+                    c: crate::dhke::sign_message(
+                        &signing_keys[&output.amount],
+                        &output.blinded_secret,
+                    )
+                    .unwrap(),
+                    dleq: None,
+                })
+                .collect();
+            mock_client.set_post_swap_response(Ok(SwapResponse { signatures }));
+
+            let send_proofs = prepared
+                .execute()
+                .await
+                .expect("execute v3 swap")
+                .into_send_proofs()
+                .expect("send proofs");
+
+            assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(10));
+            match reservation {
+                ProofReservation::Reserve => {
+                    for proof in &send_proofs {
+                        let secret_point = proof.secret.v3_point().expect("v3 secret point");
+                        let spend_info = proof
+                            .spend_info
+                            .as_ref()
+                            .expect("standalone swap returns bearer spend_info");
+                        let reconstructed = spend_info
+                            .reconstruct(&secret_point, None)
+                            .expect("valid bearer spend_info");
+                        assert_eq!(
+                            reconstructed.key_path_key.expect("bearer key").public_key(),
+                            secret_point
+                        );
+                        assert!(proof.witness.is_none());
+                    }
+                }
+                ProofReservation::Skip => {
+                    assert!(
+                        send_proofs.iter().all(|proof| proof.spend_info.is_none()),
+                        "nested sagas handle their own spend_info lifecycle"
+                    );
+                }
+            }
+
+            // `localstore` never persists raw bearer private keys on seed-derived proofs.
+            let stored = db
+                .get_proofs(
+                    None,
+                    None,
+                    Some(vec![State::Reserved, State::Unspent]),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!stored.is_empty());
+            assert!(stored.iter().all(|info| info.proof.spend_info.is_none()));
+            assert!(stored.iter().all(|info| info.derivation_index.is_some()));
         }
     }
 }

@@ -10,6 +10,7 @@ use cdk_common::wallet::{KeysetLoadPolicy, WalletSaga};
 use uuid::Uuid;
 
 use crate::nuts::{PreSwap, ProofId, Proofs, SpendingConditions};
+use crate::wallet::swap::ProofReservation;
 use crate::Amount;
 
 /// Initial state - operation ID assigned but no work done yet.
@@ -39,6 +40,8 @@ pub struct Prepared {
     pub spending_conditions: Option<SpendingConditions>,
     /// Pre-swap data (request and secrets)
     pub pre_swap: PreSwap,
+    /// Reservation mode used for this swap
+    pub proof_reservation: ProofReservation,
     /// Ephemeral key if P2BK was used
     /// The persisted saga for optimistic locking (contains recovery data)
     pub saga: WalletSaga,
@@ -52,6 +55,7 @@ impl fmt::Debug for Prepared {
             .field("input_ys", &"[REDACTED]")
             .field("input_y_count", &self.input_ys.len())
             .field("spending_conditions", &self.spending_conditions)
+            .field("proof_reservation", &self.proof_reservation)
             .field(
                 "input_amounts",
                 &self
@@ -129,6 +133,7 @@ mod tests {
     use super::{Finalized, Prepared};
     use crate::nuts::{PreMintSecrets, PreSwap, SwapRequest};
     use crate::secret::Secret;
+    use crate::wallet::swap::ProofReservation;
     use crate::wallet::test_utils::{test_keyset_id, test_mint_url, test_proof};
     use crate::Amount;
 
@@ -182,6 +187,7 @@ mod tests {
                 fee: Amount::from(0),
                 p2bk_secret_keys: None,
             },
+            proof_reservation: ProofReservation::Reserve,
             saga: swap_saga(operation_id),
         };
         let finalized = Finalized {
