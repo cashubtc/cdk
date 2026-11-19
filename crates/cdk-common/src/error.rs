@@ -116,6 +116,9 @@ pub enum Error {
     /// The wallet holds no key to spend a v3 proof
     #[error("No key to spend this v3 proof")]
     V3ProofNotSpendable,
+    /// Nutroot outputs require a v3 keyset
+    #[error("Nutroot payments require a v3 keyset")]
+    NutrootRequiresV3Keyset,
     /// A received v3 proof discloses a leaf the acceptance policy refuses
     #[error("A disclosed condition leaf is not acceptable")]
     V3LeafPolicy,
@@ -808,6 +811,7 @@ impl Error {
         match self {
             // Logic/Validation Errors (Safe to revert)
             Self::AmountKey
+            | Self::NutrootRequiresV3Keyset
             | Self::KeysetUnknown(_)
             | Self::UnsupportedUnit
             | Self::InvoiceAmountUndefined
