@@ -122,6 +122,7 @@ async def test_wallet_db_proofs_by_ys(wallet_db):
             witness=None,
             dleq=None,
             p2pk_e=None,
+            spend_info=None,
         )
 
         y = cdk.PublicKey(hex=cdk.proof_y(proof))
