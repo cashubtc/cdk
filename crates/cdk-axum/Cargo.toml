@@ -33,6 +33,7 @@ moka = { version = "0.12.10", features = ["future"] }
 serde_json.workspace = true
 serde.workspace = true
 sha2 = "0.11"
+thiserror.workspace = true
 maud = { workspace = true, optional = true }
 redis = { version = "0.31.0", default-features = false, features = [
     "tokio-rustls-comp",
@@ -45,6 +46,7 @@ cdk-fake-wallet = { workspace = true }
 cdk-sqlite = { workspace = true, features = ["mint"] }
 cdk-signatory = { workspace = true }
 bip39 = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread"] }
 
 [lints]
 workspace = true

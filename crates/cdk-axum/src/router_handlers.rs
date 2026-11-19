@@ -109,6 +109,11 @@ pub(crate) async fn get_keysets(
     Ok(Json(state.mint.keysets()))
 }
 
+/// Refuses a connection the mint has no slot for before the upgrade, so the
+/// client reads a plain HTTP error instead of a socket closed a moment later.
+///
+/// The slot is claimed after authentication, so an unauthenticated client
+/// cannot occupy one.
 #[instrument(skip_all)]
 pub(crate) async fn ws_handler(
     auth: AuthHeader,
@@ -124,11 +129,23 @@ pub(crate) async fn ws_handler(
         .await
         .map_err(into_response)?;
 
+    let slot = state.claim_ws_connection().ok_or_else(|| {
+        tracing::warn!("Refusing a WebSocket connection, the mint is at capacity");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "websocket capacity reached",
+        )
+            .into_response()
+    })?;
+
     // Tie the connection to the mint's lifecycle before upgrading, so a
     // stopped mint refuses it and a stopping mint can close it.
     let connection = state.mint.track_connection().map_err(into_response)?;
 
-    Ok(ws.on_upgrade(|ws| main_websocket(ws, state, connection)))
+    Ok(ws.on_upgrade(move |ws| async move {
+        let _slot = slot;
+        main_websocket(ws, state, connection).await
+    }))
 }
 
 /// Check whether a proof is spent already or is pending in a transaction

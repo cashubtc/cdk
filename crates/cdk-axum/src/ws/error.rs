@@ -1,4 +1,4 @@
-use cdk::nuts::nut17::ws::WsErrorBody;
+use cdk::nuts::nut17::ws::{WsErrorBody, WS_SERVER_BUSY_CODE};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub enum WsError {
     InvalidParams,
     /// Internal JSON-RPC error.
     InternalError,
+    /// The server is at a configured ceiling and cannot take the request now.
+    ServerBusy,
 }
 
 impl From<WsError> for WsErrorBody {
@@ -25,6 +27,7 @@ impl From<WsError> for WsErrorBody {
             WsError::MethodNotFound => (-32601, "Method not found".to_string()),
             WsError::InvalidParams => (-32602, "Invalid params".to_string()),
             WsError::InternalError => (-32603, "Internal error".to_string()),
+            WsError::ServerBusy => (WS_SERVER_BUSY_CODE, "Server busy".to_string()),
         };
         WsErrorBody { code: id, message }
     }

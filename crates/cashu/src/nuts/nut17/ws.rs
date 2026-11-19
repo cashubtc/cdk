@@ -116,6 +116,13 @@ pub struct WsNotification<T> {
     pub params: T,
 }
 
+/// Error code a mint answers with when it cannot take a request now, taken
+/// from the implementation-defined -32000 range JSON-RPC 2.0 reserves.
+///
+/// A client can ask for the same thing again after this one, which is not true
+/// of any other code NUT-17 uses.
+pub const WS_SERVER_BUSY_CODE: i32 = -32000;
+
 /// Websocket error
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WsErrorBody {

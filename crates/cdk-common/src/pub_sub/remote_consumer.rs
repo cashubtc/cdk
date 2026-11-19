@@ -18,6 +18,15 @@ const STREAM_CONNECTION_BACKOFF: Duration = Duration::from_millis(2_000);
 
 const STREAM_CONNECTION_MAX_BACKOFF: Duration = Duration::from_millis(30_000);
 
+/// How long a consumer polls before asking an endpoint that refused a stream
+/// whether it will serve one now.
+///
+/// A browser cannot read the refusal's status, so a mint that is merely at
+/// capacity is indistinguishable from one with no websocket route and the
+/// refusal cannot be final; an endpoint that really has none pays one
+/// handshake per interval.
+const STREAM_UNSUPPORTED_REPROBE: Duration = Duration::from_millis(300_000);
+
 const INTERNAL_POLL_SIZE: usize = 1_000;
 
 const POLL_SLEEP: Duration = Duration::from_millis(2_000);
@@ -176,9 +185,19 @@ where
 
         let mut backoff = STREAM_CONNECTION_BACKOFF;
         let mut retry_at = None;
+        let mut reprobe_at: Option<Instant> = None;
 
         loop {
-            if (!stream_supported && !poll_supported)
+            if reprobe_at
+                .map(|reprobe_at| reprobe_at < Instant::now())
+                .unwrap_or(false)
+            {
+                reprobe_at = None;
+                retry_at = None;
+                stream_supported = true;
+            }
+
+            if (!stream_supported && reprobe_at.is_none() && !poll_supported)
                 || !instance
                     .still_running
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -225,11 +244,16 @@ where
                     )
                     .await
                 {
-                    if matches!(&err, Error::NotSupported | Error::Terminal(_)) {
-                        stream_supported = false;
-                    } else {
-                        retry_at = Some(Instant::now() + backoff);
-                        backoff = backoff.saturating_mul(2).min(STREAM_CONNECTION_MAX_BACKOFF);
+                    match &err {
+                        Error::NotSupported => {
+                            stream_supported = false;
+                            reprobe_at = Some(Instant::now() + STREAM_UNSUPPORTED_REPROBE);
+                        }
+                        Error::Terminal(_) => stream_supported = false,
+                        _ => {
+                            retry_at = Some(Instant::now() + backoff);
+                            backoff = backoff.saturating_mul(2).min(STREAM_CONNECTION_MAX_BACKOFF);
+                        }
                     }
                     tracing::error!("Long connection failed with error {:?}", err);
                 } else {
@@ -267,9 +291,9 @@ where
                     }
                     tracing::error!("Polling failed with error {:?}", err);
                 }
-
-                sleep(POLL_SLEEP).await;
             }
+
+            sleep(POLL_SLEEP).await;
         }
     }
 
@@ -490,7 +514,7 @@ mod tests {
 
     use super::{
         InternalRelay, RemoteActiveConsumer, StreamCtrl, SubscribeMessage, Transport,
-        INTERNAL_POLL_SIZE,
+        INTERNAL_POLL_SIZE, STREAM_UNSUPPORTED_REPROBE,
     };
     use crate::pub_sub::remote_consumer::Consumer;
     use crate::pub_sub::test::{CustomPubSub, IndexTest, Message};
@@ -541,7 +565,14 @@ mod tests {
     struct FailingStreamTransport {
         name_ctr: AtomicUsize,
         attempts: Arc<AtomicUsize>,
-        terminal: bool,
+        failure: StreamFailure,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StreamFailure {
+        Terminal,
+        Transient,
+        NotSupported,
     }
 
     impl TestTransport {
@@ -570,13 +601,13 @@ mod tests {
     }
 
     impl FailingStreamTransport {
-        fn new(terminal: bool) -> (Self, Arc<AtomicUsize>) {
+        fn new(failure: StreamFailure) -> (Self, Arc<AtomicUsize>) {
             let attempts = Arc::new(AtomicUsize::new(0));
             (
                 Self {
                     name_ctr: AtomicUsize::new(1),
                     attempts: attempts.clone(),
-                    terminal,
+                    failure,
                 },
                 attempts,
             )
@@ -669,9 +700,12 @@ mod tests {
             _reply_to: InternalRelay<Self::Spec>,
         ) -> Result<(), Error> {
             self.attempts.fetch_add(1, Ordering::Relaxed);
-            match self.terminal {
-                true => Err(Error::Terminal("permanent failure".to_string())),
-                false => Err(Error::InternalStr("temporary failure".to_string())),
+            match self.failure {
+                StreamFailure::Terminal => Err(Error::Terminal("permanent failure".to_string())),
+                StreamFailure::Transient => {
+                    Err(Error::InternalStr("temporary failure".to_string()))
+                }
+                StreamFailure::NotSupported => Err(Error::NotSupported),
             }
         }
 
@@ -925,7 +959,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn terminal_stream_failure_is_not_retried() {
-        let (transport, attempts) = FailingStreamTransport::new(true);
+        let (transport, attempts) = FailingStreamTransport::new(StreamFailure::Terminal);
         let consumer = Consumer::new(transport, false, ());
         let _subscription = consumer
             .subscribe(SubscriptionReq::Foo("t".to_owned(), 1))
@@ -939,8 +973,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_unsupported_stream_is_probed_again() {
+        let (transport, attempts) = FailingStreamTransport::new(StreamFailure::NotSupported);
+        let consumer = Consumer::new(transport, false, ());
+        let _subscription = consumer
+            .subscribe(SubscriptionReq::Foo("t".to_owned(), 1))
+            .expect("subscribe");
+
+        wait_for_attempts(&attempts, 1).await;
+
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE / 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "a refused stream is polled, not hammered"
+        );
+
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE).await;
+        wait_for_attempts(&attempts, 2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transient_stream_failures_use_increasing_backoff() {
-        let (transport, attempts) = FailingStreamTransport::new(false);
+        let (transport, attempts) = FailingStreamTransport::new(StreamFailure::Transient);
         let consumer = Consumer::new(transport, false, ());
         let _subscription = consumer
             .subscribe(SubscriptionReq::Foo("t".to_owned(), 1))

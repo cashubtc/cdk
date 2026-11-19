@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use bitcoin::hashes::{sha256, Hash};
 use cdk::nuts::{CurrencyUnit, PublicKey};
 use cdk::Amount;
-use cdk_axum::cache;
+use cdk_axum::{cache, WsLimits};
 use cdk_common::common::QuoteTTL;
 use cdk_common::redact::url_for_logs;
 use config::{Config, ConfigError, File, FileFormat};
@@ -1209,8 +1209,8 @@ pub struct Prometheus {
     pub port: Option<u16>,
 }
 
-/// Transaction limits configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Transaction and endpoint limits configuration
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     /// Maximum number of inputs allowed per transaction (swap/melt)
     #[serde(default = "default_max_inputs")]
@@ -1218,13 +1218,36 @@ pub struct Limits {
     /// Maximum number of outputs allowed per transaction (mint/swap/melt)
     #[serde(default = "default_max_outputs")]
     pub max_outputs: usize,
+    /// Maximum concurrent websocket connections across the whole mint
+    #[serde(default = "default_ws_max_connections")]
+    pub ws_max_connections: usize,
+    /// Maximum concurrent subscriptions on one websocket connection
+    #[serde(default = "default_ws_max_subscriptions_per_connection")]
+    pub ws_max_subscriptions_per_connection: usize,
+    /// Maximum filters accepted in a single websocket subscription request
+    #[serde(default = "default_ws_max_filters_per_subscription")]
+    pub ws_max_filters_per_subscription: usize,
+}
+
+impl Limits {
+    /// The websocket ceilings this section configures.
+    pub fn ws_limits(&self) -> WsLimits {
+        WsLimits {
+            max_connections: self.ws_max_connections,
+            max_subscriptions_per_connection: self.ws_max_subscriptions_per_connection,
+            max_filters_per_subscription: self.ws_max_filters_per_subscription,
+        }
+    }
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_inputs: 1000,
-            max_outputs: 1000,
+            max_inputs: default_max_inputs(),
+            max_outputs: default_max_outputs(),
+            ws_max_connections: default_ws_max_connections(),
+            ws_max_subscriptions_per_connection: default_ws_max_subscriptions_per_connection(),
+            ws_max_filters_per_subscription: default_ws_max_filters_per_subscription(),
         }
     }
 }
@@ -1235,6 +1258,18 @@ fn default_max_inputs() -> usize {
 
 fn default_max_outputs() -> usize {
     1000
+}
+
+fn default_ws_max_connections() -> usize {
+    WsLimits::DEFAULT_MAX_CONNECTIONS
+}
+
+fn default_ws_max_subscriptions_per_connection() -> usize {
+    WsLimits::DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION
+}
+
+fn default_ws_max_filters_per_subscription() -> usize {
+    WsLimits::DEFAULT_MAX_FILTERS_PER_SUBSCRIPTION
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2925,5 +2960,35 @@ max_melt = 500000
 
         // Cleanup test file
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The TOML loader rejects unknown fields, so a key documented in the
+    /// example but missing from `Limits` would break startup for anyone copying
+    /// it.
+    #[test]
+    fn example_config_limits_section_parses() {
+        let example = include_str!("../example.config.toml");
+        let start = example
+            .find("[limits]")
+            .expect("example config documents a limits section");
+        let section = match example[start + 1..].find("\n[") {
+            Some(offset) => &example[start..start + 1 + offset],
+            None => &example[start..],
+        };
+
+        let settings = Settings::try_from_toml(section).expect("limits section parses");
+
+        assert_eq!(
+            settings.limits,
+            Limits::default(),
+            "the documented values must match the code defaults"
+        );
+    }
+
+    /// An un-configured mint keeps serving what it served before the ceilings
+    /// became configurable.
+    #[test]
+    fn ws_limits_mirror_the_library_defaults() {
+        assert_eq!(Limits::default().ws_limits(), WsLimits::default());
     }
 }
