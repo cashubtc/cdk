@@ -19,11 +19,6 @@ mnemonic = "env:CDK_MINTD_MNEMONIC"
 
 # Explicit keyset version: "v1", "v2" or "v3" (BLS12-381, opt-in).
 # Takes precedence over use_keyset_v2. Wallets without BLS support cannot use V3.
-# V3 is experimental and for testing only: it implements only the BLS12-381 half
-# of the V3 keyset specification (NUT-00/NUT-02). Nutroot secrets and the witness
-# required on every V3 input are not implemented, so V3 keysets are not
-# interoperable with a complete V3 implementation and must not be enabled on a
-# production mint.
 # keyset_version = "v3"
 
 # How often, in milliseconds, the embedded signatory reloads keysets from the
@@ -102,7 +97,7 @@ tti = 60
 # command. It is never reapplied automatically during daemon startup.
 [mint_info]
 # name = "cdk-mintd mutiney net mint"
-# Hex pubkey of mint
+# Optional NUT-06 mint identity public key
 # pubkey = ""
 # description = "These are not real sats for testing only"
 # description_long = "A longer mint for testing"
