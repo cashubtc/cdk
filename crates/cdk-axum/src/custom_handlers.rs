@@ -1337,6 +1337,7 @@ mod tests {
             secret: bat_secret,
             c: bat_c,
             dleq: None,
+            witness: None,
         });
         let bat_header = bat.to_string();
 
@@ -1441,6 +1442,7 @@ mod tests {
                 secret: Secret::generate_v3().0,
                 c: dummy_g1,
                 dleq: None,
+                witness: None,
             })
             .to_string()
         };
@@ -1524,7 +1526,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let (bat_secret, _) = Secret::generate_v3();
+        let (bat_secret, bat_key) = Secret::generate_v3();
         let (bat_b, bat_r) = blind_secret(&bat_secret, None, KeySetVersion::Version02).unwrap();
         let bat_sig = mint
             .auth_blind_sign(&BlindedMessage::new(Amount::from(1), auth_keyset.id, bat_b))
@@ -1535,19 +1537,31 @@ mod tests {
             .amount_key(Amount::from(1))
             .expect("auth 1 key");
         let bat_c = unblind_message(&bat_sig.c, &bat_r, &auth_pubkey).unwrap();
-        let valid_v3_bat = BlindAuthToken::new(AuthProof {
+        let check_body = serde_json::json!({ "Ys": [] });
+        let mut auth_proof = AuthProof {
             keyset_id: auth_keyset.id,
             secret: bat_secret,
             c: bat_c,
             dleq: None,
-        })
-        .to_string();
+            witness: None,
+        };
+        auth_proof
+            .sign_request(
+                &cdk::nuts::nut22::AuthorizedRequest::new(
+                    "POST",
+                    "/v1/checkstate",
+                    check_body.to_string().as_bytes(),
+                ),
+                &bat_key,
+            )
+            .unwrap();
+        let valid_v3_bat = BlindAuthToken::new(auth_proof).to_string();
 
         let ok_response = post_json_with_header(
             &free_router,
             "/v1/checkstate",
             Some(("Blind-auth", &valid_v3_bat)),
-            serde_json::json!({ "Ys": [] }),
+            check_body,
         )
         .await;
         assert_eq!(ok_response.status(), StatusCode::OK);
