@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 
+use cdk_common::nut00::transaction::MintQuoteState as QuoteInputState;
+use cdk_common::nuts::nut10::nutroot::sign_input_key_path;
 use cdk_common::wallet::{
     IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction, TransactionDirection,
     TransactionId, TransactionStatus, WalletSaga,
 };
-use cdk_common::{Amount, PaymentMethod};
+use cdk_common::{Amount, PaymentMethod, SecretKey};
 use tracing::instrument;
 
 use crate::dhke::hash_secret_to_curve;
@@ -428,14 +430,36 @@ impl Wallet {
 
             // Build signatures for locked quotes (NUT-20)
             let mut signatures: Vec<Option<String>> = Vec::new();
-            for quote in &quote_infos {
-                if let Some(secret_key) = self.mint_quote_signing_key(quote).await? {
-                    let sig = batch_request
-                        .sign_quote(&quote.id, &secret_key)
-                        .map_err(|e| Error::Custom(format!("NUT-20 signing failed: {}", e)))?;
-                    signatures.push(Some(sig));
-                } else {
-                    signatures.push(None);
+            if super::v3_outputs(blinded_messages) {
+                // A v3 batch is one transaction: every quote signs its own
+                // input digest over the batch transcript.
+                let mut keys = Vec::with_capacity(quote_infos.len());
+                let mut states = Vec::with_capacity(quote_infos.len());
+                for quote in &quote_infos {
+                    let Some((secret_key, state)) =
+                        self.v3_replay_quote_input(saga_id, quote).await
+                    else {
+                        return Ok(None);
+                    };
+                    keys.push(secret_key);
+                    states.push(state);
+                }
+                let transaction = batch_request.transaction(&states)?;
+                for (index, key) in keys.iter().enumerate() {
+                    signatures.push(Some(
+                        sign_input_key_path(&transaction, index, key)?.to_string(),
+                    ));
+                }
+            } else {
+                for quote in &quote_infos {
+                    if let Some(secret_key) = self.mint_quote_signing_key(quote).await? {
+                        let sig = batch_request
+                            .sign_quote(&quote.id, &secret_key)
+                            .map_err(|e| Error::Custom(format!("NUT-20 signing failed: {}", e)))?;
+                        signatures.push(Some(sig));
+                    } else {
+                        signatures.push(None);
+                    }
                 }
             }
 
@@ -534,8 +558,18 @@ impl Wallet {
             signature: None,
         };
 
-        // Sign the request if the quote has a signing key (required for bolt12)
-        if let Some(secret_key) = self.mint_quote_signing_key(&quote).await? {
+        if super::v3_outputs(blinded_messages) {
+            // Minting onto v3 is a transaction: the locked quote signs its
+            // input digest, which binds the quote's current amount_issued.
+            let Some((secret_key, state)) = self.v3_replay_quote_input(saga_id, &quote).await
+            else {
+                return Ok(None);
+            };
+            let transaction = mint_request.transaction(&state)?;
+            mint_request.signature =
+                Some(sign_input_key_path(&transaction, 0, &secret_key)?.to_string());
+        } else if let Some(secret_key) = self.mint_quote_signing_key(&quote).await? {
+            // Sign the request if the quote has a signing key (required for bolt12)
             if let Err(e) = mint_request.sign(&secret_key) {
                 tracing::warn!(
                     "Issue saga {} - failed to sign mint request: {}, cannot replay",
@@ -613,6 +647,61 @@ impl Wallet {
             counter_end,
         )
         .await
+    }
+
+    /// The signing key and committed state of a v3 quote input being replayed
+    ///
+    /// The quote's `amount_issued` is read from the mint again, as when the
+    /// request was first signed: a request the mint never saw then replays
+    /// with the same witness. `None` means the replay cannot be signed, either
+    /// because the wallet holds no key for the quote's lock or because the
+    /// mint's quote state could not be read.
+    async fn v3_replay_quote_input(
+        &self,
+        saga_id: &uuid::Uuid,
+        quote: &cdk_common::wallet::MintQuote,
+    ) -> Option<(SecretKey, QuoteInputState)> {
+        let secret_key = match self.mint_quote_signing_key(quote).await {
+            Ok(Some(secret_key)) => secret_key,
+            Ok(None) => {
+                tracing::warn!(
+                    "Issue saga {} - no signing key for v3 mint quote {}, cannot replay",
+                    saga_id,
+                    quote.id
+                );
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Issue saga {} - failed to load the signing key for mint quote {}: {}, cannot replay",
+                    saga_id,
+                    quote.id,
+                    escape_log_value(&e)
+                );
+                return None;
+            }
+        };
+        match self
+            .refresh_reserved_mint_quote_accounting(&quote.id, saga_id)
+            .await
+        {
+            Ok(fresh) => Some((
+                secret_key.clone(),
+                QuoteInputState {
+                    lock_key: secret_key.public_key(),
+                    issued: fresh.amount_issued,
+                },
+            )),
+            Err(e) => {
+                tracing::warn!(
+                    "Issue saga {} - failed to refresh mint quote {}: {}, cannot replay",
+                    saga_id,
+                    quote.id,
+                    escape_log_value(&e)
+                );
+                None
+            }
+        }
     }
 
     /// Compensate an issue saga by releasing the quote and deleting the saga.
@@ -1248,5 +1337,126 @@ mod tests {
 
         let mint_quote = db.get_mint_quote(&quote_id).await.unwrap().unwrap();
         assert!(mint_quote.used_by_operation.is_none());
+    }
+
+    /// A replayed v3 mint signs the transaction's input digest, binding the
+    /// quote's lock key and the `amount_issued` the mint reports, as the
+    /// original request did.
+    #[tokio::test]
+    async fn test_recover_issue_replay_signs_v3_quote_input() {
+        use cdk_common::nuts::nut10::nutroot::verify_quote_input;
+        use cdk_common::SecretKey;
+
+        use super::super::QuoteInputState;
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let keys = crate::nuts::Keys::new(
+            (0..8u32)
+                .map(|power| {
+                    (
+                        Amount::from(1u64 << power),
+                        crate::nuts::MintSecretKey::generate_bls()
+                            .unwrap()
+                            .public_key(),
+                    )
+                })
+                .collect(),
+        );
+        let keyset = crate::nuts::KeySet {
+            id: cdk_common::nut02::Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let keyset_id = keyset.id;
+
+        let secret_key = SecretKey::generate();
+        let mut mint_quote = test_mint_quote(mint_url.clone());
+        mint_quote.secret_key = Some(secret_key.clone());
+        mint_quote.used_by_operation = Some(saga_id.to_string());
+        let quote_id = mint_quote.id.clone();
+        db.add_mint_quote(mint_quote.clone()).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_active_keyset(keyset);
+        // The mint has issued 8 from this quote already.
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            cdk_common::MintQuoteResponse::Bolt11(cdk_common::nut23::MintQuoteBolt11Response {
+                quote: quote_id.clone(),
+                request: mint_quote.request.clone(),
+                amount: mint_quote.amount,
+                unit: Some(CurrencyUnit::Sat),
+                method: mint_quote.payment_method.clone(),
+                amount_paid: Amount::from(1000),
+                amount_issued: Amount::from(8),
+                updated_at: 1,
+                state: cdk_common::nut23::QuoteState::Paid,
+                expiry: Some(mint_quote.expiry),
+                pubkey: Some(secret_key.public_key()),
+            }),
+        );
+        // The replay is refused and nothing restores, which is enough to
+        // capture what the wallet sent.
+        mock_client.push_post_mint_response(Err(crate::Error::Custom("Mint failed".to_string())));
+        mock_client._set_restore_response(Ok(RestoreResponse {
+            outputs: vec![],
+            signatures: vec![],
+        }));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8]));
+        let outputs = PreMintSecrets::from_seed(
+            keyset_id,
+            0,
+            &wallet.seed,
+            Amount::from(8),
+            &SplitTarget::None,
+            &fee_and_amounts,
+        )
+        .unwrap()
+        .blinded_messages();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Issue(IssueSagaState::MintRequested),
+            Amount::from(8),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Mint(MintOperationData::new_single(
+                quote_id.clone(),
+                Amount::from(8),
+                Some(0),
+                Some(1),
+                Some(outputs.clone()),
+            )),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let result = wallet
+            .resume_issue_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
+            .await;
+        assert!(matches!(result, Err(crate::Error::InvalidMintResponse(_))));
+
+        let requests = mock_client.post_mint_requests();
+        assert_eq!(requests.len(), 1, "a v3 request has no legacy retry");
+        let request = &requests[0].1;
+        assert_eq!(request.outputs, outputs);
+        let transaction = |issued: u64| {
+            request
+                .transaction(&QuoteInputState {
+                    lock_key: secret_key.public_key(),
+                    issued: Amount::from(issued),
+                })
+                .unwrap()
+        };
+        verify_quote_input(&transaction(8), 0, request.signature.as_deref(), 0).unwrap();
+        // The witness commits the refreshed amount_issued, not a stale one.
+        assert!(verify_quote_input(&transaction(0), 0, request.signature.as_deref(), 0).is_err());
     }
 }
