@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cdk_common::database::{self, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
-use cdk_common::wallet::ProofInfo;
+use cdk_common::wallet::{ProofInfo, WalletKeySetInfo};
 use cdk_common::{AuthProof, Id, Keys, MintInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -222,7 +222,7 @@ impl AuthWallet {
             .await?;
 
         match metadata.keysets.get(&keyset_id) {
-            Some(keyset) if keyset.unit == CurrencyUnit::Auth => (),
+            Some(keyset) if keyset.keyset.unit == CurrencyUnit::Auth => (),
             _ => return Err(Error::UnknownKeySet),
         }
 
@@ -241,6 +241,20 @@ impl AuthWallet {
     /// but will fall back to online if needed.
     #[instrument(skip(self))]
     pub async fn load_mint_keysets(&self) -> Result<Vec<KeySetInfo>, Error> {
+        Ok(self
+            .load_auth_keyset_infos()
+            .await?
+            .into_iter()
+            .map(|keyset| keyset.keyset.clone())
+            .collect())
+    }
+
+    /// This wallet's auth keysets, with the fields the mint never serves.
+    ///
+    /// `unlisted_at` lives on [`WalletKeySetInfo`] alone, so a caller that asks
+    /// whether the mint still accepts a keyset needs this view and not the
+    /// flattened [`KeySetInfo`] that [`Self::load_mint_keysets`] returns.
+    async fn load_auth_keyset_infos(&self) -> Result<Vec<Arc<WalletKeySetInfo>>, Error> {
         let metadata = self
             .metadata_cache
             .load_auth(&self.localstore, &self.auth_client)
@@ -249,20 +263,15 @@ impl AuthWallet {
         let auth_keysets = metadata
             .keysets
             .values()
-            .filter_map(|k| {
-                if k.unit == CurrencyUnit::Auth {
-                    Some((*(k.clone())).clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|keyset| keyset.keyset.unit == CurrencyUnit::Auth)
+            .cloned()
             .collect::<Vec<_>>();
 
-        if !auth_keysets.is_empty() {
-            Ok(auth_keysets)
-        } else {
-            Err(Error::UnknownKeySet)
+        if auth_keysets.is_empty() {
+            return Err(Error::UnknownKeySet);
         }
+
+        Ok(auth_keysets)
     }
 
     /// Refresh blind auth keysets by fetching the latest from mint
@@ -277,7 +286,7 @@ impl AuthWallet {
         self.load_mint_keysets().await
     }
 
-    /// Ids of this wallet's auth keysets that have passed their `final_expiry`.
+    /// Ids of this wallet's auth keysets that the mint no longer accepts.
     ///
     /// Reads cached metadata only, so proof queries never trigger network I/O.
     /// A wallet with no cached keysets reports no expired keysets.
@@ -291,8 +300,8 @@ impl AuthWallet {
         Ok(metadata
             .keysets
             .values()
-            .filter(|keyset| keyset.unit == CurrencyUnit::Auth && keyset.is_expired())
-            .map(|keyset| keyset.id)
+            .filter(|keyset| keyset.keyset.unit == CurrencyUnit::Auth && keyset.is_expired())
+            .map(|keyset| keyset.keyset.id)
             .collect())
     }
 
@@ -304,16 +313,17 @@ impl AuthWallet {
     /// up-to-date keyset information for blind auth operations.
     #[instrument(skip(self))]
     pub async fn fetch_active_keyset(&self) -> Result<KeySetInfo, Error> {
-        let keysets = self.refresh_keysets().await?;
+        let keysets = self.load_auth_keyset_infos().await?;
         ensure_cdk!(
-            keysets.iter().any(|keyset| keyset.active),
+            keysets.iter().any(|keyset| keyset.keyset.active),
             Error::NoActiveKeyset
         );
 
         keysets
             .into_iter()
-            .filter(|keyset| keyset.active && !keyset.is_expired())
-            .min_by_key(|keyset| keyset.input_fee_ppk)
+            .filter(|keyset| keyset.keyset.active && !keyset.is_expired())
+            .min_by_key(|keyset| keyset.keyset.input_fee_ppk)
+            .map(|keyset| keyset.keyset.clone())
             .ok_or(Error::ExpiredKeyset)
     }
 
@@ -575,6 +585,7 @@ mod tests {
     use cdk_common::mint_url::MintUrl;
     use cdk_common::nut02::KeySetVersion;
     use cdk_common::nuts::{BlindSignature, KeySet, KeysetResponse, MintKeySet, MintResponse};
+    use cdk_common::util::unix_time;
 
     use super::*;
     use crate::nuts::{Method, RoutePath};
@@ -857,6 +868,46 @@ mod tests {
         ));
     }
 
+    /// An external database implementation can store a row with `active` set
+    /// and `unlisted_at` set, and the unlisted sweep leaves an already marked
+    /// row alone, so `active` on its own cannot pick an auth keyset.
+    #[tokio::test]
+    async fn fetch_active_keyset_skips_an_active_unlisted_auth_keyset() {
+        let vanished = build_auth_keyset(3);
+        let connector = connector_with_auth_keysets(true);
+        assert_ne!(vanished.id, connector.keyset_active.id);
+        assert_ne!(vanished.id, connector.keyset_inactive.id);
+        let wallet = auth_wallet_with_connector(connector).await;
+
+        wallet
+            .localstore
+            .add_mint(wallet.mint_url.clone(), None)
+            .await
+            .unwrap();
+        wallet
+            .localstore
+            .add_mint_keysets(
+                wallet.mint_url.clone(),
+                vec![WalletKeySetInfo {
+                    keyset: KeySetInfo {
+                        id: vanished.id,
+                        unit: CurrencyUnit::Auth,
+                        active: true,
+                        input_fee_ppk: 0,
+                        final_expiry: None,
+                    },
+                    unlisted_at: Some(unix_time()),
+                }],
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            wallet.fetch_active_keyset().await,
+            Err(Error::ExpiredKeyset)
+        ));
+    }
+
     #[tokio::test]
     async fn auth_proof_queries_and_tokens_exclude_expired_keysets() {
         let unexpired = build_auth_keyset(1);
@@ -915,6 +966,71 @@ mod tests {
             .unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].y, expired_proof.y);
+    }
+
+    /// A wallet that restarts holds blind auth tokens on a keyset the mint has
+    /// since dropped. The mint answers error 12001 for every one, so a wallet
+    /// that spends them loses the lot one request at a time.
+    #[tokio::test]
+    async fn a_cold_start_keeps_the_tokens_of_a_vanished_auth_keyset() {
+        let vanished = build_auth_keyset(3);
+        let connector = connector_with_auth_keysets(false);
+        assert_ne!(vanished.id, connector.keyset_active.id);
+        assert_ne!(vanished.id, connector.keyset_inactive.id);
+        let wallet = auth_wallet_with_connector(connector).await;
+
+        wallet
+            .localstore
+            .add_mint(wallet.mint_url.clone(), None)
+            .await
+            .unwrap();
+        wallet
+            .localstore
+            .add_mint_keysets(
+                wallet.mint_url.clone(),
+                vec![WalletKeySetInfo::listed(KeySetInfo {
+                    id: vanished.id,
+                    unit: CurrencyUnit::Auth,
+                    active: true,
+                    input_fee_ppk: 0,
+                    final_expiry: None,
+                })],
+            )
+            .await
+            .unwrap();
+
+        let mut proof =
+            crate::wallet::test_utils::test_proof_info(vanished.id, 1, wallet.mint_url.clone());
+        proof.unit = CurrencyUnit::Auth;
+        wallet
+            .localstore
+            .update_proofs(vec![proof.clone()], vec![])
+            .await
+            .unwrap();
+
+        wallet.refresh_keysets().await.unwrap();
+
+        assert!(
+            wallet.get_blind_auth_token().await.unwrap().is_none(),
+            "the mint dropped the keyset, so the wallet holds no token it can spend"
+        );
+
+        let stored = wallet
+            .localstore
+            .get_proofs(
+                Some(wallet.mint_url.clone()),
+                Some(CurrencyUnit::Auth),
+                Some(vec![State::Unspent]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].y, proof.y,
+            "a token the mint rejects stays in the database, in case the mint \
+             restores the backup that knows the keyset"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,7 @@ async def test_wallet_db_mint_management(wallet_db):
 async def test_wallet_db_keyset_management(wallet_db):
     mint_url = cdk.MintUrl(url="https://testmint.example.com")
     keyset_id = cdk.Id(hex="004146bdf4a9afab")
+    unlisted_id = cdk.Id(hex="00916bbf7ef91a36")
 
     await wallet_db.add_mint(mint_url, None)
     keyset_info = cdk.KeySetInfo(
@@ -42,15 +43,37 @@ async def test_wallet_db_keyset_management(wallet_db):
         input_fee_ppk=0,
         final_expiry=1900000000,
     )
-    await wallet_db.add_mint_keysets(mint_url, [keyset_info])
+    unlisted_info = cdk.KeySetInfo(
+        id=unlisted_id.hex,
+        unit=cdk.CurrencyUnit.SAT(),
+        active=False,
+        input_fee_ppk=0,
+        final_expiry=None,
+    )
+    await wallet_db.add_mint_keysets(
+        mint_url,
+        [
+            cdk.WalletKeySetInfo(keyset=keyset_info),
+            cdk.WalletKeySetInfo(keyset=unlisted_info, unlisted_at=1800000000),
+        ],
+    )
 
     keyset = await wallet_db.get_keyset_by_id(keyset_id)
     assert keyset is not None
-    assert keyset.id == keyset_id.hex
-    assert keyset.final_expiry == 1900000000
+    assert keyset.keyset.id == keyset_id.hex
+    assert keyset.keyset.final_expiry == 1900000000
+    assert keyset.unlisted_at is None
+
+    unlisted = await wallet_db.get_keyset_by_id(unlisted_id)
+    assert unlisted is not None
+    assert unlisted.unlisted_at == 1800000000
 
     keysets = await wallet_db.get_mint_keysets(mint_url)
-    assert keysets is not None and len(keysets) > 0
+    assert keysets is not None
+    assert {entry.keyset.id: entry.unlisted_at for entry in keysets} == {
+        keyset_id.hex: None,
+        unlisted_id.hex: 1800000000,
+    }
 
 
 async def test_wallet_db_keyset_counter(wallet_db):
@@ -65,7 +88,9 @@ async def test_wallet_db_keyset_counter(wallet_db):
         input_fee_ppk=0,
         final_expiry=None,
     )
-    await wallet_db.add_mint_keysets(mint_url, [keyset_info])
+    await wallet_db.add_mint_keysets(
+        mint_url, [cdk.WalletKeySetInfo(keyset=keyset_info)]
+    )
 
     assert await wallet_db.increment_keyset_counter(keyset_id, 1) == 1
     assert await wallet_db.increment_keyset_counter(keyset_id, 5) == 6

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
-use cdk_common::wallet::KeysetLoadPolicy;
+use cdk_common::wallet::{KeysetLoadPolicy, WalletKeySetInfo};
 use tracing::instrument;
 
 use crate::nuts::{Id, KeySet, KeySetInfo, Keys, Proofs, Token};
@@ -12,7 +12,7 @@ use crate::{ensure_cdk, Error, Wallet};
 #[derive(Debug)]
 pub(crate) struct KeysetSnapshot {
     pub(crate) metadata: Arc<MintMetadata>,
-    pub(crate) keysets: Vec<Arc<KeySetInfo>>,
+    pub(crate) keysets: Vec<Arc<WalletKeySetInfo>>,
     pub(crate) active_keyset: Result<KeySet, Error>,
 }
 
@@ -21,8 +21,11 @@ impl KeysetSnapshot {
         self.keysets
             .iter()
             .filter_map(|info| {
-                let keys = self.metadata.keys.get(&info.id)?;
-                Some((info.id, fee_and_amounts_from_keys(info.input_fee_ppk, keys)))
+                let keys = self.metadata.keys.get(&info.keyset.id)?;
+                Some((
+                    info.keyset.id,
+                    fee_and_amounts_from_keys(info.keyset.input_fee_ppk, keys),
+                ))
             })
             .collect()
     }
@@ -86,29 +89,30 @@ impl Wallet {
 
     fn has_missing_keys<F>(&self, metadata: &MintMetadata, filter: F) -> bool
     where
-        F: Fn(&KeySetInfo) -> bool,
+        F: Fn(&WalletKeySetInfo) -> bool,
     {
         !metadata.status.fetched_from_mint()
-            && metadata
-                .keysets
-                .values()
-                .any(|ks| ks.unit == self.unit && filter(ks) && !metadata.keys.contains_key(&ks.id))
+            && metadata.keysets.values().any(|ks| {
+                ks.keyset.unit == self.unit
+                    && filter(ks)
+                    && !metadata.keys.contains_key(&ks.keyset.id)
+            })
     }
 
     async fn load_keyset_parts(
         &self,
         id: Id,
         policy: KeysetLoadPolicy,
-    ) -> Result<(Arc<KeySetInfo>, Arc<Keys>), Error> {
+    ) -> Result<(Arc<WalletKeySetInfo>, Arc<Keys>), Error> {
         let (metadata, refresh_err) = self
             .load_metadata_or_refresh(policy, |metadata| {
-                self.has_missing_keys(metadata, |ks| ks.id == id)
+                self.has_missing_keys(metadata, |ks| ks.keyset.id == id)
             })
             .await?;
         let info = metadata
             .keysets
             .get(&id)
-            .filter(|ks| ks.unit == self.unit)
+            .filter(|ks| ks.keyset.unit == self.unit)
             .ok_or(Error::UnknownKeySet)?;
         let keys = match metadata.keys.get(&id) {
             Some(keys) => keys,
@@ -133,8 +137,8 @@ impl Wallet {
         Ok(metadata
             .keysets
             .values()
-            .filter(|keyset| keyset.unit == self.unit && keyset.is_expired())
-            .map(|keyset| keyset.id)
+            .filter(|keyset| keyset.keyset.unit == self.unit && keyset.is_expired())
+            .map(|keyset| keyset.keyset.id)
             .collect())
     }
 
@@ -185,8 +189,13 @@ impl Wallet {
         metadata
             .keysets
             .values()
-            .filter(|ks| ks.unit == self.unit)
-            .filter_map(|ks| Some(keyset_from_parts(ks, metadata.keys.get(&ks.id)?)))
+            .filter(|ks| ks.keyset.unit == self.unit)
+            .filter_map(|ks| {
+                Some(keyset_from_parts(
+                    &ks.keyset,
+                    metadata.keys.get(&ks.keyset.id)?,
+                ))
+            })
             .collect()
     }
 
@@ -221,11 +230,13 @@ impl Wallet {
         policy: KeysetLoadPolicy,
         require_all_unit_keys: bool,
     ) -> Result<KeysetSnapshot, Error> {
-        let is_active = |ks: &KeySetInfo| ks.active && !ks.is_expired();
+        let is_active = |ks: &WalletKeySetInfo| ks.keyset.active && !ks.is_expired();
         let (metadata, refresh_err) = self
             .load_metadata_or_refresh(policy, |metadata| {
                 let has_usable_active = metadata.keysets.values().any(|ks| {
-                    ks.unit == self.unit && is_active(ks) && metadata.keys.contains_key(&ks.id)
+                    ks.keyset.unit == self.unit
+                        && is_active(ks)
+                        && metadata.keys.contains_key(&ks.keyset.id)
                 });
                 !has_usable_active
                     || self.has_missing_keys(metadata, |ks| require_all_unit_keys || is_active(ks))
@@ -234,7 +245,7 @@ impl Wallet {
         let keysets: Vec<_> = metadata
             .keysets
             .values()
-            .filter(|ks| ks.unit == self.unit && metadata.keys.contains_key(&ks.id))
+            .filter(|ks| ks.keyset.unit == self.unit && metadata.keys.contains_key(&ks.keyset.id))
             .cloned()
             .collect();
         if keysets.is_empty() {
@@ -243,8 +254,8 @@ impl Wallet {
         let active_keyset = match select_active_keyset(&keysets) {
             Ok(info) => metadata
                 .keys
-                .get(&info.id)
-                .map(|keys| keyset_from_parts(info, keys))
+                .get(&info.keyset.id)
+                .map(|keys| keyset_from_parts(&info.keyset, keys))
                 .ok_or(Error::UnknownKeySet),
             Err(err) => match refresh_err {
                 Some(refresh_err) if self.has_missing_keys(&metadata, is_active) => {
@@ -276,19 +287,24 @@ impl Wallet {
         self.keyset_snapshot(policy, false).await?.active_keyset
     }
 
-    /// Run an operation and retry once if the mint rejects it with
-    /// [`Error::InactiveKeyset`] or [`Error::ExpiredKeyset`], refreshing the
-    /// keyset cache before the second attempt.
+    /// Run an operation and retry once if the mint rejects it with a keyset
+    /// error, refreshing the keyset cache before the second attempt.
+    ///
+    /// All three keyset errors mean the same thing to a wallet: the keyset it
+    /// built outputs from was rotated out ([`Error::InactiveKeyset`]), expired
+    /// ([`Error::ExpiredKeyset`]) or is unknown to the mint entirely
+    /// ([`Error::UnknownKeySet`], which a mint reset raises), and a refresh is
+    /// how each is resolved.
     ///
     /// Use this around any code path that selects the active keyset, builds
     /// outputs, and posts them to the mint.
-    pub(crate) async fn retry_on_inactive_keyset<F, Fut, T>(&self, f: F) -> Result<T, Error>
+    pub(crate) async fn retry_on_stale_keyset<F, Fut, T>(&self, f: F) -> Result<T, Error>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, Error>>,
     {
         match f().await {
-            Err(err @ (Error::InactiveKeyset | Error::ExpiredKeyset)) => {
+            Err(err @ (Error::InactiveKeyset | Error::UnknownKeySet | Error::ExpiredKeyset)) => {
                 tracing::info!(
                     "Mint rejected outputs ({}), refreshing keysets and retrying",
                     err
@@ -349,7 +365,7 @@ impl Wallet {
         policy: KeysetLoadPolicy,
     ) -> Result<KeySet, Error> {
         let (ks, keys) = self.load_keyset_parts(keyset_id, policy).await?;
-        Ok(keyset_from_parts(&ks, &keys))
+        Ok(keyset_from_parts(&ks.keyset, &keys))
     }
 
     /// Decode proofs from a token using all keysets for this mint.
@@ -368,8 +384,8 @@ impl Wallet {
         let keysets: Vec<KeySetInfo> = metadata
             .keysets
             .values()
-            .filter(|ks| ks.unit == self.unit)
-            .map(|ks| (**ks).clone())
+            .filter(|ks| ks.keyset.unit == self.unit)
+            .map(|ks| ks.keyset.clone())
             .collect();
 
         if keysets.is_empty() {
@@ -396,13 +412,16 @@ impl Wallet {
             .await?;
         let mut fees = HashMap::new();
         for ks in metadata.keysets.values() {
-            if ks.unit != self.unit {
+            if ks.keyset.unit != self.unit {
                 continue;
             }
-            let Some(keys) = metadata.keys.get(&ks.id) else {
+            let Some(keys) = metadata.keys.get(&ks.keyset.id) else {
                 continue;
             };
-            fees.insert(ks.id, fee_and_amounts_from_keys(ks.input_fee_ppk, keys));
+            fees.insert(
+                ks.keyset.id,
+                fee_and_amounts_from_keys(ks.keyset.input_fee_ppk, keys),
+            );
         }
         if fees.is_empty() {
             return Err(refresh_err.unwrap_or(Error::UnknownKeySet));
@@ -426,8 +445,8 @@ impl Wallet {
             .0
             .keysets
             .get(&keyset_id)
-            .filter(|ks| ks.unit == self.unit)
-            .map(|ks| ks.input_fee_ppk)
+            .filter(|ks| ks.keyset.unit == self.unit)
+            .map(|ks| ks.keyset.input_fee_ppk)
             .ok_or(Error::UnknownKeySet)
     }
 
@@ -448,7 +467,7 @@ impl Wallet {
         policy: KeysetLoadPolicy,
     ) -> Result<FeeAndAmounts, Error> {
         let (ks, keys) = self.load_keyset_parts(keyset_id, policy).await?;
-        Ok(fee_and_amounts_from_keys(ks.input_fee_ppk, &keys))
+        Ok(fee_and_amounts_from_keys(ks.keyset.input_fee_ppk, &keys))
     }
 }
 
@@ -474,22 +493,27 @@ pub(super) fn fee_and_amounts_from_keys(input_fee_ppk: u64, keys: &Keys) -> FeeA
 }
 
 /// Active, unexpired keyset IDs from a loaded snapshot.
-pub(crate) fn active_keyset_ids(keysets: &[Arc<KeySetInfo>]) -> Vec<Id> {
+pub(crate) fn active_keyset_ids(keysets: &[Arc<WalletKeySetInfo>]) -> Vec<Id> {
     keysets
         .iter()
-        .filter(|k| k.active && !k.is_expired())
-        .map(|k| k.id)
+        .filter(|k| k.keyset.active && !k.is_expired())
+        .map(|k| k.keyset.id)
         .collect()
 }
 
 /// Pick the cheapest active keyset the mint would still sign outputs on.
-fn select_active_keyset(keysets: &[Arc<KeySetInfo>]) -> Result<&Arc<KeySetInfo>, Error> {
-    ensure_cdk!(keysets.iter().any(|k| k.active), Error::NoActiveKeyset);
+fn select_active_keyset(
+    keysets: &[Arc<WalletKeySetInfo>],
+) -> Result<&Arc<WalletKeySetInfo>, Error> {
+    ensure_cdk!(
+        keysets.iter().any(|k| k.keyset.active),
+        Error::NoActiveKeyset
+    );
 
     keysets
         .iter()
-        .filter(|k| k.active && !k.is_expired())
-        .min_by_key(|k| k.input_fee_ppk)
+        .filter(|k| k.keyset.active && !k.is_expired())
+        .min_by_key(|k| k.keyset.input_fee_ppk)
         .ok_or(Error::ExpiredKeyset)
 }
 
@@ -517,18 +541,18 @@ mod tests {
         create_test_wallet_with_mock(db, Arc::new(mock)).await
     }
 
-    fn keyset_info(ks: &KeySet) -> KeySetInfo {
-        KeySetInfo {
+    fn keyset_info(ks: &KeySet) -> WalletKeySetInfo {
+        WalletKeySetInfo::listed(KeySetInfo {
             id: ks.id,
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
-        }
+        })
     }
 
-    fn msat_info(base: &KeySet) -> KeySetInfo {
-        KeySetInfo {
+    fn msat_info(base: &KeySet) -> WalletKeySetInfo {
+        WalletKeySetInfo::listed(KeySetInfo {
             id: Id::v2_from_data(
                 &base.keys,
                 &CurrencyUnit::Msat,
@@ -536,8 +560,8 @@ mod tests {
                 base.final_expiry,
             ),
             unit: CurrencyUnit::Msat,
-            ..keyset_info(base)
-        }
+            ..keyset_info(base).keyset
+        })
     }
 
     #[tokio::test]
@@ -786,7 +810,7 @@ mod tests {
             .await
             .expect("cached inactive keyset should remain available");
         assert_eq!(snapshot.keysets.len(), 1);
-        assert_eq!(snapshot.keysets[0].id, inactive.id);
+        assert_eq!(snapshot.keysets[0].keyset.id, inactive.id);
         assert!(matches!(
             snapshot.active_keyset,
             Err(Error::HttpError(Some(503), _))
@@ -873,7 +897,7 @@ mod tests {
                 .id,
             rotated_id
         );
-        assert!(snapshot.keysets.iter().any(|k| k.id == rotated_id));
+        assert!(snapshot.keysets.iter().any(|k| k.keyset.id == rotated_id));
     }
 
     /// A refresh that reaches no further than the cache leaves the list and the
@@ -894,7 +918,7 @@ mod tests {
             .expect("the cache answers for the list");
 
         assert!(matches!(snapshot.active_keyset, Err(Error::ExpiredKeyset)));
-        assert!(snapshot.keysets.iter().all(|k| k.id != rotated_id));
+        assert!(snapshot.keysets.iter().all(|k| k.keyset.id != rotated_id));
     }
 
     #[tokio::test]
@@ -1066,10 +1090,10 @@ mod tests {
             .expect("prepare should succeed with inactive keyset proofs");
     }
 
-    /// When the active keyset changes after refresh, retry_on_inactive_keyset
+    /// When the active keyset changes after refresh, retry_on_stale_keyset
     /// should retry and return the second attempt's result.
     #[tokio::test]
-    async fn retry_on_inactive_keyset_retries_when_keyset_changes() {
+    async fn retry_on_stale_keyset_retries_when_keyset_changes() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
         db.add_mint(mint_url.clone(), None).await.unwrap();
@@ -1094,7 +1118,7 @@ mod tests {
         let mock_clone = mock.clone();
 
         let result = wallet
-            .retry_on_inactive_keyset(|| {
+            .retry_on_stale_keyset(|| {
                 let call_count = call_count_clone.clone();
                 let mock = mock_clone.clone();
                 let old = old.clone();
@@ -1118,9 +1142,9 @@ mod tests {
     }
 
     /// When the active keyset does NOT change after refresh,
-    /// retry_on_inactive_keyset should not retry.
+    /// retry_on_stale_keyset should not retry.
     #[tokio::test]
-    async fn retry_on_inactive_keyset_no_retry_when_keyset_unchanged() {
+    async fn retry_on_stale_keyset_no_retry_when_keyset_unchanged() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
         db.add_mint(mint_url.clone(), None).await.unwrap();
@@ -1135,7 +1159,7 @@ mod tests {
         let call_count_clone = call_count.clone();
 
         let result: Result<u32, Error> = wallet
-            .retry_on_inactive_keyset(|| {
+            .retry_on_stale_keyset(|| {
                 let call_count = call_count_clone.clone();
                 async move {
                     call_count.fetch_add(1, Ordering::SeqCst);
@@ -1151,7 +1175,7 @@ mod tests {
 
     /// When the operation succeeds on the first try, no retry logic runs.
     #[tokio::test]
-    async fn retry_on_inactive_keyset_no_retry_on_success() {
+    async fn retry_on_stale_keyset_no_retry_on_success() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
         db.add_mint(mint_url.clone(), None).await.unwrap();
@@ -1166,7 +1190,7 @@ mod tests {
         let call_count_clone = call_count.clone();
 
         let result = wallet
-            .retry_on_inactive_keyset(|| {
+            .retry_on_stale_keyset(|| {
                 let call_count = call_count_clone.clone();
                 async move {
                     call_count.fetch_add(1, Ordering::SeqCst);
@@ -1180,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_on_inactive_keyset_retries_when_only_the_unexpired_keyset_rotates() {
+    async fn retry_on_stale_keyset_retries_when_only_the_unexpired_keyset_rotates() {
         let mut expired = make_expired_keyset();
         expired.active = Some(true);
         expired.input_fee_ppk = 1;
@@ -1219,7 +1243,7 @@ mod tests {
         let mock_clone = mock.clone();
 
         let result = wallet
-            .retry_on_inactive_keyset(|| {
+            .retry_on_stale_keyset(|| {
                 let call_count = call_count_clone.clone();
                 let mock = mock_clone.clone();
                 let rotation = vec![expired.clone(), deactivated.clone(), rotated.clone()];
@@ -1239,7 +1263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_on_inactive_keyset_retries_on_expired_keyset_when_rotated() {
+    async fn retry_on_stale_keyset_retries_on_expired_keyset_when_rotated() {
         let old = test_keyset();
 
         let db = create_test_db().await;
@@ -1267,7 +1291,7 @@ mod tests {
         let mock_clone = mock.clone();
 
         let result = wallet
-            .retry_on_inactive_keyset(|| {
+            .retry_on_stale_keyset(|| {
                 let call_count = call_count_clone.clone();
                 let mock = mock_clone.clone();
                 let rotation = vec![deactivated.clone(), rotated.clone()];
@@ -1319,5 +1343,263 @@ mod tests {
             refreshed[0].input_fee_ppk, 999,
             "expected fresh data from mint, got stale cache/db data"
         );
+    }
+
+    /// A keyset that vanishes from the mint's keyset list (mint reset,
+    /// restored backup) must be marked unlisted, so output selection moves to
+    /// a keyset the mint still knows and the vanished keyset's proofs stop
+    /// being offered as inputs, while the entry stays cached for decoding
+    /// proofs already issued under it.
+    #[tokio::test]
+    async fn refresh_marks_keyset_missing_from_mint_unlisted() {
+        let mut vanishing = test_keyset();
+        vanishing.input_fee_ppk = 1;
+        let vanishing_id = vanishing.id;
+
+        let mut survivor = make_inactive_keyset();
+        survivor.active = Some(true);
+        let survivor_id = survivor.id;
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![vanishing, survivor.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+        assert_eq!(
+            wallet.active_keyset().await.unwrap().id,
+            vanishing_id,
+            "the cheaper keyset wins while the mint still offers it"
+        );
+
+        mock.set_mint_keys_response(Ok(vec![survivor]));
+        let refreshed = wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let vanished = refreshed
+            .iter()
+            .find(|keyset| keyset.id == vanishing_id)
+            .expect("vanished keyset should stay cached for proof decoding");
+        assert_eq!(vanished.active, Some(false));
+        assert_eq!(wallet.active_keyset().await.unwrap().id, survivor_id);
+
+        let persisted = db.get_mint_keysets(mint_url).await.unwrap().unwrap();
+        let persisted_vanished = persisted
+            .iter()
+            .find(|keyset| keyset.keyset.id == vanishing_id)
+            .expect("vanished keyset should still be persisted");
+        assert!(
+            !persisted_vanished.keyset.active,
+            "deactivation must survive a wallet restart"
+        );
+        assert!(
+            persisted_vanished.is_unlisted(),
+            "the unlisted marker must survive a wallet restart"
+        );
+    }
+
+    /// The marker is what keeps a vanished keyset's proofs out of selection,
+    /// so it has to be read back from the database rather than living only in
+    /// the in-memory cache.
+    #[tokio::test]
+    async fn unlisted_marker_survives_a_reload() {
+        let vanishing = test_keyset();
+        let vanishing_id = vanishing.id;
+
+        let mut survivor = make_inactive_keyset();
+        survivor.active = Some(true);
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![vanishing, survivor.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        mock.set_mint_keys_response(Ok(vec![survivor]));
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let reloaded = create_test_wallet_with_mock(db, Arc::new(MockMintConnector::new())).await;
+        let cached = reloaded
+            .metadata_cache
+            .load_cached(&reloaded.localstore)
+            .await
+            .unwrap();
+
+        assert!(
+            cached.keysets[&vanishing_id].is_unlisted(),
+            "a cold cache must learn the marker from the database"
+        );
+    }
+
+    /// A mint that restores a backup lists the keyset again, and its proofs
+    /// become spendable, so the marker has to lift.
+    #[tokio::test]
+    async fn relisting_a_keyset_clears_the_unlisted_marker() {
+        let vanishing = test_keyset();
+        let vanishing_id = vanishing.id;
+
+        let mut survivor = make_inactive_keyset();
+        survivor.active = Some(true);
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![vanishing.clone(), survivor.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        mock.set_mint_keys_response(Ok(vec![survivor.clone()]));
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        mock.set_mint_keys_response(Ok(vec![vanishing, survivor]));
+        let refreshed = wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let restored = refreshed
+            .iter()
+            .find(|keyset| keyset.id == vanishing_id)
+            .expect("relisted keyset should be cached");
+        assert_eq!(restored.active, Some(true));
+
+        let persisted = db.get_mint_keysets(mint_url).await.unwrap().unwrap();
+        let persisted_restored = persisted
+            .iter()
+            .find(|keyset| keyset.keyset.id == vanishing_id)
+            .expect("relisted keyset should be persisted");
+        assert!(
+            !persisted_restored.is_unlisted(),
+            "clearing the marker must persist too"
+        );
+    }
+
+    /// A stored keyset row with no keys of its own, which an older wallet or a
+    /// caller that writes the database itself can leave behind, still has to
+    /// take the marker. The mint has dropped the keyset, so its keys can never
+    /// be fetched, and a skipped write would serve it as active again on the
+    /// next load.
+    #[tokio::test]
+    async fn unlisted_marker_reaches_a_stored_keyset_with_no_keys() {
+        let vanishing = test_keyset();
+        let vanishing_id = vanishing.id;
+
+        let mut survivor = make_inactive_keyset();
+        survivor.active = Some(true);
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+        db.add_mint_keysets(mint_url.clone(), vec![keyset_info(&vanishing)])
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![survivor]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock).await;
+
+        wallet
+            .metadata_cache
+            .load_cached(&wallet.localstore)
+            .await
+            .unwrap();
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let persisted = db.get_mint_keysets(mint_url).await.unwrap().unwrap();
+        let persisted_vanished = persisted
+            .iter()
+            .find(|keyset| keyset.keyset.id == vanishing_id)
+            .expect("the keyless row should still be persisted");
+        assert!(
+            persisted_vanished.is_unlisted(),
+            "a row that exists takes the marker even with no keys beside it"
+        );
+        assert!(
+            !persisted_vanished.keyset.active,
+            "deactivation must survive a wallet restart"
+        );
+    }
+
+    /// Mint error 12001 ([`Error::UnknownKeySet`]) is a stale-snapshot signal
+    /// too: the refresh deactivates the keyset the mint no longer knows and
+    /// the operation is retried against the surviving keyset.
+    #[tokio::test]
+    async fn retry_on_stale_keyset_recovers_from_unknown_keyset() {
+        let mut vanishing = test_keyset();
+        vanishing.input_fee_ppk = 1;
+
+        let mut survivor = make_inactive_keyset();
+        survivor.active = Some(true);
+        let survivor_id = survivor.id;
+
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![vanishing, survivor.clone()]));
+        let wallet = create_test_wallet_with_mock(db, mock.clone()).await;
+
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+        let mock_clone = mock.clone();
+
+        let result = wallet
+            .retry_on_stale_keyset(|| {
+                let call_count = call_count_clone.clone();
+                let mock = mock_clone.clone();
+                let survivor = survivor.clone();
+                async move {
+                    let n = call_count.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        mock.set_mint_keys_response(Ok(vec![survivor]));
+                        Err(Error::UnknownKeySet)
+                    } else {
+                        Ok(7u32)
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            wallet.active_keyset().await.unwrap().id,
+            survivor_id,
+            "the retry must run against the keyset the mint still knows"
+        );
+    }
+
+    /// With no replacement keyset the mint's original error is returned
+    /// unchanged rather than rewritten to [`Error::InactiveKeyset`].
+    #[tokio::test]
+    async fn retry_on_stale_keyset_preserves_original_error() {
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db, mock).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+
+        let result: Result<u32, Error> = wallet
+            .retry_on_stale_keyset(|| {
+                let call_count = call_count_clone.clone();
+                async move {
+                    call_count.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::UnknownKeySet)
+                }
+            })
+            .await;
+
+        assert!(matches!(result, Err(Error::UnknownKeySet)));
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
     }
 }
