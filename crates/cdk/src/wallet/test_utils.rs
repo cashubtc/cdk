@@ -400,6 +400,50 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// The keys the mock signs with, as signing keys and their public half.
+fn mint_signing_keys() -> (BTreeMap<Amount, SecretKey>, Keys) {
+    let mut signing_keys = BTreeMap::new();
+    let mut public_keys = BTreeMap::new();
+    for power in 0..32u8 {
+        let amount = Amount::from(1u64 << power);
+        let secret_key =
+            SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
+        public_keys.insert(amount, secret_key.public_key());
+        signing_keys.insert(amount, secret_key);
+    }
+
+    (signing_keys, Keys::new(public_keys))
+}
+
+/// The keyset the mock signs with, at a chosen input fee.
+///
+/// Signing looks keys up by amount alone, so a test may serve this keyset at any
+/// fee and still get valid signatures back, and the v2 id keeps two fees apart.
+pub fn mint_signing_keyset(input_fee_ppk: u64) -> KeySet {
+    let (_, keys) = mint_signing_keys();
+    let unit = CurrencyUnit::Sat;
+
+    KeySet {
+        id: Id::v2_from_data(&keys, &unit, input_fee_ppk, None),
+        unit,
+        active: Some(true),
+        keys,
+        input_fee_ppk,
+        final_expiry: None,
+    }
+}
+
+/// Create an expired keyset with a properly computed ID.
+///
+/// The v2 keyset id commits to `final_expiry`, so setting it is enough to make
+/// this keyset distinct from [`test_keyset`] and [`make_inactive_keyset`].
+pub fn make_expired_keyset() -> KeySet {
+    let mut ks = test_keyset();
+    ks.final_expiry = Some(cdk_common::util::unix_time() - 1);
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
 /// Create a test melt quote
 pub fn test_melt_quote() -> MeltQuote {
     MeltQuote {
@@ -579,6 +623,9 @@ pub struct MockMintConnector {
     pub payment_request_deliverability: Mutex<PaymentRequestDeliverability>,
     /// Fail keyset and key requests as if the mint were unreachable
     pub keysets_unavailable: Mutex<bool>,
+    /// How many further keyset list requests fail, so a test can let one
+    /// metadata refresh fail and the next one succeed.
+    pub keysets_request_failures: Mutex<usize>,
     /// Keyset returned by get_mint_keyset regardless of the requested ID
     pub mint_keyset_override: Mutex<Option<KeySet>>,
 }
@@ -639,6 +686,7 @@ impl MockMintConnector {
             dns_txt_response: Mutex::new(None),
             payment_request_deliverability: Mutex::new(PaymentRequestDeliverability::Unsupported),
             keysets_unavailable: Mutex::new(false),
+            keysets_request_failures: Mutex::new(0),
             mint_keyset_override: Mutex::new(None),
         }
     }
@@ -709,11 +757,28 @@ impl MockMintConnector {
         *self.keysets_unavailable.lock().unwrap() = unavailable;
     }
 
+    /// Fail the next `count` keyset list requests.
+    ///
+    /// A metadata refresh asks for the list before any key, so one failure
+    /// here fails one whole refresh.
+    pub fn fail_next_keysets_requests(&self, count: usize) {
+        *self.keysets_request_failures.lock().unwrap() = count;
+    }
+
     fn check_keysets_available(&self) -> Result<(), Error> {
         if *self.keysets_unavailable.lock().unwrap() {
             return Err(Error::HttpError(Some(503), "unavailable".to_string()));
         }
         Ok(())
+    }
+
+    fn take_keysets_request_failure(&self) -> Option<Error> {
+        let mut remaining = self.keysets_request_failures.lock().unwrap();
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        Some(Error::HttpError(Some(503), "unavailable".to_string()))
     }
 
     pub fn set_active_keyset(&self, keyset: KeySet) {
@@ -820,16 +885,7 @@ impl MockMintConnector {
     /// keys, so that unstaged `post_mint`/`post_batch_mint` calls are
     /// answered with valid blind signatures for the requested outputs.
     pub fn enable_mint_signing(&self) {
-        let mut signing_keys = BTreeMap::new();
-        let mut public_keys = BTreeMap::new();
-        for power in 0..32u8 {
-            let amount = Amount::from(1u64 << power);
-            let secret_key =
-                SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
-            public_keys.insert(amount, secret_key.public_key());
-            signing_keys.insert(amount, secret_key);
-        }
-        let keys = Keys::new(public_keys);
+        let (signing_keys, keys) = mint_signing_keys();
 
         self.set_active_keyset(KeySet {
             id: Id::v1_from_keys(&keys),
@@ -1000,6 +1056,9 @@ impl MintConnector for MockMintConnector {
 
     async fn get_mint_keysets(&self) -> Result<KeysetResponse, Error> {
         self.check_keysets_available()?;
+        if let Some(err) = self.take_keysets_request_failure() {
+            return Err(err);
+        }
         let keysets = self.keysets.lock().unwrap();
 
         Ok(KeysetResponse {

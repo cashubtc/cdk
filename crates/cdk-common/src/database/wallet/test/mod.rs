@@ -1262,11 +1262,14 @@ where
         .unwrap();
 
     // Get total balance
-    let balance = db.get_balance(None, None, None).await.unwrap();
+    let balance = db.get_balance(None, None, None, None).await.unwrap();
     assert_eq!(balance, 300);
 
     // Get balance by mint
-    let balance = db.get_balance(Some(mint_url), None, None).await.unwrap();
+    let balance = db
+        .get_balance(Some(mint_url), None, None, None)
+        .await
+        .unwrap();
     assert_eq!(balance, 300);
 }
 
@@ -1286,17 +1289,62 @@ where
 
     // Get balance by state
     let balance = db
-        .get_balance(None, None, Some(vec![State::Unspent]))
+        .get_balance(None, None, Some(vec![State::Unspent]), None)
         .await
         .unwrap();
     assert_eq!(balance, 100);
 
     // Get balance by different state
     let balance = db
-        .get_balance(None, None, Some(vec![State::Spent]))
+        .get_balance(None, None, Some(vec![State::Spent]), None)
         .await
         .unwrap();
     assert_eq!(balance, 0);
+}
+
+/// The wallet hides proofs on an expired keyset, so the aggregate has to drop
+/// them itself: filtering the sum in the wallet means loading every proof.
+pub async fn get_balance_excluding_keysets<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let kept = test_keyset_id();
+    let excluded = test_keyset_id_2();
+
+    db.update_proofs(
+        vec![
+            test_proof_info(kept, 100, mint_url.clone()),
+            test_proof_info(excluded, 200, mint_url.clone()),
+        ],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let balance = db
+        .get_balance(None, None, None, Some(vec![excluded]))
+        .await
+        .unwrap();
+    assert_eq!(balance, 100);
+
+    let balance = db
+        .get_balance(None, None, None, Some(vec![kept, excluded]))
+        .await
+        .unwrap();
+    assert_eq!(balance, 0);
+
+    let balance = db
+        .get_balance(None, None, None, Some(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(balance, 300);
+
+    let balance = db
+        .get_balance(None, None, Some(vec![State::Unspent]), Some(vec![excluded]))
+        .await
+        .unwrap();
+    assert_eq!(balance, 100);
 }
 
 // =============================================================================
@@ -2476,6 +2524,7 @@ macro_rules! wallet_db_test {
             update_proofs_large_batch,
             get_balance,
             get_balance_by_state,
+            get_balance_excluding_keysets,
             increment_keyset_counter,
             keyset_counter_isolation,
             increment_keyset_counter_zero,
