@@ -146,11 +146,15 @@ pub enum DiscardReason {
     RuntimeUnavailable,
     /// The runtime cancelled the cleanup task before completion.
     TaskCancelled,
+    /// The server lost the session state the connection was set up with, so
+    /// reuse would run against a session that never had that setup.
+    SessionStateLost,
 }
 
 impl DiscardReason {
     fn label(self) -> &'static str {
         match self {
+            Self::SessionStateLost => "session_state_lost",
             Self::Timeout => "timeout",
             Self::RollbackError => "rollback_error",
             Self::RuntimeUnavailable => "runtime_unavailable",
@@ -161,6 +165,7 @@ impl DiscardReason {
     #[cfg(feature = "prometheus")]
     fn prometheus_label(self) -> cdk_prometheus::DbDiscardReason {
         match self {
+            Self::SessionStateLost => cdk_prometheus::DbDiscardReason::SessionStateLost,
             Self::Timeout => cdk_prometheus::DbDiscardReason::Timeout,
             Self::RollbackError => cdk_prometheus::DbDiscardReason::RollbackError,
             Self::RuntimeUnavailable => cdk_prometheus::DbDiscardReason::RuntimeUnavailable,

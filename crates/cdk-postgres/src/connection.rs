@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cdk_common::database::Error;
@@ -10,12 +11,12 @@ use cdk_sql_common::database::{
     SqlTransaction,
 };
 use cdk_sql_common::stmt::{Column, Statement};
-use deadpool_postgres::Object;
+use deadpool_postgres::{ClientWrapper, Object};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard};
 use tokio_postgres::Client;
 
 use super::backend::database_error;
-use super::db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck};
+use super::db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck, SessionStateLost};
 
 /// Driver name reported to the SQL stores.
 const BACKEND_NAME: &str = "postgres";
@@ -26,9 +27,20 @@ enum ConnectionError {
     Consumed,
 }
 
-/// Where a statement runs, which decides what its checkout is left with.
+/// What a statement needs to know about the session it runs in, beyond the
+/// connection itself.
 #[derive(Debug, Clone, Copy)]
-enum Scope {
+pub(crate) struct Session<'a> {
+    pub(crate) scope: Scope,
+    /// Quoted identifier of the pool's schema, which a recovery selects again
+    /// because the pool only sets `search_path` when it creates a connection.
+    pub(crate) schema: Option<&'a str>,
+}
+
+/// Where a statement runs, which decides what its checkout is left with and
+/// whether a lost prepared statement can be recovered in place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Scope {
     /// Outside a transaction: the statement is finished when it returns.
     Autocommit,
     /// Inside `BEGIN`: the checkout stays dirty until `COMMIT` or `ROLLBACK`.
@@ -72,11 +84,21 @@ struct CheckedOut {
 struct Lease {
     checkout: Option<CheckedOut>,
     dirty: bool,
+    /// Set when the server lost this session's state, so the connection must
+    /// leave the pool instead of being returned with a `search_path` that the
+    /// pool only ever sets at creation. Such a lease skips rollback, because
+    /// closing the connection ends whatever transaction the server still holds.
+    /// It never clears, because a later statement on the transaction the server
+    /// already aborted reports `in_failed_sql_transaction` instead.
+    discard: bool,
+    schema: Option<Arc<str>>,
     timeout: Duration,
 }
 
 impl Lease {
-    fn client(&self) -> &Client {
+    /// The pooled wrapper, not the bare client, because its statement cache is
+    /// what lets a statement skip its Parse round trip on a later checkout.
+    fn client(&self) -> &ClientWrapper {
         &self
             .checkout
             .as_ref()
@@ -87,12 +109,17 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.dirty {
+        if !self.dirty && !self.discard {
             return;
         }
         let Some(checkout) = self.checkout.take() else {
             return;
         };
+        if self.discard {
+            Cleanup::new(checkout)
+                .finish(CleanupOutcome::Discarded(DiscardReason::SessionStateLost));
+            return;
+        }
         let timeout = self.timeout;
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
@@ -174,6 +201,7 @@ impl PostgresConnection {
     pub(crate) fn new(
         object: Object,
         timeout: Duration,
+        schema: Option<Arc<str>>,
         lifecycle: OwnedRwLockReadGuard<()>,
     ) -> Self {
         Self {
@@ -184,6 +212,8 @@ impl PostgresConnection {
                     _lifecycle: lifecycle,
                 }),
                 dirty: false,
+                discard: false,
+                schema,
                 timeout,
             })),
         }
@@ -193,7 +223,8 @@ impl PostgresConnection {
     where
         T: Send,
         F: for<'a> FnOnce(
-                &'a Client,
+                &'a ClientWrapper,
+                Session<'a>,
             )
                 -> Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>
             + Send,
@@ -205,11 +236,20 @@ impl PostgresConnection {
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
         lease.dirty = true;
-        let result = operation(lease.client()).await;
+        let result = operation(
+            lease.client(),
+            Session {
+                scope,
+                schema: lease.schema.as_deref(),
+            },
+        )
+        .await;
         lease.dirty = match scope {
             Scope::Autocommit => false,
             Scope::Transaction => true,
         };
+        lease.discard |=
+            matches!(&result, Err(Error::Database(err)) if err.is::<SessionStateLost>());
         *slot = Some(lease);
         result
     }
@@ -246,34 +286,38 @@ impl DatabaseExecutor for PostgresConnection {
     }
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
-        self.run(Scope::Autocommit, move |c| {
-            Box::pin(pg_execute(c, statement))
+        self.run(Scope::Autocommit, move |c, session| {
+            Box::pin(pg_execute(c, session, statement))
         })
         .await
     }
 
     async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
-        self.run(Scope::Autocommit, move |c| {
-            Box::pin(pg_fetch_one(c, statement))
+        self.run(Scope::Autocommit, move |c, session| {
+            Box::pin(pg_fetch_one(c, session, statement))
         })
         .await
     }
 
     async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, Error> {
-        self.run(Scope::Autocommit, move |c| {
-            Box::pin(pg_fetch_all(c, statement))
+        self.run(Scope::Autocommit, move |c, session| {
+            Box::pin(pg_fetch_all(c, session, statement))
         })
         .await
     }
 
     async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
-        self.run(Scope::Autocommit, move |c| Box::pin(pg_pluck(c, statement)))
-            .await
+        self.run(Scope::Autocommit, move |c, session| {
+            Box::pin(pg_pluck(c, session, statement))
+        })
+        .await
     }
 
     async fn batch(&self, statement: Statement) -> Result<(), Error> {
-        self.run(Scope::Autocommit, move |c| Box::pin(pg_batch(c, statement)))
-            .await
+        self.run(Scope::Autocommit, move |c, _session| {
+            Box::pin(pg_batch(c, statement))
+        })
+        .await
     }
 }
 
@@ -318,39 +362,39 @@ impl DatabaseExecutor for PostgresTransaction {
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.0
-            .run(Scope::Transaction, move |c| {
-                Box::pin(pg_execute(c, statement))
+            .run(Scope::Transaction, move |c, session| {
+                Box::pin(pg_execute(c, session, statement))
             })
             .await
     }
 
     async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
         self.0
-            .run(Scope::Transaction, move |c| {
-                Box::pin(pg_fetch_one(c, statement))
+            .run(Scope::Transaction, move |c, session| {
+                Box::pin(pg_fetch_one(c, session, statement))
             })
             .await
     }
 
     async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, Error> {
         self.0
-            .run(Scope::Transaction, move |c| {
-                Box::pin(pg_fetch_all(c, statement))
+            .run(Scope::Transaction, move |c, session| {
+                Box::pin(pg_fetch_all(c, session, statement))
             })
             .await
     }
 
     async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
         self.0
-            .run(Scope::Transaction, move |c| {
-                Box::pin(pg_pluck(c, statement))
+            .run(Scope::Transaction, move |c, session| {
+                Box::pin(pg_pluck(c, session, statement))
             })
             .await
     }
 
     async fn batch(&self, statement: Statement) -> Result<(), Error> {
         self.0
-            .run(Scope::Transaction, move |c| {
+            .run(Scope::Transaction, move |c, _session| {
                 Box::pin(pg_batch(c, statement))
             })
             .await

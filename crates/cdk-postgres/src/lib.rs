@@ -1,4 +1,11 @@
 //! CDK Postgres
+//!
+//! Every query goes out as a named prepared statement, so the endpoint must keep session
+//! state for those names: a direct connection and a session-mode pooler both work, and
+//! PgBouncer in transaction mode needs `max_prepared_statements` above zero. That setting
+//! replays the parse and nothing else, and the pool selects `search_path` one time per
+//! connection, so `schema=` also needs `search_path` in the pooler's
+//! `track_extra_parameters`.
 
 use std::fmt;
 
