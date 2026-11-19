@@ -244,7 +244,7 @@ impl SupabaseWalletDatabase {
     /// This must match the latest `schema_version` value set in the migration files.
     /// When adding new migrations, update this constant and set the same value
     /// in the new migration's `INSERT INTO schema_info` statement.
-    pub const REQUIRED_SCHEMA_VERSION: u32 = 11;
+    pub const REQUIRED_SCHEMA_VERSION: u32 = 12;
 
     /// Get the full database schema SQL
     ///
@@ -483,6 +483,37 @@ impl SupabaseWalletDatabase {
                 p.c = hex::encode(decrypted_c);
             }
         }
+
+        // Decrypt spend info
+        if let Some(spend_info) = p.spend_info.as_mut() {
+            if let Ok(encrypted_bytes) = hex::decode(spend_info.as_str()) {
+                if let Ok(decrypted) = self.decrypt(&encrypted_bytes).await {
+                    if let Ok(spend_info_str) = String::from_utf8(decrypted) {
+                        *spend_info = spend_info_str;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn encrypt_proof_table(&self, p: &mut ProofTable) -> Result<(), DatabaseError> {
+        // Encrypt secret
+        let encrypted = self.encrypt(p.secret.as_bytes()).await?;
+        p.secret = hex::encode(encrypted);
+
+        // Encrypt C
+        if let Ok(c_bytes) = hex::decode(&p.c) {
+            let encrypted_c = self.encrypt(&c_bytes).await?;
+            p.c = hex::encode(encrypted_c);
+        }
+
+        // Encrypt spend info
+        if let Some(spend_info) = p.spend_info.as_mut() {
+            let encrypted = self.encrypt(spend_info.as_bytes()).await?;
+            *spend_info = hex::encode(encrypted);
+        }
+
+        Ok(())
     }
 
     /// Refresh the access token using the stored refresh token
@@ -1350,17 +1381,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(added.len());
         for p in added {
             let mut table: ProofTable = p.try_into()?;
-
-            // Encrypt secret
-            let secret_bytes = table.secret.as_bytes();
-            let encrypted = self.encrypt(secret_bytes).await?;
-            table.secret = hex::encode(encrypted);
-
-            // Encrypt C
-            if let Ok(c_bytes) = hex::decode(&table.c) {
-                let encrypted_c = self.encrypt(&c_bytes).await?;
-                table.c = hex::encode(encrypted_c);
-            }
+            self.encrypt_proof_table(&mut table).await?;
 
             proofs_json.push(serde_json::to_value(&table).map_err(DatabaseError::from)?);
         }
@@ -2898,6 +2919,8 @@ struct ProofTable {
     created_by_operation: Option<String>,
     #[serde(default)]
     p2pk_e: Option<String>,
+    #[serde(default)]
+    spend_info: Option<String>,
     /// Extra fields from other applications (captured during deserialization, ignored during serialization)
     #[serde(default, skip_serializing, flatten)]
     _extra: serde_json::Map<String, serde_json::Value>,
@@ -2959,7 +2982,11 @@ impl TryInto<ProofInfo> for ProofTable {
                     .map(|s| PublicKey::from_hex(&s))
                     .transpose()
                     .map_err(|_| DatabaseError::Internal("Invalid p2pk_e".into()))?,
-                spend_info: None,
+                spend_info: self
+                    .spend_info
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?,
             },
             used_by_operation: self
                 .used_by_operation
@@ -3015,6 +3042,11 @@ impl TryFrom<ProofInfo> for ProofTable {
             used_by_operation: p.used_by_operation.map(|u| u.to_string()),
             created_by_operation: p.created_by_operation.map(|u| u.to_string()),
             p2pk_e: p.proof.p2pk_e.map(|e| hex::encode(e.to_bytes())),
+            spend_info: p
+                .proof
+                .spend_info
+                .as_ref()
+                .and_then(|info| serde_json::to_string(info).ok()),
             _extra: Default::default(),
         })
     }
@@ -3507,6 +3539,7 @@ mod tests {
         assert!(schema_sql
             .contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS derivation_index INTEGER"));
         assert!(schema_sql.contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS p2pk_e TEXT"));
+        assert!(schema_sql.contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS spend_info TEXT"));
         assert!(schema_sql.contains(
             "derivation_index = COALESCE(\n                EXCLUDED.derivation_index,\n                existing.derivation_index"
         ));
@@ -3830,6 +3863,91 @@ mod tests {
 
         get_mock.assert_async().await;
         insert_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn proof_table_encryption_covers_spend_info() {
+        let db = SupabaseWalletDatabase::new(
+            Url::parse("http://localhost").expect("URL should parse"),
+            "anon-key".to_string(),
+        )
+        .await
+        .expect("database should initialize");
+        *db.encryption_key.write().await = Some([7u8; ENCRYPTION_KEY_BYTES].into());
+
+        let k = cdk_common::SecretKey::generate();
+        let spend_info = cdk_common::nuts::nut00::SpendInfo::bearer(k.clone());
+        let keyset_id = Id::from_bytes(
+            &[
+                vec![cdk_common::nuts::nut02::KeySetVersion::Version02.to_byte()],
+                vec![2; 32],
+            ]
+            .concat(),
+        )
+        .expect("keyset id should parse");
+        let proof = cdk_common::Proof {
+            amount: cdk_common::Amount::from(8),
+            keyset_id,
+            secret: Secret::from_point(&k.public_key()),
+            c: cdk_common::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"v3 wallet proof").into(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            spend_info: Some(spend_info),
+        };
+        let proof_info = ProofInfo::new(
+            proof,
+            MintUrl::from_str("https://mint.example.com").expect("mint URL should parse"),
+            cdk_common::nuts::State::Unspent,
+            CurrencyUnit::Sat,
+        )
+        .expect("proof info should build");
+
+        let mut table: ProofTable = proof_info
+            .clone()
+            .try_into()
+            .expect("proof should convert to a row");
+        let plaintext = table
+            .spend_info
+            .clone()
+            .expect("row should carry spend info");
+
+        db.encrypt_proof_table(&mut table)
+            .await
+            .expect("row should encrypt");
+        let stored = serde_json::to_string(&table).expect("row should serialize");
+        assert_ne!(table.spend_info.as_deref(), Some(plaintext.as_str()));
+        assert!(!stored.contains(&k.to_secret_hex()));
+
+        db.decrypt_proof_table(&mut table).await;
+        assert_eq!(table.spend_info.as_deref(), Some(plaintext.as_str()));
+        let read_back: ProofInfo = table.try_into().expect("row should convert back");
+        assert_eq!(read_back, proof_info);
+    }
+
+    #[tokio::test]
+    async fn decrypt_proof_table_keeps_plaintext_spend_info() {
+        let db = SupabaseWalletDatabase::new(
+            Url::parse("http://localhost").expect("URL should parse"),
+            "anon-key".to_string(),
+        )
+        .await
+        .expect("database should initialize");
+        *db.encryption_key.write().await = Some([7u8; ENCRYPTION_KEY_BYTES].into());
+
+        let k = cdk_common::SecretKey::generate();
+        let plaintext =
+            serde_json::to_string(&cdk_common::nuts::nut00::SpendInfo::bearer(k.clone()))
+                .expect("spend info should serialize");
+        let mut table: ProofTable = serde_json::from_value(json!({
+            "y": "", "mint_url": "", "state": "", "unit": "", "amount": 8,
+            "keyset_id": "", "secret": "", "c": "",
+            "spend_info": plaintext,
+        }))
+        .expect("row should deserialize");
+
+        db.decrypt_proof_table(&mut table).await;
+        assert_eq!(table.spend_info.as_deref(), Some(plaintext.as_str()));
     }
 
     #[tokio::test]

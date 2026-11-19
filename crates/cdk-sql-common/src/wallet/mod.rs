@@ -502,7 +502,8 @@ where
                 used_by_operation, \
                 created_by_operation, \
                 derivation_index, \
-                p2pk_e \
+                p2pk_e, \
+                spend_info \
              FROM proof"
             .to_owned();
 
@@ -579,7 +580,8 @@ where
                 used_by_operation,
                 created_by_operation,
                 derivation_index,
-                p2pk_e
+                p2pk_e,
+                spend_info
             FROM proof
             WHERE y IN (:ys)
         "#,
@@ -764,9 +766,9 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<ProofId>,
     ) -> Result<(), database::Error> {
-        // 17 parameters per row keep each batch below SQLite's legacy
-        // 999-parameter limit (58 * 17 = 986) while reducing round trips.
-        const INSERT_BATCH_SIZE: usize = 58;
+        // 18 parameters per row keep each batch below SQLite's legacy
+        // 999-parameter limit (55 * 18 = 990) while reducing round trips.
+        const INSERT_BATCH_SIZE: usize = 55;
 
         let tx = self.pool.begin_transaction().await?;
 
@@ -803,10 +805,10 @@ where
             let mut sql = String::with_capacity(640 + chunk.len() * 72);
             sql.push_str(
                 "INSERT INTO proof \
-                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
+                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e, spend_info) \
                  VALUES ",
             );
-            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 17);
+            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 18);
             let mut p = 1usize;
 
             for (idx, proof) in chunk.iter().enumerate() {
@@ -815,7 +817,7 @@ where
                 }
                 let _ = write!(
                     sql,
-                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                     p,
                     p + 1,
                     p + 2,
@@ -832,9 +834,10 @@ where
                     p + 13,
                     p + 14,
                     p + 15,
-                    p + 16
+                    p + 16,
+                    p + 17
                 );
-                p += 17;
+                p += 18;
 
                 values.push(Value::from(proof.y.to_bytes().to_vec()));
                 values.push(Value::from(proof.mint_url.to_string()));
@@ -888,6 +891,13 @@ where
                 values.push(Value::from(
                     proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
                 ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .spend_info
+                        .as_ref()
+                        .and_then(|info| serde_json::to_string(info).ok()),
+                ));
             }
 
             sql.push_str(
@@ -907,7 +917,8 @@ where
                     used_by_operation = excluded.used_by_operation, \
                     created_by_operation = excluded.created_by_operation, \
                     derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index), \
-                    p2pk_e = excluded.p2pk_e",
+                    p2pk_e = excluded.p2pk_e, \
+                    spend_info = excluded.spend_info",
             );
 
             Statement::from_positional(sql, values).execute(&tx).await?;
@@ -1763,7 +1774,8 @@ where
                 used_by_operation,
                 created_by_operation,
                 derivation_index,
-                p2pk_e
+                p2pk_e,
+                spend_info
             FROM proof
             WHERE used_by_operation = :operation_id
             "#,
@@ -2190,7 +2202,8 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
             used_by_operation,
             created_by_operation,
             derivation_index,
-            p2pk_e
+            p2pk_e,
+            spend_info
         ) = row
     );
 
@@ -2222,7 +2235,8 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
         p2pk_e: column_as_nullable_binary!(p2pk_e)
             .map(|bytes| PublicKey::from_slice(&bytes))
             .transpose()?,
-        spend_info: None,
+        spend_info: column_as_nullable_string!(spend_info)
+            .and_then(|info| serde_json::from_str(&info).ok()),
     };
 
     let used_by_operation =

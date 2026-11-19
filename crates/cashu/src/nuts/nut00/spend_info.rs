@@ -738,6 +738,36 @@ mod tests {
         }
     }
 
+    /// A tree of more than `MAX_LEAVES` leaves is refused before any leaf is
+    /// parsed or hashed.
+    #[test]
+    fn oversized_tree_is_refused() {
+        let tree = |count: usize| {
+            info(serde_json::json!({"K": WORKED_K, "tree": vec![AFTER_LEAF; count]}))
+        };
+        tree(MAX_LEAVES).validate().unwrap();
+        // The leaves are never read: these do not parse.
+        let mut oversized = tree(MAX_LEAVES + 1);
+        oversized.tree = Some(vec![
+            LeafBytes::from_bytes(vec![0xff; 8]).unwrap();
+            MAX_LEAVES + 1
+        ]);
+        for spend_info in [tree(MAX_LEAVES + 1), oversized] {
+            assert!(matches!(
+                spend_info.validate(),
+                Err(Error::Malformed("more than 8 leaves"))
+            ));
+            assert!(matches!(
+                spend_info.reconstruct(&point(WORKED_SECRET), Some(&key(3))),
+                Err(Error::Malformed("more than 8 leaves"))
+            ));
+            assert!(matches!(
+                spend_info.reconstruct_without_key_path(&point(WORKED_SECRET)),
+                Err(Error::Malformed("more than 8 leaves"))
+            ));
+        }
+    }
+
     /// The bearer, receiver-keyed and disclosed shapes of tests/00
     #[test]
     fn check_1_vectors() {
