@@ -119,6 +119,12 @@ pub enum Error {
     /// Nutroot outputs require a v3 keyset
     #[error("Nutroot payments require a v3 keyset")]
     NutrootRequiresV3Keyset,
+    /// The mint does not advertise a leaf type a nutroot lock uses
+    #[error("Mint does not advertise nutroot leaf {leaf}")]
+    UnsupportedNutrootLeaf {
+        /// Leaf version and type as lowercase hex
+        leaf: String,
+    },
     /// A received v3 proof discloses a leaf the acceptance policy refuses
     #[error("A disclosed condition leaf is not acceptable")]
     V3LeafPolicy,
@@ -812,6 +818,7 @@ impl Error {
             // Logic/Validation Errors (Safe to revert)
             Self::AmountKey
             | Self::NutrootRequiresV3Keyset
+            | Self::UnsupportedNutrootLeaf { .. }
             | Self::KeysetUnknown(_)
             | Self::UnsupportedUnit
             | Self::InvoiceAmountUndefined
