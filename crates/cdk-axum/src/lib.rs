@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use auth::create_auth_router;
+pub use auth::refuse_coded_blind_auth_request;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
 };
@@ -137,6 +138,7 @@ pub async fn create_mint_router_with_custom_cache(
         metrics::global_metrics_middleware,
     ));
     let mint_router = mint_router
+        .layer(from_fn(auth::blind_auth_request_context))
         .layer(from_fn(cors_middleware))
         .with_state(state);
 

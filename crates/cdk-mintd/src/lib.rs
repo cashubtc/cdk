@@ -2286,15 +2286,7 @@ impl PreparedMintd {
         )
         .await?;
 
-        let mut mint_service = Router::new()
-            .merge(v1_service)
-            .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
-            .layer(
-                ServiceBuilder::new()
-                    .layer(RequestDecompressionLayer::new())
-                    .layer(CompressionLayer::new()),
-            )
-            .layer(TraceLayer::new_for_http());
+        let mut mint_service = layer_mint_service(v1_service);
 
         for router in routers {
             mint_service = mint_service.merge(router);
@@ -2948,6 +2940,26 @@ pub async fn run_mintd_from_database(
 
     tracing::info!("Mintd shutdown");
     result
+}
+
+/// Wrap the mint router in mintd's HTTP layers
+///
+/// A v3 blind-auth token signs the request body as sent (NUT-22), so coded
+/// blind-auth requests are refused before the decompression layer decodes
+/// them and drops their `Content-Encoding`.
+fn layer_mint_service(v1_service: Router) -> Router {
+    Router::new()
+        .merge(v1_service)
+        .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
+        .layer(
+            ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(
+                    cdk_axum::refuse_coded_blind_auth_request,
+                ))
+                .layer(RequestDecompressionLayer::new())
+                .layer(CompressionLayer::new()),
+        )
+        .layer(TraceLayer::new_for_http())
 }
 
 #[cfg(test)]
@@ -5701,5 +5713,68 @@ backend = "fakewallet"
         .expect("config with env port override should load");
 
         assert_eq!(settings.info.listen_port, 9090);
+    }
+
+    /// mintd decompresses request bodies, which would hide a v3 blind-auth
+    /// request's content-coding from the mint router: such a request is
+    /// refused before it is decoded
+    #[tokio::test]
+    async fn coded_v3_blind_auth_request_is_refused_before_decompression() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let key = cdk::nuts::SecretKey::generate();
+        let token = cdk::nuts::BlindAuthToken::new(cdk::nuts::AuthProof {
+            keyset_id: cdk::nuts::Id::from_bytes(&[[2u8].as_slice(), &[1; 32]].concat())
+                .expect("v3 id"),
+            secret: cdk::secret::Secret::from_point(&key.public_key()),
+            c: cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"c").into(),
+            dleq: None,
+            witness: None,
+        })
+        .to_string();
+
+        // An empty gzip stream: decompression would hand the router an
+        // uncoded, empty body.
+        let gzip = vec![
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let service = layer_mint_service(Router::new().route(
+            "/v1/swap",
+            axum::routing::post(|headers: axum::http::HeaderMap| async move {
+                match headers.contains_key("content-encoding") {
+                    true => "coded",
+                    false => "decoded",
+                }
+            }),
+        ));
+        let send = |blind_auth: Option<String>| {
+            let service = service.clone();
+            let gzip = gzip.clone();
+            async move {
+                let mut request = Request::post("/v1/swap").header("Content-Encoding", "gzip");
+                if let Some(token) = blind_auth {
+                    request = request.header("Blind-auth", token);
+                }
+                let response = service
+                    .oneshot(request.body(Body::from(gzip)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+
+        assert_eq!(
+            send(Some(token)).await.0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        // Other requests are still decompressed.
+        assert_eq!(send(None).await, (StatusCode::OK, "decoded".to_string()));
     }
 }
