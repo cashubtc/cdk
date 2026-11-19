@@ -25,7 +25,7 @@
 //! ```
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -36,6 +36,8 @@ use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::nut02::{self, KeySetVersion};
 use cdk_common::nuts::{KeySetInfo, Keys};
 use cdk_common::parking_lot::RwLock;
+use cdk_common::util::unix_time;
+use cdk_common::wallet::WalletKeySetInfo;
 use cdk_common::{CurrencyUnit, KeySet, MintInfo};
 use tokio::sync::Mutex;
 use web_time::Instant;
@@ -101,7 +103,7 @@ pub struct MintMetadata {
     pub mint_info: Option<MintInfo>,
 
     /// All keysets indexed by their ID (includes both active and inactive)
-    pub keysets: HashMap<Id, Arc<KeySetInfo>>,
+    pub keysets: HashMap<Id, Arc<WalletKeySetInfo>>,
 
     /// Cryptographic keys for each keyset, indexed by keyset ID
     pub keys: HashMap<Id, Arc<Keys>>,
@@ -374,7 +376,7 @@ impl MintMetadata {
             .map(|id| {
                 self.keysets
                     .get(id)
-                    .map(|info| (*id, info.input_fee_ppk))
+                    .map(|info| (*id, info.keyset.input_fee_ppk))
                     .ok_or(Error::UnknownKeySet)
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
@@ -398,10 +400,19 @@ impl MintMetadata {
     ///
     /// Blind auth keysets share the snapshot and are not ecash, so a caller
     /// asking what the mint signs must not be handed one.
-    pub fn active_keysets(&self) -> Vec<Arc<KeySetInfo>> {
+    ///
+    /// Expiry is checked here and not left to `active` alone, because the two
+    /// flags have different writers: a row an external [`WalletDatabase`]
+    /// implementation wrote can carry `active = true` beside an unlisted
+    /// marker, and the sweep leaves a marked row alone rather than repair it.
+    pub fn active_keysets(&self) -> Vec<Arc<WalletKeySetInfo>> {
         self.keysets
             .values()
-            .filter(|keyset| keyset.active && keyset.unit != CurrencyUnit::Auth)
+            .filter(|keyset| {
+                keyset.keyset.active
+                    && !keyset.is_expired()
+                    && keyset.keyset.unit != CurrencyUnit::Auth
+            })
             .cloned()
             .collect()
     }
@@ -724,6 +735,14 @@ impl MintMetadataCache {
     /// holding only those would otherwise make `load` serve a snapshot with no
     /// keyset for the wallet's unit until the TTL expires.
     ///
+    /// A read that supplies an auth keyset the snapshot does not list clears
+    /// auth freshness, and changes no keyset. The listing is as old as the
+    /// last auth fetch. So it cannot tell a keyset the mint dropped from a
+    /// keyset that another wallet on the same database stored after that
+    /// fetch. An unlisted marker on the second kind writes `active = false`
+    /// back for every reader of that database. Cleared freshness makes the
+    /// next `load_auth` ask the mint, and that answer sweeps the family.
+    ///
     /// # Arguments
     ///
     /// * `storage` - Database to load metadata from
@@ -755,7 +774,7 @@ impl MintMetadataCache {
         let mut stored_keys = HashMap::with_capacity(stored.len());
         let mut verified = Vec::with_capacity(stored.len());
         for mut keyset_info in stored {
-            let keys = storage.get_keys(&keyset_info.id).await?;
+            let keys = storage.get_keys(&keyset_info.keyset.id).await?;
 
             // Stored rows may predate keyset verification, so never serve a
             // keyset that does not match its stored keys. A keyset already
@@ -763,22 +782,25 @@ impl MintMetadataCache {
             // below only fills what the snapshot lacks
             let is_mismatched = keys
                 .as_ref()
-                .is_some_and(|keys| verify_keyset_info(&keyset_info, keys).is_err());
+                .is_some_and(|keys| verify_keyset_info(&keyset_info.keyset, keys).is_err());
 
             if is_mismatched {
                 tracing::warn!(
                     "Ignoring stored keyset {} for {}: it does not match its keys",
-                    keyset_info.id,
+                    keyset_info.keyset.id,
                     self.mint_url
                 );
                 continue;
             }
 
-            normalize_final_expiry(&mut keyset_info);
+            normalize_final_expiry(&mut keyset_info.keyset);
 
             if let Some(keys) = keys {
-                tracing::trace!("Loaded keys for keyset {} from database", keyset_info.id);
-                stored_keys.insert(keyset_info.id, Arc::new(keys));
+                tracing::trace!(
+                    "Loaded keys for keyset {} from database",
+                    keyset_info.keyset.id
+                );
+                stored_keys.insert(keyset_info.keyset.id, Arc::new(keys));
             }
 
             verified.push(keyset_info);
@@ -799,10 +821,25 @@ impl MintMetadataCache {
                 supplied = true;
             }
 
+            let listed_auth: Option<HashSet<Id>> = next.auth_status.is_populated.then(|| {
+                next.keysets
+                    .values()
+                    .filter(|keyset| keyset.keyset.unit == CurrencyUnit::Auth)
+                    .map(|keyset| keyset.keyset.id)
+                    .collect()
+            });
+
+            let mut auth_listing_is_stale = false;
+
             for keyset_info in &stored {
-                if let Entry::Vacant(entry) = next.keysets.entry(keyset_info.id) {
+                if let Entry::Vacant(entry) = next.keysets.entry(keyset_info.keyset.id) {
                     entry.insert(Arc::new(keyset_info.clone()));
                     supplied = true;
+
+                    auth_listing_is_stale |= keyset_info.keyset.unit == CurrencyUnit::Auth
+                        && listed_auth.as_ref().is_some_and(|listed| {
+                            !listed.is_empty() && !listed.contains(&keyset_info.keyset.id)
+                        });
                 }
             }
 
@@ -813,6 +850,14 @@ impl MintMetadataCache {
                 }
             }
 
+            if auth_listing_is_stale {
+                tracing::debug!(
+                    "A stored blind auth keyset for {} is outside the cached listing",
+                    self.mint_url
+                );
+                next.auth_status.is_populated = false;
+            }
+
             if supplied {
                 next.local_reads += 1;
             }
@@ -820,7 +865,7 @@ impl MintMetadataCache {
             next.status.is_populated = next
                 .keysets
                 .values()
-                .any(|keyset| keyset.unit != CurrencyUnit::Auth);
+                .any(|keyset| keyset.keyset.unit != CurrencyUnit::Auth);
 
             let next = Arc::new(next);
             merged = Some(next.clone());
@@ -973,6 +1018,12 @@ impl MintMetadataCache {
     /// A caller that returns on the fetch lock writes to `storage` first, for
     /// the reason `load_from_mint` gives.
     ///
+    /// A database read runs before the fetch, as in `load_from_mint`, because
+    /// [`mark_unlisted_keysets`](Self::mark_unlisted_keysets) can only sweep a
+    /// keyset the snapshot holds. Without the read, an auth keyset the mint
+    /// dropped stays in storage unmarked, and the wallet spends its blind auth
+    /// tokens one at a time against a mint that rejects every one.
+    ///
     /// # Arguments
     ///
     /// * `storage` - Database to persist metadata to
@@ -1026,6 +1077,19 @@ impl MintMetadataCache {
             self.database_sync(storage.clone(), current_metadata.clone())
                 .await;
             return Ok(current_metadata);
+        }
+
+        if !current_metadata.auth_status.is_populated {
+            self.load_from_db(storage)
+                .await
+                .inspect_err(|err| {
+                    tracing::debug!(
+                        "No usable database metadata for {} before fetching auth keysets: {}",
+                        self.mint_url,
+                        err
+                    )
+                })
+                .ok();
         }
 
         // Auth data not in cache - fetch from mint
@@ -1171,10 +1235,10 @@ impl MintMetadataCache {
 
             let keyset = KeySet {
                 id: *keyset_id,
-                unit: keyset_info.unit.clone(),
-                active: Some(keyset_info.active),
-                input_fee_ppk: keyset_info.input_fee_ppk,
-                final_expiry: keyset_info.final_expiry,
+                unit: keyset_info.keyset.unit.clone(),
+                active: Some(keyset_info.keyset.active),
+                input_fee_ppk: keyset_info.keyset.input_fee_ppk,
+                final_expiry: keyset_info.keyset.final_expiry,
                 keys: (**keys).clone(),
             };
 
@@ -1197,14 +1261,26 @@ impl MintMetadataCache {
 
         // Only commit keyset metadata once every key in the snapshot is present
         // in storage, so a failed key write cannot persist a partial snapshot or
-        // a keyset row without its public keys.
+        // a keyset row without its public keys. A keyset whose row storage
+        // already holds is written anyway, because updating it creates nothing.
         if all_keys_persisted {
-            let keysets: Vec<_> = metadata
+            let (keyed, keyless): (Vec<_>, Vec<_>) = metadata
                 .keysets
                 .values()
-                .filter(|ks| metadata.keys.contains_key(&ks.id))
-                .map(|ks| (**ks).clone())
-                .collect();
+                .partition(|ks| metadata.keys.contains_key(&ks.keyset.id));
+
+            let mut keysets: Vec<_> = keyed.into_iter().map(|ks| (**ks).clone()).collect();
+
+            if !keyless.is_empty() {
+                let stored = Self::stored_keyset_ids(&mint_url, &storage).await;
+
+                keysets.extend(
+                    keyless
+                        .into_iter()
+                        .filter(|ks| stored.contains(&ks.keyset.id))
+                        .map(|ks| (**ks).clone()),
+                );
+            }
 
             if !keysets.is_empty() {
                 persisted &= storage
@@ -1221,6 +1297,39 @@ impl MintMetadataCache {
             claim.keep();
         } else {
             claim.reject();
+        }
+    }
+
+    /// Ids of the keysets storage already holds a row for.
+    ///
+    /// A keyset read out of a database that has no keys of its own stays in
+    /// the snapshot, so a flag the wallet sets on it, such as the unlisted
+    /// marker, has to reach that row or it is lost on the next load. Updating
+    /// a row that exists cannot leave storage with a keyset row the keys are
+    /// missing from, which is what the strict filter guards.
+    ///
+    /// A failed read answers with nothing, which keeps the strict filter. The
+    /// snapshot still counts as persisted, as it does for a keyset the filter
+    /// drops, because a keyset with no row and no keys has nowhere to go and
+    /// a rejected claim would retry the whole write for good.
+    async fn stored_keyset_ids(
+        mint_url: &MintUrl,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+    ) -> HashSet<Id> {
+        match storage.get_mint_keysets(mint_url.clone()).await {
+            Ok(stored) => stored
+                .unwrap_or_default()
+                .into_iter()
+                .map(|keyset_info| keyset_info.keyset.id)
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read back the stored keysets for {}: {}",
+                    mint_url,
+                    e
+                );
+                HashSet::new()
+            }
         }
     }
 
@@ -1285,6 +1394,8 @@ impl MintMetadataCache {
 
         let mut mint_info = None;
         let mut fetched_keysets = Vec::new();
+        let mut fetched_regular: Option<HashSet<Id>> = None;
+        let mut fetched_auth: Option<HashSet<Id>> = None;
 
         // Fetch regular mint data
         if let Some(client) = client.as_ref() {
@@ -1315,6 +1426,7 @@ impl MintMetadataCache {
                 return Err(Error::UnsupportedUnit);
             }
 
+            fetched_regular = Some(keysets.iter().map(|keyset| keyset.id).collect());
             fetched_keysets.extend(keysets);
         }
 
@@ -1327,6 +1439,7 @@ impl MintMetadataCache {
                 return Err(Error::UnsupportedUnit);
             }
 
+            fetched_auth = Some(keysets.iter().map(|keyset| keyset.id).collect());
             fetched_keysets.extend(keysets);
         }
 
@@ -1354,9 +1467,10 @@ impl MintMetadataCache {
             // the unit is checked against the fetched keyset below instead
             let held_unit = match fetched_earlier {
                 Some((unit, _)) => Some(unit),
-                None if cached.keys.contains_key(&keyset_info.id) => {
-                    cached.keysets.get(&keyset_info.id).map(|known| &known.unit)
-                }
+                None if cached.keys.contains_key(&keyset_info.id) => cached
+                    .keysets
+                    .get(&keyset_info.id)
+                    .map(|known| &known.keyset.unit),
                 None => None,
             };
             if let Some(held_unit) = held_unit {
@@ -1410,9 +1524,13 @@ impl MintMetadataCache {
             }
 
             for keyset_info in &fetched_keysets {
-                next.keysets
-                    .insert(keyset_info.id, Arc::new(keyset_info.clone()));
+                next.keysets.insert(
+                    keyset_info.id,
+                    Arc::new(WalletKeySetInfo::listed(keyset_info.clone())),
+                );
             }
+
+            self.mark_unlisted_keysets(&mut next, fetched_regular.as_ref(), fetched_auth.as_ref());
 
             for (id, (_, keys)) in &verified {
                 next.keys.entry(*id).or_insert_with(|| keys.clone());
@@ -1445,6 +1563,61 @@ impl MintMetadataCache {
         Ok(metadata)
     }
 
+    /// Record which cached keysets the mint has stopped listing.
+    ///
+    /// A keyset that disappears from `GET /v1/keysets` (mint reset, restored
+    /// backup, lost database) is one the mint answers with error 12001 for
+    /// anything built on it, inputs included. The entry and its keys stay
+    /// cached, so proofs already issued under it still decode and restore.
+    ///
+    /// Nothing here clears a marker. The caller has already replaced every
+    /// keyset in `fetched` with the mint's own record, which carries no
+    /// marker, so a mint that restores a backup lifts it by listing the keyset
+    /// again. That is also why an entry already marked is left alone: it keeps
+    /// the time the wallet first noticed rather than the time of this refresh.
+    ///
+    /// Both flags are set, because they answer different questions.
+    /// `unlisted_at` makes the keyset read as expired
+    /// ([`WalletKeySetInfo::is_expired`]), which keeps its proofs out of input
+    /// selection, where they would otherwise be preferred: see
+    /// [`Wallet::retain_spendable_proofs`](crate::Wallet::retain_spendable_proofs).
+    /// `active` keeps it from being picked for new outputs.
+    ///
+    /// Auth keysets and all other units come from different endpoints and
+    /// different callers, so only the family actually fetched is swept. An
+    /// empty response is ignored, because a mint serving a momentarily empty
+    /// list would otherwise strand the whole balance.
+    fn mark_unlisted_keysets(
+        &self,
+        metadata: &mut MintMetadata,
+        fetched_regular: Option<&HashSet<Id>>,
+        fetched_auth: Option<&HashSet<Id>>,
+    ) {
+        for (id, keyset) in metadata.keysets.iter_mut() {
+            let fetched = match keyset.keyset.unit {
+                CurrencyUnit::Auth => fetched_auth,
+                _ => fetched_regular,
+            };
+
+            let Some(fetched) = fetched.filter(|ids| !ids.is_empty()) else {
+                continue;
+            };
+
+            if fetched.contains(id) || keyset.is_unlisted() {
+                continue;
+            }
+
+            tracing::warn!(
+                "Keyset {} is no longer listed by {}, its proofs can no longer be spent",
+                id,
+                escape_log_value(&self.mint_url)
+            );
+            let keyset = Arc::make_mut(keyset);
+            keyset.unlisted_at = Some(unix_time());
+            keyset.keyset.active = false;
+        }
+    }
+
     /// Get the mint URL this cache manages
     pub fn mint_url(&self) -> &MintUrl {
         &self.mint_url
@@ -1453,7 +1626,7 @@ impl MintMetadataCache {
     /// Snapshot a database read produces when it finds keysets and no mint
     /// info, which is what a redb wallet whose mint row was removed loads.
     #[cfg(test)]
-    pub(crate) fn seed_keysets_without_mint_info(&self, keysets: Vec<KeySetInfo>) {
+    pub(crate) fn seed_keysets_without_mint_info(&self, keysets: Vec<WalletKeySetInfo>) {
         self.metadata.rcu(|current| {
             let mut next = (**current).clone();
 
@@ -1461,7 +1634,7 @@ impl MintMetadataCache {
             next.mint_info_from_mint = false;
             for keyset_info in &keysets {
                 next.keysets
-                    .insert(keyset_info.id, Arc::new(keyset_info.clone()));
+                    .insert(keyset_info.keyset.id, Arc::new(keyset_info.clone()));
             }
             next.status.is_populated = true;
 
@@ -1472,6 +1645,9 @@ impl MintMetadataCache {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
     use cdk_common::nuts::KeySetInfo;
 
     use super::*;
@@ -1486,17 +1662,17 @@ mod tests {
 
     type Storage = Arc<dyn WalletDatabase<database::Error> + Send + Sync>;
 
-    fn info(keyset: &KeySet, final_expiry: Option<u64>) -> KeySetInfo {
-        KeySetInfo {
+    fn info(keyset: &KeySet, final_expiry: Option<u64>) -> WalletKeySetInfo {
+        WalletKeySetInfo::listed(KeySetInfo {
             id: keyset.id,
             unit: keyset.unit.clone(),
             active: keyset.active.unwrap_or(true),
             input_fee_ppk: keyset.input_fee_ppk,
             final_expiry,
-        }
+        })
     }
 
-    async fn storage_with(keysets: Vec<KeySetInfo>) -> Storage {
+    async fn storage_with(keysets: Vec<WalletKeySetInfo>) -> Storage {
         let db = create_test_db().await;
         db.add_mint(test_mint_url(), None).await.unwrap();
         if !keysets.is_empty() {
@@ -1535,7 +1711,7 @@ mod tests {
         backoff.delay
     }
 
-    async fn stored_keysets(storage: &Storage) -> Vec<KeySetInfo> {
+    async fn stored_keysets(storage: &Storage) -> Vec<WalletKeySetInfo> {
         storage
             .get_mint_keysets(test_mint_url())
             .await
@@ -1545,6 +1721,26 @@ mod tests {
 
     fn mock_auth_client() -> Arc<dyn AuthMintConnector + Send + Sync> {
         Arc::new(MockAuthMintConnector::new())
+    }
+
+    /// A blind auth keyset the mock never lists, which stands for one the mint
+    /// dropped.
+    ///
+    /// A v1 id hashes the pubkeys alone, so the pairing has to change for this
+    /// keyset to get an id of its own, the way [`test_auth_keyset`] earns one.
+    fn vanished_auth_keyset() -> KeySet {
+        let mut keyset = test_auth_keyset();
+        let mut pubkeys: Vec<_> = keyset.keys.iter().map(|(_, pk)| *pk).collect();
+        pubkeys.rotate_left(1);
+        let rotated: BTreeMap<_, _> = keyset
+            .keys
+            .iter()
+            .map(|(amount, _)| *amount)
+            .zip(pubkeys)
+            .collect();
+        keyset.keys = Keys::new(rotated);
+        keyset.id = Id::v1_from_keys(&keyset.keys);
+        keyset
     }
 
     fn mock_client(final_expiry: Option<u64>) -> Arc<dyn MintConnector + Send + Sync> {
@@ -1614,7 +1810,7 @@ mod tests {
             "a database read while it was empty must still receive what another one supplied"
         );
         assert_eq!(
-            stored[0].final_expiry, OLD_EXPIRY,
+            stored[0].keyset.final_expiry, OLD_EXPIRY,
             "the keyset came from the first database, so no fetch was needed"
         );
         assert!(
@@ -1679,9 +1875,13 @@ mod tests {
             1,
             "the fetched keyset should have reached the database"
         );
-        assert_eq!(stored[0].final_expiry, NEW_EXPIRY);
+        assert_eq!(stored[0].keyset.final_expiry, NEW_EXPIRY);
         assert!(
-            storage.get_keys(&stored[0].id).await.unwrap().is_some(),
+            storage
+                .get_keys(&stored[0].keyset.id)
+                .await
+                .unwrap()
+                .is_some(),
             "the fetched keys should have reached the database"
         );
     }
@@ -1695,7 +1895,7 @@ mod tests {
 
         let fetched = cache.load_from_mint(&storage, &client).await.unwrap();
         assert_eq!(
-            fetched.keysets.get(&keyset.id).unwrap().final_expiry,
+            fetched.keysets.get(&keyset.id).unwrap().keyset.final_expiry,
             NEW_EXPIRY,
             "the mint reported a new expiry on an unchanged keyset id"
         );
@@ -1709,6 +1909,7 @@ mod tests {
                 .keysets
                 .get(&keyset.id)
                 .unwrap()
+                .keyset
                 .final_expiry,
             NEW_EXPIRY,
             "the mint is authoritative, so a later database read must not put the old expiry back"
@@ -1830,14 +2031,14 @@ mod tests {
     #[tokio::test]
     async fn a_keyset_that_went_inactive_leaves_the_active_list() {
         let storage = storage_with(vec![]).await;
-        let client = mock_client(OLD_EXPIRY);
+        let client = mock_client(None);
         let cache = MintMetadataCache::new(test_mint_url());
 
         let fetched = cache.load_from_mint(&storage, &client).await.unwrap();
         assert_eq!(fetched.active_keysets().len(), 1);
 
         let mut retired = test_keyset();
-        retired.final_expiry = OLD_EXPIRY;
+        retired.final_expiry = None;
         retired.active = Some(false);
         let retiring = MockMintConnector::new();
         retiring.set_active_keyset(retired);
@@ -1873,13 +2074,20 @@ mod tests {
 
         let refetched = cache.load_from_mint(&storage, &shrunk).await.unwrap();
 
+        let dropped_entry = refetched
+            .keysets
+            .get(&dropped.id)
+            .expect("a keyset left out of the list stays cached");
+        assert!(
+            dropped_entry.is_unlisted(),
+            "a keyset the mint no longer lists is one it answers with 12001"
+        );
         assert!(
             refetched
                 .active_keysets()
                 .iter()
-                .any(|keyset| keyset.id == dropped.id),
-            "a mint retires a keyset by listing it as inactive, so a keyset left out of the list \
-             is not retired"
+                .all(|keyset| keyset.keyset.id != dropped.id),
+            "an unlisted keyset must not be chosen for new outputs"
         );
         assert_eq!(
             refetched.proofs_fee(&dropped_proof).unwrap().total,
@@ -1923,6 +2131,7 @@ mod tests {
                 .keysets
                 .get(&test_keyset_id())
                 .unwrap()
+                .keyset
                 .final_expiry,
             NEW_EXPIRY,
             "an auth fetch is not a fetch of the regular keysets, so a forced \
@@ -2025,7 +2234,7 @@ mod tests {
             stored_keysets(&waiting_on)
                 .await
                 .iter()
-                .any(|keyset| keyset.id == test_auth_keyset().id),
+                .any(|keyset| keyset.keyset.id == test_auth_keyset().id),
             "the auth fetch this caller waited for left its database untouched, so the \
              caller returning on the lock still has to write it"
         );
@@ -2044,11 +2253,12 @@ mod tests {
             .unwrap();
 
         assert!(
-            !stored_keysets(&storage)
+            stored_keysets(&storage)
                 .await
                 .iter()
-                .any(|keyset| keyset.id == auth_id),
-            "an auth-only snapshot is not persisted, so the auth keyset is in memory alone"
+                .any(|keyset| keyset.keyset.id == auth_id),
+            "the read before the fetch carries the stored regular keyset, so the \
+             snapshot is no longer the auth-only one the persist refuses"
         );
 
         let loaded = cache
@@ -2060,7 +2270,7 @@ mod tests {
             loaded
                 .keysets
                 .get(&test_keyset_id())
-                .map(|keyset| keyset.final_expiry),
+                .map(|keyset| keyset.keyset.final_expiry),
             Some(OLD_EXPIRY),
             "the database had usable data, so this load must not have reached the mint"
         );
@@ -2068,7 +2278,7 @@ mod tests {
             stored_keysets(&storage)
                 .await
                 .iter()
-                .any(|keyset| keyset.id == auth_id),
+                .any(|keyset| keyset.keyset.id == auth_id),
             "the read merged into a snapshot holding unpersisted auth keysets, so the \
              load returning on it has to write them"
         );
@@ -2144,7 +2354,7 @@ mod tests {
         waiting.await;
 
         assert!(
-            !stored_keysets(&database).await[0].active,
+            !stored_keysets(&database).await[0].keyset.active,
             "the persists ran in version order, so the retired keyset is what the \
              database keeps"
         );
@@ -2176,7 +2386,7 @@ mod tests {
             .await;
 
         assert!(
-            !stored_keysets(&storage).await[0].active,
+            !stored_keysets(&storage).await[0].keyset.active,
             "the database holds a newer snapshot, so an older persist has nothing to write"
         );
     }
@@ -2212,7 +2422,7 @@ mod tests {
             fetched
                 .keysets
                 .get(&test_keyset_id())
-                .map(|keyset| keyset.final_expiry),
+                .map(|keyset| keyset.keyset.final_expiry),
             Some(NEW_EXPIRY),
             "the merge takes the snapshot as it stands when it runs, so a regular \
              fetch that finished while the auth fetch waited must survive it"
@@ -2244,7 +2454,7 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(
-            !stored.iter().any(|keyset| keyset.id == auth_id),
+            !stored.iter().any(|keyset| keyset.keyset.id == auth_id),
             "an auth-only snapshot leaves the regular status unpopulated, so a \
              restart would read these rows back as regular mint data. The mint row \
              is seeded so a stray write lands here instead of failing the keyset \
@@ -2266,7 +2476,7 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(
-            stored.iter().any(|keyset| keyset.id == auth_id),
+            stored.iter().any(|keyset| keyset.keyset.id == auth_id),
             "the first regular persist carries the auth keyset with it"
         );
         assert!(
@@ -2303,12 +2513,14 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(
-            stored.iter().any(|keyset| keyset.id == auth_id),
+            stored.iter().any(|keyset| keyset.keyset.id == auth_id),
             "the regular fetch writes the mint row first, so the auth keyset reaches \
              a database that started without one"
         );
         assert!(
-            stored.iter().any(|keyset| keyset.id == test_keyset_id()),
+            stored
+                .iter()
+                .any(|keyset| keyset.keyset.id == test_keyset_id()),
             "the regular keyset reaches it too"
         );
         assert!(
@@ -2325,21 +2537,26 @@ mod tests {
         let cache = MintMetadataCache::new(test_mint_url());
         let auth_id = test_auth_keyset().id;
 
-        cache
+        let fetched = cache
             .load_auth(&storage, &mock_auth_client())
             .await
             .unwrap();
+
+        assert!(
+            fetched.keysets.contains_key(&keyset.id),
+            "the read before the fetch takes the whole database, and the sweep \
+             leaves a unit it did not fetch alone"
+        );
 
         let cached = cache.load_cached(&storage).await.unwrap();
 
         assert!(
             cached.keysets.contains_key(&keyset.id),
             "the auth wallet can load first on a cache the regular wallet shares, \
-             and its fetch leaves the regular status unpopulated, so a regular \
-             caller must still read what the database holds"
+             so a regular caller must still get what the database holds"
         );
         assert_eq!(
-            cached.keysets.get(&keyset.id).unwrap().final_expiry,
+            cached.keysets.get(&keyset.id).unwrap().keyset.final_expiry,
             OLD_EXPIRY,
             "the stored row is what answers, not a keyset the auth fetch invented"
         );
@@ -2369,6 +2586,88 @@ mod tests {
         );
     }
 
+    /// Nothing on the blind auth token path fetches, so a marker the first
+    /// fetch does not set is a marker no later call sets either.
+    #[tokio::test]
+    async fn a_vanished_auth_keyset_is_swept_by_the_first_auth_fetch() {
+        let vanished = vanished_auth_keyset();
+        let storage = storage_with(vec![info(&vanished, None), info(&test_keyset(), None)]).await;
+        let cache = MintMetadataCache::new(test_mint_url());
+
+        let fetched = cache
+            .load_auth(&storage, &mock_auth_client())
+            .await
+            .unwrap();
+        let swept = fetched
+            .keysets
+            .get(&vanished.id)
+            .expect("the read before the fetch brings the stored row into the snapshot");
+
+        assert!(
+            swept.is_unlisted() && !swept.keyset.active,
+            "the mint no longer lists the keyset, so its first answer condemns it"
+        );
+        assert!(
+            stored_keysets(&storage)
+                .await
+                .iter()
+                .any(|keyset| keyset.keyset.id == vanished.id && keyset.is_unlisted()),
+            "the marker reaches the database, so a wallet that restarts reads it"
+        );
+    }
+
+    /// Two wallets write one database, so a keyset absent from this snapshot's
+    /// listing can be a keyset the other wallet stored after the auth fetch.
+    #[tokio::test]
+    async fn a_database_read_keeps_an_auth_keyset_another_wallet_stored() {
+        let rotated = vanished_auth_keyset();
+        let storage = storage_with(vec![]).await;
+        let cache = MintMetadataCache::new(test_mint_url());
+
+        cache
+            .load_auth(&storage, &mock_auth_client())
+            .await
+            .unwrap();
+
+        storage
+            .add_mint_keysets(test_mint_url(), vec![info(&rotated, None)])
+            .await
+            .unwrap();
+
+        let cached = cache.load_cached(&storage).await.unwrap();
+        let merged = cached
+            .keysets
+            .get(&rotated.id)
+            .expect("the read merges, so the other wallet's row reaches the snapshot");
+
+        assert!(
+            !merged.is_unlisted() && merged.keyset.active,
+            "a keyset stored after the fetch must stay spendable on this wallet too"
+        );
+
+        let rotating_client: Arc<dyn AuthMintConnector + Send + Sync> =
+            Arc::new(MockAuthMintConnector {
+                keyset: rotated.clone(),
+                gate: None,
+            });
+        let refreshed = cache.load_auth(&storage, &rotating_client).await.unwrap();
+
+        assert!(
+            refreshed
+                .keysets
+                .get(&rotated.id)
+                .is_some_and(|keyset| !keyset.is_unlisted() && keyset.keyset.active),
+            "the mint lists the rotated keyset, so the fetch leaves it spendable"
+        );
+        assert!(
+            refreshed
+                .keysets
+                .get(&test_auth_keyset().id)
+                .is_some_and(|keyset| keyset.is_unlisted() && !keyset.keyset.active),
+            "the mint rotated away from the old keyset, so the fetch condemns that one"
+        );
+    }
+
     #[tokio::test]
     async fn a_database_holding_only_auth_keysets_is_not_populated() {
         let auth_keyset = test_auth_keyset();
@@ -2395,7 +2694,7 @@ mod tests {
             metadata
                 .keysets
                 .get(&test_keyset_id())
-                .map(|keyset| keyset.final_expiry),
+                .map(|keyset| keyset.keyset.final_expiry),
             Some(NEW_EXPIRY),
             "a database with no regular keyset must not keep the wallet off the mint"
         );
@@ -2412,7 +2711,7 @@ mod tests {
             .await
             .unwrap();
         let metadata = cache
-            .load_from_mint(&storage, &mock_client(OLD_EXPIRY))
+            .load_from_mint(&storage, &mock_client(None))
             .await
             .unwrap();
 
@@ -2424,7 +2723,7 @@ mod tests {
             metadata
                 .active_keysets()
                 .iter()
-                .map(|keyset| keyset.id)
+                .map(|keyset| keyset.keyset.id)
                 .collect::<Vec<_>>(),
             vec![test_keyset_id()],
             "a blind auth keyset is not ecash, so it is not one of the keysets \
@@ -2463,7 +2762,7 @@ mod tests {
             "a snapshot read out of one database must still reach another"
         );
         assert_eq!(
-            stored[0].final_expiry, OLD_EXPIRY,
+            stored[0].keyset.final_expiry, OLD_EXPIRY,
             "the keyset came from the first database, so no fetch was needed"
         );
         assert!(
@@ -2492,7 +2791,7 @@ mod tests {
         cache.load_from_db(&source).await.unwrap();
 
         let mut retired = info(&keyset, OLD_EXPIRY);
-        retired.active = false;
+        retired.keyset.active = false;
         source
             .add_mint_keysets(test_mint_url(), vec![retired])
             .await
@@ -2505,7 +2804,7 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(
-            !stored[0].active,
+            !stored[0].keyset.active,
             "a snapshot read out of a database must not be written back to it"
         );
     }
@@ -2523,7 +2822,7 @@ mod tests {
         cache.load(&target, &client).await.unwrap();
 
         let mut retired = info(&keyset, OLD_EXPIRY);
-        retired.active = false;
+        retired.keyset.active = false;
         target
             .add_mint_keysets(test_mint_url(), vec![retired])
             .await
@@ -2536,7 +2835,7 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(
-            !stored[0].active,
+            !stored[0].keyset.active,
             "the snapshot was already persisted, so a second load must not write it again"
         );
     }
@@ -3113,7 +3412,7 @@ mod tests {
 
         let cached = cache.get_cached().expect("previous snapshot kept");
         assert_eq!(
-            cached.keysets.get(&keyset.id).expect("keyset").unit,
+            cached.keysets.get(&keyset.id).expect("keyset").keyset.unit,
             keyset.unit
         );
     }
@@ -3139,7 +3438,7 @@ mod tests {
 
         let cached = cache.get_cached().expect("previous snapshot kept");
         assert_eq!(
-            cached.keysets.get(&keyset.id).expect("keyset").unit,
+            cached.keysets.get(&keyset.id).expect("keyset").keyset.unit,
             keyset.unit
         );
     }
@@ -3229,7 +3528,7 @@ mod tests {
 
             let cached = cache.get_cached().expect("previous snapshot kept");
             assert_eq!(
-                cached.keysets.get(&keyset.id).expect("keyset").unit,
+                cached.keysets.get(&keyset.id).expect("keyset").keyset.unit,
                 keyset.unit
             );
         }
@@ -3265,6 +3564,7 @@ mod tests {
                 .keysets
                 .get(&keyset.id)
                 .expect("keyset")
+                .keyset
                 .final_expiry,
             None
         );
@@ -3285,7 +3585,13 @@ mod tests {
             .await
             .expect("add mint");
         storage
-            .add_mint_keysets(test_mint_url(), vec![stored, keyset_info(&v1_keyset)])
+            .add_mint_keysets(
+                test_mint_url(),
+                vec![
+                    WalletKeySetInfo::listed(stored),
+                    WalletKeySetInfo::listed(keyset_info(&v1_keyset)),
+                ],
+            )
             .await
             .expect("add keysets");
         storage.add_keys(keyset.clone()).await.expect("add keys");
@@ -3314,7 +3620,7 @@ mod tests {
             .await
             .expect("add mint");
         storage
-            .add_mint_keysets(test_mint_url(), vec![stored])
+            .add_mint_keysets(test_mint_url(), vec![WalletKeySetInfo::listed(stored)])
             .await
             .expect("add keysets");
 
@@ -3327,7 +3633,12 @@ mod tests {
             .expect("refresh recovers");
 
         assert_eq!(
-            metadata.keysets.get(&keyset.id).expect("keyset").unit,
+            metadata
+                .keysets
+                .get(&keyset.id)
+                .expect("keyset")
+                .keyset
+                .unit,
             keyset.unit
         );
         assert!(metadata.keys.contains_key(&keyset.id));
@@ -3360,14 +3671,14 @@ mod tests {
             .await
             .expect("add mint");
         storage
-            .add_mint_keysets(test_mint_url(), vec![stored])
+            .add_mint_keysets(test_mint_url(), vec![WalletKeySetInfo::listed(stored)])
             .await
             .expect("add keysets");
 
         let metadata = cache.load_from_db(&storage).await.expect("load from db");
 
         let cached = metadata.keysets.get(&keyset.id).expect("keyset");
-        assert_eq!(cached.input_fee_ppk, keyset.input_fee_ppk);
+        assert_eq!(cached.keyset.input_fee_ppk, keyset.input_fee_ppk);
         assert_eq!(metadata.keysets.len(), 1);
     }
 
@@ -3386,7 +3697,7 @@ mod tests {
             .await
             .expect("add mint");
         storage
-            .add_mint_keysets(test_mint_url(), vec![stored])
+            .add_mint_keysets(test_mint_url(), vec![WalletKeySetInfo::listed(stored)])
             .await
             .expect("add keysets");
 
@@ -3404,7 +3715,7 @@ mod tests {
             .expect("load from db");
 
         assert_eq!(
-            metadata.keysets.get(&keyset.id).map(|k| (**k).clone()),
+            metadata.keysets.get(&keyset.id).map(|k| k.keyset.clone()),
             Some(keyset_info(&keyset))
         );
         assert!(metadata.keys.contains_key(&keyset.id));
@@ -3483,5 +3794,156 @@ mod tests {
         assert!(last_key_pos < keysets_pos);
         assert_eq!(stored_keysets(&retry_raw_db).await.len(), 2);
         assert!(retry_raw_db.get_keys(&inactive.id).await.unwrap().is_some());
+    }
+
+    fn test_cache() -> MintMetadataCache {
+        MintMetadataCache::new(MintUrl::from_str("https://test-mint.example.com").unwrap())
+    }
+
+    fn wallet_keyset_info(id: Id, unit: CurrencyUnit, active: bool) -> Arc<WalletKeySetInfo> {
+        Arc::new(WalletKeySetInfo::listed(KeySetInfo {
+            id,
+            unit,
+            active,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        }))
+    }
+
+    fn active_keyset_info(id: Id, unit: CurrencyUnit) -> Arc<WalletKeySetInfo> {
+        wallet_keyset_info(id, unit, true)
+    }
+
+    fn sat_id() -> Id {
+        Id::from_str("0094d5a774c40a32").unwrap()
+    }
+
+    fn auth_id() -> Id {
+        Id::from_str("009a1f293253e41e").unwrap()
+    }
+
+    fn other_id() -> Id {
+        Id::from_str("00ad268c4d1f5826").unwrap()
+    }
+
+    #[test]
+    fn mark_unlisted_keysets_only_sweeps_the_fetched_family() {
+        let cache = test_cache();
+        let mut metadata = MintMetadata::default();
+        metadata
+            .keysets
+            .insert(sat_id(), active_keyset_info(sat_id(), CurrencyUnit::Sat));
+        metadata
+            .keysets
+            .insert(auth_id(), active_keyset_info(auth_id(), CurrencyUnit::Auth));
+
+        let other = HashSet::from([other_id()]);
+        cache.mark_unlisted_keysets(&mut metadata, Some(&other), None);
+
+        assert!(metadata.keysets[&sat_id()].is_unlisted());
+        assert!(!metadata.keysets[&sat_id()].keyset.active);
+        assert!(
+            !metadata.keysets[&auth_id()].is_unlisted(),
+            "a regular keyset fetch must not sweep auth keysets"
+        );
+        assert!(metadata.keysets[&auth_id()].keyset.active);
+
+        cache.mark_unlisted_keysets(&mut metadata, None, Some(&other));
+
+        assert!(metadata.keysets[&auth_id()].is_unlisted());
+        assert!(!metadata.keysets[&auth_id()].keyset.active);
+    }
+
+    #[test]
+    fn mark_unlisted_keysets_leaves_listed_keysets_alone() {
+        let cache = test_cache();
+        let mut metadata = MintMetadata::default();
+        metadata
+            .keysets
+            .insert(sat_id(), active_keyset_info(sat_id(), CurrencyUnit::Sat));
+
+        let fetched = HashSet::from([sat_id()]);
+        cache.mark_unlisted_keysets(&mut metadata, Some(&fetched), None);
+
+        assert!(!metadata.keysets[&sat_id()].is_unlisted());
+        assert!(metadata.keysets[&sat_id()].keyset.active);
+    }
+
+    #[test]
+    fn mark_unlisted_keysets_ignores_empty_response() {
+        let cache = test_cache();
+        let mut metadata = MintMetadata::default();
+        metadata
+            .keysets
+            .insert(sat_id(), active_keyset_info(sat_id(), CurrencyUnit::Sat));
+
+        cache.mark_unlisted_keysets(&mut metadata, Some(&HashSet::new()), None);
+
+        assert!(
+            !metadata.keysets[&sat_id()].is_unlisted(),
+            "an empty keyset list must not strand the whole balance"
+        );
+        assert!(metadata.keysets[&sat_id()].keyset.active);
+    }
+
+    /// A keyset rotated out long ago is already inactive, and that is where an
+    /// old wallet keeps most of its proofs, so the sweep cannot skip it.
+    #[test]
+    fn mark_unlisted_keysets_marks_already_inactive_keysets() {
+        let cache = test_cache();
+        let mut metadata = MintMetadata::default();
+        metadata.keysets.insert(
+            sat_id(),
+            wallet_keyset_info(sat_id(), CurrencyUnit::Sat, false),
+        );
+
+        let fetched = HashSet::from([other_id()]);
+        cache.mark_unlisted_keysets(&mut metadata, Some(&fetched), None);
+
+        assert!(metadata.keysets[&sat_id()].is_unlisted());
+    }
+
+    /// Nothing stops an external database implementation from writing a row
+    /// with both flags set, and the sweep skips a row that is already marked,
+    /// so the reader cannot trust `active` on its own.
+    #[test]
+    fn active_keysets_skips_an_active_unlisted_row() {
+        let mut metadata = MintMetadata::default();
+        let mut stored = wallet_keyset_info(sat_id(), CurrencyUnit::Sat, true);
+        Arc::make_mut(&mut stored).unlisted_at = Some(unix_time());
+        metadata.keysets.insert(sat_id(), stored);
+
+        assert!(metadata.active_keysets().is_empty());
+    }
+
+    #[test]
+    fn active_keysets_skips_a_keyset_past_its_final_expiry() {
+        let mut metadata = MintMetadata::default();
+        let mut stored = wallet_keyset_info(sat_id(), CurrencyUnit::Sat, true);
+        Arc::make_mut(&mut stored).keyset.final_expiry = Some(unix_time() - 1);
+        metadata.keysets.insert(sat_id(), stored);
+
+        assert!(
+            metadata.active_keysets().is_empty(),
+            "the mint answers an output on an expired keyset with 12003"
+        );
+    }
+
+    #[test]
+    fn mark_unlisted_keysets_keeps_the_first_timestamp() {
+        let cache = test_cache();
+        let mut metadata = MintMetadata::default();
+        metadata
+            .keysets
+            .insert(sat_id(), active_keyset_info(sat_id(), CurrencyUnit::Sat));
+
+        let fetched = HashSet::from([other_id()]);
+        cache.mark_unlisted_keysets(&mut metadata, Some(&fetched), None);
+        let first = metadata.keysets[&sat_id()].unlisted_at;
+        assert!(first.is_some());
+
+        cache.mark_unlisted_keysets(&mut metadata, Some(&fetched), None);
+
+        assert_eq!(metadata.keysets[&sat_id()].unlisted_at, first);
     }
 }

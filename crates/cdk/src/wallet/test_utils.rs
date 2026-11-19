@@ -20,7 +20,7 @@ use cdk_common::nuts::{
 };
 use cdk_common::wallet::{
     MeltQuote, MintQuote, P2PKSigningKey, ProofInfo, Transaction, TransactionDirection,
-    TransactionId, WalletSaga,
+    TransactionId, WalletKeySetInfo, WalletSaga,
 };
 use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
 use cdk_common::{
@@ -415,6 +415,21 @@ pub fn test_keyset_with_fee(input_fee_ppk: u64) -> KeySet {
     ks.input_fee_ppk = input_fee_ppk;
     ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
     ks
+}
+
+/// The keys the mock signs with, as signing keys and their public half.
+fn mint_signing_keys() -> (BTreeMap<Amount, SecretKey>, Keys) {
+    let mut signing_keys = BTreeMap::new();
+    let mut public_keys = BTreeMap::new();
+    for power in 0..32u8 {
+        let amount = Amount::from(1u64 << power);
+        let secret_key =
+            SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
+        public_keys.insert(amount, secret_key.public_key());
+        signing_keys.insert(amount, secret_key);
+    }
+
+    (signing_keys, Keys::new(public_keys))
 }
 
 /// Create an expired keyset with a properly computed ID.
@@ -922,16 +937,7 @@ impl MockMintConnector {
     /// keys, so that unstaged `post_mint`/`post_batch_mint` calls are
     /// answered with valid blind signatures for the requested outputs.
     pub fn enable_mint_signing(&self) {
-        let mut signing_keys = BTreeMap::new();
-        let mut public_keys = BTreeMap::new();
-        for power in 0..32u8 {
-            let amount = Amount::from(1u64 << power);
-            let secret_key =
-                SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
-            public_keys.insert(amount, secret_key.public_key());
-            signing_keys.insert(amount, secret_key);
-        }
-        let keys = Keys::new(public_keys);
+        let (signing_keys, keys) = mint_signing_keys();
 
         self.set_active_keyset(KeySet {
             id: Id::v1_from_keys(&keys),
@@ -1591,7 +1597,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     async fn add_mint_keysets(
         &self,
         mint_url: MintUrl,
-        keysets: Vec<KeySetInfo>,
+        keysets: Vec<WalletKeySetInfo>,
     ) -> Result<(), database::Error> {
         self.ops
             .lock()
@@ -1621,7 +1627,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     async fn get_mint_keysets(
         &self,
         mint_url: MintUrl,
-    ) -> Result<Option<Vec<KeySetInfo>>, database::Error> {
+    ) -> Result<Option<Vec<WalletKeySetInfo>>, database::Error> {
         self.pass_gate(GatedCall::KeysetRead).await;
 
         self.inner.get_mint_keysets(mint_url).await
@@ -1630,7 +1636,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     async fn get_keyset_by_id(
         &self,
         keyset_id: &Id,
-    ) -> Result<Option<KeySetInfo>, database::Error> {
+    ) -> Result<Option<WalletKeySetInfo>, database::Error> {
         self.inner.get_keyset_by_id(keyset_id).await
     }
 
