@@ -504,6 +504,7 @@ async fn swap_create_swap_failure_compensates_reservation_and_saga() {
             None,
             false,
             false,
+            None,
         )
         .await
         .unwrap_err();
