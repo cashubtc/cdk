@@ -641,7 +641,12 @@ impl<'a> SendSaga<'a, Initial> {
         };
 
         let active_keyset_ids = active_keyset_ids(all_keysets);
-
+        if let Some(request) = &opts.nutroot {
+            if let Some(verdict) = basis.unsignable {
+                return Err(verdict);
+            }
+            self.wallet.validate_nutroot_lock(basis.id, request).await?;
+        }
         let fee_and_amounts = keyset_fees
             .get(&basis.id)
             .cloned()
@@ -1106,6 +1111,7 @@ impl<'a> SendSaga<'a, Prepared> {
                 if let Some(swapped_proofs) = self
                     .wallet
                     .swap_no_reserve(
+                        self.state_data.operation_id,
                         Some(swap_amount),
                         SplitTarget::None,
                         proofs_to_swap,
@@ -1281,6 +1287,7 @@ impl<'a> SendSaga<'a, TokenCreated> {
         let swap_result = self
             .wallet
             .swap_no_reserve(
+                self.state_data.operation_id,
                 None, // Swap all
                 SplitTarget::default(),
                 self.state_data.proofs.clone(),
