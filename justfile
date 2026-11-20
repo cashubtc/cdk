@@ -124,8 +124,6 @@ attic-push:
     '.#deps-ci-examples'
     '.#deps-ci-ffi'
     '.#deps-ci-itest-harness'
-    '.#deps-rusqlite-compat-min'
-    '.#deps-rusqlite-compat-max'
     '.#examples'
     '.#python-bindings'
     '.#cdk-ffi-python'
