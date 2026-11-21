@@ -51,7 +51,9 @@ use crate::dhke::construct_proofs;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, LegacyDleq, PreSwap, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{
+    Conditions, LegacyDleq, PreSwap, ProofId, Proofs, PublicKey, SecretKey, SigFlag, State,
+};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -132,10 +134,39 @@ impl<'a> ReceiveSaga<'a, Initial> {
 
         // Verify the mint's signatures: DLEQ proofs where present on legacy
         // proofs, and one batched pairing check for all v3 proofs.
-        let mut proofs = self
+        let proofs = self
             .wallet
             .verify_received_signatures(proofs, keyset_policy, LegacyDleq::Optional)
             .await?;
+
+        let (mut proofs, opts, v3_keys) = super::proof_work(move || {
+            // Receive checks 1 and 2 for v3 proofs: rebuild each secret from its
+            // spend info, require a key the wallet holds and apply the leaf
+            // policy. The keys sign the swap's inputs.
+            let mut v3_keys = crate::wallet::nutroot::V3Spends::new();
+            for proof in proofs.iter().filter(|proof| {
+                proof.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02
+            }) {
+                let key = match &opts.v3_payment_request {
+                    Some(request) => crate::wallet::nutroot::check_requested_v3_proof(
+                        proof,
+                        request,
+                        &opts.p2pk_signing_keys,
+                        &opts.preimages,
+                    )?,
+                    None => crate::wallet::nutroot::check_received_v3_proof(
+                        proof,
+                        &opts.p2pk_signing_keys,
+                        opts.v3_min_refund_horizon
+                            .unwrap_or(crate::wallet::nutroot::DEFAULT_MIN_REFUND_HORIZON),
+                        opts.v3_script_path.then_some(opts.preimages.as_slice()),
+                    )?,
+                };
+                v3_keys.insert(proof.secret.v3_point()?, key);
+            }
+            Ok((proofs, opts, v3_keys))
+        })
+        .await?;
 
         // Map hash of preimage to preimage
         let hashed_to_preimage: HashMap<String, &String> = opts
@@ -153,29 +184,6 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
 
-        // Receive checks 1 and 2 for v3 proofs: rebuild each secret from its
-        // spend info, require a key the wallet holds and apply the leaf
-        // policy. The keys sign the swap's inputs.
-        let mut v3_keys = crate::wallet::nutroot::V3Spends::new();
-        for proof in proofs.iter().filter(|proof| {
-            proof.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02
-        }) {
-            let key = match &opts.v3_payment_request {
-                Some(request) => crate::wallet::nutroot::check_requested_v3_proof(
-                    proof,
-                    request,
-                    &opts.p2pk_signing_keys,
-                    &opts.preimages,
-                )?,
-                None => crate::wallet::nutroot::check_received_v3_proof(
-                    proof,
-                    &opts.p2pk_signing_keys,
-                    opts.v3_min_refund_horizon
-                        .unwrap_or(crate::wallet::nutroot::DEFAULT_MIN_REFUND_HORIZON),
-                )?,
-            };
-            v3_keys.insert(proof.secret.v3_point()?, key);
-        }
         // Handle P2PK/HTLC
         for proof in &mut proofs {
             if let Ok(secret) = crate::nuts::nut10::Secret::try_from(&proof.secret) {
@@ -376,6 +384,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 &fee_and_amounts,
                 proofs,
                 &fee_breakdown,
+                &proofs_ys,
                 &mut proofs_info,
             )
             .await
@@ -566,6 +575,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         fee_and_amounts: &FeeAndAmounts,
         proofs: Proofs,
         fee_breakdown: &ProofsFeeBreakdown,
+        proofs_ys: &[ProofId],
         proofs_info: &mut [ProofInfo],
     ) -> Result<PreSwap, Error> {
         let mut pre_swap = self
@@ -599,20 +609,31 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         }
 
         let mut swap_request = pre_swap.swap_request;
-        self.wallet
-            .sign_v3_swap(&mut swap_request, &self.state_data.v3_keys)
-            .await?;
         if !self.state_data.v3_keys.is_empty() {
+            let ys = proofs_ys.to_vec();
+            let received = std::mem::take(&mut self.state_data.v3_keys);
+            swap_request = super::proof_work(move || {
+                use cdk_common::nut00::transaction::{
+                    blinded_outputs, proof_inputs_with_ys, Transaction,
+                };
+
+                let tx = Transaction::new(
+                    proof_inputs_with_ys(swap_request.inputs(), &ys)?,
+                    blinded_outputs(swap_request.outputs()),
+                )?;
+                Wallet::sign_v3_swap_inputs(
+                    &tx,
+                    swap_request.inputs_mut(),
+                    Default::default(),
+                    &received,
+                )?;
+                Ok(swap_request)
+            })
+            .await?;
             // Keep the authorization before dispatch so restart recovery can
             // replay the same transaction without the receiver's private keys.
-            for info in proofs_info.iter_mut() {
-                if let Some(signed) = swap_request
-                    .inputs()
-                    .iter()
-                    .find(|proof| proof.secret == info.proof.secret)
-                {
-                    info.proof.witness = signed.witness.clone();
-                }
+            for (info, signed) in proofs_info.iter_mut().zip(swap_request.inputs()) {
+                info.proof.witness = signed.witness.clone();
             }
             self.wallet
                 .localstore
@@ -756,6 +777,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(transaction.status, TransactionStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn test_receive_compensates_failure_before_dispatch() {
+        let (wallet, mock, input, signature) = receive_fixture().await;
+        // The split target exceeds the input, so building the swap request
+        // fails after the inputs were stored as pending.
+        let result = wallet
+            .receive_proofs(
+                vec![input.clone()],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(4)]),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(mock.captured_swap_requests().is_empty());
+        assert!(wallet
+            .localstore
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(wallet
+            .localstore
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The proof stays receivable.
+        let amount = receive_response(&wallet, &mock, &input, vec![signature])
+            .await
+            .unwrap();
+        assert_eq!(amount, Amount::from(2));
     }
 
     #[tokio::test]
