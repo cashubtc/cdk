@@ -10,6 +10,7 @@ use tracing::instrument;
 use self::compensation::{CompensatingAction, RemoveSwapSetup};
 use self::state::{Initial, SetupComplete, Signed};
 use crate::mint::subscription::PubSubManager;
+use crate::mint::Admission;
 use crate::Mint;
 
 pub mod compensation;
@@ -286,7 +287,11 @@ impl<'a> SwapSaga<'a, SetupComplete> {
     pub async fn sign_outputs(self) -> Result<SwapSaga<'a, Signed>, Error> {
         match self
             .mint
-            .blind_sign(self.state_data.blinded_messages.clone())
+            // Inputs are already reserved by `setup_swap`, so wait for the signatory.
+            .blind_sign(
+                self.state_data.blinded_messages.clone(),
+                Admission::Unbounded,
+            )
             .await
         {
             Ok(signatures) => {

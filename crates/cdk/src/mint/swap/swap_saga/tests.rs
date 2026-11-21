@@ -14,7 +14,7 @@ use cdk_signatory::signatory::{
 
 use super::SwapSaga;
 use crate::mint::swap::Mint;
-use crate::mint::{MintInput, Verification};
+use crate::mint::{Admission, MintInput, Verification};
 use crate::test_helpers::mint::{
     clear_fail_for, create_test_blinded_messages, create_test_mint,
     create_test_mint_with_signatory, set_fail_for,
@@ -3300,13 +3300,14 @@ impl Signatory for BlindSignGate {
     async fn blind_sign(
         &self,
         blinded_messages: Vec<BlindedMessage>,
+        admission: Admission,
     ) -> Result<Vec<BlindSignature>, cdk_common::Error> {
         let gate = self.gate.lock().await.take();
         if let Some(gate) = gate {
             let _ = gate.reached.send(());
             let _ = gate.release.await;
         }
-        self.inner.blind_sign(blinded_messages).await
+        self.inner.blind_sign(blinded_messages, admission).await
     }
 
     async fn verify_proofs(&self, proofs: Proofs) -> Result<(), cdk_common::Error> {
