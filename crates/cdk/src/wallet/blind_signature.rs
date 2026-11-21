@@ -79,8 +79,17 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
         };
         let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
 
-        checks.push((sig, key, blinded_message.blinded_secret));
+        checks.push((sig.clone(), key, blinded_message.blinded_secret));
     }
 
-    verify_blind_signatures(checks, LegacyDleq::Optional).map_err(|_| Error::CouldNotVerifyDleq)
+    super::receive::proof_work(move || {
+        verify_blind_signatures(
+            checks
+                .iter()
+                .map(|(sig, key, blinded_message)| (sig, *key, *blinded_message)),
+            LegacyDleq::Optional,
+        )
+        .map_err(|_| Error::CouldNotVerifyDleq)
+    })
+    .await
 }
