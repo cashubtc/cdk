@@ -193,6 +193,7 @@ async def test_nutroot_payment_request(repository):
             metadata={},
             v3_min_refund_horizon=None,
             v3_payment_request=json.dumps({"k": SECOND_P2PK}),
+            v3_script_path=False,
         )
     )
     assert json.loads(wait.nutroot_option()) == option
