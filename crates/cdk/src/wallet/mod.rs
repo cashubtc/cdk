@@ -104,6 +104,7 @@ pub use nwc::{derive_nwc_secret_key_from_seed, WalletNwcHandler};
 #[cfg(feature = "nostr")]
 pub use payment_request::NostrWaitInfo;
 pub use payment_request::{CreateRequestParams, PayRequestOptions, PreparedPaymentRequest};
+pub use receive::{decode_payment_request_payload, decode_received_token, MAX_RECEIVE_PROOFS};
 pub use recovery::RecoveryReport;
 pub use send::PreparedSend;
 #[cfg(all(feature = "npubcash", not(target_arch = "wasm32")))]
@@ -1088,6 +1089,7 @@ impl Wallet {
     /// This verifies DLEQ proofs for v1/v2 keysets and BLS pairings for v3 keysets.
     #[instrument(skip(self, token))]
     pub async fn verify_token_signatures(&self, token: &Token) -> Result<(), Error> {
+        receive::check_proof_count(token.proof_count(), MAX_RECEIVE_PROOFS)?;
         let token_mint_url = token.mint_url()?;
         if token_mint_url != self.mint_url {
             return Err(Error::IncorrectWallet(format!(
@@ -1098,8 +1100,9 @@ impl Wallet {
 
         // We need the keysets information to properly convert from token proof to proof
         let proofs = self.token_proofs(token).await?;
-        self.verify_received_signatures(&proofs, KeysetLoadPolicy::default(), LegacyDleq::Required)
-            .await
+        self.verify_received_signatures(proofs, KeysetLoadPolicy::default(), LegacyDleq::Required)
+            .await?;
+        Ok(())
     }
 
     /// Verify all proofs in token have a valid DLEQ proof.

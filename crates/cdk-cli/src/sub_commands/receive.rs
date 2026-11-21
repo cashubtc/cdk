@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use cdk::nuts::{CurrencyUnit, SecretKey, Token};
+use cdk::nuts::{CurrencyUnit, SecretKey};
 use cdk::util::unix_time;
 use cdk::wallet::{ReceiveOptions, WalletRepository};
 use cdk::Amount;
@@ -149,7 +149,7 @@ async fn receive_token(
     allow_untrusted: bool,
     unit: &CurrencyUnit,
 ) -> Result<Amount> {
-    let token: Token = Token::from_str(token_str)?;
+    let token = cdk::wallet::decode_received_token(token_str).await?;
 
     let mint_url = token.mint_url()?;
 
