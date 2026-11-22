@@ -49,7 +49,7 @@ use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{Conditions, LegacyDleq, Proofs, PublicKey, SecretKey, SigFlag, State};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -96,7 +96,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
 
     /// Prepare proofs for receiving.
     ///
-    /// Verifies DLEQ proofs, signs P2PK proofs if keys provided, and adds HTLC preimages.
+    /// Verifies proof signatures, signs P2PK proofs if keys provided, and adds HTLC preimages.
     /// No database changes are made in this step.
     #[instrument(skip_all)]
     pub async fn prepare(
@@ -142,19 +142,13 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
 
-        // Process each proof: verify DLEQ, handle P2PK/HTLC
-        for proof in &mut proofs {
-            // Verify that proof DLEQ is valid
-            if proof.dleq.is_some() {
-                let keys = self
-                    .wallet
-                    .keyset_with_policy(proof.keyset_id, keyset_policy)
-                    .await?
-                    .keys;
-                let key = keys.amount_key(proof.amount).ok_or(Error::AmountKey)?;
-                proof.verify_dleq(key)?;
-            }
+        // Verify the mint's signatures: DLEQ proofs where present.
+        self.wallet
+            .verify_received_signatures(&proofs, keyset_policy, LegacyDleq::Optional)
+            .await?;
 
+        // Handle P2PK/HTLC
+        for proof in &mut proofs {
             if let Ok(secret) =
                 <crate::secret::Secret as TryInto<crate::nuts::nut10::Secret>>::try_into(
                     proof.secret.clone(),
@@ -610,8 +604,8 @@ mod tests {
         let mint_key = mock.mint_signing_keys.lock().unwrap().as_ref().unwrap()[&amount].clone();
 
         let mut input = test_proof(keyset_id, 2);
-        input.c =
-            sign_message(&mint_key, &hash_to_curve(input.secret.as_bytes()).unwrap()).unwrap();
+        let message_point = hash_to_curve(input.secret.as_bytes()).unwrap().into();
+        input.c = sign_message(&mint_key, &message_point).unwrap();
 
         let premints = PreMintSecrets::restore_batch(keyset_id, &seed, 0, 1).unwrap();
         let blinded_message = premints.blinded_messages()[0].blinded_secret;
