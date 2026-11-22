@@ -9,10 +9,10 @@ use thiserror::Error;
 use tracing::instrument;
 
 use super::nut00::{BlindedMessage, PreMint, PreMintSecrets};
-use super::nut01::SecretKey;
-use super::nut02::Id;
+use super::nut01::BlindingFactor;
+use super::nut02::{Id, KeySetVersion};
 use crate::amount::{FeeAndAmounts, SplitTarget};
-use crate::dhke::blind_message;
+use crate::dhke::blind_message_for_version;
 use crate::secret::Secret;
 use crate::util::hex;
 use crate::{Amount, SECP256K1};
@@ -47,8 +47,8 @@ impl Secret {
     /// Create new [`Secret`] from seed
     pub fn from_seed(seed: &[u8; 64], keyset_id: Id, counter: u32) -> Result<Self, Error> {
         match keyset_id.get_version() {
-            super::nut02::KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
-            super::nut02::KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
+            KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
+            KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
         }
     }
 
@@ -77,12 +77,12 @@ impl Secret {
     }
 }
 
-impl SecretKey {
-    /// Create new [`SecretKey`] from seed
+impl BlindingFactor {
+    /// Create a new deterministic blinding factor from a seed.
     pub fn from_seed(seed: &[u8; 64], keyset_id: Id, counter: u32) -> Result<Self, Error> {
         match keyset_id.get_version() {
-            super::nut02::KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
-            super::nut02::KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
+            KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
+            KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
         }
     }
 
@@ -127,7 +127,7 @@ enum BatchDeriver {
 impl BatchDeriver {
     fn new(seed: &[u8; 64], keyset_id: Id) -> Result<Self, Error> {
         match keyset_id.get_version() {
-            super::nut02::KeySetVersion::Version00 => {
+            KeySetVersion::Version00 => {
                 let master = Xpriv::new_master(Network::Bitcoin, seed)?;
                 let keyset_path = derive_path_from_keyset_id(keyset_id)?;
                 let keyset_xpriv = master.derive_priv(&SECP256K1, &keyset_path)?;
@@ -137,7 +137,7 @@ impl BatchDeriver {
                     child_1: ChildNumber::from_normal_idx(1)?,
                 })
             }
-            super::nut02::KeySetVersion::Version01 => {
+            KeySetVersion::Version01 => {
                 let mut base_hmac = HmacEngine::<sha256::Hash>::new(seed);
                 base_hmac.input(b"Cashu_KDF_HMAC_SHA256");
                 base_hmac.input(&keyset_id.to_bytes());
@@ -146,7 +146,7 @@ impl BatchDeriver {
         }
     }
 
-    fn derive_pair(&self, counter: u32) -> Result<(Secret, SecretKey), Error> {
+    fn derive_pair(&self, counter: u32) -> Result<(Secret, BlindingFactor), Error> {
         match self {
             Self::V00 {
                 keyset_xpriv,
@@ -158,7 +158,7 @@ impl BatchDeriver {
                 let secret_xpriv = counter_xpriv.derive_priv(&SECP256K1, &[*child_0])?;
                 let blinding_xpriv = counter_xpriv.derive_priv(&SECP256K1, &[*child_1])?;
                 let secret = Secret::new(hex::encode(secret_xpriv.private_key.secret_bytes()));
-                let blinding = SecretKey::from(blinding_xpriv.private_key);
+                let blinding = BlindingFactor::from(blinding_xpriv.private_key);
                 Ok((secret, blinding))
             }
             Self::V01 { base_hmac } => {
@@ -176,7 +176,7 @@ impl BatchDeriver {
                 let blinding_bytes =
                     hmac::Hmac::<sha256::Hash>::from_engine(with_counter).to_byte_array();
                 let blinding =
-                    SecretKey::from(secp256k1::SecretKey::from_slice(&blinding_bytes[..32])?);
+                    BlindingFactor::from(secp256k1::SecretKey::from_slice(&blinding_bytes[..32])?);
 
                 Ok((secret, blinding))
             }
@@ -204,7 +204,11 @@ impl PreMintSecrets {
         for (counter, amount) in (counter..).zip(amounts) {
             let (secret, blinding_factor) = deriver.derive_pair(counter)?;
 
-            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message_for_version(
+                secret.as_bytes(),
+                Some(blinding_factor),
+                keyset_id.get_version(),
+            )?;
 
             let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
 
@@ -240,7 +244,11 @@ impl PreMintSecrets {
         for counter in counter..(counter + count as u32) {
             let (secret, blinding_factor) = deriver.derive_pair(counter)?;
 
-            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message_for_version(
+                secret.as_bytes(),
+                Some(blinding_factor),
+                keyset_id.get_version(),
+            )?;
 
             let amount = Amount::ZERO;
 
@@ -277,7 +285,11 @@ impl PreMintSecrets {
         for i in start_count..end_count {
             let (secret, blinding_factor) = deriver.derive_pair(i)?;
 
-            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message_for_version(
+                secret.as_bytes(),
+                Some(blinding_factor),
+                keyset_id.get_version(),
+            )?;
 
             let blinded_message = BlindedMessage::new(Amount::ZERO, keyset_id, blinded);
 
@@ -354,8 +366,8 @@ mod tests {
         ];
 
         for (i, test_r) in test_rs.iter().enumerate() {
-            let r = SecretKey::from_seed(&seed, keyset_id, i.try_into().unwrap()).unwrap();
-            assert_eq!(r, SecretKey::from_hex(test_r).unwrap())
+            let r = BlindingFactor::from_seed(&seed, keyset_id, i.try_into().unwrap()).unwrap();
+            assert_eq!(r, BlindingFactor::from_hex(test_r).unwrap())
         }
     }
 
@@ -418,7 +430,7 @@ mod tests {
             );
             assert_eq!(
                 pre_mint.r,
-                SecretKey::from_seed(&seed, keyset_id, counter).unwrap()
+                BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap()
             );
         }
     }
@@ -442,7 +454,7 @@ mod tests {
             for counter in counters {
                 let (batch_secret, batch_r) = deriver.derive_pair(counter).unwrap();
                 let single_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
-                let single_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+                let single_r = BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap();
 
                 assert_eq!(
                     batch_secret, single_secret,
@@ -510,14 +522,14 @@ mod tests {
         ];
 
         for (i, test_secret) in test_secret_keys.iter().enumerate() {
-            let secret_key = SecretKey::from_seed(&seed, keyset_id, i as u32).unwrap();
+            let secret_key = BlindingFactor::from_seed(&seed, keyset_id, i as u32).unwrap();
 
             // Verify the secret key is valid (32 bytes)
             let secret_bytes = secret_key.to_secret_bytes();
             assert_eq!(secret_bytes.len(), 32);
 
             // Test deterministic derivation
-            let secret_key2 = SecretKey::from_str(test_secret).unwrap();
+            let secret_key2 = BlindingFactor::from_str(test_secret).unwrap();
             assert_eq!(secret_key, secret_key2);
         }
     }
@@ -546,8 +558,8 @@ mod tests {
                 counter
             );
 
-            let secret_key_1 = SecretKey::from_seed(&seed, keyset_id_1, counter).unwrap();
-            let secret_key_2 = SecretKey::from_seed(&seed, keyset_id_2, counter).unwrap();
+            let secret_key_1 = BlindingFactor::from_seed(&seed, keyset_id_1, counter).unwrap();
+            let secret_key_2 = BlindingFactor::from_seed(&seed, keyset_id_2, counter).unwrap();
             assert_ne!(
                 secret_key_1, secret_key_2,
                 "Different keyset IDs should produce different secret keys for counter {}",
@@ -573,7 +585,7 @@ mod tests {
         // Generate secrets with incremental counters
         for counter in 0..10 {
             let secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
-            let secret_key = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+            let secret_key = BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap();
 
             // Ensure no duplicates
             assert!(
@@ -616,7 +628,7 @@ mod tests {
 
         // The actual HMAC construction is internal, but we can verify the derivation works
         let secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
-        let secret_key = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+        let secret_key = BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap();
 
         // Verify outputs are valid hex strings of correct length
         assert_eq!(secret.to_string().len(), 64); // 32 bytes as hex
@@ -646,14 +658,14 @@ mod tests {
         for (i, pre_mint) in pre_mint_secrets.secrets.iter().enumerate() {
             let counter = i as u32;
             let expected_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
-            let expected_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+            let expected_r = BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap();
             assert_eq!(pre_mint.secret, expected_secret);
             assert_eq!(pre_mint.r, expected_r);
 
             // Verify keyset ID version
             assert_eq!(
                 pre_mint.blinded_message.keyset_id.get_version(),
-                super::super::nut02::KeySetVersion::Version01
+                super::KeySetVersion::Version01
             );
         }
     }
@@ -685,7 +697,7 @@ mod tests {
         for (i, pre_mint) in pre_mint_secrets.secrets.iter().enumerate() {
             let counter = start_count + i as u32;
             let expected_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
-            let expected_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+            let expected_r = BlindingFactor::from_seed(&seed, keyset_id, counter).unwrap();
             assert_eq!(pre_mint.secret, expected_secret);
             assert_eq!(pre_mint.r, expected_r);
         }

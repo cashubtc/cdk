@@ -15,13 +15,13 @@ use cdk_common::wallet::{
     self, MintQuote, ProofInfo, Transaction, TransactionDirection, TransactionId, TransactionStatus,
 };
 use cdk_common::{
-    database, Amount, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, PaymentMethod, Proof,
-    ProofDleq, PublicKey, SecretKey, SpendingConditions, State,
+    database, Amount, BlindingFactor, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo,
+    PaymentMethod, Proof, ProofDleq, ProofId, PublicKey, SecretKey, SpendingConditions, State,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
-use crate::common::migrate;
+use crate::common::{column_as_point, migrate};
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
 use crate::stmt::{query, Column, Statement};
 use crate::value::Value;
@@ -557,10 +557,7 @@ where
     }
 
     #[instrument(skip(self, ys))]
-    async fn get_proofs_by_ys(
-        &self,
-        ys: Vec<PublicKey>,
-    ) -> Result<Vec<ProofInfo>, database::Error> {
+    async fn get_proofs_by_ys(&self, ys: Vec<ProofId>) -> Result<Vec<ProofInfo>, database::Error> {
         let conn = self.pool.acquire().await?;
         Ok(query(
             r#"
@@ -764,7 +761,7 @@ where
     async fn update_proofs(
         &self,
         added: Vec<ProofInfo>,
-        removed_ys: Vec<PublicKey>,
+        removed_ys: Vec<ProofId>,
     ) -> Result<(), database::Error> {
         // 17 parameters per row keep each batch below SQLite's legacy
         // 999-parameter limit (58 * 17 = 986) while reducing round trips.
@@ -778,14 +775,14 @@ where
         let deduped_added: Vec<ProofInfo> = if added.len() <= 1 {
             added
         } else {
-            let mut last_idx_by_y: HashMap<PublicKey, usize> = HashMap::with_capacity(added.len());
+            let mut last_idx_by_y: HashMap<ProofId, usize> = HashMap::with_capacity(added.len());
             for (idx, p) in added.iter().enumerate() {
                 last_idx_by_y.insert(p.y, idx);
             }
             if last_idx_by_y.len() == added.len() {
                 added
             } else {
-                let mut latest_derivation_index: HashMap<PublicKey, u32> = HashMap::new();
+                let mut latest_derivation_index: HashMap<ProofId, u32> = HashMap::new();
                 let mut deduped = Vec::with_capacity(last_idx_by_y.len());
                 for (idx, mut p) in added.into_iter().enumerate() {
                     if last_idx_by_y.get(&p.y) == Some(&idx) {
@@ -933,7 +930,7 @@ where
     #[instrument(skip(self))]
     async fn update_proofs_state(
         &self,
-        ys: Vec<PublicKey>,
+        ys: Vec<ProofId>,
         state: State,
     ) -> Result<(), database::Error> {
         let conn = self.pool.acquire().await?;
@@ -1686,7 +1683,7 @@ where
     #[instrument(skip(self))]
     async fn reserve_proofs(
         &self,
-        ys: Vec<PublicKey>,
+        ys: Vec<ProofId>,
         operation_id: &uuid::Uuid,
     ) -> Result<(), database::Error> {
         if ys.is_empty() {
@@ -2204,7 +2201,7 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
         (Some(e), Some(s), Some(r)) => {
             let e_key = SecretKey::from_slice(&e)?;
             let s_key = SecretKey::from_slice(&s)?;
-            let r_key = SecretKey::from_slice(&r)?;
+            let r_key = BlindingFactor::from_slice(&r)?;
 
             Some(ProofDleq::new(e_key, s_key, r_key))
         }
@@ -2212,14 +2209,15 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
     };
 
     let amount: u64 = column_as_number!(amount);
+    let keyset_id = column_as_string!(keyset_id, Id::from_str);
     let proof = Proof {
         amount: Amount::from(amount),
-        keyset_id: column_as_string!(keyset_id, Id::from_str),
+        keyset_id,
         secret: column_as_string!(secret, Secret::from_str),
         witness: column_as_nullable_string!(witness, |v| { serde_json::from_str(&v).ok() }, |v| {
             serde_json::from_slice(&v).ok()
         }),
-        c: column_as_string!(c, PublicKey::from_str, PublicKey::from_slice),
+        c: column_as_point(&c, &keyset_id)?,
         dleq,
         p2pk_e: column_as_nullable_binary!(p2pk_e)
             .map(|bytes| PublicKey::from_slice(&bytes))
@@ -2234,7 +2232,7 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
 
     Ok(ProofInfo {
         proof,
-        y: column_as_string!(y, PublicKey::from_str, PublicKey::from_slice),
+        y: column_as_string!(y, ProofId::from_str, ProofId::from_slice),
         mint_url: column_as_string!(mint_url, MintUrl::from_str),
         state: column_as_string!(state, State::from_str),
         spending_condition: column_as_nullable_string!(
@@ -2343,9 +2341,9 @@ fn sql_rows_to_transactions(
             }
         };
         if let Ok(transaction) = &mut transactions[index] {
-            let point = (|| -> Result<Option<PublicKey>, Error> {
+            let point = (|| -> Result<Option<ProofId>, Error> {
                 Ok(column_as_nullable_binary!(y)
-                    .map(|bytes| PublicKey::from_slice(&bytes))
+                    .map(|bytes| ProofId::from_slice(&bytes))
                     .transpose()?)
             })();
             match point {
@@ -2368,7 +2366,7 @@ fn sql_rows_to_transactions(
         .collect()
 }
 
-fn sql_row_to_transaction(row: Vec<Column>, ys: Vec<PublicKey>) -> Result<Transaction, Error> {
+fn sql_row_to_transaction(row: Vec<Column>, ys: Vec<ProofId>) -> Result<Transaction, Error> {
     unpack_into!(
         let (
             mint_url,

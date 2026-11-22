@@ -752,8 +752,8 @@ mod tests {
         // More than the notifications a connection queues.
         const PENDING: usize = QUEUE_SIZE * 2 + 50;
 
-        let ys: Vec<_> = (0..PENDING)
-            .map(|_| SecretKey::generate().public_key())
+        let ys: Vec<cdk::nuts::ProofId> = (0..PENDING)
+            .map(|_| SecretKey::generate().public_key().into())
             .collect();
         let params = Params {
             kind: cdk::nuts::nut17::Kind::ProofState,

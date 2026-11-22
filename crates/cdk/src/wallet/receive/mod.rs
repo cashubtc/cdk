@@ -2,13 +2,16 @@
 //!
 //! This module provides functionality for receiving ecash tokens and proofs.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 
+use cdk_common::wallet::KeysetLoadPolicy;
 use tracing::instrument;
 
 use crate::nuts::nut00::{self, ProofsMethods};
-use crate::nuts::{Proofs, Token};
+use crate::nuts::{verify_proof_signatures, Id, Keys, LegacyDleq, Proofs, Token};
 use crate::{ensure_cdk, Amount, Error, Wallet};
 
 pub(crate) mod saga;
@@ -17,6 +20,33 @@ pub use cdk_common::wallet::ReceiveOptions;
 use saga::ReceiveSaga;
 
 impl Wallet {
+    /// Verify the mint's signature on every proof that `dleq` requires a
+    /// check for, loading each keyset once.
+    pub(super) async fn verify_received_signatures(
+        &self,
+        proofs: &Proofs,
+        policy: KeysetLoadPolicy,
+        dleq: LegacyDleq,
+    ) -> Result<(), Error> {
+        let mut keysets: HashMap<Id, Arc<Keys>> = HashMap::new();
+        let mut signed = Vec::new();
+        for proof in proofs
+            .iter()
+            .filter(|proof| proof.requires_signature_verification(dleq))
+        {
+            let keys = match keysets.entry(proof.keyset_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    self.keyset_keys_with_policy(proof.keyset_id, policy)
+                        .await?,
+                ),
+            };
+            let key = keys.amount_key(proof.amount).ok_or(Error::AmountKey)?;
+            signed.push((proof, key));
+        }
+        verify_proof_signatures(signed, dleq).map_err(|_| Error::CouldNotVerifyDleq)
+    }
+
     /// Receive proofs using the saga pattern
     ///
     /// This is the internal implementation that uses the saga pattern
