@@ -7,14 +7,14 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use cdk_common::database::{self, MintAuthDatabase, MintAuthTransaction};
 use cdk_common::mint::MintKeySetInfo;
-use cdk_common::nuts::{AuthProof, BlindSignature, Id, PublicKey, State};
+use cdk_common::nuts::{AuthProof, BlindSignature, DhkePoint, Id, ProofId, State};
 use cdk_common::{AuthRequired, ProtectedEndpoint};
 use migrations::MIGRATIONS;
 use tracing::instrument;
 
 use super::SQLTransaction;
 use crate::column_as_string;
-use crate::common::migrate;
+use crate::common::{column_as_point, migrate};
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
 use crate::mint::keys::sql_row_to_keyset_info;
 use crate::mint::signatures::sql_row_to_blind_signature;
@@ -150,7 +150,7 @@ where
 
     async fn update_proof_state(
         &mut self,
-        y: &PublicKey,
+        y: &ProofId,
         proofs_state: State,
     ) -> Result<Option<State>, Self::Err> {
         let current_state = query(r#"SELECT state FROM proof WHERE y = :y FOR UPDATE"#)?
@@ -171,7 +171,7 @@ where
 
     async fn add_blind_signatures(
         &mut self,
-        blinded_messages: &[PublicKey],
+        blinded_messages: &[DhkePoint],
         blind_signatures: &[BlindSignature],
     ) -> Result<(), database::Error> {
         for (message, signature) in blinded_messages.iter().zip(blind_signatures) {
@@ -328,7 +328,7 @@ where
         .collect::<Result<Vec<_>, _>>()?)
     }
 
-    async fn get_proofs_states(&self, ys: &[PublicKey]) -> Result<Vec<Option<State>>, Self::Err> {
+    async fn get_proofs_states(&self, ys: &[ProofId]) -> Result<Vec<Option<State>>, Self::Err> {
         let conn = self.pool.acquire().await?;
         let mut current_states = query(r#"SELECT y, state FROM proof WHERE y IN (:ys)"#)?
             .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
@@ -337,7 +337,7 @@ where
             .into_iter()
             .map(|row| {
                 Ok((
-                    column_as_string!(&row[0], PublicKey::from_hex, PublicKey::from_slice),
+                    column_as_string!(&row[0], ProofId::from_hex, ProofId::from_slice),
                     column_as_string!(&row[1], State::from_str),
                 ))
             })
@@ -348,7 +348,7 @@ where
 
     async fn get_blind_signatures(
         &self,
-        blinded_messages: &[PublicKey],
+        blinded_messages: &[DhkePoint],
     ) -> Result<Vec<Option<BlindSignature>>, Self::Err> {
         let conn = self.pool.acquire().await?;
         let mut blinded_signatures = query(
@@ -373,13 +373,11 @@ where
         .await?
         .into_iter()
         .map(|mut row| {
+            let blinded_message = row.pop().ok_or(Error::InvalidDbResponse)?;
+            let signature = sql_row_to_blind_signature(row)?;
             Ok((
-                column_as_string!(
-                    &row.pop().ok_or(Error::InvalidDbResponse)?,
-                    PublicKey::from_hex,
-                    PublicKey::from_slice
-                ),
-                sql_row_to_blind_signature(row)?,
+                column_as_point(&blinded_message, &signature.keyset_id)?,
+                signature,
             ))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;

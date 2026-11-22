@@ -277,14 +277,14 @@ mod tests {
         let signature = BlindSignature {
             amount: Amount::from(issued),
             keyset_id,
-            c: SecretKey::generate().public_key(),
+            c: SecretKey::generate().public_key().into(),
             dleq: None,
         };
         let proof = Proof {
             amount: Amount::from(redeemed),
             keyset_id,
             secret: Secret::generate(),
-            c: SecretKey::generate().public_key(),
+            c: SecretKey::generate().public_key().into(),
             witness: None,
             dleq: None,
             p2pk_e: None,
@@ -293,7 +293,11 @@ mod tests {
             Operation::new_swap(Amount::from(issued), Amount::from(redeemed), Amount::ZERO);
 
         let mut tx = server.mint.localstore().begin_transaction().await.unwrap();
-        tx.add_blind_signatures(&[SecretKey::generate().public_key()], &[signature], None)
+        tx.add_blind_signatures(
+            &[SecretKey::generate().public_key().into()],
+            &[signature],
+            None,
+        )
             .await
             .unwrap();
         let mut proofs = tx.add_proofs(vec![proof], None, &operation).await.unwrap();

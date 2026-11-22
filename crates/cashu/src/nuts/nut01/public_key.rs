@@ -5,7 +5,7 @@ use core::str::FromStr;
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::schnorr::Signature;
-use bitcoin::secp256k1::{self, Message, XOnlyPublicKey};
+use bitcoin::secp256k1::{self, Message, Scalar, Secp256k1, XOnlyPublicKey};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::Error;
@@ -39,6 +39,8 @@ impl From<secp256k1::PublicKey> for PublicKey {
 
 impl PublicKey {
     /// Parse from `bytes`
+    ///
+    /// Accepts compressed (33 bytes) or uncompressed (65 bytes) secp256k1 keys.
     #[inline]
     pub fn from_slice(slice: &[u8]) -> Result<Self, Error> {
         Ok(Self {
@@ -85,6 +87,12 @@ impl PublicKey {
         self.inner.x_only_public_key().0
     }
 
+    /// Return secp256k1 x-only public key and parity.
+    #[inline]
+    pub fn x_only_public_key_with_parity(&self) -> (XOnlyPublicKey, secp256k1::Parity) {
+        self.inner.x_only_public_key()
+    }
+
     /// Get public key as `hex` string
     #[inline]
     pub fn to_hex(&self) -> String {
@@ -97,6 +105,31 @@ impl PublicKey {
         let msg = Message::from_digest_slice(hash.as_ref())?;
         SECP256K1.verify_schnorr(sig, &msg, &self.inner.x_only_public_key().0)?;
         Ok(())
+    }
+
+    /// Add two secp256k1 public keys.
+    pub fn combine(&self, other: &Self) -> Result<Self, secp256k1::Error> {
+        Ok(self.inner.combine(&other.inner)?.into())
+    }
+
+    /// Tweak-multiply a secp256k1 public key.
+    pub fn mul_tweak<C>(
+        &self,
+        secp: &Secp256k1<C>,
+        tweak: &Scalar,
+    ) -> Result<Self, secp256k1::Error>
+    where
+        C: secp256k1::Verification,
+    {
+        Ok(self.inner.mul_tweak(secp, tweak)?.into())
+    }
+
+    /// Negate a secp256k1 public key.
+    pub fn negate<C>(&self, secp: &Secp256k1<C>) -> Self
+    where
+        C: secp256k1::Verification,
+    {
+        self.inner.negate(secp).into()
     }
 }
 
@@ -149,6 +182,22 @@ mod tests {
             format!("{key:?}"),
             "PublicKey(02194603ffa36356f4a56b7df9371fc3192472351453ec7398b8da8117e7c3e104)"
         );
+    }
+
+    #[test]
+    fn from_slice_accepts_uncompressed_secp256k1_keys() {
+        let compressed = crate::nuts::SecretKey::generate().public_key();
+        let uncompressed = compressed.serialize_uncompressed();
+
+        let parsed = PublicKey::from_slice(&uncompressed).unwrap();
+        assert_eq!(parsed, compressed);
+        assert!(matches!(
+            PublicKey::from_hex(crate::util::hex::encode(uncompressed)),
+            Err(Error::InvalidPublicKeySize {
+                expected: 33,
+                found: 65
+            })
+        ));
     }
 
     #[test]

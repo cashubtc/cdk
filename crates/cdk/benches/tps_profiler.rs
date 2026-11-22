@@ -498,7 +498,7 @@ fn run_suite_crypto() {
     println!("SUITE A: CRYPTO & PRIMITIVE MICROBENCHMARKS (realistic random keys)");
     println!("================================================================================");
 
-    let mint_sk = SecretKey::generate();
+    let mint_sk = cdk_common::MintSecretKey::from(SecretKey::generate());
     let mint_pk = mint_sk.public_key();
     let secret = Secret::generate();
     let secret_bytes = secret.as_bytes().to_vec();
@@ -554,8 +554,14 @@ fn run_suite_crypto() {
     bench_micro("Proof::verify_dleq", 2_000, || {
         proof_with_dleq.verify_dleq(black_box(mint_pk)).unwrap();
     });
+    let hash_e_pts = [
+        mint_pk.as_secp256k1().unwrap(),
+        blinded_pt.as_secp256k1().unwrap(),
+        c_blind.as_secp256k1().unwrap(),
+        c_unblind.as_secp256k1().unwrap(),
+    ];
     bench_micro("dhke::hash_e (4 pubkeys)", 20_000, || {
-        black_box(hash_e([mint_pk, blinded_pt, c_blind, c_unblind]));
+        black_box(hash_e(hash_e_pts));
     });
     bench_micro("dhke::blind_message (random r)", 5_000, || {
         black_box(blind_message(black_box(&secret_bytes), None).unwrap());
@@ -1199,7 +1205,7 @@ async fn run_suite_wallet() {
         // Seed `spent_history` historical State::Spent proofs into wallet SQLite DB
         if spent_history > 0 {
             let keyset_id = mint.pubkeys().keysets[0].id;
-            let dummy_c = SecretKey::generate().public_key();
+            let dummy_c = cdk_common::DhkePoint::from(SecretKey::generate().public_key());
             let mut batch = Vec::with_capacity(spent_history);
             for _ in 0..spent_history {
                 let p = Proof {

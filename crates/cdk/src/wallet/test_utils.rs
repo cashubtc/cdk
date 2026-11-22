@@ -35,8 +35,8 @@ use uuid::Uuid;
 
 use crate::nuts::{
     nut17, nut19, BatchCheckMintQuoteRequest, BatchMintRequest, BlindSignature, BlindedMessage,
-    MeltQuoteBolt11Response, MeltQuoteState, MintAuthRequest, NUT04Settings, NUT05Settings,
-    PaymentMethod, ProofState, SecretKey, State,
+    MeltQuoteBolt11Response, MeltQuoteState, MintAuthRequest, MintSecretKey, NUT04Settings,
+    NUT05Settings, PaymentMethod, ProofState, SecretKey, State,
 };
 use crate::secret::Secret;
 use crate::wallet::{AuthMintConnector, MintConnector, Wallet};
@@ -236,7 +236,7 @@ pub fn test_keyset() -> KeySet {
     .map(|(amount, public_key)| {
         (
             Amount::from(amount),
-            crate::nuts::PublicKey::from_hex(public_key).unwrap(),
+            crate::nuts::PublicKey::from_hex(public_key).unwrap().into(),
         )
     })
     .collect::<BTreeMap<_, _>>();
@@ -377,7 +377,7 @@ pub fn test_proof(keyset_id: Id, amount: u64) -> Proof {
         amount: Amount::from(amount),
         keyset_id,
         secret: Secret::generate(),
-        c: SecretKey::generate().public_key(),
+        c: SecretKey::generate().public_key().into(),
         witness: None,
         dleq: None,
         p2pk_e: None,
@@ -540,7 +540,7 @@ pub struct MockMintConnector {
     ///
     /// Unlike `check_state_response`, this answers for the ys the wallet
     /// actually asked about (unknown ys are Unspent).
-    pub proof_states: Mutex<HashMap<crate::nuts::PublicKey, State>>,
+    pub proof_states: Mutex<HashMap<crate::nuts::ProofId, State>>,
     /// Answer for every post_check_state call neither of the above covers.
     ///
     /// For a caller that polls on a timer and cannot stage one response per
@@ -597,7 +597,7 @@ pub struct MockMintConnector {
     /// Secret keys backing the active keyset when mint signing is enabled.
     /// When set, unstaged `post_mint`/`post_batch_mint` calls are answered
     /// with valid blind signatures for the requested outputs.
-    pub mint_signing_keys: Mutex<Option<BTreeMap<Amount, SecretKey>>>,
+    pub mint_signing_keys: Mutex<Option<BTreeMap<Amount, MintSecretKey>>>,
     /// Response for post_swap calls
     pub post_swap_response: Mutex<Option<Result<SwapResponse, Error>>>,
     /// Queue of responses for successive post_swap calls.
@@ -711,7 +711,7 @@ impl MockMintConnector {
     }
 
     /// Set the state the mock mint reports for a proof `y`.
-    pub fn set_proof_state(&self, y: crate::nuts::PublicKey, state: State) {
+    pub fn set_proof_state(&self, y: crate::nuts::ProofId, state: State) {
         self.proof_states.lock().unwrap().insert(y, state);
     }
 
@@ -918,7 +918,7 @@ impl MockMintConnector {
         for power in 0..32u8 {
             let amount = Amount::from(1u64 << power);
             let secret_key =
-                SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
+                MintSecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
             public_keys.insert(amount, secret_key.public_key());
             signing_keys.insert(amount, secret_key);
         }
@@ -1653,7 +1653,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
 
     async fn get_proofs_by_ys(
         &self,
-        ys: Vec<PublicKey>,
+        ys: Vec<cdk_common::ProofId>,
     ) -> Result<Vec<ProofInfo>, database::Error> {
         self.inner.get_proofs_by_ys(ys).await
     }
@@ -1691,14 +1691,14 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     async fn update_proofs(
         &self,
         added: Vec<ProofInfo>,
-        removed_ys: Vec<PublicKey>,
+        removed_ys: Vec<cdk_common::ProofId>,
     ) -> Result<(), database::Error> {
         self.inner.update_proofs(added, removed_ys).await
     }
 
     async fn update_proofs_state(
         &self,
-        ys: Vec<PublicKey>,
+        ys: Vec<cdk_common::ProofId>,
         state: State,
     ) -> Result<(), database::Error> {
         self.inner.update_proofs_state(ys, state).await
@@ -1828,7 +1828,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
 
     async fn reserve_proofs(
         &self,
-        ys: Vec<PublicKey>,
+        ys: Vec<cdk_common::ProofId>,
         operation_id: &Uuid,
     ) -> Result<(), database::Error> {
         self.inner.reserve_proofs(ys, operation_id).await

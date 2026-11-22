@@ -9,6 +9,29 @@ use crate::stmt::query;
 
 const SLOW_QUERY_THRESHOLD_MS: u128 = 20;
 
+/// Decode a stored blind-signature point on the curve of the keyset stored
+/// with it, so a point on another curve is refused.
+#[cfg(any(feature = "mint", feature = "wallet"))]
+pub(crate) fn column_as_point(
+    column: &crate::stmt::Column,
+    keyset_id: &cdk_common::Id,
+) -> Result<cdk_common::DhkePoint, cdk_common::database::ConversionError> {
+    use cdk_common::database::ConversionError;
+    use cdk_common::DhkePoint;
+
+    use crate::stmt::Column;
+
+    let version = keyset_id.get_version();
+    match column {
+        Column::Text(hex) => Ok(DhkePoint::from_hex_for_version(hex, version)?),
+        Column::Blob(bytes) => Ok(DhkePoint::from_slice_for_version(bytes, version)?),
+        _ => Err(ConversionError::InvalidType(
+            "String".to_owned(),
+            "point".to_owned(),
+        )),
+    }
+}
+
 /// Run a database operation and log slow operations, it also converts and logs any error with a
 /// given info for more context. This function is expecting a synchronous database operation
 #[inline(always)]

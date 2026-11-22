@@ -14,7 +14,7 @@ use axum::extract::Request;
 use axum::middleware::{from_fn, Next};
 use cdk::mint_url::MintUrl;
 use cdk::nuts::nut17::Kind;
-use cdk::nuts::{PublicKey, SecretKey, State};
+use cdk::nuts::{ProofId, SecretKey, State};
 use cdk::wallet::subscription::{NotificationPayload, SubscriptionManager};
 use cdk::wallet::{HttpClient, MintConnector};
 use cdk::Mint;
@@ -126,15 +126,15 @@ async fn subscriptions_the_mint_refuses_are_polled_over_http() {
     let manager = SubscriptionManager::new(client, false);
 
     let ys = (0..3)
-        .map(|_| SecretKey::generate().public_key())
-        .collect::<Vec<PublicKey>>();
+        .map(|_| ProofId::from(SecretKey::generate().public_key()))
+        .collect::<Vec<ProofId>>();
 
     let mut subscription = manager
         .subscribe(
             server.url.clone(),
             WalletParams {
                 kind: Kind::ProofState,
-                filters: ys.iter().map(PublicKey::to_string).collect(),
+                filters: ys.iter().map(ProofId::to_string).collect(),
                 id: Arc::new("ws-limits".to_string()),
             },
         )
@@ -192,15 +192,15 @@ async fn a_poll_for_a_refused_topic_does_not_stall_the_socket() {
     let manager = SubscriptionManager::new(client, false);
 
     let ys = (0..2)
-        .map(|_| SecretKey::generate().public_key())
-        .collect::<Vec<PublicKey>>();
+        .map(|_| ProofId::from(SecretKey::generate().public_key()))
+        .collect::<Vec<ProofId>>();
 
     let mut subscription = manager
         .subscribe(
             server.url.clone(),
             WalletParams {
                 kind: Kind::ProofState,
-                filters: ys.iter().map(PublicKey::to_string).collect(),
+                filters: ys.iter().map(ProofId::to_string).collect(),
                 id: Arc::new("ws-limits-held".to_string()),
             },
         )

@@ -811,8 +811,8 @@ mod tests {
     /// Subscribe to the state of `PENDING` proofs and publish each as spent
     /// without letting the forwarder run in between.
     async fn publish_more_than_the_queue_holds(mint: &Arc<Mint>, context: &mut WsContext) -> usize {
-        let ys: Vec<_> = (0..PENDING)
-            .map(|_| SecretKey::generate().public_key())
+        let ys: Vec<cdk::nuts::ProofId> = (0..PENDING)
+            .map(|_| SecretKey::generate().public_key().into())
             .collect();
         let params = Params {
             kind: cdk::nuts::nut17::Kind::ProofState,
