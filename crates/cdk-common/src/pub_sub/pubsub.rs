@@ -80,7 +80,7 @@ where
                     if subscription_index.cmp(topic) != Ordering::Equal {
                         break;
                     }
-                    sender.send(event.clone());
+                    sender.send_live(topics, event.clone());
                 }
                 return;
             }
@@ -96,7 +96,7 @@ where
                     if !sent.insert(*unique_id) {
                         continue;
                     }
-                    sender.send(event.clone());
+                    sender.send_live(topics, event.clone());
                 }
             }
         });
@@ -201,6 +201,7 @@ where
         let subscription_name = request.subscription_name();
         let subscribed_to = request.try_get_topics()?;
         let sender = Subscriber::new(subscription_name.clone(), sender);
+        sender.start_backfill(&subscribed_to);
         let mut index_storage = self.listeners_topics.write();
         let subscription_internal_id = self
             .unique_subscription_counter
@@ -217,12 +218,14 @@ where
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(index_storage);
 
-        // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
-        //
         // The back-fill is not tied to the subscription. It may be the one
         // that learns of a state change and tells every other subscriber, so
         // it runs to its end even if this subscription is dropped first.
-        spawn(self.inner.backfill(subscribed_to.clone(), sender));
+        let backfill = self.inner.backfill(subscribed_to.clone(), sender.clone());
+        spawn(async move {
+            backfill.await;
+            sender.finish_backfill();
+        });
 
         Ok(ActiveSubscription::new(
             subscription_internal_id,

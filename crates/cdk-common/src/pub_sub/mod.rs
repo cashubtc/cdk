@@ -34,8 +34,11 @@ pub use self::types::*;
 mod test {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
+    use std::time::Duration;
 
     use serde::{Deserialize, Serialize};
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     use super::subscriber::SubscriptionRequest;
     use super::{Error, Event, Pubsub, Spec, Subscriber};
@@ -62,6 +65,7 @@ mod test {
 
     pub struct CustomPubSub {
         pub storage: Arc<RwLock<HashMap<IndexTest, Message>>>,
+        backfill_gate: Option<(Notify, Notify)>,
     }
 
     #[async_trait::async_trait]
@@ -80,6 +84,7 @@ mod test {
         {
             Arc::new(Self {
                 storage: Default::default(),
+                backfill_gate: None,
             })
         }
 
@@ -90,12 +95,20 @@ mod test {
         ) where
             Self: Sized,
         {
-            let storage = self.storage.read().unwrap();
+            let snapshots = {
+                let storage = self.storage.read().unwrap();
+                topics
+                    .into_iter()
+                    .filter_map(|topic| storage.get(&topic).cloned())
+                    .collect::<Vec<_>>()
+            };
+            if let Some((ready, resume)) = &self.backfill_gate {
+                ready.notify_one();
+                resume.notified().await;
+            }
 
-            for index in topics {
-                if let Some(value) = storage.get(&index) {
-                    let _ = reply_to.send(value.clone());
-                }
+            for value in snapshots {
+                reply_to.send_snapshot(value);
             }
         }
     }
@@ -267,6 +280,33 @@ mod test {
 
         assert!(result.is_err());
         assert_eq!(pubsub.active_subscribers(), 0);
+    }
+
+    #[tokio::test]
+    async fn live_update_suppresses_only_its_own_snapshot() {
+        let stale = Message { foo: 2, bar: 1 };
+        let live = Message { foo: 2, bar: 3 };
+        let other = Message { foo: 3, bar: 4 };
+        let spec = Arc::new(CustomPubSub {
+            storage: Arc::new(RwLock::new(HashMap::from([
+                (IndexTest::Foo(2), stale),
+                (IndexTest::Bar(4), other.clone()),
+            ]))),
+            backfill_gate: Some((Notify::new(), Notify::new())),
+        });
+        let (ready, resume) = spec.backfill_gate.as_ref().unwrap();
+        let pubsub = Pubsub::new(spec.clone());
+        let mut subscriber = pubsub.subscribe(SubscriptionReq::Both(2, 4)).unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            ready.notified().await;
+            pubsub.publish_now(live.clone()).unwrap();
+            assert_eq!(subscriber.recv().await, Some(live));
+            resume.notify_one();
+            assert_eq!(subscriber.recv().await, Some(other));
+        })
+        .await
+        .expect("subscription should receive the live update and the unrelated snapshot");
     }
 
     #[tokio::test]
