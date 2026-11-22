@@ -75,14 +75,14 @@ async fn stopping_mint_closes_websockets_and_refuses_new_ones() {
 /// subscriber, ahead of the close frame.
 #[tokio::test]
 async fn stopping_mint_delivers_pending_notifications_before_closing() {
-    use cdk::nuts::{SecretKey, State};
+    use cdk::nuts::{ProofId, SecretKey, State};
     use futures::SinkExt;
 
     let mint = mint_connector_test::build_test_mint().await;
     let url = serve(Arc::clone(&mint)).await;
     let (mut socket, _) = connect_async(&url).await.expect("websocket connects");
 
-    let y = SecretKey::generate().public_key();
+    let y: ProofId = SecretKey::generate().public_key().into();
     let subscribe = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 0,

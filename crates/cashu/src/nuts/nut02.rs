@@ -19,7 +19,7 @@ use bitcoin::secp256k1;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use super::nut01::Keys;
+use super::nut01::{Keys, MintPublicKey};
 #[cfg(feature = "mint")]
 use super::nut01::{MintKeyPair, MintKeys};
 use crate::nuts::nut00::CurrencyUnit;
@@ -199,7 +199,7 @@ impl Id {
         expiry: Option<u64>,
         include_zero_expiry: bool,
     ) -> Self {
-        let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
+        let mut keys: Vec<(&Amount, &MintPublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
         let keys_string = keys
@@ -235,6 +235,21 @@ impl Id {
         }
     }
 
+    /// Compute the keyset ID that `version` derives from a keyset's public
+    /// data.
+    fn from_data(
+        version: KeySetVersion,
+        keys: &Keys,
+        unit: &CurrencyUnit,
+        input_fee_ppk: u64,
+        final_expiry: Option<u64>,
+    ) -> Self {
+        match version {
+            KeySetVersion::Version00 => Self::v1_from_keys(keys),
+            KeySetVersion::Version01 => Self::v2_from_data(keys, unit, input_fee_ppk, final_expiry),
+        }
+    }
+
     /// *** V1 VERSION ***
     /// As per NUT-02:
     ///   1. sort public keys by their amount in ascending order
@@ -248,13 +263,13 @@ impl Id {
     /// This function will not panic under normal circumstances as the hash output
     /// is always valid hex and the correct length.
     pub fn v1_from_keys(map: &Keys) -> Self {
-        let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
+        let mut keys: Vec<(&Amount, &MintPublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
         let pubkeys_concat: Vec<u8> = keys
             .iter()
             .map(|(_, pubkey)| pubkey.to_bytes())
-            .collect::<Vec<[u8; 33]>>()
+            .collect::<Vec<Vec<u8>>>()
             .concat();
 
         let hash = Sha256::hash(&pubkeys_concat);
@@ -406,6 +421,11 @@ pub struct ShortKeysetId {
 }
 
 impl ShortKeysetId {
+    /// Get the version of the keyset.
+    pub fn get_version(&self) -> KeySetVersion {
+        self.version
+    }
+
     /// [`ShortKeysetId`] to bytes
     pub fn to_bytes(&self) -> Vec<u8> {
         [vec![self.version.to_byte()], self.prefix.clone()].concat()
@@ -524,15 +544,13 @@ pub struct KeySet {
 impl KeySet {
     /// Verify the keyset ID canonically matches its keys and metadata.
     pub fn verify_id(&self) -> Result<(), Error> {
-        let keys_id = match self.id.version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&self.keys),
-            KeySetVersion::Version01 => Id::v2_from_data(
-                &self.keys,
-                &self.unit,
-                self.input_fee_ppk,
-                self.final_expiry,
-            ),
-        };
+        let keys_id = Id::from_data(
+            self.id.version,
+            &self.keys,
+            &self.unit,
+            self.input_fee_ppk,
+            self.final_expiry,
+        );
 
         ensure_cdk!(keys_id == self.id, Error::IncorrectKeysetId);
         Ok(())
@@ -684,12 +702,13 @@ impl MintKeySet {
         }
 
         let keys = MintKeys::new(map);
-        let id = match version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&keys.clone().into()),
-            KeySetVersion::Version01 => {
-                Id::v2_from_data(&keys.clone().into(), &unit, input_fee_ppk, final_expiry)
-            }
-        };
+        let id = Id::from_data(
+            version,
+            &keys.clone().into(),
+            &unit,
+            input_fee_ppk,
+            final_expiry,
+        );
         Self {
             id,
             unit,
@@ -765,15 +784,13 @@ impl MintKeySet {
 impl From<MintKeySet> for Id {
     fn from(keyset: MintKeySet) -> Id {
         let keys: Keys = keyset.keys.into();
-        match keyset.id.version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&keys),
-            KeySetVersion::Version01 => Id::v2_from_data(
-                &keys,
-                &keyset.unit,
-                keyset.input_fee_ppk,
-                keyset.final_expiry,
-            ),
-        }
+        Id::from_data(
+            keyset.id.version,
+            &keys,
+            &keyset.unit,
+            keyset.input_fee_ppk,
+            keyset.final_expiry,
+        )
     }
 }
 
