@@ -405,6 +405,9 @@ pub enum Error {
     /// Internal Error
     #[error("Internal Error")]
     Internal,
+    /// The mint is stopping or stopped, and does not accept new operations
+    #[error("Mint is shutting down")]
+    ShuttingDown,
     /// Oidc config not set
     #[error("Oidc client not set")]
     OidcNotSet,
@@ -665,6 +668,7 @@ mod tests {
         // Test ambiguous failures
         assert!(!Error::Timeout.is_definitive_failure());
         assert!(!Error::Internal.is_definitive_failure());
+        assert!(!Error::ShuttingDown.is_definitive_failure());
         assert!(!Error::ConcurrentUpdate.is_definitive_failure());
         assert!(!Error::BlindedMessageAlreadySigned.is_definitive_failure());
         assert!(!Error::TokenAlreadySpent.is_definitive_failure());
@@ -853,6 +857,7 @@ impl Error {
             // Ambiguous Errors (Unsafe to revert)
             Self::Timeout
             | Self::Internal
+            | Self::ShuttingDown
             | Self::UnknownPaymentState
             | Self::PendingQuote
             | Self::TokenPending
