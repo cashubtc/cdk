@@ -98,7 +98,7 @@ impl PostgresConnection {
         let notify_clone = notify.clone();
 
         async fn select_schema(
-            conn: &Client,
+            conn: &mut Client,
             schema: &str,
             legacy_schema: Option<&str>,
         ) -> Result<(), Error> {
@@ -117,12 +117,48 @@ impl PostgresConnection {
                     return Err(ConfigError::LegacySchema.into());
                 }
             }
-            let identifier = format!("\"{}\"", schema.replace('"', "\"\""));
-            conn.batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {identifier}; SET search_path TO {identifier}"
-            ))
+            let existing = conn
+                .query_opt(
+                    "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text",
+                    &[&schema],
+                )
+                .await
+                .map_err(|e| Error::Database(Box::new(e)))?;
+            if existing.is_none() {
+                let tx = conn
+                    .transaction()
+                    .await
+                    .map_err(|e| Error::Database(Box::new(e)))?;
+                tx.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(\
+                     pg_catalog.hashtextextended('cdk:schema:' || $1::text, 0))",
+                    &[&schema],
+                )
+                .await
+                .map_err(|e| Error::Database(Box::new(e)))?;
+                let create: String = tx
+                    .query_one(
+                        "SELECT pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', $1::text)",
+                        &[&schema],
+                    )
+                    .await
+                    .map_err(|e| Error::Database(Box::new(e)))?
+                    .try_get(0)
+                    .map_err(|e| Error::Database(Box::new(e)))?;
+                tx.batch_execute(&create)
+                    .await
+                    .map_err(|e| Error::Database(Box::new(e)))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| Error::Database(Box::new(e)))?;
+            }
+            conn.execute(
+                "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), false)",
+                &[&schema],
+            )
             .await
-            .map_err(|e| Error::Database(Box::new(e)))
+            .map_err(|e| Error::Database(Box::new(e)))?;
+            Ok(())
         }
 
         tokio::spawn(async move {
@@ -137,7 +173,7 @@ impl PostgresConnection {
             };
             match tls {
                 SslMode::NoTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
+                    let (mut client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
                             *error_clone.lock().await =
@@ -156,7 +192,8 @@ impl PostgresConnection {
 
                     if let Some(schema) = config.schema.as_ref() {
                         if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
+                            select_schema(&mut client, schema, config.legacy_schema.as_deref())
+                                .await
                         {
                             *error_clone.lock().await = Some(err);
                             stale.store(true, std::sync::atomic::Ordering::Release);
@@ -169,7 +206,7 @@ impl PostgresConnection {
                     notify_clone.notify_waiters();
                 }
                 SslMode::NativeTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
+                    let (mut client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
                             *error_clone.lock().await =
@@ -188,7 +225,8 @@ impl PostgresConnection {
 
                     if let Some(schema) = config.schema.as_ref() {
                         if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
+                            select_schema(&mut client, schema, config.legacy_schema.as_deref())
+                                .await
                         {
                             *error_clone.lock().await = Some(err);
                             stale.store(true, std::sync::atomic::Ordering::Release);
@@ -351,6 +389,29 @@ mod test {
             ),
             "expected immediate wake-up without Timeout, got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_auth_database_initialization_shares_one_migration_ledger() {
+        let url = std::env::var("CDK_MINTD_DATABASE_URL")
+            .or_else(|_| std::env::var("PG_DB_URL"))
+            .unwrap_or_else(|_| {
+                "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
+                    .to_owned()
+            });
+        let schema = format!("test_auth_bootstrap_{}", uuid::Uuid::new_v4().simple());
+        let config = format!("{url} schema={schema}");
+        let config = config.as_str();
+        let (first, second, third, fourth) = tokio::join!(
+            MintPgAuthDatabase::new(config),
+            MintPgAuthDatabase::new(config),
+            MintPgAuthDatabase::new(config),
+            MintPgAuthDatabase::new(config),
+        );
+        first.expect("first auth database initialization");
+        second.expect("second auth database initialization");
+        third.expect("third auth database initialization");
+        fourth.expect("fourth auth database initialization");
     }
 
     #[tokio::test]
