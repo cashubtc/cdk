@@ -80,6 +80,7 @@ pub struct Mint {
     oidc_client: Option<OidcClient>,
     /// In-memory keyset
     keysets: Arc<ArcSwap<Vec<SignatoryKeySet>>>,
+    shared_keysets: Option<keysets::SharedKeysets>,
     /// Serializes writes to `keysets`.
     ///
     /// Both a mint-initiated `rotate_keyset` and the signatory subscription
@@ -154,6 +155,8 @@ struct TaskState {
     keyset_refresh_handle: Option<JoinHandle<()>>,
     /// Handle to the keyset drain task
     keyset_drain_handle: Option<JoinHandle<()>>,
+    /// Database state notification receiver for replicated mints.
+    database_notifications: Option<subscription::DatabaseNotificationTask>,
     /// Keyset subscription retained from construction, drained once by the first
     /// `start()`. `None` after it has been taken; a restart re-subscribes.
     keyset_updates: Option<watch::Receiver<SignatoryKeysets>>,
@@ -450,6 +453,7 @@ impl Mint {
             auth_localstore,
             keysets: Arc::new(ArcSwap::new(keysets.keysets.into())),
             keyset_store_lock: Arc::new(Mutex::new(())),
+            shared_keysets: None,
             melt_quote_locks: Arc::new(Mutex::new(HashMap::new())),
             task_state: Arc::new(Mutex::new(TaskState {
                 keyset_updates: Some(keyset_updates),
@@ -548,6 +552,8 @@ impl Mint {
             // Don't fail startup
         }
 
+        // Establish the listener before serving requests or accepting subscriptions.
+        let database_notifications = self.pubsub_manager.start_database_notifications().await?;
         // Start all payment processors first
         tracing::info!("Starting payment processors...");
         let processors = Self::unique_payment_processors(&self.payment_processors);
@@ -649,6 +655,7 @@ impl Mint {
         task_state.supervisor_handle = Some(supervisor_handle);
         task_state.keyset_refresh_handle = keyset_refresh_handle;
         task_state.keyset_drain_handle = keyset_drain_handle;
+        task_state.database_notifications = database_notifications;
 
         // Reopen admission in the same step that marks the mint as running.
         // Nothing may be awaited in between: a caller that drops this future
@@ -824,6 +831,12 @@ impl Mint {
             // A connection that stays open fails the stop, but must not keep
             // the services and the payment processors running.
             result = Err(Error::Internal);
+        }
+
+        // The listener stays up through the drain, so subscribers see how the
+        // drained operations ended. The connections it served are closed now.
+        if let Some(handle) = task_state.database_notifications.take() {
+            handle.stop().await;
         }
 
         if let Some(shutdown) = task_state.shutdown.take() {
@@ -1244,6 +1257,28 @@ impl Mint {
         shutdown: CancellationToken,
     ) -> Result<(), Error> {
         let mut join_set = JoinSet::new();
+
+        if localstore.uses_swap_recovery_leases() {
+            let mint = Arc::clone(&mint);
+            let shutdown = shutdown.clone();
+            join_set.spawn(async move {
+                let cadence = swap::swap_saga::SWAP_RECOVERY_INTERVAL;
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(cadence) => {}
+                    }
+                    match mint.recover_from_incomplete_sagas().await {
+                        Ok(()) => {}
+                        // A stopping mint leaves its peers' sagas to them.
+                        Err(Error::ShuttingDown) => return,
+                        Err(err) => {
+                            tracing::error!("Failed to recover incomplete swap sagas: {err}")
+                        }
+                    }
+                }
+            });
+        }
 
         // Group processors by unique instance (using Arc pointer equality)
         let mut seen_processors = Vec::new();
@@ -1787,7 +1822,12 @@ impl Mint {
                     .map(|a| a.blind_signature.clone())
                     .collect();
 
-                match self.signatory.reconstruct_dleq(dleq_args).await {
+                let reconstructed = async {
+                    self.refresh_shared_keysets().await?;
+                    self.signatory.reconstruct_dleq(dleq_args).await
+                }
+                .await;
+                match reconstructed {
                     Ok(signatures) => signatures,
                     // Restore only reads, so the client retries rather than
                     // get signatures without DLEQ proofs.

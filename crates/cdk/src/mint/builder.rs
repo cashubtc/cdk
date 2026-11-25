@@ -14,6 +14,7 @@ use cdk_common::payment::DynMintPayment;
 use cdk_common::{nut21, nut22};
 use cdk_signatory::signatory::{RotateKeyArguments, Signatory};
 
+use super::keysets::SharedKeysets;
 use super::nut17::SupportedMethods;
 use super::nut19::{self, CachedEndpoint};
 use super::verification::validate_custom_payment_method;
@@ -785,6 +786,9 @@ impl MintBuilder {
         seed: &[u8],
     ) -> Result<Arc<Mint>, Error> {
         let keyset_refresh_interval = self.keyset_refresh_interval;
+        let shared_keysets = keyset_refresh_interval
+            .filter(|interval| interval.as_millis() > 0)
+            .map(|_| SharedKeysets::new(keystore.clone()));
         let in_memory_signatory = Arc::new(
             cdk_signatory::db_signatory::DbSignatory::new(
                 keystore,
@@ -803,6 +807,7 @@ impl MintBuilder {
 
         let mut mint = self.build_mint_with_signatory(signatory).await?;
         mint.keyset_refresh = keyset_refresh;
+        mint.shared_keysets = shared_keysets;
         Ok(Arc::new(mint))
     }
 }

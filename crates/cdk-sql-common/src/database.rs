@@ -98,6 +98,14 @@ pub trait SqlBackend: Clone + Debug + Send + Sync + 'static {
     async fn begin_migration(&self) -> Result<Self::Transaction, Error> {
         self.begin_transaction().await
     }
+
+    /// Open the backend's stream of committed mint state changes, if it has one.
+    #[cfg(feature = "mint")]
+    async fn subscribe_to_mint_state(
+        &self,
+    ) -> Result<Option<cdk_common::database::mint::MintStateChanges>, Error> {
+        Ok(None)
+    }
 }
 
 /// Database transaction trait

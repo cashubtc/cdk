@@ -106,6 +106,8 @@ pub struct Info {
     /// the shutdown begins. The shutdown as a whole takes longer than this,
     /// because stopping the services and closing the database come after it.
     pub shutdown_timeout_seconds: Option<u64>,
+    /// Deliver WebSocket state updates through a session connection to PostgreSQL.
+    pub postgres_state_notifications: bool,
 
     pub http_cache: cache::Config,
 
@@ -139,6 +141,7 @@ impl Default for Info {
             keyset_version: None,
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
+            postgres_state_notifications: false,
             http_cache: cache::Config::default(),
             enable_info_page: Some(true),
             logging: LoggingConfig::default(),
