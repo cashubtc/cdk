@@ -174,10 +174,8 @@ fn test_wallet_saga(mint_url: MintUrl) -> WalletSaga {
     )
 }
 
-// =============================================================================
-// Mint Management Tests
-// =============================================================================
-
+// ======================================================================// Mint Management Tests
+// ======================================================================
 /// Test adding and retrieving a mint
 pub async fn add_and_get_mint<DB>(db: DB)
 where
@@ -260,10 +258,8 @@ where
         .unwrap();
 }
 
-// =============================================================================
-// Keyset Management Tests
-// =============================================================================
-
+// ======================================================================// Keyset Management Tests
+// ======================================================================
 /// Test adding and retrieving keysets
 pub async fn add_and_get_keysets<DB>(db: DB)
 where
@@ -424,10 +420,8 @@ where
     assert!(retrieved.is_none());
 }
 
-// =============================================================================
-// Mint Quote Tests
-// =============================================================================
-
+// ======================================================================// Mint Quote Tests
+// ======================================================================
 /// Test adding and retrieving mint quotes
 pub async fn add_and_get_mint_quote<DB>(db: DB)
 where
@@ -559,10 +553,8 @@ where
     assert!(retrieved.is_none());
 }
 
-// =============================================================================
-// Melt Quote Tests
-// =============================================================================
-
+// ======================================================================// Melt Quote Tests
+// ======================================================================
 /// Test adding and retrieving melt quotes
 pub async fn add_and_get_melt_quote<DB>(db: DB)
 where
@@ -724,10 +716,8 @@ where
     assert_eq!(retrieved.payment_proof, Some("other".to_string()));
 }
 
-// =============================================================================
-// Proof Management Tests
-// =============================================================================
-
+// ======================================================================// Proof Management Tests
+// ======================================================================
 /// Test adding and retrieving proofs
 pub async fn add_and_get_proofs<DB>(db: DB)
 where
@@ -1242,10 +1232,8 @@ where
     assert!(empty_combined.is_empty());
 }
 
-// =============================================================================
-// Balance Tests
-// =============================================================================
-
+// ======================================================================// Balance Tests
+// ======================================================================
 /// Test getting balance
 pub async fn get_balance<DB>(db: DB)
 where
@@ -1299,10 +1287,8 @@ where
     assert_eq!(balance, 0);
 }
 
-// =============================================================================
-// Keyset Counter Tests
-// =============================================================================
-
+// ======================================================================// Keyset Counter Tests
+// ======================================================================
 /// Test incrementing keyset counter
 pub async fn increment_keyset_counter<DB>(db: DB)
 where
@@ -1354,6 +1340,58 @@ where
     assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 0);
     assert_eq!(db.increment_keyset_counter(&keyset_id, 4).await.unwrap(), 4);
     assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 4);
+}
+
+/// Test that advancing a keyset counter is monotonic, isolated, and atomic.
+pub async fn advance_keyset_counter_is_monotonic_and_atomic<DB>(db: DB)
+where
+    DB: Database<crate::database::Error> + Sync,
+{
+    let keyset_id_1 = test_keyset_id();
+    let keyset_id_2 = test_keyset_id_2();
+
+    assert_eq!(db.advance_keyset_counter(&keyset_id_1, 5).await.unwrap(), 5);
+    assert_eq!(db.advance_keyset_counter(&keyset_id_1, 3).await.unwrap(), 5);
+    assert_eq!(db.advance_keyset_counter(&keyset_id_1, 5).await.unwrap(), 5);
+    assert_eq!(
+        db.advance_keyset_counter(&keyset_id_1, 20).await.unwrap(),
+        20
+    );
+
+    // Concurrent advances to the same floor must not over-increment.
+    let (a, b, c, d, e, f, g, h) = tokio::join!(
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+        db.advance_keyset_counter(&keyset_id_1, 50),
+    );
+    for value in [a, b, c, d, e, f, g, h] {
+        assert_eq!(value.unwrap(), 50);
+    }
+    assert_eq!(
+        db.increment_keyset_counter(&keyset_id_1, 0).await.unwrap(),
+        50
+    );
+
+    // Other keysets stay independent, and full u32 values are accepted.
+    assert_eq!(
+        db.increment_keyset_counter(&keyset_id_2, 0).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        db.advance_keyset_counter(&keyset_id_2, u32::MAX)
+            .await
+            .unwrap(),
+        u32::MAX
+    );
+    assert_eq!(
+        db.advance_keyset_counter(&keyset_id_2, 10).await.unwrap(),
+        u32::MAX
+    );
 }
 
 /// Test incrementing a derivation counter.
@@ -1471,10 +1509,8 @@ where
     );
 }
 
-// =============================================================================
-// Transaction Tests
-// =============================================================================
-
+// ======================================================================// Transaction Tests
+// ======================================================================
 /// Test adding and retrieving transactions
 pub async fn add_and_get_transaction<DB>(db: DB)
 where
@@ -1779,8 +1815,7 @@ where
 }
 
 // KV Store Tests
-// =============================================================================
-
+// ======================================================================
 /// Test KV store write and read operations
 pub async fn kvstore_write_and_read<DB>(db: DB)
 where
@@ -2082,10 +2117,8 @@ where
     assert_eq!(latest_key.derivation_index, 2);
 }
 
-// =============================================================================
-// Wallet Saga Tests
-// =============================================================================
-
+// ======================================================================// Wallet Saga Tests
+// ======================================================================
 /// Test adding and retrieving a saga
 pub async fn add_and_get_saga<DB>(db: DB)
 where
@@ -2216,10 +2249,8 @@ where
     assert!(ids.contains(&saga3_id));
 }
 
-// =============================================================================
-// Proof Reservation Tests
-// =============================================================================
-
+// ======================================================================// Proof Reservation Tests
+// ======================================================================
 /// Test reserving proofs for an operation
 pub async fn reserve_proofs<DB>(db: DB)
 where
@@ -2479,6 +2510,7 @@ macro_rules! wallet_db_test {
             increment_keyset_counter,
             keyset_counter_isolation,
             increment_keyset_counter_zero,
+            advance_keyset_counter_is_monotonic_and_atomic,
             increment_derivation_counter,
             derivation_counters_are_independent,
             derivation_counter_is_atomic,
