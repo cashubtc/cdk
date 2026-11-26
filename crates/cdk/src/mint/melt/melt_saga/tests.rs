@@ -5555,6 +5555,7 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
             .payment_result
             .payment_proof
             .clone(),
+        bolt12_payer_proof_inputs: None,
     };
     let stored_saga = assert_saga_exists(&mint, &operation_id).await;
     assert_eq!(
@@ -5615,6 +5616,7 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
             .payment_lookup_id
             .clone(),
         payment_proof: Some("sentinel-handoff".to_string()),
+        bolt12_payer_proof_inputs: None,
     };
     let mut tx = mint.localstore().begin_transaction().await.unwrap();
     let mut stored_saga2 = tx
@@ -5704,6 +5706,7 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
             total_spent: Amount::new(1_000_001, CurrencyUnit::Msat),
             payment_lookup_id: payment_lookup_id.clone(),
             payment_proof: Some("converted-preimage".to_string()),
+            bolt12_payer_proof_inputs: None,
         })
     );
 
@@ -5731,6 +5734,7 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
             total_spent: Amount::new(1_001, CurrencyUnit::Sat),
             payment_lookup_id,
             payment_proof: Some("converted-preimage".to_string()),
+            bolt12_payer_proof_inputs: None,
         })
     );
 
