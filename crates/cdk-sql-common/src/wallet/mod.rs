@@ -364,6 +364,7 @@ where
                 state,
                 expiry,
                 secret_key,
+                lock_key_mint_pubkey,
                 payment_method,
                 amount_issued,
                 amount_paid,
@@ -398,6 +399,7 @@ where
                 state,
                 expiry,
                 secret_key,
+                lock_key_mint_pubkey,
                 payment_method,
                 amount_issued,
                 amount_paid,
@@ -430,6 +432,7 @@ where
                 state,
                 expiry,
                 secret_key,
+                lock_key_mint_pubkey,
                 payment_method,
                 amount_issued,
                 amount_paid,
@@ -1406,9 +1409,9 @@ where
         let rows_affected = query(
                 r#"
     INSERT INTO mint_quote
-    (id, mint_url, amount, unit, request, state, expiry, secret_key, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
+    (id, mint_url, amount, unit, request, state, expiry, secret_key, lock_key_mint_pubkey, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
     VALUES
-    (:id, :mint_url, :amount, :unit, :request, :state, :expiry, :secret_key, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
+    (:id, :mint_url, :amount, :unit, :request, :state, :expiry, :secret_key, :lock_key_mint_pubkey, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
     ON CONFLICT(id) DO UPDATE SET
         mint_url = excluded.mint_url,
         amount = excluded.amount,
@@ -1417,6 +1420,7 @@ where
         state = excluded.state,
         expiry = excluded.expiry,
         secret_key = excluded.secret_key,
+        lock_key_mint_pubkey = excluded.lock_key_mint_pubkey,
         payment_method = excluded.payment_method,
         amount_issued = excluded.amount_issued,
         amount_paid = excluded.amount_paid,
@@ -1438,6 +1442,10 @@ where
             .bind(
                 "secret_key",
                 quote.secret_key.map(|key| key.to_secret_hex()),
+            )
+            .bind(
+                "lock_key_mint_pubkey",
+                quote.lock_key_mint_pubkey.map(|key| key.to_string()),
             )
             .bind("payment_method", quote.payment_method.to_string())
             .bind("amount_issued", i64::try_from(quote.amount_issued.to_u64())?)
@@ -2152,6 +2160,7 @@ fn sql_row_to_mint_quote(row: Vec<Column>) -> Result<MintQuote, Error> {
             state,
             expiry,
             secret_key,
+            lock_key_mint_pubkey,
             row_method,
             row_amount_minted,
             row_amount_paid,
@@ -2181,6 +2190,9 @@ fn sql_row_to_mint_quote(row: Vec<Column>) -> Result<MintQuote, Error> {
         state: column_as_string!(state, MintQuoteState::from_str),
         expiry: expiry_val,
         secret_key: column_as_nullable_string!(secret_key, |s| SecretKey::from_str(&s).ok()),
+        lock_key_mint_pubkey: column_as_nullable_string!(lock_key_mint_pubkey, |s| {
+            PublicKey::from_str(&s).ok()
+        }),
         payment_method,
         amount_issued: Amount::from(amount_minted),
         amount_paid: Amount::from(amount_paid),

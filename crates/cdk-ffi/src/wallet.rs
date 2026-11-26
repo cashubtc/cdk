@@ -428,8 +428,10 @@ impl Wallet {
     /// Works with all payment methods (Bolt11, Bolt12, and custom payment methods).
     ///
     /// A quote not created by this wallet instance, such as one fetched after
-    /// restoring from seed, is stored without its NUT-20 signing key. Use
-    /// `fetch_mint_quote_with_key_search` to recover that key.
+    /// restoring from seed, is stored without its quote-locking signing key. Use
+    /// `fetch_mint_quote_with_key_search` (or
+    /// `fetch_mint_quote_with_key_search_and_mint_pubkey` if the mint rotated or
+    /// stopped publishing its NUT-06 identity) to recover that key.
     ///
     /// # Arguments
     /// * `quote_id` - The ID of the quote to fetch
@@ -449,18 +451,28 @@ impl Wallet {
         Ok(quote.into())
     }
 
-    /// Fetch a mint quote and try to recover its NUT-20 signing key from the seed.
+    /// Fetch a mint quote and try to recover its locking signing key from the seed.
     ///
     /// Use after restoring a wallet from seed to claim a quote whose ID is known
-    /// but whose signing key was lost. Searches the wallet's NUT-20 keys at
-    /// counters `0..key_search_limit` for the public key the mint reports and
-    /// stores the match, advancing the wallet's NUT-20 counter past it.
+    /// but whose signing key was lost. Searches NUT-13 type `0x04` candidates
+    /// (for the stored quote derivation identity, if any, and the mint's
+    /// published NUT-06 identity) at counters `0..key_search_limit`, then falls
+    /// back to NUT-20 BIP32 at counters `0..key_search_limit` (capped at `2^31`).
+    /// On a match, stores the key and advances the matched counter namespace
+    /// (per-identity quote-lock counter for type `0x04`, or NUT-20 counter for
+    /// BIP32) past that index.
     ///
-    /// Succeeds even if no key matched. Check `secret_key` on the returned quote:
-    /// if set, call `mint`; if not, retry with a larger limit. The limit must
-    /// exceed the index the original wallet used, which is below the number of
-    /// locked quotes it created. Zero disables the search. Existing keys and
-    /// NpubCash quotes are left unchanged, and random keys cannot be recovered.
+    /// Recovering a type `0x04` key requires the mint's original NUT-06 identity.
+    /// If the mint rotated or stopped publishing its identity, use
+    /// `fetch_mint_quote_with_key_search_and_mint_pubkey` and supply the original
+    /// mint pubkey.
+    ///
+    /// Succeeds even if no key matched or if mint metadata could not be loaded
+    /// (in which case the BIP32 fallback still runs and the quote is still
+    /// stored). Check `secret_key` on the returned quote: if set, call `mint`;
+    /// if not, retry with a larger limit or supply the original mint identity.
+    /// Zero disables the search. Existing keys and NpubCash quotes are left
+    /// unchanged, and random keys cannot be recovered.
     ///
     /// This performs network I/O and writes the quote and counter to the local store.
     pub async fn fetch_mint_quote_with_key_search(
@@ -475,6 +487,33 @@ impl Wallet {
                 &quote_id,
                 payment_method.map(Into::into),
                 key_search_limit,
+            )
+            .await?;
+        Ok(quote.into())
+    }
+
+    /// Fetch a mint quote and try to recover its locking signing key from the
+    /// seed, optionally supplying a historical NUT-06 mint identity pubkey.
+    ///
+    /// Behaves like `fetch_mint_quote_with_key_search`, trying `mint_pubkey`
+    /// first for NUT-13 type `0x04` derivation before falling back to any stored
+    /// quote identity, the mint's currently published NUT-06 identity, and
+    /// NUT-20 BIP32.
+    pub async fn fetch_mint_quote_with_key_search_and_mint_pubkey(
+        &self,
+        quote_id: String,
+        payment_method: Option<PaymentMethod>,
+        key_search_limit: u32,
+        mint_pubkey: Option<PublicKey>,
+    ) -> Result<MintQuote, FfiError> {
+        let mint_pubkey = mint_pubkey.map(TryInto::try_into).transpose()?;
+        let quote = self
+            .inner
+            .fetch_mint_quote_with_key_search_and_mint_pubkey(
+                &quote_id,
+                payment_method.map(Into::into),
+                key_search_limit,
+                mint_pubkey,
             )
             .await?;
         Ok(quote.into())

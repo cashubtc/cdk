@@ -244,7 +244,7 @@ impl SupabaseWalletDatabase {
     /// This must match the latest `schema_version` value set in the migration files.
     /// When adding new migrations, update this constant and set the same value
     /// in the new migration's `INSERT INTO schema_info` statement.
-    pub const REQUIRED_SCHEMA_VERSION: u32 = 12;
+    pub const REQUIRED_SCHEMA_VERSION: u32 = 13;
 
     /// Get the full database schema SQL
     ///
@@ -2770,6 +2770,8 @@ struct MintQuoteTable {
     state: String,
     expiry: i64,
     secret_key: Option<String>,
+    #[serde(default)]
+    lock_key_mint_pubkey: Option<String>,
     payment_method: String,
     amount_issued: i64,
     amount_paid: i64,
@@ -2805,6 +2807,11 @@ impl TryInto<MintQuote> for MintQuoteTable {
                 .map(|k| cdk_common::nuts::SecretKey::from_str(&k))
                 .transpose()
                 .map_err(|_| DatabaseError::Internal("Invalid secret key".into()))?,
+            lock_key_mint_pubkey: self
+                .lock_key_mint_pubkey
+                .map(|k| cdk_common::nuts::PublicKey::from_str(&k))
+                .transpose()
+                .map_err(|_| DatabaseError::Internal("Invalid lock_key_mint_pubkey".into()))?,
             payment_method: cdk_common::PaymentMethod::from_str(&self.payment_method)
                 .map_err(|_| DatabaseError::Internal("Invalid payment method".into()))?,
             amount_issued: cdk_common::Amount::from(self.amount_issued as u64),
@@ -2829,6 +2836,7 @@ impl TryFrom<MintQuote> for MintQuoteTable {
             state: q.state.to_string(),
             expiry: q.expiry as i64,
             secret_key: q.secret_key.map(|key| key.to_secret_hex()),
+            lock_key_mint_pubkey: q.lock_key_mint_pubkey.map(|key| key.to_string()),
             payment_method: q.payment_method.to_string(),
             amount_issued: q.amount_issued.to_u64() as i64,
             amount_paid: q.amount_paid.to_u64() as i64,
@@ -3446,6 +3454,7 @@ mod tests {
             state: cdk_common::nuts::MintQuoteState::Unpaid,
             expiry: 1,
             secret_key: Some(secret_key.clone()),
+            lock_key_mint_pubkey: None,
             amount_issued: cdk_common::Amount::ZERO,
             amount_paid: cdk_common::Amount::ZERO,
             updated_at: 0,
@@ -3572,6 +3581,8 @@ mod tests {
             .contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS derivation_index INTEGER"));
         assert!(schema_sql.contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS p2pk_e TEXT"));
         assert!(schema_sql.contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS spend_info TEXT"));
+        assert!(schema_sql
+            .contains("ALTER TABLE mint_quote ADD COLUMN IF NOT EXISTS lock_key_mint_pubkey TEXT"));
         assert!(schema_sql.contains(
             "derivation_index = COALESCE(\n                EXCLUDED.derivation_index,\n                existing.derivation_index"
         ));

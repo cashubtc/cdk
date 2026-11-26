@@ -42,6 +42,9 @@ pub struct MintQuote {
     pub payment_method: PaymentMethod,
     /// Secret key (optional, hex-encoded)
     pub secret_key: Option<String>,
+    /// Mint NUT-06 identity pubkey (optional, hex-encoded) used to derive a NUT-13 type `0x04` quote lock key
+    #[serde(default)]
+    pub lock_key_mint_pubkey: Option<String>,
     /// Operation ID that reserved this quote
     pub used_by_operation: Option<String>,
     /// Version for optimistic locking
@@ -68,6 +71,7 @@ impl fmt::Debug for MintQuote {
                 "secret_key",
                 &self.secret_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("lock_key_mint_pubkey", &self.lock_key_mint_pubkey)
             .field("used_by_operation", &self.used_by_operation)
             .field("version", &self.version)
             .finish()
@@ -90,6 +94,7 @@ impl From<cdk::wallet::MintQuote> for MintQuote {
             estimated_blocks: quote.estimated_blocks,
             payment_method: quote.payment_method.into(),
             secret_key: quote.secret_key.map(|sk| sk.to_secret_hex()),
+            lock_key_mint_pubkey: quote.lock_key_mint_pubkey.map(|pk| pk.to_string()),
             used_by_operation: quote.used_by_operation.map(|id| id.to_string()),
             version: quote.version,
         }
@@ -105,6 +110,11 @@ impl TryFrom<MintQuote> for cdk::wallet::MintQuote {
             .map(|hex| cdk::nuts::SecretKey::from_hex(&hex))
             .transpose()
             .map_err(|e| FfiError::internal(format!("Invalid secret key: {}", e)))?;
+        let lock_key_mint_pubkey = quote
+            .lock_key_mint_pubkey
+            .map(|hex| cdk::nuts::PublicKey::from_hex(&hex))
+            .transpose()
+            .map_err(|e| FfiError::internal(format!("Invalid lock_key_mint_pubkey: {}", e)))?;
 
         Ok(Self {
             id: quote.id,
@@ -120,6 +130,7 @@ impl TryFrom<MintQuote> for cdk::wallet::MintQuote {
             estimated_blocks: quote.estimated_blocks,
             payment_method: quote.payment_method.into(),
             secret_key,
+            lock_key_mint_pubkey,
             used_by_operation: quote.used_by_operation,
             version: quote.version,
         })
@@ -784,6 +795,7 @@ mod tests {
             estimated_blocks: None,
             payment_method: PaymentMethod::Bolt11,
             secret_key: Some(secret.to_string()),
+            lock_key_mint_pubkey: None,
             used_by_operation: Some("operation-id".to_string()),
             version: 1,
         };
@@ -845,6 +857,7 @@ mod tests {
             estimated_blocks: None,
             payment_method: PaymentMethod::Bolt11,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             used_by_operation: Some("operation-id".to_string()),
             version: 1,
         };
