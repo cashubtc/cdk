@@ -3159,6 +3159,7 @@ engine = "sqlite"
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn preserve_mode_seeds_empty_mint_and_missing_quote_ttl() {
         use cdk_sqlite::mint::memory;
