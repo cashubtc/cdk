@@ -2770,6 +2770,7 @@ impl MintPayment for CustomPaymentProcessor {
     async fn get_settings(&self) -> Result<cdk_common::payment::SettingsResponse, Self::Err> {
         Ok(cdk_common::payment::SettingsResponse {
             unit: CurrencyUnit::Sat.to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: None,

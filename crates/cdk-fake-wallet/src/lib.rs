@@ -498,6 +498,7 @@ impl MintPayment for FakeWallet {
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         Ok(SettingsResponse {
             unit: self.unit.to_string(),
+            network: None,
             bolt11: Some(payment::Bolt11Settings {
                 mpp: true,
                 amountless: false,

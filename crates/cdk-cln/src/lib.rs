@@ -2,7 +2,7 @@
 
 #![doc = include_str!("../README.md")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +23,8 @@ use cdk_common::payment::{
 use cdk_common::util::{hex, unix_time};
 use cdk_common::{Bolt11Invoice, QuoteId};
 use cln_rpc::model::requests::{
-    DecodeRequest, FetchinvoiceRequest, InvoiceRequest, ListinvoicesRequest, ListpaysRequest,
-    OfferRequest, WaitanyinvoiceRequest, XpayRequest,
+    DecodeRequest, FetchinvoiceRequest, GetinfoRequest, InvoiceRequest, ListinvoicesRequest,
+    ListpaysRequest, OfferRequest, WaitanyinvoiceRequest, XpayRequest,
 };
 use cln_rpc::model::responses::{
     DecodeResponse, InvoiceResponse, ListinvoicesInvoices, ListinvoicesInvoicesStatus,
@@ -58,6 +58,7 @@ pub struct Cln {
     fee_reserve: FeeReserve,
     expose_private_channels: bool,
     bolt12: bool,
+    network: Option<String>,
     wait_invoice_cancel_token: CancellationToken,
     wait_invoice_is_active: Arc<AtomicBool>,
     kv_store: DynKVStore,
@@ -74,17 +75,23 @@ impl std::fmt::Debug for Cln {
 
 impl Cln {
     /// Create new [`Cln`]
+    ///
+    /// Asks the node for its network. If the node cannot be reached the network
+    /// is left unknown and construction still succeeds.
     pub async fn new(
         rpc_socket: PathBuf,
         fee_reserve: FeeReserve,
         expose_private_channels: bool,
         kv_store: DynKVStore,
     ) -> Result<Self, Error> {
+        let network = Self::node_network(&rpc_socket).await;
+
         Ok(Self {
             rpc_socket,
             fee_reserve,
             expose_private_channels,
             bolt12: true,
+            network,
             wait_invoice_cancel_token: CancellationToken::new(),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,
@@ -96,6 +103,25 @@ impl Cln {
         self.bolt12 = bolt12;
         self
     }
+
+    /// Network reported by the node's `getinfo`, or `None` if it cannot be reached
+    async fn node_network(rpc_socket: &Path) -> Option<String> {
+        let mut cln_client = match cln_rpc::ClnRpc::new(rpc_socket).await {
+            Ok(cln_client) => cln_client,
+            Err(err) => {
+                tracing::warn!("Could not connect to CLN to read its network: {}", err);
+                return None;
+            }
+        };
+
+        match cln_client.call_typed(&GetinfoRequest {}).await {
+            Ok(info) => Some(info.network),
+            Err(err) => {
+                tracing::warn!("Could not read the network from CLN: {}", err);
+                None
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -106,6 +132,7 @@ impl MintPayment for Cln {
         use std::collections::HashMap;
         Ok(SettingsResponse {
             unit: CurrencyUnit::Msat.to_string(),
+            network: self.network.clone(),
             bolt11: Some(payment::Bolt11Settings {
                 mpp: true,
                 amountless: true,
@@ -1710,6 +1737,7 @@ mod tests {
             },
             expose_private_channels: false,
             bolt12: true,
+            network: None,
             wait_invoice_cancel_token: CancellationToken::new(),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,

@@ -149,6 +149,7 @@ impl MintPayment for PaymentProcessorClient {
 
         Ok(cdk_common::payment::SettingsResponse {
             unit: settings.unit,
+            network: settings.network,
             bolt11: settings
                 .bolt11
                 .map(|b| cdk_common::payment::Bolt11Settings {

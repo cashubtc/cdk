@@ -27,6 +27,16 @@ use crate::nuts::{
 };
 use crate::types::PaymentProcessorKey;
 
+/// NUT-04 network names that never carry real funds
+const TEST_NETWORKS: &[&str] = &[
+    "testnet",
+    "testnet4",
+    "signet",
+    "mutinynet",
+    "regtest",
+    "simnet",
+];
+
 /// Configuration for a mint unit (keyset)
 #[derive(Debug, Clone)]
 pub struct UnitConfig {
@@ -462,6 +472,15 @@ impl MintBuilder {
 
         let settings = payment_processor.get_settings().await?;
 
+        // NUT-06: a test network on any method makes the whole mint a demo mint.
+        if settings
+            .network
+            .as_deref()
+            .is_some_and(|network| TEST_NETWORKS.contains(&network))
+        {
+            self.mint_info.demo = Some(true);
+        }
+
         match method {
             // Handle bolt11 methods
             PaymentMethod::Known(KnownMethod::Bolt11) => {
@@ -483,6 +502,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt11".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Bolt11 {
@@ -497,6 +517,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt11".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: Some(MeltMethodOptions::Bolt11 {
@@ -515,6 +536,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt12".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Bolt12 {
@@ -529,6 +551,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt12".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None, // No bolt12-specific options in NUT05 yet
@@ -546,6 +569,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: None,
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Custom {}),
@@ -558,6 +582,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: None,
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None, // No custom-specific options in NUT05 yet
@@ -587,6 +612,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Onchain".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Onchain {
@@ -601,6 +627,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Onchain".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None,
@@ -920,6 +947,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: Some(Bolt11Settings {
                 mpp: false,
                 amountless: false,
@@ -1153,6 +1181,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1213,6 +1242,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: Some(Bolt11Settings {
                 mpp: false,
                 amountless: false,
@@ -1278,6 +1308,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1305,6 +1336,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_add_payment_processor_advertises_network_and_demo() {
+        for (network, demo) in [
+            (Some("bitcoin"), None),
+            (Some("regtest"), Some(true)),
+            (Some("signet"), Some(true)),
+            (Some("liquid"), None),
+            (None, None),
+        ] {
+            let localstore = Arc::new(memory::empty().await.unwrap());
+            let mut builder = MintBuilder::new(localstore);
+
+            let settings = SettingsResponse {
+                unit: "sat".to_string(),
+                network: network.map(str::to_owned),
+                bolt11: Some(Bolt11Settings {
+                    mpp: false,
+                    amountless: false,
+                    invoice_description: false,
+                }),
+                bolt12: None,
+                onchain: None,
+                custom: HashMap::new(),
+            };
+
+            builder
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    PaymentMethod::Known(KnownMethod::Bolt11),
+                    MintMeltLimits::new(100, 10000),
+                    Arc::new(MockPaymentProcessor { settings }),
+                )
+                .await
+                .unwrap();
+
+            let mint_info = builder.current_mint_info();
+            assert_eq!(mint_info.demo, demo);
+            assert_eq!(mint_info.nuts.nut04.methods[0].network.as_deref(), network);
+            assert_eq!(mint_info.nuts.nut05.methods[0].network.as_deref(), network);
+        }
+    }
+
+    #[tokio::test]
     async fn test_add_payment_processor_bolt12() {
         let localstore = Arc::new(memory::empty().await.unwrap());
         let mut builder = MintBuilder::new(localstore);
@@ -1327,6 +1400,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: None,
             bolt12: Some(bolt12_settings),
             onchain: None,
@@ -1392,6 +1466,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1442,6 +1517,7 @@ mod tests {
         let method = PaymentMethod::Custom(method_name.clone());
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1489,6 +1565,7 @@ mod tests {
         // Settings with no custom methods
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1529,6 +1606,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1576,6 +1654,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1612,6 +1691,7 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1670,6 +1750,7 @@ mod tests {
         };
         let settings1 = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1695,6 +1776,7 @@ mod tests {
         };
         let settings2 = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
             bolt11: None,
             bolt12: Some(bolt12_settings),
             onchain: None,

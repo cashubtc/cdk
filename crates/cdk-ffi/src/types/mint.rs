@@ -171,6 +171,8 @@ pub struct MintMethodSettings {
     /// If null or omitted, wallets should derive it from `method` by replacing
     /// `_` and `-` with spaces and title-casing each word.
     pub method_name: Option<String>,
+    /// Network that payments for this method-unit pair settle on (e.g. `bitcoin`, `signet`)
+    pub network: Option<String>,
     pub min_amount: Option<Amount>,
     pub max_amount: Option<Amount>,
     /// For bolt11/bolt12, whether mint supports setting invoice/offer description
@@ -188,6 +190,7 @@ impl From<cdk::nuts::nut04::MintMethodSettings> for MintMethodSettings {
             method: s.method.into(),
             unit: s.unit.into(),
             method_name: s.method_name,
+            network: s.network,
             min_amount: s.min_amount.map(Into::into),
             max_amount: s.max_amount.map(Into::into),
             description,
@@ -213,6 +216,7 @@ impl TryFrom<MintMethodSettings> for cdk::nuts::nut04::MintMethodSettings {
             method: s.method.into(),
             unit: s.unit.into(),
             method_name: s.method_name,
+            network: s.network,
             min_amount: s.min_amount.map(Into::into),
             max_amount: s.max_amount.map(Into::into),
             options,
@@ -261,6 +265,8 @@ pub struct MeltMethodSettings {
     /// If null or omitted, wallets should derive it from `method` by replacing
     /// `_` and `-` with spaces and title-casing each word.
     pub method_name: Option<String>,
+    /// Network that payments for this method-unit pair settle on (e.g. `bitcoin`, `signet`)
+    pub network: Option<String>,
     pub min_amount: Option<Amount>,
     pub max_amount: Option<Amount>,
     /// For bolt11, whether mint supports amountless invoices
@@ -277,6 +283,7 @@ impl From<cdk::nuts::nut05::MeltMethodSettings> for MeltMethodSettings {
             method: s.method.into(),
             unit: s.unit.into(),
             method_name: s.method_name,
+            network: s.network,
             min_amount: s.min_amount.map(Into::into),
             max_amount: s.max_amount.map(Into::into),
             amountless,
@@ -298,6 +305,7 @@ impl TryFrom<MeltMethodSettings> for cdk::nuts::nut05::MeltMethodSettings {
             method: s.method.into(),
             unit: s.unit.into(),
             method_name: s.method_name,
+            network: s.network,
             min_amount: s.min_amount.map(Into::into),
             max_amount: s.max_amount.map(Into::into),
             options,
@@ -727,6 +735,7 @@ mod tests {
                     method: cdk::nuts::PaymentMethod::Known(KnownMethod::Bolt11),
                     unit: cdk::nuts::CurrencyUnit::Sat,
                     method_name: Some("Lightning".to_string()),
+                    network: None,
                     min_amount: Some(cdk::Amount::from(1)),
                     max_amount: Some(cdk::Amount::from(100000)),
                     options: Some(cdk::nuts::nut04::MintMethodOptions::Bolt11 {
@@ -740,6 +749,7 @@ mod tests {
                     method: cdk::nuts::PaymentMethod::Known(KnownMethod::Bolt11),
                     unit: cdk::nuts::CurrencyUnit::Sat,
                     method_name: Some("Lightning".to_string()),
+                    network: None,
                     min_amount: Some(cdk::Amount::from(1)),
                     max_amount: Some(cdk::Amount::from(100000)),
                     options: Some(cdk::nuts::nut05::MeltMethodOptions::Bolt11 { amountless: true }),
@@ -999,6 +1009,7 @@ mod tests {
                 method: cdk::nuts::PaymentMethod::Known(KnownMethod::Bolt11),
                 unit: cdk::nuts::CurrencyUnit::Msat,
                 method_name: None,
+                network: None,
                 min_amount: Some(cdk::Amount::from(1)),
                 max_amount: Some(cdk::Amount::from(100000)),
                 options: None,
@@ -1011,6 +1022,7 @@ mod tests {
                 method: cdk::nuts::PaymentMethod::Known(KnownMethod::Bolt11),
                 unit: cdk::nuts::CurrencyUnit::Usd,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,

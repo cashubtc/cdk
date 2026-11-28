@@ -812,6 +812,7 @@ impl MintPayment for CdkLdkNode {
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         let settings = SettingsResponse {
             unit: CurrencyUnit::Msat.to_string(),
+            network: Some(self.inner.config().network.to_string()),
             bolt11: Some(payment::Bolt11Settings {
                 mpp: false,
                 amountless: true,

@@ -194,6 +194,7 @@ impl CdkPaymentProcessor for PaymentProcessorServer {
 
         Ok(Response::new(SettingsResponse {
             unit: settings.unit,
+            network: settings.network,
             bolt11: settings.bolt11.map(|b| super::Bolt11Settings {
                 mpp: b.mpp,
                 amountless: b.amountless,

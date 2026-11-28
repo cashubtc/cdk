@@ -651,6 +651,7 @@ impl MintPayment for CdkBdk {
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         Ok(SettingsResponse {
             unit: "sat".to_string(),
+            network: Some(self.network.to_string()),
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {

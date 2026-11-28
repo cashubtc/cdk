@@ -190,6 +190,10 @@ impl Lnd {
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             settings: SettingsResponse {
                 unit: unit.to_string(),
+                network: info
+                    .chains
+                    .first()
+                    .map(|chain| nut04_network_name(&chain.network)),
                 bolt11: Some(payment::Bolt11Settings {
                     mpp: true,
                     amountless: true,
@@ -286,6 +290,14 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
         }
     };
     Ok((node_pubkey, invoice_currency))
+}
+
+/// NUT-04 name for a network as LND reports it
+fn nut04_network_name(lnd_network: &str) -> String {
+    match lnd_network {
+        "mainnet" => "bitcoin".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 /// Validate a full payment's amount and select the amount sent to LND.
@@ -1414,6 +1426,14 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(lnd_node_identity(&info).unwrap(), (pubkey, currency));
+        }
+    }
+
+    #[test]
+    fn lnd_networks_use_nut04_names() {
+        assert_eq!(nut04_network_name("mainnet"), "bitcoin");
+        for network in ["testnet", "testnet4", "regtest", "simnet", "signet"] {
+            assert_eq!(nut04_network_name(network), network);
         }
     }
 

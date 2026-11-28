@@ -706,6 +706,10 @@ pub struct OnchainSettings {
 pub struct SettingsResponse {
     /// Base unit of backend
     pub unit: String,
+    /// Network the backend settles on, as named in NUT-04 (e.g. `bitcoin`, `regtest`).
+    /// `None` if the backend does not know it.
+    #[serde(default)]
+    pub network: Option<String>,
     /// BOLT11 settings (None if not supported)
     pub bolt11: Option<Bolt11Settings>,
     /// BOLT12 settings (None if not supported)

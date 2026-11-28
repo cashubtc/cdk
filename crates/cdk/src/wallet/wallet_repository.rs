@@ -1155,6 +1155,7 @@ mod tests {
                         method: PaymentMethod::Known(KnownMethod::Bolt11),
                         unit,
                         method_name: None,
+                        network: None,
                         min_amount: None,
                         max_amount: None,
                         options: None,

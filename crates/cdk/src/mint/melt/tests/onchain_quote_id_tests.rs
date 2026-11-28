@@ -82,6 +82,7 @@ impl MintPayment for OnchainQuoteMock {
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         Ok(SettingsResponse {
             unit: self.unit.to_string(),
+            network: None,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {

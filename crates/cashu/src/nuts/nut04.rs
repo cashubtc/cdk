@@ -89,6 +89,10 @@ pub struct MintMethodSettings {
     /// If null or omitted on the wire, wallets should derive it from `method`
     /// by replacing `_` and `-` with spaces and title-casing each word.
     pub method_name: Option<String>,
+    /// Network that payments for this method-unit pair settle on (e.g. `bitcoin`, `signet`).
+    ///
+    /// The value is open-ended. If null or omitted, the network is unspecified.
+    pub network: Option<String>,
     /// Min Amount
     pub min_amount: Option<Amount>,
     /// Max Amount
@@ -125,6 +129,9 @@ impl Serialize for MintMethodSettings {
         if self.method_name.is_some() {
             num_fields += 1;
         }
+        if self.network.is_some() {
+            num_fields += 1;
+        }
 
         let mut nested_description: Option<bool> = None;
         let mut onchain_confirmations: Option<u32> = None;
@@ -151,6 +158,10 @@ impl Serialize for MintMethodSettings {
 
         if let Some(method_name) = &self.method_name {
             state.serialize_field("method_name", method_name)?;
+        }
+
+        if let Some(network) = &self.network {
+            state.serialize_field("network", network)?;
         }
 
         if let Some(min_amount) = &self.min_amount {
@@ -190,6 +201,7 @@ const MINT_METHOD_SETTINGS_FIELDS: &[&str] = &[
     "method",
     "unit",
     "method_name",
+    "network",
     "min_amount",
     "max_amount",
     "description",
@@ -210,6 +222,7 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
         let mut method: Option<PaymentMethod> = None;
         let mut unit: Option<CurrencyUnit> = None;
         let mut method_name: Option<String> = None;
+        let mut network: Option<String> = None;
         let mut min_amount: Option<Amount> = None;
         let mut max_amount: Option<Amount> = None;
         let mut description: Option<bool> = None;
@@ -238,6 +251,9 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
                 }
                 "method_name" => {
                     method_name = map.next_value()?;
+                }
+                "network" => {
+                    network = map.next_value()?;
                 }
                 "min_amount" => {
                     min_amount = map.next_value()?;
@@ -303,6 +319,7 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
             method,
             unit,
             method_name,
+            network,
             min_amount,
             max_amount,
             options,
@@ -804,6 +821,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(1)),
             max_amount: Some(Amount::from(1000)),
             options: Some(MintMethodOptions::Bolt11 { description: true }),
@@ -813,6 +831,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(1)),
             max_amount: None,
             options: None,
@@ -822,6 +841,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: None,
             max_amount: Some(Amount::from(1000)),
             options: None,
@@ -831,6 +851,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: None,
             max_amount: None,
             options: Some(MintMethodOptions::Bolt11 { description: true }),
@@ -840,6 +861,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Onchain),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: None,
             max_amount: None,
             options: Some(MintMethodOptions::Onchain { confirmations: 3 }),
@@ -849,6 +871,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: Some("Lightning".to_string()),
+            network: None,
             min_amount: None,
             max_amount: None,
             options: None,
@@ -897,6 +920,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: None,
             max_amount: None,
             options: Some(MintMethodOptions::Bolt11 { description: false }),
@@ -982,6 +1006,27 @@ mod tests {
         let parsed: serde_json::Value = from_str(&serialized).unwrap();
 
         assert_eq!(parsed["method_name"], json!("Lightning"));
+    }
+
+    #[test]
+    fn test_mint_method_settings_network_round_trip() {
+        let json_str = r#"{"method": "bolt11", "unit": "sat", "network": "signet"}"#;
+
+        let settings: MintMethodSettings = from_str(json_str).unwrap();
+        assert_eq!(settings.network.as_deref(), Some("signet"));
+
+        let parsed: serde_json::Value = from_str(&to_string(&settings).unwrap()).unwrap();
+        assert_eq!(parsed["network"], json!("signet"));
+
+        // Null or omitted leaves the network unspecified and off the wire.
+        for json_str in [
+            r#"{"method": "bolt11", "unit": "sat", "network": null}"#,
+            r#"{"method": "bolt11", "unit": "sat"}"#,
+        ] {
+            let settings: MintMethodSettings = from_str(json_str).unwrap();
+            assert_eq!(settings.network, None);
+            assert!(!to_string(&settings).unwrap().contains("network"));
+        }
     }
 
     #[test]
@@ -1282,6 +1327,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Msat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(1)),
             max_amount: None,
             options: None,
@@ -1290,6 +1336,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt12),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(2)),
             max_amount: None,
             options: None,
@@ -1298,6 +1345,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(3)),
             max_amount: None,
             options: None,
@@ -1328,6 +1376,7 @@ mod tests {
                     method: PaymentMethod::Known(KnownMethod::Bolt11),
                     unit: CurrencyUnit::Msat,
                     method_name: None,
+                    network: None,
                     min_amount: Some(Amount::from(1)),
                     max_amount: None,
                     options: None,
@@ -1336,6 +1385,7 @@ mod tests {
                     method: PaymentMethod::Known(KnownMethod::Onchain),
                     unit: CurrencyUnit::Eur,
                     method_name: None,
+                    network: None,
                     min_amount: None,
                     max_amount: Some(Amount::from(100)),
                     options: Some(MintMethodOptions::Onchain { confirmations: 3 }),
@@ -1361,6 +1411,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Msat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(1)),
             max_amount: None,
             options: None,
@@ -1369,6 +1420,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt12),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(2)),
             max_amount: None,
             options: None,
@@ -1377,6 +1429,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
+            network: None,
             min_amount: Some(Amount::from(3)),
             max_amount: None,
             options: None,
