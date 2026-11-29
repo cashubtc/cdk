@@ -118,7 +118,7 @@ async fn v3_nutroot_send_recovers_after_restart() {
                     &token.to_string(),
                     ReceiveOptions {
                         p2pk_signing_keys: vec![receiver],
-                        v3_payment_request: Some(request),
+                        payment_request_lock: Some(request.into()),
                         ..Default::default()
                     }
                 )
@@ -178,7 +178,7 @@ async fn v3_nutroot_receive_recovers_after_restart() {
             .to_string();
         let options = ReceiveOptions {
             p2pk_signing_keys: vec![receiver_key],
-            v3_payment_request: Some(request),
+            payment_request_lock: Some(request.into()),
             ..Default::default()
         };
 
@@ -312,7 +312,7 @@ async fn v3_nostr_wait_receives_requested_payments() {
         let info = info.unwrap().with_receive_options(ReceiveOptions {
             p2pk_signing_keys: vec![receiver],
             preimages: vec![cdk::util::hex::encode(preimage)],
-            v3_payment_request: Some(paid_request.clone()),
+            payment_request_lock: Some(paid_request.clone().into()),
             ..Default::default()
         });
         assert_eq!(info.nutroot_option(), Some(&request));
@@ -572,7 +572,7 @@ async fn v3_nutroot_payment_request_flow() {
             &token_str,
             ReceiveOptions {
                 p2pk_signing_keys: vec![carol_key.clone()],
-                v3_payment_request: Some(wrong_request),
+                payment_request_lock: Some(wrong_request.into()),
                 ..Default::default()
             },
         )
@@ -582,6 +582,27 @@ async fn v3_nutroot_payment_request_flow() {
         .receive(&token_str, ReceiveOptions::default())
         .await
         .is_err());
+    // A request carrying only the legacy option cannot be paid from a v3
+    // keyset.
+    let legacy_only = cdk::nuts::nut18::Nut10SecretRequest::new(
+        cdk::nuts::nut10::Kind::P2PK,
+        carol_key.public_key().to_hex(),
+        None::<Vec<Vec<String>>>,
+    );
+    let result = carol
+        .receive(
+            &token_str,
+            ReceiveOptions {
+                p2pk_signing_keys: vec![carol_key.clone()],
+                payment_request_lock: Some(legacy_only.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(cdk::Error::PaymentRequestLockMismatch)),
+        "{result:?}"
+    );
 
     // Carol accepts it against her request and sweeps it with the key
     // derived from E (slot 0) and the tweak.
@@ -590,7 +611,7 @@ async fn v3_nutroot_payment_request_flow() {
             &token_str,
             ReceiveOptions {
                 p2pk_signing_keys: vec![carol_key],
-                v3_payment_request: Some(request),
+                payment_request_lock: Some(request.into()),
                 ..Default::default()
             },
         )
@@ -770,7 +791,7 @@ async fn v3_nums_payment_sweeps_threshold_and_hashlock_leaves() {
             .unwrap();
         let mut options = ReceiveOptions {
             p2pk_signing_keys: vec![receiver.clone()],
-            v3_payment_request: Some(request),
+            payment_request_lock: Some(request.into()),
             ..Default::default()
         };
         if blinded {

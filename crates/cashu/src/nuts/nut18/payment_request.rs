@@ -54,6 +54,57 @@ impl SupportedMethod {
     }
 }
 
+/// The locking options of a payment request
+///
+/// Each proof paying the request follows the option for its keyset: `nutroot`
+/// on a v3 keyset, `nut10` on a pre-v3 one. A request carrying only one
+/// option cannot be paid from the other's keysets; one carrying neither is
+/// unlocked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaymentRequestLock {
+    /// Locking condition for proofs on pre-v3 keysets
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nut10: Option<Nut10SecretRequest>,
+    /// Locking condition for proofs on v3 keysets
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nutroot: Option<super::NutrootOption>,
+}
+
+impl PaymentRequestLock {
+    /// Whether the request carries neither option and accepts bearer proofs
+    /// from any keyset
+    pub fn is_unlocked(&self) -> bool {
+        self.nut10.is_none() && self.nutroot.is_none()
+    }
+}
+
+impl From<super::NutrootOption> for PaymentRequestLock {
+    fn from(nutroot: super::NutrootOption) -> Self {
+        Self {
+            nut10: None,
+            nutroot: Some(nutroot),
+        }
+    }
+}
+
+impl From<Nut10SecretRequest> for PaymentRequestLock {
+    fn from(nut10: Nut10SecretRequest) -> Self {
+        Self {
+            nut10: Some(nut10),
+            nutroot: None,
+        }
+    }
+}
+
+impl From<&PaymentRequest> for PaymentRequestLock {
+    fn from(request: &PaymentRequest) -> Self {
+        Self {
+            nut10: request.nut10.clone(),
+            nutroot: request.nutroot.clone(),
+        }
+    }
+}
+
 /// NUT-18 payment request.
 ///
 /// A receiver creates this request to tell a payer how much to send, which

@@ -395,11 +395,14 @@ pub struct ReceiveOptions {
     /// attempts the swap immediately and credits it on success.
     #[serde(default)]
     pub v3_min_refund_horizon: Option<u64>,
-    /// The NUT-18 `nutroot` option these proofs pay, as JSON; when set,
-    /// v3 proofs must match it exactly. Script-only payments use the supplied
-    /// signing keys and preimages to sweep a satisfiable leaf.
+    /// The locking options of the NUT-18 request these proofs pay, as a
+    /// JSON object with the request's `nut10` and `nutroot` members. Each
+    /// proof must match the option for its keyset: v3 proofs the `nutroot`
+    /// option exactly, pre-v3 proofs the `nut10` spending conditions; a proof
+    /// whose keyset has no option is refused. Script-only payments use the
+    /// supplied signing keys and preimages to sweep a satisfiable leaf.
     #[serde(default)]
-    pub v3_payment_request: Option<String>,
+    pub payment_request_lock: Option<String>,
     /// Accept v3 proofs the wallet can spend only through a disclosed leaf,
     /// using the supplied signing keys and preimages (default off)
     #[serde(default)]
@@ -439,9 +442,9 @@ impl TryFrom<ReceiveOptions> for cdk::wallet::ReceiveOptions {
             preimages: opts.preimages,
             metadata: opts.metadata,
             v3_min_refund_horizon: opts.v3_min_refund_horizon,
-            v3_payment_request: crate::types::proof::parse_json_field(
-                opts.v3_payment_request,
-                "v3_payment_request",
+            payment_request_lock: crate::types::proof::parse_json_field(
+                opts.payment_request_lock,
+                "payment_request_lock",
             )?,
             v3_script_path: opts.v3_script_path,
         })
@@ -456,8 +459,8 @@ impl From<cdk::wallet::ReceiveOptions> for ReceiveOptions {
             preimages: opts.preimages,
             metadata: opts.metadata,
             v3_min_refund_horizon: opts.v3_min_refund_horizon,
-            v3_payment_request: crate::types::proof::to_json_field(
-                opts.v3_payment_request.as_ref(),
+            payment_request_lock: crate::types::proof::to_json_field(
+                opts.payment_request_lock.as_ref(),
             ),
             v3_script_path: opts.v3_script_path,
         }

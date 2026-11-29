@@ -192,7 +192,7 @@ async def test_nutroot_payment_request(repository):
             preimages=[],
             metadata={},
             v3_min_refund_horizon=None,
-            v3_payment_request=json.dumps({"k": SECOND_P2PK}),
+            payment_request_lock=json.dumps({"nutroot": {"k": SECOND_P2PK}}),
             v3_script_path=False,
         )
     )
