@@ -249,7 +249,7 @@ mod tests {
             preimages: vec!["preimage1".to_string(), "preimage2".to_string()],
             metadata,
             v3_min_refund_horizon: None,
-            v3_payment_request: None,
+            payment_request_lock: None,
             v3_script_path: false,
         };
 
@@ -272,7 +272,7 @@ mod tests {
             preimages: Vec::new(),
             metadata: Default::default(),
             v3_min_refund_horizon: None,
-            v3_payment_request: None,
+            payment_request_lock: None,
             v3_script_path: false,
         };
 

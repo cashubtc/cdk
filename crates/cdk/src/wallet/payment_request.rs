@@ -2109,16 +2109,24 @@ pub struct NostrWaitInfo {
 #[cfg(feature = "nostr")]
 impl NostrWaitInfo {
     /// Supply signing keys, preimages and receive policy for this request.
-    /// The original request's Nutroot option remains authoritative.
+    /// The original request's locking options remain authoritative.
     pub fn with_receive_options(mut self, mut options: ReceiveOptions) -> Self {
-        options.v3_payment_request = self.receive_options.v3_payment_request.clone();
+        options.payment_request_lock = self.receive_options.payment_request_lock.clone();
         self.receive_options = options;
         self
     }
 
+    /// Locking options retained from the original request.
+    pub fn payment_request_lock(&self) -> Option<&crate::nuts::nut18::PaymentRequestLock> {
+        self.receive_options.payment_request_lock.as_ref()
+    }
+
     /// Nutroot option retained from the original request.
     pub fn nutroot_option(&self) -> Option<&crate::nuts::nut18::NutrootOption> {
-        self.receive_options.v3_payment_request.as_ref()
+        self.receive_options
+            .payment_request_lock
+            .as_ref()
+            .and_then(|lock| lock.nutroot.as_ref())
     }
 }
 
@@ -2466,6 +2474,11 @@ impl WalletRepository {
         // Parse the explicitly configured mint policy. No list means any mint.
         let mints = parse_payment_request_mints(params.mints.as_deref())?;
 
+        let nut10 = self
+            .get_pr_spending_conditions(&params)?
+            .map(Nut10SecretRequest::try_from)
+            .transpose()?;
+
         // Transports
         let transport_type = params.transport.to_lowercase();
         let (transports, nostr_info): (Vec<Transport>, Option<NostrWaitInfo>) = match transport_type
@@ -2518,7 +2531,10 @@ impl WalletRepository {
                         mints: mints.clone(),
                         mint_preferred: params.mint_preferred,
                         receive_options: ReceiveOptions {
-                            v3_payment_request: params.nutroot.clone(),
+                            payment_request_lock: Some(crate::nuts::nut18::PaymentRequestLock {
+                                nut10: nut10.clone(),
+                                nutroot: params.nutroot.clone(),
+                            }),
                             ..Default::default()
                         },
                     }),
@@ -2546,11 +2562,6 @@ impl WalletRepository {
                 )))
             }
         };
-
-        let nut10 = self
-            .get_pr_spending_conditions(&params)?
-            .map(Nut10SecretRequest::try_from)
-            .transpose()?;
 
         let req = PaymentRequest {
             payment_id: params.payment_id,
