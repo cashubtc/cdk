@@ -256,8 +256,9 @@ impl Wallet {
 
     /// Receive
     ///
-    /// For a requested v3 payment, set `ReceiveOptions::v3_payment_request`
-    /// to check the exact nutroot tree. Script-only payments use the supplied
+    /// For a requested payment, set `ReceiveOptions::payment_request_lock`
+    /// to check each proof against the request's lock, including the exact
+    /// nutroot tree. Script-only payments use the supplied
     /// signing keys and hashlock preimages to sweep a satisfiable leaf.
     /// # Synopsis
     /// ```rust, no_run

@@ -14,7 +14,8 @@ pub mod transport;
 pub use error::Error;
 pub use nutroot::{NutrootOption, NutrootPayment};
 pub use payment_request::{
-    PaymentRequest, PaymentRequestBuilder, PaymentRequestPayload, SupportedMethod,
+    PaymentRequest, PaymentRequestBuilder, PaymentRequestLock, PaymentRequestPayload,
+    SupportedMethod,
 };
 pub use secret::Nut10SecretRequest;
 pub use transport::{Transport, TransportBuilder, TransportType};

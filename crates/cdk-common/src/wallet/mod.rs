@@ -545,10 +545,13 @@ pub struct ReceiveOptions {
     /// threshold and hashlock leaves are refused. By default the wallet
     /// attempts the swap immediately and credits it on success.
     pub v3_min_refund_horizon: Option<u64>,
-    /// The NUT-18 `nutroot` option these proofs pay. When set, every v3
-    /// proof must match it exactly (NUT-18 payee checks), and the requested
-    /// tree replaces the generic leaf policy.
-    pub v3_payment_request: Option<crate::nuts::nut18::NutrootOption>,
+    /// The locking options of the NUT-18 request these proofs pay. When it
+    /// carries an option, every proof must match the option for its keyset:
+    /// a v3 proof the `nutroot` option exactly (NUT-18 payee checks, with the
+    /// requested tree replacing the generic leaf policy), a pre-v3 proof the
+    /// spending conditions of the `nut10` option. A proof whose keyset has
+    /// no option in the request is refused.
+    pub payment_request_lock: Option<crate::nuts::nut18::PaymentRequestLock>,
     /// Accept v3 proofs the wallet can spend only through a disclosed leaf
     /// (eg a refund, hashlock or multisig party claiming a token), using
     /// `p2pk_signing_keys` and `preimages`. Off by default: whoever holds the
@@ -565,7 +568,7 @@ impl fmt::Debug for ReceiveOptions {
             .field("preimages", &"[redacted]")
             .field("metadata", &self.metadata)
             .field("v3_min_refund_horizon", &self.v3_min_refund_horizon)
-            .field("v3_payment_request", &self.v3_payment_request)
+            .field("payment_request_lock", &self.payment_request_lock)
             .field("v3_script_path", &self.v3_script_path)
             .finish()
     }
