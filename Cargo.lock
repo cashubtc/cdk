@@ -1520,6 +1520,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -7849,6 +7850,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.26.2",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
