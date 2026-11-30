@@ -187,8 +187,10 @@ impl ReqwestRequestBuilder {
     where
         T: Serialize + ?Sized,
     {
-        match serde_json::to_value(body) {
-            Ok(value) => self.map_inner(|inner| inner.json(&value)),
+        match serde_json::to_vec(body) {
+            Ok(bytes) => {
+                self.map_inner(|inner| inner.header("Content-Type", "application/json").body(bytes))
+            }
             Err(e) => Self {
                 inner: self.inner,
                 error: Some(HttpError::Serialization(e.to_string())),
@@ -235,7 +237,11 @@ impl ReqwestRequestBuilder {
         {
             return Err(HttpError::ResponseTooLarge { limit });
         }
-        let mut body = Vec::new();
+        let initial_cap = response
+            .content_length()
+            .map(|len| (len as usize).min(limit))
+            .unwrap_or(0);
+        let mut body = Vec::with_capacity(initial_cap);
         while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
             if chunk.len() > limit - body.len() {
                 return Err(HttpError::ResponseTooLarge { limit });
