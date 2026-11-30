@@ -36,7 +36,8 @@ pub struct MintPubSubSpec {
 impl MintPubSubSpec {
     /// Call Mint::check_mint_quote_payments to update quotes by pinging the payment backend.
     ///
-    /// A quote whose check fails is returned as stored.
+    /// A quote whose check fails is read again from the database and returned as
+    /// stored then, or left out if that read fails.
     async fn get_mint_quotes(
         &self,
         quote_ids: &[QuoteId],
@@ -54,8 +55,11 @@ impl MintPubSubSpec {
             .into_iter()
             .flatten()
         {
-            // A failed backend check leaves the quote as stored, so send that
-            // state rather than failing the backfill for every other filter.
+            // A failed backend check should not fail the backfill for every other
+            // filter. The quote read above may be stale by now: a live update can
+            // have reached the subscriber while the check was pending, and it is
+            // only published after its commit. Read the quote again so we never
+            // send an older state than that, and skip it if the read fails.
             if let Err(err) = Mint::check_mint_quote_payments(
                 self.db.clone(),
                 self.payment_processors.clone(),
@@ -69,6 +73,19 @@ impl MintPubSubSpec {
                     error = %err,
                     "Could not check mint quote payment for subscription, sending stored state",
                 );
+
+                quote = match self.db.get_mint_quote(&quote.id).await {
+                    Ok(Some(stored)) => stored,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        tracing::warn!(
+                            quote_id = %quote.id,
+                            error = %err,
+                            "Could not reload mint quote for subscription, skipping it",
+                        );
+                        continue;
+                    }
+                };
             }
 
             quotes.insert(quote.id.clone(), quote);
