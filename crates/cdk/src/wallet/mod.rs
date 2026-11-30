@@ -648,15 +648,15 @@ impl Wallet {
         amounts_needed_refill.sort();
 
         let mut values = Vec::new();
+        let mut values_sum = Amount::ZERO;
 
         for amount in amounts_needed_refill {
-            let values_sum = Amount::try_sum(values.clone().into_iter())?;
-            if values_sum
+            let next_sum = values_sum
                 .checked_add(amount)
-                .ok_or(Error::AmountOverflow)?
-                <= change_amount
-            {
+                .ok_or(Error::AmountOverflow)?;
+            if next_sum <= change_amount {
                 values.push(amount);
+                values_sum = next_sum;
             }
         }
 
