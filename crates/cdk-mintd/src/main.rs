@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cdk_mintd::cli::{CLIArgs, Commands, ConfigCommands};
+use cdk_mintd::cli::{AccountingCommands, CLIArgs, Commands, ConfigCommands};
 use cdk_mintd::{get_work_directory, BdkWalletPolicy, MintInitializationMode};
 use clap::Parser;
 use tokio::runtime::Runtime;
@@ -151,6 +151,21 @@ fn main() -> Result<()> {
                         .await?;
                     export_document(&file.file, &document, file.force)?;
                     println!("Configuration exported to {}.", file.file.display());
+                    Ok(())
+                }
+            },
+            Some(Commands::Accounting(accounting)) => match accounting.command {
+                AccountingCommands::Flush(flush) => {
+                    let work_dir = work_dir
+                        .as_deref()
+                        .expect("database commands have a work directory");
+                    let flushed = cdk_mintd::flush_keyset_accounting(
+                        work_dir,
+                        flush.batch_size,
+                        password,
+                    )
+                    .await?;
+                    println!("Flushed {flushed} keyset accounting event(s).");
                     Ok(())
                 }
             },

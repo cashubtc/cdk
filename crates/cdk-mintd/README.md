@@ -813,7 +813,10 @@ Stop all mint workers before upgrading. Existing totals are preserved.
 
 Before downgrading, stop request processing and all accounting workers on every
 instance. Wait for in-flight requests, accounting transactions, and connection
-cleanup to finish. Drain accounting with `flush_keyset_accounting`, then verify
+cleanup to finish. Drain accounting with `cdk-mintd accounting flush` (pass
+`--work-dir`, `--password`, or database environment variables as for other
+database commands, and optionally `--batch-size`), or call
+`MintDatabase::flush_keyset_accounting` directly, then verify
 `SELECT COUNT(*) FROM keyset_accounting` returns zero in the mint database.
 A flush returning zero can have skipped locked events and does not establish
 that the journal is empty. Older versions cannot read remaining journal events.

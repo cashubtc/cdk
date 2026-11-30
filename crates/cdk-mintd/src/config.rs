@@ -168,6 +168,14 @@ impl std::fmt::Debug for Info {
                 "keyset_refresh_interval_ms",
                 &self.keyset_refresh_interval_ms,
             )
+            .field(
+                "keyset_accounting_interval_ms",
+                &self.keyset_accounting_interval_ms,
+            )
+            .field(
+                "keyset_accounting_batch_size",
+                &self.keyset_accounting_batch_size,
+            )
             .field("http_cache", &self.http_cache)
             .field("logging", &self.logging)
             .field("enable_info_page", &self.enable_info_page)
@@ -2888,5 +2896,23 @@ max_melt = 500000
 
         // Cleanup test file
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn info_debug_includes_keyset_accounting_fields() {
+        let info = Info {
+            keyset_accounting_interval_ms: 250,
+            keyset_accounting_batch_size: 500,
+            ..Default::default()
+        };
+        let rendered = format!("{info:?}");
+        assert!(
+            rendered.contains("keyset_accounting_interval_ms: 250"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("keyset_accounting_batch_size: 500"),
+            "{rendered}"
+        );
     }
 }
