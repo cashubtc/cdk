@@ -332,7 +332,8 @@ impl Mint {
             &output_verification.amount,
             inputs,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     pub(super) async fn verify_amounts_balanced(
@@ -340,7 +341,7 @@ impl Mint {
         input_amount: &Amount<CurrencyUnit>,
         output_amount: &Amount<CurrencyUnit>,
         inputs: &Proofs,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::fees::ProofsFeeBreakdown, Error> {
         let fee_breakdown = self.get_proofs_fee(inputs).await?;
 
         // Units are now embedded in the typed amounts - check they match
@@ -365,6 +366,6 @@ impl Mint {
             ));
         }
 
-        Ok(())
+        Ok(fee_breakdown)
     }
 }

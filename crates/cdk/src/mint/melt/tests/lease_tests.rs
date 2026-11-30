@@ -5,12 +5,13 @@ use cdk_common::nut00::KnownMethod;
 use cdk_common::payment::PaymentIdentifier;
 use cdk_common::{
     Amount, CurrencyUnit, MeltQuoteBolt11Request, MeltQuoteRequest, MeltQuoteState, MeltRequest,
-    PaymentMethod,
+    PaymentMethod, ProofsMethods,
 };
 use cdk_fake_wallet::create_fake_invoice;
 
 use super::*;
 use crate::mint::melt::melt_saga::{MeltSaga, PaymentOutcome};
+use crate::mint::melt::shared::rollback_melt_quote;
 use crate::test_helpers::mint::{
     create_test_blinded_messages, create_test_mint, mint_test_proofs, set_fail_for, should_fail_for,
 };
@@ -429,6 +430,11 @@ async fn committed_completion_preserves_executor_result() {
     assert!(*lease.committed.lock().await);
     assert!(!lease.lost.is_cancelled());
     lease.release().await;
+    assert!(lease.released);
+    let current = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(current.state, MeltQuoteState::Paid);
+    assert!(!current.is_locked());
+    assert_eq!(current.melt_lock_expires_at, 0);
 }
 
 #[tokio::test]
@@ -464,7 +470,6 @@ async fn another_owner_completing_recovery_stops_executor() {
             let mut recovered = tx.get_melt_quote(&quote.id).await?.unwrap();
             tx.update_melt_quote_state(&mut recovered, MeltQuoteState::Paid, None)
                 .await?;
-            tx.unlock_melt_quote(&quote.id, "recovery-owner").await?;
             commit_melt_completion(tx, &quote.id, "recovery-owner").await?;
             std::future::pending::<Result<(), Error>>().await
         })
@@ -503,4 +508,77 @@ async fn release_failure_can_be_retried_without_replacing_work_error() {
         .unwrap()
         .unwrap()
         .is_locked());
+}
+
+#[tokio::test]
+async fn committed_rollback_unlocks_quote_after_release() {
+    for pre_rollback_state in [MeltQuoteState::Pending, MeltQuoteState::Unpaid] {
+        let mint = create_test_mint().await.unwrap();
+        let db = mint.localstore();
+        let operations = crate::mint::tasks::Operations::new();
+        let response = mint
+            .get_melt_quote(MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+                request: create_fake_invoice(100_000, String::new()),
+                unit: CurrencyUnit::Sat,
+                options: None,
+            }))
+            .await
+            .unwrap();
+        let proofs = mint_test_proofs(&mint, Amount::from(1_000)).await.unwrap();
+        let input_ys = proofs.ys().unwrap();
+        let request = MeltRequest::new(response.quote().unwrap().clone(), proofs, None);
+        let verification = mint.verify_inputs(request.inputs()).await.unwrap();
+        let setup = MeltSaga::new(Arc::clone(&mint), db.clone(), mint.pubsub_manager())
+            .setup_melt(
+                &request,
+                verification,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+            )
+            .await
+            .unwrap();
+        let quote = setup.lease_quote().clone();
+        let operation_id = uuid::Uuid::parse_str(&quote.melt_lock).unwrap();
+        drop(setup);
+
+        if pre_rollback_state != MeltQuoteState::Pending {
+            let mut tx = db.begin_transaction().await.unwrap();
+            let mut stored = tx.get_melt_quote(&quote.id).await.unwrap().unwrap();
+            tx.update_melt_quote_state(&mut stored, pre_rollback_state, None)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let mut lease = MeltLease::owned(db.clone(), &quote, operations);
+        lease
+            .run(rollback_melt_quote(
+                &db,
+                &mint.pubsub_manager(),
+                &quote.id,
+                &input_ys,
+                &[],
+                &operation_id,
+            ))
+            .await
+            .unwrap();
+
+        assert!(*lease.committed.lock().await);
+        lease.release().await;
+        assert!(lease.released);
+
+        let current = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+        let expected_state = match pre_rollback_state {
+            MeltQuoteState::Pending => MeltQuoteState::Unpaid,
+            state => state,
+        };
+        assert_eq!(current.state, expected_state);
+        assert!(!current.is_locked());
+        assert_eq!(current.melt_lock_expires_at, 0);
+        assert!(db
+            .get_proofs_states(&input_ys)
+            .await
+            .unwrap()
+            .iter()
+            .all(Option::is_none));
+    }
 }
