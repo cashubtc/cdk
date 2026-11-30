@@ -57,6 +57,18 @@ fn bench_dhke(c: &mut Criterion) {
         })
     });
 
+    // `alice_sec` acts as the mint key; `bob_sec` is the blinding factor that
+    // was passed to `blind_message` above.
+    let signed_message = dhke::sign_message(&alice_sec, &blinded_message).unwrap();
+    let unblinded_message =
+        dhke::unblind_message(&signed_message, &bob_sec, &alice_sec.public_key()).unwrap();
+
+    c.bench_function("verify_message", |b| {
+        b.iter(|| {
+            dhke::verify_message(&alice_sec, unblinded_message, "test_message".as_bytes()).unwrap();
+        })
+    });
+
     // *************************************************************
     // * RUN END TO END BDHKE                                 *
     // *************************************************************
