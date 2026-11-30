@@ -249,8 +249,9 @@ impl MeltSaga<Initial> {
             Some(payment_method.clone()), // payment_method
         );
 
-        // Add proofs to the database
-        if let Err(err) = tx
+        // Add proofs to the database (returns Acquired<ProofsWithState> directly,
+        // avoiding a redundant `tx.get_proofs(&input_ys)` query)
+        let mut proofs = match tx
             .add_proofs(
                 melt_request.inputs().clone(),
                 Some(melt_request.quote_id().to_owned()),
@@ -258,15 +259,18 @@ impl MeltSaga<Initial> {
             )
             .await
         {
-            tx.rollback().await?;
-            return Err(match err {
-                cdk_common::database::Error::Duplicate => Error::TokenPending,
-                cdk_common::database::Error::AttemptUpdateSpentProof => Error::TokenAlreadySpent,
-                err => Error::Database(err),
-            });
-        }
-
-        let mut proofs = tx.get_proofs(&input_ys).await?;
+            Ok(proofs) => proofs,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(match err {
+                    cdk_common::database::Error::Duplicate => Error::TokenPending,
+                    cdk_common::database::Error::AttemptUpdateSpentProof => {
+                        Error::TokenAlreadySpent
+                    }
+                    err => Error::Database(err),
+                });
+            }
+        };
 
         if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Pending).await {
             tx.rollback().await?;
@@ -341,8 +345,7 @@ impl MeltSaga<Initial> {
             }
         };
 
-        let inputs_fee_breakdown = self.mint.get_proofs_fee(melt_request.inputs()).await?;
-        let inputs_fee = inputs_fee_breakdown.total.with_unit(quote.unit.clone());
+        let inputs_fee = fee_breakdown.total.with_unit(quote.unit.clone());
         let fee_reserve = quote.fee_reserve();
 
         let required_total = quote
@@ -687,13 +690,15 @@ impl MeltSaga<SetupComplete> {
         self,
         settlement: SettlementDecision,
     ) -> Result<PaymentOutcome, Error> {
-        let payment_result = match settlement {
-            SettlementDecision::Internal { amount } => self.handle_internal_payment(amount),
+        let (payment_result, finalization_persisted) = match settlement {
+            SettlementDecision::Internal { amount } => {
+                (self.handle_internal_payment(amount), false)
+            }
             SettlementDecision::RequiresExternalPayment => {
                 let response = self.attempt_external_payment().await?;
 
                 match response.status {
-                    MeltQuoteState::Paid => response,
+                    MeltQuoteState::Paid => (response, true),
                     MeltQuoteState::Unpaid | MeltQuoteState::Failed => {
                         tracing::warn!(
                             quote_id = %self.state_data.quote.id,
@@ -733,6 +738,7 @@ impl MeltSaga<SetupComplete> {
             state_data: PaymentConfirmed {
                 quote: self.state_data.quote,
                 payment_result,
+                finalization_persisted,
             },
         })))
     }
@@ -1199,21 +1205,21 @@ impl MeltSaga<PaymentConfirmed> {
             "finalizing paid melt; marking proofs spent and issuing change",
         );
 
-        let total_spent: Amount<CurrencyUnit> = self.state_data.payment_result.total_spent;
+        let original_total_spent: Amount<CurrencyUnit> = self.state_data.payment_result.total_spent;
         let total_spent =
-            shared::total_spent_for_quote_unit(&total_spent, &self.state_data.quote.unit).map_err(
-                |e| {
+            shared::total_spent_for_quote_unit(&original_total_spent, &self.state_data.quote.unit)
+                .map_err(|e| {
                     tracing::error!("Failed to convert total_spent to quote unit: {:?}", e);
                     Error::UnitMismatch
-                },
-            )?;
+                })?;
 
         let payment_proof = self.state_data.payment_result.payment_proof.clone();
         let payment_lookup_id = &self.state_data.payment_result.payment_lookup_id;
 
         // Persist Finalizing state so crash recovery knows TX1 may have completed.
-        // This must happen before finalize_melt_quote which will commit TX1 internally.
-        {
+        // External payments already persisted this exact handoff in `persist_paid_payment`
+        // (skip duplicate TX unless internal settlement or unit conversion changed `total_spent`).
+        if !self.state_data.finalization_persisted || total_spent != original_total_spent {
             let mut tx = self.db.begin_transaction().await?;
             let current = tx
                 .get_melt_quote(&self.state_data.quote.id)
@@ -1236,15 +1242,15 @@ impl MeltSaga<PaymentConfirmed> {
             )
             .await?;
             tx.commit().await?;
-        }
 
-        tracing::debug!(
-            quote_id = %self.state_data.quote.id,
-            saga_id = %self.operation_id,
-            payment_lookup_id = %payment_lookup_id,
-            saga_state = %MeltSagaState::Finalizing,
-            "melt finalization handoff persisted",
-        );
+            tracing::debug!(
+                quote_id = %self.state_data.quote.id,
+                saga_id = %self.operation_id,
+                payment_lookup_id = %payment_lookup_id,
+                saga_state = %MeltSagaState::Finalizing,
+                "melt finalization handoff persisted",
+            );
+        }
 
         // Delegate to the single shared finalization path which handles:
         // - Core finalization (mark proofs spent, update quote to Paid)
