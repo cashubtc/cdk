@@ -46,7 +46,7 @@ async def test_send_and_receive_round_trip(live_wallet, settlement_delay):
             use_p2bk=False,
             max_proofs=None,
             metadata={},
-            p2pk_signing_keys=[],
+            signing_keys=[],
             p2pk_locked_proof_send_mode=cdk.P2pkLockedProofSendMode.SWAP,
         ),
     )
@@ -59,7 +59,7 @@ async def test_send_and_receive_round_trip(live_wallet, settlement_delay):
         cdk.Token.decode(encoded),
         cdk.ReceiveOptions(
             amount_split_target=cdk.SplitTarget.NONE(),
-            p2pk_signing_keys=[],
+            signing_keys=[],
             preimages=[],
             metadata={},
         ),

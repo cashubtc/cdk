@@ -188,7 +188,7 @@ async def test_nutroot_payment_request(repository):
     wait = result.nostr_wait_info.with_receive_options(
         cdk.ReceiveOptions(
             amount_split_target=cdk.SplitTarget.NONE(),
-            p2pk_signing_keys=[],
+            signing_keys=[],
             preimages=[],
             metadata={},
             v3_min_refund_horizon=None,

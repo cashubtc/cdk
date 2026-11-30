@@ -234,7 +234,7 @@ pub fn proof_verify_dleq(
 /// already-derived signing key.
 ///
 /// To receive P2BK proofs without deriving anything yourself, put the base
-/// key(s) in `ReceiveOptions.p2pk_signing_keys` and receive through the wallet,
+/// key(s) in `ReceiveOptions.signing_keys` and receive through the wallet,
 /// which derives the signing key per proof and signs for you.
 #[uniffi::export]
 pub fn proof_sign_p2pk(proof: Proof, secret_key_hex: String) -> Result<Proof, FfiError> {

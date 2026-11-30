@@ -90,7 +90,7 @@ async fn main() -> Result<(), Error> {
         .receive(
             &token.to_string(),
             ReceiveOptions {
-                p2pk_signing_keys: vec![secret],
+                signing_keys: vec![secret],
                 ..Default::default()
             },
         )

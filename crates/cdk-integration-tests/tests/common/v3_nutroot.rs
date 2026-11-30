@@ -117,7 +117,7 @@ async fn v3_nutroot_send_recovers_after_restart() {
                 .receive(
                     &token.to_string(),
                     ReceiveOptions {
-                        p2pk_signing_keys: vec![receiver],
+                        signing_keys: vec![receiver],
                         payment_request_lock: Some(request.into()),
                         ..Default::default()
                     }
@@ -177,7 +177,7 @@ async fn v3_nutroot_receive_recovers_after_restart() {
             .unwrap()
             .to_string();
         let options = ReceiveOptions {
-            p2pk_signing_keys: vec![receiver_key],
+            signing_keys: vec![receiver_key],
             payment_request_lock: Some(request.into()),
             ..Default::default()
         };
@@ -310,7 +310,7 @@ async fn v3_nostr_wait_receives_requested_payments() {
             .await
             .unwrap();
         let info = info.unwrap().with_receive_options(ReceiveOptions {
-            p2pk_signing_keys: vec![receiver],
+            signing_keys: vec![receiver],
             preimages: vec![cdk::util::hex::encode(preimage)],
             payment_request_lock: Some(paid_request.clone().into()),
             ..Default::default()
@@ -571,7 +571,7 @@ async fn v3_nutroot_payment_request_flow() {
         .receive(
             &token_str,
             ReceiveOptions {
-                p2pk_signing_keys: vec![carol_key.clone()],
+                signing_keys: vec![carol_key.clone()],
                 payment_request_lock: Some(wrong_request.into()),
                 ..Default::default()
             },
@@ -593,7 +593,7 @@ async fn v3_nutroot_payment_request_flow() {
         .receive(
             &token_str,
             ReceiveOptions {
-                p2pk_signing_keys: vec![carol_key.clone()],
+                signing_keys: vec![carol_key.clone()],
                 payment_request_lock: Some(legacy_only.into()),
                 ..Default::default()
             },
@@ -610,7 +610,7 @@ async fn v3_nutroot_payment_request_flow() {
         .receive(
             &token_str,
             ReceiveOptions {
-                p2pk_signing_keys: vec![carol_key],
+                signing_keys: vec![carol_key],
                 payment_request_lock: Some(request.into()),
                 ..Default::default()
             },
@@ -661,7 +661,7 @@ async fn v3_key_path_sweep_with_competing_threshold_leaf() {
         .receive(
             &token,
             ReceiveOptions {
-                p2pk_signing_keys: vec![payee_key],
+                signing_keys: vec![payee_key],
                 ..Default::default()
             },
         )
@@ -674,7 +674,7 @@ async fn v3_key_path_sweep_with_competing_threshold_leaf() {
         .receive(
             &token,
             ReceiveOptions {
-                p2pk_signing_keys: vec![leaf_key],
+                signing_keys: vec![leaf_key],
                 v3_script_path: true,
                 ..Default::default()
             },
@@ -730,7 +730,7 @@ async fn v3_leaf_party_claims_a_token_by_script_path() {
 
     // Refused unless the caller accepts a script-path receive.
     let mut options = ReceiveOptions {
-        p2pk_signing_keys: vec![refund_key],
+        signing_keys: vec![refund_key],
         ..Default::default()
     };
     assert!(bob.receive(&token, options.clone()).await.is_err());
@@ -790,7 +790,7 @@ async fn v3_nums_payment_sweeps_threshold_and_hashlock_leaves() {
             .await
             .unwrap();
         let mut options = ReceiveOptions {
-            p2pk_signing_keys: vec![receiver.clone()],
+            signing_keys: vec![receiver.clone()],
             payment_request_lock: Some(request.into()),
             ..Default::default()
         };
@@ -1008,7 +1008,7 @@ async fn v3_melt_token_signs_from_spend_info() {
             &quote.id,
             &keyed,
             MeltPrepareOptions {
-                p2pk_signing_keys: vec![carol_key],
+                signing_keys: vec![carol_key],
                 ..Default::default()
             },
         )

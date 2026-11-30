@@ -1119,7 +1119,7 @@ impl Wallet {
     /// Prepare a melt operation with specific proofs and additional options.
     ///
     /// P2PK/HTLC-locked proofs are signed before being reserved, using
-    /// `options.p2pk_signing_keys` plus any signing keys known to the wallet,
+    /// `options.signing_keys` plus any signing keys known to the wallet,
     /// mirroring how [`receive_proofs`](Wallet::receive_proofs) resolves keys.
     /// HTLC preimages from `options.preimages` are attached to matching
     /// proofs. SIG_ALL-locked proofs are rejected: their witness must commit
