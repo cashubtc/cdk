@@ -18,6 +18,14 @@ pub struct Config {
     /// Set once the in-memory database has been opened. It lives only inside its
     /// single connection, so a second open means that connection was discarded.
     in_memory_opened: AtomicBool,
+    /// Shared per-pool async FIFO lock for SQLite write transactions (`BEGIN IMMEDIATE`).
+    /// Eliminates thundering-herd `SQLITE_BUSY` retries and exponential busy_timeout backoff
+    /// across pooled connections while keeping WAL read queries 100% concurrent.
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Single-slot spin budget shared across the pool so at most one idle worker
+    /// spins briefly after finishing work (eliminating COMMIT->BEGIN futex latency
+    /// without starving Tokio workers during concurrent WAL reads).
+    idle_spin_claimed: Arc<AtomicBool>,
 }
 
 impl Clone for Config {
@@ -27,6 +35,8 @@ impl Clone for Config {
             password: self.password.clone(),
             // A cloned config describes a new pool with its own database.
             in_memory_opened: AtomicBool::new(false),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            idle_spin_claimed: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -119,18 +129,22 @@ impl DatabasePool for SqliteConnectionManager {
             pragma journal_mode = WAL;
             pragma synchronous = FULL;
             pragma temp_store = memory;
-            pragma mmap_size = 5242880;
-            pragma cache = shared;
+            pragma mmap_size = 67108864;
             "#,
         )?;
 
-        conn.busy_timeout(Duration::from_secs(10))?;
+        conn.set_prepared_statement_cache_capacity(256);
 
         if in_memory {
             config.in_memory_opened.store(true, Ordering::SeqCst);
         }
 
-        Ok(async_sqlite::AsyncSqlite::new(conn, stale))
+        Ok(async_sqlite::AsyncSqlite::new_with_shared(
+            conn,
+            stale,
+            Arc::clone(&config.write_lock),
+            Arc::clone(&config.idle_spin_claimed),
+        ))
     }
 }
 
@@ -159,12 +173,16 @@ impl From<&str> for Config {
                 path: None,
                 password: None,
                 in_memory_opened: Default::default(),
+                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                idle_spin_claimed: Arc::new(AtomicBool::new(false)),
             }
         } else {
             Config {
                 path: Some(path.to_owned()),
                 password: None,
                 in_memory_opened: Default::default(),
+                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                idle_spin_claimed: Arc::new(AtomicBool::new(false)),
             }
         }
     }
