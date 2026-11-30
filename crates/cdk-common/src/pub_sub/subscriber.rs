@@ -155,6 +155,14 @@ where
             }
         }
 
-        let _ = self.inner.try_send((self.subscription.to_owned(), event));
+        if self
+            .inner
+            .try_send((self.subscription.to_owned(), event))
+            .is_err()
+        {
+            // The event did not reach the subscriber, so it is not the latest
+            // one it has. Forgetting it lets the same event through later.
+            *latest = None;
+        }
     }
 }

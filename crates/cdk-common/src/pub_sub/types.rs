@@ -2,7 +2,9 @@
 //!
 //! The Pubsub Event defines the Topic struct and how an event can be converted to Topics.
 
+use std::future::Future;
 use std::hash::Hash;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -65,6 +67,25 @@ pub trait Spec: Send + Sync {
         reply_to: Subscriber<Self>,
     ) where
         Self: Sized;
+
+    /// Builds the back-fill of a new subscription
+    ///
+    /// Called in place when the subscription is created, while the returned
+    /// future runs later in a task of its own. An implementation that has to
+    /// decide something at the time of the subscription, rather than whenever
+    /// that task first runs, does so here. By default this is
+    /// [`fetch_events`](Self::fetch_events).
+    fn backfill(
+        self: &Arc<Self>,
+        topics: Vec<<Self::Event as Event>::Topic>,
+        reply_to: Subscriber<Self>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    where
+        Self: Sized + 'static,
+    {
+        let spec = Arc::clone(self);
+        Box::pin(async move { spec.fetch_events(topics, reply_to).await })
+    }
 }
 
 /// Event trait

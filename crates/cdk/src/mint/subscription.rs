@@ -1,7 +1,9 @@
 //! Specific Subscription for the cdk crate
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use cdk_common::common::PaymentProcessorKey;
@@ -31,6 +33,7 @@ pub struct MintPubSubSpec {
     signatory: Arc<dyn Signatory + Send + Sync>,
     // The manager owns this spec; a strong reference back would retain both forever.
     pubsub_manager: Weak<PubSubManager>,
+    connections: super::tasks::Operations,
 }
 
 impl MintPubSubSpec {
@@ -242,6 +245,7 @@ impl Spec for MintPubSubSpec {
             payment_processors: context.1,
             signatory: context.2,
             pubsub_manager: Weak::new(),
+            connections: super::tasks::Operations::new(),
         })
     }
 
@@ -254,6 +258,36 @@ impl Spec for MintPubSubSpec {
         {
             let _ = reply_to.send(event);
         }
+    }
+
+    /// Ties the backfill to the lifecycle the subscription was made in
+    ///
+    /// A stopped mint has closed its connections, and its caller may have
+    /// closed the database. The backfill is counted from here on, before its
+    /// task first runs, so a stop waits for it and a later start cannot
+    /// overtake it. It ends when the mint closes its connections, and a
+    /// subscription made on a stopped mint gets none.
+    fn backfill(
+        self: &Arc<Self>,
+        topics: Vec<Self::Topic>,
+        reply_to: Subscriber<Self>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let permit = match self.connections.admit() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::debug!("Mint is stopped, skipping subscription backfill");
+                return Box::pin(async {});
+            }
+        };
+        let spec = Arc::clone(self);
+        Box::pin(async move {
+            let closing = permit.closing();
+            tokio::select! {
+                biased;
+                _ = closing.cancelled() => {}
+                _ = spec.fetch_events(topics, reply_to) => {}
+            }
+        })
     }
 }
 
@@ -270,14 +304,41 @@ impl PubSubManager {
             Arc<dyn Signatory + Send + Sync>,
         ),
     ) -> Arc<Self> {
+        Self::with_connections(context, super::tasks::Operations::new())
+    }
+
+    /// Create a new instance whose initial subscription backfills are tracked
+    /// by `connections`.
+    pub(super) fn with_connections(
+        context: (
+            DynMintDatabase,
+            Arc<HashMap<PaymentProcessorKey, DynMintPayment>>,
+            Arc<dyn Signatory + Send + Sync>,
+        ),
+        connections: super::tasks::Operations,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|manager| {
             Self(Pubsub::new(Arc::new(MintPubSubSpec {
                 db: context.0,
                 payment_processors: context.1,
                 signatory: context.2,
                 pubsub_manager: manager.clone(),
+                connections,
             })))
         })
+    }
+
+    /// Deliver an event to its subscribers before returning
+    ///
+    /// Takes the place of [`Pubsub::publish`], which delivers from a task of
+    /// its own. An operation that has ended has then handed its events to the
+    /// subscribers, so a stop that closes the client connections after the
+    /// operations have drained does not overtake them.
+    pub fn publish<E>(&self, event: E)
+    where
+        E: Into<MintEvent<QuoteId>>,
+    {
+        let _ = self.0.publish_now(event);
     }
 
     /// Helper function to emit a ProofState status
@@ -1028,5 +1089,146 @@ mod tests {
         drop(manager);
         assert!(manager_weak.upgrade().is_none());
         assert!(db_weak.upgrade().is_none());
+    }
+
+    /// The check a backfill has claimed is the only one made for the quote
+    /// until the claim expires, so it has to finish for whoever else is
+    /// watching the quote, including the same wallet reconnecting.
+    #[tokio::test]
+    async fn dropped_subscription_backfill_still_notifies_a_resubscriber() {
+        timeout(Duration::from_secs(5), async {
+            let connections = crate::mint::tasks::Operations::new();
+            let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+            let first = manager.subscribe(params.clone()).expect("subscribe");
+            backend.entered.notified().await;
+            assert_eq!(connections.active(), 1);
+            drop(first);
+
+            let mut second = manager
+                .subscribe(Params {
+                    id: Arc::new(SubId::from("reconnected")),
+                    ..params
+                })
+                .expect("resubscribe");
+            match second.recv().await.expect("unpaid backfill").inner() {
+                NotificationPayload::MintQuoteBolt11Response(r) => {
+                    assert_eq!(r.state, MintQuoteState::Unpaid)
+                }
+                payload => panic!("unexpected payload: {payload:?}"),
+            }
+            assert_eq!(backend.checks.load(Ordering::Relaxed), 1);
+
+            backend.release.notify_one();
+            match second.recv().await.expect("paid notification").inner() {
+                NotificationPayload::MintQuoteBolt11Response(r) => {
+                    assert_eq!(r.state, MintQuoteState::Paid)
+                }
+                payload => panic!("unexpected payload: {payload:?}"),
+            }
+            connections.wait_idle().await;
+            assert_eq!(backend.checks.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .expect("the resubscriber must observe the payment");
+    }
+
+    /// Builds a manager over one unpaid quote whose backfill parks in the
+    /// payment backend.
+    async fn parked_backfill_manager(
+        connections: crate::mint::tasks::Operations,
+    ) -> (Arc<PubSubManager>, Arc<BlockingPaymentBackend>, Params) {
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let quote = bolt11_quote(QuoteId::new(), 21);
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(quote.clone())
+            .await
+            .expect("unpaid quote");
+        tx.commit().await.expect("commit");
+
+        let backend = Arc::new(BlockingPaymentBackend::default());
+        let processors = HashMap::from([(
+            PaymentProcessorKey::new(
+                CurrencyUnit::Sat,
+                cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11),
+            ),
+            backend.clone() as DynMintPayment,
+        )]);
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(processors), Arc::new(signatory)),
+            connections,
+        );
+        let params = Params {
+            kind: cdk_common::nut17::Kind::Bolt11MintQuote,
+            filters: vec![quote.id.to_string()],
+            id: Arc::new(SubId::from("backfill")),
+        };
+        (manager, backend, params)
+    }
+
+    #[tokio::test]
+    async fn closing_connections_ends_a_running_backfill() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        let _subscription = manager.subscribe(params).expect("subscribe");
+        backend.entered.notified().await;
+        assert_eq!(connections.active(), 1);
+
+        // The subscription is still held, as an SDK caller would hold it
+        // across a stop.
+        connections.close();
+        timeout(Duration::from_secs(1), connections.wait_idle())
+            .await
+            .expect("a backfill must end when the connections close");
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_start_once_connections_are_closed() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        // Subscribed while the mint runs, but the stop gets in before the
+        // backfill task has been polled.
+        let _before = manager.subscribe(params.clone()).expect("subscribe");
+        connections.close();
+        // Subscribed on the stopped mint.
+        let _after = manager
+            .subscribe(Params {
+                id: Arc::new(SubId::from("after-stop")),
+                ..params
+            })
+            .expect("subscribe");
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections.active(), 0);
+        assert_eq!(backend.checks.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_start_in_the_next_lifecycle() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        // The subscription is held across a stop and a start, and its
+        // backfill task has not run before the stop.
+        let _subscription = manager.subscribe(params).expect("subscribe");
+        assert_eq!(connections.active(), 1);
+        connections.close();
+        timeout(Duration::from_secs(1), connections.wait_idle())
+            .await
+            .expect("the stop waits for the backfill, which ends unstarted");
+        connections.open();
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections.active(), 0);
+        assert_eq!(backend.checks.load(Ordering::Relaxed), 0);
     }
 }

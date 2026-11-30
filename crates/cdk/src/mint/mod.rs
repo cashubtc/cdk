@@ -422,14 +422,18 @@ impl Mint {
         }
 
         let payment_processors = Arc::new(payment_processors);
+        let connections = tasks::Operations::new();
 
         Ok(Self {
             signatory: Arc::clone(&signatory),
-            pubsub_manager: PubSubManager::new((
-                Arc::clone(&localstore),
-                Arc::clone(&payment_processors),
-                signatory,
-            )),
+            pubsub_manager: PubSubManager::with_connections(
+                (
+                    Arc::clone(&localstore),
+                    Arc::clone(&payment_processors),
+                    signatory,
+                ),
+                connections.clone(),
+            ),
             localstore,
             oidc_client: computed_info.nuts.nut21.as_ref().map(|nut21| {
                 OidcClient::new(
@@ -447,7 +451,7 @@ impl Mint {
                 ..Default::default()
             })),
             operations: tasks::Operations::new(),
-            connections: tasks::Operations::new(),
+            connections,
             max_inputs,
             max_outputs,
         })
