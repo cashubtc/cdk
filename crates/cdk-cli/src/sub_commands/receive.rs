@@ -184,7 +184,7 @@ async fn receive_token(
 
     // Create receive options
     let receive_options = ReceiveOptions {
-        p2pk_signing_keys: signing_keys.to_vec(),
+        signing_keys: signing_keys.to_vec(),
         preimages: preimage.to_vec(),
         payment_request_lock: lock.cloned(),
         ..Default::default()

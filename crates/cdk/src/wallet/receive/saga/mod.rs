@@ -154,7 +154,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
                 let key = match (v3, lock) {
                     (false, None) => continue,
                     (false, Some(lock)) => {
-                        check_requested_legacy_proof(proof, lock, &opts.p2pk_signing_keys)?;
+                        check_requested_legacy_proof(proof, lock, &opts.signing_keys)?;
                         continue;
                     }
                     (true, Some(lock)) => crate::wallet::nutroot::check_requested_v3_proof(
@@ -162,12 +162,12 @@ impl<'a> ReceiveSaga<'a, Initial> {
                         lock.nutroot
                             .as_ref()
                             .ok_or(Error::PaymentRequestLockMismatch)?,
-                        &opts.p2pk_signing_keys,
+                        &opts.signing_keys,
                         &opts.preimages,
                     )?,
                     (true, None) => crate::wallet::nutroot::check_received_v3_proof(
                         proof,
-                        &opts.p2pk_signing_keys,
+                        &opts.signing_keys,
                         opts.v3_min_refund_horizon,
                         opts.v3_script_path.then_some(opts.preimages.as_slice()),
                     )?,
@@ -189,7 +189,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .collect::<Result<HashMap<String, &String>, _>>()?;
 
         let mut p2pk_signing_keys: HashMap<XOnlyPublicKey, SecretKey> = opts
-            .p2pk_signing_keys
+            .signing_keys
             .iter()
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
@@ -918,7 +918,7 @@ mod tests {
         };
         let options = |lock: PaymentRequestLock| ReceiveOptions {
             amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
-            p2pk_signing_keys: vec![receiver.clone()],
+            signing_keys: vec![receiver.clone()],
             payment_request_lock: Some(lock),
             ..Default::default()
         };
@@ -1017,7 +1017,7 @@ mod tests {
         };
         let options = |signing_keys: Vec<SecretKey>| ReceiveOptions {
             amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
-            p2pk_signing_keys: signing_keys,
+            signing_keys,
             payment_request_lock: Some(lock.clone()),
             ..Default::default()
         };
