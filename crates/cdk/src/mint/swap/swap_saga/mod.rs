@@ -235,9 +235,8 @@ impl<'a> SwapSaga<'a, Initial> {
 
         tx.commit().await?;
         // Publish proof state changes
-        for pk in &ys {
-            self.pubsub.proof_state((*pk, State::Pending));
-        }
+        self.pubsub
+            .proof_states(ys.iter().map(|pk| (*pk, State::Pending)));
         // Register compensation (uses LIFO via push_front)
         self.compensations.push_front(Box::new(RemoveSwapSetup {
             blinded_secrets: blinded_secrets.clone(),
@@ -436,9 +435,8 @@ impl SwapSaga<'_, Signed> {
 
         tx.commit().await?;
         // Publish proof state changes
-        for pk in &self.state_data.ys {
-            self.pubsub.proof_state((*pk, State::Spent));
-        }
+        self.pubsub
+            .proof_states(self.state_data.ys.iter().map(|pk| (*pk, State::Spent)));
         // Clear compensations - swap is complete
         self.compensations.clear();
 

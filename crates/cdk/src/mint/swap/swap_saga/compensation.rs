@@ -72,9 +72,7 @@ impl CompensatingAction for RemoveSwapSetup {
 
         // Setup published the inputs as pending; tell subscribers they are
         // spendable again now that the swap is rolled back
-        for y in &self.input_ys {
-            pubsub.proof_state((*y, State::Unspent));
-        }
+        pubsub.proof_states(self.input_ys.iter().map(|y| (*y, State::Unspent)));
 
         Ok(())
     }

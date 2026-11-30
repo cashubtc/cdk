@@ -285,6 +285,18 @@ impl PubSubManager {
         self.publish(event.into());
     }
 
+    /// Helper function to emit a batch of ProofState statuses
+    ///
+    /// Delivers the whole batch inline and in order, without spawning a task
+    /// per proof. Does nothing when there are no active subscribers.
+    pub fn proof_states<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<ProofState>,
+    {
+        self.publish_many(events.into_iter().map(Into::<ProofState>::into));
+    }
+
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_issue(&self, mint_quote: &MintQuote, total_issued: Amount<CurrencyUnit>) {
         match mint_quote.payment_method {

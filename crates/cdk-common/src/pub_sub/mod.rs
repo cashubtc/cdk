@@ -163,6 +163,73 @@ mod test {
     }
 
     #[tokio::test]
+    async fn publish_many_delivers_batch_in_order() {
+        let pubsub = Pubsub::new(CustomPubSub::new_instance(()));
+
+        let mut foo = pubsub.subscribe(SubscriptionReq::Foo(2)).unwrap();
+        let mut bar = pubsub.subscribe(SubscriptionReq::Bar(7)).unwrap();
+
+        pubsub.publish_many([
+            Message { foo: 2, bar: 1 },
+            Message { foo: 9, bar: 7 },
+            Message { foo: 2, bar: 7 },
+            Message { foo: 3, bar: 3 },
+        ]);
+
+        // Delivery is inline, everything is already buffered
+        assert_eq!(foo.try_recv().map(|x| x.bar), Some(1));
+        assert_eq!(foo.try_recv().map(|x| x.bar), Some(7));
+        assert!(foo.try_recv().is_none());
+
+        assert_eq!(bar.try_recv().map(|x| x.foo), Some(9));
+        assert_eq!(bar.try_recv().map(|x| x.foo), Some(2));
+        assert!(bar.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_many_consumes_batch_before_locking() {
+        let pubsub = Pubsub::new(CustomPubSub::new_instance(()));
+
+        let mut foo = pubsub.subscribe(SubscriptionReq::Foo(2)).unwrap();
+        let mut dropped_mid_batch = Some(pubsub.subscribe(SubscriptionReq::Bar(1)).unwrap());
+
+        // Dropping a subscription takes the index write lock; this would
+        // deadlock if the batch was consumed while the index is locked
+        pubsub.publish_many((0..2).map(|n| {
+            dropped_mid_batch.take();
+            Message { foo: 2, bar: n }
+        }));
+
+        assert_eq!(pubsub.active_subscribers(), 1);
+        assert_eq!(foo.try_recv().map(|x| x.bar), Some(0));
+        assert_eq!(foo.try_recv().map(|x| x.bar), Some(1));
+        assert!(foo.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_without_subscribers_does_no_work() {
+        let pubsub = Pubsub::new(CustomPubSub::new_instance(()));
+
+        assert_eq!(pubsub.active_subscribers(), 0);
+
+        // The batch is never consumed when nobody is listening
+        let mut consumed = 0;
+        pubsub.publish_many((0..4).map(|n| {
+            consumed += 1;
+            Message { foo: n, bar: n }
+        }));
+        assert_eq!(consumed, 0);
+
+        pubsub.publish(Message { foo: 2, bar: 1 });
+        assert!(pubsub.publish_now(Message { foo: 2, bar: 1 }).is_ok());
+
+        // Nothing was retained for a later subscriber
+        let mut subscriber = pubsub.subscribe(SubscriptionReq::Foo(2)).unwrap();
+        tokio::task::yield_now().await;
+        assert!(subscriber.try_recv().is_none());
+    }
+
+    #[tokio::test]
     async fn failed_subscribe_does_not_leak_active_subscribers() {
         let pubsub = Pubsub::new(CustomPubSub::new_instance(()));
 
