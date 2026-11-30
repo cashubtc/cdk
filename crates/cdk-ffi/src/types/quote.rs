@@ -681,6 +681,10 @@ pub enum QuoteState {
     Paid,
     Pending,
     Issued,
+    /// Melt quote whose payment outcome is not known yet
+    Unknown,
+    /// Melt quote whose payment failed
+    Failed,
 }
 
 impl From<cdk::nuts::nut05::QuoteState> for QuoteState {
@@ -689,8 +693,8 @@ impl From<cdk::nuts::nut05::QuoteState> for QuoteState {
             cdk::nuts::nut05::QuoteState::Unpaid => QuoteState::Unpaid,
             cdk::nuts::nut05::QuoteState::Paid => QuoteState::Paid,
             cdk::nuts::nut05::QuoteState::Pending => QuoteState::Pending,
-            cdk::nuts::nut05::QuoteState::Unknown => QuoteState::Unpaid,
-            cdk::nuts::nut05::QuoteState::Failed => QuoteState::Unpaid,
+            cdk::nuts::nut05::QuoteState::Unknown => QuoteState::Unknown,
+            cdk::nuts::nut05::QuoteState::Failed => QuoteState::Failed,
         }
     }
 }
@@ -702,6 +706,8 @@ impl From<QuoteState> for cdk::nuts::nut05::QuoteState {
             QuoteState::Paid => cdk::nuts::nut05::QuoteState::Paid,
             QuoteState::Pending => cdk::nuts::nut05::QuoteState::Pending,
             QuoteState::Issued => cdk::nuts::nut05::QuoteState::Paid, // Map issued to paid for melt quotes
+            QuoteState::Unknown => cdk::nuts::nut05::QuoteState::Unknown,
+            QuoteState::Failed => cdk::nuts::nut05::QuoteState::Failed,
         }
     }
 }
@@ -723,6 +729,8 @@ impl From<QuoteState> for cdk::nuts::MintQuoteState {
             QuoteState::Paid => cdk::nuts::MintQuoteState::Paid,
             QuoteState::Issued => cdk::nuts::MintQuoteState::Issued,
             QuoteState::Pending => cdk::nuts::MintQuoteState::Unpaid,
+            // Melt-only states, a mint quote is never in them
+            QuoteState::Unknown | QuoteState::Failed => cdk::nuts::MintQuoteState::Unpaid,
         }
     }
 }
