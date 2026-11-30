@@ -603,9 +603,16 @@ impl MintMetadataCache {
     /// when the wallet can work with previously-fetched data.
     ///
     /// Reads every row first, then merges once, so nothing is held across the
-    /// database round trips. The merge only fills keysets the snapshot lacks:
-    /// the mint is authoritative, so a read landing after a concurrent fetch
-    /// must not put an older `final_expiry` back.
+    /// database round trips. The merge only fills what the snapshot lacks,
+    /// mint info included: the mint is authoritative, so a read landing after a
+    /// concurrent fetch must not put an older `final_expiry` back or replace
+    /// the info the mint reported, which a later load would then write over a
+    /// database that held the real thing.
+    ///
+    /// A mint row whose info columns are all null reads back as an empty
+    /// `MintInfo` rather than as nothing, so it is skipped outright: it carries
+    /// no information, and taking the empty slot would keep a real read out of
+    /// it.
     ///
     /// Leaves `status.version` and `updated_at` untouched, because data out of a
     /// database is not a new version and claiming it was made a concurrent
@@ -643,7 +650,10 @@ impl MintMetadataCache {
         &self,
         storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
     ) -> Result<Arc<MintMetadata>, Error> {
-        let mint_info = storage.get_mint(self.mint_url.clone()).await?;
+        let mint_info = storage
+            .get_mint(self.mint_url.clone())
+            .await?
+            .filter(|mint_info| *mint_info != MintInfo::default());
 
         let stored = storage
             .get_mint_keysets(self.mint_url.clone())
@@ -664,8 +674,8 @@ impl MintMetadataCache {
             let mut next = (**current).clone();
             let mut supplied = false;
 
-            if let Some(mint_info) = mint_info.clone() {
-                if next.mint_info.as_ref() != Some(&mint_info) {
+            if next.mint_info.is_none() {
+                if let Some(mint_info) = mint_info.clone() {
                     next.mint_info = Some(mint_info);
                     supplied = true;
                 }
@@ -1440,6 +1450,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_read_does_not_blank_fetched_mint_info() {
+        let keyset = test_keyset();
+        let fetched_from = storage_with(vec![]).await;
+        let bare = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
+        let cache = MintMetadataCache::new(test_mint_url());
+
+        cache
+            .load_from_mint(&fetched_from, &mock_client(NEW_EXPIRY))
+            .await
+            .unwrap();
+        cache.load_from_db(&bare).await.unwrap();
+
+        assert_eq!(
+            cache
+                .metadata
+                .load()
+                .mint_info
+                .as_ref()
+                .and_then(|mint_info| mint_info.name.clone()),
+            test_mint_info().name,
+            "a mint row with no info columns reads back as an empty MintInfo, which must not \
+             replace what the mint reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_of_a_bare_mint_row_is_not_written_to_another_database() {
+        let keyset = test_keyset();
+        let fetched_from = storage_with(vec![]).await;
+        let bare = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
+        let client = mock_client(NEW_EXPIRY);
+        let cache = MintMetadataCache::new(test_mint_url());
+
+        cache.load_from_mint(&fetched_from, &client).await.unwrap();
+        cache.load_from_db(&bare).await.unwrap();
+        cache.load(&fetched_from, &client).await.unwrap();
+
+        assert_eq!(
+            fetched_from
+                .get_mint(test_mint_url())
+                .await
+                .unwrap()
+                .and_then(|stored| stored.name),
+            test_mint_info().name,
+            "the read of the bare row must not leave a snapshot that erases the info already \
+             stored elsewhere"
+        );
+    }
+
+    #[tokio::test]
     async fn a_keyset_that_went_inactive_leaves_the_active_list() {
         let storage = storage_with(vec![]).await;
         let client = mock_client(OLD_EXPIRY);
@@ -1785,7 +1845,7 @@ mod tests {
     async fn a_persisted_snapshot_is_not_written_twice() {
         let keyset = test_keyset();
         let source = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
-        let target = create_test_db().await;
+        let target = storage_with(vec![]).await;
         let cache = MintMetadataCache::new(test_mint_url());
         let client = mock_client(OLD_EXPIRY);
 
