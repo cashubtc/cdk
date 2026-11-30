@@ -857,6 +857,47 @@ mod tests {
         assert_eq!(encode_mint_quote(decoded).unwrap(), json);
     }
 
+    /// A failed or unknown melt payment must not come back as unpaid, either
+    /// to the app or through an FFI wallet database.
+    #[test]
+    fn melt_quote_keeps_failed_and_unknown_states() {
+        let ffi_quote = MeltQuote {
+            id: "quote-id".to_string(),
+            mint_url: Some(MintUrl {
+                url: "https://mint.example.com".to_string(),
+            }),
+            amount: Amount::new(100),
+            unit: CurrencyUnit::Sat,
+            request: "payment-request".to_string(),
+            fee_reserve: Amount::new(1),
+            state: QuoteState::Unpaid,
+            expiry: 1_000,
+            payment_proof: None,
+            estimated_blocks: None,
+            fee_index: None,
+            payment_method: PaymentMethod::Bolt11,
+            used_by_operation: None,
+            version: 0,
+        };
+        let mut quote = cdk::wallet::MeltQuote::try_from(ffi_quote).unwrap();
+
+        for state in [
+            cdk::nuts::nut05::QuoteState::Failed,
+            cdk::nuts::nut05::QuoteState::Unknown,
+        ] {
+            assert_eq!(
+                cdk::nuts::nut05::QuoteState::from(QuoteState::from(state)),
+                state
+            );
+
+            quote.state = state;
+            let ffi = MeltQuote::from(quote.clone());
+            assert_ne!(ffi.state, QuoteState::Unpaid);
+            let round_trip = cdk::wallet::MeltQuote::try_from(ffi).unwrap();
+            assert_eq!(round_trip.state, state);
+        }
+    }
+
     #[test]
     fn a_melt_quote_encoded_by_this_crate_still_decodes() {
         let quote = MeltQuote {
