@@ -53,9 +53,15 @@ tls-api = { version = "0.9", optional = true }
 tls-api-native-tls = { version = "0.9", optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tor-rtcompat = { version = "0.19.0", optional = true, features = ["tokio", "rustls"] }
-tokio-tungstenite = { workspace = true, features = [
-    "rustls", "rustls-tls-native-roots", "connect"
-] }
+
+# Mobile targets need bundled roots because their system CAs are unavailable to rustls-native-certs.
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+# Require the verifier fix for RUSTSEC-2026-0382 in downstream lockfiles.
+rustls-webpki = { version = "0.103.16", default-features = false }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
