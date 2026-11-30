@@ -85,12 +85,6 @@ impl Mint {
             return Ok(());
         };
 
-        tracing::info!(
-            "Auth required for endpoint: {:?}, type: {:?}",
-            endpoint,
-            auth_required
-        );
-
         let auth_token = match auth_token {
             Some(token) => token,
             None => match auth_required {
