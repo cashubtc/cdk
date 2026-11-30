@@ -154,8 +154,9 @@ impl<'a> SwapSaga<'a, Initial> {
             err
         })?;
 
-        // Verify balance within the transaction
-        self.mint
+        // Verify balance within the transaction (returns fee breakdown to avoid recomputing)
+        let fee_breakdown = self
+            .mint
             .verify_amounts_balanced(
                 &input_verification.amount,
                 &output_verification.amount,
@@ -166,8 +167,6 @@ impl<'a> SwapSaga<'a, Initial> {
         // Calculate amounts to create Operation
         let (total_redeemed, ys) = input_verification.into_parts();
         let total_issued = output_verification.amount;
-
-        let fee_breakdown = self.mint.get_proofs_fee(input_proofs).await?;
 
         // Create Operation with actual amounts now that we know them
         // Convert typed amounts to untyped for Operation::new
@@ -254,6 +253,7 @@ impl<'a> SwapSaga<'a, Initial> {
             operation_id: self.operation_id,
             state_data: SetupComplete {
                 blinded_messages: blinded_messages_vec,
+                blinded_secrets,
                 ys,
                 operation,
                 fee_breakdown,
@@ -284,33 +284,50 @@ impl<'a> SwapSaga<'a, SetupComplete> {
     /// - Propagates any errors from the blind signing operation
     #[instrument(skip_all)]
     pub async fn sign_outputs(self) -> Result<SwapSaga<'a, Signed>, Error> {
-        match self
-            .mint
-            .blind_sign(self.state_data.blinded_messages.clone())
-            .await
-        {
+        let SetupComplete {
+            blinded_messages,
+            blinded_secrets,
+            ys,
+            operation,
+            fee_breakdown,
+        } = self.state_data;
+        let mint = self.mint;
+        let db = self.db;
+        let pubsub = self.pubsub;
+        let compensations = self.compensations;
+        let operation_id = self.operation_id;
+
+        match mint.blind_sign(blinded_messages).await {
             Ok(signatures) => {
                 // Transition to Signed state
                 // Note: We don't update saga state here because the "signed" state
                 // is not used by recovery logic - saga state remains "SetupComplete"
                 // until the swap is finalized or compensated
                 Ok(SwapSaga {
-                    mint: self.mint,
-                    db: self.db,
-                    pubsub: self.pubsub,
-                    compensations: self.compensations,
-                    operation_id: self.operation_id,
+                    mint,
+                    db,
+                    pubsub,
+                    compensations,
+                    operation_id,
                     state_data: Signed {
-                        blinded_messages: self.state_data.blinded_messages,
-                        ys: self.state_data.ys,
+                        blinded_secrets,
+                        ys,
                         signatures,
-                        operation: self.state_data.operation,
-                        fee_breakdown: self.state_data.fee_breakdown,
+                        operation,
+                        fee_breakdown,
                     },
                 })
             }
             Err(err) => {
-                self.compensate_all().await?;
+                let rollback_saga = SwapSaga {
+                    mint,
+                    db,
+                    pubsub,
+                    compensations,
+                    operation_id,
+                    state_data: (),
+                };
+                rollback_saga.compensate_all().await?;
                 Err(err)
             }
         }
@@ -350,13 +367,6 @@ impl SwapSaga<'_, Signed> {
     /// - Propagates any database errors
     #[instrument(skip_all)]
     pub async fn finalize(mut self) -> Result<cdk_common::nuts::SwapResponse, Error> {
-        let blinded_secrets: Vec<PublicKey> = self
-            .state_data
-            .blinded_messages
-            .iter()
-            .map(|bm| bm.blinded_secret)
-            .collect();
-
         let mut tx = self.db.begin_transaction().await?;
 
         // Add blind signatures to outputs
@@ -374,7 +384,11 @@ impl SwapSaga<'_, Signed> {
         }
 
         if let Err(err) = tx
-            .add_blind_signatures(&blinded_secrets, &self.state_data.signatures, None)
+            .add_blind_signatures(
+                &self.state_data.blinded_secrets,
+                &self.state_data.signatures,
+                None,
+            )
             .await
         {
             tx.rollback().await?;

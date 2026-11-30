@@ -35,6 +35,9 @@ pub struct SetupComplete {
 pub struct PaymentConfirmed {
     pub quote: MeltQuote,
     pub payment_result: MakePaymentResponse,
+    /// True when `persist_paid_payment` already persisted `MeltSagaState::Finalizing`
+    /// with matching finalization data, so `finalize` does not need a duplicate TX.
+    pub finalization_persisted: bool,
 }
 
 /// Result of attempting internal settlement for a melt operation.

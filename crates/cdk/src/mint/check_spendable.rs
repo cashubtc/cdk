@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tracing::instrument;
 
@@ -40,27 +40,32 @@ impl Mint {
             return Err(Error::UnknownPaymentState);
         }
 
-        // Collect ys that need witness fetching (only spent proofs expose witnesses)
+        // Collect unique ys that need witness fetching (only spent proofs expose witnesses)
+        let mut seen_spent = HashSet::new();
         let ys_needing_witness: Vec<_> = check_state
             .ys
             .iter()
             .zip(states.iter())
             .filter_map(|(y, state)| match state {
-                Some(State::Spent) => Some(*y),
+                Some(State::Spent) if seen_spent.insert(*y) => Some(*y),
                 _ => None,
             })
             .collect();
 
-        // Build a lookup map for witnesses (only query if there are ys to fetch)
+        // Build a lookup map for witnesses (only query if there are ys to fetch).
+        // `get_proofs_by_ys` returns results positionally aligned with `ys_needing_witness`,
+        // avoiding redundant `hash_to_curve` (`Proof::y()`) recomputation per spent proof.
         let witness_map: HashMap<_, _> = if ys_needing_witness.is_empty() {
             HashMap::new()
         } else {
-            self.localstore
+            let proofs = self
+                .localstore
                 .get_proofs_by_ys(&ys_needing_witness)
-                .await?
+                .await?;
+            ys_needing_witness
                 .into_iter()
-                .flatten()
-                .filter_map(|p| p.y().ok().map(|y| (y, p.witness)))
+                .zip(proofs)
+                .filter_map(|(y, maybe_proof)| maybe_proof.map(|p| (y, p.witness)))
                 .collect()
         };
 

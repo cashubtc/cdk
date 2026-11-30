@@ -225,14 +225,23 @@ impl MeltLease {
             if !self.heartbeat.is_finished() {
                 let _ = (&mut self.heartbeat).await;
             }
-            let result = async {
-                #[cfg(test)]
-                if crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE") {
-                    return Err(Error::Internal);
-                }
-                release_owner(&self.db, &self.quote_id, &self.owner).await
+            #[cfg(test)]
+            let injected_fail = crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE");
+            #[cfg(not(test))]
+            let injected_fail = false;
+
+            if !injected_fail && *self.committed.lock().await {
+                // `commit_melt_completion` already unlocked the quote atomically in its
+                // finalization transaction, so skip opening an extra unlock transaction.
+                self.released = true;
+                return;
             }
-            .await;
+
+            let result = if injected_fail {
+                Err(Error::Internal)
+            } else {
+                release_owner(&self.db, &self.quote_id, &self.owner).await
+            };
             match result {
                 Ok(()) => self.released = true,
                 Err(err) => {

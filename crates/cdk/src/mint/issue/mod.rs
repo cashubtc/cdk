@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cdk_common::database::mint::Acquired;
 use cdk_common::mint::{MintQuote, Operation};
 use cdk_common::payment::{
@@ -1107,16 +1105,12 @@ impl Mint {
                 );
             }
 
-            let localstore = Arc::clone(&self.localstore);
-            let pubsub_manager = Arc::clone(&self.pubsub_manager);
-            tokio::spawn(async move {
-                // Publish notifications after successful commit
-                if let Ok(quotes) = localstore.get_mint_quotes_by_ids(&quote_ids).await {
-                    for mint_quote in quotes.iter().flatten() {
-                        pubsub_manager.mint_quote_issue(mint_quote, mint_quote.amount_issued());
-                    }
-                }
-            });
+            // Publish notifications after successful commit using the already-updated
+            // quote snapshots from TX1 (avoiding a redundant background DB re-fetch).
+            for mint_quote in &issuance_events {
+                self.pubsub_manager
+                    .mint_quote_issue(mint_quote, mint_quote.amount_issued());
+            }
 
             Ok(MintResponse {
                 signatures: all_blind_signatures,
