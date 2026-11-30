@@ -75,11 +75,18 @@ pub(super) async fn from_env() -> Result<CdkBdk> {
             .context("invalid payment processor minimum reserve fee")?
             .into(),
     };
+    let poll_interval_secs = number("POLL_INTERVAL_SECS", 30)?;
+    if poll_interval_secs == 0 {
+        bail!("{PREFIX}POLL_INTERVAL_SECS must be at least one");
+    }
     let batch = BatchConfig {
-        poll_interval: Duration::from_secs(number("POLL_INTERVAL_SECS", 30)?),
+        poll_interval: Duration::from_secs(poll_interval_secs),
         ..BatchConfig::default()
     };
     let sync_interval = number("SYNC_INTERVAL_SECS", 30)?;
+    if sync_interval == 0 {
+        bail!("{PREFIX}SYNC_INTERVAL_SECS must be at least one");
+    }
     let intents = Arc::new(MintSqliteDatabase::new(intents_path).await?);
 
     Ok(CdkBdk::new(
