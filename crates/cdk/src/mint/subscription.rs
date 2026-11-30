@@ -933,6 +933,7 @@ mod tests {
         entered: Notify,
         release: Notify,
         checks: AtomicUsize,
+        fail: bool,
     }
 
     #[async_trait::async_trait]
@@ -985,6 +986,9 @@ mod tests {
             self.checks.fetch_add(1, Ordering::Relaxed);
             self.entered.notify_one();
             self.release.notified().await;
+            if self.fail {
+                return Err(payment::Error::UnsupportedPaymentOption);
+            }
             Ok(vec![WaitPaymentResponse {
                 payment_identifier: payment_identifier.clone(),
                 payment_amount: Amount::new(21, CurrencyUnit::Sat),
@@ -1092,6 +1096,100 @@ mod tests {
             .await
             .expect("both subscribers must observe the committed payment");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_backfill_check_does_not_send_state_older_than_live_update() {
+        use cdk_common::nut17::Kind;
+
+        timeout(Duration::from_secs(5), async {
+            let db: DynMintDatabase =
+                Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+            let unpaid = bolt11_quote(QuoteId::new(), 21);
+            let mut tx = db.begin_transaction().await.expect("transaction");
+            tx.add_mint_quote(unpaid.clone())
+                .await
+                .expect("unpaid quote");
+            tx.commit().await.expect("commit");
+            let paid_quote_id = QuoteId::new();
+            add_mint_quote(&db, bolt11_quote(paid_quote_id.clone(), 34)).await;
+
+            let backend = Arc::new(BlockingPaymentBackend {
+                fail: true,
+                ..Default::default()
+            });
+            let processors = HashMap::from([(
+                PaymentProcessorKey::new(CurrencyUnit::Sat, unpaid.payment_method.clone()),
+                backend.clone() as DynMintPayment,
+            )]);
+            let snaps = rotated_snapshots(1).await;
+            let signatory = MockSignatory::new(snaps[0].clone());
+            let manager =
+                PubSubManager::new((db.clone(), Arc::new(processors), Arc::new(signatory)));
+            let mut subscription = manager
+                .subscribe(Params {
+                    kind: Kind::Bolt11MintQuote,
+                    filters: vec![unpaid.id.to_string(), paid_quote_id.to_string()],
+                    id: Arc::new(SubId::from("sub")),
+                })
+                .expect("subscription");
+
+            // The backfill has read the quote as unpaid and is waiting on the backend.
+            backend.entered.notified().await;
+
+            // The payment lands meanwhile and the subscriber gets it live.
+            let mut tx = db.begin_transaction().await.expect("transaction");
+            let mut stored = tx
+                .get_mint_quote(&unpaid.id)
+                .await
+                .expect("read quote")
+                .expect("quote");
+            stored
+                .add_payment(
+                    Amount::new(21, CurrencyUnit::Sat),
+                    "live-payment".to_owned(),
+                    None,
+                )
+                .expect("add payment");
+            tx.update_mint_quote(&mut stored)
+                .await
+                .expect("update quote");
+            tx.commit().await.expect("commit");
+            manager.mint_quote_payment(&stored, stored.amount_paid());
+
+            let mut states = Vec::new();
+            let live = subscription.recv().await.expect("live notification");
+            states.push(live);
+
+            // Now the backend check fails.
+            backend.release.notify_one();
+            while let Ok(Some(event)) =
+                timeout(Duration::from_millis(300), subscription.recv()).await
+            {
+                states.push(event);
+            }
+
+            let states = states
+                .into_iter()
+                .map(|event| match event.into_inner() {
+                    NotificationPayload::MintQuoteBolt11Response(r) => (r.quote, r.state),
+                    payload => panic!("unexpected payload: {payload:?}"),
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(states[0], (unpaid.id.clone(), MintQuoteState::Paid));
+            assert!(
+                states.contains(&(paid_quote_id, MintQuoteState::Paid)),
+                "other quote must still be backfilled: {states:?}"
+            );
+            assert!(
+                !states.contains(&(unpaid.id.clone(), MintQuoteState::Unpaid)),
+                "unpaid sent after paid: {states:?}"
+            );
+            assert_eq!(backend.checks.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
