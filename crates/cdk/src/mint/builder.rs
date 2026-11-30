@@ -629,9 +629,18 @@ impl MintBuilder {
 
     /// Build the mint with the provided signatory
     pub async fn build_with_signatory(
-        #[allow(unused_mut)] mut self,
+        self,
         signatory: Arc<dyn Signatory + Send + Sync>,
     ) -> Result<Arc<Mint>, Error> {
+        self.build_mint_with_signatory(signatory)
+            .await
+            .map(Arc::new)
+    }
+
+    async fn build_mint_with_signatory(
+        #[allow(unused_mut)] mut self,
+        signatory: Arc<dyn Signatory + Send + Sync>,
+    ) -> Result<Mint, Error> {
         // Check active keysets and rotate if necessary
         let active_keysets = signatory.keysets().await?;
 
@@ -750,8 +759,7 @@ impl MintBuilder {
                 self.max_inputs,
                 self.max_outputs,
             )
-            .await
-            .map(Arc::new);
+            .await;
         }
         Mint::new(
             self.mint_info,
@@ -762,7 +770,6 @@ impl MintBuilder {
             self.max_outputs,
         )
         .await
-        .map(Arc::new)
     }
 
     /// Units configured so far, with their input fee and denominations
@@ -777,6 +784,7 @@ impl MintBuilder {
         keystore: Arc<dyn MintKeysDatabase<Err = cdk_database::Error> + Send + Sync>,
         seed: &[u8],
     ) -> Result<Arc<Mint>, Error> {
+        let keyset_refresh_interval = self.keyset_refresh_interval;
         let in_memory_signatory = Arc::new(
             cdk_signatory::db_signatory::DbSignatory::new(
                 keystore,
@@ -787,15 +795,15 @@ impl MintBuilder {
             .await?,
         );
 
-        // Off by default: a single mint owns its database. When an interval is
-        // configured, periodically reload keysets from the shared database so
-        // multiple mints/signatories can run active/active, a rotation by any
-        // instance is picked up on the next refresh without a restart.
-        in_memory_signatory.spawn_keyset_refresh(self.keyset_refresh_interval);
+        let keyset_refresh = keyset_refresh_interval
+            .filter(|interval| interval.as_millis() > 0)
+            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 
-        self.build_with_signatory(signatory).await
+        let mut mint = self.build_mint_with_signatory(signatory).await?;
+        mint.keyset_refresh = keyset_refresh;
+        Ok(Arc::new(mint))
     }
 }
 

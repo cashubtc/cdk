@@ -98,6 +98,9 @@ pub struct Mint {
     melt_quote_locks: Arc<Mutex<HashMap<QuoteId, Weak<Mutex<()>>>>>,
     /// Background task management
     task_state: Arc<Mutex<TaskState>>,
+    /// Embedded signatory periodic database reload, started and stopped with
+    /// the mint's background services.
+    keyset_refresh: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -147,6 +150,8 @@ struct TaskState {
         HashMap<PaymentProcessorKey, JoinHandle<Result<(), cdk_common::payment::Error>>>,
     /// Handle to the main supervisor task
     supervisor_handle: Option<JoinHandle<Result<(), Error>>>,
+    /// Handle to the embedded signatory's periodic keyset refresh task
+    keyset_refresh_handle: Option<JoinHandle<()>>,
     /// Handle to the keyset drain task
     keyset_drain_handle: Option<JoinHandle<()>>,
     /// Keyset subscription retained from construction, drained once by the first
@@ -450,6 +455,7 @@ impl Mint {
                 keyset_updates: Some(keyset_updates),
                 ..Default::default()
             })),
+            keyset_refresh: None,
             operations: tasks::Operations::new(),
             connections,
             max_inputs,
@@ -487,6 +493,43 @@ impl Mint {
             || !task_state.processor_stops.is_empty()
         {
             return Err(Error::Internal);
+        }
+
+        // Reconcile keysets before anything signs with them. Saga recovery
+        // below may have to sign change for a keyset a peer rotated in while
+        // this mint was not polling, so reload the embedded signatory from the
+        // database and apply its snapshot first.
+        //
+        // A failed reload fails the start: nothing has been started or
+        // consumed yet, so the caller can retry, whereas recovering on a
+        // snapshot known to be unverified could strand a paid melt.
+        if let Some((signatory, _)) = &self.keyset_refresh {
+            signatory.refresh_keysets().await.inspect_err(|err| {
+                tracing::error!("Could not refresh signatory keysets on start: {}", err);
+            })?;
+        }
+
+        // The receiver is normally the one retained from construction. On a
+        // restart after `stop()` that receiver was already consumed, so
+        // re-subscribe. Either way the current snapshot is applied here and
+        // marked as seen, so the drain task spawned below only waits for
+        // later changes.
+        let mut keyset_updates = match task_state.keyset_updates.take() {
+            Some(rx) => Some(rx),
+            None => match self.signatory.subscribe_keysets().await {
+                Ok(rx) => Some(rx),
+                Err(err) => {
+                    tracing::warn!("Could not subscribe to signatory keyset updates: {}", err);
+                    None
+                }
+            },
+        };
+        if let Some(rx) = keyset_updates.as_mut() {
+            let _store = self.keyset_store_lock.lock().await;
+            let current = rx.borrow_and_update().keysets.clone();
+            if !current.is_empty() {
+                self.keysets.store(Arc::new(current));
+            }
         }
 
         // Recover from incomplete swap sagas
@@ -542,47 +585,19 @@ impl Mint {
         let pubsub_manager = Arc::clone(&self.pubsub_manager);
         let shutdown_clone = shutdown.clone();
 
-        // Spawn the supervisor task
-        let supervisor_handle = tokio::spawn(async move {
-            Self::wait_for_paid_invoices(
-                mint_clone,
-                &payment_processors,
-                localstore,
-                pubsub_manager,
-                shutdown_clone,
-            )
-            .await
-        });
+        let keyset_refresh_handle =
+            self.keyset_refresh
+                .as_ref()
+                .and_then(|(signatory, interval)| {
+                    signatory.spawn_keyset_refresh_until(
+                        Some(*interval),
+                        shutdown.clone().cancelled_owned(),
+                    )
+                });
 
-        // Keyset refresh: drain signatory keyset updates into the in-memory
-        // keysets. A signatory-side rotation reaches the mint here without a
-        // restart or a mint-initiated rotate.
-        //
-        // The receiver is normally the one retained from construction, whose
-        // cursor is pinned to the bootstrapped snapshot. On a restart after
-        // `stop()` that receiver was already consumed, so re-subscribe. A fresh
-        // `subscribe()` marks the current value as seen, so the re-subscribe
-        // branch applies the current snapshot immediately before waiting for the
-        // next change; the retained branch does not, since construction already
-        // seeded the same snapshot into the ArcSwap.
-        let keyset_updates = match task_state.keyset_updates.take() {
-            Some(rx) => Some(rx),
-            None => match self.signatory.subscribe_keysets().await {
-                Ok(mut rx) => {
-                    let _store = self.keyset_store_lock.lock().await;
-                    let current = rx.borrow_and_update().keysets.clone();
-                    if !current.is_empty() {
-                        self.keysets.store(Arc::new(current));
-                    }
-                    Some(rx)
-                }
-                Err(err) => {
-                    tracing::warn!("Could not subscribe to signatory keyset updates: {}", err);
-                    None
-                }
-            },
-        };
-
+        // Keyset drain: forward later signatory keyset updates into the
+        // in-memory keysets, so a signatory-side rotation reaches the mint
+        // without a restart or a mint-initiated rotate.
         let keyset_drain_handle = if let Some(mut keyset_updates) = keyset_updates {
             let keysets = self.keysets.clone();
             let keyset_store_lock = Arc::clone(&self.keyset_store_lock);
@@ -615,9 +630,24 @@ impl Mint {
             None
         };
 
+        // Spawn the supervisor task. Nothing may be awaited between here and
+        // recording the handles below: a caller that drops this future would
+        // detach a supervisor that no `stop()` can reach.
+        let supervisor_handle = tokio::spawn(async move {
+            Self::wait_for_paid_invoices(
+                mint_clone,
+                &payment_processors,
+                localstore,
+                pubsub_manager,
+                shutdown_clone,
+            )
+            .await
+        });
+
         // Store the handles
         task_state.shutdown = Some(shutdown);
         task_state.supervisor_handle = Some(supervisor_handle);
+        task_state.keyset_refresh_handle = keyset_refresh_handle;
         task_state.keyset_drain_handle = keyset_drain_handle;
 
         // Reopen admission in the same step that marks the mint as running.
@@ -799,7 +829,9 @@ impl Mint {
         if let Some(shutdown) = task_state.shutdown.take() {
             tracing::info!("Stopping mint background services...");
             shutdown.cancel();
-        } else if task_state.supervisor_handle.is_none() && task_state.keyset_drain_handle.is_none()
+        } else if task_state.supervisor_handle.is_none()
+            && task_state.keyset_refresh_handle.is_none()
+            && task_state.keyset_drain_handle.is_none()
         {
             tracing::debug!("Stop called but no background services were running");
         }
@@ -828,6 +860,27 @@ impl Mint {
                     );
                     supervisor_handle.abort();
                     task_state.supervisor_handle = Some(supervisor_handle);
+                    result = Err(Error::Internal);
+                }
+            }
+        }
+
+        // Wait for the signatory keyset refresh task to complete
+        if let Some(mut handle) = task_state.keyset_refresh_handle.take() {
+            match tokio::time::timeout(STOP_GRACE, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) if join_error.is_cancelled() => {}
+                Ok(Err(join_error)) => {
+                    tracing::error!("Keyset refresh task panicked: {:?}", join_error);
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Keyset refresh task did not stop within {:?}; aborting it",
+                        STOP_GRACE
+                    );
+                    handle.abort();
+                    task_state.keyset_refresh_handle = Some(handle);
                     result = Err(Error::Internal);
                 }
             }
@@ -3500,6 +3553,99 @@ mod tests {
         tokio::time::resume();
         mint.start().await.unwrap();
         mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyset_refresh_follows_mint_lifecycle() {
+        let store = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory db"),
+        );
+        let seed = b"shared-seed-for-refresh-lifecycle";
+        let peer = DbSignatory::new(
+            store.clone(),
+            seed,
+            HashMap::from([(CurrencyUnit::Sat, (0, vec![1, 2, 4, 8]))]),
+            HashMap::new(),
+        )
+        .await
+        .expect("peer signatory");
+
+        let mint = MintBuilder::new(store.clone())
+            .with_keyset_refresh_interval(Some(Duration::from_millis(25)))
+            .build_with_seed(store, seed)
+            .await
+            .expect("build mint");
+
+        assert!(mint.task_state.lock().await.keyset_refresh_handle.is_none());
+
+        let before_start = peer
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: 0,
+                keyset_id_type: cdk_common::nut02::KeySetVersion::Version00,
+                final_expiry: None,
+            })
+            .await
+            .expect("rotation before first start");
+
+        mint.start().await.expect("mint starts");
+        assert!(mint.task_state.lock().await.keyset_refresh_handle.is_some());
+        assert!(
+            mint.keysets.load().iter().any(|k| k.id == before_start.id),
+            "first start reconciles rotations made since construction"
+        );
+
+        let first = peer
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: 0,
+                keyset_id_type: cdk_common::nut02::KeySetVersion::Version00,
+                final_expiry: None,
+            })
+            .await
+            .expect("first rotation");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mint.keysets.load().iter().any(|k| k.id == first.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("running mint picks up peer rotation");
+
+        mint.stop().await.expect("mint stops");
+        assert!(mint.task_state.lock().await.keyset_refresh_handle.is_none());
+
+        let second = peer
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: 0,
+                keyset_id_type: cdk_common::nut02::KeySetVersion::Version00,
+                final_expiry: None,
+            })
+            .await
+            .expect("second rotation while stopped");
+
+        // Look at the signatory's own snapshot: `mint.keysets` is only written
+        // by the drain task, which `stop()` has already joined.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stopped_snapshot = mint.signatory.keysets().await.expect("signatory keysets");
+        assert!(
+            !stopped_snapshot.keysets.iter().any(|k| k.id == second.id),
+            "stopped mint must not poll the database"
+        );
+
+        mint.start().await.expect("mint restarts");
+        assert!(
+            mint.keysets.load().iter().any(|k| k.id == second.id),
+            "restarted mint reconciles rotations made while stopped"
+        );
+        mint.stop().await.expect("mint stops");
     }
 
     #[tokio::test]
