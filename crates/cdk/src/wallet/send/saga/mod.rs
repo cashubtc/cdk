@@ -223,7 +223,7 @@ fn split_proofs_for_send_respecting_p2pk_locks(
 ) -> Result<super::ProofSplitResult, Error> {
     // When the wallet holds P2PK-locked proofs and passthrough is not opted in, route them
     // through a swap so the token contains fresh, unlocked proofs. The signing key may come
-    // from `SendOptions.p2pk_signing_keys` or be discovered automatically from the wallet
+    // from `SendOptions.signing_keys` or be discovered automatically from the wallet
     // keyring at confirm time; we partition eagerly regardless so that the swap is set up
     // correctly even when only keyring keys will be used.
     //
@@ -463,8 +463,7 @@ impl<'a> SendSaga<'a, Initial> {
         // surfaces a clean InsufficientFunds error if nothing else is available.
         if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
             available_proofs =
-                filter_signable_proofs(self.wallet, available_proofs, &opts.p2pk_signing_keys)
-                    .await?;
+                filter_signable_proofs(self.wallet, available_proofs, &opts.signing_keys).await?;
             if opts.send_kind.is_offline() {
                 available_proofs.retain(|proof| !crate::wallet::util::is_p2pk_locked(proof));
             }
@@ -504,12 +503,9 @@ impl<'a> SendSaga<'a, Initial> {
                 }
 
                 if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
-                    available_proofs = filter_signable_proofs(
-                        self.wallet,
-                        available_proofs,
-                        &opts.p2pk_signing_keys,
-                    )
-                    .await?;
+                    available_proofs =
+                        filter_signable_proofs(self.wallet, available_proofs, &opts.signing_keys)
+                            .await?;
                 }
             }
         }
@@ -858,12 +854,9 @@ impl<'a> SendSaga<'a, Prepared> {
                 if sig_flag == SigFlag::SigAll {
                     return Err(crate::nuts::nut11::Error::SigAllNotSupportedHere.into());
                 }
-                let keys = merge_keyring_keys(
-                    self.wallet,
-                    &final_proofs_to_send,
-                    &options.p2pk_signing_keys,
-                )
-                .await?;
+                let keys =
+                    merge_keyring_keys(self.wallet, &final_proofs_to_send, &options.signing_keys)
+                        .await?;
                 if !keys.is_empty() {
                     crate::wallet::util::sign_proofs(&mut final_proofs_to_send, &keys)?;
                 }
@@ -882,8 +875,7 @@ impl<'a> SendSaga<'a, Prepared> {
                 tracing::debug!("Swapping proofs; swap_amount={:?}", swap_amount);
 
                 let keys =
-                    merge_keyring_keys(self.wallet, &proofs_to_swap, &options.p2pk_signing_keys)
-                        .await?;
+                    merge_keyring_keys(self.wallet, &proofs_to_swap, &options.signing_keys).await?;
                 if !keys.is_empty() {
                     crate::wallet::util::sign_proofs(&mut proofs_to_swap, &keys)?;
                 }

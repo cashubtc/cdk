@@ -599,7 +599,7 @@ impl<'a> MeltSaga<'a, Initial> {
     /// Uses the provided proofs directly without automatic proof selection.
     /// The caller must ensure the proofs cover the quote amount plus fee reserve.
     ///
-    /// P2PK/HTLC-locked proofs are signed with `options.p2pk_signing_keys` plus
+    /// P2PK/HTLC-locked proofs are signed with `options.signing_keys` plus
     /// any signing keys known to the wallet, and HTLC preimages from
     /// `options.preimages` are attached, before the proofs are reserved.
     /// SIG_ALL-locked proofs are rejected.
@@ -638,19 +638,16 @@ impl<'a> MeltSaga<'a, Initial> {
         // v3 inputs sign the melt transcript at confirmation. Make every v3
         // input signable from the proofs alone now, and refuse any the
         // wallet cannot spend before the quote or the proofs change state.
-        crate::wallet::nutroot::bearer_v3_inputs(&mut proofs, &options.p2pk_signing_keys)?;
+        crate::wallet::nutroot::bearer_v3_inputs(&mut proofs, &options.signing_keys)?;
         self.wallet.v3_input_keys(&proofs).await?;
 
         // Sign with the caller's keys plus any wallet-known signing keys,
         // mirroring how the receive path resolves keys. Signing happens at
         // prepare so reserved proofs are persisted with their witnesses and
         // crash recovery can rebuild the melt request.
-        let signing_keys = crate::wallet::util::merge_keyring_keys(
-            self.wallet,
-            &proofs,
-            &options.p2pk_signing_keys,
-        )
-        .await?;
+        let signing_keys =
+            crate::wallet::util::merge_keyring_keys(self.wallet, &proofs, &options.signing_keys)
+                .await?;
         crate::wallet::util::sign_proofs(&mut proofs, &signing_keys)?;
         crate::wallet::util::verify_locked_proofs(&proofs)?;
 
@@ -1795,7 +1792,7 @@ mod tests {
             &quote_id,
             vec![proof],
             MeltPrepareOptions {
-                p2pk_signing_keys: vec![signing_key],
+                signing_keys: vec![signing_key],
                 ..Default::default()
             },
         )
@@ -1872,7 +1869,7 @@ mod tests {
                 &quote_id,
                 vec![proof],
                 MeltPrepareOptions {
-                    p2pk_signing_keys: vec![signing_key],
+                    signing_keys: vec![signing_key],
                     ..Default::default()
                 },
             )

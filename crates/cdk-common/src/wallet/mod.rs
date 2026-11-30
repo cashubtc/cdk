@@ -457,7 +457,8 @@ impl NUT13Options {
 pub struct SendOptions {
     /// Memo
     pub memo: Option<SendMemo>,
-    /// Spending conditions
+    /// NUT-10 spending conditions (P2PK or HTLC) to lock the sent proofs to.
+    /// Pre-v3 keysets only; on a v3 keyset, lock with `nutroot`.
     pub conditions: Option<SpendingConditions>,
     /// Amount split target
     pub amount_split_target: SplitTarget,
@@ -469,11 +470,14 @@ pub struct SendOptions {
     pub max_proofs: Option<usize>,
     /// Metadata
     pub metadata: HashMap<String, String>,
-    /// Use P2BK (NUT-28)
+    /// Blind the P2PK `conditions` (NUT-28). Pre-v3 keysets only.
     pub use_p2bk: bool,
-    /// Signing keys for P2PK-locked input proofs; auto-detected from the wallet keyring if omitted
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// How P2PK-locked input proofs should be handled during send
+    /// Signing keys for locked input proofs: P2PK conditions on pre-v3
+    /// keysets and nutroot locks on v3 keysets. Auto-detected from the
+    /// wallet keyring if omitted.
+    pub signing_keys: Vec<SecretKey>,
+    /// How P2PK-locked input proofs should be handled during send. Pre-v3
+    /// keysets only.
     pub p2pk_locked_proof_send_mode: P2PKLockedProofSendMode,
     /// Lock the sent v3 proofs to a NUT-18 `nutroot` option; the send swaps
     /// into the payer-built secrets and carries their spend info
@@ -491,7 +495,7 @@ impl fmt::Debug for SendOptions {
             .field("max_proofs", &self.max_proofs)
             .field("metadata", &self.metadata)
             .field("use_p2bk", &self.use_p2bk)
-            .field("p2pk_signing_keys", &"[redacted]")
+            .field("signing_keys", &"[redacted]")
             .field(
                 "p2pk_locked_proof_send_mode",
                 &self.p2pk_locked_proof_send_mode,
@@ -534,9 +538,11 @@ impl SendMemo {
 pub struct ReceiveOptions {
     /// Amount split target
     pub amount_split_target: SplitTarget,
-    /// P2PK signing keys
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// Preimages
+    /// Signing keys for locked proofs: P2PK and HTLC conditions on pre-v3
+    /// keysets, and nutroot locks on v3 keysets
+    pub signing_keys: Vec<SecretKey>,
+    /// Preimages for HTLC conditions on pre-v3 keysets and hashlock leaves
+    /// on v3 keysets
     pub preimages: Vec<String>,
     /// Metadata
     pub metadata: HashMap<String, String>,
@@ -554,7 +560,7 @@ pub struct ReceiveOptions {
     pub payment_request_lock: Option<crate::nuts::nut18::PaymentRequestLock>,
     /// Accept v3 proofs the wallet can spend only through a disclosed leaf
     /// (eg a refund, hashlock or multisig party claiming a token), using
-    /// `p2pk_signing_keys` and `preimages`. Off by default: whoever holds the
+    /// `signing_keys` and `preimages`. Off by default: whoever holds the
     /// key path, or another leaf, can spend such a proof first, so it is
     /// received only if the swap succeeds.
     pub v3_script_path: bool,
@@ -564,7 +570,7 @@ impl fmt::Debug for ReceiveOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReceiveOptions")
             .field("amount_split_target", &self.amount_split_target)
-            .field("p2pk_signing_keys", &"[redacted]")
+            .field("signing_keys", &"[redacted]")
             .field("preimages", &"[redacted]")
             .field("metadata", &self.metadata)
             .field("v3_min_refund_horizon", &self.v3_min_refund_horizon)
@@ -577,10 +583,11 @@ impl fmt::Debug for ReceiveOptions {
 /// Melt prepare options
 #[derive(Clone, Default)]
 pub struct MeltPrepareOptions {
-    /// Signing keys for P2PK/HTLC-locked input proofs; keys known to the wallet
-    /// are merged in automatically
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// Preimages for HTLC-locked input proofs
+    /// Signing keys for locked input proofs: P2PK and HTLC conditions on
+    /// pre-v3 keysets, and nutroot locks on v3 keysets. Keys known to the
+    /// wallet are merged in automatically.
+    pub signing_keys: Vec<SecretKey>,
+    /// Preimages for HTLC-locked input proofs on pre-v3 keysets
     pub preimages: Vec<String>,
     /// Metadata
     pub metadata: HashMap<String, String>,
@@ -589,7 +596,7 @@ pub struct MeltPrepareOptions {
 impl fmt::Debug for MeltPrepareOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MeltPrepareOptions")
-            .field("p2pk_signing_keys", &"[redacted]")
+            .field("signing_keys", &"[redacted]")
             .field("preimages", &"[redacted]")
             .field("metadata", &self.metadata)
             .finish()
@@ -1244,17 +1251,17 @@ mod tests {
     }
 
     #[test]
-    fn test_wallet_options_debug_redacts_p2pk_signing_keys() {
+    fn test_wallet_options_debug_redacts_signing_keys() {
         let secret_key = SecretKey::generate();
         let secret_hex = secret_key.to_secret_hex();
         let preimage = "super_secret_htlc_preimage_xyz";
 
         let send_options = SendOptions {
-            p2pk_signing_keys: vec![secret_key.clone()],
+            signing_keys: vec![secret_key.clone()],
             ..Default::default()
         };
         let receive_options = ReceiveOptions {
-            p2pk_signing_keys: vec![secret_key],
+            signing_keys: vec![secret_key],
             preimages: vec![preimage.to_string()],
             ..Default::default()
         };

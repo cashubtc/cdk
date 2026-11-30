@@ -534,7 +534,7 @@ impl Wallet {
     /// Prepare a melt operation with specific proofs and additional options
     ///
     /// Same as `prepare_melt_proofs`, with P2PK/HTLC-locked proofs signed
-    /// using `options.p2pk_signing_keys` plus any signing keys known to the
+    /// using `options.signing_keys` plus any signing keys known to the
     /// wallet, and HTLC preimages from `options.preimages` attached, before
     /// the proofs are reserved.
     ///
