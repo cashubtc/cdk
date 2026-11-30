@@ -174,6 +174,41 @@ where
     }
 }
 
+impl<T> MintEvent<T>
+where
+    T: Clone + Serialize + DeserializeOwned + Debug + Ord + Hash + Send + Sync + Eq + PartialEq,
+{
+    fn topic(&self) -> NotificationId<T> {
+        match &self.0 {
+            NotificationPayload::MeltQuoteBolt11Response(r) => {
+                NotificationId::MeltQuoteBolt11(r.quote.to_owned())
+            }
+            NotificationPayload::MintQuoteBolt11Response(r) => {
+                NotificationId::MintQuoteBolt11(r.quote.to_owned())
+            }
+            NotificationPayload::MintQuoteBolt12Response(r) => {
+                NotificationId::MintQuoteBolt12(r.quote.to_owned())
+            }
+            NotificationPayload::MeltQuoteBolt12Response(r) => {
+                NotificationId::MeltQuoteBolt12(r.quote.to_owned())
+            }
+            NotificationPayload::MeltQuoteOnchainResponse(r) => {
+                NotificationId::MeltQuoteOnchain(r.quote.to_owned())
+            }
+            NotificationPayload::MintQuoteOnchainResponse(r) => {
+                NotificationId::MintQuoteOnchain(r.quote.to_owned())
+            }
+            NotificationPayload::CustomMintQuoteResponse(method, r) => {
+                NotificationId::MintQuoteCustom(method.clone(), r.quote.to_owned())
+            }
+            NotificationPayload::CustomMeltQuoteResponse(method, r) => {
+                NotificationId::MeltQuoteCustom(method.clone(), r.quote.to_owned())
+            }
+            NotificationPayload::ProofState(p) => NotificationId::ProofState(p.y.to_owned()),
+        }
+    }
+}
+
 impl<T> Event for MintEvent<T>
 where
     T: Clone + Serialize + DeserializeOwned + Debug + Ord + Hash + Send + Sync + Eq + PartialEq,
@@ -181,39 +216,14 @@ where
     type Topic = NotificationId<T>;
 
     fn get_topics(&self) -> Vec<Self::Topic> {
-        match &self.0 {
-            NotificationPayload::MeltQuoteBolt11Response(r) => {
-                vec![NotificationId::MeltQuoteBolt11(r.quote.to_owned())]
-            }
-            NotificationPayload::MintQuoteBolt11Response(r) => {
-                vec![NotificationId::MintQuoteBolt11(r.quote.to_owned())]
-            }
-            NotificationPayload::MintQuoteBolt12Response(r) => {
-                vec![NotificationId::MintQuoteBolt12(r.quote.to_owned())]
-            }
-            NotificationPayload::MeltQuoteBolt12Response(r) => {
-                vec![NotificationId::MeltQuoteBolt12(r.quote.to_owned())]
-            }
-            NotificationPayload::MeltQuoteOnchainResponse(r) => {
-                vec![NotificationId::MeltQuoteOnchain(r.quote.to_owned())]
-            }
-            NotificationPayload::MintQuoteOnchainResponse(r) => {
-                vec![NotificationId::MintQuoteOnchain(r.quote.to_owned())]
-            }
-            NotificationPayload::CustomMintQuoteResponse(method, r) => {
-                vec![NotificationId::MintQuoteCustom(
-                    method.clone(),
-                    r.quote.to_owned(),
-                )]
-            }
-            NotificationPayload::CustomMeltQuoteResponse(method, r) => {
-                vec![NotificationId::MeltQuoteCustom(
-                    method.clone(),
-                    r.quote.to_owned(),
-                )]
-            }
-            NotificationPayload::ProofState(p) => vec![NotificationId::ProofState(p.y.to_owned())],
-        }
+        vec![self.topic()]
+    }
+
+    fn with_topics<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&[Self::Topic]) -> R,
+    {
+        f(std::slice::from_ref(&self.topic()))
     }
 }
 
