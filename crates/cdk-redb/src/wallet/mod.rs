@@ -15,7 +15,7 @@ use cdk_common::wallet::{
     self, MintQuote, ProofInfo, Transaction, TransactionDirection, TransactionId,
 };
 use cdk_common::{
-    database, Amount, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, PublicKey,
+    database, Amount, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, Proof, PublicKey,
     SpendingConditions, State,
 };
 use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition};
@@ -552,6 +552,80 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
 
             for y in removed_ys.iter() {
                 table.remove(y.to_bytes().as_slice()).map_err(Error::from)?;
+            }
+        }
+        write_txn.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
+    #[instrument(skip(self, proofs))]
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), database::Error> {
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = write_txn.open_table(PROOFS_TABLE).map_err(Error::from)?;
+
+            for proof_info in proofs {
+                let y = proof_info.y.to_bytes();
+                if table.get(y.as_slice()).map_err(Error::from)?.is_some() {
+                    continue;
+                }
+
+                table
+                    .insert(
+                        y.as_slice(),
+                        serde_json::to_string(&proof_info)
+                            .map_err(Error::from)?
+                            .as_str(),
+                    )
+                    .map_err(Error::from)?;
+            }
+        }
+        write_txn.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
+    #[instrument(skip(self, proofs))]
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: &uuid::Uuid,
+        proofs: Vec<Proof>,
+    ) -> Result<(), database::Error> {
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = write_txn.open_table(PROOFS_TABLE).map_err(Error::from)?;
+
+            for proof in proofs {
+                let y = proof.y().map_err(Error::from)?.to_bytes();
+
+                let stored = table
+                    .get(y.as_slice())
+                    .map_err(Error::from)?
+                    .map(|stored| stored.value().to_string());
+                let Some(stored) = stored else {
+                    return Err(database::Error::ProofNotFound);
+                };
+
+                let mut proof_info: ProofInfo =
+                    serde_json::from_str(&stored).map_err(Error::from)?;
+
+                // Dropping the write transaction without committing discards
+                // any witness already written in this loop.
+                if proof_info.state != State::Reserved
+                    || proof_info.used_by_operation != Some(*operation_id)
+                {
+                    return Err(database::Error::ProofNotFound);
+                }
+
+                proof_info.proof.witness = proof.witness;
+
+                table
+                    .insert(
+                        y.as_slice(),
+                        serde_json::to_string(&proof_info)
+                            .map_err(Error::from)?
+                            .as_str(),
+                    )
+                    .map_err(Error::from)?;
             }
         }
         write_txn.commit().map_err(Error::from)?;

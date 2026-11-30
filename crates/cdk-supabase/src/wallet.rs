@@ -16,7 +16,8 @@ use cdk_common::database::wallet::Database;
 use cdk_common::database::{Error as DatabaseError, KVStoreDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{
-    CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, PublicKey, SpendingConditions, State,
+    CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, Proof, PublicKey, SpendingConditions,
+    State,
 };
 use cdk_common::redact::url_for_logs;
 use cdk_common::secret::Secret;
@@ -786,6 +787,57 @@ impl SupabaseWalletDatabase {
         Ok((status, text))
     }
 
+    /// Make an INSERT POST request that skips rows whose key already exists.
+    ///
+    /// `Prefer: resolution=ignore-duplicates` makes PostgREST insert with
+    /// `ON CONFLICT DO NOTHING`, so existing rows are never modified.
+    async fn insert_if_absent_request<T: Serialize + fmt::Debug>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<(StatusCode, String), Error> {
+        let url = self.join_url(path)?;
+        let auth_bearer = self.get_auth_bearer().await;
+
+        tracing::debug!(method = "POST", url = %url, "Supabase insert-if-absent request");
+
+        let res = self
+            .client
+            .post(url.clone())
+            .header("apikey", &self.api_key)
+            .header("Authorization", format!("Bearer {}", auth_bearer))
+            .header("Prefer", "resolution=ignore-duplicates,missing=default")
+            .json(body)
+            .send()
+            .await
+            .map_err(Error::Reqwest)?;
+
+        let status = res.status();
+        let text = res.text().await.map_err(Error::Reqwest)?;
+
+        tracing::debug!(method = "POST", url = %url, status = %status, response_len = text.len(), "Supabase insert-if-absent response");
+
+        Ok((status, text))
+    }
+
+    /// Convert a proof to its table row with the secret and C encrypted.
+    async fn encrypted_proof_json(&self, p: ProofInfo) -> Result<serde_json::Value, DatabaseError> {
+        let mut table: ProofTable = p.try_into()?;
+
+        // Encrypt secret
+        let secret_bytes = table.secret.as_bytes();
+        let encrypted = self.encrypt(secret_bytes).await?;
+        table.secret = hex::encode(encrypted);
+
+        // Encrypt C
+        if let Ok(c_bytes) = hex::decode(&table.c) {
+            let encrypted_c = self.encrypt(&c_bytes).await?;
+            table.c = hex::encode(encrypted_c);
+        }
+
+        serde_json::to_value(&table).map_err(DatabaseError::from)
+    }
+
     /// Make a PATCH request with JSON body
     async fn patch_request<T: Serialize + fmt::Debug>(
         &self,
@@ -1348,20 +1400,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // Re-do serialization loop properly to allow await
         let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(added.len());
         for p in added {
-            let mut table: ProofTable = p.try_into()?;
-
-            // Encrypt secret
-            let secret_bytes = table.secret.as_bytes();
-            let encrypted = self.encrypt(secret_bytes).await?;
-            table.secret = hex::encode(encrypted);
-
-            // Encrypt C
-            if let Ok(c_bytes) = hex::decode(&table.c) {
-                let encrypted_c = self.encrypt(&c_bytes).await?;
-                table.c = hex::encode(encrypted_c);
-            }
-
-            proofs_json.push(serde_json::to_value(&table).map_err(DatabaseError::from)?);
+            proofs_json.push(self.encrypted_proof_json(p).await?);
         }
 
         // Convert Y values to hex strings
@@ -1417,6 +1456,89 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             "update_proofs_atomic RPC failed: HTTP {}. Ensure migrations have been run.",
             status
         )))
+    }
+
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), DatabaseError> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(proofs.len());
+        for p in proofs {
+            proofs_json.push(self.encrypted_proof_json(p).await?);
+        }
+
+        // A single bulk insert runs as one statement, so the missing rows are
+        // added together and existing rows are left untouched.
+        let (status, response_text) = self
+            .insert_if_absent_request("rest/v1/proof?on_conflict=y,wallet_id", &proofs_json)
+            .await?;
+
+        if !status.is_success() {
+            return Err(DatabaseError::Internal(format!(
+                "add_proofs_if_absent failed: HTTP {} - {}",
+                status, response_text
+            )));
+        }
+
+        Ok(())
+    }
+
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: &uuid::Uuid,
+        proofs: Vec<Proof>,
+    ) -> Result<(), DatabaseError> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        // PostgREST cannot set a different witness per row in one request, so
+        // check ownership of every proof first. Each PATCH below is filtered on
+        // the same conditions and never touches a row another operation owns.
+        let reserved = self.get_reserved_proofs(operation_id).await?;
+        let mut updates = Vec::with_capacity(proofs.len());
+        for proof in proofs {
+            let y = proof.y()?;
+            if !reserved
+                .iter()
+                .any(|p| p.y == y && p.state == State::Reserved)
+            {
+                return Err(DatabaseError::ProofNotFound);
+            }
+            let witness = proof
+                .witness
+                .map(|w| serde_json::to_string(&w))
+                .transpose()?;
+            updates.push((y, witness));
+        }
+
+        let op_id_str = operation_id.to_string();
+        for (y, witness) in updates {
+            let path = format!(
+                "rest/v1/proof?y=eq.{}&used_by_operation=eq.{}&state=eq.{}",
+                hex::encode(y.to_bytes()),
+                url_encode(&op_id_str),
+                url_encode(&State::Reserved.to_string())
+            );
+            let body = serde_json::json!({ "witness": witness });
+            let (status, response_text) = self.patch_request_returning(&path, &body).await?;
+
+            if !status.is_success() {
+                return Err(DatabaseError::Internal(format!(
+                    "update_reserved_proof_witnesses failed: HTTP {} - {}",
+                    status, response_text
+                )));
+            }
+
+            let updated: serde_json::Value =
+                serde_json::from_str(&response_text).unwrap_or(serde_json::Value::Null);
+            if updated.as_array().map(|a| a.len()).unwrap_or(0) == 0 {
+                return Err(DatabaseError::ProofNotFound);
+            }
+        }
+
+        Ok(())
     }
 
     async fn update_proofs_state(
