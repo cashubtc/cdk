@@ -765,33 +765,48 @@ fn normalize_custom_unit(value: &str) -> String {
 impl FromStr for CurrencyUnit {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let upper_value = value.to_uppercase();
-        match upper_value.as_str() {
-            "SAT" => Ok(Self::Sat),
-            "MSAT" => Ok(Self::Msat),
-            "USD" => Ok(Self::Usd),
-            "EUR" => Ok(Self::Eur),
-            "AUTH" => Ok(Self::Auth),
-            _ => Ok(Self::custom(value)),
+        if value.eq_ignore_ascii_case("sat") {
+            Ok(Self::Sat)
+        } else if value.eq_ignore_ascii_case("msat") {
+            Ok(Self::Msat)
+        } else if value.eq_ignore_ascii_case("usd") {
+            Ok(Self::Usd)
+        } else if value.eq_ignore_ascii_case("eur") {
+            Ok(Self::Eur)
+        } else if value.eq_ignore_ascii_case("auth") {
+            Ok(Self::Auth)
+        } else {
+            Ok(Self::custom(value))
         }
     }
 }
 
 impl fmt::Display for CurrencyUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            CurrencyUnit::Sat => "SAT",
-            CurrencyUnit::Msat => "MSAT",
-            CurrencyUnit::Usd => "USD",
-            CurrencyUnit::Eur => "EUR",
-            CurrencyUnit::Auth => "AUTH",
-            CurrencyUnit::Custom(unit) => unit.as_ref(),
+        let static_str = match self {
+            CurrencyUnit::Sat => Some("sat"),
+            CurrencyUnit::Msat => Some("msat"),
+            CurrencyUnit::Usd => Some("usd"),
+            CurrencyUnit::Eur => Some("eur"),
+            CurrencyUnit::Auth => Some("auth"),
+            CurrencyUnit::Custom(_) => None,
         };
 
-        if let Some(width) = f.width() {
-            write!(f, "{:width$}", normalize_custom_unit(s), width = width)
+        if let Some(s) = static_str {
+            if let Some(width) = f.width() {
+                write!(f, "{:width$}", s, width = width)
+            } else {
+                f.write_str(s)
+            }
+        } else if let CurrencyUnit::Custom(unit) = self {
+            let normalized = normalize_custom_unit(unit);
+            if let Some(width) = f.width() {
+                write!(f, "{:width$}", normalized, width = width)
+            } else {
+                f.write_str(&normalized)
+            }
         } else {
-            write!(f, "{}", normalize_custom_unit(s))
+            unreachable!()
         }
     }
 }
@@ -801,7 +816,14 @@ impl Serialize for CurrencyUnit {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        match self {
+            CurrencyUnit::Sat => serializer.serialize_str("sat"),
+            CurrencyUnit::Msat => serializer.serialize_str("msat"),
+            CurrencyUnit::Usd => serializer.serialize_str("usd"),
+            CurrencyUnit::Eur => serializer.serialize_str("eur"),
+            CurrencyUnit::Auth => serializer.serialize_str("auth"),
+            CurrencyUnit::Custom(unit) => serializer.serialize_str(&normalize_custom_unit(unit)),
+        }
     }
 }
 
