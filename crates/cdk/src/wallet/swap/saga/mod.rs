@@ -31,8 +31,11 @@
 //! | `[compensated]` | Swap rolled back, input proofs released back to wallet |
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
+use std::collections::HashMap;
+
 use cdk_common::wallet::{
-    OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
+    KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
+    WalletSagaState,
 };
 use tracing::instrument;
 
@@ -253,7 +256,10 @@ impl<'a> SwapSaga<'a, Prepared> {
         };
 
         let active_keyset_id = self.state_data.pre_swap.pre_mint_secrets.keyset_id;
-        let active_keys = self.wallet.keyset(active_keyset_id).await?.keys;
+        let active_keys = self
+            .wallet
+            .keyset_keys_with_policy(active_keyset_id, KeysetLoadPolicy::default())
+            .await?;
 
         validate_mint_response_signatures(
             self.wallet,
@@ -283,6 +289,14 @@ impl<'a> SwapSaga<'a, Prepared> {
             Some(amount) => {
                 let (proofs_with_condition, proofs_without_condition): (Proofs, Proofs) =
                     post_swap_proofs.into_iter().partition(|p| {
+                        if p.secret
+                            .as_bytes()
+                            .iter()
+                            .find(|b| !b.is_ascii_whitespace())
+                            != Some(&b'[')
+                        {
+                            return false;
+                        }
                         let nut10_secret: Result<nut10::Secret, _> = p.secret.clone().try_into();
                         nut10_secret.is_ok()
                     });
@@ -350,15 +364,21 @@ impl<'a> SwapSaga<'a, Prepared> {
             .map(|proof| ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone()))
             .collect::<Result<Vec<ProofInfo>, _>>()?;
         added_proofs.extend(keep_proofs);
+        let derivation_by_secret: HashMap<&crate::secret::Secret, u32> = self
+            .state_data
+            .pre_swap
+            .pre_mint_secrets
+            .secrets
+            .iter()
+            .filter_map(|premint| {
+                premint
+                    .derivation_index
+                    .map(|index| (&premint.secret, index))
+            })
+            .collect();
         for proof_info in &mut added_proofs {
-            proof_info.derivation_index = self
-                .state_data
-                .pre_swap
-                .pre_mint_secrets
-                .secrets
-                .iter()
-                .find(|premint| premint.secret == proof_info.proof.secret)
-                .and_then(|premint| premint.derivation_index);
+            proof_info.derivation_index =
+                derivation_by_secret.get(&proof_info.proof.secret).copied();
         }
 
         // Add new proofs and mark input proofs as Spent (don't delete them)

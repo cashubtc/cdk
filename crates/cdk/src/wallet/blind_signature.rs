@@ -1,4 +1,6 @@
-use crate::nuts::{nut12, BlindSignature, BlindedMessage};
+use std::sync::Arc;
+
+use crate::nuts::{nut12, BlindSignature, BlindedMessage, Id, Keys};
 use crate::wallet::Wallet;
 use crate::{Amount, Error};
 
@@ -40,6 +42,8 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
         )));
     }
 
+    let mut cached_keys: Option<(Id, Arc<Keys>)> = None;
+
     for (sig, blinded_message) in signatures.iter().zip(blinded_messages) {
         let amount_matches = match amount_validation {
             SignatureAmountValidation::Exact => sig.amount == blinded_message.amount,
@@ -62,7 +66,16 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
             )));
         }
 
-        let keys = wallet.keyset(sig.keyset_id).await?.keys;
+        let keys = match &cached_keys {
+            Some((id, keys)) if *id == sig.keyset_id => keys,
+            _ => {
+                let loaded = wallet
+                    .keyset_keys_with_policy(sig.keyset_id, Default::default())
+                    .await?;
+                cached_keys = Some((sig.keyset_id, loaded));
+                &cached_keys.as_ref().expect("just populated").1
+            }
+        };
         let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
         match sig.verify_dleq(key, blinded_message.blinded_secret) {
             Ok(_) | Err(nut12::Error::MissingDleqProof) => (),
