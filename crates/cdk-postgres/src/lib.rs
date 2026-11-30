@@ -293,11 +293,19 @@ impl PostgresConnection {
             return Ok(client);
         }
 
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Some(client) = self.result.get() {
+            return Ok(client);
+        }
+
         if let Some(error) = self.error.lock().await.take() {
             return Err(error);
         }
 
-        if timeout(self.timeout, self.notify.notified()).await.is_err() {
+        if timeout(self.timeout, notified).await.is_err() {
             return Err(cdk_common::database::Error::Internal("Timeout".to_owned()));
         }
 
@@ -383,6 +391,42 @@ mod test {
     }
 
     mint_db_test!(provide_mint_db);
+
+    #[tokio::test]
+    async fn inner_does_not_lose_wakeup_during_initialization() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let conn = PostgresConnection {
+            error: Arc::new(Mutex::new(None)),
+            timeout: Duration::from_secs(5),
+            result: Arc::new(OnceLock::new()),
+            notify: Arc::new(Notify::new()),
+        };
+
+        // Hold `error` so `inner()` registers its notification waiter and then
+        // suspends before awaiting `notified`, reproducing the race window
+        // where the background connect task calls `notify_waiters()`.
+        let guard = conn.error.lock().await;
+        let mut fut = Box::pin(conn.inner());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        conn.notify.notify_waiters();
+        drop(guard);
+
+        let result = tokio::time::timeout(Duration::from_millis(500), fut)
+            .await
+            .expect("inner() must not lose wakeup and hang until timeout");
+        assert!(
+            matches!(
+                result,
+                Err(cdk_common::database::Error::Internal(ref msg)) if msg == "Failed connection"
+            ),
+            "expected immediate wake-up without Timeout, got: {result:?}"
+        );
+    }
 
     #[tokio::test]
     async fn mint_pool_accepts_single_connection_configuration() {
