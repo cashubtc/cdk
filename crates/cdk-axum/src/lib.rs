@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use auth::create_auth_router;
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+};
+use axum::http::HeaderValue;
 use axum::middleware::from_fn;
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -39,45 +43,31 @@ pub async fn create_mint_router(mint: Arc<Mint>, custom_methods: Vec<String>) ->
     create_mint_router_with_custom_cache(mint, Default::default(), custom_methods, false).await
 }
 
+const CORS_ALLOW_ORIGIN: HeaderValue = HeaderValue::from_static("*");
+const CORS_ALLOW_METHODS: HeaderValue = HeaderValue::from_static("GET, POST, OPTIONS");
+const CORS_ALLOW_HEADERS: HeaderValue = HeaderValue::from_static("*");
+
 async fn cors_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let allowed_headers = "*";
-
     // Handle preflight requests
     if req.method() == axum::http::Method::OPTIONS {
         let mut response = Response::new("".into());
-        response.headers_mut().insert(
-            "Access-Control-Allow-Origin",
-            "*".parse().expect("Valid header value"),
-        );
-        response.headers_mut().insert(
-            "Access-Control-Allow-Methods",
-            "GET, POST, OPTIONS".parse().expect("Valid header value"),
-        );
-        response.headers_mut().insert(
-            "Access-Control-Allow-Headers",
-            allowed_headers.parse().expect("Valid header value"),
-        );
+        let headers = response.headers_mut();
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, CORS_ALLOW_ORIGIN);
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, CORS_ALLOW_METHODS);
+        headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS);
         return response;
     }
 
     // Call the next handler
     let mut response = next.run(req).await;
 
-    response.headers_mut().insert(
-        "Access-Control-Allow-Origin",
-        "*".parse().expect("Valid header value"),
-    );
-    response.headers_mut().insert(
-        "Access-Control-Allow-Methods",
-        "GET, POST, OPTIONS".parse().expect("Valid header value"),
-    );
-    response.headers_mut().insert(
-        "Access-Control-Allow-Headers",
-        allowed_headers.parse().expect("Valid header value"),
-    );
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, CORS_ALLOW_ORIGIN);
+    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, CORS_ALLOW_METHODS);
+    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS);
 
     response
 }

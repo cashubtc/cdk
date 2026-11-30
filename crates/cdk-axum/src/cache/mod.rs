@@ -8,6 +8,7 @@
 //!
 //! This mod also provides common backend implementations as well, such as In
 //! Memory (default) and Redis.
+use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,7 +207,36 @@ impl HttpCache {
             storage: Arc::new(storage),
         }
     }
+}
 
+struct LimitedSha256Writer {
+    hasher: Sha256,
+    bytes_written: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for LimitedSha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next_len = self.bytes_written.saturating_add(buf.len());
+        if next_len > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache key payload exceeds maximum size",
+            ));
+        }
+        self.hasher.update(buf);
+        self.bytes_written = next_len;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl HttpCache {
     /// Calculate a cache key from a serializable value.
     ///
     /// Usually the input is the request body or query parameters.
@@ -223,22 +253,35 @@ impl HttpCache {
     where
         K: Serialize,
     {
-        let json_value = match serde_json::to_vec(key) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!("Failed to serialize key: {:?}", err);
-                return None;
-            }
+        let mut writer = LimitedSha256Writer {
+            hasher: Sha256::new(),
+            bytes_written: 0,
+            max_bytes: MAX_PAYLOAD_SIZE,
+            exceeded: false,
         };
 
-        if json_value.len() > MAX_PAYLOAD_SIZE {
-            tracing::warn!("Key size is too large: {}", json_value.len());
+        if let Err(err) = serde_json::to_writer(&mut writer, key) {
+            if writer.exceeded {
+                tracing::warn!("Key size is too large: > {}", MAX_PAYLOAD_SIZE);
+            } else {
+                tracing::warn!("Failed to serialize key: {:?}", err);
+            }
             return None;
         }
 
-        let first_hash = Sha256::digest(json_value);
+        let first_hash = writer.hasher.finalize();
         let second_hash = Sha256::digest(first_hash);
         Some(HttpCacheKey(second_hash.into()))
+    }
+
+    /// Get raw serialized bytes from the cache without deserializing.
+    pub async fn get_raw(self: &Arc<Self>, key: &HttpCacheKey) -> Option<Vec<u8>> {
+        self.storage.get(key).await
+    }
+
+    /// Store pre-serialized bytes directly in the cache without re-serializing.
+    pub async fn set_raw(self: &Arc<Self>, key: HttpCacheKey, bytes: Vec<u8>) {
+        self.storage.set(key, bytes).await;
     }
 
     /// Get a value from the cache.
