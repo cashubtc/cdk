@@ -681,6 +681,10 @@ pub enum QuoteState {
     Paid,
     Pending,
     Issued,
+    /// Melt quote whose payment outcome is not known yet
+    Unknown,
+    /// Melt quote whose payment failed
+    Failed,
 }
 
 impl From<cdk::nuts::nut05::QuoteState> for QuoteState {
@@ -689,8 +693,8 @@ impl From<cdk::nuts::nut05::QuoteState> for QuoteState {
             cdk::nuts::nut05::QuoteState::Unpaid => QuoteState::Unpaid,
             cdk::nuts::nut05::QuoteState::Paid => QuoteState::Paid,
             cdk::nuts::nut05::QuoteState::Pending => QuoteState::Pending,
-            cdk::nuts::nut05::QuoteState::Unknown => QuoteState::Unpaid,
-            cdk::nuts::nut05::QuoteState::Failed => QuoteState::Unpaid,
+            cdk::nuts::nut05::QuoteState::Unknown => QuoteState::Unknown,
+            cdk::nuts::nut05::QuoteState::Failed => QuoteState::Failed,
         }
     }
 }
@@ -702,6 +706,8 @@ impl From<QuoteState> for cdk::nuts::nut05::QuoteState {
             QuoteState::Paid => cdk::nuts::nut05::QuoteState::Paid,
             QuoteState::Pending => cdk::nuts::nut05::QuoteState::Pending,
             QuoteState::Issued => cdk::nuts::nut05::QuoteState::Paid, // Map issued to paid for melt quotes
+            QuoteState::Unknown => cdk::nuts::nut05::QuoteState::Unknown,
+            QuoteState::Failed => cdk::nuts::nut05::QuoteState::Failed,
         }
     }
 }
@@ -723,6 +729,8 @@ impl From<QuoteState> for cdk::nuts::MintQuoteState {
             QuoteState::Paid => cdk::nuts::MintQuoteState::Paid,
             QuoteState::Issued => cdk::nuts::MintQuoteState::Issued,
             QuoteState::Pending => cdk::nuts::MintQuoteState::Unpaid,
+            // Melt-only states, a mint quote is never in them
+            QuoteState::Unknown | QuoteState::Failed => cdk::nuts::MintQuoteState::Unpaid,
         }
     }
 }
@@ -847,6 +855,47 @@ mod tests {
         assert_eq!(decoded.unit, quote.unit);
         assert_eq!(decoded.state, quote.state);
         assert_eq!(encode_mint_quote(decoded).unwrap(), json);
+    }
+
+    /// A failed or unknown melt payment must not come back as unpaid, either
+    /// to the app or through an FFI wallet database.
+    #[test]
+    fn melt_quote_keeps_failed_and_unknown_states() {
+        let ffi_quote = MeltQuote {
+            id: "quote-id".to_string(),
+            mint_url: Some(MintUrl {
+                url: "https://mint.example.com".to_string(),
+            }),
+            amount: Amount::new(100),
+            unit: CurrencyUnit::Sat,
+            request: "payment-request".to_string(),
+            fee_reserve: Amount::new(1),
+            state: QuoteState::Unpaid,
+            expiry: 1_000,
+            payment_proof: None,
+            estimated_blocks: None,
+            fee_index: None,
+            payment_method: PaymentMethod::Bolt11,
+            used_by_operation: None,
+            version: 0,
+        };
+        let mut quote = cdk::wallet::MeltQuote::try_from(ffi_quote).unwrap();
+
+        for state in [
+            cdk::nuts::nut05::QuoteState::Failed,
+            cdk::nuts::nut05::QuoteState::Unknown,
+        ] {
+            assert_eq!(
+                cdk::nuts::nut05::QuoteState::from(QuoteState::from(state)),
+                state
+            );
+
+            quote.state = state;
+            let ffi = MeltQuote::from(quote.clone());
+            assert_ne!(ffi.state, QuoteState::Unpaid);
+            let round_trip = cdk::wallet::MeltQuote::try_from(ffi).unwrap();
+            assert_eq!(round_trip.state, state);
+        }
     }
 
     #[test]
