@@ -16,6 +16,20 @@ use crate::auth::AuthHeader;
 use crate::ws::main_websocket;
 use crate::MintState;
 
+/// Wrap pre-serialized JSON bytes in an HTTP 200 `application/json` response.
+#[inline]
+pub(crate) fn json_bytes_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response()
+}
+
 /// Macro to add cache to endpoint
 #[macro_export]
 macro_rules! post_cache_wrapper {
@@ -26,7 +40,7 @@ macro_rules! post_cache_wrapper {
             auth: AuthHeader,
             state: State<MintState>,
             payload: Json<$request_type>,
-        ) -> Result<Json<$response_type>, Response> {
+        ) -> Result<Response, Response> {
             use std::ops::Deref;
             let json_extracted_payload = payload.deref();
             let State(mint_state) = state.clone();
@@ -34,16 +48,25 @@ macro_rules! post_cache_wrapper {
                 Some(key) => key,
                 None => {
                     // Could not calculate key, just return the handler result
-                    return $handler(auth, state, payload).await;
+                    return $handler(auth, state, payload)
+                        .await
+                        .map(IntoResponse::into_response);
                 }
             };
-            if let Some(cached_response) = mint_state.cache.get::<$response_type>(&cache_key).await
-            {
-                return Ok(Json(cached_response));
+            if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
+                return Ok($crate::router_handlers::json_bytes_response(cached_bytes));
             }
             let response = $handler(auth, state, payload).await?;
-            mint_state.cache.set(cache_key, &response.deref()).await;
-            Ok(response)
+            match serde_json::to_vec(response.deref()) {
+                Ok(bytes) => {
+                    mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+                    Ok($crate::router_handlers::json_bytes_response(bytes))
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to serialize cached response: {:?}", err);
+                    Ok(response.into_response())
+                }
+            }
         }
     };
 }

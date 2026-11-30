@@ -18,7 +18,7 @@ use cdk::nuts::{
     MeltQuoteBolt12Request, MeltQuoteCustomRequest, MeltQuoteOnchainRequest,
     MintQuoteBolt11Request, MintQuoteBolt11Response, MintQuoteBolt12Request,
     MintQuoteBolt12Response, MintQuoteCustomRequest, MintQuoteOnchainRequest,
-    MintQuoteOnchainResponse, MintRequest, MintResponse, PaymentMethod,
+    MintQuoteOnchainResponse, MintRequest, PaymentMethod,
 };
 use cdk::{MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse};
 use serde::de::DeserializeOwned;
@@ -74,6 +74,17 @@ where
 
 /// Serialize a `MeltQuoteResponse` into an HTTP JSON response that carries the
 /// per-variant payload shape rather than the enum tag.
+fn melt_quote_response_to_json_bytes(
+    response: &MeltQuoteResponse<QuoteId>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    match response {
+        MeltQuoteResponse::Bolt11(r) => serde_json::to_vec(r),
+        MeltQuoteResponse::Bolt12(r) => serde_json::to_vec(r),
+        MeltQuoteResponse::Onchain(r) => serde_json::to_vec(r),
+        MeltQuoteResponse::Custom((_, r)) => serde_json::to_vec(r),
+    }
+}
+
 fn melt_quote_response_to_json(response: MeltQuoteResponse<QuoteId>) -> Response {
     match response {
         MeltQuoteResponse::Bolt11(r) => Json(r).into_response(),
@@ -428,9 +439,7 @@ pub async fn cache_post_mint_custom(
     state: State<MintState>,
     method: Path<String>,
     payload: Json<MintRequest<QuoteId>>,
-) -> Result<Json<MintResponse>, Response> {
-    use std::ops::Deref;
-
+) -> Result<Response, Response> {
     let State(mint_state) = state;
     let method = method.0;
     let payload = payload.0;
@@ -458,25 +467,30 @@ pub async fn cache_post_mint_custom(
                 .await
                 .map_err(into_response)?;
 
-            return Ok(Json(result));
+            return Ok(Json(result).into_response());
         }
     };
 
-    if let Some(cached_response) = mint_state.cache.get::<MintResponse>(&cache_key).await {
-        return Ok(Json(cached_response));
+    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
 
-    let result = Json(
-        mint_state
-            .mint
-            .post_mint(&payment_method, payload)
-            .await
-            .map_err(into_response)?,
-    );
+    let result = mint_state
+        .mint
+        .post_mint(&payment_method, payload)
+        .await
+        .map_err(into_response)?;
 
-    mint_state.cache.set(cache_key, result.deref()).await;
-
-    Ok(result)
+    match serde_json::to_vec(&result) {
+        Ok(bytes) => {
+            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+            Ok(crate::router_handlers::json_bytes_response(bytes))
+        }
+        Err(err) => {
+            tracing::warn!("Failed to serialize mint response for cache: {:?}", err);
+            Ok(Json(result).into_response())
+        }
+    }
 }
 
 /// Cached version of post_melt_custom for NUT-19 caching support
@@ -524,21 +538,24 @@ pub async fn cache_post_melt_custom(
             }
         };
 
-    if let Some(cached_response) = mint_state
-        .cache
-        .get::<MeltQuoteResponse<QuoteId>>(&cache_key)
-        .await
-    {
-        return Ok(melt_quote_response_to_json(cached_response));
+    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
 
     let result = process_melt_request(prefer, &mint_state, &payment_method, parsed_payload)
         .await
         .map_err(into_response)?;
 
-    mint_state.cache.set(cache_key, &result).await;
-
-    Ok(melt_quote_response_to_json(result))
+    match melt_quote_response_to_json_bytes(&result) {
+        Ok(bytes) => {
+            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+            Ok(crate::router_handlers::json_bytes_response(bytes))
+        }
+        Err(err) => {
+            tracing::warn!("Failed to serialize melt response for cache: {:?}", err);
+            Ok(melt_quote_response_to_json(result))
+        }
+    }
 }
 
 /// Reads the melt request body, which only the onchain method spells
@@ -580,9 +597,7 @@ pub async fn cache_post_batch_mint(
     state: State<MintState>,
     method: Path<String>,
     payload: Json<BatchMintRequest<QuoteId>>,
-) -> Result<Json<MintResponse>, Response> {
-    use std::ops::Deref;
-
+) -> Result<Response, Response> {
     let State(mint_state) = state;
     let method = method.0;
     let payload = payload.0;
@@ -610,25 +625,33 @@ pub async fn cache_post_batch_mint(
                 .await
                 .map_err(into_response)?;
 
-            return Ok(Json(result));
+            return Ok(Json(result).into_response());
         }
     };
 
-    if let Some(cached_response) = mint_state.cache.get::<MintResponse>(&cache_key).await {
-        return Ok(Json(cached_response));
+    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
 
-    let result = Json(
-        mint_state
-            .mint
-            .post_batch_mint(&payment_method, payload)
-            .await
-            .map_err(into_response)?,
-    );
+    let result = mint_state
+        .mint
+        .post_batch_mint(&payment_method, payload)
+        .await
+        .map_err(into_response)?;
 
-    mint_state.cache.set(cache_key, result.deref()).await;
-
-    Ok(result)
+    match serde_json::to_vec(&result) {
+        Ok(bytes) => {
+            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+            Ok(crate::router_handlers::json_bytes_response(bytes))
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Failed to serialize batch mint response for cache: {:?}",
+                err
+            );
+            Ok(Json(result).into_response())
+        }
+    }
 }
 
 #[cfg(test)]
