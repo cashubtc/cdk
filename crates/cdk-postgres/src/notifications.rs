@@ -5,14 +5,15 @@ use std::future::poll_fn;
 use cdk_common::database::mint::{MintStateChange, MintStateChanges};
 use cdk_common::database::Error;
 use cdk_common::Amount;
+use cdk_sql_common::pool::DatabaseConfig;
 use futures_util::stream;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::{AsyncMessage, Client, Connection};
 
-use super::{tls, PgConfig, SslMode};
+use super::{PgConfig, SslMode};
 
 pub(super) async fn subscribe(config: &PgConfig) -> Result<MintStateChanges, Error> {
-    let (connection_config, tls) = tls::configure(&config.url, config.tls_mode.as_deref())?;
+    let (connection_config, tls) = config.driver_config()?;
     let connect = async {
         match tls {
             SslMode::NoTls(tls) => {
@@ -27,7 +28,7 @@ pub(super) async fn subscribe(config: &PgConfig) -> Result<MintStateChanges, Err
             }
         }
     };
-    tokio::time::timeout(config.connection_timeout, connect)
+    tokio::time::timeout(config.default_timeout(), connect)
         .await
         .map_err(|err| Error::Database(Box::new(err)))?
 }

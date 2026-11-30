@@ -630,7 +630,6 @@ impl Mint {
         let keyset_drain_handle = task_state.keyset_drain_handle.take();
         if let Some(handle) = task_state.database_notifications.take() {
             handle.stop().await;
-            self.pubsub_manager.enable_database_notifications();
         }
 
         // If nothing to stop, return early

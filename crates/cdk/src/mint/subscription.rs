@@ -284,18 +284,22 @@ pub struct PubSubManager {
     database_status: watch::Sender<Option<bool>>,
 }
 
-pub(super) struct DatabaseNotificationTask(JoinHandle<()>);
+pub(super) struct DatabaseNotificationTask {
+    handle: JoinHandle<()>,
+    status: watch::Sender<Option<bool>>,
+}
 
 impl DatabaseNotificationTask {
     pub(super) async fn stop(mut self) {
-        self.0.abort();
-        let _ = (&mut self.0).await;
+        self.handle.abort();
+        let _ = (&mut self.handle).await;
     }
 }
 
 impl Drop for DatabaseNotificationTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.handle.abort();
+        self.status.send_replace(Some(false));
     }
 }
 
@@ -352,32 +356,37 @@ impl PubSubManager {
         let manager = Arc::downgrade(self);
         let db = self.spec.db.clone();
         let status = self.database_status.clone();
-        Ok(Some(DatabaseNotificationTask(tokio::spawn(async move {
+        let task_status = status.clone();
+        let handle = tokio::spawn(async move {
             let mut changes = changes;
             loop {
                 if let Err(err) = Self::forward_changes(&manager, &mut changes).await {
                     tracing::warn!("Mint state notification stream ended: {err}");
                 }
-                status.send_replace(Some(false));
+                task_status.send_replace(Some(false));
+                let mut backoff = Duration::from_secs(1);
+                let max_backoff = Duration::from_secs(30);
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(backoff).await;
                     if manager.strong_count() == 0 {
                         return;
                     }
                     match db.subscribe_to_state_changes().await {
                         Ok(Some(stream)) => {
                             changes = stream;
-                            status.send_replace(Some(true));
+                            task_status.send_replace(Some(true));
                             break;
                         }
                         Ok(None) => return,
                         Err(err) => {
-                            tracing::warn!("Could not reconnect mint state notifications: {err}")
+                            tracing::warn!("Could not reconnect mint state notifications: {err}");
+                            backoff = (backoff * 2).min(max_backoff);
                         }
                     }
                 }
             }
-        }))))
+        });
+        Ok(Some(DatabaseNotificationTask { handle, status }))
     }
 
     async fn forward_changes(
