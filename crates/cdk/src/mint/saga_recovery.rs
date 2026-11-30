@@ -49,7 +49,7 @@ pub(crate) async fn process_melt_saga_outcome(
     pubsub: &PubSubManager,
     mint: &Mint,
 ) -> Result<(), Error> {
-    let Some(mut lease) = MeltLease::claim(db, quote).await? else {
+    let Some(mut lease) = MeltLease::claim(db, quote, &mint.operations).await? else {
         return Ok(());
     };
     let result = lease
