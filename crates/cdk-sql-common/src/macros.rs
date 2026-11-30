@@ -7,15 +7,18 @@ macro_rules! unpack_into {
     (let ($($var:ident),+) = $array:expr) => {
         #[allow(unused_parens)]
         let ($($var),+) = {
-            let mut vec = $array.to_vec();
-            vec.reverse();
+            let vec: Vec<_> = $array;
             let required = 0 $(+ {let _ = stringify!($var); 1})+;
             if vec.len() < required {
                  Err($crate::ConversionError::MissingColumn(required, vec.len()))?;
             }
+            let mut iter = vec.into_iter();
             (
                 $(
-                    vec.pop().expect(&format!("Checked length already for {}", stringify!($var)))
+                    {
+                        let _ = stringify!($var);
+                        iter.next().expect("Checked length already")
+                    }
                 ),+
             )
         };

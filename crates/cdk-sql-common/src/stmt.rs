@@ -195,12 +195,15 @@ pub fn split_sql_parts(input: &str) -> Result<Vec<SqlPart>, SqlParseError> {
 
 type Cache = HashMap<String, (Vec<SqlPart>, Option<Arc<str>>)>;
 
+const MAX_STATEMENT_CACHE_ENTRIES: usize = 512;
+
 /// Sql message
 #[derive(Debug, Clone, Default)]
 pub struct Statement {
     cache: Arc<RwLock<Cache>>,
     cached_sql: Option<Arc<str>>,
     sql: Option<String>,
+    positional: Option<(String, Vec<Value>)>,
     /// The SQL statement
     pub parts: Vec<SqlPart>,
     /// The expected response type
@@ -208,6 +211,16 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// Creates a statement directly from pre-formatted `$1..$n` SQL and positional values,
+    /// bypassing placeholder parsing, cache locking, and linear bind scans.
+    #[inline]
+    pub fn from_positional(sql: String, values: Vec<Value>) -> Self {
+        Self {
+            positional: Some((sql, values)),
+            ..Default::default()
+        }
+    }
+
     /// Creates a new statement
     fn new(sql: &str, cache: Arc<RwLock<Cache>>) -> Result<Self, SqlParseError> {
         let parsed = cache
@@ -221,21 +234,29 @@ impl Statement {
                 parts,
                 cached_sql,
                 sql: None,
+                positional: None,
                 cache,
                 ..Default::default()
             })
         } else {
             let parts = split_sql_parts(sql)?;
 
-            if let Ok(mut cache) = cache.write() {
-                cache.insert(sql.to_owned(), (parts.clone(), None));
+            let inserted = if let Ok(mut cache) = cache.write() {
+                if cache.len() < MAX_STATEMENT_CACHE_ENTRIES {
+                    cache.insert(sql.to_owned(), (parts.clone(), None));
+                    true
+                } else {
+                    false
+                }
             } else {
                 tracing::warn!("Failed to acquire write lock for SQL statement cache");
-            }
+                false
+            };
 
             Ok(Self {
                 parts,
-                sql: Some(sql.to_owned()),
+                sql: if inserted { Some(sql.to_owned()) } else { None },
+                positional: None,
                 cache,
                 ..Default::default()
             })
@@ -248,6 +269,10 @@ impl Statement {
     /// to be more widely supported, although it can be reimplemented with other formats since part
     /// is public
     pub fn to_sql(self) -> Result<(String, Vec<Value>), Error> {
+        if let Some(positional) = self.positional {
+            return Ok(positional);
+        }
+
         let has_set_placeholder = self.parts.iter().any(|part| {
             matches!(
                 part,
@@ -257,53 +282,55 @@ impl Statement {
 
         if let (false, Some(cached_sql)) = (has_set_placeholder, self.cached_sql) {
             let sql = cached_sql.to_string();
-            let values = self
-                .parts
-                .into_iter()
-                .map(|x| match x {
-                    SqlPart::Placeholder(name, value) => {
-                        match value.ok_or(Error::MissingPlaceholder(name.to_string()))? {
-                            PlaceholderValue::Value(value) => Ok(vec![value]),
-                            PlaceholderValue::Set(values) => Ok(values),
-                        }
+            let mut values = Vec::with_capacity(self.parts.len() / 2 + 1);
+            for part in self.parts {
+                if let SqlPart::Placeholder(name, value) = part {
+                    match value.ok_or_else(|| Error::MissingPlaceholder(name.to_string()))? {
+                        PlaceholderValue::Value(value) => values.push(value),
+                        PlaceholderValue::Set(set) => values.extend(set),
                     }
-                    SqlPart::Raw(_) => Ok(vec![]),
-                })
-                .collect::<Result<Vec<_>, Error>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
+                }
+            }
             return Ok((sql, values));
         }
 
-        let mut placeholder_values = Vec::new();
+        use std::fmt::Write as _;
+
+        let mut placeholder_values = Vec::with_capacity(self.parts.len());
         let mut can_be_cached = true;
-        let sql = self
-            .parts
-            .into_iter()
-            .map(|x| match x {
+        let mut sql = String::with_capacity(self.parts.len() * 16);
+        let mut first = true;
+
+        for part in self.parts {
+            if !first {
+                sql.push(' ');
+            }
+            first = false;
+            match part {
                 SqlPart::Placeholder(name, value) => {
-                    match value.ok_or(Error::MissingPlaceholder(name.to_string()))? {
+                    match value.ok_or_else(|| Error::MissingPlaceholder(name.to_string()))? {
                         PlaceholderValue::Value(value) => {
                             placeholder_values.push(value);
-                            Ok::<_, Error>(format!("${}", placeholder_values.len()))
+                            let _ = write!(sql, "${}", placeholder_values.len());
                         }
                         PlaceholderValue::Set(mut values) => {
                             can_be_cached = false;
                             let start_size = placeholder_values.len();
                             placeholder_values.append(&mut values);
-                            let placeholders = (start_size + 1..=placeholder_values.len())
-                                .map(|i| format!("${i}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            Ok(placeholders)
+                            for idx in (start_size + 1)..=placeholder_values.len() {
+                                if idx > start_size + 1 {
+                                    sql.push_str(", ");
+                                }
+                                let _ = write!(sql, "${idx}");
+                            }
                         }
                     }
                 }
-                SqlPart::Raw(raw) => Ok(raw.trim().to_string()),
-            })
-            .collect::<Result<Vec<String>, _>>()?
-            .join(" ");
+                SqlPart::Raw(raw) => {
+                    sql.push_str(raw.trim());
+                }
+            }
+        }
 
         if can_be_cached {
             if let Some(original_sql) = self.sql {
@@ -318,6 +345,35 @@ impl Statement {
         Ok((sql, placeholder_values))
     }
 
+    fn bind_placeholder(&mut self, name: &str, value: PlaceholderValue) {
+        let mut value = Some(value);
+        let mut first_slot: Option<usize> = None;
+
+        for idx in 0..self.parts.len() {
+            let matches = matches!(
+                &self.parts[idx],
+                SqlPart::Placeholder(part_name, _) if **part_name == *name
+            );
+            if matches {
+                let bound = match value.take() {
+                    Some(v) => {
+                        first_slot = Some(idx);
+                        Some(v)
+                    }
+                    None => first_slot.and_then(|first_idx| match &self.parts[first_idx] {
+                        SqlPart::Placeholder(_, Some(v)) => Some(v.clone()),
+                        _ => None,
+                    }),
+                };
+                if let (Some(bound), SqlPart::Placeholder(_, part_value)) =
+                    (bound, &mut self.parts[idx])
+                {
+                    *part_value = Some(bound);
+                }
+            }
+        }
+    }
+
     /// Binds a given placeholder to a value.
     #[inline]
     pub fn bind<C, V>(mut self, name: C, value: V) -> Self
@@ -326,17 +382,7 @@ impl Statement {
         V: Into<Value>,
     {
         let name = name.to_string();
-        let value = value.into();
-        let value: PlaceholderValue = value.into();
-
-        for part in self.parts.iter_mut() {
-            if let SqlPart::Placeholder(part_name, part_value) = part {
-                if **part_name == *name.as_str() {
-                    *part_value = Some(value.clone());
-                }
-            }
-        }
-
+        self.bind_placeholder(&name, value.into().into());
         self
     }
 
@@ -358,19 +404,12 @@ impl Statement {
             return Err(Error::EmptyInClause(name));
         }
 
-        let value: PlaceholderValue = value
+        let values: PlaceholderValue = value
             .into_iter()
             .map(|x| x.into())
             .collect::<Vec<Value>>()
             .into();
-
-        for part in self.parts.iter_mut() {
-            if let SqlPart::Placeholder(part_name, part_value) = part {
-                if **part_name == *name.as_str() {
-                    *part_value = Some(value.clone());
-                }
-            }
-        }
+        self.bind_placeholder(&name, values);
 
         Ok(self)
     }
