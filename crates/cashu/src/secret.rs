@@ -89,9 +89,20 @@ impl Secret {
         self.as_bytes().to_vec()
     }
 
+    /// Fast O(1) check for whether the secret could possibly be a NUT-10 JSON array.
+    /// Plain hex/ASCII secrets never start with `[`, avoiding expensive `serde_json` parses.
+    #[inline]
+    pub fn looks_like_nut10(&self) -> bool {
+        self.0.trim_start().starts_with('[')
+    }
+
     /// Check if secret is P2PK secret
     pub fn is_p2pk(&self) -> bool {
         use crate::nuts::Kind;
+
+        if !self.looks_like_nut10() {
+            return false;
+        }
 
         let secret: Result<crate::nuts::nut10::Secret, serde_json::Error> =
             serde_json::from_str(&self.0);
