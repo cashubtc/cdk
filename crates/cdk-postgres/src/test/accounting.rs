@@ -163,16 +163,96 @@ async fn late_commit_is_not_lost_after_a_flush() {
 }
 
 #[tokio::test]
-async fn failed_batch_rolls_back_totals_and_retains_events() {
+async fn overflowing_keyset_does_not_block_other_keysets() {
     let (db, client, _) = setup().await;
     client.batch_execute("INSERT INTO keyset_amounts (keyset_id, total_issued) VALUES ('a', 10), ('z', 9223372036854775807);
-        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('a', 'a', 1), ('z', 'z', 1)").await.unwrap();
+        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('0', 'z', 1), ('a', 'a', 1)").await.unwrap();
+    // Even with batch_size = 1 and an earlier-sorting event_id on 'z', healthy 'a' still drains.
+    assert_eq!(db.flush_keyset_accounting(1).await.unwrap(), 1);
+    assert_eq!(count(&client, "keyset_accounting").await, 1);
+    let issued: i64 = client
+        .query_one(
+            "SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'a'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(issued, 11);
+
+    // When only overflowing events remain, flush fails and releases locks synchronously via rollback.
     assert!(db.flush_keyset_accounting(10).await.is_err());
-    // Wait for the dropped transaction's rollback by obtaining its row locks.
     client
-        .batch_execute("BEGIN; SELECT * FROM keyset_amounts ORDER BY keyset_id FOR UPDATE")
+        .batch_execute("BEGIN; SELECT * FROM keyset_accounting FOR UPDATE NOWAIT; ROLLBACK")
+        .await
+        .expect("locks must be released before flush returns Err");
+
+    // Partial headroom on 'z': apply what fits alongside healthy 'a', retaining only the overflowing event.
+    client.batch_execute("UPDATE keyset_amounts SET total_issued = 9223372036854775802 WHERE keyset_id = 'z';
+        DELETE FROM keyset_accounting WHERE event_id = '0';
+        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('1', 'z', 3), ('2', 'z', 4), ('3', 'a', 2)").await.unwrap();
+    assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 2);
+    assert_eq!(count(&client, "keyset_accounting").await, 1);
+    let issued_z: i64 = client
+        .query_one(
+            "SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'z'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(issued_z, 9_223_372_036_854_775_805);
+    assert!(db.flush_keyset_accounting(10).await.is_err());
+
+    // Once headroom is restored, the retained event flushes cleanly.
+    client
+        .batch_execute("UPDATE keyset_amounts SET total_issued = 0 WHERE keyset_id = 'z'")
         .await
         .unwrap();
+    assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 1);
+    assert_eq!(count(&client, "keyset_accounting").await, 0);
+}
+
+#[tokio::test]
+async fn failed_batch_rolls_back_totals_and_releases_locks_synchronously() {
+    let (db, client, _) = setup().await;
+    client
+        .batch_execute(
+            "INSERT INTO keyset_amounts (keyset_id, total_issued) VALUES ('a', 10);
+             INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('a', 'a', 1), ('b', 'a', 2);
+             CREATE FUNCTION reject_accounting_delete() RETURNS TRIGGER AS $$
+             BEGIN
+                 IF OLD.event_id = 'b' THEN
+                     RAISE EXCEPTION 'accounting deletion failed';
+                 END IF;
+                 RETURN OLD;
+             END;
+             $$ LANGUAGE plpgsql;
+             CREATE TRIGGER reject_accounting_delete_trigger
+             BEFORE DELETE ON keyset_accounting
+             FOR EACH ROW EXECUTE FUNCTION reject_accounting_delete();",
+        )
+        .await
+        .unwrap();
+    let err = db
+        .flush_keyset_accounting(10)
+        .await
+        .expect_err("trigger failure must fail the batch");
+    assert!(
+        format!("{err:?}").contains("accounting deletion failed"),
+        "{err:?}"
+    );
+
+    // NOWAIT verifies rollback completed before flush_keyset_accounting returned Err.
+    client
+        .batch_execute(
+            "BEGIN;
+             SELECT * FROM keyset_amounts ORDER BY keyset_id FOR UPDATE NOWAIT;
+             SELECT * FROM keyset_accounting ORDER BY event_id FOR UPDATE NOWAIT;
+             ROLLBACK",
+        )
+        .await
+        .expect("locks must already be released on error");
     assert_eq!(count(&client, "keyset_accounting").await, 2);
     let issued: i64 = client
         .query_one(
@@ -183,8 +263,12 @@ async fn failed_batch_rolls_back_totals_and_retains_events() {
         .unwrap()
         .get(0);
     assert_eq!(issued, 10);
+
     client
-        .batch_execute("UPDATE keyset_amounts SET total_issued = 0 WHERE keyset_id = 'z'; COMMIT")
+        .batch_execute(
+            "DROP TRIGGER reject_accounting_delete_trigger ON keyset_accounting;
+             DROP FUNCTION reject_accounting_delete();",
+        )
         .await
         .unwrap();
     assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 2);

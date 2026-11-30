@@ -63,22 +63,17 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     );
 
     query("INSERT INTO keyset_amounts (keyset_id, total_issued) VALUES ('a', 10), ('z', 9223372036854775807);
-        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('a', 'a', 1), ('z', 'z', 1)")
+        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('0', 'z', 1), ('a', 'a', 1)")
         .unwrap().batch(&*conn).await.unwrap();
-    assert!(db.flush_keyset_accounting(10).await.is_err());
-    // A write waits for the cancelled aggregation transaction's rollback.
-    query("UPDATE keyset_amounts SET total_issued = 0 WHERE keyset_id = 'z'")
-        .unwrap()
-        .execute(&*conn)
-        .await
-        .unwrap();
+    // An overflowing keyset with an earlier event_id must not block healthy keysets, even at batch_size = 1.
+    assert_eq!(db.flush_keyset_accounting(1).await.unwrap(), 1);
     assert_eq!(
         query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'a'")
             .unwrap()
             .pluck(&*conn)
             .await
             .unwrap(),
-        Some(Column::Integer(10))
+        Some(Column::Integer(11))
     );
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_accounting")
@@ -86,13 +81,112 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
             .pluck(&*conn)
             .await
             .unwrap(),
-        Some(Column::Integer(2))
+        Some(Column::Integer(1))
     );
+    // When only overflowing events remain, flush reports an error and retains them.
+    assert!(db.flush_keyset_accounting(10).await.is_err());
+
+    // Partial headroom: apply what fits for 'z' and healthy 'a', retaining only the overflowing event.
+    query("UPDATE keyset_amounts SET total_issued = 9223372036854775802 WHERE keyset_id = 'z';
+        DELETE FROM keyset_accounting WHERE event_id = '0';
+        INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('1', 'z', 3), ('2', 'z', 4), ('3', 'a', 2)")
+        .unwrap().batch(&*conn).await.unwrap();
     assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 2);
+    assert_eq!(
+        query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'a'")
+            .unwrap()
+            .pluck(&*conn)
+            .await
+            .unwrap(),
+        Some(Column::Integer(13))
+    );
+    assert_eq!(
+        query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'z'")
+            .unwrap()
+            .pluck(&*conn)
+            .await
+            .unwrap(),
+        Some(Column::Integer(9_223_372_036_854_775_805))
+    );
+    assert_eq!(
+        query("SELECT COUNT(*) FROM keyset_accounting")
+            .unwrap()
+            .pluck(&*conn)
+            .await
+            .unwrap(),
+        Some(Column::Integer(1))
+    );
+    assert!(db.flush_keyset_accounting(10).await.is_err());
+
+    // Once headroom is restored, the retained event flushes cleanly.
+    query("UPDATE keyset_amounts SET total_issued = 0 WHERE keyset_id = 'z'")
+        .unwrap()
+        .execute(&*conn)
+        .await
+        .unwrap();
+    assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 1);
+    assert_eq!(
+        query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'z'")
+            .unwrap()
+            .pluck(&*conn)
+            .await
+            .unwrap(),
+        Some(Column::Integer(4))
+    );
     assert!(db.flush_keyset_accounting(0).await.is_err());
     db.close().await.unwrap();
     drop(conn);
     pool.close().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn spent_proof_accounting_rejects_overflow_without_float_promotion() {
+    use cdk_common::mint::Operation;
+    use cdk_common::secret::Secret;
+    use cdk_common::{Proof, State};
+
+    let path = std::env::temp_dir().join(format!(
+        "cdk-accounting-proof-overflow-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    #[cfg(not(feature = "sqlcipher"))]
+    let config: Config = (&path).into();
+    #[cfg(feature = "sqlcipher")]
+    let config: Config = (path.clone(), "test".to_owned()).into();
+    let db = MintSqliteDatabase::new(config).await.unwrap();
+    let id = Id::from_str("00916bbf7ef91a36").unwrap();
+    let proofs = vec![
+        Proof {
+            amount: Amount::from(i64::MAX as u64 - 1),
+            keyset_id: id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        },
+        Proof {
+            amount: Amount::from(10),
+            keyset_id: id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        },
+    ];
+    let operation = Operation::new_swap(Amount::from(1), Amount::from(1), Amount::ZERO);
+    let mut tx = db.begin_transaction().await.unwrap();
+    let mut acquired = tx.add_proofs(proofs, None, &operation).await.unwrap();
+    let err = tx
+        .update_proofs_state(&mut acquired, State::Spent)
+        .await
+        .expect_err("redeemed sum exceeding i64::MAX must fail instead of promoting to REAL");
+    assert!(err.to_string().contains("overflow"), "{err}");
+    tx.rollback().await.unwrap();
+    assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 0);
+    db.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
 

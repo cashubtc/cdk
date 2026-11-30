@@ -1,6 +1,6 @@
 //! Proofs database implementation
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -220,20 +220,16 @@ where
         }
 
         if new_state == State::Spent {
-            query(
-                r#"
-                    INSERT INTO keyset_accounting (event_id, keyset_id, total_redeemed)
-                    SELECT :event_id || ':' || keyset_id, keyset_id, COALESCE(SUM(amount), 0)
-                    FROM proof
-                    WHERE y IN (:ys)
-                    GROUP BY keyset_id
-                    ORDER BY keyset_id
-                    "#,
-            )?
-            .bind("event_id", uuid::Uuid::new_v4().to_string())
-            .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
-            .execute(&self.inner)
-            .await?;
+            let mut redeemed = BTreeMap::<String, i64>::new();
+            for proof in proofs.iter() {
+                let total = redeemed.entry(proof.keyset_id.to_string()).or_default();
+                *total = total
+                    .checked_add(i64::try_from(proof.amount.to_u64())?)
+                    .ok_or_else(|| Error::Internal("Keyset accounting overflow".to_owned()))?;
+            }
+            for (keyset_id, amount) in redeemed {
+                self.journal_accounting(keyset_id, 0, amount, 0).await?;
+            }
         }
 
         proofs.state = new_state;
