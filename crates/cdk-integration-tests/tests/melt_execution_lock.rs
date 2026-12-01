@@ -14,7 +14,7 @@ use cashu::dhke::construct_proofs;
 use cashu::nuts::{MeltRequest, MintQuoteState, PreMintSecrets, Proofs, ProofsMethods, State};
 use cashu::{Amount, BlindSignature, Bolt11Invoice, CurrencyUnit, PaymentMethod};
 use cdk::amount::SplitTarget;
-use cdk::mint::{Mint, MintBuilder, MintInput, MintMeltLimits};
+use cdk::mint::{Admission, Mint, MintBuilder, MintInput, MintMeltLimits};
 use cdk::nuts::MeltQuoteState;
 use cdk::types::{FeeReserve, QuoteTTL};
 use cdk_common::mint::{MeltSagaState, OperationKind, SagaStateEnum};
@@ -241,6 +241,7 @@ impl Signatory for GatedSignatory {
     async fn blind_sign(
         &self,
         messages: Vec<cdk_common::BlindedMessage>,
+        admission: Admission,
     ) -> Result<Vec<cdk_common::BlindSignature>, cdk::Error> {
         if self.enabled.load(Ordering::SeqCst) {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -249,7 +250,7 @@ impl Signatory for GatedSignatory {
                 self.resume[call].notified().await;
             }
         }
-        self.inner.blind_sign(messages).await
+        self.inner.blind_sign(messages, admission).await
     }
 
     async fn verify_proofs(&self, proofs: Vec<cdk_common::Proof>) -> Result<(), cdk::Error> {

@@ -17,7 +17,7 @@ use cdk_signatory::signatory::SignatoryKeySet;
 
 use super::lease::{check_melt_lease, commit_melt_completion};
 use crate::mint::subscription::PubSubManager;
-use crate::mint::MeltQuote;
+use crate::mint::{Admission, MeltQuote};
 use crate::Mint;
 
 /// Retrieves fee and amount configuration for the keyset matching the change outputs.
@@ -563,9 +563,10 @@ pub(super) async fn process_melt_change(
         blinded_messages_to_sign.push(blinded_message);
     }
 
-    // External call: sign change outputs (no DB transaction held)
+    // External call: sign change outputs (no DB transaction held). The melt is
+    // already paid, so wait for the signatory rather than be refused.
     let change_sigs = mint
-        .blind_sign(blinded_messages_to_sign.clone())
+        .blind_sign(blinded_messages_to_sign.clone(), Admission::Unbounded)
         .await
         .inspect_err(|err| {
             tracing::error!(

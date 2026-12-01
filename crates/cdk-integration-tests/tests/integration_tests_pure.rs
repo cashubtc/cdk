@@ -27,7 +27,7 @@ use cashu::{
     BlindedMessage, CurrencyUnit, Id, KeySet, KeySetInfo, MeltRequest, NotificationPayload,
     PaymentMethod, PreMintSecrets, ProofState, SecretKey, SpendingConditions, State, SwapRequest,
 };
-use cdk::mint::Mint;
+use cdk::mint::{Admission, Mint};
 use cdk::nuts::nut00::ProofsMethods;
 use cdk::subscription::Params;
 use cdk::types::QuoteTTL;
@@ -2460,7 +2460,10 @@ async fn test_restore_from_expired_keyset() {
         keyset.id,
         SecretKey::generate().public_key(),
     );
-    let signatures = mint.blind_sign(vec![output.clone()]).await.unwrap();
+    let signatures = mint
+        .blind_sign(vec![output.clone()], Admission::Unbounded)
+        .await
+        .unwrap();
     assert!(signatures[0].dleq.is_some());
 
     let mut tx = MintDatabase::begin_transaction(store.as_ref())
