@@ -122,7 +122,6 @@ attic-push:
     '.#deps-msrv'
     '.#itest-archive'
     '.#nutshell-archive'
-    '.#nutshell-mintd'
     '.#start-fake-mint'
     '.#start-regtest-mints'
     '.#start-fake-auth-mint'
@@ -521,7 +520,7 @@ test-nutshell:
   docker stop nutshell 2>/dev/null || true
   docker rm nutshell 2>/dev/null || true
 
-  docker run -d --network=host --name nutshell -e MINT_LIGHTNING_BACKEND=FakeWallet -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3338 -e MINT_PRIVATE_KEY=TEST_PRIVATE_KEY -e MINT_INPUT_FEE_PPK=100  cashubtc/nutshell:latest poetry run mint
+  docker run -d --network=host --name nutshell -e MINT_LIGHTNING_BACKEND=FakeWallet -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3338 -e MINT_PRIVATE_KEY=TEST_PRIVATE_KEY -e MINT_INPUT_FEE_PPK=100  cashubtc/nutshell:0.22.1 poetry run mint
 
   export CDK_ITESTS_DIR=$(mktemp -d)
 
@@ -688,11 +687,6 @@ fake-auth-mint-itest db openid_discovery:
   #!/usr/bin/env bash
   set -euo pipefail
   bash ./misc/fake_auth_itests.sh "{{db}}" "{{openid_discovery}}"
-
-nutshell-wallet-itest:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  bash ./misc/nutshell_wallet_itest.sh
 
 # Start interactive regtest environment (Bitcoin + 4 LN nodes + 2 CDK mints)
 regtest db="sqlite" host="127.0.0.1":

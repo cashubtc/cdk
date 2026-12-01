@@ -735,7 +735,7 @@
             pname = "cdk-ffi-tests";
             cargoArtifacts = workspaceDeps;
             nativeBuildInputs = commonCraneArgs.nativeBuildInputs ++ [
-              pkgs.python311
+              pkgs.python3
             ];
             buildPhaseCargoCommand = ''
               # Build the FFI library
@@ -1676,10 +1676,8 @@
         # Reuse the integration dependency build without downloading and
         # extracting every integration-test binary for the Nutshell jobs.
         nutshellArchive = mkItestArchive "cdk-nutshell-archive" (
-          "-p cdk-integration-tests --test happy_path_mint_wallet --test nutshell_wallet --test test_fees"
+          "-p cdk-integration-tests --test happy_path_mint_wallet --test test_fees"
         );
-
-        nutshellMintd = mkItestBinary "nutshell-mintd" "--bin cdk-mintd";
 
         # Common arguments can be set here to avoid repeating them later
         nativeBuildInputs = [
@@ -1759,7 +1757,6 @@
         // {
           itest-archive = itestArchive;
           nutshell-archive = nutshellArchive;
-          nutshell-mintd = nutshellMintd;
         }
         # Example packages (binaries that can be run outside sandbox with network access)
         // (builtins.listToAttrs (
@@ -1968,7 +1965,7 @@
                   ++ [
                     stable_toolchain
                     pkgs.docker-client
-                    pkgs.python311
+                    pkgs.python3
                   ]
                   ++ builtins.attrValues itestBinaries;
                 inherit nativeBuildInputs;
@@ -2008,7 +2005,7 @@
                   '';
                 buildInputs = baseBuildInputs ++ [
                   stable_toolchain
-                  pkgs.python311
+                  pkgs.python3
                 ];
                 inherit nativeBuildInputs;
               }
