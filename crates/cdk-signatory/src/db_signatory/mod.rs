@@ -1438,7 +1438,8 @@ mod test {
             0,
             None,
             cdk_common::nut02::KeySetVersion::Version01,
-        );
+        )
+        .unwrap();
 
         assert_eq!(keyset.unit, CurrencyUnit::Sat);
         assert_eq!(keyset.keys.len(), 2);
@@ -1488,7 +1489,8 @@ mod test {
             0,
             None,
             cdk_common::nut02::KeySetVersion::Version00,
-        );
+        )
+        .unwrap();
 
         assert_eq!(keyset.unit, CurrencyUnit::Sat);
         assert_eq!(keyset.keys.len(), 2);
@@ -1603,7 +1605,8 @@ mod test {
             0,
             None,
             cdk_common::nut02::KeySetVersion::Version00,
-        );
+        )
+        .unwrap();
 
         assert_eq!(keyset.unit, CurrencyUnit::Sat);
         assert_eq!(keyset.keys.len(), 64);
@@ -1900,7 +1903,8 @@ mod test {
             0,
             None,
             cdk_common::nut02::KeySetVersion::Version00,
-        );
+        )
+        .unwrap();
 
         assert_eq!(keyset.unit, CurrencyUnit::Auth);
         assert_eq!(keyset.keys.len(), 1);

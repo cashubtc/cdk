@@ -116,7 +116,9 @@ impl TryFrom<Proof> for cdk::nuts::Proof {
                 .transpose()
                 .map_err(|e| FfiError::internal(format!("Invalid p2pk_e: {}", e)))?,
         };
-        cdk_proof.ensure_dleq_allowed().map_err(FfiError::internal)?;
+        cdk_proof
+            .ensure_dleq_allowed()
+            .map_err(FfiError::internal)?;
         Ok(cdk_proof)
     }
 }
