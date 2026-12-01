@@ -56,7 +56,8 @@ exclude_re = [
 
     # hash_to_curve boundary check - would require finding a message that needs exactly 2^16
     # iterations which is impractical. The < vs <= mutation is not realistically testable.
-    "crates/cashu/src/dhke.rs:49:.*replace < with",
+    # Matched by function rather than line number so the entry survives edits above it.
+    "crates/cashu/src/dhke.rs:\\d+:\\d+: replace < with <= in hash_to_curve",
 
     # Secret::drop zeroizes memory for security. Testing this properly requires unsafe memory
     # inspection. The security guarantee comes from using the zeroize crate correctly.
@@ -69,6 +70,9 @@ exclude_re = [
 
     # PeVisitor::expecting only describes invalid input; it does not affect decoding.
     "crates/cashu/src/nuts/nut00/mod.rs:.*deserialize_v4_pubkey_option.*PeVisitor.*expecting",
+
+    # VecVisitor::expecting only describes invalid input; it does not affect decoding.
+    "crates/cashu/src/util/serde_helpers.rs:.*deserialize_vec_skip_invalid.*VecVisitor.*expecting",
 
     # Both absent/null visitor methods already return Ok(None), exactly the
     # same value as Ok(Default::default()) for Option<PublicKey>.
