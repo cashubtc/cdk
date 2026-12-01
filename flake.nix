@@ -211,34 +211,43 @@
         craneLibMsrv = (crane.mkLib pkgs).overrideToolchain msrv_toolchain;
         craneLibStatic =
           if static_toolchain != null then craneLibBase.overrideToolchain static_toolchain else null;
-        craneLibNightly = craneLibBase.overrideToolchain nightly_toolchain;
 
-        # Include only checked-in fuzzing inputs. Using ./fuzz directly would also
-        # copy generated directories such as fuzz/target, corpus, and artifacts.
-        fuzzSrc = lib.fileset.unions [
-          ./fuzz/Cargo.toml
-          ./fuzz/Cargo.lock
-          ./fuzz/fuzz_targets
-          ./fuzz/seeds
-          ./fuzz/src
+        # Source for crane builds - uses lib.fileset for efficient filtering.
+        # Only Rust workspace inputs and UniFFI configs are included so edits to
+        # non-Rust files (.typos.toml, rustfmt.toml, fuzz/, binding host tests,
+        # or integration test suites) do not bust Attic check caches.
+        bindingsRustFileset = lib.fileset.unions [
+          ./bindings/dart/rust
+          ./bindings/kotlin/rust
+          ./bindings/swift/rust
+          ./bindings/go/rust
+          ./bindings/go/uniffi.toml
         ];
 
-        # Source for crane builds - uses lib.fileset for efficient filtering
-        # This is much faster than nix-gitignore when large directories (like target/) exist
-        # because it uses a whitelist approach rather than scanning everything first
-        srcFileset = lib.fileset.intersection (lib.fileset.fromSource (lib.sources.cleanSource ./.)) (
+        cratesWithoutItestFiles = lib.fileset.unions [
+          (lib.fileset.difference ./crates (
+            lib.fileset.unions [
+              ./crates/cdk-integration-tests/tests
+              ./crates/cdk-ffi/tests
+            ]
+          ))
+          # crates/cdk-integration-tests/Cargo.toml declares signatory_rotation
+          # explicitly via [[test]], so Cargo checks that path during manifest
+          # loading; postgres-tests also compiles this target.
+          ./crates/cdk-integration-tests/tests/signatory_rotation.rs
+        ];
+
+        cleanRootFileset = lib.fileset.fromSource (lib.sources.cleanSource ./.);
+
+        srcFileset = lib.fileset.intersection cleanRootFileset (
           lib.fileset.unions [
             ./Cargo.toml
             ./Cargo.lock
-            ./Cargo.lock.msrv
             ./clippy.toml
-            ./.typos.toml
-            ./rustfmt.toml
             ./README.md
-            ./.cargo
-            ./crates
-            fuzzSrc
-            ./bindings
+            (lib.fileset.maybeMissing ./.cargo/config.toml)
+            cratesWithoutItestFiles
+            bindingsRustFileset
           ]
         );
 
@@ -247,30 +256,28 @@
           fileset = srcFileset;
         };
 
-        # The integration-test harness binaries do not compile the test targets.
-        # Keep changes confined to those tests from invalidating their cache keys.
-        itestHarnessSrc = lib.fileset.toSource {
+        # Derivations that compile crates/cdk-integration-tests/tests/*.rs
+        # (workspace-clippy-all-targets, itest-archive, nutshell-archive).
+        srcWithItests = lib.fileset.toSource {
           root = ./.;
-          fileset = lib.fileset.difference srcFileset ./crates/cdk-integration-tests/tests;
+          fileset = lib.fileset.unions [
+            srcFileset
+            (lib.fileset.intersection cleanRootFileset ./crates/cdk-integration-tests/tests)
+          ];
         };
 
         # Source for MSRV builds - uses Cargo.lock.msrv with MSRV-compatible deps
-        # Use lib.fileset approach (same as src) but substitute Cargo.lock with Cargo.lock.msrv
-        # We include both lock files and use cargoLock override to point to MSRV version
         srcMsrv = lib.fileset.toSource {
           root = ./.;
-          fileset = lib.fileset.intersection (lib.fileset.fromSource (lib.sources.cleanSource ./.)) (
+          fileset = lib.fileset.intersection cleanRootFileset (
             lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock.msrv
               ./clippy.toml
-              ./.typos.toml
-              ./rustfmt.toml
               ./README.md
-              ./.cargo
-              ./crates
-              fuzzSrc
-              ./bindings
+              (lib.fileset.maybeMissing ./.cargo/config.toml)
+              cratesWithoutItestFiles
+              bindingsRustFileset
             ]
           );
         };
@@ -328,7 +335,25 @@
 
         # Independent downstream resolution avoids LDK Node 0.7's rusqlite pin.
         # Keep these endpoints in sync with crates/cdk-sqlite/Cargo.toml.
-        rusqliteCompatChecks = lib.mapAttrs
+        # Scoped to only the crates reachable from tests/rusqlite-compat so
+        # unrelated workspace changes do not invalidate these MSRV checks.
+        rusqliteCompatFileset = lib.fileset.intersection cleanRootFileset (
+          lib.fileset.unions [
+            ./Cargo.toml
+            ./README.md
+            ./crates/cashu
+            ./crates/cdk-common
+            ./crates/cdk-sql-common
+            ./crates/cdk-sqlite
+            ./crates/cdk-prometheus
+            ./crates/cdk-http-client
+            ./tests/rusqlite-compat/Cargo.toml
+            ./tests/rusqlite-compat/src
+            ./tests/rusqlite-compat/tests
+          ]
+        );
+
+        rusqliteCompatSuites = lib.mapAttrs
           (endpoint: config:
             let
               lock = builtins.fromTOML (builtins.readFile config.cargoLock);
@@ -338,12 +363,7 @@
                 version = "0.0.0";
                 src = lib.fileset.toSource {
                   root = ./.;
-                  fileset = lib.fileset.unions [
-                    srcFileset
-                    ./tests/rusqlite-compat/Cargo.toml
-                    ./tests/rusqlite-compat/src
-                    ./tests/rusqlite-compat/tests
-                  ];
+                  fileset = rusqliteCompatFileset;
                 };
                 cargoVendorDir = craneLibMsrv.vendorMultipleCargoDeps {
                   cargoLockList = [ config.cargoLock ];
@@ -352,15 +372,25 @@
                 # The nested workspace must use the target directory Crane caches.
                 CARGO_TARGET_DIR = "target";
                 postPatch = ''
+                  sed -i -E \
+                    -e '/^[[:space:]]*"bindings\/[^"]+",?[[:space:]]*$/d' \
+                    -e 's/,[[:space:]]*"bindings\/[^"]+"//g' \
+                    Cargo.toml
                   cp ${config.cargoLock} tests/rusqlite-compat/Cargo.lock
                 '';
               };
+              deps = craneLibMsrv.buildDepsOnly (args // {
+                pname = "cdk-deps-rusqlite-compat-${endpoint}";
+              });
             in
             assert map (p: p.version) sqlitePackages == [ config.version ];
-            craneLibMsrv.cargoTest (args // {
-              cargoArtifacts = craneLibMsrv.buildDepsOnly args;
-              doInstallCargoArtifacts = false;
-            }))
+            {
+              inherit deps;
+              check = craneLibMsrv.cargoTest (args // {
+                cargoArtifacts = deps;
+                doInstallCargoArtifacts = false;
+              });
+            })
           {
             min = {
               version = "0.31.0";
@@ -491,13 +521,43 @@
           else
             null;
 
-        # Nightly dependencies (separate cache due to different toolchain)
-        workspaceDepsNightly = craneLibNightly.buildDepsOnly (
-          commonCraneArgs
-          // {
-            pname = "cdk-deps-nightly";
-            cargoExtraArgs = "--workspace";
+        # macOS release-static dependencies (matches mkDarwinPackage's CARGO_PROFILE)
+        workspaceDepsDarwinStatic =
+          if isDarwin then
+            craneLib.buildDepsOnly
+              (
+                commonCraneArgs
+                // {
+                  pname = "cdk-deps-darwin-static";
+                  CARGO_PROFILE = "release-static";
+                  OPENSSL_STATIC = "1";
+                  PKG_CONFIG_ALL_STATIC = "1";
+                  cargoExtraArgs = "-p cdk-mintd -p cdk-cli --features cdk-mintd/ldk-node,cdk-mintd/postgres,cdk-mintd/prometheus,cdk-mintd/redis";
+                }
+              )
+          else
+            null;
+
+        # WASM dependencies in the `ci` profile for all wasmChecks and wasmTests
+        workspaceDepsWasm = craneLib.mkCargoDerivation (
+          {
+            inherit version cargoVendorDir;
+            pname = "cdk-deps-wasm";
+            src = craneLib.mkDummySrc commonCraneArgs;
+            cargoArtifacts = null;
+            CARGO_PROFILE = "ci";
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ ];
+            buildPhaseCargoCommand = ''
+              ${lib.concatMapStringsSep "\n" (
+                args: "cargo build --profile ci ${args} --target wasm32-unknown-unknown"
+              ) (builtins.attrValues wasmChecks)}
+              cargo test --profile ci -p cdk-common --lib --target wasm32-unknown-unknown --no-run
+            '';
+            doCheck = false;
+            doInstallCargoArtifacts = true;
           }
+          // wasmEnv
         );
 
         # Dependency layer on top of `workspaceDepsCi` for a check that selects
@@ -515,6 +575,7 @@
             // {
               pname = "cdk-deps-ci-${name}";
               src = craneLib.mkDummySrc commonCraneArgs;
+              CARGO_PROFILE = "ci";
               cargoArtifacts = workspaceDepsCi;
               buildPhaseCargoCommand = warmCommands;
               doCheck = false;
@@ -548,6 +609,13 @@
         ];
         prFeatureCheckCommand = "cargo check --profile ci -p cdk-mintd --features redis";
 
+        examplesCargoArgs = lib.concatMapStringsSep " " (name: "--example ${name}") exampleChecks;
+        itestHarnessCargoArgs = lib.concatMapStringsSep " "
+          (
+            bin: "--bin ${bin}"
+          )
+          (builtins.attrValues itestHarnessBins);
+
         # One dependency layer per check, exposed as `deps-ci-<check>` packages
         # so CI can push them to the binary cache.
         ciDepsLayers =
@@ -576,6 +644,21 @@
               cargo clippy --profile ci -p cdk-postgres
               cargo test --profile ci -p cdk-postgres --no-run
               cargo test --profile ci -p cdk-integration-tests --test signatory_rotation --no-run
+            '';
+            doc-tests = mkDepsCiLayer "doc-tests" ''
+              cargo test --profile ci --lib --workspace --no-run
+            '';
+            examples = mkDepsCiLayer "examples" ''
+              cargo build --profile ci ${examplesCargoArgs}
+            '';
+            ffi = mkDepsCiLayer "ffi" ''
+              cargo build --profile ci -p cdk-ffi --bins --lib
+              cargo build --profile ci -p cdk-ffi-dart --bins --lib
+              cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
+              cargo build --profile ci -p cdk-ffi-go --lib
+            '';
+            itest-harness = mkDepsCiLayer "itest-harness" ''
+              cargo build --profile ci ${itestHarnessCargoArgs}
             '';
           };
 
@@ -617,15 +700,14 @@
           commonCraneArgs
           // {
             pname = "cdk-examples";
-            cargoArtifacts = workspaceDeps;
-            buildPhaseCargoCommand = "cargo build --release ${
-              lib.concatMapStringsSep " " (name: "--example ${name}") exampleChecks
-            }";
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.examples;
+            buildPhaseCargoCommand = "cargo build --profile ci ${examplesCargoArgs}";
             doCheck = false;
             installPhaseCommand = ''
               mkdir -p $out/bin
               ${lib.concatMapStringsSep "\n" (
-                name: "cp target/release/examples/${name} $out/bin/"
+                name: "cp target/ci/examples/${name} $out/bin/"
               ) exampleChecks}
             '';
             doInstallCargoArtifacts = false;
@@ -658,25 +740,30 @@
         # WASM builds don't need native libs like openssl
         mkWasmBuild =
           name: cargoArgs:
-          craneLib.cargoBuild ({
-            inherit src version cargoVendorDir;
-            pname = "cdk-wasm-${name}";
-            cargoArtifacts = workspaceDeps;
-            cargoExtraArgs = "${cargoArgs} --target wasm32-unknown-unknown";
-            # WASM doesn't need native build inputs
-            nativeBuildInputs = with pkgs; [ pkg-config ];
-            buildInputs = [ ];
-            # Disable tests for WASM (can't run in sandbox)
-            doCheck = false;
-            doInstallCargoArtifacts = false;
-          });
+          craneLib.cargoBuild (
+            {
+              inherit src version cargoVendorDir;
+              pname = "cdk-wasm-${name}";
+              CARGO_PROFILE = "ci";
+              cargoArtifacts = workspaceDepsWasm;
+              cargoExtraArgs = "${cargoArgs} --target wasm32-unknown-unknown";
+              # WASM doesn't need native build inputs
+              nativeBuildInputs = with pkgs; [ pkg-config ];
+              buildInputs = [ ];
+              # Disable tests for WASM (can't run in sandbox)
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+            }
+            // wasmEnv
+          );
 
         # Doc tests check
         docTests = craneLib.cargoTest (
           commonCraneArgs
           // {
             pname = "cdk-doc-tests";
-            cargoArtifacts = workspaceDeps;
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.doc-tests;
             cargoTestExtraArgs = "--doc";
             doInstallCargoArtifacts = false;
           }
@@ -687,6 +774,7 @@
         workspaceClippyAllTargets = craneLib.mkCargoDerivation (
           commonCraneArgs
           // {
+            src = srcWithItests;
             pname = "cdk-workspace-clippy-all-targets";
             cargoArtifacts = workspaceDepsCi;
             buildPhaseCargoCommand = "cargo clippy --profile ci --workspace --all-targets -- -D warnings";
@@ -728,61 +816,79 @@
           }
         );
 
-        # FFI Python tests
-        ffiTests = craneLib.mkCargoDerivation (
+        # ========================================
+        # Language binding derivations
+        # ========================================
+
+        # Python FFI bindings: builds cdk-ffi cdylib + generates Python module
+        pythonBindings = craneLib.mkCargoDerivation (
           commonCraneArgs
           // {
-            pname = "cdk-ffi-tests";
-            cargoArtifacts = workspaceDeps;
-            nativeBuildInputs = commonCraneArgs.nativeBuildInputs ++ [
-              pkgs.python3
-            ];
+            pname = "cdk-python-bindings";
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
             buildPhaseCargoCommand = ''
-              # Build the FFI library
-              cargo build --release --package cdk-ffi
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
 
-              # Generate Python bindings
-              cargo run -p cdk-ffi --bin uniffi-bindgen generate \
-                --library target/release/libcdk_ffi.so \
+              # Build both libcdk_ffi and uniffi-bindgen in one ci-profile pass
+              cargo build --profile ci -p cdk-ffi --bins --lib
+
+              # Generate Python bindings without recompiling in debug mode
+              ./target/ci/uniffi-bindgen generate \
+                --library "target/ci/libcdk_ffi.$LIB_EXT" \
                 --language python \
-                --out-dir target/bindings/python
-
-              # Copy library to bindings directory
-              cp target/release/libcdk_ffi.so target/bindings/python/
-
-              # Run Python tests
-              python3 crates/cdk-ffi/tests/test_transactions.py
-              python3 crates/cdk-ffi/tests/test_kvstore.py
-              python3 crates/cdk-ffi/tests/test_rate_limit.py
+                --out-dir target/bindings/python \
+                --no-format
             '';
             doCheck = false;
-            installPhaseCommand = "mkdir -p $out";
+            installPhaseCommand = ''
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
+              mkdir -p $out
+              cp target/bindings/python/*.py $out/
+              cp "target/ci/libcdk_ffi.$LIB_EXT" $out/
+            '';
             doInstallCargoArtifacts = false;
           }
         );
 
-        # ========================================
-        # Language binding derivations
-        # ========================================
+        # Offline FFI Python tests (reuses cached pythonBindings without rebuilding Rust)
+        ffiTests =
+          pkgs.runCommand "cdk-ffi-tests"
+            {
+              nativeBuildInputs = [ pkgs.python3 ];
+            }
+            ''
+              mkdir -p work/target/bindings/python work/crates/cdk-ffi
+              cp -r ${pythonBindings}/* work/target/bindings/python/
+              chmod -R u+w work/target/bindings/python
+              cp -r ${./crates/cdk-ffi/tests} work/crates/cdk-ffi/tests
+              cd work
+              python3 crates/cdk-ffi/tests/test_transactions.py
+              python3 crates/cdk-ffi/tests/test_kvstore.py
+              python3 crates/cdk-ffi/tests/test_rate_limit.py
+              python3 crates/cdk-ffi/tests/test_payment_request.py
+              mkdir -p $out
+            '';
 
         # Dart FFI bindings: builds cdk-ffi-dart cdylib + generates Dart source
         dartBindings = craneLib.mkCargoDerivation (
           commonCraneArgs
           // {
             pname = "cdk-dart-bindings";
-            cargoArtifacts = workspaceDeps;
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
             buildPhaseCargoCommand = ''
-              # Build the Dart FFI cdylib
-              cargo build --release -p cdk-ffi-dart
+              # Build both the Dart FFI cdylib and uniffi-bindgen-dart in one pass
+              cargo build --profile ci -p cdk-ffi-dart --bins --lib
 
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
 
               # Use the final cdk-ffi-dart shared library (contains UniFFI metadata)
-              CDK_FFI_LIB="target/release/libcdk_ffi_dart.$LIB_EXT"
+              CDK_FFI_LIB="target/ci/libcdk_ffi_dart.$LIB_EXT"
 
               if [ ! -f "$CDK_FFI_LIB" ]; then
                 echo "ERROR: Could not find $CDK_FFI_LIB"
-                ls -la target/release/libcdk_ffi* || true
+                ls -la target/ci/libcdk_ffi* || true
                 exit 1
               fi
 
@@ -791,16 +897,18 @@
               # Generate Dart bindings via the custom uniffi-bindgen binary
               # Must run from bindings/dart/rust/ so it finds uniffi.toml
               (cd bindings/dart/rust && \
-                cargo run --release -p cdk-ffi-dart --bin uniffi-bindgen-dart -- \
+                ../../../target/ci/uniffi-bindgen-dart \
                   "../../../$CDK_FFI_LIB" --out-dir ../../../target/dart-bindings)
             '';
             doCheck = false;
             installPhaseCommand = ''
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
-              mkdir -p $out/lib/src/generated
+              mkdir -p $out/lib/src/generated $out/prebuilt/${hostTarget}
               cp target/dart-bindings/*.dart $out/lib/src/generated/
-              cp target/release/libcdk_ffi_dart.$LIB_EXT $out/lib/src/generated/
+              # Stage under prebuilt/<triple>/ so hook/build.dart skips invoking cargo
+              cp target/ci/libcdk_ffi_dart.$LIB_EXT $out/prebuilt/${hostTarget}/
             '';
+            doInstallCargoArtifacts = false;
           }
         );
 
@@ -809,16 +917,17 @@
           commonCraneArgs
           // {
             pname = "cdk-kotlin-bindings";
-            cargoArtifacts = workspaceDeps;
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
             buildPhaseCargoCommand = ''
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
 
-              # Build for host target
-              cargo build --release -p cdk-ffi-kotlin --target "${hostTarget}"
+              # Build for host target (omit --target so Cargo reuses ciDepsLayers.ffi)
+              cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
 
               # Generate Kotlin bindings
-              cargo run --release -p cdk-ffi-kotlin --bin uniffi-bindgen-kotlin -- generate \
-                --library "target/${hostTarget}/release/libcdk_ffi_kotlin.$LIB_EXT" \
+              ./target/ci/uniffi-bindgen-kotlin generate \
+                --library "target/ci/libcdk_ffi_kotlin.$LIB_EXT" \
                 --language kotlin \
                 --config bindings/kotlin/rust/uniffi.toml \
                 --out-dir target/kotlin-bindings \
@@ -835,12 +944,13 @@
               cp -r target/kotlin-bindings/org $out/cdk-jvm/src/main/kotlin/
 
               # Copy native library
-              cp "target/${hostTarget}/release/libcdk_ffi_kotlin.$LIB_EXT" \
+              cp "target/ci/libcdk_ffi_kotlin.$LIB_EXT" \
                 "$out/cdk-jvm/src/main/resources/libcdk_ffi_kotlin.$LIB_EXT"
 
               # Strip debug symbols
               strip -x "$out/cdk-jvm/src/main/resources/libcdk_ffi_kotlin.$LIB_EXT" 2>/dev/null || true
             '';
+            doInstallCargoArtifacts = false;
           }
         );
 
@@ -876,22 +986,23 @@
           commonCraneArgs
           // {
             pname = "cdk-go-bindings";
-            cargoArtifacts = workspaceDeps;
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
             nativeBuildInputs = commonCraneArgs.nativeBuildInputs ++ [
               pkgs.go
               uniffiBindgenGo
             ];
             buildPhaseCargoCommand = ''
-              cargo build --release -p cdk-ffi-go
+              cargo build --profile ci -p cdk-ffi-go --lib
 
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
-              CDK_FFI_LIB="target/release/libcdk_ffi_go.$LIB_EXT"
+              CDK_FFI_LIB="target/ci/libcdk_ffi_go.$LIB_EXT"
               export GOCACHE="$TMPDIR/go-cache"
               mkdir -p "$GOCACHE"
 
               if [ ! -f "$CDK_FFI_LIB" ]; then
                 echo "ERROR: Could not find $CDK_FFI_LIB"
-                ls -la target/release/libcdk_ffi_go.* || true
+                ls -la target/ci/libcdk_ffi_go.* || true
                 exit 1
               fi
 
@@ -907,8 +1018,9 @@
 
               mkdir -p $out/bindings $out/lib
               cp -r target/go-bindings/* $out/bindings/
-              cp "target/release/libcdk_ffi_go.$LIB_EXT" $out/lib/
+              cp "target/ci/libcdk_ffi_go.$LIB_EXT" $out/lib/
             '';
+            doInstallCargoArtifacts = false;
           }
         );
 
@@ -1083,7 +1195,8 @@
           {
             inherit src version cargoVendorDir;
             pname = "cdk-wasm-tests";
-            cargoArtifacts = workspaceDeps;
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = workspaceDepsWasm;
             cargoExtraArgs = "-p cdk-common --target wasm32-unknown-unknown";
             cargoTestExtraArgs = "--lib";
             nativeBuildInputs = [
@@ -1512,7 +1625,7 @@
             commonCraneArgs
             // {
               pname = name;
-              cargoArtifacts = workspaceDeps;
+              cargoArtifacts = workspaceDepsDarwinStatic;
               inherit cargoExtraArgs;
               CARGO_PROFILE = "release-static";
 
@@ -1603,8 +1716,8 @@
             commonCraneArgs
             // {
               pname = "cdk-itest-${name}";
-              src = itestHarnessSrc;
-              cargoArtifacts = workspaceDeps;
+              CARGO_PROFILE = "ci";
+              cargoArtifacts = ciDepsLayers.itest-harness;
               inherit cargoExtraArgs;
               # Only install the specific binary, not the entire workspace
               doCheck = false;
@@ -1613,8 +1726,8 @@
 
         # Harness binaries that share the default feature set, built by one
         # cargo invocation so the workspace crates compile once instead of
-        # once per binary. A bare `--bin` selects every workspace member, so
-        # features resolve exactly as they did for the per-binary builds.
+        # once per binary. Including cdk-mintd here covers both grpc-processor
+        # and fakewallet/sqlite, eliminating separate cdk-mintd builds.
         itestHarnessBins = {
           start-fake-mint = "start_fake_mint";
           start-regtest-mints = "start_regtest_mints";
@@ -1622,11 +1735,10 @@
           start-regtest = "start_regtest";
           signatory = "signatory";
           cdk-payment-processor = "cdk-payment-processor";
+          cdk-mintd-grpc = "cdk-mintd";
         };
 
-        itestHarness = mkItestBinary "harness" (
-          lib.concatMapStringsSep " " (bin: "--bin ${bin}") (builtins.attrValues itestHarnessBins)
-        );
+        itestHarness = mkItestBinary "harness" itestHarnessCargoArgs;
 
         # Keep one package per binary for the dev shells, CI and `just`.
         itestBinaries =
@@ -1638,16 +1750,13 @@
                   ln -s ${itestHarness}/bin/${bin} $out/bin/${bin}
                 ''
             )
-            itestHarnessBins
-          // {
-            # Different feature set, so it stays a separate build.
-            cdk-mintd-grpc = mkItestBinary "cdk-mintd-grpc" "--bin cdk-mintd --no-default-features --features grpc-processor";
-          };
+            itestHarnessBins;
 
         # Nextest archive for integration tests (pre-compiled test binaries)
         mkItestArchive = name: cargoExtraArgs: craneLib.mkCargoDerivation (
           commonCraneArgs
           // {
+            src = srcWithItests;
             pname = name;
             cargoArtifacts = itestDepsCi;
             nativeBuildInputs = commonCraneArgs.nativeBuildInputs ++ [
@@ -1711,7 +1820,10 @@
           deps-ci = workspaceDepsCi;
           itest-deps-ci = itestDepsCi;
           deps-msrv = workspaceDepsMsrv;
+          deps-wasm = workspaceDepsWasm;
+          examples = examplesPackage;
           # Language bindings (cached cdylib + uniffi codegen)
+          python-bindings = pythonBindings;
           dart-bindings = dartBindings;
           kotlin-bindings = kotlinBindings;
           go-bindings = goBindings;
@@ -1719,6 +1831,10 @@
         # Static build deps (Linux only)
         // lib.optionalAttrs (muslTarget != null) {
           deps-static = workspaceDepsStatic;
+        }
+        # Darwin release-static build deps (macOS only)
+        // lib.optionalAttrs isDarwin {
+          deps-darwin-static = workspaceDepsDarwinStatic;
         }
         # Static binary packages (fully statically-linked, Linux only)
         // lib.optionalAttrs (muslTarget != null) {
@@ -1767,10 +1883,11 @@
             })
             exampleChecks
         ))
-        # Per-check dependency layers (`deps-ci-<check>`) for cache pushes
-        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers;
+        # Per-check dependency layers (`deps-ci-<check>`) and rusqlite-compat deps for cache pushes
+        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers
+        // lib.mapAttrs' (endpoint: suite: lib.nameValuePair "deps-rusqlite-compat-${endpoint}" suite.deps) rusqliteCompatSuites;
         checks =
-          lib.mapAttrs' (endpoint: check: lib.nameValuePair "rusqlite-compat-${endpoint}" check) rusqliteCompatChecks
+          lib.mapAttrs' (endpoint: suite: lib.nameValuePair "rusqlite-compat-${endpoint}" suite.check) rusqliteCompatSuites
           //
           # Generate clippy + test checks from clippyAndTestChecks attrset
           (builtins.mapAttrs (name: args: mkClippyAndTest name args) clippyAndTestChecks)
@@ -1783,23 +1900,7 @@
               })
               (builtins.attrNames msrvChecks)
           ))
-          // (builtins.listToAttrs (
-            map
-              (name: {
-                name = "msrv-${name}";
-                value = mkMsrvBuild name msrvChecks.${name};
-              })
-              (builtins.attrNames msrvChecks)
-          ))
           # Generate WASM build checks (prefixed with wasm-)
-          // (builtins.listToAttrs (
-            map
-              (name: {
-                name = "wasm-${name}";
-                value = mkWasmBuild name wasmChecks.${name};
-              })
-              (builtins.attrNames wasmChecks)
-          ))
           // (builtins.listToAttrs (
             map
               (name: {
