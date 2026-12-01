@@ -2443,8 +2443,6 @@ impl RunningMintd {
             Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
             None => self.shutdown_timeout,
         };
-        // A failed mint stop must not skip the remaining cleanup, so the error
-        // is returned only after the other services and the database close.
         let stop_result = self.mint.stop_with_timeout(stop_timeout).await;
         match &stop_result {
             Ok(report) if report.aborted > 0 => {
@@ -2459,22 +2457,36 @@ impl RunningMintd {
             }
         }
 
+        let mint_drained = stop_result.is_ok();
+        let mut result = stop_result.map(|_| ()).map_err(anyhow::Error::from);
+
         #[cfg(feature = "management-rpc")]
         {
             if let Some(rpc_server) = self.rpc_server {
-                rpc_server.stop().await?;
+                if let Err(err) = rpc_server.stop().await {
+                    tracing::error!("Mint RPC server stop failed; continuing shutdown: {}", err);
+                    result = result.and(Err(err.into()));
+                }
             }
         }
 
-        // No service may start new database work after closing the shared pools.
-        self.mint.localstore().close().await?;
-        if let Some(auth_localstore) = self.auth_localstore {
-            auth_localstore.close().await?;
+        // A failed drain can leave cleanup running against the shared pools.
+        if !mint_drained {
+            return result;
         }
 
-        stop_result?;
+        if let Err(err) = self.mint.localstore().close().await {
+            tracing::error!("Closing the mint database failed: {}", err);
+            result = result.and(Err(err.into()));
+        }
+        if let Some(auth_localstore) = self.auth_localstore {
+            if let Err(err) = auth_localstore.close().await {
+                tracing::error!("Closing the auth database failed: {}", err);
+                result = result.and(Err(err.into()));
+            }
+        }
 
-        Ok(())
+        result
     }
 }
 
@@ -2948,6 +2960,62 @@ mod tests {
 
     const TEST_MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn shutdown_closes_database_pools_only_after_a_successful_drain() {
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let mut builder = MintBuilder::new(db.clone());
+        builder
+            .configure_unit(CurrencyUnit::Sat, Default::default())
+            .unwrap();
+        let mint = builder.build_with_seed(db, &[7; 32]).await.unwrap();
+        #[cfg(feature = "sqlcipher")]
+        let auth_path = (
+            ":memory:",
+            "test".parse::<cdk_sqlite::SqlcipherKey>().unwrap(),
+        );
+        #[cfg(not(feature = "sqlcipher"))]
+        let auth_path = ":memory:";
+        let auth: cdk_common::database::DynMintAuthDatabase =
+            Arc::new(MintSqliteAuthDatabase::new(auth_path).await.unwrap());
+        let serve = || async {
+            RunningMintd {
+                mint: mint.clone(),
+                auth_localstore: Some(auth.clone()),
+                mint_service: Router::new(),
+                listener: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                shutdown_tx: tokio::sync::broadcast::channel(1).0,
+                shutdown_timeout: std::time::Duration::ZERO,
+                #[cfg(feature = "prometheus")]
+                prometheus_handle: None,
+                #[cfg(feature = "management-rpc")]
+                rpc_server: None,
+            }
+            .serve(std::future::ready(()))
+            .await
+        };
+
+        mint.start().await.unwrap();
+        let connection = mint.track_connection().unwrap();
+        let error = serve().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<cdk_common::Error>(),
+            Some(cdk_common::Error::Internal)
+        ));
+        assert!(mint.localstore().get_mint_quotes().await.is_ok());
+        auth.begin_transaction()
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+
+        drop(connection);
+        serve().await.unwrap();
+        assert!(mint.localstore().get_mint_quotes().await.is_err());
+        assert!(auth.begin_transaction().await.is_err());
+    }
 
     #[tokio::test]
     async fn http_shutdown_handles_an_already_ready_signal() {
