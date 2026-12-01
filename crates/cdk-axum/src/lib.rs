@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use cache::HttpCache;
 use cdk::mint::Mint;
+use cdk_common::work_pool::WorkPool;
 use router_handlers::*;
 
 mod metrics;
@@ -24,6 +25,7 @@ mod auth;
 pub mod cache;
 mod custom_handlers;
 mod custom_router;
+mod point_request;
 mod router_handlers;
 mod ws;
 
@@ -33,6 +35,31 @@ mod ws;
 pub struct MintState {
     mint: Arc<Mint>,
     cache: Arc<cache::HttpCache>,
+    point_decoders: Arc<WorkPool>,
+}
+
+impl MintState {
+    pub(crate) fn new(mint: Arc<Mint>, cache: Arc<cache::HttpCache>) -> Self {
+        Self {
+            mint,
+            cache,
+            point_decoders: Arc::new(WorkPool::sized_to_host()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_point_decoders(mut self, point_decoders: Arc<WorkPool>) -> Self {
+        self.point_decoders = point_decoders;
+        self
+    }
+
+    pub(crate) async fn verify_auth(
+        &self,
+        auth: auth::AuthHeader,
+        endpoint: &cdk::nuts::nut21::ProtectedEndpoint,
+    ) -> Result<(), Response> {
+        auth::verify_auth(self, auth, endpoint).await
+    }
 }
 
 /// Create mint [`Router`] with required endpoints for cashu mint with the default cache
@@ -84,16 +111,21 @@ pub async fn create_mint_router_with_custom_cache(
     custom_methods: Vec<String>,
     enable_info_page: bool,
 ) -> Result<Router> {
-    let state = MintState {
-        mint,
-        cache: Arc::new(cache),
-    };
+    let state = MintState::new(mint, Arc::new(cache));
+    create_mint_router_with_state(state, custom_methods, enable_info_page)
+}
 
+#[allow(unused_mut, unused_variables)]
+pub(crate) fn create_mint_router_with_state(
+    state: MintState,
+    custom_methods: Vec<String>,
+    enable_info_page: bool,
+) -> Result<Router> {
     let v1_router = Router::new()
         .route("/keys", get(get_keys))
         .route("/keysets", get(get_keysets))
         .route("/keys/{keyset_id}", get(get_keyset_pubkeys))
-        .route("/swap", post(cache_post_swap))
+        .route("/swap", post(admitted_swap))
         .route("/ws", get(ws_handler))
         .route("/checkstate", post(post_check))
         .route("/info", get(get_mint_info))

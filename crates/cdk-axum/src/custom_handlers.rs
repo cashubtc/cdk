@@ -22,10 +22,12 @@ use cdk::nuts::{
 };
 use cdk::{MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse};
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::Value;
 use tracing::instrument;
 
 use crate::auth::AuthHeader;
+use crate::point_request::{decode, PointBatch};
 use crate::router_handlers::into_response;
 use crate::MintState;
 
@@ -118,13 +120,11 @@ pub async fn post_mint_custom_quote(
     Json(payload): Json<Value>,
 ) -> Result<Response, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     match method.as_str() {
         "bolt11" => {
@@ -221,13 +221,11 @@ pub async fn get_check_mint_custom_quote(
     Path((method, quote_id)): Path<(String, QuoteId)>,
 ) -> Result<Response, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Get, RoutePath::MintQuote(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     let quote_response = state
         .mint
@@ -272,13 +270,11 @@ pub async fn post_batch_check_mint_quote(
     Json(payload): Json<BatchCheckMintQuoteRequest<QuoteId>>,
 ) -> Result<Response, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     let responses = state
         .mint
@@ -334,13 +330,11 @@ pub async fn post_melt_custom_quote(
     Json(payload): Json<Value>,
 ) -> Result<Response, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::MeltQuote(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     let response = state
         .mint
@@ -388,13 +382,11 @@ pub async fn get_check_melt_custom_quote(
     Path((method, quote_id)): Path<(String, QuoteId)>,
 ) -> Result<Response, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Get, RoutePath::MeltQuote(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     let quote = state
         .mint
@@ -433,25 +425,30 @@ async fn process_melt_request(
 /// The payment method is part of the cache key, so the mint's own scoping
 /// check can run behind the cache lookup: a quote created for another method
 /// keys elsewhere and cannot reach this entry.
-#[instrument(skip_all, fields(method = ?method, quote_id = ?payload.quote))]
+#[instrument(skip_all, fields(method = ?method))]
 pub async fn cache_post_mint_custom(
     auth: AuthHeader,
     state: State<MintState>,
     method: Path<String>,
-    payload: Json<MintRequest<QuoteId>>,
+    Json(raw): Json<Box<RawValue>>,
 ) -> Result<Response, Response> {
     let State(mint_state) = state;
     let method = method.0;
-    let payload = payload.0;
 
     mint_state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::Mint(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
+
+    let payload: MintRequest<QuoteId> = decode(
+        &mint_state,
+        raw,
+        PointBatch::Outputs,
+        IntoResponse::into_response,
+    )
+    .await?;
 
     let payment_method = PaymentMethod::from(method.as_str());
 
@@ -504,21 +501,33 @@ pub async fn cache_post_melt_custom(
     prefer: PreferHeader,
     state: State<MintState>,
     method: Path<String>,
-    payload: Json<Value>,
+    Json(payload): Json<Box<RawValue>>,
 ) -> Result<Response, Response> {
     let State(mint_state) = state;
     let method = method.0;
     tracing::debug!(method = %method, "melt request received");
-    let parsed_payload = parse_melt_payload(&method, payload.0)?;
 
     mint_state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::Melt(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
+
+    let invalid_melt = |_| into_response(cdk::Error::InvalidPaymentRequest);
+    let parsed_payload = if method == "onchain" {
+        decode::<MeltOnchainRequest<QuoteId>>(&mint_state, payload, PointBatch::Spend, invalid_melt)
+            .await?
+            .into()
+    } else {
+        decode::<cdk::nuts::MeltRequest<QuoteId>>(
+            &mint_state,
+            payload,
+            PointBatch::Spend,
+            invalid_melt,
+        )
+        .await?
+    };
 
     let payment_method = PaymentMethod::from(method.as_str());
 
@@ -558,34 +567,6 @@ pub async fn cache_post_melt_custom(
     }
 }
 
-/// Reads the melt request body, which only the onchain method spells
-/// differently.
-#[allow(clippy::result_large_err)]
-fn parse_melt_payload(
-    method: &str,
-    payload: Value,
-) -> Result<cdk::nuts::MeltRequest<QuoteId>, Response> {
-    if method == "onchain" {
-        let request: MeltOnchainRequest<QuoteId> =
-            serde_json::from_value(payload).map_err(|e| {
-                tracing::warn!(
-                    method = %method,
-                    "failed to parse onchain melt request body: {e}",
-                );
-                into_response(cdk::Error::InvalidPaymentRequest)
-            })?;
-        Ok(request.into())
-    } else {
-        serde_json::from_value(payload).map_err(|e| {
-            tracing::warn!(
-                method = %method,
-                "failed to parse melt request body: {e}",
-            );
-            into_response(cdk::Error::InvalidPaymentRequest)
-        })
-    }
-}
-
 /// Cached version of post_batch_mint for NUT-19 caching support
 ///
 /// The payment method is part of the cache key, so the mint's own batch bounds
@@ -596,20 +577,25 @@ pub async fn cache_post_batch_mint(
     auth: AuthHeader,
     state: State<MintState>,
     method: Path<String>,
-    payload: Json<BatchMintRequest<QuoteId>>,
+    Json(raw): Json<Box<RawValue>>,
 ) -> Result<Response, Response> {
     let State(mint_state) = state;
     let method = method.0;
-    let payload = payload.0;
 
     mint_state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::Mint(method.clone())),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
+
+    let payload: BatchMintRequest<QuoteId> = decode(
+        &mint_state,
+        raw,
+        PointBatch::Outputs,
+        IntoResponse::into_response,
+    )
+    .await?;
 
     let payment_method = PaymentMethod::from(method.as_str());
 
@@ -703,8 +689,13 @@ mod tests {
     }
 
     async fn create_test_state() -> MintState {
+        create_test_state_with_limits(2000, 2000).await
+    }
+
+    async fn create_test_state_with_limits(inputs: usize, outputs: usize) -> MintState {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
         let mut builder = MintBuilder::new(db.clone())
+            .with_limits(inputs, outputs)
             .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]));
         let fake = FakeWallet::new(
             FeeReserve {
@@ -736,10 +727,7 @@ mod tests {
             .unwrap();
         mint.start().await.unwrap();
 
-        MintState {
-            mint,
-            cache: Arc::new(HttpCache::default()),
-        }
+        MintState::new(mint, Arc::new(HttpCache::default()))
     }
 
     async fn create_test_state_with_custom_methods(methods: &[&str]) -> MintState {
@@ -788,10 +776,7 @@ mod tests {
             .unwrap();
         mint.start().await.unwrap();
 
-        MintState {
-            mint,
-            cache: Arc::new(HttpCache::default()),
-        }
+        MintState::new(mint, Arc::new(HttpCache::default()))
     }
 
     async fn create_custom_quote(state: &MintState, method: &str, amount: u64) -> QuoteId {
@@ -948,6 +933,628 @@ mod tests {
         assert_eq!(body, expected_body);
     }
 
+    async fn post_json_with_header(
+        router: &axum::Router,
+        uri: &str,
+        header: Option<(&str, &str)>,
+        payload: Value,
+    ) -> Response {
+        use tower::ServiceExt;
+
+        let mut builder =
+            Request::post(uri).header(axum::http::header::CONTENT_TYPE, "application/json");
+        if let Some((name, value)) = header {
+            builder = builder.header(name, value);
+        }
+
+        router
+            .clone()
+            .oneshot(
+                builder
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn post_json(router: &axum::Router, uri: &str, payload: Value) -> Response {
+        post_json_with_header(router, uri, None, payload).await
+    }
+
+    /// A pool with one slot held until the returned sender is dropped and no
+    /// queue, so every bounded job fails immediately with [`cdk::Error::Busy`].
+    async fn saturated_work_pool() -> (
+        Arc<cdk_common::work_pool::WorkPool>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use std::num::NonZeroUsize;
+
+        use cdk_common::work_pool::{Admission, WorkPool};
+
+        let pool = Arc::new(WorkPool::new(NonZeroUsize::MIN, 0, Duration::ZERO));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                pool.run(Admission::Unbounded, move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                })
+                .await
+            }
+        });
+        running.await.expect("occupying job started");
+        (pool, release)
+    }
+
+    async fn create_auth_test_mint(
+        keyset_version: cdk::nuts::KeySetVersion,
+        blind_endpoints: Vec<ProtectedEndpoint>,
+    ) -> Arc<cdk::mint::Mint> {
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let auth_db = Arc::new(
+            cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
+                .await
+                .unwrap(),
+        );
+        let mut builder = MintBuilder::new(db.clone())
+            .with_keyset_version(Some(keyset_version))
+            .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]));
+        let fake = FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 1.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::default(),
+            HashSet::default(),
+            0,
+            CurrencyUnit::Sat,
+        );
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(1, 10_000),
+                Arc::new(fake),
+            )
+            .await
+            .unwrap();
+
+        let mnemonic = Mnemonic::generate(12).unwrap();
+        let mint = builder
+            .with_auth(
+                auth_db,
+                "https://example.com/.well-known/openid-configuration".to_string(),
+                "test-client".to_string(),
+                vec![],
+            )
+            .with_blind_auth(50, blind_endpoints)
+            .build_with_seed(db, &mnemonic.to_seed_normalized(""))
+            .await
+            .unwrap();
+        mint.set_quote_ttl(QuoteTTL::new(10_000, 10_000))
+            .await
+            .unwrap();
+        mint.start().await.unwrap();
+        mint
+    }
+
+    #[tokio::test]
+    async fn point_admission_precedes_typed_decoding_on_http_routes() {
+        let state = create_test_state_with_limits(1, 2).await;
+        let router = crate::create_mint_router(state.mint.clone(), vec!["bolt11".to_owned()])
+            .await
+            .unwrap();
+        let item = serde_json::json!({"id": format!("02{}", "00".repeat(32))});
+        let inputs = serde_json::json!({"inputs": [&item, &item], "outputs": []});
+        for uri in ["/v1/swap", "/v1/melt/bolt11", "/v1/melt/onchain"] {
+            assert_error_response(
+                post_json(&router, uri, inputs.clone()).await,
+                cdk::Error::MaxInputsExceeded { actual: 2, max: 1 },
+            )
+            .await;
+            assert_error_response(
+                post_json(
+                    &router,
+                    uri,
+                    serde_json::json!({"inputs": [&item], "outputs": []}),
+                )
+                .await,
+                cdk::Error::UnknownKeySet,
+            )
+            .await;
+        }
+        let outputs = serde_json::json!({"outputs": [&item, &item, &item]});
+        for uri in ["/v1/mint/bolt11", "/v1/mint/bolt11/batch", "/v1/restore"] {
+            assert_error_response(
+                post_json(&router, uri, outputs.clone()).await,
+                cdk::Error::MaxOutputsExceeded { actual: 3, max: 2 },
+            )
+            .await;
+        }
+        assert_error_response(
+            post_json(&router, "/v1/auth/blind/mint", outputs).await,
+            cdk::Error::ClearAuthRequired,
+        )
+        .await;
+        state.mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_matches_among_unknown_keysets() {
+        let state = create_test_state().await;
+        let quote = create_paid_bolt11_quote(&state).await;
+        let outputs = outputs_for_amount(&state, 2);
+        let signatures = state
+            .mint
+            .post_mint(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MintRequest {
+                    quote,
+                    outputs: outputs.clone(),
+                    signature: None,
+                },
+            )
+            .await
+            .unwrap()
+            .signatures;
+
+        let router = crate::create_mint_router(state.mint.clone(), vec![])
+            .await
+            .unwrap();
+        let unknown = serde_json::json!({
+            "id": format!("02{}", "00".repeat(32)),
+            "amount": 0,
+            "B_": cdk::util::hex::encode(cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"restore").to_bytes())
+        });
+        let response = post_json(
+            &router,
+            "/v1/restore",
+            serde_json::json!({
+                "outputs": [unknown, outputs[0]],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let restored: cdk::nuts::RestoreResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(restored.outputs, outputs);
+        assert_eq!(restored.signatures, signatures);
+        state.mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_precedes_point_decoding_on_protected_routes() {
+        let protected = vec![
+            ProtectedEndpoint::new(Method::Post, RoutePath::Restore),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Mint("bolt11".to_string())),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Melt("bolt11".to_string())),
+        ];
+        let mint = create_auth_test_mint(cdk::nuts::KeySetVersion::Version02, protected).await;
+        let known_v3_id = mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.active && k.unit == CurrencyUnit::Sat)
+            .expect("active v3 sat keyset")
+            .id;
+
+        // Saturate the router's decoder pool: any request that reaches v3
+        // decoding fails immediately with Error::Busy instead of auth errors.
+        let (saturated_pool, _release) = saturated_work_pool().await;
+        let state = MintState::new(mint.clone(), Arc::new(HttpCache::default()))
+            .with_point_decoders(saturated_pool);
+        let router =
+            crate::create_mint_router_with_state(state, vec!["bolt11".to_owned()], false).unwrap();
+
+        let bls_point = cdk::util::hex::encode(
+            cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"auth-before-decode").to_bytes(),
+        );
+        let unknown_v3_output = serde_json::json!({
+            "id": format!("02{}", "00".repeat(32)),
+            "amount": 1,
+            "B_": &bls_point,
+        });
+        let known_v3_output = serde_json::json!({
+            "id": known_v3_id,
+            "amount": 1,
+            "B_": &bls_point,
+        });
+        let known_v3_input = serde_json::json!({
+            "id": known_v3_id,
+            "amount": 1,
+            "secret": "02".to_string() + &"11".repeat(32),
+            "C": &bls_point,
+        });
+
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/restore",
+                serde_json::json!({ "outputs": [unknown_v3_output] }),
+            )
+            .await,
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/swap",
+                serde_json::json!({
+                    "inputs": [&known_v3_input],
+                    "outputs": [&known_v3_output],
+                }),
+            )
+            .await,
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/mint/bolt11",
+                serde_json::json!({
+                    "quote": QuoteId::new(),
+                    "outputs": [&known_v3_output],
+                }),
+            )
+            .await,
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/mint/bolt11/batch",
+                serde_json::json!({
+                    "quotes": [QuoteId::new()],
+                    "outputs": [&known_v3_output],
+                }),
+            )
+            .await,
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/melt/bolt11",
+                serde_json::json!({
+                    "quote": QuoteId::new(),
+                    "inputs": [&known_v3_input],
+                }),
+            )
+            .await,
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        // Blind auth minting requires a valid CAT before decoding outputs.
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/auth/blind/mint",
+                serde_json::json!({ "outputs": [&known_v3_output] }),
+            )
+            .await,
+            cdk::Error::ClearAuthRequired,
+        )
+        .await;
+
+        let invalid_cat_response = post_json_with_header(
+            &router,
+            "/v1/auth/blind/mint",
+            Some(("Clear-auth", "not-a-valid-jwt")),
+            serde_json::json!({ "outputs": [&known_v3_output] }),
+        )
+        .await;
+        let busy_body = axum::body::to_bytes(into_response(cdk::Error::Busy).into_body(), 1024)
+            .await
+            .unwrap();
+        let invalid_cat_body = axum::body::to_bytes(invalid_cat_response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_ne!(
+            invalid_cat_body, busy_body,
+            "invalid Clear-auth must fail before reaching the point decoder pool"
+        );
+
+        mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blind_auth_swap_verifies_once_and_does_not_double_spend_bat() {
+        use cdk::dhke::{blind_message, unblind_message};
+        use cdk::nuts::{AuthProof, BlindAuthToken, Proof, SwapRequest};
+        use cdk::secret::Secret;
+
+        let protected = vec![ProtectedEndpoint::new(Method::Post, RoutePath::Swap)];
+        let mint = create_auth_test_mint(cdk::nuts::KeySetVersion::Version01, protected).await;
+        let state = MintState::new(mint.clone(), Arc::new(HttpCache::default()));
+        let router =
+            crate::create_mint_router_with_state(state.clone(), vec!["bolt11".to_owned()], false)
+                .unwrap();
+
+        // Mint one spendable sat proof.
+        let quote = create_paid_bolt11_quote(&state).await;
+        let sat_keyset = mint
+            .pubkeys()
+            .keysets
+            .into_iter()
+            .find(|k| k.unit == CurrencyUnit::Sat)
+            .expect("sat keyset");
+        let input_secret = Secret::generate();
+        let (input_b, input_r) = blind_message(&input_secret.to_bytes(), None).unwrap();
+        let minted = mint
+            .post_mint(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MintRequest {
+                    quote,
+                    outputs: vec![BlindedMessage::new(Amount::from(2), sat_keyset.id, input_b)],
+                    signature: None,
+                },
+            )
+            .await
+            .unwrap();
+        let sat_pubkey = sat_keyset
+            .keys
+            .amount_key(Amount::from(2))
+            .expect("sat 2 key");
+        let input_c = unblind_message(&minted.signatures[0].c, &input_r, &sat_pubkey).unwrap();
+        let input_proof = Proof::new(Amount::from(2), sat_keyset.id, input_secret, input_c);
+
+        // Mint one blind auth token directly via auth_blind_sign.
+        let auth_keyset = mint
+            .auth_pubkeys()
+            .unwrap()
+            .keysets
+            .into_iter()
+            .next()
+            .expect("auth keyset");
+        let bat_secret = Secret::generate();
+        let (bat_b, bat_r) = blind_message(&bat_secret.to_bytes(), None).unwrap();
+        let bat_sig = mint
+            .auth_blind_sign(&BlindedMessage::new(Amount::from(1), auth_keyset.id, bat_b))
+            .await
+            .unwrap();
+        let auth_pubkey = auth_keyset
+            .keys
+            .amount_key(Amount::from(1))
+            .expect("auth 1 key");
+        let bat_c = unblind_message(&bat_sig.c, &bat_r, &auth_pubkey).unwrap();
+        let bat = BlindAuthToken::new(AuthProof {
+            keyset_id: auth_keyset.id,
+            secret: bat_secret,
+            c: bat_c,
+            dleq: None,
+        });
+        let bat_header = bat.to_string();
+
+        let swap_request = SwapRequest::new(vec![input_proof], outputs_for_amount(&state, 2));
+        let response = post_json_with_header(
+            &router,
+            "/v1/swap",
+            Some(("Blind-auth", &bat_header)),
+            serde_json::to_value(&swap_request).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a single valid BAT must succeed without being burned twice"
+        );
+
+        // Reusing the same BAT must be rejected even on a cached request body.
+        assert_error_response(
+            post_json_with_header(
+                &router,
+                "/v1/swap",
+                Some(("Blind-auth", &bat_header)),
+                serde_json::to_value(&swap_request).unwrap(),
+            )
+            .await,
+            cdk::Error::TokenAlreadySpent,
+        )
+        .await;
+
+        mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn point_decoder_pools_are_isolated_per_mint_state() {
+        let busy_state = create_test_state().await;
+        let free_state = create_test_state().await;
+
+        let (saturated_pool, _release) = saturated_work_pool().await;
+        let busy_router = crate::create_mint_router_with_state(
+            busy_state.clone().with_point_decoders(saturated_pool),
+            vec![],
+            false,
+        )
+        .unwrap();
+        let free_router =
+            crate::create_mint_router_with_state(free_state.clone(), vec![], false).unwrap();
+
+        let payload = serde_json::json!({
+            "outputs": [{
+                "id": format!("02{}", "00".repeat(32)),
+                "amount": 1,
+                "B_": cdk::util::hex::encode(
+                    cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"pool-isolation").to_bytes(),
+                ),
+            }]
+        });
+
+        assert_error_response(
+            post_json(&busy_router, "/v1/restore", payload.clone()).await,
+            cdk::Error::Busy,
+        )
+        .await;
+
+        let ok_response = post_json(&free_router, "/v1/restore", payload).await;
+        assert_eq!(ok_response.status(), StatusCode::OK);
+
+        busy_state.mint.stop().await.unwrap();
+        free_state.mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blind_auth_header_is_deferred_validated_and_offloaded_for_v3() {
+        use cdk::dhke::{blind_secret, unblind_message};
+        use cdk::nuts::{AuthProof, BlindAuthToken, KeySetVersion};
+        use cdk::secret::Secret;
+
+        let protected = vec![ProtectedEndpoint::new(Method::Post, RoutePath::Checkstate)];
+        let mint = create_auth_test_mint(KeySetVersion::Version02, protected).await;
+        let sat_v3_id = mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.active && k.unit == CurrencyUnit::Sat)
+            .expect("active v3 sat keyset")
+            .id;
+        let auth_keyset = mint
+            .auth_pubkeys()
+            .unwrap()
+            .keysets
+            .into_iter()
+            .next()
+            .expect("active v3 auth keyset");
+        assert_eq!(auth_keyset.id.get_version(), KeySetVersion::Version02);
+
+        let dummy_v3_id: cdk::nuts::Id = format!("02{}", "00".repeat(32)).parse().unwrap();
+        let dummy_g1: cdk::nuts::DhkePoint =
+            cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"blind-auth-header").into();
+        let make_bat = |keyset_id| {
+            BlindAuthToken::new(AuthProof {
+                keyset_id,
+                secret: Secret::generate_v3().0,
+                c: dummy_g1,
+                dleq: None,
+            })
+            .to_string()
+        };
+
+        let unknown_bat = make_bat(dummy_v3_id);
+        let non_auth_bat = make_bat(sat_v3_id);
+        let known_auth_bat = make_bat(auth_keyset.id);
+
+        let (saturated_pool, _release) = saturated_work_pool().await;
+        let busy_router = crate::create_mint_router_with_state(
+            MintState::new(mint.clone(), Arc::new(HttpCache::default()))
+                .with_point_decoders(saturated_pool),
+            vec!["bolt11".to_owned()],
+            false,
+        )
+        .unwrap();
+
+        // 1. Oversized Blind-auth header is rejected immediately before decoding.
+        let oversized = format!("authA{}", "A".repeat(5000));
+        let oversized_response = post_json_with_header(
+            &busy_router,
+            "/v1/restore",
+            Some(("Blind-auth", &oversized)),
+            serde_json::json!({ "outputs": [] }),
+        )
+        .await;
+        assert_eq!(oversized_response.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Unprotected route ignores Blind-auth without decoding or touching the pool.
+        let unprotected_response = post_json_with_header(
+            &busy_router,
+            "/v1/restore",
+            Some(("Blind-auth", &unknown_bat)),
+            serde_json::json!({ "outputs": [] }),
+        )
+        .await;
+        assert_eq!(unprotected_response.status(), StatusCode::OK);
+
+        // 3. Protected route rejects unknown and non-Auth v3 keysets before touching the pool.
+        assert_error_response(
+            post_json_with_header(
+                &busy_router,
+                "/v1/checkstate",
+                Some(("Blind-auth", &unknown_bat)),
+                serde_json::json!({ "Ys": [] }),
+            )
+            .await,
+            cdk::Error::UnknownKeySet,
+        )
+        .await;
+
+        assert_error_response(
+            post_json_with_header(
+                &busy_router,
+                "/v1/checkstate",
+                Some(("Blind-auth", &non_auth_bat)),
+                serde_json::json!({ "Ys": [] }),
+            )
+            .await,
+            cdk::Error::BlindAuthFailed,
+        )
+        .await;
+
+        // 4. Known v3 Auth keyset decodes on point_decoders (refused with Busy when saturated).
+        assert_error_response(
+            post_json_with_header(
+                &busy_router,
+                "/v1/checkstate",
+                Some(("Blind-auth", &known_auth_bat)),
+                serde_json::json!({ "Ys": [] }),
+            )
+            .await,
+            cdk::Error::Busy,
+        )
+        .await;
+
+        // 5. A real v3 BAT succeeds end-to-end when the router's decoder pool has capacity.
+        let free_router = crate::create_mint_router_with_state(
+            MintState::new(mint.clone(), Arc::new(HttpCache::default())),
+            vec!["bolt11".to_owned()],
+            false,
+        )
+        .unwrap();
+        let (bat_secret, _) = Secret::generate_v3();
+        let (bat_b, bat_r) = blind_secret(&bat_secret, None, KeySetVersion::Version02).unwrap();
+        let bat_sig = mint
+            .auth_blind_sign(&BlindedMessage::new(Amount::from(1), auth_keyset.id, bat_b))
+            .await
+            .unwrap();
+        let auth_pubkey = auth_keyset
+            .keys
+            .amount_key(Amount::from(1))
+            .expect("auth 1 key");
+        let bat_c = unblind_message(&bat_sig.c, &bat_r, &auth_pubkey).unwrap();
+        let valid_v3_bat = BlindAuthToken::new(AuthProof {
+            keyset_id: auth_keyset.id,
+            secret: bat_secret,
+            c: bat_c,
+            dleq: None,
+        })
+        .to_string();
+
+        let ok_response = post_json_with_header(
+            &free_router,
+            "/v1/checkstate",
+            Some(("Blind-auth", &valid_v3_bat)),
+            serde_json::json!({ "Ys": [] }),
+        )
+        .await;
+        assert_eq!(ok_response.status(), StatusCode::OK);
+
+        mint.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn cache_post_mint_custom_rejects_cached_url_method_quote_method_mismatch() {
         let state = create_test_state().await;
@@ -962,7 +1569,7 @@ mod tests {
             AuthHeader::None,
             State(state.clone()),
             Path("bolt11".to_string()),
-            Json(mint_request.clone()),
+            Json(serde_json::value::to_raw_value(&mint_request).unwrap()),
         )
         .await;
         assert!(result.is_ok(), "bolt11 mint should populate the cache");
@@ -971,7 +1578,7 @@ mod tests {
             AuthHeader::None,
             State(state),
             Path("bolt12".to_string()),
-            Json(mint_request),
+            Json(serde_json::value::to_raw_value(&mint_request).unwrap()),
         )
         .await;
 
@@ -997,7 +1604,7 @@ mod tests {
             AuthHeader::None,
             State(state.clone()),
             Path("bolt11".to_string()),
-            Json(batch_request.clone()),
+            Json(serde_json::value::to_raw_value(&batch_request).unwrap()),
         )
         .await;
         assert!(
@@ -1009,7 +1616,7 @@ mod tests {
             AuthHeader::None,
             State(state),
             Path("bolt12".to_string()),
-            Json(batch_request),
+            Json(serde_json::value::to_raw_value(&batch_request).unwrap()),
         )
         .await;
 
@@ -1052,12 +1659,15 @@ mod tests {
                 AuthHeader::None,
                 State(state.clone()),
                 Path("bolt11".to_string()),
-                Json(BatchMintRequest {
-                    quotes,
-                    outputs: vec![],
-                    quote_amounts: None,
-                    signatures: None,
-                }),
+                Json(
+                    serde_json::value::to_raw_value(&BatchMintRequest {
+                        quotes,
+                        outputs: vec![],
+                        quote_amounts: None,
+                        signatures: None,
+                    })
+                    .unwrap(),
+                ),
             )
             .await
             .unwrap_err();

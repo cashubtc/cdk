@@ -8,11 +8,13 @@ use cdk::mint::MintServer;
 use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
 use cdk::nuts::{
     CheckStateRequest, CheckStateResponse, Id, KeysResponse, KeysetResponse, MintInfo,
-    RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+    RestoreRequest, RestoreResponse, SwapRequest,
 };
+use serde_json::value::RawValue;
 use tracing::instrument;
 
 use crate::auth::AuthHeader;
+use crate::point_request::{decode, PointBatch};
 use crate::ws::main_websocket;
 use crate::MintState;
 
@@ -71,7 +73,53 @@ macro_rules! post_cache_wrapper {
     };
 }
 
-post_cache_wrapper!(cache_post_swap, post_swap, SwapRequest, SwapResponse);
+/// Swap inputs for outputs of the same value
+///
+/// Requests a set of Proofs to be swapped for another set of BlindSignatures.
+///
+/// This endpoint can be used by Alice to swap a set of proofs before making a payment to Carol. It can then used by Carol to redeem the tokens for new proofs.
+#[instrument(skip_all)]
+pub(crate) async fn admitted_swap(
+    auth: AuthHeader,
+    State(state): State<MintState>,
+    Json(raw): Json<Box<RawValue>>,
+) -> Result<Response, Response> {
+    state
+        .verify_auth(auth, &ProtectedEndpoint::new(Method::Post, RoutePath::Swap))
+        .await?;
+
+    let payload: SwapRequest =
+        decode(&state, raw, PointBatch::Spend, IntoResponse::into_response).await?;
+
+    let cache_key = match state.cache.calculate_key(&payload) {
+        Some(key) => key,
+        None => {
+            let swap_response = state.mint.post_swap(payload).await.map_err(|err| {
+                tracing::error!("Could not process swap request: {}", err);
+                into_response(err)
+            })?;
+            return Ok(Json(swap_response).into_response());
+        }
+    };
+    if let Some(cached_bytes) = state.cache.get_raw(&cache_key).await {
+        return Ok(json_bytes_response(cached_bytes));
+    }
+
+    let swap_response = state.mint.post_swap(payload).await.map_err(|err| {
+        tracing::error!("Could not process swap request: {}", err);
+        into_response(err)
+    })?;
+    match serde_json::to_vec(&swap_response) {
+        Ok(bytes) => {
+            state.cache.set_raw(cache_key, bytes.clone()).await;
+            Ok(json_bytes_response(bytes))
+        }
+        Err(err) => {
+            tracing::warn!("Failed to serialize cached response: {:?}", err);
+            Ok(Json(swap_response).into_response())
+        }
+    }
+}
 
 /// Get the public keys of the newest mint keyset
 ///
@@ -116,13 +164,8 @@ pub(crate) async fn ws_handler(
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Response> {
     state
-        .mint
-        .verify_auth(
-            auth.into(),
-            &ProtectedEndpoint::new(Method::Get, RoutePath::Ws),
-        )
-        .await
-        .map_err(into_response)?;
+        .verify_auth(auth, &ProtectedEndpoint::new(Method::Get, RoutePath::Ws))
+        .await?;
 
     // Tie the connection to the mint's lifecycle before upgrading, so a
     // stopped mint refuses it and a stopping mint can close it.
@@ -141,13 +184,11 @@ pub(crate) async fn post_check(
     Json(payload): Json<CheckStateRequest>,
 ) -> Result<Json<CheckStateResponse>, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::Checkstate),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
 
     let state = state.mint.post_check_state(payload).await.map_err(|err| {
         tracing::error!("Could not check state of proofs");
@@ -168,49 +209,27 @@ pub(crate) async fn get_mint_info(
     })?))
 }
 
-/// Swap inputs for outputs of the same value
-///
-/// Requests a set of Proofs to be swapped for another set of BlindSignatures.
-///
-/// This endpoint can be used by Alice to swap a set of proofs before making a payment to Carol. It can then used by Carol to redeem the tokens for new proofs.
-#[instrument(skip_all, fields(inputs_count = ?payload.inputs().len()))]
-pub(crate) async fn post_swap(
-    auth: AuthHeader,
-    State(state): State<MintState>,
-    Json(payload): Json<SwapRequest>,
-) -> Result<Json<SwapResponse>, Response> {
-    state
-        .mint
-        .verify_auth(
-            auth.into(),
-            &ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
-        )
-        .await
-        .map_err(into_response)?;
-
-    let swap_response = state.mint.post_swap(payload).await.map_err(|err| {
-        tracing::error!("Could not process swap request: {}", err);
-        into_response(err)
-    })?;
-
-    Ok(Json(swap_response))
-}
-
 /// Restores blind signature for a set of outputs.
-#[instrument(skip_all, fields(outputs_count = ?payload.outputs.len()))]
+#[instrument(skip_all)]
 pub(crate) async fn post_restore(
     auth: AuthHeader,
     State(state): State<MintState>,
-    Json(payload): Json<RestoreRequest>,
+    Json(raw): Json<Box<RawValue>>,
 ) -> Result<Json<RestoreResponse>, Response> {
     state
-        .mint
         .verify_auth(
-            auth.into(),
+            auth,
             &ProtectedEndpoint::new(Method::Post, RoutePath::Restore),
         )
-        .await
-        .map_err(into_response)?;
+        .await?;
+
+    let payload: RestoreRequest = decode(
+        &state,
+        raw,
+        PointBatch::Restore,
+        IntoResponse::into_response,
+    )
+    .await?;
 
     let restore_response = state.mint.post_restore(payload).await.map_err(|err| {
         tracing::error!("Could not process restore: {}", err);

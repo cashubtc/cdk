@@ -731,10 +731,7 @@ mod tests {
 
     /// A context together with the receiving end of its notification queue.
     fn make_context_with_queue(mint: Arc<Mint>) -> (WsContext, Queue) {
-        let state = MintState {
-            mint,
-            cache: Arc::new(HttpCache::default()),
-        };
+        let state = MintState::new(mint, Arc::new(HttpCache::default()));
         let (publisher, receiver) = mpsc::channel(QUEUE_SIZE);
         let (flush, _) = watch::channel(false);
         let context = WsContext {
