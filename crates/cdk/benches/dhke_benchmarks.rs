@@ -132,7 +132,12 @@ fn bench_bls_blind_signature_verification(c: &mut Criterion) {
                     for ((pubkey, signature), blinded) in
                         pubkeys.iter().zip(&signatures).zip(&blinded_messages)
                     {
-                        dhke::verify_bls_blind_signature(*pubkey, *signature, *blinded).unwrap();
+                        dhke::batch_verify_bls_blind_signatures(
+                            &[*pubkey],
+                            &[*signature],
+                            &[*blinded],
+                        )
+                        .unwrap();
                     }
                 })
             });

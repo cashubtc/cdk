@@ -290,23 +290,6 @@ pub fn verify_proof_with_mint_key(
     )
 }
 
-/// Verify BLS blind signature using pairings.
-pub fn verify_bls_blind_signature(
-    mint_pubkey: MintPublicKey,
-    blinded_signature: DhkePoint,
-    blinded_message: DhkePoint,
-) -> Result<(), Error> {
-    if bls::verify_blind_signature_pairing(
-        &blinded_signature.as_bls()?,
-        &blinded_message.as_bls()?,
-        &mint_pubkey.as_bls()?,
-    ) {
-        return Ok(());
-    }
-
-    Err(Error::TokenNotVerified)
-}
-
 /// Batch verify BLS proofs using pairings.
 pub fn batch_verify_bls_messages(
     mint_pubkeys: &[MintPublicKey],
@@ -331,9 +314,8 @@ pub fn batch_verify_bls_messages(
 
 /// Verify BLS blind signatures together with one batched pairing check.
 ///
-/// Equivalent to calling [`verify_bls_blind_signature`] on each
-/// `(mint_pubkey, blinded_signature, blinded_message)` triple, but cheaper
-/// for more than one signature.
+/// Checks `e(blinded_signature, G2) == e(blinded_message, mint_pubkey)` for
+/// each `(mint_pubkey, blinded_signature, blinded_message)` triple.
 pub fn batch_verify_bls_blind_signatures(
     mint_pubkeys: &[MintPublicKey],
     blinded_signatures: &[DhkePoint],
@@ -609,13 +591,20 @@ mod tests {
         .pop()
         .expect("one proof");
 
-        let message = [proof.secret.as_bytes()];
-        batch_verify_bls_messages(&[mint_secret.public_key()], &[proof.c], &message)
-            .expect("valid pairing");
-        let wrong_mint_pubkey = MintSecretKey::bls_from_slice(&[8u8; 32])
-            .unwrap()
-            .public_key();
-        assert!(batch_verify_bls_messages(&[wrong_mint_pubkey], &[proof.c], &message).is_err());
+        batch_verify_bls_messages(
+            &[mint_secret.public_key()],
+            &[proof.c],
+            &[proof.secret.as_bytes()],
+        )
+        .expect("valid pairing");
+        assert!(batch_verify_bls_messages(
+            &[MintSecretKey::bls_from_slice(&[8u8; 32])
+                .unwrap()
+                .public_key()],
+            &[proof.c],
+            &[proof.secret.as_bytes()]
+        )
+        .is_err());
     }
 
     #[test]
@@ -695,7 +684,7 @@ mod tests {
         batch_verify_bls_messages(
             &[mint_secret.public_key()],
             &[unblinded_signature],
-            &[secret_msg.as_slice()],
+            &[secret_msg],
         )
         .expect("pairing verification");
     }
@@ -709,23 +698,24 @@ mod tests {
         let mint_secret = MintSecretKey::generate_bls().expect("OS randomness");
         let blinded_signature = sign_message(&mint_secret, &blinded).expect("sign");
 
-        verify_bls_blind_signature(mint_secret.public_key(), blinded_signature, blinded)
-            .expect("valid blind signature pairing");
+        let verify = |mint_pubkey, blinded_message| {
+            batch_verify_bls_blind_signatures(
+                &[mint_pubkey],
+                &[blinded_signature],
+                &[blinded_message],
+            )
+        };
+        verify(mint_secret.public_key(), blinded).expect("valid blind signature pairing");
 
         let wrong_mint_pubkey = MintSecretKey::generate_bls()
             .expect("OS randomness")
             .public_key();
-        assert!(verify_bls_blind_signature(wrong_mint_pubkey, blinded_signature, blinded).is_err());
+        assert!(verify(wrong_mint_pubkey, blinded).is_err());
 
         let (wrong_blinded, _) =
             blind_message_for_version(b"wrong_message", None, KeySetVersion::Version02)
                 .expect("blind");
-        assert!(verify_bls_blind_signature(
-            mint_secret.public_key(),
-            blinded_signature,
-            wrong_blinded
-        )
-        .is_err());
+        assert!(verify(mint_secret.public_key(), wrong_blinded).is_err());
     }
 
     #[test]
@@ -795,7 +785,7 @@ mod tests {
         batch_verify_bls_messages(
             &[mint_secret.public_key()],
             &[unblinded_signature],
-            &[secret_msg.as_slice()],
+            &[secret_msg],
         )
         .expect("pairing verification");
 

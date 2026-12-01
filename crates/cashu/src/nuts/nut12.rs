@@ -12,7 +12,6 @@ use super::nut01::{BlindingFactor, DhkePoint, MintPublicKey, MintSecretKey, Publ
 use super::nut02::{Id, KeySetVersion};
 use crate::dhke::{
     batch_verify_bls_blind_signatures, batch_verify_bls_messages, hash_e, hash_to_curve,
-    verify_bls_blind_signature,
 };
 use crate::{Amount, SECP256K1};
 
@@ -128,7 +127,10 @@ where
     for (signature, mint_pubkey, blinded_message) in signatures {
         match signature.keyset_id.get_version() {
             KeySetVersion::Version00 | KeySetVersion::Version01 => {
-                signature.verify_signature(mint_pubkey, blinded_message, legacy_dleq)?;
+                match signature.verify_dleq(mint_pubkey, blinded_message) {
+                    Err(Error::MissingDleqProof) if legacy_dleq == LegacyDleq::Optional => (),
+                    result => result?,
+                }
             }
             KeySetVersion::Version02 => {
                 signature.ensure_dleq_allowed()?;
@@ -364,31 +366,14 @@ impl BlindSignature {
 
     /// Verify that the mint signed `blinded_message`, using only its public key.
     ///
-    /// Legacy signatures are checked with their DLEQ proof according to
-    /// `legacy_dleq`. V3 signatures are checked with a pairing and must not
-    /// carry a DLEQ proof.
+    /// See [`verify_blind_signatures`].
     pub fn verify_signature(
         &self,
         mint_pubkey: MintPublicKey,
         blinded_message: DhkePoint,
         legacy_dleq: LegacyDleq,
     ) -> Result<(), Error> {
-        match self.keyset_id.get_version() {
-            KeySetVersion::Version00 | KeySetVersion::Version01 => {
-                match self.verify_dleq(mint_pubkey, blinded_message) {
-                    Err(Error::MissingDleqProof) if legacy_dleq == LegacyDleq::Optional => Ok(()),
-                    result => result,
-                }
-            }
-            KeySetVersion::Version02 => {
-                self.ensure_dleq_allowed()?;
-                Ok(verify_bls_blind_signature(
-                    mint_pubkey,
-                    self.c,
-                    blinded_message,
-                )?)
-            }
-        }
+        verify_blind_signatures([(self, mint_pubkey, blinded_message)], legacy_dleq)
     }
 
     /// Verify dleq on proof
