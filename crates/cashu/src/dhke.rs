@@ -329,6 +329,40 @@ pub fn batch_verify_bls_messages(
     Err(Error::TokenNotVerified)
 }
 
+/// Verify BLS blind signatures together with one batched pairing check.
+///
+/// Equivalent to calling [`verify_bls_blind_signature`] on each
+/// `(mint_pubkey, blinded_signature, blinded_message)` triple, but cheaper
+/// for more than one signature.
+pub fn batch_verify_bls_blind_signatures(
+    mint_pubkeys: &[MintPublicKey],
+    blinded_signatures: &[DhkePoint],
+    blinded_messages: &[DhkePoint],
+) -> Result<(), Error> {
+    let mint_pubkeys = mint_pubkeys
+        .iter()
+        .map(MintPublicKey::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+    let blinded_signatures = blinded_signatures
+        .iter()
+        .map(DhkePoint::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+    let blinded_messages = blinded_messages
+        .iter()
+        .map(DhkePoint::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if bls::batch_verify_blind_signature_pairing(
+        &mint_pubkeys,
+        &blinded_signatures,
+        &blinded_messages,
+    ) {
+        return Ok(());
+    }
+
+    Err(Error::TokenNotVerified)
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;

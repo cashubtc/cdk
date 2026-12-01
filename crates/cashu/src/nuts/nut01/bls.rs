@@ -18,6 +18,11 @@ use super::Error;
 
 const BLS_DST: &[u8] = b"CASHU_BLS12_381_G1_XMD:SHA-256_SSWU_RO_";
 const BLS_BATCH_DST: &[u8] = b"Cashu_BLS_Batch_v1";
+/// Domain separator for the wallet-local blind-signature batch check. This
+/// check is not part of NUT-00, so its weights are unrelated to the proof ones.
+const BLS_BLIND_SIGNATURE_BATCH_DST: &[u8] = b"CDK_BLS_Blind_Signature_Batch_v1";
+/// Bits in a blind-signature batch weight.
+const BLIND_SIGNATURE_BATCH_WEIGHT_BITS: u32 = u128::BITS;
 /// Attempts [`BlsSecretKey::generate`] makes before reporting broken randomness.
 const MAX_GENERATE_ATTEMPTS: usize = 128;
 
@@ -330,6 +335,142 @@ pub(crate) fn batch_verify_pairing(
     multi_miller_loop(&term_refs).final_exponentiation() == Gt::identity()
 }
 
+/// Derive one 128-bit weight per blind signature from the whole batch.
+///
+/// The weights depend on every key, blinded message and signature, so the
+/// mint cannot choose signatures whose errors cancel out in the weighted sum
+/// except with probability about `2^-128` per attempt.
+fn derive_blind_signature_batch_weights(
+    mint_pubkeys: &[BlsG2PublicKey],
+    signatures: &[BlsG1PublicKey],
+    blinded_messages: &[BlsG1PublicKey],
+) -> Option<Vec<u128>> {
+    let mut transcript = Vec::with_capacity(
+        BLS_BLIND_SIGNATURE_BATCH_DST.len() + 4 + signatures.len() * (96 + 48 + 48),
+    );
+    transcript.extend_from_slice(BLS_BLIND_SIGNATURE_BATCH_DST);
+    transcript.extend_from_slice(&u32::try_from(signatures.len()).ok()?.to_be_bytes());
+    for ((mint_pubkey, signature), blinded_message) in
+        mint_pubkeys.iter().zip(signatures).zip(blinded_messages)
+    {
+        transcript.extend_from_slice(&mint_pubkey.to_bytes());
+        transcript.extend_from_slice(&blinded_message.to_bytes());
+        transcript.extend_from_slice(&signature.to_bytes());
+    }
+    let challenge = Sha256Hash::hash(&transcript).to_byte_array();
+
+    (0..signatures.len())
+        .map(|i| {
+            let index = u32::try_from(i).ok()?;
+            let mut weight_material = [0u8; 36];
+            weight_material[..32].copy_from_slice(&challenge);
+            weight_material[32..].copy_from_slice(&index.to_be_bytes());
+            let hash = Sha256Hash::hash(&weight_material).to_byte_array();
+            let mut weight = [0u8; 16];
+            weight.copy_from_slice(&hash[..16]);
+            Some(u128::from_be_bytes(weight))
+        })
+        .collect()
+}
+
+/// Compute `sum(weight_i * point_i)` with one shared run of doublings.
+///
+/// Variable time, which is fine here: every point and weight is public.
+fn weighted_sum<'a, I>(terms: I) -> G1Projective
+where
+    I: IntoIterator<Item = (&'a G1Affine, u128)>,
+{
+    let terms: Vec<_> = terms.into_iter().collect();
+    let mut sum = G1Projective::identity();
+    for bit in (0..BLIND_SIGNATURE_BATCH_WEIGHT_BITS).rev() {
+        sum = sum.double();
+        for (point, weight) in &terms {
+            if (weight >> bit) & 1 == 1 {
+                sum += *point;
+            }
+        }
+    }
+    sum
+}
+
+/// Verify `e(signature_i, G2) == e(blinded_message_i, mint_pubkey_i)` for all `i`.
+///
+/// Combines the equations with unpredictable weights and checks
+/// `e(-sum(w_i * C'_i), G2) * product_k e(sum(w_i * B'_i), K_k) == 1`, where
+/// the product runs over the distinct mint keys. That costs one Miller-loop
+/// term per distinct key and one final exponentiation for the whole batch.
+pub(crate) fn batch_verify_blind_signature_pairing(
+    mint_pubkeys: &[BlsG2PublicKey],
+    signatures: &[BlsG1PublicKey],
+    blinded_messages: &[BlsG1PublicKey],
+) -> bool {
+    if mint_pubkeys.len() != signatures.len() || signatures.len() != blinded_messages.len() {
+        return false;
+    }
+    // The weighted sums hide an identity operand, so reject each one up front.
+    if signatures
+        .iter()
+        .chain(blinded_messages)
+        .any(|point| bool::from(point.point.is_identity()))
+        || mint_pubkeys
+            .iter()
+            .any(|key| bool::from(key.point.is_identity()))
+    {
+        return false;
+    }
+    match (mint_pubkeys, signatures, blinded_messages) {
+        ([], [], []) => return true,
+        // Weighting a single equation only adds work.
+        ([mint_pubkey], [signature], [blinded_message]) => {
+            return pairing_equation_holds(
+                &signature.point,
+                &blinded_message.point,
+                &mint_pubkey.point,
+            );
+        }
+        _ => (),
+    }
+
+    let Some(weights) =
+        derive_blind_signature_batch_weights(mint_pubkeys, signatures, blinded_messages)
+    else {
+        return false;
+    };
+
+    let weighted_signatures = weighted_sum(
+        signatures
+            .iter()
+            .zip(&weights)
+            .map(|(signature, weight)| (&signature.point, *weight)),
+    );
+    let mut messages_by_key =
+        BTreeMap::<[u8; 96], (&BlsG2PublicKey, Vec<(&G1Affine, u128)>)>::new();
+    for ((mint_pubkey, blinded_message), weight) in
+        mint_pubkeys.iter().zip(blinded_messages).zip(&weights)
+    {
+        messages_by_key
+            .entry(mint_pubkey.to_bytes())
+            .or_insert_with(|| (mint_pubkey, Vec::new()))
+            .1
+            .push((&blinded_message.point, *weight));
+    }
+
+    let mut terms = Vec::with_capacity(messages_by_key.len() + 1);
+    terms.push((
+        (-weighted_signatures).to_affine(),
+        G2_GENERATOR_PREPARED.clone(),
+    ));
+    terms.extend(messages_by_key.into_values().map(|(key, messages)| {
+        (
+            weighted_sum(messages).to_affine(),
+            G2Prepared::from(key.point),
+        )
+    }));
+    let term_refs: Vec<_> = terms.iter().map(|(message, key)| (message, key)).collect();
+
+    multi_miller_loop(&term_refs).final_exponentiation() == Gt::identity()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +704,160 @@ mod tests {
                 &messages
             ));
         }
+    }
+
+    #[test]
+    fn test_batch_blind_signature_pairing_matches_individual_checks() {
+        let first_key = BlsSecretKey {
+            scalar: Scalar::from(2u64),
+        };
+        let second_key = BlsSecretKey {
+            scalar: Scalar::from(3u64),
+        };
+        let keys = [&first_key, &first_key, &second_key, &first_key];
+        let pubkeys = keys.map(BlsSecretKey::public_key_g2);
+        let blinded: Vec<_> = [b"b1", b"b2", b"b3", b"b4"]
+            .iter()
+            .map(|message| BlsG1PublicKey::hash_to_curve(*message))
+            .collect();
+        let signatures: Vec<_> = blinded
+            .iter()
+            .zip(keys)
+            .map(|(b, key)| b.mul(key))
+            .collect();
+
+        for count in 0..=blinded.len() {
+            assert!(batch_verify_blind_signature_pairing(
+                &pubkeys[..count],
+                &signatures[..count],
+                &blinded[..count]
+            ));
+        }
+
+        for index in 0..blinded.len() {
+            let other = (index + 1) % blinded.len();
+
+            let mut wrong_blinded = blinded.clone();
+            wrong_blinded[index] = BlsG1PublicKey::hash_to_curve(b"different");
+            assert!(!batch_verify_blind_signature_pairing(
+                &pubkeys,
+                &signatures,
+                &wrong_blinded
+            ));
+
+            let mut wrong_signatures = signatures.clone();
+            wrong_signatures[index] = signatures[other];
+            assert!(!batch_verify_blind_signature_pairing(
+                &pubkeys,
+                &wrong_signatures,
+                &blinded
+            ));
+
+            let mut wrong_pubkeys = pubkeys;
+            wrong_pubkeys[index] = match index {
+                2 => first_key.public_key_g2(),
+                _ => second_key.public_key_g2(),
+            };
+            assert!(!batch_verify_blind_signature_pairing(
+                &wrong_pubkeys,
+                &signatures,
+                &blinded
+            ));
+        }
+    }
+
+    /// Two signatures whose errors cancel in an unweighted sum must still fail.
+    #[test]
+    fn test_batch_blind_signature_pairing_rejects_cancelling_errors() {
+        let key = BlsSecretKey {
+            scalar: Scalar::from(5u64),
+        };
+        let pubkeys = [key.public_key_g2(); 2];
+        let blinded = [
+            BlsG1PublicKey::hash_to_curve(b"b1"),
+            BlsG1PublicKey::hash_to_curve(b"b2"),
+        ];
+        let error = G1Projective::from(BlsG1PublicKey::hash_to_curve(b"error").point);
+        let shifted = |signature: BlsG1PublicKey, error: G1Projective| BlsG1PublicKey {
+            point: (G1Projective::from(signature.point) + error).to_affine(),
+        };
+        let signatures = [
+            shifted(blinded[0].mul(&key), error),
+            shifted(blinded[1].mul(&key), -error),
+        ];
+
+        assert!(!batch_verify_blind_signature_pairing(
+            &pubkeys,
+            &signatures,
+            &blinded
+        ));
+    }
+
+    #[test]
+    fn test_batch_blind_signature_pairing_rejects_identity_and_mismatched_lengths() {
+        let key = BlsSecretKey {
+            scalar: Scalar::from(2u64),
+        };
+        let pubkey = key.public_key_g2();
+        let blinded = BlsG1PublicKey::hash_to_curve(b"b");
+        let signature = blinded.mul(&key);
+        let identity_g1 = BlsG1PublicKey {
+            point: G1Affine::identity(),
+        };
+        let identity_g2 = BlsG2PublicKey {
+            point: G2Affine::identity(),
+        };
+
+        assert!(!batch_verify_blind_signature_pairing(
+            &[pubkey],
+            &[signature, signature],
+            &[blinded, blinded]
+        ));
+        assert!(!batch_verify_blind_signature_pairing(
+            &[pubkey, pubkey],
+            &[signature, signature],
+            &[blinded]
+        ));
+        // An identity signature over an identity message satisfies the
+        // pairing equation, alone or hidden in a batch.
+        for (bad_key, bad_signature, bad_blinded) in [
+            (pubkey, identity_g1, identity_g1),
+            (identity_g2, identity_g1, blinded),
+            (pubkey, signature, identity_g1),
+        ] {
+            assert!(!batch_verify_blind_signature_pairing(
+                &[bad_key],
+                &[bad_signature],
+                &[bad_blinded]
+            ));
+            assert!(!batch_verify_blind_signature_pairing(
+                &[pubkey, bad_key],
+                &[signature, bad_signature],
+                &[blinded, bad_blinded]
+            ));
+        }
+    }
+
+    #[test]
+    fn test_weighted_sum_matches_scalar_multiplication() {
+        let points = [
+            BlsG1PublicKey::hash_to_curve(b"p1").point,
+            BlsG1PublicKey::hash_to_curve(b"p2").point,
+            BlsG1PublicKey::hash_to_curve(b"p3").point,
+        ];
+        let weights = [u128::MAX, 1, 0x8000_0000_0000_0000_0000_0000_0000_0001];
+        let expected = points
+            .iter()
+            .zip(weights)
+            .map(|(point, weight)| {
+                let mut wide = [0u8; 32];
+                wide[..16].copy_from_slice(&weight.to_le_bytes());
+                G1Projective::from(point) * Scalar::from_bytes(&wide).unwrap()
+            })
+            .fold(G1Projective::identity(), |sum, term| sum + term);
+
+        assert_eq!(weighted_sum(points.iter().zip(weights)), expected);
+        assert_eq!(weighted_sum([]), G1Projective::identity());
     }
 
     #[test]
