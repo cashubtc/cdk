@@ -1,6 +1,6 @@
 //! Proofs database implementation
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -192,8 +192,8 @@ where
     /// Also updates the `state` field on the [`ProofsWithState`] wrapper to reflect
     /// the new state after the database update succeeds.
     ///
-    /// When the new state is `Spent`, this method also updates the `keyset_amounts`
-    /// table to track the total redeemed amount per keyset for analytics purposes.
+    /// When the new state is `Spent`, this method also journals the redeemed
+    /// amount per keyset in the same transaction.
     ///
     /// # Prerequisites
     ///
@@ -220,21 +220,16 @@ where
         }
 
         if new_state == State::Spent {
-            query(
-                    r#"
-                    INSERT INTO keyset_amounts (keyset_id, total_issued, total_redeemed)
-                    SELECT keyset_id, 0, COALESCE(SUM(amount), 0)
-                    FROM proof
-                    WHERE y IN (:ys)
-                    GROUP BY keyset_id
-                    ORDER BY keyset_id
-                    ON CONFLICT (keyset_id)
-                    DO UPDATE SET total_redeemed = keyset_amounts.total_redeemed + EXCLUDED.total_redeemed
-                    "#,
-                )?
-                .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
-                .execute(&self.inner)
-                .await?;
+            let mut redeemed = BTreeMap::<String, i64>::new();
+            for proof in proofs.iter() {
+                let total = redeemed.entry(proof.keyset_id.to_string()).or_default();
+                *total = total
+                    .checked_add(i64::try_from(proof.amount.to_u64())?)
+                    .ok_or_else(|| Error::Internal("Keyset accounting overflow".to_owned()))?;
+            }
+            for (keyset_id, amount) in redeemed {
+                self.journal_accounting(keyset_id, 0, amount, 0).await?;
+            }
         }
 
         proofs.state = new_state;
@@ -567,7 +562,7 @@ where
                 keyset_id,
                 total_redeemed as amount
             FROM
-                keyset_amounts
+                keyset_accounting_totals
         "#,
         )?
         .fetch_all(&*conn)

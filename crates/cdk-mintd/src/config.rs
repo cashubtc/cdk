@@ -98,6 +98,10 @@ pub struct Info {
     /// the database. Unset or `0` disables it; set an interval only when several
     /// mints or signatories share one database.
     pub keyset_refresh_interval_ms: Option<u64>,
+    /// Delay between keyset accounting passes, in milliseconds. Must be positive.
+    pub keyset_accounting_interval_ms: u64,
+    /// Maximum accounting events applied per transaction. Must be positive.
+    pub keyset_accounting_batch_size: usize,
 
     pub http_cache: cache::Config,
 
@@ -130,6 +134,8 @@ impl Default for Info {
             use_keyset_v2: None,
             keyset_version: None,
             keyset_refresh_interval_ms: None,
+            keyset_accounting_interval_ms: 1000,
+            keyset_accounting_batch_size: 1000,
             http_cache: cache::Config::default(),
             enable_info_page: Some(true),
             logging: LoggingConfig::default(),
@@ -161,6 +167,14 @@ impl std::fmt::Debug for Info {
             .field(
                 "keyset_refresh_interval_ms",
                 &self.keyset_refresh_interval_ms,
+            )
+            .field(
+                "keyset_accounting_interval_ms",
+                &self.keyset_accounting_interval_ms,
+            )
+            .field(
+                "keyset_accounting_batch_size",
+                &self.keyset_accounting_batch_size,
             )
             .field("http_cache", &self.http_cache)
             .field("logging", &self.logging)
@@ -1626,6 +1640,19 @@ rgs_url = "https://rgs.example.com/snapshot"
     }
 
     #[test]
+    fn keyset_accounting_configuration() {
+        let defaults = Info::default();
+        assert_eq!(defaults.keyset_accounting_interval_ms, 1000);
+        assert_eq!(defaults.keyset_accounting_batch_size, 1000);
+        let settings = Settings::try_from_toml(
+            "[info]\nkeyset_accounting_interval_ms = 250\nkeyset_accounting_batch_size = 50",
+        )
+        .unwrap();
+        assert_eq!(settings.info.keyset_accounting_interval_ms, 250);
+        assert_eq!(settings.info.keyset_accounting_batch_size, 50);
+    }
+
+    #[test]
     fn keyset_refresh_interval_is_off_by_default() {
         assert_eq!(Info::default().keyset_refresh_interval_ms, None);
     }
@@ -2869,5 +2896,23 @@ max_melt = 500000
 
         // Cleanup test file
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn info_debug_includes_keyset_accounting_fields() {
+        let info = Info {
+            keyset_accounting_interval_ms: 250,
+            keyset_accounting_batch_size: 500,
+            ..Default::default()
+        };
+        let rendered = format!("{info:?}");
+        assert!(
+            rendered.contains("keyset_accounting_interval_ms: 250"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("keyset_accounting_batch_size: 500"),
+            "{rendered}"
+        );
     }
 }
