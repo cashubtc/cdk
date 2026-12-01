@@ -14,6 +14,7 @@ use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::SqliteConnectionManager;
 use tokio::sync::oneshot;
 
+use crate::nuts::State;
 use crate::wallet::test_utils::{
     create_test_wallet_with_mock_seed, test_keyset, test_keyset_id, test_melt_quote, test_mint_url,
     test_proof_info, MockMintConnector,
@@ -29,23 +30,27 @@ enum Boundary {
     SagaSaved,
     BeforeCommit,
     AfterCommit,
+    ProofsRead,
 }
 
 #[derive(Debug)]
 struct Gate {
     boundary: Boundary,
     entered: oneshot::Sender<()>,
+    /// Lets the paused call continue. Without it the call never resumes.
+    resume: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Debug, Clone)]
 struct Config {
     sqlite: Arc<SqliteConfig>,
     gate: Arc<Mutex<Option<Gate>>>,
+    max_size: usize,
 }
 
 impl DatabaseConfig for Config {
     fn max_size(&self) -> usize {
-        1
+        self.max_size
     }
 
     fn default_timeout(&self) -> Duration {
@@ -92,9 +97,23 @@ impl Connection {
         };
         if let Some(gate) = gate {
             gate.entered.send(()).unwrap();
-            std::future::pending::<()>().await;
+            match gate.resume {
+                Some(resume) => resume.await.unwrap(),
+                None => std::future::pending::<()>().await,
+            }
         }
     }
+}
+
+fn normalized_sql(statement: &Statement) -> Result<String, Error> {
+    let mut copy = Statement::default();
+    copy.parts = statement.parts.clone();
+    Ok(copy
+        .to_sql()?
+        .0
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 impl DatabaseConnector for Connection {
@@ -134,14 +153,7 @@ impl DatabaseExecutor for Connection {
     }
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
-        let mut copy = Statement::default();
-        copy.parts = statement.parts.clone();
-        let sql = copy
-            .to_sql()?
-            .0
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let sql = normalized_sql(&statement)?;
         if sql.starts_with("UPDATE proof SET state = 'RESERVED'")
             || sql.starts_with("INSERT INTO proof ")
         {
@@ -159,7 +171,12 @@ impl DatabaseExecutor for Connection {
     }
 
     async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, Error> {
-        self.inner.fetch_all(statement).await
+        let sql = normalized_sql(&statement)?;
+        let rows = self.inner.fetch_all(statement).await?;
+        if sql.starts_with("SELECT ") && sql.contains(" FROM proof WHERE y IN ") {
+            self.pause(Boundary::ProofsRead).await;
+        }
+        Ok(rows)
     }
 
     async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
@@ -189,6 +206,7 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
             SQLWalletDatabase::<Manager>::new(Config {
                 sqlite: Arc::new(SqliteConfig::from(":memory:")),
                 gate: gate.clone(),
+                max_size: 1,
             })
             .await
             .unwrap(),
@@ -209,7 +227,11 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
         wallet.keysets(KeysetLoadPolicy::default()).await.unwrap();
 
         let (entered, waiting) = oneshot::channel();
-        *gate.lock().unwrap() = Some(Gate { boundary, entered });
+        *gate.lock().unwrap() = Some(Gate {
+            boundary,
+            entered,
+            resume: None,
+        });
         let quote_id = quote.id.clone();
         let worker = tokio::spawn(async move {
             match preparation {
@@ -303,4 +325,88 @@ async fn cancelled_swap_melt_preparation_is_recoverable() {
 #[tokio::test]
 async fn cancelled_explicit_melt_preparation_is_recoverable() {
     check_cancellation(Preparation::MeltWithProofs, 2).await;
+}
+
+/// A proof stored by another operation after the explicit melt read it as
+/// absent must not be taken over by the melt (#2990).
+#[tokio::test]
+async fn explicit_melt_preparation_keeps_proof_stored_concurrently() {
+    // The paused preparation holds one connection, so the other operation
+    // needs a second one, which an in-memory database cannot share.
+    let path = std::env::temp_dir().join(format!("cdk-melt-race-{}.sqlite", uuid::Uuid::new_v4()));
+    let gate = Arc::new(Mutex::new(None));
+    let db = Arc::new(
+        SQLWalletDatabase::<Manager>::new(Config {
+            sqlite: Arc::new(SqliteConfig::from(path.to_str().unwrap())),
+            gate: gate.clone(),
+            max_size: 2,
+        })
+        .await
+        .unwrap(),
+    );
+    // The proof comes from a token, so the wallet does not store it yet.
+    let proof = test_proof_info(test_keyset_id(), 2, test_mint_url());
+    let mut quote = test_melt_quote();
+    quote.amount = Amount::from(2);
+    quote.fee_reserve = Amount::ZERO;
+    db.add_melt_quote(quote.clone()).await.unwrap();
+
+    let client = Arc::new(MockMintConnector::new());
+    client.reset_default_mint_state();
+    let mut keyset = test_keyset();
+    keyset.input_fee_ppk = 0;
+    client.set_active_keyset(keyset);
+    let wallet = create_test_wallet_with_mock_seed(db.clone(), client, [7; 64]).await;
+    wallet.keysets(KeysetLoadPolicy::default()).await.unwrap();
+
+    let (entered, waiting) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    *gate.lock().unwrap() = Some(Gate {
+        boundary: Boundary::ProofsRead,
+        entered,
+        resume: Some(resumed),
+    });
+    let quote_id = quote.id.clone();
+    let external = proof.proof.clone();
+    let worker = tokio::spawn(async move {
+        wallet
+            .prepare_melt_proofs(&quote_id, vec![external], HashMap::new())
+            .await
+            .map(|_| ())
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Another operation stores and reserves the same proof in the meantime.
+    let other_operation_id = uuid::Uuid::new_v4();
+    db.update_proofs(vec![proof.clone()], vec![]).await.unwrap();
+    db.reserve_proofs(vec![proof.y], &other_operation_id)
+        .await
+        .unwrap();
+
+    resume.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err(), "melt took over a proof it does not own");
+
+    let stored = db.get_proofs_by_ys(vec![proof.y]).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].state, State::Reserved);
+    assert_eq!(stored[0].used_by_operation, Some(other_operation_id));
+    assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+    assert!(db
+        .get_melt_quote(&quote.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .used_by_operation
+        .is_none());
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
 }

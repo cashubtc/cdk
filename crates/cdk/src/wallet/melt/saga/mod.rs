@@ -633,7 +633,8 @@ impl<'a> MeltSaga<'a, Initial> {
         // so a failure there has nothing to undo. Everything after
         // `initialize_melt` goes through the inner fn, whose errors are
         // compensated here: the funds check, and the `?`s on
-        // `get_proofs_by_ys`, `add_saga`, `reserve_proofs`, `update_proofs` and
+        // `get_proofs_by_ys`, `add_saga`, `add_proofs_if_absent`,
+        // `reserve_proofs`, `update_reserved_proof_witnesses` and
         // `get_proofs_fee` (#2771).
         match self
             .prepare_with_proofs_inner(quote_id, proofs, options)
@@ -681,33 +682,30 @@ impl<'a> MeltSaga<'a, Initial> {
         let operation_id = self.state_data.operation_id;
         let proof_ys = proofs.ys()?;
 
-        // Since proofs may be external (not in our database), add them first
-        // while preserving the operation link needed for recovery.
-        let existing_proofs = self
+        // Proofs may be external (e.g. from a token) and not stored yet. They
+        // are added below as unspent rows with no owner, so this read only
+        // decides which proofs need inserting.
+        let existing_ys: Vec<_> = self
             .wallet
             .localstore
             .get_proofs_by_ys(proof_ys.clone())
-            .await?;
-        let mut proofs_info = proofs
-            .clone()
+            .await?
             .into_iter()
-            .map(|p| {
-                ProofInfo::new_with_operations(
-                    p,
+            .map(|p| p.y)
+            .collect();
+        let external_proofs = proofs
+            .iter()
+            .zip(&proof_ys)
+            .filter(|(_, y)| !existing_ys.contains(y))
+            .map(|(p, _)| {
+                ProofInfo::new(
+                    p.clone(),
                     self.wallet.mint_url.clone(),
-                    State::Reserved,
+                    State::Unspent,
                     self.wallet.unit.clone(),
-                    Some(operation_id),
-                    None,
                 )
             })
             .collect::<Result<Vec<ProofInfo>, _>>()?;
-        for proof_info in &mut proofs_info {
-            proof_info.derivation_index = existing_proofs
-                .iter()
-                .find(|existing| existing.y == proof_info.y)
-                .and_then(|existing| existing.derivation_index);
-        }
 
         let saga = WalletSaga::new(
             operation_id,
@@ -738,29 +736,34 @@ impl<'a> MeltSaga<'a, Initial> {
             &mut self.compensations,
             Box::new(RevertProofReservation {
                 localstore: self.wallet.localstore.clone(),
-                proof_ys,
+                proof_ys: proof_ys.clone(),
                 saga_id: operation_id,
             }),
         )
         .await;
 
-        // Proofs the wallet already stores must be unspent. Reserve them
-        // atomically first: the upsert below would otherwise overwrite a
-        // spent proof, or one reserved by another operation, and a later
-        // cancel would release it as unspent.
-        let existing_ys: Vec<_> = existing_proofs.iter().map(|p| p.y).collect();
-        if !existing_ys.is_empty() {
+        // Another operation may store the same proofs after the read above,
+        // e.g. a concurrent melt or receive of the same token. Insert only
+        // rows that are still missing, so a row it owns is never overwritten.
+        if !external_proofs.is_empty() {
             self.wallet
                 .localstore
-                .reserve_proofs(existing_ys, &operation_id)
+                .add_proofs_if_absent(external_proofs)
                 .await?;
         }
 
-        // Every stored row is now reserved by this operation, so the upsert
-        // only adds external proofs and persists witnesses.
+        // Every input is now stored. Reserve them all in one atomic step,
+        // which fails unless each one is unspent, so a spent proof or one
+        // owned by another operation is rejected rather than taken over.
         self.wallet
             .localstore
-            .update_proofs(proofs_info, vec![])
+            .reserve_proofs(proof_ys, &operation_id)
+            .await?;
+
+        // Persist the witnesses only on the rows this operation now owns.
+        self.wallet
+            .localstore
+            .update_reserved_proof_witnesses(&operation_id, proofs.clone())
             .await?;
 
         let input_fee = self.wallet.get_proofs_fee(&proofs).await?.total;

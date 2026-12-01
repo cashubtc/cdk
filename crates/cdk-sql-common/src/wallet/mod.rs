@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::common::migrate;
 use crate::database::{ConnectionWithTransaction, DatabaseExecutor};
 use crate::pool::{DatabasePool, Pool, PooledResource};
-use crate::stmt::{query, Column};
+use crate::stmt::{query, Column, Statement};
 use crate::{
     column_as_binary, column_as_nullable_binary, column_as_nullable_number,
     column_as_nullable_string, column_as_number, column_as_string, unpack_into,
@@ -141,6 +141,69 @@ where
 
         Ok(())
     }
+}
+
+/// Bind every proof column used by the proof insert statements.
+fn bind_proof(stmt: Statement, proof: ProofInfo) -> Result<Statement, database::Error> {
+    Ok(stmt
+        .bind("y", proof.y.to_bytes().to_vec())
+        .bind("mint_url", proof.mint_url.to_string())
+        .bind("state", proof.state.to_string())
+        .bind(
+            "spending_condition",
+            proof
+                .spending_condition
+                .map(|s| serde_json::to_string(&s).ok()),
+        )
+        .bind("unit", proof.unit.to_string())
+        .bind("amount", i64::try_from(u64::from(proof.proof.amount))?)
+        .bind("keyset_id", proof.proof.keyset_id.to_string())
+        .bind("secret", proof.proof.secret.to_string())
+        .bind("c", proof.proof.c.to_bytes().to_vec())
+        .bind(
+            "witness",
+            proof
+                .proof
+                .witness
+                .and_then(|w| serde_json::to_string(&w).ok()),
+        )
+        .bind(
+            "dleq_e",
+            proof
+                .proof
+                .dleq
+                .as_ref()
+                .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
+        )
+        .bind(
+            "dleq_s",
+            proof
+                .proof
+                .dleq
+                .as_ref()
+                .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
+        )
+        .bind(
+            "dleq_r",
+            proof
+                .proof
+                .dleq
+                .as_ref()
+                .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
+        )
+        .bind(
+            "used_by_operation",
+            proof.used_by_operation.map(|id| id.to_string()),
+        )
+        .bind(
+            "created_by_operation",
+            proof.created_by_operation.map(|id| id.to_string()),
+        )
+        .bind("derivation_index", proof.derivation_index.map(i64::from))
+        .bind(
+            "p2pk_e",
+            proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
+        ))
 }
 
 #[async_trait]
@@ -777,7 +840,7 @@ where
         let tx = ConnectionWithTransaction::new(conn).await?;
 
         for proof in added {
-            query(
+            let stmt = query(
                 r#"
     INSERT INTO proof
     (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e)
@@ -802,53 +865,8 @@ where
         p2pk_e = excluded.p2pk_e
     ;
             "#,
-            )?
-            .bind("y", proof.y.to_bytes().to_vec())
-            .bind("mint_url", proof.mint_url.to_string())
-            .bind("state", proof.state.to_string())
-            .bind(
-                "spending_condition",
-                proof
-                    .spending_condition
-                    .map(|s| serde_json::to_string(&s).ok()),
-            )
-            .bind("unit", proof.unit.to_string())
-            .bind("amount", i64::try_from(u64::from(proof.proof.amount))?)
-            .bind("keyset_id", proof.proof.keyset_id.to_string())
-            .bind("secret", proof.proof.secret.to_string())
-            .bind("c", proof.proof.c.to_bytes().to_vec())
-            .bind(
-                "witness",
-                proof
-                    .proof
-                    .witness
-                    .and_then(|w| serde_json::to_string(&w).ok()),
-            )
-            .bind(
-                "dleq_e",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.e.to_secret_bytes().to_vec()),
-            )
-            .bind(
-                "dleq_s",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.s.to_secret_bytes().to_vec()),
-            )
-            .bind(
-                "dleq_r",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.r.to_secret_bytes().to_vec()),
-            )
-            .bind("used_by_operation", proof.used_by_operation.map(|id| id.to_string()))
-            .bind("created_by_operation", proof.created_by_operation.map(|id| id.to_string()))
-            .bind("derivation_index", proof.derivation_index.map(i64::from))
-            .bind(
-                "p2pk_e",
-                proof
-                    .proof
-                    .p2pk_e
-                    .as_ref()
-                    .map(|pk| pk.to_bytes().to_vec()),
-            )
-            .execute(&tx)
-            .await?;
+            )?;
+            bind_proof(stmt, proof)?.execute(&tx).await?;
         }
 
         if !removed_ys.is_empty() {
@@ -859,6 +877,75 @@ where
                 )?
                 .execute(&tx)
                 .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), database::Error> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let tx = ConnectionWithTransaction::new(conn).await?;
+
+        for proof in proofs {
+            let stmt = query(
+                r#"
+    INSERT INTO proof
+    (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e)
+    VALUES
+    (:y, :mint_url, :state, :spending_condition, :unit, :amount, :keyset_id, :secret, :c, :witness, :dleq_e, :dleq_s, :dleq_r, :used_by_operation, :created_by_operation, :derivation_index, :p2pk_e)
+    ON CONFLICT(y) DO NOTHING
+    ;
+            "#,
+            )?;
+            bind_proof(stmt, proof)?.execute(&tx).await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: &Uuid,
+        proofs: Vec<Proof>,
+    ) -> Result<(), database::Error> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let tx = ConnectionWithTransaction::new(conn).await?;
+
+        for proof in proofs {
+            let rows_affected = query(
+                r#"
+            UPDATE proof
+            SET witness = :witness
+            WHERE y = :y
+              AND used_by_operation = :operation_id
+              AND state = 'RESERVED'
+            "#,
+            )?
+            .bind("y", proof.y()?.to_bytes().to_vec())
+            .bind("operation_id", operation_id.to_string())
+            .bind(
+                "witness",
+                proof.witness.and_then(|w| serde_json::to_string(&w).ok()),
+            )
+            .execute(&tx)
+            .await?;
+
+            if rows_affected != 1 {
+                tx.rollback().await?;
+                return Err(database::Error::ProofNotFound);
+            }
         }
 
         tx.commit().await?;

@@ -1959,6 +1959,128 @@ where
     assert_eq!(unspent[0].y, proof_info_2.y);
 }
 
+/// Build a P2PK witness carrying a single marker signature
+fn test_witness(signature: &str) -> crate::nuts::Witness {
+    crate::nuts::Witness::P2PKWitness(crate::nuts::nut11::P2PKWitness {
+        signatures: vec![signature.to_string()],
+    })
+}
+
+/// Test that inserting if absent adds missing proofs and never changes stored ones
+pub async fn add_proofs_if_absent_keeps_existing_rows<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let mut stored = test_proof_info(keyset_id, 100, mint_url.clone());
+    stored.proof.witness = Some(test_witness("stored"));
+    stored.derivation_index = Some(7);
+    let missing = test_proof_info(keyset_id, 200, mint_url.clone());
+
+    db.update_proofs(vec![stored.clone()], vec![])
+        .await
+        .unwrap();
+    let owner = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![stored.y], &owner).await.unwrap();
+
+    // The same proof arrives again as an unowned unspent row without a witness.
+    let mut incoming = stored.clone();
+    incoming.proof.witness = None;
+    incoming.derivation_index = None;
+    db.add_proofs_if_absent(vec![incoming, missing.clone()])
+        .await
+        .unwrap();
+
+    let rows = db
+        .get_proofs_by_ys(vec![stored.y, missing.y])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let kept = rows.iter().find(|p| p.y == stored.y).unwrap();
+    assert_eq!(kept.state, State::Reserved);
+    assert_eq!(kept.used_by_operation, Some(owner));
+    assert_eq!(kept.proof.witness, Some(test_witness("stored")));
+    assert_eq!(kept.derivation_index, Some(7));
+
+    let added = rows.iter().find(|p| p.y == missing.y).unwrap();
+    assert_eq!(added.state, State::Unspent);
+    assert_eq!(added.used_by_operation, None);
+}
+
+/// Test that witnesses are only written to reserved rows owned by the operation
+pub async fn update_reserved_proof_witnesses_only_owned<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let mut owned = test_proof_info(keyset_id, 100, mint_url.clone());
+    owned.derivation_index = Some(3);
+    let other = test_proof_info(keyset_id, 200, mint_url.clone());
+    let unreserved = test_proof_info(keyset_id, 300, mint_url.clone());
+
+    db.update_proofs(
+        vec![owned.clone(), other.clone(), unreserved.clone()],
+        vec![],
+    )
+    .await
+    .unwrap();
+    let operation_id = uuid::Uuid::new_v4();
+    let other_operation_id = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![owned.y], &operation_id)
+        .await
+        .unwrap();
+    db.reserve_proofs(vec![other.y], &other_operation_id)
+        .await
+        .unwrap();
+
+    let with_witness = |info: &ProofInfo| {
+        let mut proof = info.proof.clone();
+        proof.witness = Some(test_witness("new"));
+        proof
+    };
+
+    // A proof owned by another operation fails the whole call.
+    let result = db
+        .update_reserved_proof_witnesses(
+            &operation_id,
+            vec![with_witness(&owned), with_witness(&other)],
+        )
+        .await;
+    assert!(result.is_err());
+
+    // So does an unspent proof with no owner.
+    let result = db
+        .update_reserved_proof_witnesses(&operation_id, vec![with_witness(&unreserved)])
+        .await;
+    assert!(result.is_err());
+
+    let rows = db
+        .get_proofs_by_ys(vec![owned.y, other.y, unreserved.y])
+        .await
+        .unwrap();
+    assert!(rows.iter().all(|p| p.proof.witness.is_none()));
+    let other_row = rows.iter().find(|p| p.y == other.y).unwrap();
+    assert_eq!(other_row.state, State::Reserved);
+    assert_eq!(other_row.used_by_operation, Some(other_operation_id));
+    let unreserved_row = rows.iter().find(|p| p.y == unreserved.y).unwrap();
+    assert_eq!(unreserved_row.state, State::Unspent);
+    assert_eq!(unreserved_row.used_by_operation, None);
+
+    db.update_reserved_proof_witnesses(&operation_id, vec![with_witness(&owned)])
+        .await
+        .unwrap();
+
+    let rows = db.get_proofs_by_ys(vec![owned.y]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].proof.witness, Some(test_witness("new")));
+    assert_eq!(rows[0].state, State::Reserved);
+    assert_eq!(rows[0].used_by_operation, Some(operation_id));
+    assert_eq!(rows[0].derivation_index, Some(3));
+}
+
 /// Unit test that is expected to be passed for a correct wallet database implementation
 #[macro_export]
 macro_rules! wallet_db_test {
@@ -2020,7 +2142,9 @@ macro_rules! wallet_db_test {
             release_proofs_preserves_spent,
             get_reserved_proofs,
             reserve_proofs_already_reserved,
-            reserve_proofs_is_atomic
+            reserve_proofs_is_atomic,
+            add_proofs_if_absent_keeps_existing_rows,
+            update_reserved_proof_witnesses_only_owned
         );
     };
     ($make_db_fn:ident, $($name:ident),+ $(,)?) => {

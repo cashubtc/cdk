@@ -10,7 +10,7 @@ use cashu::KeySet;
 use super::Error;
 use crate::mint_url::MintUrl;
 use crate::nuts::{
-    CurrencyUnit, Id, KeySetInfo, Keys, MintInfo, PublicKey, SpendingConditions, State,
+    CurrencyUnit, Id, KeySetInfo, Keys, MintInfo, Proof, PublicKey, SpendingConditions, State,
 };
 use crate::wallet::{
     self, MintQuote as WalletMintQuote, ProofInfo, Transaction, TransactionDirection, TransactionId,
@@ -107,6 +107,24 @@ where
         &self,
         added: Vec<ProofInfo>,
         removed_ys: Vec<PublicKey>,
+    ) -> Result<(), Err>;
+
+    /// Add the proofs whose Y value is not stored yet.
+    ///
+    /// Proofs that already have a row are skipped and that row is left
+    /// unchanged, so a proof owned by another operation is never overwritten.
+    /// The missing proofs must be inserted atomically.
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), Err>;
+
+    /// Store the witnesses of proofs reserved by an operation.
+    ///
+    /// Only rows in [`State::Reserved`] owned by `operation_id` may change. If
+    /// any proof has no such row, return [`Error::ProofNotFound`] and leave
+    /// every row unchanged.
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: &uuid::Uuid,
+        proofs: Vec<Proof>,
     ) -> Result<(), Err>;
 
     /// Update proofs state in storage

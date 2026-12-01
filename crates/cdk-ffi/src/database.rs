@@ -156,6 +156,22 @@ pub trait WalletDatabase: Send + Sync {
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), FfiError>;
 
+    /// Add the proofs whose Y value is not stored yet.
+    ///
+    /// Proofs that already have a row must be skipped without changing that
+    /// row. The missing proofs must be inserted atomically.
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), FfiError>;
+
+    /// Store the witnesses of proofs reserved by an operation.
+    ///
+    /// Only Reserved rows owned by `operation_id` may change. If any proof has
+    /// no such row, implementations must fail and leave every row unchanged.
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: String,
+        proofs: Vec<Proof>,
+    ) -> Result<(), FfiError>;
+
     /// Update proofs state in storage
     async fn update_proofs_state(
         &self,
@@ -698,6 +714,29 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         let ffi_removed_ys: Vec<PublicKey> = removed_ys.into_iter().map(Into::into).collect();
         self.ffi_db
             .update_proofs(ffi_added, ffi_removed_ys)
+            .await
+            .map_err(into_database_error)
+    }
+
+    async fn add_proofs_if_absent(
+        &self,
+        proofs: Vec<cdk::types::ProofInfo>,
+    ) -> Result<(), cdk::cdk_database::Error> {
+        let ffi_proofs: Vec<ProofInfo> = proofs.into_iter().map(Into::into).collect();
+        self.ffi_db
+            .add_proofs_if_absent(ffi_proofs)
+            .await
+            .map_err(into_database_error)
+    }
+
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: &uuid::Uuid,
+        proofs: Vec<cdk::nuts::Proof>,
+    ) -> Result<(), cdk::cdk_database::Error> {
+        let ffi_proofs: Vec<Proof> = proofs.into_iter().map(Into::into).collect();
+        self.ffi_db
+            .update_reserved_proof_witnesses(operation_id.to_string(), ffi_proofs)
             .await
             .map_err(into_database_error)
     }
@@ -1455,6 +1494,35 @@ where
             .map_err(FfiError::internal)
     }
 
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), FfiError> {
+        let cdk_proofs: Result<Vec<cdk::types::ProofInfo>, FfiError> =
+            proofs.into_iter().map(TryInto::try_into).collect();
+        let cdk_proofs = cdk_proofs?;
+
+        self.inner
+            .add_proofs_if_absent(cdk_proofs)
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+    }
+
+    async fn update_reserved_proof_witnesses(
+        &self,
+        operation_id: String,
+        proofs: Vec<Proof>,
+    ) -> Result<(), FfiError> {
+        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let cdk_proofs: Result<Vec<cdk::nuts::Proof>, FfiError> =
+            proofs.into_iter().map(TryInto::try_into).collect();
+        let cdk_proofs = cdk_proofs?;
+
+        self.inner
+            .update_reserved_proof_witnesses(&operation_id, cdk_proofs)
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<PublicKey>,
@@ -1944,6 +2012,20 @@ macro_rules! impl_ffi_wallet_database {
                 removed_ys: Vec<PublicKey>,
             ) -> Result<(), FfiError> {
                 self.inner.update_proofs(added, removed_ys).await
+            }
+
+            async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), FfiError> {
+                self.inner.add_proofs_if_absent(proofs).await
+            }
+
+            async fn update_reserved_proof_witnesses(
+                &self,
+                operation_id: String,
+                proofs: Vec<Proof>,
+            ) -> Result<(), FfiError> {
+                self.inner
+                    .update_reserved_proof_witnesses(operation_id, proofs)
+                    .await
             }
 
             async fn update_proofs_state(

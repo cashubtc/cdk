@@ -5,7 +5,7 @@ use cdk_sqlite::wallet::WalletSqliteDatabase as CdkWalletSqliteDatabase;
 
 use crate::{
     CurrencyUnit, FfiError, FfiWalletDatabaseWrapper, Id, KeySet, KeySetInfo, Keys, MeltQuote,
-    MintInfo, MintQuote, MintUrl, P2PKSigningKey, ProofInfo, ProofState, PublicKey,
+    MintInfo, MintQuote, MintUrl, P2PKSigningKey, Proof, ProofInfo, ProofState, PublicKey,
     SpendingConditions, Transaction, TransactionDirection, TransactionId, WalletDatabase,
 };
 
