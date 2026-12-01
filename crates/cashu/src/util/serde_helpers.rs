@@ -13,6 +13,18 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
+    deserialize_vec_skip_invalid_with_limit::<D, T, { usize::MAX }>(deserializer)
+}
+
+/// Keeps the valid entries in a sequence, in order, rejecting sequences with
+/// more than `MAX` total entries (valid or invalid).
+pub(crate) fn deserialize_vec_skip_invalid_with_limit<'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     // Serde buffers each entry for the untagged variants, so a failed decode
     // leaves the outer sequence positioned at the next entry.
     #[derive(Deserialize)]
@@ -62,9 +74,9 @@ where
         }
     }
 
-    struct VecVisitor<T>(PhantomData<T>);
+    struct VecVisitor<T, const MAX: usize>(PhantomData<T>);
 
-    impl<'de, T> Visitor<'de> for VecVisitor<T>
+    impl<'de, T, const MAX: usize> Visitor<'de> for VecVisitor<T, MAX>
     where
         T: Deserialize<'de>,
     {
@@ -79,7 +91,20 @@ where
             A: SeqAccess<'de>,
         {
             let mut values = Vec::new();
-            while let Some(BufferedEntry(entry)) = sequence.next_element()? {
+            let mut seen = 0usize;
+            loop {
+                if seen >= MAX {
+                    if sequence.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "sequence exceeds maximum length of {MAX}"
+                        )));
+                    }
+                    break;
+                }
+                let Some(BufferedEntry(entry)) = sequence.next_element()? else {
+                    break;
+                };
+                seen += 1;
                 if let Some(value) = entry {
                     values.push(value);
                 }
@@ -88,7 +113,7 @@ where
         }
     }
 
-    deserializer.deserialize_seq(VecVisitor(PhantomData))
+    deserializer.deserialize_seq(VecVisitor::<T, MAX>(PhantomData))
 }
 
 /// Deserializes an optional value, treating empty strings as `None`.
