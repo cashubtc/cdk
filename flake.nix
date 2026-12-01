@@ -539,6 +539,7 @@
         ];
 
         prFeatureTestCommands = [
+          "cargo test --profile ci --lib -p cashu -p cdk -p cdk-ffi -p cdk-mint-rpc -p cdk-mintd --features experimental-unit-metadata unit_metadata"
           "cargo test --profile ci --lib -p cdk-sqlite --features sqlcipher"
           "cargo test --profile ci --bins -p cdk-cli --features redb"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features wallet"
@@ -999,6 +1000,7 @@
             "-p cdk-mint-rpc"
             "-p cdk-prometheus"
             "-p cdk-ffi"
+            "-p cashu -p cdk -p cdk-ffi -p cdk-mint-rpc -p cdk-mintd --features experimental-unit-metadata"
           ];
 
           "mintd-backends-sqlite" = [
