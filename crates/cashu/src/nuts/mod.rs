@@ -72,7 +72,9 @@ pub use nut10::{
     SpendingConditions,
 };
 pub use nut11::{P2PKWitness, SigFlag};
-pub use nut12::{verify_proof_signatures, BlindSignatureDleq, LegacyDleq, ProofDleq};
+pub use nut12::{
+    verify_blind_signatures, verify_proof_signatures, BlindSignatureDleq, LegacyDleq, ProofDleq,
+};
 pub use nut14::HTLCWitness;
 pub use nut15::{Mpp, MppMethodSettings, Settings as NUT15Settings};
 pub use nut16::{TokenUrDecoder, TokenUrEncoder};

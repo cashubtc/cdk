@@ -10,7 +10,9 @@ use thiserror::Error;
 use super::nut00::{BlindSignature, Proof};
 use super::nut01::{BlindingFactor, DhkePoint, MintPublicKey, MintSecretKey, PublicKey, SecretKey};
 use super::nut02::{Id, KeySetVersion};
-use crate::dhke::{batch_verify_bls_messages, hash_e, hash_to_curve, verify_bls_blind_signature};
+use crate::dhke::{
+    batch_verify_bls_blind_signatures, batch_verify_bls_messages, hash_e, hash_to_curve,
+};
 use crate::{Amount, SECP256K1};
 
 /// NUT12 Error
@@ -105,6 +107,44 @@ where
         &bls_mint_pubkeys,
         &bls_signatures,
         &bls_secrets.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )?)
+}
+
+/// Verify that the mint signed each blinded message, using only its public keys.
+///
+/// Each item is a signature, the mint public key for its amount, and the
+/// blinded message it should sign. Legacy signatures are checked with their
+/// DLEQ proofs according to `legacy_dleq`. V3 signatures are checked together
+/// with one batched pairing check and must not carry a DLEQ proof.
+pub fn verify_blind_signatures<'a, I>(signatures: I, legacy_dleq: LegacyDleq) -> Result<(), Error>
+where
+    I: IntoIterator<Item = (&'a BlindSignature, MintPublicKey, DhkePoint)>,
+{
+    let mut bls_mint_pubkeys = Vec::new();
+    let mut bls_signatures = Vec::new();
+    let mut bls_blinded_messages = Vec::new();
+
+    for (signature, mint_pubkey, blinded_message) in signatures {
+        match signature.keyset_id.get_version() {
+            KeySetVersion::Version00 | KeySetVersion::Version01 => {
+                match signature.verify_dleq(mint_pubkey, blinded_message) {
+                    Err(Error::MissingDleqProof) if legacy_dleq == LegacyDleq::Optional => (),
+                    result => result?,
+                }
+            }
+            KeySetVersion::Version02 => {
+                signature.ensure_dleq_allowed()?;
+                bls_mint_pubkeys.push(mint_pubkey);
+                bls_signatures.push(signature.c);
+                bls_blinded_messages.push(blinded_message);
+            }
+        }
+    }
+
+    Ok(batch_verify_bls_blind_signatures(
+        &bls_mint_pubkeys,
+        &bls_signatures,
+        &bls_blinded_messages,
     )?)
 }
 
@@ -324,31 +364,14 @@ impl BlindSignature {
 
     /// Verify that the mint signed `blinded_message`, using only its public key.
     ///
-    /// Legacy signatures are checked with their DLEQ proof according to
-    /// `legacy_dleq`. V3 signatures are checked with a pairing and must not
-    /// carry a DLEQ proof.
+    /// See [`verify_blind_signatures`].
     pub fn verify_signature(
         &self,
         mint_pubkey: MintPublicKey,
         blinded_message: DhkePoint,
         legacy_dleq: LegacyDleq,
     ) -> Result<(), Error> {
-        match self.keyset_id.get_version() {
-            KeySetVersion::Version00 | KeySetVersion::Version01 => {
-                match self.verify_dleq(mint_pubkey, blinded_message) {
-                    Err(Error::MissingDleqProof) if legacy_dleq == LegacyDleq::Optional => Ok(()),
-                    result => result,
-                }
-            }
-            KeySetVersion::Version02 => {
-                self.ensure_dleq_allowed()?;
-                Ok(verify_bls_blind_signature(
-                    mint_pubkey,
-                    self.c,
-                    blinded_message,
-                )?)
-            }
-        }
+        verify_blind_signatures([(self, mint_pubkey, blinded_message)], legacy_dleq)
     }
 
     /// Verify dleq on proof
@@ -708,6 +731,58 @@ mod tests {
             SecretKey::generate(),
             SecretKey::generate().into(),
         )
+    }
+
+    #[test]
+    fn verify_blind_signatures_checks_legacy_and_batched_v3_signatures() {
+        let legacy_key = MintSecretKey::generate();
+        let bls_key = MintSecretKey::generate_bls().expect("randomness");
+        let legacy_id = Id::from_str("009a1f293253e41e").unwrap();
+        let (legacy, legacy_b, _) = signed(&legacy_key, legacy_id, "legacy");
+        let (v3_a, v3_a_b, _) = signed(&bls_key, v3_keyset_id(), "v3 a");
+        let (v3_b, v3_b_b, _) = signed(&bls_key, v3_keyset_id(), "v3 b");
+        assert!(legacy.dleq.is_some());
+
+        let keys = [
+            legacy_key.public_key(),
+            bls_key.public_key(),
+            bls_key.public_key(),
+        ];
+        let blinded = [legacy_b, v3_a_b, v3_b_b];
+        let check = |signatures: [&BlindSignature; 3], policy| {
+            verify_blind_signatures(
+                signatures
+                    .into_iter()
+                    .zip(keys)
+                    .zip(blinded)
+                    .map(|((signature, key), blinded)| (signature, key, blinded)),
+                policy,
+            )
+        };
+        for policy in [LegacyDleq::Optional, LegacyDleq::Required] {
+            check([&legacy, &v3_a, &v3_b], policy).expect("valid mixed signatures");
+        }
+        verify_blind_signatures([], LegacyDleq::Required).expect("nothing to verify");
+
+        // Swapping two v3 signatures keeps every point valid but breaks the batch.
+        assert!(check([&legacy, &v3_b, &v3_a], LegacyDleq::Optional).is_err());
+
+        // A legacy signature without its DLEQ proof follows the policy.
+        let mut bare_legacy = legacy.clone();
+        bare_legacy.dleq = None;
+        check([&bare_legacy, &v3_a, &v3_b], LegacyDleq::Optional).expect("optional dleq");
+        assert!(matches!(
+            check([&bare_legacy, &v3_a, &v3_b], LegacyDleq::Required),
+            Err(Error::MissingDleqProof)
+        ));
+
+        // A v3 signature carrying a DLEQ proof is malformed.
+        let mut v3_with_dleq = v3_a.clone();
+        v3_with_dleq.dleq = legacy.dleq.clone();
+        assert!(matches!(
+            check([&legacy, &v3_with_dleq, &v3_b], LegacyDleq::Optional),
+            Err(Error::UnexpectedDleqProof)
+        ));
     }
 
     #[test]
