@@ -111,11 +111,37 @@ impl std::fmt::Debug for Mint {
     }
 }
 
+/// How long [`Mint::stop`] lets running swaps and melts finish before it
+/// aborts them.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a stopping mint waits for aborted operations and for each
+/// background service to end before it moves on.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// What happened to the swaps and melts that were running when the mint was
+/// stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StopReport {
+    /// Swaps and melts that ended on their own within the drain time. A melt
+    /// that stopped waiting for its payment to settle is counted here, and
+    /// stays pending.
+    pub drained: usize,
+    /// Swaps and melts that were still running when the drain time ran out,
+    /// and were aborted. The next `start()` recovers them.
+    pub aborted: usize,
+}
+
 /// State for managing background tasks
 #[derive(Default)]
 struct TaskState {
+    /// A failed stop must be retried before recovery may run.
+    stopping: bool,
     /// Shutdown signal for all background tasks. `Some` while the mint runs.
     shutdown: Option<CancellationToken>,
+    /// Processor stops still running after a bounded wait.
+    processor_stops:
+        HashMap<PaymentProcessorKey, JoinHandle<Result<(), cdk_common::payment::Error>>>,
     /// Handle to the main supervisor task
     supervisor_handle: Option<JoinHandle<Result<(), Error>>>,
     /// Handle to the keyset drain task
@@ -446,8 +472,13 @@ impl Mint {
         // Prevent starting if already running. This has to come before saga
         // recovery: a running mint may have operations in flight, and
         // recovery must not act on those.
-        if task_state.shutdown.is_some() {
-            return Err(Error::Internal); // Already started
+        // The same goes for a mint whose last stop failed: it has to be
+        // stopped first.
+        if task_state.shutdown.is_some()
+            || task_state.stopping
+            || !task_state.processor_stops.is_empty()
+        {
+            return Err(Error::Internal);
         }
 
         // Recover from incomplete swap sagas
@@ -481,7 +512,7 @@ impl Mint {
 
                     // The failing processor may have partially started.
                     if let Err(stop_err) =
-                        Self::stop_payment_processors(&processors[..=index]).await
+                        Self::stop_payment_processors(&mut task_state, &processors[..=index]).await
                     {
                         tracing::error!("Failed to stop payment processors: {}", stop_err);
                     }
@@ -593,76 +624,214 @@ impl Mint {
         Ok(())
     }
 
-    /// Stop all background services and wait for graceful shutdown
+    /// Close admission ahead of a stop
     ///
-    /// This function signals all background tasks to shut down and waits for them
-    /// to complete gracefully. It's safe to call multiple times.
+    /// This is the first step of [`stop_with_timeout`](Self::stop_with_timeout)
+    /// on its own: new swaps and melts are rejected with
+    /// [`Error::ShuttingDown`], and a melt that only waits for its payment to
+    /// settle stops waiting and stays pending. Running operations, the
+    /// background services and the payment processors are not touched.
     ///
-    /// From this call until the next `start()`, the mint rejects new swaps and
-    /// melts with [`Error::ShuttingDown`]. Swaps and melts that are already
-    /// running are not interrupted.
+    /// Call it when a shutdown begins and the stop itself has to wait for
+    /// something else, such as a server finishing its in-flight requests:
+    /// those requests then end instead of starting new work or waiting for a
+    /// settlement. It has to be followed by a stop; admission opens again
+    /// only with the `start()` after that.
+    pub async fn begin_stop(&self) {
+        // Taken so that a `start()` in progress cannot reopen admission
+        // after this closes it.
+        let _task_state = self.task_state.lock().await;
+        self.operations.close();
+    }
+
+    /// Stop the mint with the default drain time, [`DEFAULT_STOP_TIMEOUT`]
+    ///
+    /// See [`stop_with_timeout`](Self::stop_with_timeout) for what stopping
+    /// does. It's safe to call multiple times.
     ///
     /// # Returns
     ///
     /// Returns `Ok(())` when all background services have shut down cleanly, or an
     /// `Error` if there was an issue during shutdown.
     pub async fn stop(&self) -> Result<(), Error> {
-        let task_state = Arc::clone(&self.task_state).lock_owned().await;
-        self.operations.close();
-        let processors = Arc::clone(&self.payment_processors);
-        // The worker keeps the lifecycle lock until shutdown finishes, even
-        // when the caller drops its stop future.
-        tokio::spawn(Self::stop_background_services(task_state, processors))
+        self.stop_with_timeout(DEFAULT_STOP_TIMEOUT)
             .await
-            .map_err(|_| Error::Internal)?
+            .map(|_| ())
     }
 
-    async fn stop_background_services(
-        mut task_state: tokio::sync::OwnedMutexGuard<TaskState>,
-        processors: Arc<HashMap<PaymentProcessorKey, DynMintPayment>>,
-    ) -> Result<(), Error> {
-        let processors = Self::unique_payment_processors(&processors);
-        // Take the handles out of the state
-        let shutdown = task_state.shutdown.take();
-        let supervisor_handle = task_state.supervisor_handle.take();
-        let keyset_drain_handle = task_state.keyset_drain_handle.take();
+    /// Stop the mint, giving running swaps and melts up to `timeout` to finish
+    ///
+    /// Stopping happens in this order:
+    ///
+    /// 1. Admission closes. Until the next `start()`, new swaps and melts are
+    ///    rejected with [`Error::ShuttingDown`].
+    /// 2. Running swaps and melts are drained for up to `timeout`. The
+    ///    background services, payment processors, signatory and database stay
+    ///    available while they finish. A melt whose payment is still pending
+    ///    at the backend is not waited for: it stays pending.
+    /// 3. Operations still running after `timeout` are aborted. An aborted
+    ///    operation stops where it is, as if the process had died there, and
+    ///    the saga recovery of the next `start()` resolves it. A `timeout` of
+    ///    zero aborts whatever is running at once.
+    /// 4. The background services are signalled and joined, then the payment
+    ///    processors are stopped.
+    ///
+    /// The whole call is bounded, but it can outlast `timeout`: the aborted
+    /// operations, the background services, the keyset task and each payment
+    /// processor get up to five seconds each to end. A payment processor that
+    /// takes longer fails the stop, but is not cut off: its stop keeps
+    /// running in the background, so its own shutdown still runs to the end.
+    /// When the call returns `Ok`, none of the mint's tasks is using the
+    /// database, so the caller may close it.
+    ///
+    /// A `start()` issued while this runs waits for it to finish.
+    ///
+    /// # Returns
+    ///
+    /// A [`StopReport`] with what happened to the running operations, or an
+    /// `Error` if a background service or payment processor failed, did not
+    /// stop in time, or had to be aborted. A failed stop still stops
+    /// everything that reacts. It has to be retried until it succeeds before
+    /// `start()` accepts the mint again.
+    pub async fn stop_with_timeout(&self, timeout: Duration) -> Result<StopReport, Error> {
+        // Held for the whole stop, so that a concurrent `start()` cannot run
+        // saga recovery against operations that are still draining.
+        let mut task_state = self.task_state.clone().lock_owned().await;
+        let operations = self.operations.clone();
+        let processors = self.payment_processors.clone();
+        // Once admission closes, the lifecycle lock belongs to the shutdown
+        // task even if the caller drops its future.
+        task_state.stopping = true;
+        tokio::spawn(Self::drain_and_stop(
+            task_state, operations, processors, timeout,
+        ))
+        .await
+        .map_err(|_| Error::Internal)?
+    }
 
-        // If nothing to stop, return early
-        let (shutdown, supervisor_handle) = match (shutdown, supervisor_handle) {
-            (Some(notify), Some(handle)) => (notify, handle),
-            _ => {
-                tracing::debug!("Stop called but no background services were running");
-                // Still try to stop payment processors
-                return Self::stop_payment_processors(&processors).await;
+    async fn drain_and_stop(
+        mut task_state: tokio::sync::OwnedMutexGuard<TaskState>,
+        operations: tasks::Operations,
+        processors: Arc<HashMap<PaymentProcessorKey, DynMintPayment>>,
+        timeout: Duration,
+    ) -> Result<StopReport, Error> {
+        // Refuse new swaps and melts from here on, until the next `start()`.
+        operations.close();
+
+        // Drain the running operations before anything they depend on stops.
+        // The report counts admitted swaps and melts only. Their follow-up
+        // work is waited for too, but it has nothing to recover, and it can
+        // still start after this point.
+        let in_flight = operations.admitted();
+        if in_flight > 0 {
+            tracing::info!("Waiting for {} running operation(s) to finish", in_flight);
+        }
+        let mut operations_ended = true;
+        let aborted = match tokio::time::timeout(timeout, operations.wait_idle()).await {
+            Ok(()) => 0,
+            Err(_) => {
+                let remaining = operations.admitted();
+                tracing::warn!(
+                    "{} operation(s) and {} follow-up task(s) still running after {:?}; aborting them, operations are recovered on the next start",
+                    remaining,
+                    operations.active().saturating_sub(remaining),
+                    timeout
+                );
+                operations.abort();
+                if tokio::time::timeout(STOP_GRACE, operations.wait_idle())
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(
+                        "{} aborted task(s) did not stop within {:?}",
+                        operations.active(),
+                        STOP_GRACE
+                    );
+                    // The rest of the stop still runs, so the services and
+                    // the payment processors are not left behind.
+                    operations_ended = false;
+                }
+                remaining
             }
         };
+        let report = StopReport {
+            drained: in_flight.saturating_sub(aborted),
+            aborted,
+        };
 
-        tracing::info!("Stopping mint background services...");
+        let mut result = match operations_ended {
+            true => Ok(report),
+            false => Err(Error::Internal),
+        };
 
-        // Signal shutdown
-        shutdown.cancel();
+        if let Some(shutdown) = task_state.shutdown.take() {
+            tracing::info!("Stopping mint background services...");
+            shutdown.cancel();
+        } else if task_state.supervisor_handle.is_none() && task_state.keyset_drain_handle.is_none()
+        {
+            tracing::debug!("Stop called but no background services were running");
+        }
 
         // Wait for supervisor to complete
-        let result = match supervisor_handle.await {
-            Ok(result) => {
-                tracing::info!("Mint background services stopped");
-                result
+        if let Some(mut supervisor_handle) = task_state.supervisor_handle.take() {
+            match tokio::time::timeout(STOP_GRACE, &mut supervisor_handle).await {
+                Ok(Ok(Ok(()))) => {
+                    tracing::info!("Mint background services stopped");
+                }
+                Ok(Ok(Err(err))) => {
+                    tracing::info!("Mint background services stopped");
+                    result = Err(err);
+                }
+                Ok(Err(join_error)) if join_error.is_cancelled() => {
+                    tracing::info!("Aborted mint background services finished stopping");
+                }
+                Ok(Err(join_error)) => {
+                    tracing::error!("Background service task panicked: {:?}", join_error);
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Background services did not stop within {:?}; aborting them",
+                        STOP_GRACE
+                    );
+                    supervisor_handle.abort();
+                    task_state.supervisor_handle = Some(supervisor_handle);
+                    result = Err(Error::Internal);
+                }
             }
-            Err(join_error) => {
-                tracing::error!("Background service task panicked: {:?}", join_error);
-                Err(Error::Internal)
-            }
-        };
+        }
 
         // Wait for the keyset drain task to complete
-        if let Some(handle) = keyset_drain_handle {
-            if let Err(join_error) = handle.await {
-                tracing::error!("Keyset drain task panicked: {:?}", join_error);
+        if let Some(mut handle) = task_state.keyset_drain_handle.take() {
+            match tokio::time::timeout(STOP_GRACE, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) if join_error.is_cancelled() => {}
+                Ok(Err(join_error)) => {
+                    tracing::error!("Keyset drain task panicked: {:?}", join_error);
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Keyset drain task did not stop within {:?}; aborting it",
+                        STOP_GRACE
+                    );
+                    handle.abort();
+                    task_state.keyset_drain_handle = Some(handle);
+                    result = Err(Error::Internal);
+                }
             }
         }
 
         // Stop all payment processors
-        Self::stop_payment_processors(&processors).await?;
+        if let Err(err) = Self::stop_payment_processors(
+            &mut task_state,
+            &Self::unique_payment_processors(&processors),
+        )
+        .await
+        {
+            result = Err(err);
+        }
+        task_state.stopping = result.is_err();
 
         result
     }
@@ -679,22 +848,50 @@ impl Mint {
         unique
     }
 
+    /// Stop `processors`, waiting up to [`STOP_GRACE`] for each.
+    ///
+    /// Each stop runs in its own task, so a stop that outlasts the wait fails
+    /// this call without being dropped half way. A processor may bound its
+    /// shutdown with a longer limit of its own and clean up when that runs
+    /// out; that still happens, in the background.
     async fn stop_payment_processors(
+        state: &mut TaskState,
         processors: &[(&PaymentProcessorKey, &DynMintPayment)],
     ) -> Result<(), Error> {
         tracing::info!("Stopping payment processors...");
         let mut result = Ok(());
         for &(key, processor) in processors {
-            match processor.stop().await {
-                Ok(()) => {
+            let stop = state.processor_stops.entry(key.clone()).or_insert_with(|| {
+                let processor = Arc::clone(processor);
+                tokio::spawn(async move { processor.stop().await })
+            });
+            match tokio::time::timeout(STOP_GRACE, stop).await {
+                Ok(Ok(Ok(()))) => {
                     tracing::debug!("Successfully stopped payment processor for {:?}", key);
                 }
-                Err(e) => {
-                    // Log the error but continue with other processors
+                Ok(Ok(Err(e))) => {
                     tracing::error!("Failed to stop payment processor for {:?}: {}", key, e);
                     result = Err(e.into());
                 }
+                Ok(Err(join_error)) => {
+                    tracing::error!(
+                        "Payment processor {:?} stop task failed: {}",
+                        key,
+                        join_error
+                    );
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Payment processor {:?} did not stop within {:?}; its stop keeps running in the background",
+                        key,
+                        STOP_GRACE
+                    );
+                    result = Err(Error::Internal);
+                    continue;
+                }
             }
+            state.processor_stops.remove(key);
         }
         tracing::info!("Payment processor shutdown completed");
         result
@@ -2826,6 +3023,40 @@ mod tests {
         assert!(sagas.is_empty());
     }
 
+    /// Closing admission ahead of a stop rejects new operations while the mint
+    /// is still running, and the stop and restart that follow work as usual.
+    #[tokio::test]
+    async fn begin_stop_rejects_new_operations_until_restart() {
+        let mint = create_test_mint().await.unwrap();
+        let inputs = mint_test_proofs(&mint, Amount::from(64)).await.unwrap();
+        let (outputs, _) = create_test_blinded_messages(&mint, Amount::from(64))
+            .await
+            .unwrap();
+        let request = SwapRequest::new(inputs, outputs);
+
+        mint.begin_stop().await;
+
+        let err = mint
+            .process_swap_request(request.clone())
+            .await
+            .expect_err("a mint that began stopping must reject a swap");
+        assert!(matches!(err, Error::ShuttingDown));
+        // The background services are still up, so this is not a stopped mint.
+        assert!(mint.start().await.is_err());
+
+        let report = mint
+            .stop_with_timeout(Duration::from_secs(60))
+            .await
+            .expect("mint should stop");
+        assert_eq!(report.aborted, 0);
+
+        mint.start().await.expect("mint should restart");
+        mint.process_swap_request(request)
+            .await
+            .expect("restarted mint must accept the swap");
+        mint.stop().await.expect("mint should stop");
+    }
+
     /// A stopped mint rejects new swaps and melts without reserving anything,
     /// and accepts them again after a restart.
     #[tokio::test]
@@ -2885,6 +3116,7 @@ mod tests {
         fail_second_attempt: Option<Arc<AtomicUsize>>,
         starts: AtomicUsize,
         stops: AtomicUsize,
+        stops_finished: AtomicUsize,
         stop_gate: Option<(Notify, Notify)>,
     }
 
@@ -2909,6 +3141,7 @@ mod tests {
                     release.notified().await;
                 }
             }
+            self.stops_finished.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -2996,6 +3229,118 @@ mod tests {
                 backend.starts.load(Ordering::SeqCst)
             );
         }
+    }
+
+    /// An operation that does not end after it is aborted fails the stop, but
+    /// the payment processors are stopped all the same, and a retry succeeds
+    /// once the operation is gone.
+    #[tokio::test]
+    async fn stop_with_stuck_operation_still_stops_payment_processors() {
+        let backend = Arc::new(LifecycleBackend::default());
+        let mut payment_processors: HashMap<PaymentProcessorKey, DynMintPayment> = HashMap::new();
+        payment_processors.insert(
+            PaymentProcessorKey::new(CurrencyUnit::Sat, PaymentMethod::Known(KnownMethod::Bolt11)),
+            backend.clone(),
+        );
+        let mint = create_mint(MintConfig {
+            payment_processors,
+            ..Default::default()
+        })
+        .await;
+        mint.start().await.unwrap();
+        let supervisor = mint.task_state.lock().await.shutdown.clone().unwrap();
+
+        // Follow-up work that ignores the abort.
+        let stuck = mint.operations.track();
+
+        tokio::time::pause();
+        assert!(mint.stop_with_timeout(Duration::ZERO).await.is_err());
+        assert!(supervisor.is_cancelled());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert!(mint.start().await.is_err());
+
+        drop(stuck);
+        mint.stop().await.unwrap();
+        tokio::time::resume();
+        mint.start().await.unwrap();
+        mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_retains_aborted_background_tasks_until_retry_joins_them() {
+        let mint = create_mint(MintConfig::default()).await;
+        mint.start().await.unwrap();
+        {
+            let mut state = mint.task_state.lock().await;
+            if let Some(old) = state
+                .supervisor_handle
+                .replace(tokio::spawn(std::future::pending()))
+            {
+                old.abort();
+            }
+            if let Some(old) = state
+                .keyset_drain_handle
+                .replace(tokio::spawn(std::future::pending()))
+            {
+                old.abort();
+            }
+        }
+
+        tokio::time::pause();
+        assert!(mint.stop_with_timeout(Duration::ZERO).await.is_err());
+        {
+            let state = mint.task_state.lock().await;
+            assert!(state.supervisor_handle.is_some());
+            assert!(state.keyset_drain_handle.is_some());
+        }
+        assert!(mint.start().await.is_err());
+
+        mint.stop().await.unwrap();
+        {
+            let state = mint.task_state.lock().await;
+            assert!(state.supervisor_handle.is_none());
+            assert!(state.keyset_drain_handle.is_none());
+        }
+        tokio::time::resume();
+        mint.start().await.unwrap();
+        mint.stop().await.unwrap();
+    }
+
+    /// A payment processor whose stop outlasts the limit fails the stop, but
+    /// its stop is not cut off: it runs to the end in the background.
+    #[tokio::test]
+    async fn stop_retry_waits_for_the_original_processor_stop() {
+        let backend = Arc::new(LifecycleBackend {
+            stop_gate: Some((Notify::new(), Notify::new())),
+            ..Default::default()
+        });
+        let mut payment_processors: HashMap<PaymentProcessorKey, DynMintPayment> = HashMap::new();
+        payment_processors.insert(
+            PaymentProcessorKey::new(CurrencyUnit::Sat, PaymentMethod::Known(KnownMethod::Bolt11)),
+            backend.clone(),
+        );
+        let mint = create_mint(MintConfig {
+            payment_processors,
+            ..Default::default()
+        })
+        .await;
+        mint.start().await.unwrap();
+
+        tokio::time::pause();
+        assert!(mint.stop().await.is_err());
+        assert!(mint.stop().await.is_err());
+        assert!(mint.start().await.is_err());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stops_finished.load(Ordering::SeqCst), 0);
+
+        let (_, release) = backend.stop_gate.as_ref().unwrap();
+        release.notify_one();
+        mint.stop().await.unwrap();
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stops_finished.load(Ordering::SeqCst), 1);
+        tokio::time::resume();
+        mint.start().await.unwrap();
+        mint.stop().await.unwrap();
     }
 
     #[tokio::test]

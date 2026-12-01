@@ -1973,6 +1973,7 @@ struct PreparedMintd {
     listen_port: u16,
     activation: Option<ConfigurationActivation>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    shutdown_timeout: std::time::Duration,
     /// Management RPC server and its TLS directory, when enabled.
     #[cfg(feature = "management-rpc")]
     rpc_to_start: Option<(cdk_mint_rpc::MintRPCServer, Option<PathBuf>)>,
@@ -1986,6 +1987,8 @@ struct RunningMintd {
     mint_service: Router,
     listener: tokio::net::TcpListener,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    /// Time a shutdown gives in-flight requests and operations to finish.
+    shutdown_timeout: std::time::Duration,
     #[cfg(feature = "prometheus")]
     prometheus_handle: Option<tokio::task::JoinHandle<()>>,
     #[cfg(feature = "management-rpc")]
@@ -2310,6 +2313,11 @@ impl PreparedMintd {
             listen_port,
             activation,
             shutdown_tx,
+            shutdown_timeout: settings
+                .info
+                .shutdown_timeout_seconds
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(cdk::mint::DEFAULT_STOP_TIMEOUT),
             #[cfg(feature = "management-rpc")]
             rpc_to_start,
         })
@@ -2386,6 +2394,7 @@ impl PreparedMintd {
             mint_service: self.mint_service,
             listener,
             shutdown_tx: self.shutdown_tx,
+            shutdown_timeout: self.shutdown_timeout,
             #[cfg(feature = "prometheus")]
             prometheus_handle,
             #[cfg(feature = "management-rpc")]
@@ -2397,43 +2406,30 @@ impl PreparedMintd {
 impl RunningMintd {
     /// Serves requests until the shutdown signal fires, then stops all
     /// services gracefully.
+    ///
+    /// One deadline, `shutdown_timeout` after the signal, bounds how long
+    /// in-flight work may keep running. The mint stops admitting swaps and
+    /// melts at the signal. The HTTP server gets until the deadline to finish
+    /// in-flight requests, and the mint gets what is left of it to drain
+    /// running swaps and melts. Work that is still running at the deadline is
+    /// aborted and recovered on the next start.
+    ///
+    /// The shutdown itself ends later: the mint then stops its services and
+    /// payment processors, each with a short limit of its own, and the
+    /// management RPC server and the database close without one.
     async fn serve(
         self,
         shutdown_signal: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
-        // Create a task to wait for the shutdown signal and broadcast it
-        let shutdown_broadcast_task = {
-            let shutdown_tx = self.shutdown_tx.clone();
-            tokio::spawn(async move {
-                shutdown_signal.await;
-                tracing::info!("Shutdown signal received, broadcasting to all services");
-                let _ = shutdown_tx.send(());
-            })
-        };
-
-        // Create shutdown future for axum server
-        let mut axum_shutdown_rx = self.shutdown_tx.subscribe();
-        let axum_shutdown = async move {
-            let _ = axum_shutdown_rx.recv().await;
-        };
-
-        // Wait for axum server to complete with custom shutdown signal
-        let axum_result =
-            axum::serve(self.listener, self.mint_service).with_graceful_shutdown(axum_shutdown);
-
-        match axum_result.await {
-            Ok(_) => {
-                tracing::info!("Axum server stopped with okay status");
-            }
-            Err(err) => {
-                tracing::warn!("Axum server stopped with error");
-                tracing::error!("{}", err);
-                bail!("Axum exited with error")
-            }
-        }
-
-        // Wait for the shutdown broadcast task to complete
-        let _ = shutdown_broadcast_task.await;
+        let deadline = serve_http_until_shutdown(
+            self.listener,
+            self.mint_service,
+            shutdown_signal,
+            self.shutdown_tx,
+            self.shutdown_timeout,
+            self.mint.begin_stop(),
+        )
+        .await?;
 
         // Wait for prometheus server to shutdown if it was started
         #[cfg(feature = "prometheus")]
@@ -2443,11 +2439,24 @@ impl RunningMintd {
             }
         }
 
+        let stop_timeout = match deadline {
+            Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+            None => self.shutdown_timeout,
+        };
         // A failed mint stop must not skip the remaining cleanup, so the error
         // is returned only after the other services and the database close.
-        let stop_result = self.mint.stop().await;
-        if let Err(err) = &stop_result {
-            tracing::error!("Mint stop failed; continuing shutdown: {}", err);
+        let stop_result = self.mint.stop_with_timeout(stop_timeout).await;
+        match &stop_result {
+            Ok(report) if report.aborted > 0 => {
+                tracing::warn!(
+                    "Aborted {} operation(s) at the shutdown deadline; they are recovered on the next start",
+                    report.aborted
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!("Mint stop failed; continuing shutdown: {}", err);
+            }
         }
 
         #[cfg(feature = "management-rpc")]
@@ -2467,6 +2476,73 @@ impl RunningMintd {
 
         Ok(())
     }
+}
+
+/// Drain HTTP requests until the shutdown deadline, then cancel any handler
+/// that could still use mint services during teardown.
+async fn serve_http_until_shutdown(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown_signal: impl std::future::Future<Output = ()>,
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    timeout: std::time::Duration,
+    begin_stop: impl std::future::Future<Output = ()>,
+) -> Result<Option<tokio::time::Instant>> {
+    use axum::extract::Request;
+    use axum::middleware::{from_fn, Next};
+    use axum::response::IntoResponse;
+
+    // Each receiver lives until its handler future is dropped. A request
+    // entering after cancellation sees the latched value before dispatch.
+    let (cancel_requests, _) = tokio::sync::watch::channel(false);
+    let router = router.layer(from_fn({
+        let cancel_requests = cancel_requests.clone();
+        move |request: Request, next: Next| {
+            let mut cancel = cancel_requests.subscribe();
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|cancelled| *cancelled) => {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    response = next.run(request) => response,
+                }
+            }
+        }
+    }));
+
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, router).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.recv().await;
+        }),
+    );
+    tokio::pin!(server);
+    tokio::select! {
+        _ = shutdown_signal => {}
+        result = &mut server => {
+            result?;
+            return Ok(None);
+        }
+    }
+
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    tracing::info!("Shutdown signal received, broadcasting to all services");
+    let _ = shutdown_tx.send(());
+    begin_stop.await;
+
+    match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, server).await {
+            Ok(result) => result?,
+            Err(_) => {
+                tracing::warn!("HTTP drain deadline reached; cancelling remaining handlers");
+                cancel_requests.send_replace(true);
+                cancel_requests.closed().await;
+            }
+        },
+        None => server.await?,
+    }
+    Ok(deadline)
 }
 
 /// Starts all mintd services and blocks until the shutdown signal fires.
@@ -2872,6 +2948,80 @@ mod tests {
 
     const TEST_MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[tokio::test]
+    async fn http_shutdown_handles_an_already_ready_signal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (shutdown, mut receiver) = tokio::sync::broadcast::channel(1);
+        let deadline = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_http_until_shutdown(
+                listener,
+                Router::new(),
+                std::future::ready(()),
+                shutdown,
+                std::time::Duration::ZERO,
+                std::future::ready(()),
+            ),
+        )
+        .await
+        .expect("already signalled server stops")
+        .unwrap();
+        assert!(deadline.is_some());
+        receiver.try_recv().expect("other services are notified");
+    }
+
+    #[tokio::test]
+    async fn http_shutdown_drops_stalled_handler_before_teardown() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{mpsc, oneshot};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered, mut running) = mpsc::channel(1);
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let entered = entered.clone();
+                async move {
+                    let (alive, dropped) = oneshot::channel::<()>();
+                    entered.send(dropped).await.unwrap();
+                    std::future::pending::<()>().await;
+                    drop(alive);
+                }
+            }),
+        );
+        let (trigger, signal) = oneshot::channel();
+        let (shutdown, _) = tokio::sync::broadcast::channel(1);
+        let server = tokio::spawn(serve_http_until_shutdown(
+            listener,
+            router,
+            async { signal.await.unwrap() },
+            shutdown,
+            std::time::Duration::ZERO,
+            std::future::ready(()),
+        ));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dropped = tokio::time::timeout(std::time::Duration::from_secs(5), running.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        trigger.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("shutdown terminates a stalled request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
 
     #[cfg(unix)]
     #[test]
