@@ -1404,7 +1404,7 @@ async fn test_swap_state_transition_notifications() {
         }
     }
 
-    // Verify each proof went through Pending -> Spent transition
+    // Verify each proof reports initial Unspent state and then transitions Pending -> Spent
     for y in proof_ys {
         let transitions = state_transitions
             .get(&y)
@@ -1412,8 +1412,8 @@ async fn test_swap_state_transition_notifications() {
 
         assert_eq!(
             transitions,
-            &vec![State::Pending, State::Spent],
-            "Proof should transition from Pending to Spent"
+            &vec![State::Unspent, State::Pending, State::Spent],
+            "Proof should report initial Unspent state and transition from Pending to Spent"
         );
     }
 }

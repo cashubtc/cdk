@@ -629,10 +629,10 @@ pub async fn test_p2pk_swap() {
 
     for (i, key) in public_keys_to_listen.into_iter().enumerate() {
         let statuses = msgs.remove(&key).expect("some events");
-        // Every input pk receives two state updates, as there are only two state transitions
+        // Every input pk receives its initial Unspent state followed by the two state transitions
         assert_eq!(
             statuses,
-            vec![State::Pending, State::Spent],
+            vec![State::Unspent, State::Pending, State::Spent],
             "failed to test key {:?} (pos {})",
             key,
             i,
