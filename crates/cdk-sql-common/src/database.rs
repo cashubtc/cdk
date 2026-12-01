@@ -40,6 +40,66 @@ pub trait DatabaseExecutor: Debug + Sync + Send {
     async fn batch(&self, statement: Statement) -> Result<(), Error>;
 }
 
+/// An owned SQL transaction. The backend is responsible for rollback on drop.
+#[async_trait::async_trait]
+pub trait SqlTransaction: DatabaseExecutor + Sized + 'static {
+    /// Commit and release this transaction's connection.
+    async fn commit(self) -> Result<(), Error>;
+
+    /// Roll back and release this transaction's connection.
+    async fn rollback(self) -> Result<(), Error>;
+}
+
+/// An owned connection checked out from a library-managed pool.
+#[async_trait::async_trait]
+pub trait SqlConnection: DatabaseExecutor + Sized + 'static {
+    /// Transaction owning this connection.
+    type Transaction: SqlTransaction;
+
+    /// Begin a transaction without acquiring another connection.
+    async fn begin_transaction(self) -> Result<Self::Transaction, Error>;
+}
+
+/// Backend adapter for a library-managed SQL pool.
+///
+/// Implementations delegate all connection capacity, waiting, and recycling to
+/// their pool library. This interface only connects that library to CDK's SQL.
+#[async_trait::async_trait]
+pub trait SqlBackend: Clone + Debug + Send + Sync + 'static {
+    /// Backend configuration accepted by database constructors.
+    type Config;
+    /// Owned connection returned by the pool adapter.
+    ///
+    /// Its [`DatabaseExecutor::name`] must return the driver name (`"sqlite"`
+    /// or `"postgres"`). The stores use it to choose migrations, SQL dialect,
+    /// and the Postgres-only advisory locks. Any other value skips those locks.
+    type Connection: SqlConnection<Transaction = Self::Transaction>;
+    /// Owned transaction returned by the backend.
+    type Transaction: SqlTransaction;
+
+    /// Construct the library pool, validating configuration without connecting.
+    fn new(config: Self::Config) -> Result<Self, Error>;
+
+    /// Acquire an owned connection using the library's timeout policy.
+    async fn acquire(&self) -> Result<Self::Connection, Error>;
+
+    /// Permanently close the pool shared by this backend and all its clones.
+    ///
+    /// Rejects new checkouts, then waits until every checked-out connection has
+    /// been returned and closed. Release borrowed connections before awaiting.
+    async fn close(&self) -> Result<(), Error>;
+
+    /// Acquire a connection and begin a transaction.
+    async fn begin_transaction(&self) -> Result<Self::Transaction, Error> {
+        self.acquire().await?.begin_transaction().await
+    }
+
+    /// Begin a transaction for bootstrap and migrations.
+    async fn begin_migration(&self) -> Result<Self::Transaction, Error> {
+        self.begin_transaction().await
+    }
+}
+
 /// Database transaction trait
 #[async_trait::async_trait]
 pub trait DatabaseTransaction<DB>
