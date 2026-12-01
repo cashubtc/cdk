@@ -1,5 +1,7 @@
 //! Stataments mod
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use cdk_common::database::Error;
@@ -195,12 +197,22 @@ pub fn split_sql_parts(input: &str) -> Result<Vec<SqlPart>, SqlParseError> {
 
 type Cache = HashMap<String, (Vec<SqlPart>, Option<Arc<str>>)>;
 
+/// Upper bound on cached parsed SQL templates in the process-wide `query()` cache.
+///
+/// The static mint and wallet queries plus bounded batch templates total well under
+/// 600 distinct strings, so 1024 gives headroom for both in a single process while
+/// preventing unbounded memory growth if dynamically generated SQL is passed to `query()`.
+const MAX_STATEMENT_CACHE_ENTRIES: usize = 1024;
+
+static CACHE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// Sql message
 #[derive(Debug, Clone, Default)]
 pub struct Statement {
     cache: Arc<RwLock<Cache>>,
     cached_sql: Option<Arc<str>>,
     sql: Option<String>,
+    positional: Option<(String, Vec<Value>)>,
     /// The SQL statement
     pub parts: Vec<SqlPart>,
     /// The expected response type
@@ -208,6 +220,20 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// Creates a statement from pre-numbered positional SQL and bound values.
+    ///
+    /// The SQL must already use `$1..$n` placeholders in order and `values` must
+    /// match them one-to-one. The statement is neither parsed nor cached, and
+    /// subsequent named [`bind`](Self::bind) or [`bind_vec`](Self::bind_vec)
+    /// calls have no effect.
+    #[inline]
+    pub fn from_positional(sql: String, values: Vec<Value>) -> Self {
+        Self {
+            positional: Some((sql, values)),
+            ..Default::default()
+        }
+    }
+
     /// Creates a new statement
     fn new(sql: &str, cache: Arc<RwLock<Cache>>) -> Result<Self, SqlParseError> {
         let parsed = cache
@@ -221,21 +247,35 @@ impl Statement {
                 parts,
                 cached_sql,
                 sql: None,
+                positional: None,
                 cache,
                 ..Default::default()
             })
         } else {
             let parts = split_sql_parts(sql)?;
 
-            if let Ok(mut cache) = cache.write() {
-                cache.insert(sql.to_owned(), (parts.clone(), None));
+            let inserted = if let Ok(mut cache) = cache.write() {
+                if cache.len() < MAX_STATEMENT_CACHE_ENTRIES {
+                    cache.insert(sql.to_owned(), (parts.clone(), None));
+                    true
+                } else {
+                    if !CACHE_FULL_WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            max_entries = MAX_STATEMENT_CACHE_ENTRIES,
+                            "SQL statement cache reached capacity; new statements will be parsed on each call"
+                        );
+                    }
+                    false
+                }
             } else {
                 tracing::warn!("Failed to acquire write lock for SQL statement cache");
-            }
+                false
+            };
 
             Ok(Self {
                 parts,
-                sql: Some(sql.to_owned()),
+                sql: if inserted { Some(sql.to_owned()) } else { None },
+                positional: None,
                 cache,
                 ..Default::default()
             })
@@ -248,6 +288,10 @@ impl Statement {
     /// to be more widely supported, although it can be reimplemented with other formats since part
     /// is public
     pub fn to_sql(self) -> Result<(String, Vec<Value>), Error> {
+        if let Some(positional) = self.positional {
+            return Ok(positional);
+        }
+
         let has_set_placeholder = self.parts.iter().any(|part| {
             matches!(
                 part,
@@ -257,53 +301,53 @@ impl Statement {
 
         if let (false, Some(cached_sql)) = (has_set_placeholder, self.cached_sql) {
             let sql = cached_sql.to_string();
-            let values = self
-                .parts
-                .into_iter()
-                .map(|x| match x {
-                    SqlPart::Placeholder(name, value) => {
-                        match value.ok_or(Error::MissingPlaceholder(name.to_string()))? {
-                            PlaceholderValue::Value(value) => Ok(vec![value]),
-                            PlaceholderValue::Set(values) => Ok(values),
-                        }
+            let mut values = Vec::with_capacity(self.parts.len() / 2 + 1);
+            for part in self.parts {
+                if let SqlPart::Placeholder(name, value) = part {
+                    match value.ok_or_else(|| Error::MissingPlaceholder(name.to_string()))? {
+                        PlaceholderValue::Value(value) => values.push(value),
+                        PlaceholderValue::Set(set) => values.extend(set),
                     }
-                    SqlPart::Raw(_) => Ok(vec![]),
-                })
-                .collect::<Result<Vec<_>, Error>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
+                }
+            }
             return Ok((sql, values));
         }
 
-        let mut placeholder_values = Vec::new();
+        let mut placeholder_values = Vec::with_capacity(self.parts.len());
         let mut can_be_cached = true;
-        let sql = self
-            .parts
-            .into_iter()
-            .map(|x| match x {
+        let mut sql = String::with_capacity(self.parts.len() * 16);
+        let mut first = true;
+
+        for part in self.parts {
+            if !first {
+                sql.push(' ');
+            }
+            first = false;
+            match part {
                 SqlPart::Placeholder(name, value) => {
-                    match value.ok_or(Error::MissingPlaceholder(name.to_string()))? {
+                    match value.ok_or_else(|| Error::MissingPlaceholder(name.to_string()))? {
                         PlaceholderValue::Value(value) => {
                             placeholder_values.push(value);
-                            Ok::<_, Error>(format!("${}", placeholder_values.len()))
+                            let _ = write!(sql, "${}", placeholder_values.len());
                         }
                         PlaceholderValue::Set(mut values) => {
                             can_be_cached = false;
                             let start_size = placeholder_values.len();
                             placeholder_values.append(&mut values);
-                            let placeholders = (start_size + 1..=placeholder_values.len())
-                                .map(|i| format!("${i}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            Ok(placeholders)
+                            for idx in (start_size + 1)..=placeholder_values.len() {
+                                if idx > start_size + 1 {
+                                    sql.push_str(", ");
+                                }
+                                let _ = write!(sql, "${idx}");
+                            }
                         }
                     }
                 }
-                SqlPart::Raw(raw) => Ok(raw.trim().to_string()),
-            })
-            .collect::<Result<Vec<String>, _>>()?
-            .join(" ");
+                SqlPart::Raw(raw) => {
+                    sql.push_str(raw.trim());
+                }
+            }
+        }
 
         if can_be_cached {
             if let Some(original_sql) = self.sql {
@@ -318,6 +362,35 @@ impl Statement {
         Ok((sql, placeholder_values))
     }
 
+    fn bind_placeholder(&mut self, name: &str, value: PlaceholderValue) {
+        let mut value = Some(value);
+        let mut first_slot: Option<usize> = None;
+
+        for idx in 0..self.parts.len() {
+            let matches = matches!(
+                &self.parts[idx],
+                SqlPart::Placeholder(part_name, _) if **part_name == *name
+            );
+            if matches {
+                let bound = match value.take() {
+                    Some(v) => {
+                        first_slot = Some(idx);
+                        Some(v)
+                    }
+                    None => first_slot.and_then(|first_idx| match &self.parts[first_idx] {
+                        SqlPart::Placeholder(_, Some(v)) => Some(v.clone()),
+                        _ => None,
+                    }),
+                };
+                if let (Some(bound), SqlPart::Placeholder(_, part_value)) =
+                    (bound, &mut self.parts[idx])
+                {
+                    *part_value = Some(bound);
+                }
+            }
+        }
+    }
+
     /// Binds a given placeholder to a value.
     #[inline]
     pub fn bind<C, V>(mut self, name: C, value: V) -> Self
@@ -326,17 +399,7 @@ impl Statement {
         V: Into<Value>,
     {
         let name = name.to_string();
-        let value = value.into();
-        let value: PlaceholderValue = value.into();
-
-        for part in self.parts.iter_mut() {
-            if let SqlPart::Placeholder(part_name, part_value) = part {
-                if **part_name == *name.as_str() {
-                    *part_value = Some(value.clone());
-                }
-            }
-        }
-
+        self.bind_placeholder(&name, value.into().into());
         self
     }
 
@@ -358,19 +421,12 @@ impl Statement {
             return Err(Error::EmptyInClause(name));
         }
 
-        let value: PlaceholderValue = value
+        let values: PlaceholderValue = value
             .into_iter()
             .map(|x| x.into())
             .collect::<Vec<Value>>()
             .into();
-
-        for part in self.parts.iter_mut() {
-            if let SqlPart::Placeholder(part_name, part_value) = part {
-                if **part_name == *name.as_str() {
-                    *part_value = Some(value.clone());
-                }
-            }
-        }
+        self.bind_placeholder(&name, values);
 
         Ok(self)
     }
@@ -466,5 +522,80 @@ mod tests {
 
         assert!(sql.contains("$1, $2, $3"));
         assert_eq!(values.len(), 3);
+    }
+
+    #[test]
+    fn from_positional_returns_sql_and_values_verbatim() {
+        let raw_sql = "INSERT INTO items (a, b) VALUES ($1, $2) -- :ignored".to_owned();
+        let expected_values = vec![Value::from(42_i64), Value::from("hello")];
+
+        let (sql, values) = Statement::from_positional(raw_sql.clone(), expected_values.clone())
+            .bind("ignored", "should_not_apply")
+            .to_sql()
+            .unwrap();
+
+        assert_eq!(sql, raw_sql);
+        assert_eq!(values, expected_values);
+    }
+
+    #[test]
+    fn bind_placeholder_handles_single_and_repeated_placeholders() {
+        let (sql, values) = query("SELECT * FROM t WHERE a = :x")
+            .unwrap()
+            .bind("x", 7_i64)
+            .to_sql()
+            .unwrap();
+        assert_eq!(sql, "SELECT * FROM t WHERE a = $1");
+        assert_eq!(values, vec![Value::Integer(7)]);
+
+        let (sql, values) = query("SELECT * FROM t WHERE a = :x OR b = :x")
+            .unwrap()
+            .bind("x", "dup")
+            .to_sql()
+            .unwrap();
+        assert_eq!(sql, "SELECT * FROM t WHERE a = $1 OR b = $2");
+        assert_eq!(
+            values,
+            vec![Value::Text("dup".to_owned()), Value::Text("dup".to_owned())]
+        );
+
+        let (sql, values) = query("SELECT * FROM t WHERE a IN (:xs) OR b IN (:xs)")
+            .unwrap()
+            .bind_vec("xs", vec![1_i64, 2])
+            .unwrap()
+            .to_sql()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM t WHERE a IN ( $1, $2 ) OR b IN ( $3, $4 )"
+        );
+        assert_eq!(
+            values,
+            vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(1),
+                Value::Integer(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn statement_cache_caps_at_max_entries() {
+        let cache: Arc<RwLock<Cache>> = Arc::new(RwLock::new(HashMap::new()));
+
+        for idx in 0..(MAX_STATEMENT_CACHE_ENTRIES + 5) {
+            let raw_sql = format!("SELECT * FROM cap_test_{idx} WHERE id = :id");
+            let (sql, values) = Statement::new(&raw_sql, cache.clone())
+                .unwrap()
+                .bind("id", idx as i64)
+                .to_sql()
+                .unwrap();
+
+            assert_eq!(sql, format!("SELECT * FROM cap_test_{idx} WHERE id = $1"));
+            assert_eq!(values, vec![Value::Integer(idx as i64)]);
+        }
+
+        assert_eq!(cache.read().unwrap().len(), MAX_STATEMENT_CACHE_ENTRIES);
     }
 }
