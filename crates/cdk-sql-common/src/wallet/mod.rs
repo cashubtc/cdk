@@ -534,8 +534,7 @@ where
             .await
             .map_err(|e| Error::Database(Box::new(e)))?;
 
-        let mut query_str = String::from(
-            "SELECT \
+        let mut query_str = "SELECT \
                 amount, \
                 unit, \
                 keyset_id, \
@@ -553,8 +552,8 @@ where
                 created_by_operation, \
                 derivation_index, \
                 p2pk_e \
-             FROM proof",
-        );
+             FROM proof"
+            .to_owned();
 
         let mut where_clauses: Vec<&'static str> = Vec::with_capacity(4);
         if mint_url.is_some() {
@@ -566,12 +565,14 @@ where
         if state.is_some() {
             where_clauses.push("state IN (:states)");
         }
-        if let Some(ref sc) = spending_conditions {
-            if sc.is_empty() {
-                where_clauses.push("spending_condition IS NULL");
-            } else {
-                where_clauses.push("spending_condition IS NOT NULL");
-            }
+        // Only push down non-empty spending_conditions (`IS NOT NULL`).
+        // Leave `Some(vec![])` to `matches_conditions` so rows whose stored
+        // `spending_condition` fails to deserialize (decoding to `None`) still match.
+        if spending_conditions
+            .as_ref()
+            .is_some_and(|sc| !sc.is_empty())
+        {
+            where_clauses.push("spending_condition IS NOT NULL");
         }
 
         if !where_clauses.is_empty() {
@@ -771,8 +772,7 @@ where
             .await
             .map_err(|e| Error::Database(Box::new(e)))?;
 
-        let mut query_str = String::from(
-            "SELECT \
+        let mut query_str = "SELECT \
                 mint_url, \
                 direction, \
                 unit, \
@@ -790,8 +790,8 @@ where
                 transactions.id, \
                 transaction_ys.y \
              FROM transactions \
-             LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id",
-        );
+             LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id"
+            .to_owned();
 
         let mut where_clauses: Vec<&'static str> = Vec::with_capacity(3);
         if mint_url.is_some() {
@@ -832,7 +832,9 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), database::Error> {
-        const INSERT_BATCH_SIZE: usize = 100;
+        // 17 parameters per row keep each batch below SQLite's legacy
+        // 999-parameter limit (58 * 17 = 986) while reducing round trips.
+        const INSERT_BATCH_SIZE: usize = 58;
 
         let conn = self
             .pool
@@ -841,9 +843,9 @@ where
             .map_err(|e| Error::Database(Box::new(e)))?;
         let tx = ConnectionWithTransaction::new(conn).await?;
 
-        // Deduplicate by `y` keeping the last entry (preserving exact sequential upsert
-        // semantics while ensuring Postgres `ON CONFLICT DO UPDATE` never sees duplicate
-        // conflict keys in the same multi-row INSERT).
+        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice; keep
+        // the last entry per `y` and preserve the latest non-`None` `derivation_index`
+        // to match `COALESCE(excluded.derivation_index, proof.derivation_index)`.
         let deduped_added: Vec<ProofInfo> = if added.len() <= 1 {
             added
         } else {
@@ -854,12 +856,19 @@ where
             if last_idx_by_y.len() == added.len() {
                 added
             } else {
-                added
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(idx, p)| last_idx_by_y.get(&p.y) == Some(idx))
-                    .map(|(_, p)| p)
-                    .collect()
+                let mut latest_derivation_index: HashMap<PublicKey, u32> = HashMap::new();
+                let mut deduped = Vec::with_capacity(last_idx_by_y.len());
+                for (idx, mut p) in added.into_iter().enumerate() {
+                    if last_idx_by_y.get(&p.y) == Some(&idx) {
+                        if p.derivation_index.is_none() {
+                            p.derivation_index = latest_derivation_index.remove(&p.y);
+                        }
+                        deduped.push(p);
+                    } else if let Some(derivation_index) = p.derivation_index {
+                        latest_derivation_index.insert(p.y, derivation_index);
+                    }
+                }
+                deduped
             }
         };
 

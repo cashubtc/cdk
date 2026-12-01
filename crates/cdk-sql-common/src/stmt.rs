@@ -1,5 +1,7 @@
 //! Stataments mod
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use cdk_common::database::Error;
@@ -195,7 +197,14 @@ pub fn split_sql_parts(input: &str) -> Result<Vec<SqlPart>, SqlParseError> {
 
 type Cache = HashMap<String, (Vec<SqlPart>, Option<Arc<str>>)>;
 
-const MAX_STATEMENT_CACHE_ENTRIES: usize = 512;
+/// Upper bound on cached parsed SQL templates in the process-wide `query()` cache.
+///
+/// The static mint and wallet queries plus bounded batch templates total well under
+/// 600 distinct strings, so 1024 gives headroom for both in a single process while
+/// preventing unbounded memory growth if dynamically generated SQL is passed to `query()`.
+const MAX_STATEMENT_CACHE_ENTRIES: usize = 1024;
+
+static CACHE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Sql message
 #[derive(Debug, Clone, Default)]
@@ -211,8 +220,12 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Creates a statement directly from pre-formatted `$1..$n` SQL and positional values,
-    /// bypassing placeholder parsing, cache locking, and linear bind scans.
+    /// Creates a statement from pre-numbered positional SQL and bound values.
+    ///
+    /// The SQL must already use `$1..$n` placeholders in order and `values` must
+    /// match them one-to-one. The statement is neither parsed nor cached, and
+    /// subsequent named [`bind`](Self::bind) or [`bind_vec`](Self::bind_vec)
+    /// calls have no effect.
     #[inline]
     pub fn from_positional(sql: String, values: Vec<Value>) -> Self {
         Self {
@@ -246,6 +259,12 @@ impl Statement {
                     cache.insert(sql.to_owned(), (parts.clone(), None));
                     true
                 } else {
+                    if !CACHE_FULL_WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            max_entries = MAX_STATEMENT_CACHE_ENTRIES,
+                            "SQL statement cache reached capacity; new statements will be parsed on each call"
+                        );
+                    }
                     false
                 }
             } else {
@@ -293,8 +312,6 @@ impl Statement {
             }
             return Ok((sql, values));
         }
-
-        use std::fmt::Write as _;
 
         let mut placeholder_values = Vec::with_capacity(self.parts.len());
         let mut can_be_cached = true;
@@ -505,5 +522,80 @@ mod tests {
 
         assert!(sql.contains("$1, $2, $3"));
         assert_eq!(values.len(), 3);
+    }
+
+    #[test]
+    fn from_positional_returns_sql_and_values_verbatim() {
+        let raw_sql = "INSERT INTO items (a, b) VALUES ($1, $2) -- :ignored".to_owned();
+        let expected_values = vec![Value::from(42_i64), Value::from("hello")];
+
+        let (sql, values) = Statement::from_positional(raw_sql.clone(), expected_values.clone())
+            .bind("ignored", "should_not_apply")
+            .to_sql()
+            .unwrap();
+
+        assert_eq!(sql, raw_sql);
+        assert_eq!(values, expected_values);
+    }
+
+    #[test]
+    fn bind_placeholder_handles_single_and_repeated_placeholders() {
+        let (sql, values) = query("SELECT * FROM t WHERE a = :x")
+            .unwrap()
+            .bind("x", 7_i64)
+            .to_sql()
+            .unwrap();
+        assert_eq!(sql, "SELECT * FROM t WHERE a = $1");
+        assert_eq!(values, vec![Value::Integer(7)]);
+
+        let (sql, values) = query("SELECT * FROM t WHERE a = :x OR b = :x")
+            .unwrap()
+            .bind("x", "dup")
+            .to_sql()
+            .unwrap();
+        assert_eq!(sql, "SELECT * FROM t WHERE a = $1 OR b = $2");
+        assert_eq!(
+            values,
+            vec![Value::Text("dup".to_owned()), Value::Text("dup".to_owned())]
+        );
+
+        let (sql, values) = query("SELECT * FROM t WHERE a IN (:xs) OR b IN (:xs)")
+            .unwrap()
+            .bind_vec("xs", vec![1_i64, 2])
+            .unwrap()
+            .to_sql()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM t WHERE a IN ( $1, $2 ) OR b IN ( $3, $4 )"
+        );
+        assert_eq!(
+            values,
+            vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(1),
+                Value::Integer(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn statement_cache_caps_at_max_entries() {
+        let cache: Arc<RwLock<Cache>> = Arc::new(RwLock::new(HashMap::new()));
+
+        for idx in 0..(MAX_STATEMENT_CACHE_ENTRIES + 5) {
+            let raw_sql = format!("SELECT * FROM cap_test_{idx} WHERE id = :id");
+            let (sql, values) = Statement::new(&raw_sql, cache.clone())
+                .unwrap()
+                .bind("id", idx as i64)
+                .to_sql()
+                .unwrap();
+
+            assert_eq!(sql, format!("SELECT * FROM cap_test_{idx} WHERE id = $1"));
+            assert_eq!(values, vec![Value::Integer(idx as i64)]);
+        }
+
+        assert_eq!(cache.read().unwrap().len(), MAX_STATEMENT_CACHE_ENTRIES);
     }
 }
