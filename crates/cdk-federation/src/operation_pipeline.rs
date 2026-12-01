@@ -418,6 +418,30 @@ impl FederationNodeRuntime {
             .unwrap_or_default()
     }
 
+    /// Subscribe to finalized journal application frontier updates for this member.
+    ///
+    /// Returns `None` for standalone runtimes without a configured federation member.
+    pub fn subscribe_applied_frontier(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.notifications()
+            .map(|notifications| notifications.subscribe_applied_frontier())
+    }
+
+    /// Return the latest locally applied journal frontier published by this runtime.
+    pub fn applied_frontier(&self) -> u64 {
+        self.notifications()
+            .map(|notifications| notifications.applied_frontier())
+            .unwrap_or_default()
+    }
+
+    fn notify_applied_frontier(&self, next_index: u64, mutated: bool) {
+        if let Some(notifications) = self.notifications() {
+            notifications.notify_applied_frontier(next_index, mutated);
+        }
+        if let Some(frost_signing) = self.frost_signing() {
+            frost_signing.notify_applied_frontier(next_index, mutated);
+        }
+    }
+
     pub fn notify_operation(&self, response: FederationSubmitOperationResponse) {
         let Some(notifications) = &self.notifications() else {
             return;
@@ -1630,6 +1654,11 @@ impl FederationNodeRuntime {
 
         let mut applied = Vec::new();
         let mut terminal_applications = Vec::with_capacity(outcomes.len());
+        let max_applied_next_index = entries
+            .iter()
+            .map(|entry| entry.index.saturating_add(1))
+            .max()
+            .unwrap_or_default();
         for (operation_id, newly_applied, application) in outcomes {
             if newly_applied {
                 applied.push(operation_id);
@@ -1646,6 +1675,9 @@ impl FederationNodeRuntime {
         }
         self.mark_operation_applications(&terminal_applications)
             .await?;
+        if !entries.is_empty() {
+            self.notify_applied_frontier(max_applied_next_index, !applied.is_empty());
+        }
         #[cfg(feature = "federation-bdk")]
         {
             #[cfg(any(test, feature = "test-utils"))]
@@ -1727,16 +1759,30 @@ impl FederationNodeRuntime {
         else {
             return;
         };
+        let mut max_terminal_next_index = None::<u64>;
         let updates = entries
             .iter()
             .filter_map(|entry| {
-                states
-                    .get(&entry.operation_id)
-                    .map(|(_, state)| (entry.operation_id, state.clone()))
+                states.get(&entry.operation_id).map(|(_, state)| {
+                    if matches!(
+                        state.status(),
+                        FederationOperationStatus::Applied | FederationOperationStatus::Rejected
+                    ) {
+                        let next_index = entry.index.saturating_add(1);
+                        max_terminal_next_index = Some(
+                            max_terminal_next_index
+                                .map_or(next_index, |current| current.max(next_index)),
+                        );
+                    }
+                    (entry.operation_id, state.clone())
+                })
             })
             .collect::<Vec<_>>();
         if !updates.is_empty() {
             let _ = self.mark_operation_applications(&updates).await;
+            if let Some(next_index) = max_terminal_next_index {
+                self.notify_applied_frontier(next_index, true);
+            }
         }
     }
 
