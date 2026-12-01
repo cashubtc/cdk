@@ -777,11 +777,7 @@ mod tests {
 
     /// A context together with the receiving end of its notification queue.
     fn make_context_with_limits(mint: Arc<Mint>, limits: WsLimits) -> (WsContext, Queue) {
-        let state = MintState {
-            mint,
-            cache: Arc::new(HttpCache::default()),
-            ws_limiter: Arc::new(WsConnectionLimiter::new(limits)),
-        };
+        let state = MintState::new(mint, Arc::new(HttpCache::default())).with_ws_limits(limits);
         let (publisher, receiver) = mpsc::channel(QUEUE_SIZE);
         let (flush, _) = watch::channel(false);
         let context = WsContext {
@@ -1117,14 +1113,10 @@ mod tests {
     }
 
     fn ws_state(mint: Arc<Mint>, max_connections: usize) -> MintState {
-        MintState {
-            mint,
-            cache: Arc::new(HttpCache::default()),
-            ws_limiter: Arc::new(WsConnectionLimiter::new(WsLimits {
-                max_connections,
-                ..WsLimits::default()
-            })),
-        }
+        MintState::new(mint, Arc::new(HttpCache::default())).with_ws_limits(WsLimits {
+            max_connections,
+            ..WsLimits::default()
+        })
     }
 
     /// Serves the route on an ephemeral port, so a test drives the handler
