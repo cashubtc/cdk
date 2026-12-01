@@ -8,7 +8,7 @@ use std::time::Duration;
 use cdk_common::database::{Error, WalletDatabase};
 use cdk_common::wallet::KeysetLoadPolicy;
 use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, DatabaseTransaction};
-use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool};
+use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool, PoolBackend};
 use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::SqliteConnectionManager;
@@ -186,7 +186,7 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
     ] {
         let gate = Arc::new(Mutex::new(None));
         let db = Arc::new(
-            SQLWalletDatabase::<Manager>::new(Config {
+            SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
                 sqlite: Arc::new(SqliteConfig::from(":memory:")),
                 gate: gate.clone(),
             })

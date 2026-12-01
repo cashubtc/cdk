@@ -1,6 +1,7 @@
 //! SQLite Mint
 
 use cdk_sql_common::mint::SQLMintAuthDatabase;
+use cdk_sql_common::pool::PoolBackend;
 use cdk_sql_common::SQLMintDatabase;
 
 use crate::common::SqliteConnectionManager;
@@ -8,10 +9,10 @@ use crate::common::SqliteConnectionManager;
 pub mod memory;
 
 /// Mint SQLite implementation with rusqlite
-pub type MintSqliteDatabase = SQLMintDatabase<SqliteConnectionManager>;
+pub type MintSqliteDatabase = SQLMintDatabase<PoolBackend<SqliteConnectionManager>>;
 
 /// Mint Auth database with rusqlite
-pub type MintSqliteAuthDatabase = SQLMintAuthDatabase<SqliteConnectionManager>;
+pub type MintSqliteAuthDatabase = SQLMintAuthDatabase<PoolBackend<SqliteConnectionManager>>;
 
 #[cfg(test)]
 mod test {

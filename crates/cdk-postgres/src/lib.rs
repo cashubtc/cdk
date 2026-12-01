@@ -8,7 +8,7 @@ use std::time::Duration;
 use cdk_common::database::Error;
 use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, GenericTransactionHandler};
 use cdk_sql_common::mint::SQLMintAuthDatabase;
-use cdk_sql_common::pool::DatabasePool;
+use cdk_sql_common::pool::{DatabasePool, PoolBackend};
 use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::{SQLMintDatabase, SQLWalletDatabase};
 use db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck};
@@ -271,18 +271,18 @@ impl DatabaseExecutor for PostgresConnection {
 }
 
 /// Mint DB implementation with PostgreSQL
-pub type MintPgDatabase = SQLMintDatabase<PgConnectionPool>;
+pub type MintPgDatabase = SQLMintDatabase<PoolBackend<PgConnectionPool>>;
 
 /// Mint Auth database with Postgres
-pub type MintPgAuthDatabase = SQLMintAuthDatabase<PgConnectionPool>;
+pub type MintPgAuthDatabase = SQLMintAuthDatabase<PoolBackend<PgConnectionPool>>;
 
 /// Wallet DB implementation with PostgreSQL
-pub type WalletPgDatabase = SQLWalletDatabase<PgConnectionPool>;
+pub type WalletPgDatabase = SQLWalletDatabase<PoolBackend<PgConnectionPool>>;
 
 /// Convenience free functions (cannot add inherent impls for a foreign type).
 /// These mirror the Mint patterns and call through to the generic constructors.
 pub async fn new_wallet_pg_database(conn_str: &str) -> Result<WalletPgDatabase, Error> {
-    <SQLWalletDatabase<PgConnectionPool>>::new(conn_str).await
+    <SQLWalletDatabase<PoolBackend<PgConnectionPool>>>::new(conn_str).await
 }
 
 #[cfg(test)]
