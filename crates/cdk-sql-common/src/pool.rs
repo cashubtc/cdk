@@ -8,11 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use cdk_common::database::Error as DatabaseError;
 #[cfg(feature = "prometheus")]
 use cdk_prometheus::metrics::METRICS;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::database::DatabaseConnector;
+use crate::database::{
+    ConnectionWithTransaction, DatabaseConnector, DatabaseExecutor, SqlBackend, SqlConnection,
+    SqlTransaction,
+};
+use crate::stmt::{Column, Statement};
 
 // Drop cannot await disposal. Outside Tokio there is no worker to dispatch to.
 fn dispose_on_blocking_worker<F>(dispose: F)
@@ -367,6 +372,126 @@ where
                 RM::drop(resource);
             }
         });
+    }
+}
+
+/// [`SqlBackend`] over this crate's [`Pool`].
+///
+/// Connections are [`PooledResource`]s, and transactions are
+/// [`ConnectionWithTransaction`]s that keep their connection until commit or
+/// rollback and roll back when dropped.
+pub struct PoolBackend<RM>
+where
+    RM: DatabasePool,
+{
+    pool: Arc<Pool<RM>>,
+}
+
+impl<RM> Clone for PoolBackend<RM>
+where
+    RM: DatabasePool,
+{
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl<RM> Debug for PoolBackend<RM>
+where
+    RM: DatabasePool,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolBackend")
+            .field("pool", &self.pool)
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl<RM> SqlBackend for PoolBackend<RM>
+where
+    RM: DatabasePool + 'static,
+{
+    type Config = RM::Config;
+    type Connection = PooledResource<RM>;
+    type Transaction = ConnectionWithTransaction<RM::Connection, PooledResource<RM>>;
+
+    fn new(config: Self::Config) -> Result<Self, DatabaseError> {
+        Ok(Self {
+            pool: Pool::new(config),
+        })
+    }
+
+    async fn acquire(&self) -> Result<Self::Connection, DatabaseError> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| DatabaseError::Database(Box::new(e)))
+    }
+
+    async fn close(&self) -> Result<(), DatabaseError> {
+        self.pool
+            .close()
+            .await
+            .map_err(|e| DatabaseError::Database(Box::new(e)))
+    }
+}
+
+#[async_trait::async_trait]
+impl<RM> DatabaseExecutor for PooledResource<RM>
+where
+    RM: DatabasePool + 'static,
+{
+    fn name() -> &'static str {
+        RM::Connection::name()
+    }
+
+    async fn execute(&self, statement: Statement) -> Result<usize, DatabaseError> {
+        (**self).execute(statement).await
+    }
+
+    async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, DatabaseError> {
+        (**self).fetch_one(statement).await
+    }
+
+    async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, DatabaseError> {
+        (**self).fetch_all(statement).await
+    }
+
+    async fn pluck(&self, statement: Statement) -> Result<Option<Column>, DatabaseError> {
+        (**self).pluck(statement).await
+    }
+
+    async fn batch(&self, statement: Statement) -> Result<(), DatabaseError> {
+        (**self).batch(statement).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<RM> SqlConnection for PooledResource<RM>
+where
+    RM: DatabasePool + 'static,
+{
+    type Transaction = ConnectionWithTransaction<RM::Connection, Self>;
+
+    async fn begin_transaction(self) -> Result<Self::Transaction, DatabaseError> {
+        ConnectionWithTransaction::new(self).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<RM> SqlTransaction for ConnectionWithTransaction<RM::Connection, PooledResource<RM>>
+where
+    RM: DatabasePool + 'static,
+{
+    async fn commit(self) -> Result<(), DatabaseError> {
+        Self::commit(self).await
+    }
+
+    async fn rollback(self) -> Result<(), DatabaseError> {
+        Self::rollback(self).await
     }
 }
 
