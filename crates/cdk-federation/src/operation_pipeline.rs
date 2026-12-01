@@ -10,16 +10,15 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-#[cfg(feature = "federation-bark")]
-use cdk::federation::FederationAlephBftOrderedOperationGroup;
 use cdk::federation::{
     FederationAlephBftError, FederationAlephBftFinalizedItem,
-    FederationAlephBftFinalizedItemStatus, FederationAlephBftPendingOperationRecord,
-    FederationAlephBftUnitPayload, FederationApplicationState, FederationCatchUpOperation,
-    FederationConsensusItem, FederationConsensusItemAdmission, FederationConsensusRuntime,
-    FederationError, FederationJournalAppendOutcome, FederationJournalEntry,
-    FederationOperationEnvelope, FederationOperationId, FederationOperationStatus,
-    FederationRestMessageKind, FederationSubmitOperationResponse, MemberId,
+    FederationAlephBftFinalizedItemStatus, FederationAlephBftOrderedOperationGroup,
+    FederationAlephBftPendingOperationRecord, FederationAlephBftUnitPayload,
+    FederationApplicationState, FederationCatchUpOperation, FederationConsensusItem,
+    FederationConsensusItemAdmission, FederationConsensusRuntime, FederationError,
+    FederationJournalAppendOutcome, FederationJournalEntry, FederationOperationEnvelope,
+    FederationOperationId, FederationOperationStatus, FederationRestMessageKind,
+    FederationSubmitOperationResponse, MemberId,
 };
 use cdk::mint::Mint;
 use cdk_common::database::{self, DynMintDatabase};
@@ -207,7 +206,6 @@ pub(crate) fn entries_require_bark_reconciliation(entries: &[FederationJournalEn
         .any(|entry| operation_kind_requires_bark_reconciliation(entry.envelope.operation.kind()))
 }
 
-#[cfg(feature = "federation-bark")]
 fn validate_ordered_group_responses(
     responses: &[FederationSubmitOperationResponse],
 ) -> Result<(), cdk::Error> {
@@ -508,11 +506,13 @@ impl FederationNodeRuntime {
             return Ok(responses);
         }
         for response in &responses {
+            let entry = response.outcome.entry();
             #[cfg(feature = "federation-bdk")]
             self.transaction_broadcaster
-                .notify_accepted_operation(response.outcome.entry());
-            self.payment_observer
-                .notify_accepted_operation(response.outcome.entry());
+                .notify_accepted_operation(entry);
+            #[cfg(feature = "federation-bdk")]
+            self.wallet_liveness.notify_accepted_operation(entry);
+            self.payment_observer.notify_accepted_operation(entry);
             self.notify_operation(response.clone());
         }
         Ok(responses)
@@ -657,7 +657,6 @@ impl FederationNodeRuntime {
         result
     }
 
-    #[cfg(feature = "federation-bark")]
     pub async fn submit_envelope_group(
         &self,
         envelopes: Vec<FederationOperationEnvelope>,
