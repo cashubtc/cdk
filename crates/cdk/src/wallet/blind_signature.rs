@@ -1,4 +1,4 @@
-use crate::nuts::{BlindSignature, BlindedMessage, LegacyDleq};
+use crate::nuts::{verify_blind_signatures, BlindSignature, BlindedMessage, LegacyDleq};
 use crate::wallet::Wallet;
 use crate::{Amount, Error};
 
@@ -24,7 +24,7 @@ pub(crate) enum SignatureAmountValidation {
 /// actual change or restored amount. DLEQ proofs are optional for v0/v1
 /// compatibility, but when present they are verified after the signature
 /// metadata has been cross-checked. V3/BLS signatures must not include DLEQ
-/// proof data and are verified with BLS pairings.
+/// proof data and are verified together with one batched BLS pairing check.
 pub(crate) async fn validate_mint_response_signatures<'a>(
     wallet: &Wallet,
     signatures: &[BlindSignature],
@@ -41,6 +41,7 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
         )));
     }
 
+    let mut checks = Vec::with_capacity(signatures.len());
     for (sig, blinded_message) in signatures.iter().zip(blinded_messages) {
         let amount_matches = match amount_validation {
             SignatureAmountValidation::Exact => sig.amount == blinded_message.amount,
@@ -66,9 +67,8 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
         let keys = wallet.keyset(sig.keyset_id).await?.keys;
         let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
 
-        sig.verify_signature(key, blinded_message.blinded_secret, LegacyDleq::Optional)
-            .map_err(|_| Error::CouldNotVerifyDleq)?;
+        checks.push((sig, key, blinded_message.blinded_secret));
     }
 
-    Ok(())
+    verify_blind_signatures(checks, LegacyDleq::Optional).map_err(|_| Error::CouldNotVerifyDleq)
 }

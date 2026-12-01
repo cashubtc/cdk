@@ -3,6 +3,7 @@
 use cdk::dhke;
 use cdk::nuts::nut01::{BlindingFactor, DhkePoint, MintPublicKey, MintSecretKey};
 use cdk::nuts::nut02::KeySetVersion;
+use cdk::secret::Secret;
 use cdk::util::hex;
 use criterion::{criterion_group, criterion_main, Criterion};
 
@@ -97,5 +98,59 @@ fn bench_dhke(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_dhke);
+/// Compare per-signature and batched checks of v3 blind signatures.
+///
+/// `same key` is one denomination repeated, as in blind auth minting;
+/// `distinct keys` gives every signature its own key, as in a mint or swap
+/// whose outputs are all different amounts.
+fn bench_bls_blind_signature_verification(c: &mut Criterion) {
+    let mut group = c.benchmark_group("verify v3 blind signatures");
+    for count in [1usize, 8, 64] {
+        for distinct_keys in [false, true] {
+            let shared_key = MintSecretKey::generate_bls().unwrap();
+            let mut pubkeys = Vec::with_capacity(count);
+            let mut signatures = Vec::with_capacity(count);
+            let mut blinded_messages = Vec::with_capacity(count);
+            for _ in 0..count {
+                let key = match distinct_keys {
+                    true => MintSecretKey::generate_bls().unwrap(),
+                    false => shared_key.clone(),
+                };
+                let (secret, _) = Secret::generate_v3();
+                let (blinded, _) =
+                    dhke::blind_secret(&secret, None, KeySetVersion::Version02).unwrap();
+                signatures.push(dhke::sign_message(&key, &blinded).unwrap());
+                blinded_messages.push(blinded);
+                pubkeys.push(key.public_key());
+            }
+            let keys = match distinct_keys {
+                true => "distinct keys",
+                false => "same key",
+            };
+
+            group.bench_function(format!("individual/{count}/{keys}"), |b| {
+                b.iter(|| {
+                    for ((pubkey, signature), blinded) in
+                        pubkeys.iter().zip(&signatures).zip(&blinded_messages)
+                    {
+                        dhke::verify_bls_blind_signature(*pubkey, *signature, *blinded).unwrap();
+                    }
+                })
+            });
+            group.bench_function(format!("batched/{count}/{keys}"), |b| {
+                b.iter(|| {
+                    dhke::batch_verify_bls_blind_signatures(
+                        &pubkeys,
+                        &signatures,
+                        &blinded_messages,
+                    )
+                    .unwrap();
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_dhke, bench_bls_blind_signature_verification);
 criterion_main!(benches);
