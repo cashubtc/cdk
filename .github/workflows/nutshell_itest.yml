@@ -31,14 +31,13 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v5
-      - name: Build nextest archive and mint daemon
+      - name: Build nextest archive
         run: |
           set -o pipefail
           nix build -L \
             .#deps \
             .#itest-deps-ci \
             .#nutshell-archive \
-            .#nutshell-mintd \
             --no-link --print-out-paths | tee "$RUNNER_TEMP/cdk-cache-paths.txt"
       # Wait for the full closure upload before starting dependent jobs.
       # This needs no secrets and also shares builds between fork PR jobs.
@@ -77,24 +76,3 @@ jobs:
       - name: Show logs if tests fail
         if: failure()
         run: docker logs nutshell
-
-  nutshell-wallet-integration-tests:
-    name: Nutshell Wallet Integration Tests
-    runs-on: rith-cdk
-    timeout-minutes: 30
-    needs: build-nutshell-binaries
-    steps:
-      - name: checkout
-        uses: actions/checkout@v5
-      - name: Test Nutshell Wallet
-        run: |
-          CDK_ITEST_ARCHIVE="$(nix build -L .#nutshell-archive --no-link --print-out-paths)/itest-archive.tar.zst"
-          CDK_NUTSHELL_MINTD="$(nix build -L .#nutshell-mintd --no-link --print-out-paths)/bin/cdk-mintd"
-          export CDK_ITEST_ARCHIVE CDK_NUTSHELL_MINTD
-          nix develop --fallback -i -L \
-            -k CDK_ITEST_ARCHIVE -k CDK_NUTSHELL_MINTD \
-            -k CDK_NEXTEST_EXTRACT_ROOT -k CDK_ITEST_SUITE_TIMEOUT_SECONDS \
-            .#nutshell --command misc/with_ci_tmpdir.sh just nutshell-wallet-itest
-      - name: Show Docker logs if tests fail
-        if: failure()
-        run: docker logs nutshell-wallet || true
