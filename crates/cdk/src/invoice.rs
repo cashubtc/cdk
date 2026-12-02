@@ -5,6 +5,8 @@
 
 use std::str::FromStr;
 
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::hex::FromHex;
 use lightning::offers::offer::Offer;
 use lightning_invoice::Bolt11Invoice;
 
@@ -30,6 +32,8 @@ pub struct DecodedInvoice {
     pub expiry: Option<u64>,
     /// Description or offer description, if specified
     pub description: Option<String>,
+    /// BOLT11 payment hash as lowercase hex. BOLT12 offers have no payment hash.
+    pub payment_hash: Option<String>,
 }
 
 /// Decode a bolt11 invoice or bolt12 offer from a string
@@ -74,6 +78,7 @@ pub fn decode_invoice(invoice_str: &str) -> Result<DecodedInvoice, Error> {
             amount_msat,
             expiry,
             description,
+            payment_hash: Some(invoice.payment_hash().to_string()),
         });
     }
 
@@ -97,6 +102,7 @@ pub fn decode_invoice(invoice_str: &str) -> Result<DecodedInvoice, Error> {
             amount_msat,
             expiry,
             description,
+            payment_hash: None,
         });
     }
 
@@ -104,9 +110,29 @@ pub fn decode_invoice(invoice_str: &str) -> Result<DecodedInvoice, Error> {
     Err(Error::InvalidInvoice)
 }
 
+/// Check whether a hex-encoded 32-byte preimage matches a BOLT11 invoice.
+///
+/// Returns `Ok(false)` for a malformed or mismatched preimage, and
+/// [`Error::InvalidInvoice`] if the input is not a valid BOLT11 invoice.
+pub fn verify_bolt11_preimage(invoice_str: &str, preimage_hex: &str) -> Result<bool, Error> {
+    let invoice = Bolt11Invoice::from_str(invoice_str).map_err(|_| Error::InvalidInvoice)?;
+    let Ok(preimage) = <[u8; 32]>::from_hex(preimage_hex) else {
+        return Ok(false);
+    };
+
+    Ok(sha256::Hash::hash(&preimage) == *invoice.payment_hash())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
     use super::*;
+
+    const BOLT12_OFFER: &str = "lno1zcss9mk8y3wkklfvevcrszlmu23kfrxh49px20665dqwmn4p72pksese";
 
     #[test]
     fn test_decode_bolt11() {
@@ -119,6 +145,55 @@ mod tests {
         let decoded = result.unwrap();
         assert_eq!(decoded.payment_type, PaymentType::Bolt11);
         assert_eq!(decoded.amount_msat, Some(100000));
+        assert_eq!(
+            decoded.payment_hash.as_deref(),
+            Some("664e169443d3c922321a5cfdedcdbd6087fa7dcd520d4bd8b1aa7403c9c8e091")
+        );
+    }
+
+    #[test]
+    fn test_decode_bolt12_offer_has_no_payment_hash() {
+        let decoded = decode_invoice(BOLT12_OFFER).unwrap();
+        assert_eq!(decoded.payment_type, PaymentType::Bolt12);
+        assert_eq!(decoded.payment_hash, None);
+    }
+
+    #[test]
+    fn test_verify_bolt11_preimage_on_mainnet_and_regtest() {
+        const PAYMENT_HASH: &str =
+            "9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885";
+        let signing_key = SecretKey::from_slice(&[42; 32]).unwrap();
+        let secp = Secp256k1::new();
+
+        for currency in [Currency::Bitcoin, Currency::Regtest] {
+            let invoice = InvoiceBuilder::new(currency)
+                .description("Preimage verification".to_string())
+                .payment_hash(PAYMENT_HASH.parse().unwrap())
+                .payment_secret(PaymentSecret([21; 32]))
+                .duration_since_epoch(Duration::from_secs(1_700_000_000))
+                .min_final_cltv_expiry_delta(18)
+                .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &signing_key))
+                .unwrap()
+                .to_string();
+
+            let decoded = decode_invoice(&invoice).unwrap();
+            assert_eq!(decoded.payment_hash.as_deref(), Some(PAYMENT_HASH));
+            assert!(verify_bolt11_preimage(&invoice, &"ab".repeat(32)).unwrap());
+            assert!(verify_bolt11_preimage(&invoice, &"AB".repeat(32)).unwrap());
+            assert!(!verify_bolt11_preimage(&invoice, &"cd".repeat(32)).unwrap());
+            assert!(!verify_bolt11_preimage(&invoice, &"ab".repeat(31)).unwrap());
+            assert!(!verify_bolt11_preimage(&invoice, &"zz".repeat(32)).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_verify_bolt11_preimage_rejects_non_bolt11_requests() {
+        for request in [BOLT12_OFFER, "invalid_string"] {
+            assert!(matches!(
+                verify_bolt11_preimage(request, &"ab".repeat(32)),
+                Err(Error::InvalidInvoice)
+            ));
+        }
     }
 
     #[test]
