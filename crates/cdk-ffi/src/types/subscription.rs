@@ -2,12 +2,14 @@
 use std::sync::Arc;
 
 use cdk::event::MintEvent;
+use cdk::nuts::NotificationPayload as CdkNotificationPayload;
 use serde::{Deserialize, Serialize};
 
 use super::proof::ProofStateUpdate;
 use super::quote::{
-    MeltQuoteBolt11Response, MeltQuoteOnchainResponse, MintQuoteBolt11Response,
-    MintQuoteOnchainResponse,
+    MeltQuoteBolt11Response, MeltQuoteBolt12Response, MeltQuoteCustomResponse,
+    MeltQuoteOnchainResponse, MintQuoteBolt11Response, MintQuoteBolt12Response,
+    MintQuoteCustomResponse, MintQuoteOnchainResponse,
 };
 use crate::error::FfiError;
 
@@ -28,6 +30,11 @@ pub enum SubscriptionKind {
     OnchainMeltQuote,
     /// Proof State
     ProofState,
+    /// Custom subscription kind
+    Custom {
+        /// Full NUT-17 kind, such as `arkoor_mint_quote`
+        kind: String,
+    },
 }
 
 impl From<SubscriptionKind> for cdk::nuts::nut17::Kind {
@@ -40,6 +47,7 @@ impl From<SubscriptionKind> for cdk::nuts::nut17::Kind {
             SubscriptionKind::OnchainMintQuote => cdk::nuts::nut17::Kind::OnchainMintQuote,
             SubscriptionKind::OnchainMeltQuote => cdk::nuts::nut17::Kind::OnchainMeltQuote,
             SubscriptionKind::ProofState => cdk::nuts::nut17::Kind::ProofState,
+            SubscriptionKind::Custom { kind } => cdk::nuts::nut17::Kind::Custom(kind),
         }
     }
 }
@@ -53,10 +61,8 @@ impl From<cdk::nuts::nut17::Kind> for SubscriptionKind {
             cdk::nuts::nut17::Kind::Bolt12MeltQuote => SubscriptionKind::Bolt12MeltQuote,
             cdk::nuts::nut17::Kind::OnchainMintQuote => SubscriptionKind::OnchainMintQuote,
             cdk::nuts::nut17::Kind::OnchainMeltQuote => SubscriptionKind::OnchainMeltQuote,
-            cdk::nuts::nut17::Kind::Custom(_) => {
-                panic!("Custom subscription kind not supported in FFI")
-            }
             cdk::nuts::nut17::Kind::ProofState => SubscriptionKind::ProofState,
+            cdk::nuts::nut17::Kind::Custom(kind) => SubscriptionKind::Custom { kind },
         }
     }
 }
@@ -174,40 +180,236 @@ pub enum NotificationPayload {
     MintQuoteOnchainUpdate { quote: MintQuoteOnchainResponse },
     /// Onchain melt quote update
     MeltQuoteOnchainUpdate { quote: MeltQuoteOnchainResponse },
+    /// BOLT12 mint quote update
+    MintQuoteBolt12Update { quote: MintQuoteBolt12Response },
+    /// BOLT12 melt quote update
+    MeltQuoteBolt12Update { quote: MeltQuoteBolt12Response },
+    /// Custom mint quote update
+    MintQuoteCustomUpdate {
+        /// Payment method name, such as `arkoor`
+        method: String,
+        /// Updated mint quote
+        quote: MintQuoteCustomResponse,
+    },
+    /// Custom melt quote update
+    MeltQuoteCustomUpdate {
+        /// Payment method name, such as `arkoor`
+        method: String,
+        /// Updated melt quote
+        quote: MeltQuoteCustomResponse,
+    },
 }
 
 impl From<MintEvent<String>> for NotificationPayload {
-    fn from(payload: MintEvent<String>) -> Self {
-        match payload.into() {
-            cdk::nuts::NotificationPayload::ProofState(states) => NotificationPayload::ProofState {
-                proof_states: vec![states.into()],
+    fn from(event: MintEvent<String>) -> Self {
+        match event.into_inner() {
+            CdkNotificationPayload::ProofState(state) => Self::ProofState {
+                proof_states: vec![state.into()],
             },
-            cdk::nuts::NotificationPayload::MintQuoteBolt11Response(quote_resp) => {
-                NotificationPayload::MintQuoteUpdate {
-                    quote: quote_resp.into(),
+            CdkNotificationPayload::MintQuoteBolt11Response(quote) => Self::MintQuoteUpdate {
+                quote: quote.into(),
+            },
+            CdkNotificationPayload::MeltQuoteBolt11Response(quote) => Self::MeltQuoteUpdate {
+                quote: quote.into(),
+            },
+            CdkNotificationPayload::MintQuoteOnchainResponse(quote) => {
+                Self::MintQuoteOnchainUpdate {
+                    quote: quote.into(),
                 }
             }
-            cdk::nuts::NotificationPayload::MeltQuoteBolt11Response(quote_resp) => {
-                NotificationPayload::MeltQuoteUpdate {
-                    quote: quote_resp.into(),
+            CdkNotificationPayload::MeltQuoteOnchainResponse(quote) => {
+                Self::MeltQuoteOnchainUpdate {
+                    quote: quote.into(),
                 }
             }
-            cdk::nuts::NotificationPayload::MintQuoteOnchainResponse(quote_resp) => {
-                NotificationPayload::MintQuoteOnchainUpdate {
-                    quote: quote_resp.into(),
+            CdkNotificationPayload::MintQuoteBolt12Response(quote) => Self::MintQuoteBolt12Update {
+                quote: quote.into(),
+            },
+            CdkNotificationPayload::MeltQuoteBolt12Response(quote) => Self::MeltQuoteBolt12Update {
+                quote: quote.into(),
+            },
+            CdkNotificationPayload::CustomMintQuoteResponse(method, quote) => {
+                Self::MintQuoteCustomUpdate {
+                    method,
+                    quote: quote.into(),
                 }
             }
-            cdk::nuts::NotificationPayload::MeltQuoteOnchainResponse(quote_resp) => {
-                NotificationPayload::MeltQuoteOnchainUpdate {
-                    quote: quote_resp.into(),
-                }
-            }
-            _ => {
-                // For now, handle other notification types as empty ProofState
-                NotificationPayload::ProofState {
-                    proof_states: vec![],
+            CdkNotificationPayload::CustomMeltQuoteResponse(method, quote) => {
+                Self::MeltQuoteCustomUpdate {
+                    method,
+                    quote: quote.into(),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::types::{CurrencyUnit, PaymentMethod, QuoteState};
+
+    const PUBKEY: &str = "03d56ce4e446a85bbdaa547b4ec2b073d40ff802831352b8272b7dd7a4de5a7cac";
+
+    fn quote_notification(kind: &str, payload: Value) -> NotificationPayload {
+        let event: MintEvent<String> =
+            serde_json::from_value(json!({ "kind": kind, "payload": payload })).unwrap();
+        event.into()
+    }
+
+    #[test]
+    fn custom_subscription_params_preserve_the_full_kind() {
+        let kind = cdk::nuts::nut17::Kind::Custom("arkoor_mint_quote".to_string());
+        let params = SubscribeParams {
+            kind: kind.clone().into(),
+            filters: vec!["quote-id".to_string()],
+            id: Some("subscription-id".to_string()),
+        };
+        let params = decode_subscribe_params(encode_subscribe_params(params).unwrap()).unwrap();
+        let params: cdk::nuts::nut17::Params<Arc<String>> = params.into();
+
+        assert_eq!(params.kind, kind);
+        assert_eq!(params.filters, ["quote-id"]);
+        assert_eq!(params.id.as_str(), "subscription-id");
+        assert_eq!(
+            serde_json::to_value(params).unwrap()["kind"],
+            "arkoor_mint_quote"
+        );
+    }
+
+    #[test]
+    fn custom_mint_notification_preserves_method_and_extra() {
+        let payload = quote_notification(
+            "arkoor_mint_quote",
+            json!({
+                "quote": "custom-mint-id",
+                "request": "arkoor-request",
+                "unit": "sat",
+                "amount_paid": 12,
+                "amount_issued": 4,
+                "updated_at": 100,
+                "note": "mint-specific"
+            }),
+        );
+
+        let NotificationPayload::MintQuoteCustomUpdate { method, quote } = payload else {
+            panic!("expected a custom mint quote update");
+        };
+        assert_eq!(method, "arkoor");
+        assert_eq!(quote.method, PaymentMethod::Custom { method });
+        assert_eq!(quote.quote, "custom-mint-id");
+        assert_eq!(quote.amount_paid.value, 12);
+        assert_eq!(quote.amount_issued.value, 4);
+        assert_eq!(quote.updated_at, 100);
+        assert_eq!(
+            serde_json::from_str::<Value>(&quote.extra.unwrap()).unwrap(),
+            json!({ "note": "mint-specific" })
+        );
+    }
+
+    #[test]
+    fn custom_melt_notification_preserves_method_and_extra() {
+        let payload = quote_notification(
+            "arkoor_melt_quote",
+            json!({
+                "quote": "custom-melt-id",
+                "amount": 12,
+                "fee_reserve": 2,
+                "state": "PAID",
+                "expiry": 100,
+                "payment_preimage": "custom-payment-proof",
+                "note": "melt-specific"
+            }),
+        );
+
+        let NotificationPayload::MeltQuoteCustomUpdate { method, quote } = payload else {
+            panic!("expected a custom melt quote update");
+        };
+        assert_eq!(method, "arkoor");
+        assert_eq!(quote.method, PaymentMethod::Custom { method });
+        assert_eq!(quote.quote, "custom-melt-id");
+        assert_eq!(quote.state, QuoteState::Paid);
+        assert_eq!(quote.fee_reserve.unwrap().value, 2);
+        assert_eq!(quote.payment_proof.as_deref(), Some("custom-payment-proof"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&quote.extra.unwrap()).unwrap(),
+            json!({ "note": "melt-specific" })
+        );
+    }
+
+    #[test]
+    fn bolt12_mint_notification_preserves_quote_fields() {
+        let payload = quote_notification(
+            "bolt12_mint_quote",
+            json!({
+                "quote": "bolt12-mint-id",
+                "request": "lno1...",
+                "unit": "sat",
+                "pubkey": PUBKEY,
+                "amount_paid": 12,
+                "amount_issued": 4,
+                "updated_at": 100
+            }),
+        );
+
+        let NotificationPayload::MintQuoteBolt12Update { quote } = payload else {
+            panic!("expected a BOLT12 mint quote update");
+        };
+        assert_eq!(quote.quote, "bolt12-mint-id");
+        assert_eq!(quote.request, "lno1...");
+        assert_eq!(quote.method, PaymentMethod::Bolt12);
+        assert_eq!(quote.unit, CurrencyUnit::Sat);
+        assert_eq!(quote.pubkey, PUBKEY);
+        assert!(quote.amount.is_none());
+        assert_eq!(quote.amount_paid.value, 12);
+        assert_eq!(quote.amount_issued.value, 4);
+        assert_eq!(quote.updated_at, 100);
+    }
+
+    #[test]
+    fn bolt12_melt_notification_preserves_change_signatures() {
+        const KEYSET_ID: &str = "009a1f293253e41e";
+        let dleq_e = "01".repeat(32);
+        let dleq_s = "02".repeat(32);
+        let payload = quote_notification(
+            "bolt12_melt_quote",
+            json!({
+                "quote": "bolt12-melt-id",
+                "amount": 12,
+                "fee_reserve": 2,
+                "state": "PAID",
+                "expiry": 100,
+                "payment_preimage": "bolt12-payment-proof",
+                "change": [{
+                    "id": KEYSET_ID,
+                    "amount": 1,
+                    "C_": PUBKEY,
+                    "dleq": { "e": dleq_e, "s": dleq_s }
+                }]
+            }),
+        );
+
+        let NotificationPayload::MeltQuoteBolt12Update { quote } = payload else {
+            panic!("expected a BOLT12 melt quote update");
+        };
+        assert_eq!(quote.quote, "bolt12-melt-id");
+        assert_eq!(quote.method, PaymentMethod::Bolt12);
+        assert_eq!(quote.state, QuoteState::Paid);
+        assert_eq!(quote.fee_reserve.value, 2);
+        assert_eq!(quote.payment_proof.as_deref(), Some("bolt12-payment-proof"));
+        assert!(quote.request.is_none());
+        assert!(quote.unit.is_none());
+        let change = quote.change.unwrap();
+        let [signature] = change.as_slice() else {
+            panic!("expected one change signature");
+        };
+        assert_eq!(signature.amount.value, 1);
+        assert_eq!(signature.keyset_id, KEYSET_ID);
+        assert_eq!(signature.c, PUBKEY);
+        let dleq = signature.dleq.as_ref().unwrap();
+        assert_eq!(dleq.e, dleq_e);
+        assert_eq!(dleq.s, dleq_s);
     }
 }
