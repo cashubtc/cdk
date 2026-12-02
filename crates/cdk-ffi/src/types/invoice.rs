@@ -42,6 +42,8 @@ pub struct DecodedInvoice {
     pub expiry: Option<u64>,
     /// Description or offer description, if specified
     pub description: Option<String>,
+    /// BOLT11 payment hash as lowercase hex. BOLT12 offers have no payment hash.
+    pub payment_hash: Option<String>,
 }
 
 impl From<cdk::invoice::DecodedInvoice> for DecodedInvoice {
@@ -51,6 +53,7 @@ impl From<cdk::invoice::DecodedInvoice> for DecodedInvoice {
             amount_msat: decoded.amount_msat,
             expiry: decoded.expiry,
             description: decoded.description,
+            payment_hash: decoded.payment_hash,
         }
     }
 }
@@ -62,6 +65,7 @@ impl From<DecodedInvoice> for cdk::invoice::DecodedInvoice {
             amount_msat: decoded.amount_msat,
             expiry: decoded.expiry,
             description: decoded.description,
+            payment_hash: decoded.payment_hash,
         }
     }
 }
@@ -93,4 +97,16 @@ impl From<DecodedInvoice> for cdk::invoice::DecodedInvoice {
 pub fn decode_invoice(invoice_str: String) -> Result<DecodedInvoice, FfiError> {
     let decoded = cdk::invoice::decode_invoice(&invoice_str)?;
     Ok(decoded.into())
+}
+
+/// Check whether a hex-encoded 32-byte preimage matches a BOLT11 invoice.
+///
+/// Returns `false` for a malformed or mismatched preimage and an error if the
+/// input is not a valid BOLT11 invoice.
+#[uniffi::export]
+pub fn verify_bolt11_preimage(invoice_str: String, preimage_hex: String) -> Result<bool, FfiError> {
+    Ok(cdk::invoice::verify_bolt11_preimage(
+        &invoice_str,
+        &preimage_hex,
+    )?)
 }
