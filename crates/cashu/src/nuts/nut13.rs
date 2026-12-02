@@ -65,14 +65,11 @@ impl Secret {
     }
 
     fn derive(seed: &[u8; 64], keyset_id: Id, counter: u32) -> Result<Self, Error> {
-        let mut message = Vec::new();
-        message.extend_from_slice(b"Cashu_KDF_HMAC_SHA256");
-        message.extend_from_slice(&keyset_id.to_bytes());
-        message.extend_from_slice(&(counter as u64).to_be_bytes());
-        message.extend_from_slice(b"\x00");
-
         let mut engine = HmacEngine::<sha256::Hash>::new(seed);
-        engine.input(&message);
+        engine.input(b"Cashu_KDF_HMAC_SHA256");
+        engine.input(&keyset_id.to_bytes());
+        engine.input(&(counter as u64).to_be_bytes());
+        engine.input(b"\x00");
         let hmac_result = hmac::Hmac::<sha256::Hash>::from_engine(engine);
         let result_bytes = hmac_result.to_byte_array();
 
@@ -100,20 +97,90 @@ impl SecretKey {
     }
 
     fn derive(seed: &[u8; 64], keyset_id: Id, counter: u32) -> Result<Self, Error> {
-        let mut message = Vec::new();
-        message.extend_from_slice(b"Cashu_KDF_HMAC_SHA256");
-        message.extend_from_slice(&keyset_id.to_bytes());
-        message.extend_from_slice(&(counter as u64).to_be_bytes());
-        message.extend_from_slice(b"\x01");
-
         let mut engine = HmacEngine::<sha256::Hash>::new(seed);
-        engine.input(&message);
+        engine.input(b"Cashu_KDF_HMAC_SHA256");
+        engine.input(&keyset_id.to_bytes());
+        engine.input(&(counter as u64).to_be_bytes());
+        engine.input(b"\x01");
         let hmac_result = hmac::Hmac::<sha256::Hash>::from_engine(engine);
         let result_bytes = hmac_result.to_byte_array();
 
         Ok(Self::from(secp256k1::SecretKey::from_slice(
             &result_bytes[..32],
         )?))
+    }
+}
+
+/// Reusable per-keyset derivation context for batch NUT-13 derivation.
+/// Avoids redoing master/keyset BIP-32 derivations (v00) and HMAC key setup (v01) per counter.
+enum BatchDeriver {
+    V00 {
+        keyset_xpriv: Xpriv,
+        child_0: ChildNumber,
+        child_1: ChildNumber,
+    },
+    V01 {
+        base_hmac: HmacEngine<sha256::Hash>,
+    },
+}
+
+impl BatchDeriver {
+    fn new(seed: &[u8; 64], keyset_id: Id) -> Result<Self, Error> {
+        match keyset_id.get_version() {
+            super::nut02::KeySetVersion::Version00 => {
+                let master = Xpriv::new_master(Network::Bitcoin, seed)?;
+                let keyset_path = derive_path_from_keyset_id(keyset_id)?;
+                let keyset_xpriv = master.derive_priv(&SECP256K1, &keyset_path)?;
+                Ok(Self::V00 {
+                    keyset_xpriv,
+                    child_0: ChildNumber::from_normal_idx(0)?,
+                    child_1: ChildNumber::from_normal_idx(1)?,
+                })
+            }
+            super::nut02::KeySetVersion::Version01 => {
+                let mut base_hmac = HmacEngine::<sha256::Hash>::new(seed);
+                base_hmac.input(b"Cashu_KDF_HMAC_SHA256");
+                base_hmac.input(&keyset_id.to_bytes());
+                Ok(Self::V01 { base_hmac })
+            }
+        }
+    }
+
+    fn derive_pair(&self, counter: u32) -> Result<(Secret, SecretKey), Error> {
+        match self {
+            Self::V00 {
+                keyset_xpriv,
+                child_0,
+                child_1,
+            } => {
+                let counter_child = ChildNumber::from_hardened_idx(counter)?;
+                let counter_xpriv = keyset_xpriv.derive_priv(&SECP256K1, &[counter_child])?;
+                let secret_xpriv = counter_xpriv.derive_priv(&SECP256K1, &[*child_0])?;
+                let blinding_xpriv = counter_xpriv.derive_priv(&SECP256K1, &[*child_1])?;
+                let secret = Secret::new(hex::encode(secret_xpriv.private_key.secret_bytes()));
+                let blinding = SecretKey::from(blinding_xpriv.private_key);
+                Ok((secret, blinding))
+            }
+            Self::V01 { base_hmac } => {
+                let counter_bytes = (counter as u64).to_be_bytes();
+                let mut with_counter = base_hmac.clone();
+                with_counter.input(&counter_bytes);
+
+                let mut secret_engine = with_counter.clone();
+                secret_engine.input(b"\x00");
+                let secret_bytes =
+                    hmac::Hmac::<sha256::Hash>::from_engine(secret_engine).to_byte_array();
+                let secret = Secret::new(hex::encode(&secret_bytes[..32]));
+
+                with_counter.input(b"\x01");
+                let blinding_bytes =
+                    hmac::Hmac::<sha256::Hash>::from_engine(with_counter).to_byte_array();
+                let blinding =
+                    SecretKey::from(secp256k1::SecretKey::from_slice(&blinding_bytes[..32])?);
+
+                Ok((secret, blinding))
+            }
+        }
     }
 }
 
@@ -129,21 +196,21 @@ impl PreMintSecrets {
         amount_split_target: &SplitTarget,
         fee_and_amounts: &FeeAndAmounts,
     ) -> Result<Self, Error> {
+        let amounts = amount.split_targeted(amount_split_target, fee_and_amounts)?;
         let mut pre_mint_secrets = PreMintSecrets::new(keyset_id);
+        pre_mint_secrets.secrets.reserve(amounts.len());
+        let deriver = BatchDeriver::new(seed, keyset_id)?;
 
-        for (counter, amount) in
-            (counter..).zip(amount.split_targeted(amount_split_target, fee_and_amounts)?)
-        {
-            let secret = Secret::from_seed(seed, keyset_id, counter)?;
-            let blinding_factor = SecretKey::from_seed(seed, keyset_id, counter)?;
+        for (counter, amount) in (counter..).zip(amounts) {
+            let (secret, blinding_factor) = deriver.derive_pair(counter)?;
 
-            let (blinded, r) = blind_message(&secret.to_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
 
             let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
 
             let pre_mint = PreMint {
                 blinded_message,
-                secret: secret.clone(),
+                secret,
                 r,
                 amount,
                 derivation_index: Some(counter),
@@ -167,12 +234,13 @@ impl PreMintSecrets {
         }
         let count = ((u64::from(amount) as f64).log2().ceil() as u64).max(1);
         let mut pre_mint_secrets = PreMintSecrets::new(keyset_id);
+        pre_mint_secrets.secrets.reserve(count as usize);
+        let deriver = BatchDeriver::new(seed, keyset_id)?;
 
         for counter in counter..(counter + count as u32) {
-            let secret = Secret::from_seed(seed, keyset_id, counter)?;
-            let blinding_factor = SecretKey::from_seed(seed, keyset_id, counter)?;
+            let (secret, blinding_factor) = deriver.derive_pair(counter)?;
 
-            let (blinded, r) = blind_message(&secret.to_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
 
             let amount = Amount::ZERO;
 
@@ -180,7 +248,7 @@ impl PreMintSecrets {
 
             let pre_mint = PreMint {
                 blinded_message,
-                secret: secret.clone(),
+                secret,
                 r,
                 amount,
                 derivation_index: Some(counter),
@@ -201,18 +269,21 @@ impl PreMintSecrets {
         end_count: u32,
     ) -> Result<Self, Error> {
         let mut pre_mint_secrets = PreMintSecrets::new(keyset_id);
+        pre_mint_secrets
+            .secrets
+            .reserve(end_count.saturating_sub(start_count) as usize);
+        let deriver = BatchDeriver::new(seed, keyset_id)?;
 
         for i in start_count..end_count {
-            let secret = Secret::from_seed(seed, keyset_id, i)?;
-            let blinding_factor = SecretKey::from_seed(seed, keyset_id, i)?;
+            let (secret, blinding_factor) = deriver.derive_pair(i)?;
 
-            let (blinded, r) = blind_message(&secret.to_bytes(), Some(blinding_factor))?;
+            let (blinded, r) = blind_message(secret.as_bytes(), Some(blinding_factor))?;
 
             let blinded_message = BlindedMessage::new(Amount::ZERO, keyset_id, blinded);
 
             let pre_mint = PreMint {
                 blinded_message,
-                secret: secret.clone(),
+                secret,
                 r,
                 amount: Amount::ZERO,
                 derivation_index: Some(i),

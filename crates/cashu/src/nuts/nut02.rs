@@ -120,12 +120,18 @@ pub enum IdBytes {
 }
 
 impl IdBytes {
+    /// Borrow [`IdBytes`] as a byte slice
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            IdBytes::V1(bytes) => bytes.as_slice(),
+            IdBytes::V2(bytes) => bytes.as_slice(),
+        }
+    }
+
     /// Convert [`IdBytes`] to [`Vec<u8>`]
     pub fn to_vec(&self) -> Vec<u8> {
-        match self {
-            IdBytes::V1(bytes) => bytes.to_vec(),
-            IdBytes::V2(bytes) => bytes.to_vec(),
-        }
+        self.as_slice().to_vec()
     }
 }
 
@@ -148,7 +154,11 @@ impl Id {
 
     /// [`Id`] to bytes
     pub fn to_bytes(&self) -> Vec<u8> {
-        [vec![self.version.to_byte()], self.id.to_vec()].concat()
+        let payload = self.id.as_slice();
+        let mut out = Vec::with_capacity(1 + payload.len());
+        out.push(self.version.to_byte());
+        out.extend_from_slice(payload);
+        out
     }
 
     /// [`Id`] from bytes
@@ -323,23 +333,63 @@ impl From<Id> for u32 {
     }
 }
 
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
+fn fmt_id(id: &Id, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let payload = id.id.as_slice();
+    let mut buf = [0u8; 2 + Id::STRLEN_V2];
+    let v = id.version.to_byte();
+    buf[0] = HEX_CHARS[(v >> 4) as usize];
+    buf[1] = HEX_CHARS[(v & 0x0f) as usize];
+    for (i, &byte) in payload.iter().enumerate() {
+        buf[2 + i * 2] = HEX_CHARS[(byte >> 4) as usize];
+        buf[2 + i * 2 + 1] = HEX_CHARS[(byte & 0x0f) as usize];
+    }
+    let len = 2 + payload.len() * 2;
+    let s = core::str::from_utf8(&buf[..len]).map_err(|_| fmt::Error)?;
+    f.write_str(s)
+}
+
+#[inline]
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_into(s: &str, out: &mut [u8]) -> Result<(), hex::Error> {
+    let bytes = s.as_bytes();
+    if bytes.len() != out.len() * 2 {
+        return Err(hex::Error::OddLength);
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi_b = bytes[i * 2];
+        let hi = decode_hex_nibble(hi_b).ok_or(hex::Error::InvalidHexCharacter {
+            c: hi_b as char,
+            index: i * 2,
+        })?;
+        let lo_b = bytes[i * 2 + 1];
+        let lo = decode_hex_nibble(lo_b).ok_or(hex::Error::InvalidHexCharacter {
+            c: lo_b as char,
+            index: i * 2 + 1,
+        })?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex_id = match self.id {
-            IdBytes::V1(id) => hex::encode(id),
-            IdBytes::V2(id) => hex::encode(id),
-        };
-        f.write_str(&format!("{}{}", self.version, hex_id))
+        fmt_id(self, f)
     }
 }
 
 impl fmt::Debug for Id {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let hex_id = match self.id {
-            IdBytes::V1(id) => hex::encode(id),
-            IdBytes::V2(id) => hex::encode(id),
-        };
-        f.write_str(&format!("{}{}", self.version, hex_id))
+        fmt_id(self, f)
     }
 }
 
@@ -347,6 +397,14 @@ impl TryFrom<String> for Id {
     type Error = Error;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::from_str(&s)
+    }
+}
+
+impl FromStr for Id {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Check that string is ASCII (required for hex) to avoid panics on byte slicing
         // with multi-byte UTF-8 characters
         ensure_cdk!(
@@ -362,29 +420,25 @@ impl TryFrom<String> for Id {
             Error::Length
         );
 
-        let version: KeySetVersion = KeySetVersion::from_byte(&hex::decode(&s[..2])?[0])?;
+        let mut ver_byte = [0u8; 1];
+        decode_hex_into(&s[..2], &mut ver_byte)?;
+        let version: KeySetVersion = KeySetVersion::from_byte(&ver_byte[0])?;
         let id = match version {
-            KeySetVersion::Version00 => IdBytes::V1(
-                hex::decode(&s[2..])?
-                    .try_into()
-                    .map_err(|_| Error::Length)?,
-            ),
-            KeySetVersion::Version01 => IdBytes::V2(
-                hex::decode(&s[2..])?
-                    .try_into()
-                    .map_err(|_| Error::Length)?,
-            ),
+            KeySetVersion::Version00 => {
+                ensure_cdk!(s.len() == Self::STRLEN_V1 + 2, Error::Length);
+                let mut bytes = [0u8; Self::BYTELEN_V1];
+                decode_hex_into(&s[2..], &mut bytes)?;
+                IdBytes::V1(bytes)
+            }
+            KeySetVersion::Version01 => {
+                ensure_cdk!(s.len() == Self::STRLEN_V2 + 2, Error::Length);
+                let mut bytes = [0u8; Self::BYTELEN_V2];
+                decode_hex_into(&s[2..], &mut bytes)?;
+                IdBytes::V2(bytes)
+            }
         };
 
         Ok(Self { version, id })
-    }
-}
-
-impl FromStr for Id {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::try_from(s.to_string())
     }
 }
 
