@@ -1,5 +1,6 @@
 //! SQLite Wallet Database
 
+use cdk_sql_common::pool::PoolBackend;
 use cdk_sql_common::SQLWalletDatabase;
 
 use crate::common::SqliteConnectionManager;
@@ -7,7 +8,7 @@ use crate::common::SqliteConnectionManager;
 pub mod memory;
 
 /// Mint SQLite implementation with rusqlite
-pub type WalletSqliteDatabase = SQLWalletDatabase<SqliteConnectionManager>;
+pub type WalletSqliteDatabase = SQLWalletDatabase<PoolBackend<SqliteConnectionManager>>;
 
 #[cfg(test)]
 mod tests {

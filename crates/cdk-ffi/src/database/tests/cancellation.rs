@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cdk_sql_common::database::ConnectionWithTransaction;
-use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool, Pool};
+use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool, Pool, PoolBackend};
 use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::SqliteConnectionManager;
 
@@ -52,7 +52,9 @@ fn cancelled_database_trait_call_cleans_up_outside_tokio() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let native = runtime
-        .block_on(SQLWalletDatabase::<Manager>::new(config.clone()))
+        .block_on(SQLWalletDatabase::<PoolBackend<Manager>>::new(
+            config.clone(),
+        ))
         .unwrap();
     let foreign: Arc<dyn WalletDatabase> = FfiWalletDatabaseWrapper::new(native);
     let blocker = Pool::<SqliteConnectionManager>::new(config.path.as_str().into());
