@@ -8,7 +8,6 @@ It intentionally lives outside the deterministic Nix FFI check.
 
 import asyncio
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -29,20 +28,11 @@ ONCHAIN_ADDRESS = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
 
 def load_bindings():
     repo_root = Path(__file__).resolve().parents[3]
-    bindings_path = repo_root / "target" / "bindings" / "python"
+    bindings_path = Path(os.environ.get("CDK_FFI_BINDINGS_DIR", repo_root / "target/bindings/python"))
     lib_file = "libcdk_ffi.dylib" if sys.platform == "darwin" else "libcdk_ffi.so"
-
-    if not (bindings_path / "cdk_ffi.py").exists():
-        raise SystemExit("Python bindings not found. Run: just ffi-generate python --debug")
-
-    for profile in ("debug", "release"):
-        src_lib = repo_root / "target" / profile / lib_file
-        if src_lib.exists():
-            shutil.copy2(src_lib, bindings_path / lib_file)
-            break
-    else:
-        if not (bindings_path / lib_file).exists():
-            raise SystemExit("FFI library not found. Run: just ffi-generate python --debug")
+    for name in ("cdk_ffi.py", lib_file):
+        if not (bindings_path / name).is_file():
+            raise SystemExit(f"Missing {bindings_path / name}. Run: just ffi-test-live-python")
 
     sys.path.insert(0, str(bindings_path))
 

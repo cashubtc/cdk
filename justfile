@@ -116,10 +116,21 @@ attic-push:
   cd "{{justfile_directory()}}"
   targets=(
     '.#default'
-    '.#deps'
     '.#deps-ci'
     '.#itest-deps-ci'
     '.#deps-msrv'
+    '.#deps-wasm'
+    '.#deps-ci-doc-tests'
+    '.#deps-ci-examples'
+    '.#deps-ci-ffi'
+    '.#deps-ci-itest-harness'
+    '.#deps-rusqlite-compat-min'
+    '.#deps-rusqlite-compat-max'
+    '.#examples'
+    '.#python-bindings'
+    '.#dart-bindings'
+    '.#kotlin-bindings'
+    '.#go-bindings'
     '.#itest-archive'
     '.#nutshell-archive'
     '.#start-fake-mint'
@@ -133,6 +144,8 @@ attic-push:
   system="$(nix eval --impure --raw --expr builtins.currentSystem)"
   if [[ "$system" == *-linux ]]; then
     targets+=('.#deps-static')
+  elif [[ "$system" == *-darwin ]]; then
+    targets+=('.#deps-darwin-static')
   fi
   nix build --accept-flake-config --json --no-link "${targets[@]}" \
     | jq -r '.[].outputs | to_entries[].value' \
@@ -164,9 +177,12 @@ ci-cache-build:
   set -euo pipefail
   cd "{{justfile_directory()}}"
   nix build -L --no-link \
-    '.#deps' \
+    '.#deps-ci' \
     '.#deps-msrv' \
+    '.#deps-wasm' \
+    '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
+    '.#python-bindings' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings'
@@ -177,9 +193,12 @@ ci-cache-push:
   set -euo pipefail
   cd "{{justfile_directory()}}"
   nix build --json --no-link \
-    '.#deps' \
+    '.#deps-ci' \
     '.#deps-msrv' \
+    '.#deps-wasm' \
+    '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
+    '.#python-bindings' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings' \
@@ -1026,8 +1045,10 @@ ffi-generate LANGUAGE *ARGS="--release":
   # Determine build type and library path
   if [[ "{{ARGS}}" == *"--release"* ]] || [[ "{{ARGS}}" == "" ]]; then
     BUILD_TYPE="release"
+    CARGO_PROFILE_FLAG="--release"
   else
     BUILD_TYPE="debug"
+    CARGO_PROFILE_FLAG=""
   fi
 
   just ffi-build {{ARGS}}
@@ -1037,7 +1058,7 @@ ffi-generate LANGUAGE *ARGS="--release":
   echo "$EMOJI Generating $LANG bindings..."
   mkdir -p target/bindings/$LANG
 
-  cargo run -p cdk-ffi --bin uniffi-bindgen generate \
+  cargo run $CARGO_PROFILE_FLAG -p cdk-ffi --bin uniffi-bindgen generate \
     --library target/$BUILD_TYPE/libcdk_ffi.$LIB_EXT \
     --language $LANG \
     --out-dir target/bindings/$LANG \
@@ -1195,11 +1216,10 @@ ffi-test-live-python:
   #!/usr/bin/env bash
   set -euo pipefail
 
-  just ffi-generate python --debug
-
-  LIB_EXT=$(just _ffi-lib-ext)
-  echo "📦 Copying debug library to Python bindings directory..."
-  cp target/debug/libcdk_ffi.$LIB_EXT target/bindings/python/
+  if [[ -z "${CDK_FFI_BINDINGS_DIR:-}" ]]; then
+    CDK_FFI_BINDINGS_DIR=$(nix build -L .#python-bindings --no-link --print-out-paths)
+    export CDK_FFI_BINDINGS_DIR
+  fi
 
   echo "🧪 Running live Python FFI tests..."
   python3 crates/cdk-ffi/tests/test_live_async_onchain_melt.py
@@ -1330,7 +1350,7 @@ binding-dart:
   cd "{{justfile_directory()}}"
   result=$(nix build .#dart-bindings --print-out-paths --no-link)
   cp -r "$result"/* bindings/dart/
-  chmod -R u+w bindings/dart/lib/src/generated/
+  chmod -R u+w bindings/dart/lib/src/generated/ bindings/dart/prebuilt/
 
 # Run Dart binding tests
 test-dart:
