@@ -95,6 +95,20 @@ impl From<Transport> for cdk::nuts::Transport {
     }
 }
 
+/// An edit could not be applied safely to a payment request.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum PaymentRequestEditError {
+    /// A fixed amount or supported payment methods require a currency unit.
+    #[error(
+        "A currency unit is required when the request specifies an amount or supported methods"
+    )]
+    UnitRequired,
+    /// The decoder encountered fields that the request encoder cannot preserve.
+    #[error("Editing this request would discard unsupported fields")]
+    UnsupportedFields,
+}
+
 /// NUT-18 Payment Request
 ///
 /// A payment request that can be shared to request Cashu tokens.
@@ -102,6 +116,7 @@ impl From<Transport> for cdk::nuts::Transport {
 #[derive(Debug, uniffi::Object)]
 pub struct PaymentRequest {
     inner: cdk::nuts::PaymentRequest,
+    has_ignored_fields: bool,
 }
 
 impl PaymentRequest {
@@ -112,7 +127,27 @@ impl PaymentRequest {
 
     /// Create from the inner CDK type
     pub(crate) fn from_inner(inner: cdk::nuts::PaymentRequest) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            has_ignored_fields: false,
+        }
+    }
+
+    fn edit<F>(&self, edit: F) -> Result<Arc<Self>, PaymentRequestEditError>
+    where
+        F: FnOnce(&mut cdk::nuts::PaymentRequest),
+    {
+        if self.has_ignored_fields {
+            return Err(PaymentRequestEditError::UnsupportedFields);
+        }
+
+        let mut inner = self.inner.clone();
+        edit(&mut inner);
+        if inner.unit.is_none() && (inner.amount.is_some() || !inner.supported_methods.is_empty()) {
+            return Err(PaymentRequestEditError::UnitRequired);
+        }
+
+        Ok(Arc::new(Self::from_inner(inner)))
     }
 }
 
@@ -121,9 +156,30 @@ impl PaymentRequest {
     /// Parse a payment request from its encoded string representation
     #[uniffi::constructor]
     pub fn from_string(encoded: String) -> Result<Arc<Self>, FfiError> {
-        use std::str::FromStr;
-        let inner = cdk::nuts::PaymentRequest::from_str(&encoded).map_err(FfiError::internal)?;
-        Ok(Arc::new(Self { inner }))
+        let (inner, has_ignored_fields) =
+            cdk::nuts::PaymentRequest::from_encoded_with_ignored_fields(&encoded)
+                .map_err(FfiError::internal)?;
+        Ok(Arc::new(Self {
+            inner,
+            has_ignored_fields,
+        }))
+    }
+
+    /// Return a copy of this request with the given amount in its existing unit.
+    ///
+    /// The request must specify a unit. Returns
+    /// [`PaymentRequestEditError::UnsupportedFields`] if [`Self::from_string`]
+    /// skipped fields during decoding.
+    pub fn with_amount(&self, amount: Amount) -> Result<Arc<Self>, PaymentRequestEditError> {
+        self.edit(|request| request.amount = Some(amount.into()))
+    }
+
+    /// Return a copy of this request with all transports removed for in-band delivery.
+    ///
+    /// Returns [`PaymentRequestEditError::UnsupportedFields`] if [`Self::from_string`]
+    /// skipped fields during decoding.
+    pub fn without_transports(&self) -> Result<Arc<Self>, PaymentRequestEditError> {
+        self.edit(|request| request.transports.clear())
     }
 
     /// Encode the payment request to a string
@@ -690,6 +746,86 @@ mod tests {
             req.amount().map(|a| a.value),
             decoded.amount().map(|a| a.value)
         );
+    }
+
+    #[test]
+    fn edits_round_trip_without_changing_other_fields() {
+        let original = cdk::nuts::PaymentRequest::builder()
+            .payment_id("checkout")
+            .unit(cdk::nuts::CurrencyUnit::Sat)
+            .single_use(true)
+            .add_mint("https://mint.example.com".parse().unwrap())
+            .mint_preferred(true)
+            .add_supported_method(cdk::nuts::SupportedMethod::with_fee("arkoor", 2))
+            .description("Coffee")
+            .add_transport(cdk::nuts::Transport {
+                _type: cdk::nuts::TransportType::HttpPost,
+                target: "https://shop.example.com/pay".to_string(),
+                tags: vec![vec!["k".to_string(), "v".to_string()]],
+            })
+            .nut10(cdk::nuts::Nut10SecretRequest {
+                kind: cdk::nuts::Kind::P2PK,
+                data: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                    .to_string(),
+                tags: None,
+            })
+            .build();
+
+        let mut with_amount = original.clone();
+        with_amount.amount = Some(cdk::Amount::from(42));
+        let mut without_transports = with_amount.clone();
+        without_transports.transports.clear();
+
+        for wire in [original.to_string(), original.to_bech32_string().unwrap()] {
+            let request = PaymentRequest::from_string(wire).unwrap();
+            let priced = request.with_amount(Amount::new(42)).unwrap();
+            let in_band = priced.without_transports().unwrap();
+
+            assert_eq!(request.inner(), &original);
+            assert_eq!(priced.inner(), &with_amount);
+            for encoded in [
+                in_band.to_string_encoded(),
+                in_band.to_bech32_string().unwrap(),
+            ] {
+                let decoded = PaymentRequest::from_string(encoded).unwrap();
+                assert_eq!(decoded.inner(), &without_transports);
+            }
+        }
+    }
+
+    #[test]
+    fn edits_validate_the_currency_unit() {
+        let request = cdk::nuts::PaymentRequest::builder().build();
+        let request = PaymentRequest::from_string(request.to_string()).unwrap();
+        assert!(matches!(
+            request.with_amount(Amount::new(42)),
+            Err(PaymentRequestEditError::UnitRequired)
+        ));
+        assert!(request.without_transports().is_ok());
+
+        let request = cdk::nuts::PaymentRequest::builder()
+            .add_supported_method(cdk::nuts::SupportedMethod::new("bolt11"))
+            .build();
+        let request = PaymentRequest::from_string(request.to_string()).unwrap();
+        assert!(matches!(
+            request.without_transports(),
+            Err(PaymentRequestEditError::UnitRequired)
+        ));
+    }
+
+    #[test]
+    fn edits_reject_ignored_fields() {
+        // { "u": "sat", "future": 1 }
+        let request = PaymentRequest::from_string("creqAomF1Y3NhdGZmdXR1cmUB".to_string()).unwrap();
+        assert_eq!(request.unit(), Some(CurrencyUnit::Sat));
+        assert!(matches!(
+            request.with_amount(Amount::new(42)),
+            Err(PaymentRequestEditError::UnsupportedFields)
+        ));
+        assert!(matches!(
+            request.without_transports(),
+            Err(PaymentRequestEditError::UnsupportedFields)
+        ));
     }
 
     #[test]
