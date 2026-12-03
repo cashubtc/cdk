@@ -167,7 +167,7 @@ jobs:
   swift-build-native:
     name: "swift: Build ${{ matrix.target }}"
     needs: [validate-release-ref]
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -235,7 +235,7 @@ jobs:
   swift-assemble-xcframework:
     name: "swift: Assemble XCFramework"
     needs: [swift-build-native]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout monorepo
         uses: actions/checkout@v5
