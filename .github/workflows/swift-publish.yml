@@ -236,7 +236,7 @@ jobs:
   swift-build-native:
     name: "swift: Build ${{ matrix.target }}"
     needs: [swift-sync-sources]
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -312,7 +312,7 @@ jobs:
   swift-assemble-xcframework:
     name: "swift: Assemble XCFramework"
     needs: [swift-build-native]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Clone cdk-swift
         env:

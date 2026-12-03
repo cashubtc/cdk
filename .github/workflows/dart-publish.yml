@@ -241,7 +241,7 @@ jobs:
 
           # macOS
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             artifact: libcdk_ffi_dart.dylib
 
           # Windows
@@ -262,7 +262,7 @@ jobs:
 
           # iOS
           - target: aarch64-apple-ios
-            runner: macos-14
+            runner: macos-15
             artifact: libcdk_ffi_dart.a
 
     steps:
