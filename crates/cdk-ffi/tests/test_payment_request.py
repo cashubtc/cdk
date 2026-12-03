@@ -53,6 +53,58 @@ def roundtrip(request):
     return base64.urlsafe_b64decode(encoded[5:])
 
 
+def check_request_edits(request):
+    for encode in (cdk.PaymentRequest.to_string_encoded, cdk.PaymentRequest.to_bech32_string):
+        original = cdk.PaymentRequest.from_string(encode(request))
+        original_encoded = original.to_string_encoded()
+        original_cbor = base64.urlsafe_b64decode(original_encoded[5:])
+
+        with_amount = original.with_amount(cdk.Amount(value=42))
+        assert with_amount.transports() == original.transports()
+        edited = with_amount.without_transports()
+
+        assert original.amount() is None
+        assert original.to_string_encoded() == original_encoded
+        assert with_amount.transports()
+        assert edited.amount().value == 42
+        assert edited.transports() == []
+        assert edited.unit() == original.unit()
+        assert edited.payment_id() == original.payment_id()
+        assert edited.mints() == original.mints()
+        assert edited.mint_preferred() == original.mint_preferred()
+        assert edited.supported_methods() == original.supported_methods()
+        assert edited.description() == original.description()
+        assert edited.single_use() == original.single_use()
+        edited_cbor = roundtrip(edited)
+        assert edited_cbor.split(b"nut10", 1)[1] == original_cbor.split(b"nut10", 1)[1]
+
+
+def check_request_edit_errors():
+    # Empty CBOR map: an amountless request can omit the unit.
+    unitless = cdk.PaymentRequest.from_string("creqAoA==")
+    try:
+        unitless.with_amount(cdk.Amount(value=42))
+    except cdk.PaymentRequestEditError.UnitRequired as error:
+        assert "currency unit" in str(error)
+    else:
+        raise AssertionError("Expected the edit to require a currency unit")
+
+    # Sat unit with an extra CBOR key or an unknown TLV tag, respectively.
+    for wire in ("creqAomF1Y3NhdGF4aWV4dGVuc2lvbg==", "CREQB1QVQQZQ8LQQQ6K50FFNN"):
+        request = cdk.PaymentRequest.from_string(wire)
+        assert request.unit() == cdk.CurrencyUnit.SAT()
+        for edit, args in (
+            (request.with_amount, (cdk.Amount(value=42),)),
+            (request.without_transports, ()),
+        ):
+            try:
+                edit(*args)
+            except cdk.PaymentRequestEditError.UnsupportedFields as error:
+                assert "unsupported fields" in str(error)
+            else:
+                raise AssertionError("Expected the edit to reject unsupported fields")
+
+
 async def main():
     repo = cdk.WalletRepository(cdk.generate_mnemonic(), cdk.sqlite_wallet_store(":memory:"))
     for amount in (None, 42):
@@ -81,6 +133,10 @@ async def main():
             wire = roundtrip(req)
             assert b"P2PK" in wire and P2PK.encode() in wire
             assert b"nut10" in wire
+            if amount is None and preferred is True:
+                check_request_edits(req)
+
+    check_request_edit_errors()
 
     # Explicit destination construction is deterministic and leaves the ID absent by default.
     explicit = params(transport="nostr", nostr_pubkey=PUBKEY, nostr_relays=[RELAY])

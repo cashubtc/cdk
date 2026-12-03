@@ -62,15 +62,21 @@ impl From<TlvUnit> for CurrencyUnit {
 struct TlvReader<'a> {
     data: &'a [u8],
     position: usize,
+    ignored_fields: bool,
 }
 
 impl<'a> TlvReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self {
+            data,
+            position: 0,
+            ignored_fields: false,
+        }
     }
 
     fn read_tlv(&mut self) -> Result<Option<(u8, Vec<u8>)>, Error> {
         if self.position + 3 > self.data.len() {
+            self.ignored_fields |= self.position != self.data.len();
             return Ok(None);
         }
 
@@ -213,6 +219,11 @@ impl PaymentRequest {
     /// # Ok::<(), cashu::nuts::nut26::Error>(())
     /// ```
     pub fn from_bech32_string(s: &str) -> Result<Self, Error> {
+        Self::from_bech32_string_with_ignored_fields(s).map(|(request, _)| request)
+    }
+
+    /// Decode the request and report any TLV data discarded while parsing.
+    pub(crate) fn from_bech32_string_with_ignored_fields(s: &str) -> Result<(Self, bool), Error> {
         let (hrp, data) = bech32::decode(s).map_err(Error::Bech32Error)?;
         if !hrp.as_str().eq_ignore_ascii_case(CREQ_B_HRP) {
             return Err(Error::InvalidPrefix);
@@ -222,7 +233,7 @@ impl PaymentRequest {
     }
 
     /// Decode from TLV bytes
-    fn from_bech32_bytes(bytes: &[u8]) -> Result<PaymentRequest, Error> {
+    fn from_bech32_bytes(bytes: &[u8]) -> Result<(Self, bool), Error> {
         let mut reader = TlvReader::new(bytes);
 
         let mut id: Option<String> = None;
@@ -276,6 +287,7 @@ impl PaymentRequest {
                     if single_use.is_some() {
                         return Err(Error::InvalidStructure);
                     }
+                    reader.ignored_fields |= !matches!(value.as_slice(), [0] | [1]);
                     if !value.is_empty() {
                         single_use = Some(value[0] != 0);
                     }
@@ -296,7 +308,8 @@ impl PaymentRequest {
                 }
                 0x07 => {
                     // transport: sub-TLV (repeatable)
-                    let transport = Self::decode_transport(&value)?;
+                    let (transport, ignored_fields) = Self::decode_transport(&value)?;
+                    reader.ignored_fields |= ignored_fields;
                     transports.push(transport);
                 }
                 0x08 => {
@@ -304,7 +317,9 @@ impl PaymentRequest {
                     if nut10.is_some() {
                         return Err(Error::InvalidStructure);
                     }
-                    nut10 = Some(Self::decode_nut10(&value)?);
+                    let (secret_request, ignored_fields) = Self::decode_nut10(&value)?;
+                    reader.ignored_fields |= ignored_fields;
+                    nut10 = Some(secret_request);
                 }
                 0x09 => {
                     // mint_preferred: u8 (0 or 1)
@@ -322,27 +337,29 @@ impl PaymentRequest {
                 }
                 0x0a => {
                     // supported_method: sub-TLV (repeatable)
-                    let method = Self::decode_supported_method(&value)?;
+                    let (method, ignored_fields) = Self::decode_supported_method(&value)?;
+                    reader.ignored_fields |= ignored_fields;
                     supported_methods.push(method);
                 }
-                _ => {
-                    // Unknown tags are ignored
-                }
+                _ => reader.ignored_fields = true,
             }
         }
 
-        Ok(PaymentRequest {
-            payment_id: id,
-            amount,
-            unit,
-            single_use,
-            mints,
-            mint_preferred,
-            supported_methods,
-            description,
-            transports,
-            nut10,
-        })
+        Ok((
+            Self {
+                payment_id: id,
+                amount,
+                unit,
+                single_use,
+                mints,
+                mint_preferred,
+                supported_methods,
+                description,
+                transports,
+                nut10,
+            },
+            reader.ignored_fields,
+        ))
     }
 
     /// Encode to TLV bytes
@@ -412,7 +429,7 @@ impl PaymentRequest {
     }
 
     /// Decode transport sub-TLV
-    fn decode_transport(bytes: &[u8]) -> Result<Transport, Error> {
+    fn decode_transport(bytes: &[u8]) -> Result<(Transport, bool), Error> {
         let mut reader = TlvReader::new(bytes);
 
         let mut kind: Option<u8> = None;
@@ -440,10 +457,12 @@ impl PaymentRequest {
                             if value.len() != 32 {
                                 return Err(Error::InvalidLength);
                             }
+                            reader.ignored_fields |= pubkey.is_some();
                             pubkey = Some(value);
                         }
                         Some(0x01) => {
                             // http_post: UTF-8 URL string
+                            reader.ignored_fields |= http_target.is_some();
                             http_target =
                                 Some(String::from_utf8(value).map_err(|_| Error::InvalidUtf8)?);
                         }
@@ -458,9 +477,7 @@ impl PaymentRequest {
                     let tag_tuple = Self::decode_tag_tuple(&value)?;
                     tags.push(tag_tuple);
                 }
-                _ => {
-                    // Unknown sub-TLV tags are ignored
-                }
+                _ => reader.ignored_fields = true,
             }
         }
 
@@ -496,18 +513,21 @@ impl PaymentRequest {
         // "r" tags are part of the transport encoding and should be preserved
         let final_tags: Vec<(String, Vec<String>)> = tags;
 
-        Ok(Transport {
-            _type: transport_type,
-            target,
-            tags: final_tags
-                .into_iter()
-                .map(|(k, v)| {
-                    let mut result = vec![k];
-                    result.extend(v);
-                    result
-                })
-                .collect(),
-        })
+        Ok((
+            Transport {
+                _type: transport_type,
+                target,
+                tags: final_tags
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let mut result = vec![k];
+                        result.extend(v);
+                        result
+                    })
+                    .collect(),
+            },
+            reader.ignored_fields,
+        ))
     }
 
     /// Encode transport to sub-TLV
@@ -578,7 +598,7 @@ impl PaymentRequest {
     }
 
     /// Decode supported payment method sub-TLV.
-    fn decode_supported_method(bytes: &[u8]) -> Result<SupportedMethod, Error> {
+    fn decode_supported_method(bytes: &[u8]) -> Result<(SupportedMethod, bool), Error> {
         let mut reader = TlvReader::new(bytes);
 
         let mut method: Option<String> = None;
@@ -607,16 +627,17 @@ impl PaymentRequest {
                     ]);
                     fee = Some(Amount::from(fee_val));
                 }
-                _ => {
-                    // Unknown tags are ignored
-                }
+                _ => reader.ignored_fields = true,
             }
         }
 
-        Ok(SupportedMethod {
-            method: method.ok_or(Error::InvalidStructure)?,
-            fee,
-        })
+        Ok((
+            SupportedMethod {
+                method: method.ok_or(Error::InvalidStructure)?,
+                fee,
+            },
+            reader.ignored_fields,
+        ))
     }
 
     /// Encode supported payment method to sub-TLV.
@@ -632,7 +653,7 @@ impl PaymentRequest {
     }
 
     /// Decode NUT-10 sub-TLV
-    fn decode_nut10(bytes: &[u8]) -> Result<Nut10SecretRequest, Error> {
+    fn decode_nut10(bytes: &[u8]) -> Result<(Nut10SecretRequest, bool), Error> {
         let mut reader = TlvReader::new(bytes);
 
         let mut kind: Option<u8> = None;
@@ -663,9 +684,7 @@ impl PaymentRequest {
                     let tag_tuple = Self::decode_tag_tuple(&value)?;
                     tags.push(tag_tuple);
                 }
-                _ => {
-                    // Unknown tags are ignored
-                }
+                _ => reader.ignored_fields = true,
             }
         }
 
@@ -682,22 +701,25 @@ impl PaymentRequest {
             _ => return Err(Error::UnknownKind(kind_val)),
         };
 
-        Ok(Nut10SecretRequest::new(
-            kind_enum,
-            &data_str,
-            if tags.is_empty() {
-                None
-            } else {
-                Some(
-                    tags.into_iter()
-                        .map(|(k, v)| {
-                            let mut result = vec![k];
-                            result.extend(v);
-                            result
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            },
+        Ok((
+            Nut10SecretRequest::new(
+                kind_enum,
+                &data_str,
+                if tags.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tags.into_iter()
+                            .map(|(k, v)| {
+                                let mut result = vec![k];
+                                result.extend(v);
+                                result
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                },
+            ),
+            reader.ignored_fields,
         ))
     }
 
@@ -1016,9 +1038,11 @@ mod tests {
         let mut reader = TlvReader::new(&[0x01, 0x00, 0x00]);
         assert_eq!(reader.read_tlv().unwrap(), Some((0x01, vec![])));
         assert_eq!(reader.read_tlv().unwrap(), None);
+        assert!(!reader.ignored_fields);
 
         let mut reader = TlvReader::new(&[0x01, 0x00]);
         assert_eq!(reader.read_tlv().unwrap(), None);
+        assert!(reader.ignored_fields);
 
         let mut reader = TlvReader::new(&[0x01, 0x00, 0x02, b'a']);
         assert!(matches!(reader.read_tlv(), Err(Error::InvalidLength)));
@@ -1026,9 +1050,64 @@ mod tests {
 
     #[test]
     fn test_one_byte_nonzero_unit_decodes_as_custom_unit() {
-        let decoded = PaymentRequest::from_bech32_bytes(&[0x03, 0x00, 0x01, b'x']).unwrap();
+        let (decoded, _) = PaymentRequest::from_bech32_bytes(&[0x03, 0x00, 0x01, b'x']).unwrap();
 
         assert_eq!(decoded.unit, Some(CurrencyUnit::Custom("x".into())));
+    }
+
+    #[test]
+    fn test_bech32_decode_reports_ignored_top_level_and_nested_fields() {
+        let mut transport = TlvWriter::new();
+        transport.write_tlv(0x01, &[0x01]).unwrap();
+        transport
+            .write_tlv(0x02, b"https://example.com/pay")
+            .unwrap();
+
+        let mut nut10 = TlvWriter::new();
+        nut10.write_tlv(0x01, &[0x00]).unwrap();
+        nut10.write_tlv(0x02, b"key").unwrap();
+
+        let mut method = TlvWriter::new();
+        method.write_tlv(0x01, b"bolt11").unwrap();
+
+        let known_fields = [
+            (0x07, transport.into_bytes()),
+            (0x08, nut10.into_bytes()),
+            (0x0a, method.into_bytes()),
+        ];
+        let encode = |extension: Option<(u8, &[u8])>, root_extension: &[u8]| {
+            let mut writer = TlvWriter::new();
+            writer.write_tlv(0x03, &[0x00]).unwrap();
+            for (tag, value) in &known_fields {
+                let mut value = value.clone();
+                if let Some((_, bytes)) = extension.filter(|(parent, _)| parent == tag) {
+                    value.extend_from_slice(bytes);
+                }
+                writer.write_tlv(*tag, &value).unwrap();
+            }
+            let mut bytes = writer.into_bytes();
+            bytes.extend_from_slice(root_extension);
+            bech32::encode_upper::<Bech32m>(Hrp::parse_unchecked(CREQ_B_HRP), &bytes).unwrap()
+        };
+        let (plain, ignored) =
+            PaymentRequest::from_bech32_string_with_ignored_fields(&encode(None, &[])).unwrap();
+        assert!(!ignored);
+
+        for discarded in [&[0xff, 0x00, 0x01, 0x42][..], &[0xff, 0x00][..]] {
+            for (nested, top_level) in [
+                (None, discarded),
+                (Some((0x07, discarded)), &[]),
+                (Some((0x08, discarded)), &[]),
+                (Some((0x0a, discarded)), &[]),
+            ] {
+                let encoded = encode(nested, top_level);
+                let (request, ignored) =
+                    PaymentRequest::from_bech32_string_with_ignored_fields(&encoded).unwrap();
+                assert!(ignored);
+                assert_eq!(request, plain);
+                assert_eq!(PaymentRequest::from_bech32_string(&encoded).unwrap(), plain);
+            }
+        }
     }
 
     #[test]
@@ -2829,7 +2908,7 @@ mod tests {
                 .write_tlv(0x09, &[value])
                 .expect("mint_preferred should fit in TLV length");
 
-            let decoded = PaymentRequest::from_bech32_bytes(&writer.into_bytes())
+            let (decoded, _) = PaymentRequest::from_bech32_bytes(&writer.into_bytes())
                 .expect("valid mint_preferred value should decode");
 
             assert_eq!(decoded.mint_preferred, Some(expected));
