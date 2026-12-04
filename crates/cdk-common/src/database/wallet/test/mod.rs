@@ -287,6 +287,38 @@ where
     assert!(!keysets.unwrap().is_empty());
 }
 
+/// Test that adding a stored keyset again replaces its metadata
+pub async fn add_keysets_replaces_stored_metadata<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let keyset_info = test_keyset_info(keyset_id, &mint_url);
+
+    db.add_mint(mint_url.clone(), None).await.unwrap();
+    db.add_mint_keysets(mint_url.clone(), vec![keyset_info])
+        .await
+        .unwrap();
+
+    let updated = KeySetInfo {
+        id: keyset_id,
+        unit: CurrencyUnit::Msat,
+        active: false,
+        input_fee_ppk: 100,
+        final_expiry: Some(2_000_000_000),
+    };
+    db.add_mint_keysets(mint_url.clone(), vec![updated.clone()])
+        .await
+        .unwrap();
+
+    let retrieved = db.get_keyset_by_id(&keyset_id).await.unwrap();
+    assert_eq!(retrieved, Some(updated.clone()));
+
+    let keysets = db.get_mint_keysets(mint_url).await.unwrap();
+    assert_eq!(keysets, Some(vec![updated]));
+}
+
 /// Test getting keyset by ID in transaction
 pub async fn get_keyset_by_id_in_transaction<DB>(db: DB)
 where
@@ -1970,6 +2002,7 @@ macro_rules! wallet_db_test {
             remove_mint,
             update_mint_url,
             add_and_get_keysets,
+            add_keysets_replaces_stored_metadata,
             get_keyset_by_id_in_transaction,
             add_and_get_keys,
             get_keys_in_transaction,

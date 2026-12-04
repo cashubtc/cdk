@@ -52,6 +52,21 @@ fn payment_method_path_segment(method: &PaymentMethod) -> Result<&str, Error> {
     }
 }
 
+/// Pick the keyset the wallet asked for out of a keys response.
+///
+/// Returns [`Error::UnknownKeySet`] for an empty response and an incorrect
+/// keyset ID error when the response does not contain the requested keyset.
+fn select_requested_keyset(keysets: Vec<KeySet>, keyset_id: Id) -> Result<KeySet, Error> {
+    if keysets.is_empty() {
+        return Err(Error::UnknownKeySet);
+    }
+
+    keysets
+        .into_iter()
+        .find(|keyset| keyset.id == keyset_id)
+        .ok_or(Error::NUT02(crate::nuts::nut02::Error::IncorrectKeysetId))
+}
+
 fn fill_response_method(value: &mut serde_json::Value, method: &PaymentMethod) {
     if let serde_json::Value::Object(object) = value {
         object
@@ -594,11 +609,7 @@ where
 
         let keys_response = self.transport_http_get::<KeysResponse>(url, None).await?;
 
-        Ok(keys_response
-            .keysets
-            .first()
-            .ok_or(Error::UnknownKeySet)?
-            .clone())
+        select_requested_keyset(keys_response.keysets, keyset_id)
     }
 
     /// Get Keysets [NUT-02]
@@ -1220,15 +1231,9 @@ where
             self.mint_url
                 .join_paths(&["v1", "auth", "blind", "keys", &keyset_id.to_string()])?;
 
-        let mut keys_response = self.transport_http_get::<KeysResponse>(url, None).await?;
+        let keys_response = self.transport_http_get::<KeysResponse>(url, None).await?;
 
-        let keyset = keys_response
-            .keysets
-            .drain(0..1)
-            .next()
-            .ok_or_else(|| Error::UnknownKeySet)?;
-
-        Ok(keyset)
+        select_requested_keyset(keys_response.keysets, keyset_id)
     }
 
     /// Get Auth Keysets [NUT-22]
@@ -1267,6 +1272,39 @@ mod tests {
     use crate::wallet::mint_connector::transport::{
         RateLimitConfig, RateLimitedTransport, RateLimiterManager,
     };
+
+    #[test]
+    fn select_requested_keyset_returns_matching_keyset() {
+        let requested = crate::wallet::test_utils::test_keyset();
+        let other = crate::wallet::test_utils::make_inactive_keyset();
+
+        let keyset = select_requested_keyset(vec![other, requested.clone()], requested.id)
+            .expect("requested keyset");
+
+        assert_eq!(keyset, requested);
+    }
+
+    #[test]
+    fn select_requested_keyset_rejects_other_keyset() {
+        let requested = crate::wallet::test_utils::test_keyset();
+        let other = crate::wallet::test_utils::make_inactive_keyset();
+
+        let result = select_requested_keyset(vec![other], requested.id);
+
+        assert!(matches!(
+            result,
+            Err(Error::NUT02(crate::nuts::nut02::Error::IncorrectKeysetId))
+        ));
+    }
+
+    #[test]
+    fn select_requested_keyset_rejects_empty_response() {
+        let requested = crate::wallet::test_utils::test_keyset();
+
+        let result = select_requested_keyset(Vec::new(), requested.id);
+
+        assert!(matches!(result, Err(Error::UnknownKeySet)));
+    }
 
     /// Transport double for recipient delivery.
     ///
