@@ -4,7 +4,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use cdk::nuts::{CurrencyUnit, SecretKey, Token};
+use cdk::nuts::nut18::{PaymentRequest, PaymentRequestLock};
+use cdk::nuts::{CurrencyUnit, SecretKey};
 use cdk::util::unix_time;
 use cdk::wallet::{ReceiveOptions, WalletRepository};
 use cdk::Amount;
@@ -40,6 +41,9 @@ pub struct ReceiveSubCommand {
     /// Allow receiving from untrusted mints (mints not already in the wallet)
     #[arg(long, default_value = "false")]
     allow_untrusted: bool,
+    /// Original CREQ-A or CREQ-B request; received proofs must carry its lock
+    #[arg(long)]
+    payment_request: Option<String>,
 }
 
 pub async fn receive(
@@ -49,6 +53,12 @@ pub async fn receive(
     unit: &CurrencyUnit,
 ) -> Result<()> {
     let mut signing_keys = Vec::new();
+    let lock = sub_command_args
+        .payment_request
+        .as_deref()
+        .map(PaymentRequest::from_str)
+        .transpose()?
+        .map(|request| PaymentRequestLock::from(&request));
 
     if !sub_command_args.signing_key.is_empty() {
         let mut s_keys: Vec<SecretKey> = sub_command_args
@@ -76,6 +86,7 @@ pub async fn receive(
                 &sub_command_args.preimage,
                 sub_command_args.allow_untrusted,
                 unit,
+                lock.as_ref(),
             )
             .await?
         }
@@ -118,6 +129,7 @@ pub async fn receive(
                     &sub_command_args.preimage,
                     sub_command_args.allow_untrusted,
                     unit,
+                    lock.as_ref(),
                 )
                 .await
                 {
@@ -148,8 +160,9 @@ async fn receive_token(
     preimage: &[String],
     allow_untrusted: bool,
     unit: &CurrencyUnit,
+    lock: Option<&PaymentRequestLock>,
 ) -> Result<Amount> {
-    let token: Token = Token::from_str(token_str)?;
+    let token = cdk::wallet::decode_received_token(token_str).await?;
 
     let mint_url = token.mint_url()?;
 
@@ -171,8 +184,9 @@ async fn receive_token(
 
     // Create receive options
     let receive_options = ReceiveOptions {
-        p2pk_signing_keys: signing_keys.to_vec(),
+        signing_keys: signing_keys.to_vec(),
         preimages: preimage.to_vec(),
+        payment_request_lock: lock.cloned(),
         ..Default::default()
     };
 

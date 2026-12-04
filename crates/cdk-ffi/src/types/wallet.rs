@@ -221,7 +221,8 @@ impl From<cdk::wallet::P2PKLockedProofSendMode> for P2PKLockedProofSendMode {
 pub struct SendOptions {
     /// Memo
     pub memo: Option<SendMemo>,
-    /// Spending conditions
+    /// NUT-10 spending conditions (P2PK or HTLC) to lock the sent proofs to.
+    /// Pre-v3 keysets only; on a v3 keyset, lock with `nutroot`.
     pub conditions: Option<SpendingConditions>,
     /// Amount split target
     pub amount_split_target: SplitTarget,
@@ -234,12 +235,17 @@ pub struct SendOptions {
     pub max_proofs: Option<u32>,
     /// Metadata
     pub metadata: HashMap<String, String>,
-    /// Signing keys for P2PK-locked input proofs
-    #[serde(default)]
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// How P2PK-locked input proofs should be handled during send
+    /// Signing keys for locked input proofs: P2PK conditions on pre-v3
+    /// keysets and nutroot locks on v3 keysets
+    #[serde(default, alias = "p2pk_signing_keys")]
+    pub signing_keys: Vec<SecretKey>,
+    /// How P2PK-locked input proofs should be handled during send. Pre-v3
+    /// keysets only.
     #[serde(default)]
     pub p2pk_locked_proof_send_mode: P2PKLockedProofSendMode,
+    /// NUT-18 `nutroot` option to lock v3 proofs to, as JSON (`k`, `l`, `b`)
+    #[serde(default)]
+    pub nutroot: Option<String>,
 }
 
 impl Default for SendOptions {
@@ -252,8 +258,8 @@ impl TryFrom<SendOptions> for cdk::wallet::SendOptions {
     type Error = FfiError;
 
     fn try_from(opts: SendOptions) -> Result<Self, Self::Error> {
-        let p2pk_signing_keys = opts
-            .p2pk_signing_keys
+        let signing_keys = opts
+            .signing_keys
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
@@ -267,8 +273,9 @@ impl TryFrom<SendOptions> for cdk::wallet::SendOptions {
             max_proofs: opts.max_proofs.map(|p| p as usize),
             metadata: opts.metadata,
             use_p2bk: opts.use_p2bk,
-            p2pk_signing_keys,
+            signing_keys,
             p2pk_locked_proof_send_mode: opts.p2pk_locked_proof_send_mode.into(),
+            nutroot: crate::types::proof::parse_json_field(opts.nutroot, "nutroot")?,
         })
     }
 }
@@ -284,8 +291,9 @@ impl From<cdk::wallet::SendOptions> for SendOptions {
             max_proofs: opts.max_proofs.map(|p| p as u32),
             metadata: opts.metadata,
             use_p2bk: opts.use_p2bk,
-            p2pk_signing_keys: opts.p2pk_signing_keys.into_iter().map(Into::into).collect(),
+            signing_keys: opts.signing_keys.into_iter().map(Into::into).collect(),
             p2pk_locked_proof_send_mode: opts.p2pk_locked_proof_send_mode.into(),
+            nutroot: crate::types::proof::to_json_field(opts.nutroot.as_ref()),
         }
     }
 }
@@ -377,20 +385,39 @@ impl From<cdk::nuts::SecretKey> for SecretKey {
 pub struct ReceiveOptions {
     /// Amount split target
     pub amount_split_target: SplitTarget,
-    /// P2PK signing keys
-    #[serde(default)]
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// Preimages for HTLC conditions
+    /// Signing keys for locked proofs: P2PK and HTLC conditions on pre-v3
+    /// keysets, and nutroot locks on v3 keysets
+    #[serde(default, alias = "p2pk_signing_keys")]
+    pub signing_keys: Vec<SecretKey>,
+    /// Preimages for HTLC conditions and requested v3 hashlock leaves
     pub preimages: Vec<String>,
     /// Metadata
     pub metadata: HashMap<String, String>,
+    /// Optional leaf policy for a generic v3 key-path sweep. When set,
+    /// refund leaves must open at least this many seconds from now, and
+    /// threshold and hashlock leaves are refused. By default the wallet
+    /// attempts the swap immediately and credits it on success.
+    #[serde(default)]
+    pub v3_min_refund_horizon: Option<u64>,
+    /// The locking options of the NUT-18 request these proofs pay, as a
+    /// JSON object with the request's `nut10` and `nutroot` members. Each
+    /// proof must match the option for its keyset: v3 proofs the `nutroot`
+    /// option exactly, pre-v3 proofs the `nut10` spending conditions; a proof
+    /// whose keyset has no option is refused. Script-only payments use the
+    /// supplied signing keys and preimages to sweep a satisfiable leaf.
+    #[serde(default)]
+    pub payment_request_lock: Option<String>,
+    /// Accept v3 proofs the wallet can spend only through a disclosed leaf,
+    /// using the supplied signing keys and preimages (default off)
+    #[serde(default)]
+    pub v3_script_path: bool,
 }
 
 impl fmt::Debug for ReceiveOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReceiveOptions")
             .field("amount_split_target", &self.amount_split_target)
-            .field("p2pk_signing_keys", &"[REDACTED]")
+            .field("signing_keys", &"[REDACTED]")
             .field("preimages", &"[REDACTED]")
             .field("metadata", &self.metadata)
             .finish()
@@ -407,17 +434,23 @@ impl TryFrom<ReceiveOptions> for cdk::wallet::ReceiveOptions {
     type Error = FfiError;
 
     fn try_from(opts: ReceiveOptions) -> Result<Self, Self::Error> {
-        let p2pk_signing_keys = opts
-            .p2pk_signing_keys
+        let signing_keys = opts
+            .signing_keys
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(cdk::wallet::ReceiveOptions {
             amount_split_target: opts.amount_split_target.into(),
-            p2pk_signing_keys,
+            signing_keys,
             preimages: opts.preimages,
             metadata: opts.metadata,
+            v3_min_refund_horizon: opts.v3_min_refund_horizon,
+            payment_request_lock: crate::types::proof::parse_json_field(
+                opts.payment_request_lock,
+                "payment_request_lock",
+            )?,
+            v3_script_path: opts.v3_script_path,
         })
     }
 }
@@ -426,9 +459,14 @@ impl From<cdk::wallet::ReceiveOptions> for ReceiveOptions {
     fn from(opts: cdk::wallet::ReceiveOptions) -> Self {
         Self {
             amount_split_target: opts.amount_split_target.into(),
-            p2pk_signing_keys: opts.p2pk_signing_keys.into_iter().map(Into::into).collect(),
+            signing_keys: opts.signing_keys.into_iter().map(Into::into).collect(),
             preimages: opts.preimages,
             metadata: opts.metadata,
+            v3_min_refund_horizon: opts.v3_min_refund_horizon,
+            payment_request_lock: crate::types::proof::to_json_field(
+                opts.payment_request_lock.as_ref(),
+            ),
+            v3_script_path: opts.v3_script_path,
         }
     }
 }
@@ -455,11 +493,12 @@ pub fn encode_receive_options(options: ReceiveOptions) -> Result<String, FfiErro
 /// FFI-compatible Melt prepare options
 #[derive(Clone, Default, Serialize, Deserialize, uniffi::Record)]
 pub struct MeltPrepareOptions {
-    /// Signing keys for P2PK/HTLC-locked input proofs; keys known to the
-    /// wallet are merged in automatically
-    #[serde(default)]
-    pub p2pk_signing_keys: Vec<SecretKey>,
-    /// Preimages for HTLC-locked input proofs
+    /// Signing keys for locked input proofs: P2PK and HTLC conditions on
+    /// pre-v3 keysets, and nutroot locks on v3 keysets. Keys known to the
+    /// wallet are merged in automatically.
+    #[serde(default, alias = "p2pk_signing_keys")]
+    pub signing_keys: Vec<SecretKey>,
+    /// Preimages for HTLC-locked input proofs on pre-v3 keysets
     #[serde(default)]
     pub preimages: Vec<String>,
     /// Metadata
@@ -470,7 +509,7 @@ pub struct MeltPrepareOptions {
 impl fmt::Debug for MeltPrepareOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MeltPrepareOptions")
-            .field("p2pk_signing_keys", &"[REDACTED]")
+            .field("signing_keys", &"[REDACTED]")
             .field("preimages", &"[REDACTED]")
             .field("metadata", &self.metadata)
             .finish()
@@ -481,14 +520,14 @@ impl TryFrom<MeltPrepareOptions> for cdk::wallet::MeltPrepareOptions {
     type Error = FfiError;
 
     fn try_from(opts: MeltPrepareOptions) -> Result<Self, Self::Error> {
-        let p2pk_signing_keys = opts
-            .p2pk_signing_keys
+        let signing_keys = opts
+            .signing_keys
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(cdk::wallet::MeltPrepareOptions {
-            p2pk_signing_keys,
+            signing_keys,
             preimages: opts.preimages,
             metadata: opts.metadata,
         })
@@ -1153,6 +1192,7 @@ mod tests {
                 witness: None,
                 dleq: None,
                 p2pk_e: None,
+                spend_info: None,
             }]),
             amount: Amount::new(100),
             fee_paid: Amount::new(1),

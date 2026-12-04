@@ -113,6 +113,27 @@ pub enum Error {
     /// Witness missing or invalid
     #[error("Signature missing or invalid")]
     SignatureMissingOrInvalid,
+    /// The wallet holds no key to spend a v3 proof
+    #[error("No key to spend this v3 proof")]
+    V3ProofNotSpendable,
+    /// Nutroot outputs require a v3 keyset
+    #[error("Nutroot payments require a v3 keyset")]
+    NutrootRequiresV3Keyset,
+    /// A received proof does not carry the lock of the payment request it pays
+    #[error("Proof does not carry the lock its payment request requires")]
+    PaymentRequestLockMismatch,
+    /// The mint does not advertise a leaf type a nutroot lock uses
+    #[error("Mint does not advertise nutroot leaf {leaf}")]
+    UnsupportedNutrootLeaf {
+        /// Leaf version and type as lowercase hex
+        leaf: String,
+    },
+    /// A received v3 proof discloses a leaf the acceptance policy refuses
+    #[error("A disclosed condition leaf is not acceptable")]
+    V3LeafPolicy,
+    /// Spend info error
+    #[error(transparent)]
+    SpendInfo(#[from] crate::nuts::nut00::spend_info::Error),
     /// A mint request mixes v3 and pre-v3 outputs
     #[error("A mint request's outputs must all be v3 or all pre-v3")]
     MixedOutputVersions,
@@ -799,6 +820,9 @@ impl Error {
         match self {
             // Logic/Validation Errors (Safe to revert)
             Self::AmountKey
+            | Self::NutrootRequiresV3Keyset
+            | Self::PaymentRequestLockMismatch
+            | Self::UnsupportedNutrootLeaf { .. }
             | Self::KeysetUnknown(_)
             | Self::UnsupportedUnit
             | Self::InvoiceAmountUndefined
@@ -938,6 +962,7 @@ impl Error {
             Self::DHKE(_) => true, // Crypto errors
             Self::NUT00(_) => true,
             Self::Transaction(_) => true,
+            Self::SpendInfo(_) => true,
             Self::Nutroot(_) => true,
             Self::NUT01(_) => true,
             Self::NUT02(_) => true,
