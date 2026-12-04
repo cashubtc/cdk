@@ -32,6 +32,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cdk_common::database::{self, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
+use cdk_common::nuts::nut02::{self, KeySetVersion};
 use cdk_common::nuts::{KeySetInfo, Keys};
 use cdk_common::parking_lot::RwLock;
 use cdk_common::{CurrencyUnit, KeySet, MintInfo};
@@ -95,6 +96,36 @@ pub struct MintMetadata {
 
     /// Freshness tracking for blind auth keysets
     auth_status: FreshnessStatus,
+}
+
+/// Verify that a keyset's listed ID is derived from `keys` and, for IDs that
+/// commit to it, the listed metadata.
+fn verify_keyset_info(keyset_info: &KeySetInfo, keys: &Keys) -> Result<(), Error> {
+    let derived_id = match keyset_info.id.get_version() {
+        KeySetVersion::Version00 => Id::v1_from_keys(keys),
+        KeySetVersion::Version01 => Id::v2_from_data(
+            keys,
+            &keyset_info.unit,
+            keyset_info.input_fee_ppk,
+            keyset_info.final_expiry,
+        ),
+    };
+
+    if derived_id != keyset_info.id {
+        return Err(nut02::Error::IncorrectKeysetId.into());
+    }
+
+    Ok(())
+}
+
+/// Store a zero final expiry as no expiry.
+///
+/// A v2 keyset ID is the same for both, so the listed value alone must not
+/// decide whether the wallet treats the keyset as expired.
+fn normalize_final_expiry(keyset_info: &mut KeySetInfo) {
+    if keyset_info.final_expiry == Some(0) {
+        keyset_info.final_expiry = None;
+    }
 }
 
 /// On-demand mint metadata cache with database persistence
@@ -343,7 +374,41 @@ impl MintMetadataCache {
         // Load keysets and their keys
         if let Some(keysets) = storage.get_mint_keysets(self.mint_url.clone()).await? {
             new_metadata.active_keysets.clear();
-            for keyset_info in keysets {
+            for mut keyset_info in keysets {
+                let keys = storage.get_keys(&keyset_info.id).await?;
+
+                // Stored rows may predate keyset verification, so never serve
+                // a keyset that does not match its stored keys, or the keys
+                // and unit already verified in memory
+                let cached_keys = new_metadata.keys.get(&keyset_info.id).cloned();
+                let known = cached_keys
+                    .as_ref()
+                    .and_then(|_| new_metadata.keysets.get(&keyset_info.id).cloned());
+
+                let is_unit_changed = known
+                    .as_ref()
+                    .is_some_and(|known| known.unit != keyset_info.unit);
+                let is_mismatched = keys
+                    .as_ref()
+                    .or(cached_keys.as_deref())
+                    .is_some_and(|keys| verify_keyset_info(&keyset_info, keys).is_err());
+
+                if is_unit_changed || is_mismatched {
+                    tracing::warn!(
+                        "Ignoring stored keyset {} for {}: it does not match its keys",
+                        keyset_info.id,
+                        self.mint_url
+                    );
+
+                    // Keep the verified keyset listed as active
+                    if let Some(known) = known.filter(|known| known.active) {
+                        new_metadata.active_keysets.push(known);
+                    }
+                    continue;
+                }
+
+                normalize_final_expiry(&mut keyset_info);
+
                 let keyset_arc = Arc::new(keyset_info.clone());
                 new_metadata
                     .keysets
@@ -353,7 +418,7 @@ impl MintMetadataCache {
                     new_metadata.active_keysets.push(keyset_arc);
                 }
 
-                if let Some(keys) = storage.get_keys(&keyset_info.id).await? {
+                if let Some(keys) = keys {
                     tracing::trace!("Loaded keys for keyset {} from database", keyset_info.id);
                     new_metadata.keys.insert(keyset_info.id, Arc::new(keys));
                 }
@@ -687,24 +752,36 @@ impl MintMetadataCache {
             })?;
 
             // Get list of keysets
-            keysets_to_fetch.extend(
-                client
-                    .get_mint_keysets()
-                    .await
-                    .inspect_err(|err| {
-                        tracing::error!(
-                            "Failed to fetch keysets for {}: {}",
-                            escape_log_value(&self.mint_url),
-                            escape_log_value(err)
-                        );
-                    })?
-                    .keysets,
-            );
+            let keysets = client
+                .get_mint_keysets()
+                .await
+                .inspect_err(|err| {
+                    tracing::error!(
+                        "Failed to fetch keysets for {}: {}",
+                        escape_log_value(&self.mint_url),
+                        escape_log_value(err)
+                    );
+                })?
+                .keysets;
+
+            // Blind auth keysets are only served by the auth endpoints
+            if keysets.iter().any(|k| k.unit == CurrencyUnit::Auth) {
+                return Err(Error::UnsupportedUnit);
+            }
+
+            keysets_to_fetch.extend(keysets);
         }
 
         // Fetch auth keysets if auth client provided
         if let Some(auth_client) = auth_client.as_ref() {
-            keysets_to_fetch.extend(auth_client.get_mint_blind_auth_keysets().await?.keysets);
+            let keysets = auth_client.get_mint_blind_auth_keysets().await?.keysets;
+
+            // The auth endpoints only serve blind auth keysets
+            if keysets.iter().any(|k| k.unit != CurrencyUnit::Auth) {
+                return Err(Error::UnsupportedUnit);
+            }
+
+            keysets_to_fetch.extend(keysets);
         }
 
         tracing::debug!(
@@ -715,7 +792,21 @@ impl MintMetadataCache {
 
         // Fetch keys for each keyset
         new_metadata.active_keysets.clear();
-        for keyset_info in keysets_to_fetch {
+        for mut keyset_info in keysets_to_fetch {
+            normalize_final_expiry(&mut keyset_info);
+
+            // A keyset with cached keys never changes unit. Its keys are not
+            // fetched again, and v1 IDs do not commit to the unit, so this is
+            // the only check that holds for them. Without cached keys the
+            // unit is checked against the fetched keyset below instead
+            if new_metadata.keys.contains_key(&keyset_info.id) {
+                if let Some(known) = new_metadata.keysets.get(&keyset_info.id) {
+                    if known.unit != keyset_info.unit {
+                        return Err(nut02::Error::IncorrectKeysetId.into());
+                    }
+                }
+            }
+
             let keyset_arc = Arc::new(keyset_info.clone());
             new_metadata
                 .keysets
@@ -727,28 +818,39 @@ impl MintMetadataCache {
             }
 
             // Only fetch keys if we don't already have them cached
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                new_metadata.keys.entry(keyset_info.id)
-            {
-                let keyset = if keyset_info.unit == CurrencyUnit::Auth {
-                    auth_client
-                        .as_ref()
-                        .ok_or(Error::Internal)?
-                        .get_mint_blind_auth_keyset(keyset_info.id)
-                        .await?
-                } else {
-                    client
-                        .as_ref()
-                        .ok_or(Error::Internal)?
-                        .get_mint_keyset(keyset_info.id)
-                        .await?
-                };
+            let keys = match new_metadata.keys.get(&keyset_info.id) {
+                Some(keys) => keys.clone(),
+                None => {
+                    let keyset = if keyset_info.unit == CurrencyUnit::Auth {
+                        auth_client
+                            .as_ref()
+                            .ok_or(Error::Internal)?
+                            .get_mint_blind_auth_keyset(keyset_info.id)
+                            .await?
+                    } else {
+                        client
+                            .as_ref()
+                            .ok_or(Error::Internal)?
+                            .get_mint_keyset(keyset_info.id)
+                            .await?
+                    };
 
-                // Verify the keyset ID matches the keys
-                keyset.verify_id()?;
+                    // The returned keyset must be the one that was requested,
+                    // and its ID must match its keys
+                    if keyset.id != keyset_info.id || keyset.unit != keyset_info.unit {
+                        return Err(nut02::Error::IncorrectKeysetId.into());
+                    }
+                    keyset.verify_id()?;
 
-                e.insert(Arc::new(keyset.keys));
-            }
+                    Arc::new(keyset.keys)
+                }
+            };
+
+            // Verify the listed keyset ID and metadata match the keys before
+            // caching them under that ID
+            verify_keyset_info(&keyset_info, &keys)?;
+
+            new_metadata.keys.insert(keyset_info.id, keys);
         }
 
         // Update freshness status based on what was fetched
@@ -780,5 +882,461 @@ impl MintMetadataCache {
     /// Get the mint URL this cache manages
     pub fn mint_url(&self) -> &MintUrl {
         &self.mint_url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::test_utils::{
+        create_test_db, make_inactive_keyset, test_keyset, test_mint_url, MockMintConnector,
+    };
+
+    fn keyset_info(keyset: &KeySet) -> KeySetInfo {
+        KeySetInfo {
+            id: keyset.id,
+            unit: keyset.unit.clone(),
+            active: keyset.active.unwrap_or(true),
+            input_fee_ppk: keyset.input_fee_ppk,
+            final_expiry: keyset.final_expiry,
+        }
+    }
+
+    #[test]
+    fn verify_keyset_info_accepts_matching_keys() {
+        for keyset in [test_keyset(), make_inactive_keyset()] {
+            verify_keyset_info(&keyset_info(&keyset), &keyset.keys).expect("matching keyset");
+        }
+    }
+
+    #[test]
+    fn verify_keyset_info_rejects_keys_of_another_keyset() {
+        for keyset in [test_keyset(), make_inactive_keyset()] {
+            // Dropping a key yields a different keyset under either ID version
+            let other_keys = Keys::new(keyset.keys.iter().skip(1).map(|(a, k)| (*a, *k)).collect());
+
+            let result = verify_keyset_info(&keyset_info(&keyset), &other_keys);
+            assert!(matches!(
+                result,
+                Err(Error::NUT02(nut02::Error::IncorrectKeysetId))
+            ));
+        }
+    }
+
+    #[test]
+    fn verify_keyset_info_rejects_metadata_not_bound_to_v2_id() {
+        let keyset = make_inactive_keyset();
+        assert_eq!(keyset.id.get_version(), KeySetVersion::Version01);
+
+        let mut fee_changed = keyset_info(&keyset);
+        fee_changed.input_fee_ppk += 1;
+
+        let mut expiry_changed = keyset_info(&keyset);
+        expiry_changed.final_expiry = Some(keyset.final_expiry.unwrap_or_default() + 1);
+
+        let mut unit_changed = keyset_info(&keyset);
+        unit_changed.unit = CurrencyUnit::Msat;
+
+        for info in [fee_changed, expiry_changed, unit_changed] {
+            let result = verify_keyset_info(&info, &keyset.keys);
+            assert!(matches!(
+                result,
+                Err(Error::NUT02(nut02::Error::IncorrectKeysetId))
+            ));
+        }
+    }
+
+    fn active_v2_keyset() -> KeySet {
+        let mut keyset = make_inactive_keyset();
+        keyset.active = Some(true);
+        keyset
+    }
+
+    fn cache_and_mock(keyset: KeySet) -> (MintMetadataCache, Arc<MockMintConnector>) {
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_active_keyset(keyset);
+        (MintMetadataCache::new(test_mint_url()), mock)
+    }
+
+    fn assert_incorrect_keyset_id<T>(result: Result<T, Error>) {
+        assert!(matches!(
+            result,
+            Err(Error::NUT02(nut02::Error::IncorrectKeysetId))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_other_keyset_under_requested_id() {
+        let storage = create_test_db().await;
+        let (cache, mock) = cache_and_mock(test_keyset());
+        // Self-consistent, but not the keyset that was asked for
+        mock.set_mint_keyset_override(Some(active_v2_keyset()));
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+
+        assert!(cache.get_cached().is_none());
+        assert!(storage
+            .get_keys(&test_keyset().id)
+            .await
+            .expect("get keys")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_listed_metadata_not_matching_keys() {
+        let keyset = active_v2_keyset();
+
+        let mut fee_changed = keyset.clone();
+        fee_changed.input_fee_ppk += 1;
+
+        let mut expiry_changed = keyset.clone();
+        expiry_changed.final_expiry = Some(keyset.final_expiry.unwrap_or_default() + 1);
+
+        let mut unit_changed = keyset.clone();
+        unit_changed.unit = CurrencyUnit::Msat;
+
+        for listed in [fee_changed, expiry_changed, unit_changed] {
+            let storage = create_test_db().await;
+            let (cache, mock) = cache_and_mock(listed);
+            mock.set_mint_keyset_override(Some(keyset.clone()));
+            let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+            assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+            assert!(cache.get_cached().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_unit_change_for_v1_keyset() {
+        let storage = create_test_db().await;
+        let keyset = test_keyset();
+        assert_eq!(keyset.id.get_version(), KeySetVersion::Version00);
+
+        let mut listed = keyset.clone();
+        listed.unit = CurrencyUnit::Msat;
+
+        let (cache, mock) = cache_and_mock(listed);
+        mock.set_mint_keyset_override(Some(keyset));
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_changed_metadata_for_cached_keys() {
+        let storage = create_test_db().await;
+        let keyset = active_v2_keyset();
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+
+        cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("honest keyset loads");
+
+        let mut listed = keyset.clone();
+        listed.unit = CurrencyUnit::Msat;
+        mock.set_active_keyset(listed);
+
+        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+
+        let cached = cache.get_cached().expect("previous snapshot kept");
+        assert_eq!(
+            cached.keysets.get(&keyset.id).expect("keyset").unit,
+            keyset.unit
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_unit_change_for_cached_v1_keyset() {
+        let storage = create_test_db().await;
+        let keyset = test_keyset();
+        assert_eq!(keyset.id.get_version(), KeySetVersion::Version00);
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+
+        cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("honest keyset loads");
+
+        let mut listed = keyset.clone();
+        listed.unit = CurrencyUnit::Msat;
+        mock.set_active_keyset(listed);
+
+        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+
+        let cached = cache.get_cached().expect("previous snapshot kept");
+        assert_eq!(
+            cached.keysets.get(&keyset.id).expect("keyset").unit,
+            keyset.unit
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_auth_keyset_from_keysets_endpoint() {
+        let storage = create_test_db().await;
+        let mut keyset = test_keyset();
+        keyset.unit = CurrencyUnit::Auth;
+        let (cache, mock) = cache_and_mock(keyset);
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        let result = cache.load_from_mint(&storage, &client).await;
+
+        assert!(matches!(result, Err(Error::UnsupportedUnit)));
+        assert!(cache.get_cached().is_none());
+    }
+
+    #[derive(Debug)]
+    struct AuthKeysetsConnector {
+        keyset: KeySet,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl AuthMintConnector for AuthKeysetsConnector {
+        async fn get_auth_token(&self) -> Result<cdk_common::AuthToken, Error> {
+            Err(Error::Internal)
+        }
+
+        async fn set_auth_token(&self, _token: cdk_common::AuthToken) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn get_mint_info(&self) -> Result<MintInfo, Error> {
+            Ok(MintInfo::default())
+        }
+
+        async fn get_mint_blind_auth_keyset(&self, _keyset_id: Id) -> Result<KeySet, Error> {
+            Ok(self.keyset.clone())
+        }
+
+        async fn get_mint_blind_auth_keysets(&self) -> Result<crate::nuts::KeysetResponse, Error> {
+            Ok(crate::nuts::KeysetResponse {
+                keysets: vec![keyset_info(&self.keyset)],
+            })
+        }
+
+        async fn post_mint_blind_auth(
+            &self,
+            _request: crate::nuts::MintAuthRequest,
+        ) -> Result<crate::nuts::MintResponse, Error> {
+            Err(Error::Internal)
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_fetch_rejects_non_auth_keyset() {
+        let storage = create_test_db().await;
+        let keyset = test_keyset();
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("honest keyset loads");
+
+        // The auth endpoint lists the cached ecash keyset, under either unit
+        let mut relabeled = keyset.clone();
+        relabeled.unit = CurrencyUnit::Auth;
+
+        for (listed, is_expected) in [
+            (
+                keyset.clone(),
+                (|r| matches!(r, Err(Error::UnsupportedUnit))) as fn(&Result<_, Error>) -> bool,
+            ),
+            (relabeled, |r| {
+                matches!(r, Err(Error::NUT02(nut02::Error::IncorrectKeysetId)))
+            }),
+        ] {
+            let auth_client: Arc<dyn AuthMintConnector + Send + Sync> =
+                Arc::new(AuthKeysetsConnector { keyset: listed });
+
+            let result = cache.load_auth(&storage, &auth_client).await;
+            assert!(is_expected(&result));
+
+            let cached = cache.get_cached().expect("previous snapshot kept");
+            assert_eq!(
+                cached.keysets.get(&keyset.id).expect("keyset").unit,
+                keyset.unit
+            );
+        }
+    }
+
+    fn non_expiring_v2_keyset() -> KeySet {
+        let mut keyset = active_v2_keyset();
+        keyset.final_expiry = None;
+        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None);
+        keyset
+    }
+
+    #[tokio::test]
+    async fn fetch_stores_zero_final_expiry_as_none() {
+        let storage = create_test_db().await;
+        let keyset = non_expiring_v2_keyset();
+
+        // Same ID as the non-expiring keyset, but listed as expired at epoch 0
+        let mut listed = keyset.clone();
+        listed.final_expiry = Some(0);
+
+        let (cache, mock) = cache_and_mock(listed);
+        mock.set_mint_keyset_override(Some(keyset.clone()));
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        let metadata = cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("keyset loads");
+
+        assert_eq!(
+            metadata
+                .keysets
+                .get(&keyset.id)
+                .expect("keyset")
+                .final_expiry,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn load_from_db_ignores_stored_keyset_not_matching_keys() {
+        let storage = create_test_db().await;
+        let keyset = non_expiring_v2_keyset();
+        let v1_keyset = test_keyset();
+
+        // A stored row whose metadata is not what the ID commits to
+        let mut stored = keyset_info(&keyset);
+        stored.input_fee_ppk += 1;
+
+        storage
+            .add_mint(test_mint_url(), None)
+            .await
+            .expect("add mint");
+        storage
+            .add_mint_keysets(test_mint_url(), vec![stored, keyset_info(&v1_keyset)])
+            .await
+            .expect("add keysets");
+        storage.add_keys(keyset.clone()).await.expect("add keys");
+        storage.add_keys(v1_keyset.clone()).await.expect("add keys");
+
+        let cache = MintMetadataCache::new(test_mint_url());
+        let metadata = cache.load_cached(&storage).await.expect("load from db");
+
+        assert!(!metadata.keysets.contains_key(&keyset.id));
+        assert!(!metadata.keys.contains_key(&keyset.id));
+        assert!(metadata.keysets.contains_key(&v1_keyset.id));
+        assert!(metadata.keys.contains_key(&v1_keyset.id));
+    }
+
+    #[tokio::test]
+    async fn refresh_recovers_from_stored_keyset_without_keys() {
+        let storage = create_test_db().await;
+        let keyset = non_expiring_v2_keyset();
+
+        // A stored row with a unit the ID does not commit to, and no keys
+        let mut stored = keyset_info(&keyset);
+        stored.unit = CurrencyUnit::Msat;
+
+        storage
+            .add_mint(test_mint_url(), None)
+            .await
+            .expect("add mint");
+        storage
+            .add_mint_keysets(test_mint_url(), vec![stored])
+            .await
+            .expect("add keysets");
+
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+
+        let metadata = cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("refresh recovers");
+
+        assert_eq!(
+            metadata.keysets.get(&keyset.id).expect("keyset").unit,
+            keyset.unit
+        );
+        assert!(metadata.keys.contains_key(&keyset.id));
+    }
+
+    #[tokio::test]
+    async fn load_from_db_keeps_verified_keyset_over_stored_row_without_keys() {
+        let mut keyset = non_expiring_v2_keyset();
+        keyset.unit = CurrencyUnit::Auth;
+        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None);
+
+        // Verified auth keyset in memory, regular metadata not yet loaded
+        let cache = MintMetadataCache::new(test_mint_url());
+        let auth_client: Arc<dyn AuthMintConnector + Send + Sync> =
+            Arc::new(AuthKeysetsConnector {
+                keyset: keyset.clone(),
+            });
+        cache
+            .load_auth(&create_test_db().await, &auth_client)
+            .await
+            .expect("auth keyset loads");
+
+        // Another database holds the same ID with other metadata and no keys
+        let mut stored = keyset_info(&keyset);
+        stored.input_fee_ppk += 1;
+
+        let storage = create_test_db().await;
+        storage
+            .add_mint(test_mint_url(), None)
+            .await
+            .expect("add mint");
+        storage
+            .add_mint_keysets(test_mint_url(), vec![stored])
+            .await
+            .expect("add keysets");
+
+        let metadata = cache.load_cached(&storage).await.expect("load from db");
+
+        let cached = metadata.keysets.get(&keyset.id).expect("keyset");
+        assert_eq!(cached.input_fee_ppk, keyset.input_fee_ppk);
+        assert_eq!(metadata.active_keysets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_replaces_stored_keyset_not_matching_keys() {
+        let storage = create_test_db().await;
+        let keyset = non_expiring_v2_keyset();
+
+        // A stored row whose unit and expiry are not what the ID commits to
+        let mut stored = keyset_info(&keyset);
+        stored.unit = CurrencyUnit::Msat;
+        stored.final_expiry = Some(1);
+
+        storage
+            .add_mint(test_mint_url(), None)
+            .await
+            .expect("add mint");
+        storage
+            .add_mint_keysets(test_mint_url(), vec![stored])
+            .await
+            .expect("add keysets");
+
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+        cache
+            .load_from_mint(&storage, &client)
+            .await
+            .expect("refresh recovers");
+
+        // A cold start now finds the verified keyset in the database
+        let metadata = MintMetadataCache::new(test_mint_url())
+            .load_cached(&storage)
+            .await
+            .expect("load from db");
+
+        assert_eq!(
+            metadata.keysets.get(&keyset.id).map(|k| (**k).clone()),
+            Some(keyset_info(&keyset))
+        );
+        assert!(metadata.keys.contains_key(&keyset.id));
     }
 }
