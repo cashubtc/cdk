@@ -150,10 +150,13 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          # A release branch left behind by an earlier, partial run is reused.
+          # The synced sources are already in the working tree, so move HEAD
+          # onto that branch without checking it out: a checkout would refuse
+          # to overwrite the synced files.
+          git checkout -B "${RELEASE_BRANCH}"
           if git show-ref --verify --quiet "refs/remotes/origin/${RELEASE_BRANCH}"; then
-            git checkout -B "${RELEASE_BRANCH}" "origin/${RELEASE_BRANCH}"
-          else
-            git checkout -b "${RELEASE_BRANCH}"
+            git reset --soft "origin/${RELEASE_BRANCH}"
           fi
           git add -A
           git diff --cached --quiet && echo "No changes to commit" && exit 0
