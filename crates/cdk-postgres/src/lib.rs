@@ -1,32 +1,22 @@
 //! CDK Postgres
 
 use std::fmt;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use cdk_common::database::Error;
-use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, GenericTransactionHandler};
 use cdk_sql_common::mint::SQLMintAuthDatabase;
-use cdk_sql_common::pool::{DatabasePool, PoolBackend};
-use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::{SQLMintDatabase, SQLWalletDatabase};
-use db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck};
-use tokio::sync::{Mutex, Notify};
-use tokio::time::timeout;
-use tokio_postgres::{Client, Error as PgError, NoTls};
+use tokio_postgres::NoTls;
 
+mod backend;
 mod config;
+mod connection;
 mod db;
 mod tls;
 mod value;
 
-use self::config::ConfigError;
+pub use self::backend::PostgresBackend;
 pub use self::config::PgConfig;
-
-#[derive(Debug)]
-/// Postgres connection pool
-pub struct PgConnectionPool;
+pub use self::connection::{PostgresConnection, PostgresTransaction};
 
 #[derive(Clone)]
 /// SSL Mode
@@ -53,241 +43,28 @@ impl fmt::Debug for SslMode {
     }
 }
 
-impl DatabasePool for PgConnectionPool {
-    type Config = PgConfig;
-
-    type Connection = PostgresConnection;
-
-    type Error = PgError;
-
-    fn new_resource(
-        config: &Self::Config,
-        stale: Arc<AtomicBool>,
-        timeout: Duration,
-    ) -> Result<Self::Connection, cdk_sql_common::pool::Error<Self::Error>> {
-        Ok(PostgresConnection::new(config.to_owned(), timeout, stale))
-    }
-}
-
-/// A postgres connection
-#[derive(Debug)]
-pub struct PostgresConnection {
-    timeout: Duration,
-    error: Arc<Mutex<Option<cdk_common::database::Error>>>,
-    result: Arc<OnceLock<Client>>,
-    notify: Arc<Notify>,
-}
-
-impl PostgresConnection {
-    /// Creates a new instance
-    pub fn new(config: PgConfig, timeout: Duration, stale: Arc<AtomicBool>) -> Self {
-        let failed = Arc::new(Mutex::new(None));
-        let result = Arc::new(OnceLock::new());
-        let notify = Arc::new(Notify::new());
-        let error_clone = failed.clone();
-        let result_clone = result.clone();
-        let notify_clone = notify.clone();
-
-        async fn select_schema(
-            conn: &Client,
-            schema: &str,
-            legacy_schema: Option<&str>,
-        ) -> Result<(), Error> {
-            if let Some(legacy_schema) = legacy_schema {
-                // Never start against a new, empty schema while existing data
-                // remains under the name earlier releases used.
-                let exists: bool = conn
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
-                        &[&legacy_schema],
-                    )
-                    .await
-                    .map_err(|e| Error::Database(Box::new(e)))?
-                    .get(0);
-                if exists {
-                    return Err(ConfigError::LegacySchema.into());
-                }
-            }
-            let identifier = format!("\"{}\"", schema.replace('"', "\"\""));
-            conn.batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {identifier}; SET search_path TO {identifier}"
-            ))
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))
-        }
-
-        tokio::spawn(async move {
-            let (connection_config, tls) = match config.driver_config() {
-                Ok(config) => config,
-                Err(err) => {
-                    *error_clone.lock().await = Some(err);
-                    stale.store(true, std::sync::atomic::Ordering::Release);
-                    notify_clone.notify_waiters();
-                    return;
-                }
-            };
-            match tls {
-                SslMode::NoTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
-                        Ok((client, connection)) => (client, connection),
-                        Err(err) => {
-                            *error_clone.lock().await =
-                                Some(cdk_common::database::Error::Database(Box::new(err)));
-                            stale.store(true, std::sync::atomic::Ordering::Release);
-                            notify_clone.notify_waiters();
-                            return;
-                        }
-                    };
-
-                    let stale_for_spawn = stale.clone();
-                    tokio::spawn(async move {
-                        let _ = connection.await;
-                        stale_for_spawn.store(true, std::sync::atomic::Ordering::Release);
-                    });
-
-                    if let Some(schema) = config.schema.as_ref() {
-                        if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
-                        {
-                            *error_clone.lock().await = Some(err);
-                            stale.store(true, std::sync::atomic::Ordering::Release);
-                            notify_clone.notify_waiters();
-                            return;
-                        }
-                    }
-
-                    let _ = result_clone.set(client);
-                    notify_clone.notify_waiters();
-                }
-                SslMode::NativeTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
-                        Ok((client, connection)) => (client, connection),
-                        Err(err) => {
-                            *error_clone.lock().await =
-                                Some(cdk_common::database::Error::Database(Box::new(err)));
-                            stale.store(true, std::sync::atomic::Ordering::Release);
-                            notify_clone.notify_waiters();
-                            return;
-                        }
-                    };
-
-                    let stale_for_spawn = stale.clone();
-                    tokio::spawn(async move {
-                        let _ = connection.await;
-                        stale_for_spawn.store(true, std::sync::atomic::Ordering::Release);
-                    });
-
-                    if let Some(schema) = config.schema.as_ref() {
-                        if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
-                        {
-                            *error_clone.lock().await = Some(err);
-                            stale.store(true, std::sync::atomic::Ordering::Release);
-                            notify_clone.notify_waiters();
-                            return;
-                        }
-                    }
-
-                    let _ = result_clone.set(client);
-                    notify_clone.notify_waiters();
-                }
-            }
-        });
-
-        Self {
-            error: failed,
-            timeout,
-            result,
-            notify,
-        }
-    }
-
-    /// Gets the wrapped instance or the connection error. The connection is returned as reference,
-    /// and the actual error is returned once, next times a generic error would be returned
-    async fn inner(&self) -> Result<&Client, cdk_common::database::Error> {
-        if let Some(client) = self.result.get() {
-            return Ok(client);
-        }
-
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        if let Some(client) = self.result.get() {
-            return Ok(client);
-        }
-
-        if let Some(error) = self.error.lock().await.take() {
-            return Err(error);
-        }
-
-        if timeout(self.timeout, notified).await.is_err() {
-            return Err(cdk_common::database::Error::Internal("Timeout".to_owned()));
-        }
-
-        // Check result again
-        if let Some(client) = self.result.get() {
-            Ok(client)
-        } else if let Some(error) = self.error.lock().await.take() {
-            Err(error)
-        } else {
-            Err(cdk_common::database::Error::Internal(
-                "Failed connection".to_owned(),
-            ))
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl DatabaseConnector for PostgresConnection {
-    type Transaction = GenericTransactionHandler<Self>;
-}
-
-#[async_trait::async_trait]
-impl DatabaseExecutor for PostgresConnection {
-    fn name() -> &'static str {
-        "postgres"
-    }
-
-    async fn execute(&self, statement: Statement) -> Result<usize, Error> {
-        pg_execute(self.inner().await?, statement).await
-    }
-
-    async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
-        pg_fetch_one(self.inner().await?, statement).await
-    }
-
-    async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, Error> {
-        pg_fetch_all(self.inner().await?, statement).await
-    }
-
-    async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
-        pg_pluck(self.inner().await?, statement).await
-    }
-
-    async fn batch(&self, statement: Statement) -> Result<(), Error> {
-        pg_batch(self.inner().await?, statement).await
-    }
-}
-
 /// Mint DB implementation with PostgreSQL
-pub type MintPgDatabase = SQLMintDatabase<PoolBackend<PgConnectionPool>>;
+pub type MintPgDatabase = SQLMintDatabase<PostgresBackend>;
 
 /// Mint Auth database with Postgres
-pub type MintPgAuthDatabase = SQLMintAuthDatabase<PoolBackend<PgConnectionPool>>;
+pub type MintPgAuthDatabase = SQLMintAuthDatabase<PostgresBackend>;
 
 /// Wallet DB implementation with PostgreSQL
-pub type WalletPgDatabase = SQLWalletDatabase<PoolBackend<PgConnectionPool>>;
+pub type WalletPgDatabase = SQLWalletDatabase<PostgresBackend>;
 
 /// Convenience free functions (cannot add inherent impls for a foreign type).
 /// These mirror the Mint patterns and call through to the generic constructors.
 pub async fn new_wallet_pg_database(conn_str: &str) -> Result<WalletPgDatabase, Error> {
-    <SQLWalletDatabase<PoolBackend<PgConnectionPool>>>::new(conn_str).await
+    <SQLWalletDatabase<PostgresBackend>>::new(conn_str).await
 }
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use cdk_common::{mint_db_test, wallet_db_test, QuoteId};
+    use tokio_postgres::Client;
 
     use super::*;
 
@@ -307,42 +84,6 @@ mod test {
     }
 
     mint_db_test!(provide_mint_db);
-
-    #[tokio::test]
-    async fn inner_does_not_lose_wakeup_during_initialization() {
-        use std::future::Future;
-        use std::task::{Context, Poll, Waker};
-
-        let conn = PostgresConnection {
-            error: Arc::new(Mutex::new(None)),
-            timeout: Duration::from_secs(5),
-            result: Arc::new(OnceLock::new()),
-            notify: Arc::new(Notify::new()),
-        };
-
-        // Hold `error` so `inner()` registers its notification waiter and then
-        // suspends before awaiting `notified`, reproducing the race window
-        // where the background connect task calls `notify_waiters()`.
-        let guard = conn.error.lock().await;
-        let mut fut = Box::pin(conn.inner());
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-
-        conn.notify.notify_waiters();
-        drop(guard);
-
-        let result = tokio::time::timeout(Duration::from_millis(500), fut)
-            .await
-            .expect("inner() must not lose wakeup and hang until timeout");
-        assert!(
-            matches!(
-                result,
-                Err(cdk_common::database::Error::Internal(ref msg)) if msg == "Failed connection"
-            ),
-            "expected immediate wake-up without Timeout, got: {result:?}"
-        );
-    }
 
     #[tokio::test]
     async fn mint_pool_accepts_single_connection_configuration() {
@@ -729,24 +470,6 @@ mod test {
     }
 
     wallet_db_test!(provide_wallet_db);
-
-    #[tokio::test]
-    async fn failed_initial_connect_marks_connection_stale() {
-        let stale = Arc::new(AtomicBool::new(false));
-        let config = PgConfig::from("host=127.0.0.1 port=1 user=cdk dbname=cdk connect_timeout=1");
-        let conn = PostgresConnection::new(config, Duration::from_secs(5), stale.clone());
-
-        assert!(
-            conn.inner().await.is_err(),
-            "connect to refused port should fail"
-        );
-        tokio::task::yield_now().await;
-
-        assert!(
-            stale.load(std::sync::atomic::Ordering::SeqCst),
-            "failed initial connect should mark the pooled connection stale"
-        );
-    }
 
     #[test]
     fn pgconfig_debug_does_not_leak_password() {

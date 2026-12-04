@@ -4,7 +4,6 @@ use std::fmt;
 use std::time::Duration;
 
 use cdk_common::database::Error;
-use cdk_sql_common::pool::DatabaseConfig;
 
 mod connection_string;
 
@@ -39,16 +38,6 @@ impl fmt::Debug for PgConfig {
             .field("max_connections", &self.max_connections)
             .field("connection_timeout", &self.connection_timeout)
             .finish()
-    }
-}
-
-impl DatabaseConfig for PgConfig {
-    fn default_timeout(&self) -> Duration {
-        self.connection_timeout
-    }
-
-    fn max_size(&self) -> usize {
-        self.max_connections
     }
 }
 
@@ -155,6 +144,16 @@ impl PgConfig {
             .parse()
             .map_err(|_| ConfigError::ConnectionString)?;
         Ok((driver, policy))
+    }
+
+    /// Maximum number of pooled connections.
+    pub(crate) fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// Timeout for waiting on, creating, and recycling a pooled connection.
+    pub(crate) fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
     }
 
     /// Build the driver configuration and TLS connector used to connect.
