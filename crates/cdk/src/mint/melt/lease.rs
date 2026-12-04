@@ -71,21 +71,29 @@ pub(crate) struct MeltLease {
     db: DynMintDatabase,
     quote_id: QuoteId,
     owner: String,
-    heartbeat: JoinHandle<()>,
+    heartbeat: Option<JoinHandle<()>>,
     lost: CancellationToken,
     committed: Arc<Mutex<bool>>,
     deadline: Instant,
     released: bool,
-    cleanup: Option<crate::mint::tasks::Operations>,
+    cleanup: crate::mint::tasks::Operations,
+    /// Runtime the lease was created on. `Drop` may run on a thread that
+    /// has no runtime of its own, and the unlock still has to be spawned.
+    runtime: tokio::runtime::Handle,
 }
 
 impl MeltLease {
-    pub(crate) fn owned(db: DynMintDatabase, quote: &MeltQuote) -> Self {
+    pub(crate) fn owned(
+        db: DynMintDatabase,
+        quote: &MeltQuote,
+        cleanup: crate::mint::tasks::Operations,
+    ) -> Self {
         Self::with_timing(
             db,
             quote,
             Duration::from_secs(MELT_LEASE_SECONDS / 4),
             EXECUTION_TIMEOUT,
+            cleanup,
         )
     }
 
@@ -94,13 +102,15 @@ impl MeltLease {
         quote: &MeltQuote,
         interval: Duration,
         budget: Duration,
+        cleanup: crate::mint::tasks::Operations,
     ) -> Self {
         let quote_id = quote.id.clone();
         let owner = quote.melt_lock.clone();
         let lost = CancellationToken::new();
         let committed = Arc::new(Mutex::new(false));
         let deadline = Instant::now() + budget;
-        let heartbeat = tokio::spawn({
+        let runtime = tokio::runtime::Handle::current();
+        let heartbeat = runtime.spawn({
             let db = db.clone();
             let quote_id = quote_id.clone();
             let owner = owner.clone();
@@ -148,22 +158,27 @@ impl MeltLease {
             db,
             quote_id,
             owner,
-            heartbeat,
+            heartbeat: Some(heartbeat),
             lost,
             committed,
             deadline,
             released: false,
-            cleanup: None,
+            cleanup,
+            runtime,
         }
     }
 
-    pub(super) fn track_cleanup(&mut self, operations: crate::mint::tasks::Operations) {
-        self.cleanup = Some(operations);
+    #[cfg(test)]
+    fn is_heartbeat_finished(&self) -> bool {
+        self.heartbeat
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
     pub(crate) async fn claim(
         db: &DynMintDatabase,
         quote: &mut MeltQuote,
+        cleanup: &crate::mint::tasks::Operations,
     ) -> Result<Option<Self>, Error> {
         #[cfg(test)]
         if crate::test_helpers::mint::take_fail_for("MELT_LEASE_CLAIM") {
@@ -186,9 +201,17 @@ impl MeltLease {
             tx.rollback().await?;
             return Ok(None);
         };
+        // Arm cleanup before submitting the commit. Cancellation can race
+        // the database acknowledging a lease it has already persisted.
+        let lease = Self::owned(db.clone(), &current, cleanup.clone());
         tx.commit().await?;
+        #[cfg(test)]
+        if crate::test_helpers::mint::take_fail_for("MELT_LEASE_CLAIM_ACK") {
+            // Withhold the acknowledgement of a commit that has landed.
+            std::future::pending::<()>().await;
+        }
         *quote = current;
-        Ok(Some(Self::owned(db.clone(), quote)))
+        Ok(Some(lease))
     }
 
     pub(crate) async fn run<T>(
@@ -227,10 +250,13 @@ impl MeltLease {
 
     pub(crate) async fn release(&mut self) {
         if !self.released {
-            self.heartbeat.abort();
-            if !self.heartbeat.is_finished() {
-                let _ = (&mut self.heartbeat).await;
+            // The handle stays in the lease while it is joined, so that a
+            // caller cancelled here still hands the heartbeat to `Drop`.
+            if let Some(heartbeat) = self.heartbeat.as_mut() {
+                heartbeat.abort();
+                let _ = heartbeat.await;
             }
+            self.heartbeat = None;
             let result = async {
                 #[cfg(test)]
                 if crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE") {
@@ -262,20 +288,26 @@ async fn release_owner(db: &DynMintDatabase, quote_id: &QuoteId, owner: &str) ->
 
 impl Drop for MeltLease {
     fn drop(&mut self) {
-        self.heartbeat.abort();
+        let heartbeat = self.heartbeat.take();
+        if let Some(ref handle) = heartbeat {
+            handle.abort();
+        }
         if !self.released {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let db = self.db.clone();
-                let quote_id = self.quote_id.clone();
-                let owner = self.owner.clone();
-                let permit = self.cleanup.as_ref().map(|operations| operations.track());
-                runtime.spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = release_owner(&db, &quote_id, &owner).await {
-                        tracing::warn!("Could not release melt lease for {}: {}", quote_id, err);
-                    }
-                });
-            }
+            let db = self.db.clone();
+            let quote_id = self.quote_id.clone();
+            let owner = self.owner.clone();
+            let permit = self.cleanup.track();
+            // Spawned on the lease's own runtime: the dropping thread may
+            // not be inside one.
+            self.runtime.spawn(async move {
+                let _permit = permit;
+                if let Some(heartbeat) = heartbeat {
+                    let _ = heartbeat.await;
+                }
+                if let Err(err) = release_owner(&db, &quote_id, &owner).await {
+                    tracing::warn!("Could not release melt lease for {}: {}", quote_id, err);
+                }
+            });
         }
     }
 }

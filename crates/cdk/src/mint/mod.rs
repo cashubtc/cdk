@@ -487,7 +487,7 @@ impl Mint {
 
         // Recover from incomplete swap sagas
         // This cleans up incomplete swap operations using persisted saga state
-        if let Err(e) = self.recover_from_incomplete_sagas().await {
+        if let Err(e) = self.recover_swap_sagas().await {
             tracing::error!("Failed to recover incomplete swap sagas: {}", e);
             // Don't fail startup
         }
@@ -496,7 +496,7 @@ impl Mint {
         // This cleans up incomplete melt operations using persisted saga state
         // Now includes checking payment status with the payment backend to determine
         // whether to finalize (if paid) or compensate (if failed/unpaid)
-        if let Err(e) = self.recover_from_incomplete_melt_sagas().await {
+        if let Err(e) = self.recover_melt_sagas().await {
             tracing::error!("Failed to recover incomplete melt sagas: {}", e);
             // Don't fail startup
         }
@@ -848,6 +848,21 @@ impl Mint {
                     result = Err(Error::Internal);
                 }
             }
+        }
+
+        // Stopping the supervisor may abort an in-flight payment handler whose
+        // dropped melt lease spawns a tracked unlock task. Wait for any such
+        // cleanup before letting the caller close the database.
+        if tokio::time::timeout(STOP_GRACE, operations.wait_idle())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                "{} cleanup operation(s) did not finish within {:?}",
+                operations.active(),
+                STOP_GRACE
+            );
+            result = Err(Error::Internal);
         }
 
         // Stop all payment processors
@@ -1379,7 +1394,9 @@ impl Mint {
             return Ok(());
         };
 
-        let Some(mut lease) = melt::lease::MeltLease::claim(localstore, &mut quote).await? else {
+        let Some(mut lease) =
+            melt::lease::MeltLease::claim(localstore, &mut quote, &mint.operations).await?
+        else {
             return Ok(());
         };
         let result = lease

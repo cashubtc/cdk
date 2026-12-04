@@ -164,6 +164,20 @@ impl OperationPermit {
         self.closing.clone()
     }
 
+    /// Run `future` in the caller's task until it ends or a drain runs out
+    /// of time, in which case it is dropped and this resolves to
+    /// [`Error::ShuttingDown`].
+    pub(crate) async fn until_aborted<F, T>(&self, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        tokio::select! {
+            biased;
+            _ = self.abort.cancelled() => Err(Error::ShuttingDown),
+            result = future => result,
+        }
+    }
+
     /// Spawn `future` as an operation that holds this permit until it ends.
     ///
     /// The permit is released when the task completes, panics, or is aborted.

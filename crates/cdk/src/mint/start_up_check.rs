@@ -15,6 +15,7 @@ use cdk_common::{PublicKey, QuoteId, State};
 use super::{Error, Mint};
 use crate::mint::melt::lease::MeltLease;
 use crate::mint::swap::swap_saga::compensation::{CompensatingAction, RemoveSwapSetup};
+use crate::mint::tasks::OperationPermit;
 use crate::mint::{MeltQuote, MeltQuoteState};
 use crate::types::PaymentProcessorKey;
 
@@ -241,9 +242,34 @@ impl Mint {
         }
     }
 
+    /// Count a directly requested recovery pass as work a stop has to wait
+    /// for, or reject it when the mint is stopping or stopped.
+    ///
+    /// Counted first and checked second: either the drain sees this pass, or
+    /// the pass sees the stop and leaves the sagas to the next `start()`.
+    fn recovery_permit(&self) -> Result<OperationPermit, Error> {
+        let permit = self.operations.track();
+        match permit.closing().is_cancelled() {
+            true => Err(Error::ShuttingDown),
+            false => Ok(permit),
+        }
+    }
+
     /// Checks all persisted sagas for swap operations and compensates
     /// incomplete ones by removing both proofs and blinded messages.
+    ///
+    /// `start()` runs this recovery itself. A direct call is owned by the
+    /// mint like any other operation: a stop waits for it, and aborts it when
+    /// the drain runs out of time. It returns [`Error::ShuttingDown`] then,
+    /// and when the mint is already stopping or stopped.
     pub async fn recover_from_incomplete_sagas(&self) -> Result<(), Error> {
+        let permit = self.recovery_permit()?;
+        permit.until_aborted(self.recover_swap_sagas()).await
+    }
+
+    /// Swap saga recovery without a permit, for `start()`, which holds the
+    /// lifecycle lock and runs before admission reopens.
+    pub(super) async fn recover_swap_sagas(&self) -> Result<(), Error> {
         let incomplete_sagas = self
             .localstore
             .get_incomplete_sagas(OperationKind::Swap)
@@ -418,7 +444,22 @@ impl Mint {
     /// Recovery checks backend status to finalize a paid result, and to
     /// compensate an authoritative `Unpaid`/`Failed` result. `Pending` and
     /// `Unknown` cannot compensate a payment that may still be retried.
+    ///
+    /// # Shutdown
+    ///
+    /// `start()` runs this recovery itself. A direct call is owned by the
+    /// mint like any other operation: a stop waits for it, and aborts it when
+    /// the drain runs out of time, releasing the melt lease it holds. It
+    /// returns [`Error::ShuttingDown`] then, and when the mint is already
+    /// stopping or stopped.
     pub async fn recover_from_incomplete_melt_sagas(&self) -> Result<(), Error> {
+        let permit = self.recovery_permit()?;
+        permit.until_aborted(self.recover_melt_sagas()).await
+    }
+
+    /// Melt saga recovery without a permit, for `start()`, which holds the
+    /// lifecycle lock and runs before admission reopens.
+    pub(super) async fn recover_melt_sagas(&self) -> Result<(), Error> {
         let incomplete_sagas = self
             .localstore
             .get_incomplete_sagas(OperationKind::Melt)
@@ -587,18 +628,19 @@ impl Mint {
                 }
             };
 
-            let mut lease = match MeltLease::claim(&self.localstore, &mut quote).await {
-                Ok(Some(lease)) => lease,
-                Ok(None) => continue,
-                Err(err) => {
-                    tracing::warn!(
-                        "Could not claim melt lease for saga {}: {}. Skipping.",
-                        saga.operation_id,
-                        err
-                    );
-                    continue;
-                }
-            };
+            let mut lease =
+                match MeltLease::claim(&self.localstore, &mut quote, &self.operations).await {
+                    Ok(Some(lease)) => lease,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        tracing::warn!(
+                            "Could not claim melt lease for saga {}: {}. Skipping.",
+                            saga.operation_id,
+                            err
+                        );
+                        continue;
+                    }
+                };
 
             let result = lease.run(async {
             // Check saga state to determine if payment was attempted
@@ -919,23 +961,48 @@ impl Mint {
         &self,
         quote: &mut MeltQuote,
     ) -> Result<(), Error> {
+        // A status request runs in its caller's task, which `stop()` does not
+        // own. Count it before it can claim the lease, so that a stop waits
+        // for the lease to be released.
+        let permit = self.operations.track();
         let quote_lock = self.melt_quote_lock(&quote.id).await;
-        let _quote_guard = quote_lock.lock_owned().await;
 
-        // The caller may have loaded the quote before waiting for an active
-        // dispatch/finalization. Refresh it after acquiring the guard.
-        *quote = self
-            .localstore
-            .get_melt_quote(&quote.id)
-            .await?
-            .ok_or(Error::UnknownQuote)?;
+        // Counted first and checked second: either the drain sees this
+        // request, or the request sees the stop and leaves the quote alone.
+        // The holder of the lock may itself only end late in the stop, so a
+        // request still waiting for it leaves the drain here.
+        let closing = permit.closing();
+        let _quote_guard = tokio::select! {
+            biased;
+            _ = closing.cancelled() => return Ok(()),
+            guard = quote_lock.lock_owned() => guard,
+        };
 
-        let Some(mut lease) = MeltLease::claim(&self.localstore, quote).await? else {
+        // A drain that runs out of time ends the request wherever it is. The
+        // refresh and the claim are covered too: a claim cut short has
+        // already armed its cleanup, so the lease is unlocked either way.
+        let claimed = permit
+            .until_aborted(async {
+                // The caller may have loaded the quote before waiting for an
+                // active dispatch/finalization. Refresh it after acquiring
+                // the guard.
+                *quote = self
+                    .localstore
+                    .get_melt_quote(&quote.id)
+                    .await?
+                    .ok_or(Error::UnknownQuote)?;
+
+                MeltLease::claim(&self.localstore, quote, &self.operations).await
+            })
+            .await?;
+        let Some(mut lease) = claimed else {
             return Ok(());
         };
 
-        let result = lease
-            .run(async {
+        // The work ends on the abort like a cancelled request would, but the
+        // lease is still released before returning.
+        let result = permit
+            .until_aborted(lease.run(async {
                 let saga = match self.localstore.get_melt_saga_by_quote_id(&quote.id).await? {
                     Some(saga) => saga,
                     None => {
@@ -1052,7 +1119,7 @@ impl Mint {
                 .await?;
 
                 Ok(())
-            })
+            }))
             .await;
         lease.release().await;
         result
