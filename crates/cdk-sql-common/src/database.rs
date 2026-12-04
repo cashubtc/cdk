@@ -100,6 +100,136 @@ pub trait SqlBackend: Clone + Debug + Send + Sync + 'static {
     }
 }
 
+/// Bounded SQL backend identifier for cleanup logs and metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbBackend {
+    /// PostgreSQL backend.
+    Postgres,
+    /// SQLite backend.
+    Sqlite,
+}
+
+impl DbBackend {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+
+    #[cfg(feature = "prometheus")]
+    fn prometheus_label(self) -> cdk_prometheus::DbBackend {
+        match self {
+            Self::Postgres => cdk_prometheus::DbBackend::Postgres,
+            Self::Sqlite => cdk_prometheus::DbBackend::Sqlite,
+        }
+    }
+}
+
+/// Result of cleaning up a connection that a transaction or statement left dirty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CleanupOutcome {
+    /// Rollback was acknowledged and the connection returned to the pool.
+    RolledBack,
+    /// The connection was removed from the pool instead of returned.
+    Discarded(DiscardReason),
+}
+
+/// Bounded reasons for removing a dirty connection from the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscardReason {
+    /// The cleanup deadline elapsed.
+    Timeout,
+    /// The database rejected rollback or its connection was lost.
+    RollbackError,
+    /// No runtime was available to schedule cleanup.
+    RuntimeUnavailable,
+    /// The runtime cancelled the cleanup task before completion.
+    TaskCancelled,
+}
+
+impl DiscardReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::RollbackError => "rollback_error",
+            Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::TaskCancelled => "task_cancelled",
+        }
+    }
+
+    #[cfg(feature = "prometheus")]
+    fn prometheus_label(self) -> cdk_prometheus::DbDiscardReason {
+        match self {
+            Self::Timeout => cdk_prometheus::DbDiscardReason::Timeout,
+            Self::RollbackError => cdk_prometheus::DbDiscardReason::RollbackError,
+            Self::RuntimeUnavailable => cdk_prometheus::DbDiscardReason::RuntimeUnavailable,
+            Self::TaskCancelled => cdk_prometheus::DbDiscardReason::TaskCancelled,
+        }
+    }
+}
+
+impl CleanupOutcome {
+    /// Record the outcome exactly once, when the connection is returned or detached.
+    pub fn record(self, backend: DbBackend) {
+        match self {
+            Self::RolledBack => {
+                #[cfg(feature = "prometheus")]
+                cdk_prometheus::METRICS
+                    .record_db_connection_rolled_back(backend.prometheus_label());
+            }
+            Self::Discarded(reason) => {
+                tracing::warn!(
+                    backend = backend.label(),
+                    reason = reason.label(),
+                    "Discarding connection after unsuccessful cleanup"
+                );
+                #[cfg(feature = "prometheus")]
+                cdk_prometheus::METRICS.record_db_connection_discarded(
+                    backend.prometheus_label(),
+                    reason.prometheus_label(),
+                );
+            }
+        }
+    }
+}
+
+/// Metrics for the lifetime of a successful connection checkout.
+///
+/// Move this guard with the connection into asynchronous cleanup so cleanup is
+/// included in the checkout duration. It does not manage pooled resources.
+#[derive(Debug)]
+pub struct ConnectionMetrics {
+    #[cfg(feature = "prometheus")]
+    started: std::time::Instant,
+}
+
+impl ConnectionMetrics {
+    /// Record a successful checkout.
+    pub fn acquired() -> Self {
+        #[cfg(feature = "prometheus")]
+        {
+            cdk_prometheus::METRICS.increment_db_connections_active();
+            Self {
+                started: std::time::Instant::now(),
+            }
+        }
+        #[cfg(not(feature = "prometheus"))]
+        Self {}
+    }
+}
+
+impl Drop for ConnectionMetrics {
+    fn drop(&mut self) {
+        #[cfg(feature = "prometheus")]
+        {
+            cdk_prometheus::METRICS.decrement_db_connections_active();
+            cdk_prometheus::METRICS
+                .record_db_operation(self.started.elapsed().as_secs_f64(), "drop");
+        }
+    }
+}
+
 /// Database transaction trait
 #[async_trait::async_trait]
 pub trait DatabaseTransaction<DB>
