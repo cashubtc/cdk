@@ -1309,8 +1309,7 @@ async fn configure_payment_backends(
                     mint_melt_limits,
                     Arc::new(fake),
                 )
-                .await?
-                .with_demo(true);
+                .await?;
 
                 configure_fake_wallet_keyset_rotations = true;
             }
@@ -1482,8 +1481,6 @@ async fn configure_onchain_backend_with_wallet_info(
             OnchainBackend::None => {}
             #[cfg(feature = "fakewallet")]
             OnchainBackend::FakeWallet => {
-                mint_builder = mint_builder.with_demo(true);
-
                 let has_payment_backend = settings
                     .payment_backend
                     .iter()
@@ -3125,7 +3122,7 @@ engine = "sqlite"
             method: cdk::nuts::PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
             unit: CurrencyUnit::Sat,
             method_name: None,
-            network: Some("bitcoin".to_owned()),
+            network: Some(cdk::nuts::nut04::Network::Bitcoin),
             min_amount: None,
             max_amount: None,
             options: None,
@@ -3138,7 +3135,10 @@ engine = "sqlite"
             .await
             .expect("set stored mint info");
 
-        for (demo, network) in [(Some(true), Some("regtest".to_owned())), (None, None)] {
+        for (demo, network) in [
+            (Some(true), Some(cdk::nuts::nut04::Network::Regtest)),
+            (None, None),
+        ] {
             let mut configured = MintBuilder::new(database.clone()).current_mint_info();
             configured.demo = demo;
             configured
@@ -3157,6 +3157,31 @@ engine = "sqlite"
             assert_eq!(info.nuts.nut04.methods[0].network, network);
             assert_eq!(info.name.as_deref(), Some("rpc-managed"));
         }
+
+        // A builder seeded from the database must not hand stored values back.
+        let mut stored_info = mint.mint_info().await.expect("mint info");
+        stored_info.demo = Some(true);
+        stored_info.nuts.nut04.methods[0].network = Some(cdk::nuts::nut04::Network::Regtest);
+        mint.set_mint_info(stored_info)
+            .await
+            .expect("set stored mint info");
+        let mut seeded = MintBuilder::new(database.clone());
+        seeded
+            .init_from_db_if_present()
+            .await
+            .expect("seed builder from database");
+        reconcile_canonical_configuration(
+            &mint,
+            seeded.current_mint_info(),
+            QuoteTTL::new(1, 2),
+            true,
+        )
+        .await
+        .expect("preserve RPC-managed canonical values");
+        let info = mint.mint_info().await.expect("mint info");
+        assert_eq!(info.demo, None);
+        assert_eq!(info.nuts.nut04.methods[0].network, None);
+        assert_eq!(info.name.as_deref(), Some("rpc-managed"));
     }
 
     #[cfg(feature = "sqlite")]

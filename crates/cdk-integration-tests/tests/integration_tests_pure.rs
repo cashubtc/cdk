@@ -2771,6 +2771,7 @@ impl MintPayment for CustomPaymentProcessor {
         Ok(cdk_common::payment::SettingsResponse {
             unit: CurrencyUnit::Sat.to_string(),
             network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: None,

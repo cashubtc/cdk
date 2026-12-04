@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::nut00::{BlindSignature, BlindedMessage, CurrencyUnit, PaymentMethod, Proofs};
+use super::nut04::Network;
 use super::ProofsMethods;
 use crate::nut00::KnownMethod;
 #[cfg(feature = "mint")]
@@ -233,10 +234,10 @@ pub struct MeltMethodSettings {
     /// If null or omitted on the wire, wallets should derive it from `method`
     /// by replacing `_` and `-` with spaces and title-casing each word.
     pub method_name: Option<String>,
-    /// Network that payments for this method-unit pair settle on (e.g. `bitcoin`, `signet`).
+    /// Network that payments for this method-unit pair settle on.
     ///
-    /// The value is open-ended. If null or omitted, the network is unspecified.
-    pub network: Option<String>,
+    /// If null or omitted, the network is unspecified.
+    pub network: Option<Network>,
     /// Min Amount
     pub min_amount: Option<Amount>,
     /// Max Amount
@@ -337,7 +338,7 @@ impl<'de> Visitor<'de> for MeltMethodSettingsVisitor {
         let mut method: Option<PaymentMethod> = None;
         let mut unit: Option<CurrencyUnit> = None;
         let mut method_name: Option<String> = None;
-        let mut network: Option<String> = None;
+        let mut network: Option<Network> = None;
         let mut min_amount: Option<Amount> = None;
         let mut max_amount: Option<Amount> = None;
         let mut amountless: Option<bool> = None;
@@ -1054,7 +1055,7 @@ mod tests {
         let json_str = r#"{"method": "bolt11", "unit": "sat", "network": "signet"}"#;
 
         let settings: MeltMethodSettings = from_str(json_str).unwrap();
-        assert_eq!(settings.network.as_deref(), Some("signet"));
+        assert_eq!(settings.network, Some(Network::Signet));
 
         let parsed: serde_json::Value = from_str(&to_string(&settings).unwrap()).unwrap();
         assert_eq!(parsed["network"], json!("signet"));

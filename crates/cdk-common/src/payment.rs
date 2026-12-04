@@ -17,6 +17,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::mint::{MeltPaymentRequest, MeltQuote};
+use crate::nuts::nut04::Network;
 use crate::nuts::nut30::MeltQuoteOnchainFeeOption;
 use crate::nuts::{CurrencyUnit, MeltQuoteState, PublicKey};
 use crate::{Amount, QuoteId};
@@ -706,10 +707,12 @@ pub struct OnchainSettings {
 pub struct SettingsResponse {
     /// Base unit of backend
     pub unit: String,
-    /// Network the backend settles on, as named in NUT-04 (e.g. `bitcoin`, `regtest`).
-    /// `None` if the backend does not know it.
+    /// Network the backend settles on, `None` if it does not know it
     #[serde(default)]
-    pub network: Option<String>,
+    pub network: Option<Network>,
+    /// `true` if the backend simulates payments instead of moving real funds
+    #[serde(default)]
+    pub simulated: bool,
     /// BOLT11 settings (None if not supported)
     pub bolt11: Option<Bolt11Settings>,
     /// BOLT12 settings (None if not supported)

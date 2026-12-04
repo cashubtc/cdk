@@ -1181,6 +1181,7 @@ mod batch_mint_tests {
             Ok(SettingsResponse {
                 unit: self.unit.to_string(),
                 network: None,
+                simulated: false,
                 bolt11: None,
                 bolt12: None,
                 onchain: Some(OnchainSettings {

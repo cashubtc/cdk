@@ -499,6 +499,7 @@ impl MintPayment for FakeWallet {
         Ok(SettingsResponse {
             unit: self.unit.to_string(),
             network: None,
+            simulated: true,
             bolt11: Some(payment::Bolt11Settings {
                 mpp: true,
                 amountless: false,

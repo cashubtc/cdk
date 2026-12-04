@@ -18,6 +18,7 @@ use cdk_common::bitcoin::secp256k1::PublicKey;
 use cdk_common::common::FeeReserve;
 use cdk_common::database::DynKVStore;
 use cdk_common::lightning_invoice::Currency;
+use cdk_common::nuts::nut04::Network;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
     self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
@@ -193,7 +194,8 @@ impl Lnd {
                 network: info
                     .chains
                     .first()
-                    .map(|chain| nut04_network_name(&chain.network)),
+                    .map(|chain| nut04_network(&chain.network)),
+                simulated: false,
                 bolt11: Some(payment::Bolt11Settings {
                     mpp: true,
                     amountless: true,
@@ -292,11 +294,11 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
     Ok((node_pubkey, invoice_currency))
 }
 
-/// NUT-04 name for a network as LND reports it
-fn nut04_network_name(lnd_network: &str) -> String {
+/// NUT-04 network for a network as LND reports it
+fn nut04_network(lnd_network: &str) -> Network {
     match lnd_network {
-        "mainnet" => "bitcoin".to_owned(),
-        other => other.to_owned(),
+        "mainnet" => Network::Bitcoin,
+        other => Network::from(other),
     }
 }
 
@@ -1431,9 +1433,10 @@ mod tests {
 
     #[test]
     fn lnd_networks_use_nut04_names() {
-        assert_eq!(nut04_network_name("mainnet"), "bitcoin");
+        assert_eq!(nut04_network("mainnet"), Network::Bitcoin);
         for network in ["testnet", "testnet4", "regtest", "simnet", "signet"] {
-            assert_eq!(nut04_network_name(network), network);
+            assert_eq!(nut04_network(network).to_string(), network);
+            assert!(nut04_network(network).is_test_network());
         }
     }
 
