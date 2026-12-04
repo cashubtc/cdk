@@ -63,16 +63,15 @@ pub(super) fn configure(config: &mut Config, policy: TlsPolicy) -> Result<SslMod
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
 
+    use cdk_sql_common::database::SqlBackend;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     use super::*;
-    use crate::{PgConfig, PostgresConnection};
+    use crate::{PgConfig, PostgresBackend};
 
     fn configure(input: &str, explicit: Option<&str>) -> Result<(Config, SslMode), Error> {
         PgConfig::new(input, explicit, None, None).driver_config()
@@ -194,14 +193,13 @@ mod tests {
                     format!("postgres://cdk@127.0.0.1:{port}/db?sslmode={mode}").as_str(),
                 ),
             };
-            let stale = Arc::new(AtomicBool::new(false));
-            let connection = PostgresConnection::new(config, Duration::from_secs(3), stale.clone());
-            assert!(connection.inner().await.is_err(), "{source}: {mode}");
+            let backend = PostgresBackend::new(config).expect("valid configuration");
+            assert!(backend.acquire().await.is_err(), "{source}: {mode}");
             timeout(Duration::from_secs(3), server)
                 .await
                 .expect("server completed")
                 .expect("server task");
-            assert!(stale.load(Ordering::Acquire));
+            assert_eq!(backend.pool().status().size, 0, "{source}: {mode}");
         }
     }
 
@@ -215,11 +213,8 @@ mod tests {
             None,
             None,
         );
-        let stale = Arc::new(AtomicBool::new(false));
-        let connection = PostgresConnection::new(config, Duration::from_secs(3), stale.clone());
-        let error = connection.inner().await.expect_err("invalid TLS mode");
+        let error = PostgresBackend::new(config).expect_err("invalid TLS mode");
         assert!(error.to_string().contains("Invalid PostgreSQL TLS mode"));
-        assert!(stale.load(Ordering::Acquire));
         assert!(timeout(Duration::from_millis(50), listener.accept())
             .await
             .is_err());
