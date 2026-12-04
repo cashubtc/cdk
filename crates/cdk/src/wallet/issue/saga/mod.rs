@@ -36,13 +36,14 @@ use std::collections::HashMap;
 
 use cdk_common::nut00::KnownMethod;
 use cdk_common::wallet::{
-    IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction, TransactionDirection,
-    TransactionStatus, WalletSaga, WalletSagaState,
+    IssueRecoverySecret, IssueRefusalState, IssueSagaState, MintOperationData, OperationData,
+    ProofInfo, Transaction, TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
 };
 use cdk_common::{PaymentMethod, SecretKey};
 use tracing::instrument;
 
 use self::compensation::{MintCompensation, ReleaseMintQuote};
+use self::resume::RefusedIssue;
 use self::state::{Finalized, Initial, Prepared, PreparedMintRequest};
 use crate::amount::SplitTarget;
 use crate::dhke::{construct_proofs, hash_to_curve};
@@ -80,14 +81,22 @@ fn should_retry_with_legacy_quote_signature(error: &Error) -> bool {
 #[cfg(feature = "npubcash")]
 async fn post_unsigned_mint_fallback(
     wallet: &Wallet,
+    operation_id: &uuid::Uuid,
     payment_method: &PaymentMethod,
     quote_info: &MintQuote,
     request: &crate::nuts::MintRequest<String>,
-) -> Option<crate::nuts::MintResponse> {
+) -> Option<Result<crate::nuts::MintResponse, Error>> {
     match wallet.npubcash_quote_key(&quote_info.id).await {
         Ok(Some(_)) => (),
         _ => return None,
     }
+
+    // Record the unsigned retry shape before sending so crash recovery replays
+    // the exact unsigned payload first and hits a warm NUT-19 cache instead of
+    // re-sending a rejected signed payload.
+    wallet
+        .persist_legacy_request_signatures(operation_id, vec![None])
+        .await;
 
     let mut unsigned_request = request.clone();
     unsigned_request.signature = None;
@@ -102,7 +111,7 @@ async fn post_unsigned_mint_fallback(
                 "Mint request succeeded unsigned after signature rejection; npub.cash quote {} is not locked",
                 quote_info.id
             );
-            Some(response)
+            Some(Ok(response))
         }
         Err(error) => {
             tracing::debug!(
@@ -110,13 +119,51 @@ async fn post_unsigned_mint_fallback(
                 quote_info.id,
                 error
             );
-            None
+            Some(Err(error))
         }
     }
 }
 
+pub(super) fn recovery_secrets_from_premints(
+    premint_secrets: &PreMintSecrets,
+) -> Vec<IssueRecoverySecret> {
+    premint_secrets
+        .secrets
+        .iter()
+        .map(|premint| IssueRecoverySecret {
+            blinded_message: premint.blinded_message.clone(),
+            secret: premint.secret.clone(),
+            r: premint.r.clone(),
+            amount: premint.amount,
+        })
+        .collect()
+}
+
+/// Classifies a mint rejection that leaves open whether the mint issued outputs.
+///
+/// A request that reaches the mint twice is answered the second time because
+/// its blinded messages are already signed, because the quote is already
+/// issued, or (for a multi-payment quote whose mintable amount moved on)
+/// because the transaction is unbalanced.
+pub(super) fn issue_refusal_state(error: &Error) -> Option<IssueRefusalState> {
+    match error {
+        Error::BlindedMessageAlreadySigned => Some(IssueRefusalState::OutputsAlreadySigned),
+        Error::IssuedQuote | Error::TransactionUnbalanced(_, _, _) => {
+            Some(IssueRefusalState::Refused)
+        }
+        _ => None,
+    }
+}
+
+/// A signature rejection only describes the initial attempt. A later request
+/// may have issued funds even if its response was lost.
+fn retry_requires_recovery(error: &Error) -> bool {
+    issue_refusal_state(error).is_some() || !error.is_definitive_failure()
+}
+
 async fn post_mint_request_with_legacy_fallback(
     wallet: &Wallet,
+    operation_id: &uuid::Uuid,
     payment_method: &PaymentMethod,
     mint_request: &PreparedMintRequest,
 ) -> Result<crate::nuts::MintResponse, Error> {
@@ -132,47 +179,76 @@ async fn post_mint_request_with_legacy_fallback(
         {
             Ok(response) => Ok(response),
             Err(error) if should_retry_with_legacy_quote_signature(&error) => {
-                let secret_key = match wallet.mint_quote_signing_key(quote_info).await {
-                    Ok(Some(secret_key)) => secret_key,
-                    Ok(None) => return Err(error),
-                    Err(fallback_error) => {
+                let mut retry_request = request.clone();
+                if let Some(stored_sig) = wallet
+                    .stored_legacy_request_signatures(operation_id)
+                    .await
+                    .and_then(|sigs| sigs.into_iter().next())
+                    .flatten()
+                {
+                    retry_request.signature = Some(stored_sig);
+                } else {
+                    let secret_key = match wallet.mint_quote_signing_key(quote_info).await {
+                        Ok(Some(secret_key)) => secret_key,
+                        Ok(None) => return Err(error),
+                        Err(fallback_error) => {
+                            tracing::warn!(
+                                original_error = %error,
+                                fallback_error = %fallback_error,
+                                "Could not prepare legacy mint quote signature retry; returning original mint error"
+                            );
+                            return Err(error);
+                        }
+                    };
+
+                    if let Err(fallback_error) = retry_request.sign_legacy(secret_key) {
                         tracing::warn!(
                             original_error = %error,
                             fallback_error = %fallback_error,
-                            "Could not prepare legacy mint quote signature retry; returning original mint error"
+                            "Could not sign legacy mint quote retry; returning original mint error"
                         );
                         return Err(error);
                     }
-                };
+
+                    wallet
+                        .persist_legacy_request_signatures(
+                            operation_id,
+                            vec![retry_request.signature.clone()],
+                        )
+                        .await;
+                }
 
                 tracing::info!(
                     "Mint request rejected with new NUT-20 signature format; retrying legacy format"
                 );
 
-                let mut retry_request = request.clone();
-                if let Err(fallback_error) = retry_request.sign_legacy(secret_key) {
-                    tracing::warn!(
-                        original_error = %error,
-                        fallback_error = %fallback_error,
-                        "Could not sign legacy mint quote retry; returning original mint error"
-                    );
-                    return Err(error);
-                }
-
                 match wallet.client.post_mint(payment_method, retry_request).await {
                     Ok(response) => Ok(response),
+                    Err(fallback_error) if retry_requires_recovery(&fallback_error) => {
+                        Err(fallback_error)
+                    }
                     Err(fallback_error) => {
                         tracing::warn!(
                             original_error = %error,
                             fallback_error = %fallback_error,
-                            "Legacy mint quote signature retry failed; returning original mint error"
+                            "Legacy mint quote signature retry rejected"
                         );
                         #[cfg(feature = "npubcash")]
-                        if let Some(response) =
-                            post_unsigned_mint_fallback(wallet, payment_method, quote_info, request)
-                                .await
+                        if let Some(response) = post_unsigned_mint_fallback(
+                            wallet,
+                            operation_id,
+                            payment_method,
+                            quote_info,
+                            request,
+                        )
+                        .await
                         {
-                            return Ok(response);
+                            return response.map_err(|retry| {
+                                match retry_requires_recovery(&retry) {
+                                    true => retry,
+                                    false => error,
+                                }
+                            });
                         }
                         Err(error)
                     }
@@ -192,23 +268,31 @@ async fn post_mint_request_with_legacy_fallback(
             {
                 Ok(response) => Ok(response),
                 Err(error) if should_retry_with_legacy_quote_signature(&error) => {
-                    let legacy_signatures = match legacy_batch_signatures(
-                        wallet,
-                        request,
-                        quote_infos,
-                    )
-                    .await
+                    let legacy_signatures = if let Some(stored) = wallet
+                        .stored_legacy_request_signatures(operation_id)
+                        .await
+                        .filter(|sigs| sigs.len() == quote_infos.len())
                     {
-                        Ok(Some(legacy_signatures)) => legacy_signatures,
-                        Ok(None) => return Err(error),
-                        Err(fallback_error) => {
-                            tracing::warn!(
-                                original_error = %error,
-                                fallback_error = %fallback_error,
-                                "Could not prepare legacy batch mint quote signature retry; returning original mint error"
-                            );
-                            return Err(error);
-                        }
+                        stored
+                    } else {
+                        let computed = match legacy_batch_signatures(wallet, request, quote_infos)
+                            .await
+                        {
+                            Ok(Some(legacy_signatures)) => legacy_signatures,
+                            Ok(None) => return Err(error),
+                            Err(fallback_error) => {
+                                tracing::warn!(
+                                    original_error = %error,
+                                    fallback_error = %fallback_error,
+                                    "Could not prepare legacy batch mint quote signature retry; returning original mint error"
+                                );
+                                return Err(error);
+                            }
+                        };
+                        wallet
+                            .persist_legacy_request_signatures(operation_id, computed.clone())
+                            .await;
+                        computed
                     };
 
                     tracing::info!(
@@ -223,6 +307,9 @@ async fn post_mint_request_with_legacy_fallback(
                         .post_batch_mint(payment_method, retry_request)
                         .await
                         .map_err(|fallback_error| {
+                            if retry_requires_recovery(&fallback_error) {
+                                return fallback_error;
+                            }
                             tracing::warn!(
                                 original_error = %error,
                                 fallback_error = %fallback_error,
@@ -406,17 +493,22 @@ impl<'a> MintSaga<'a, Initial> {
             s => s,
         };
 
-        let premint_secrets = match &spending_conditions {
-            Some(spending_conditions) => PreMintSecrets::with_conditions(
-                active_keyset_id,
-                amount,
-                &split_target,
-                spending_conditions,
-                fee_and_amounts,
-            )?,
+        let (premint_secrets, counter_range, recovery_secrets) = match &spending_conditions {
+            Some(spending_conditions) => {
+                let secrets = PreMintSecrets::with_conditions(
+                    active_keyset_id,
+                    amount,
+                    &split_target,
+                    spending_conditions,
+                    fee_and_amounts,
+                )?;
+                let stored = recovery_secrets_from_premints(&secrets);
+                (secrets, None, Some(stored))
+            }
             None => {
                 let amount_split = amount.split_targeted(&split_target, fee_and_amounts)?;
-                let num_secrets = amount_split.len() as u32;
+                let num_secrets =
+                    u32::try_from(amount_split.len()).map_err(|_| Error::AmountOverflow)?;
 
                 tracing::debug!(
                     "Incrementing keyset {} counter by {}",
@@ -432,14 +524,15 @@ impl<'a> MintSaga<'a, Initial> {
 
                 let count = new_counter - num_secrets;
 
-                PreMintSecrets::from_seed(
+                let secrets = PreMintSecrets::from_seed(
                     active_keyset_id,
                     count,
                     &self.wallet.seed,
                     amount,
                     &split_target,
                     fee_and_amounts,
-                )?
+                )?;
+                (secrets, Some((count, new_counter)), None)
             }
         };
 
@@ -469,13 +562,19 @@ impl<'a> MintSaga<'a, Initial> {
 
         let operation_id = self.state_data.operation_id;
 
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+        let mut operation_data = MintOperationData::new_single(
+            quote_id.to_string(),
+            amount,
+            counter_range.map(|(start, _)| start),
+            counter_range.map(|(_, end)| end),
+            Some(request.outputs.clone()),
+        );
+        operation_data.recovery_secrets = recovery_secrets;
+        operation_data.request_signatures = request
+            .signature
+            .as_ref()
+            .map(|sig| vec![Some(sig.clone())]);
+        operation_data.quote_amount_issued_before = Some(vec![quote_info.amount_issued]);
 
         // Persist saga state for crash recovery
         let saga = WalletSaga::new(
@@ -484,13 +583,7 @@ impl<'a> MintSaga<'a, Initial> {
             amount,
             self.wallet.mint_url.clone(),
             self.wallet.unit.clone(),
-            OperationData::Mint(MintOperationData::new_single(
-                quote_id.to_string(),
-                amount,
-                Some(counter_start),
-                Some(counter_end),
-                Some(request.outputs.clone()),
-            )),
+            OperationData::Mint(operation_data),
         );
 
         self.wallet.localstore.add_saga(saga.clone()).await?;
@@ -768,6 +861,7 @@ impl<'a> MintSaga<'a, Initial> {
         // transaction history and crash recovery attribute proofs correctly.
         let mut premint_secrets = PreMintSecrets::new(active_keyset_id);
         let mut output_counts = Vec::with_capacity(quote_amounts.len());
+        let mut planned_splits = Vec::with_capacity(quote_amounts.len());
         for quote_amount in &quote_amounts {
             let split_target = match &amount_split_target {
                 SplitTarget::None => {
@@ -777,41 +871,68 @@ impl<'a> MintSaga<'a, Initial> {
                 }
                 split_target => split_target.clone(),
             };
+            planned_splits.push((*quote_amount, split_target));
+        }
 
-            let quote_secrets = match &spending_conditions {
-                Some(sc) => PreMintSecrets::with_conditions(
-                    active_keyset_id,
-                    *quote_amount,
-                    &split_target,
-                    sc,
-                    &fee_and_amounts,
-                )?,
-                None => {
+        let (counter_range, recovery_secrets) = match &spending_conditions {
+            Some(sc) => {
+                for (quote_amount, split_target) in &planned_splits {
+                    let quote_secrets = PreMintSecrets::with_conditions(
+                        active_keyset_id,
+                        *quote_amount,
+                        split_target,
+                        sc,
+                        &fee_and_amounts,
+                    )?;
+                    output_counts.push(quote_secrets.len());
+                    premint_secrets.secrets.extend(quote_secrets.secrets);
+                }
+                let stored = recovery_secrets_from_premints(&premint_secrets);
+                (None, Some(stored))
+            }
+            None => {
+                // Allocate the entire batch's counter range in one atomic increment
+                // so concurrent prepares on the same keyset cannot interleave indices.
+                let mut total_secrets: u32 = 0;
+                let mut per_quote_counts = Vec::with_capacity(planned_splits.len());
+                for (quote_amount, split_target) in &planned_splits {
                     let amount_split =
-                        quote_amount.split_targeted(&split_target, &fee_and_amounts)?;
+                        quote_amount.split_targeted(split_target, &fee_and_amounts)?;
                     let num_secrets =
                         u32::try_from(amount_split.len()).map_err(|_| Error::AmountOverflow)?;
-                    let new_counter = self
-                        .wallet
-                        .localstore
-                        .increment_keyset_counter(&active_keyset_id, num_secrets)
-                        .await?;
-                    let count = new_counter - num_secrets;
+                    total_secrets = total_secrets
+                        .checked_add(num_secrets)
+                        .ok_or(Error::AmountOverflow)?;
+                    per_quote_counts.push(num_secrets);
+                }
 
-                    PreMintSecrets::from_seed(
+                let new_counter = self
+                    .wallet
+                    .localstore
+                    .increment_keyset_counter(&active_keyset_id, total_secrets)
+                    .await?;
+                let counter_start = new_counter - total_secrets;
+                let mut cursor = counter_start;
+
+                for ((quote_amount, split_target), num_secrets) in
+                    planned_splits.iter().zip(per_quote_counts)
+                {
+                    let quote_secrets = PreMintSecrets::from_seed(
                         active_keyset_id,
-                        count,
+                        cursor,
                         &self.wallet.seed,
                         *quote_amount,
-                        &split_target,
+                        split_target,
                         &fee_and_amounts,
-                    )?
+                    )?;
+                    cursor += num_secrets;
+                    output_counts.push(quote_secrets.len());
+                    premint_secrets.secrets.extend(quote_secrets.secrets);
                 }
-            };
 
-            output_counts.push(quote_secrets.len());
-            premint_secrets.secrets.extend(quote_secrets.secrets);
-        }
+                (Some((counter_start, new_counter)), None)
+            }
+        };
 
         let outputs = premint_secrets.blinded_messages();
 
@@ -862,13 +983,23 @@ impl<'a> MintSaga<'a, Initial> {
         let signatures_to_send = if has_locked { Some(signatures) } else { None };
         batch_request.signatures = signatures_to_send;
 
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+        let mut operation_data = MintOperationData::new_partitioned_batch(
+            quote_ids.iter().map(|s| s.to_string()).collect(),
+            total_amount,
+            counter_range.map(|(start, _)| start),
+            counter_range.map(|(_, end)| end),
+            Some(outputs),
+            output_counts.clone(),
+            quote_amounts,
+        );
+        operation_data.recovery_secrets = recovery_secrets;
+        operation_data.request_signatures = batch_request.signatures.clone();
+        operation_data.quote_amount_issued_before = Some(
+            quote_infos
+                .iter()
+                .map(|quote| quote.amount_issued)
+                .collect(),
+        );
 
         // Persist saga state
         let saga = WalletSaga::new(
@@ -877,15 +1008,7 @@ impl<'a> MintSaga<'a, Initial> {
             total_amount,
             self.wallet.mint_url.clone(),
             self.wallet.unit.clone(),
-            OperationData::Mint(MintOperationData::new_partitioned_batch(
-                quote_ids.iter().map(|s| s.to_string()).collect(),
-                total_amount,
-                Some(counter_start),
-                Some(counter_end),
-                Some(outputs),
-                output_counts.clone(),
-                quote_amounts,
-            )),
+            OperationData::Mint(operation_data),
         );
 
         self.wallet.localstore.add_saga(saga.clone()).await?;
@@ -973,25 +1096,15 @@ impl<'a> MintSaga<'a, Prepared> {
         );
 
         let logic_res = async {
-            // Get counter range for recovery
-            let counter_end = wallet
-                .localstore
-                .increment_keyset_counter(&active_keyset_id, 0)
-                .await?;
-            let counter_start =
-                counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
-
             // Get outputs for saga update and for mint call
             let outputs = premint_secrets.blinded_messages();
 
-            // Update saga state to MintRequested BEFORE making the mint call
-            // This is write-ahead logging - if we crash after this, recovery knows
-            // the mint request may have been sent
+            // Update saga state to MintRequested BEFORE making the mint call.
+            // Preserve the exact counter range (or stored recovery secrets) assigned
+            // during prepare rather than re-reading the shared keyset counter.
             let mut updated_saga = saga.clone();
             updated_saga.update_state(WalletSagaState::Issue(IssueSagaState::MintRequested));
             if let OperationData::Mint(ref mut data) = updated_saga.data {
-                data.counter_start = Some(counter_start);
-                data.counter_end = Some(counter_end);
                 data.blinded_messages = Some(outputs.clone());
             }
 
@@ -1049,9 +1162,13 @@ impl<'a> MintSaga<'a, Prepared> {
                 .await?;
             }
 
-            let mint_res =
-                post_mint_request_with_legacy_fallback(wallet, &payment_method, &mint_request)
-                    .await?;
+            let mint_res = post_mint_request_with_legacy_fallback(
+                wallet,
+                &operation_id,
+                &payment_method,
+                &mint_request,
+            )
+            .await?;
 
             let keys = wallet
                 .keyset_with_policy(active_keyset_id, keyset_policy)
@@ -1112,7 +1229,9 @@ impl<'a> MintSaga<'a, Prepared> {
                 })
                 .collect::<Result<Vec<ProofInfo>, _>>()?;
 
-            wallet.localstore.update_proofs(proof_infos, vec![]).await?;
+            wallet
+                .stage_issued_proofs(&operation_id, proof_infos)
+                .await?;
 
             let proof_ys = proofs.ys()?;
             let mut output_offset: usize = 0;
@@ -1159,6 +1278,8 @@ impl<'a> MintSaga<'a, Prepared> {
                 .await?;
             }
 
+            wallet.localstore.release_proofs(&operation_id).await?;
+
             // Release all mint quote reservations - operation completed successfully
             if let Err(e) = wallet.localstore.release_mint_quote(&operation_id).await {
                 tracing::warn!(
@@ -1191,6 +1312,64 @@ impl<'a> MintSaga<'a, Prepared> {
                 })
             }
             Err(e) => {
+                if let Some(refusal_state) = issue_refusal_state(&e) {
+                    // The mint answers a request it already issued with one of these
+                    // errors, so they do not show that nothing was issued. Recover
+                    // the outputs before giving them up.
+                    tracing::warn!(
+                        "Mint saga execution failed ({}) after the request was sent. Checking for issued outputs.",
+                        e
+                    );
+                    wallet
+                        .mark_saga_issue_refusal(&operation_id, refusal_state)
+                        .await;
+                    let settled = match wallet.localstore.get_saga(&operation_id).await {
+                        Ok(Some(saga)) => match &saga.data {
+                            OperationData::Mint(data) => {
+                                wallet
+                                    .settle_refused_issue(
+                                        &operation_id,
+                                        data,
+                                        &premint_secrets,
+                                        refusal_state,
+                                    )
+                                    .await
+                            }
+                            _ => Ok(RefusedIssue::Pending),
+                        },
+                        Ok(None) => Ok(RefusedIssue::Pending),
+                        Err(db_err) => Err(db_err.into()),
+                    };
+                    return match settled {
+                        Ok(RefusedIssue::Recovered(proofs)) => {
+                            clear_compensations(&mut compensations).await;
+                            Ok(MintSaga {
+                                wallet,
+                                compensations,
+                                state_data: Finalized {
+                                    proofs: proofs
+                                        .into_iter()
+                                        .map(|proof_info| proof_info.proof)
+                                        .collect(),
+                                },
+                            })
+                        }
+                        Ok(RefusedIssue::NothingIssued) => {
+                            // Settling released the quote and deleted the saga.
+                            clear_compensations(&mut compensations).await;
+                            Err(e)
+                        }
+                        Ok(RefusedIssue::Pending) => Err(e),
+                        Err(settle_err) => {
+                            tracing::warn!(
+                                "Mint saga {} could not be settled: {}. Keeping it for recovery.",
+                                operation_id,
+                                settle_err
+                            );
+                            Err(e)
+                        }
+                    };
+                }
                 if e.is_definitive_failure() {
                     tracing::warn!(
                         "Mint saga execution failed (definitive): {}. Running compensations.",
@@ -1201,7 +1380,7 @@ impl<'a> MintSaga<'a, Prepared> {
                         tracing::error!("Compensation failed: {}", comp_err);
                     }
                 } else {
-                    tracing::warn!("Mint saga execution failed (ambiguous): {}.", e,);
+                    tracing::warn!("Mint saga execution failed (ambiguous): {}.", e);
                 }
                 Err(e)
             }
@@ -1374,9 +1553,7 @@ mod tests {
             .expect("prepare mint saga");
 
         mock_client.push_post_mint_response(Err(Error::SignatureMissingOrInvalid));
-        mock_client.push_post_mint_response(Err(Error::Custom(
-            "legacy retry should not replace original error".to_string(),
-        )));
+        mock_client.push_post_mint_response(Err(Error::UnknownQuote));
 
         let result = prepared.execute().await;
 
@@ -1407,6 +1584,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_legacy_retry_refusal_recovers_signed_outputs() {
+        let (db, client, wallet) = setup_signing_wallet().await;
+        let id = add_paid_quote(&db, Amount::from(8), Some(SecretKey::generate())).await;
+        let prepared = MintSaga::new(&wallet)
+            .prepare(&id, SplitTarget::Values(vec![Amount::from(8)]), None)
+            .await
+            .unwrap();
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        client.set_mint_quote_status_response(
+            &id,
+            bolt11_quote_status_response(&id, Amount::from(8), MintQuoteState::Issued),
+        );
+        client.push_post_mint_response(Err(Error::SignatureMissingOrInvalid));
+        client.push_post_mint_response(Err(Error::IssuedQuote));
+        client._set_restore_response(restore_signed(outputs));
+
+        let proofs = prepared.execute().await.unwrap().into_proofs();
+        assert_eq!(proofs.total_amount().unwrap(), Amount::from(8));
+        assert_eq!(client.post_mint_requests().len(), 2);
+    }
+
+    #[tokio::test]
     async fn test_execute_retries_batch_mint_with_legacy_quote_signature() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
@@ -1433,9 +1632,7 @@ mod tests {
             .expect("prepare batch mint saga");
 
         mock_client.push_post_batch_mint_response(Err(Error::SignatureMissingOrInvalid));
-        mock_client.push_post_batch_mint_response(Err(Error::Custom(
-            "legacy retry should not replace original error".to_string(),
-        )));
+        mock_client.push_post_batch_mint_response(Err(Error::UnknownQuote));
 
         let result = prepared.execute().await;
 
@@ -1578,14 +1775,11 @@ mod tests {
 
         mock_client.push_post_mint_response(Err(Error::SignatureMissingOrInvalid));
         mock_client.push_post_mint_response(Err(Error::SignatureMissingOrInvalid));
-        mock_client.push_post_mint_response(Err(Error::Custom(
-            "unsigned retry exercised; stop here".to_string(),
-        )));
+        mock_client.push_post_mint_response(Err(Error::Timeout));
 
-        let result = prepared.execute().await;
-
-        // The original signature error is preserved, not the fallback's.
-        assert!(matches!(result, Err(Error::SignatureMissingOrInvalid)));
+        let id = prepared.state_data.operation_id;
+        assert!(matches!(prepared.execute().await, Err(Error::Timeout)));
+        assert!(db.get_saga(&id).await.unwrap().is_some());
 
         let requests = mock_client.post_mint_requests();
         assert_eq!(requests.len(), 3);
@@ -1596,6 +1790,837 @@ mod tests {
             "npub.cash fallback goes out unsigned"
         );
         assert_eq!(requests[0].1.outputs, requests[2].1.outputs);
+
+        // Recovery must replay the exact unsigned payload first so a mint with
+        // a payload-keyed NUT-19 cache returns the cached signatures without
+        // needing `/restore` (no restore response is configured on the mock).
+        let cached_signatures: Vec<_> =
+            requests[2].1.outputs.iter().map(mock_sign_output).collect();
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(64), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Ok(crate::nuts::MintResponse {
+            signatures: cached_signatures,
+        }));
+
+        let saga = db.get_saga(&id).await.unwrap().expect("saga persisted");
+        let action = wallet.resume_issue_saga(&saga).await.unwrap();
+        assert_eq!(action, crate::wallet::recovery::RecoveryAction::Recovered);
+        assert_eq!(wallet.total_balance().await.unwrap(), Amount::from(64));
+        assert!(db.get_saga(&id).await.unwrap().is_none());
+
+        let all_requests = mock_client.post_mint_requests();
+        assert_eq!(all_requests.len(), 4);
+        assert_eq!(
+            all_requests[3].1, all_requests[2].1,
+            "recovery must replay the exact unsigned payload first for NUT-19 cache hit"
+        );
+    }
+
+    pub(super) type TestDb =
+        Arc<dyn cdk_common::database::WalletDatabase<cdk_common::database::Error> + Send + Sync>;
+
+    pub(super) async fn setup_signing_wallet() -> (TestDb, Arc<MockMintConnector>, Wallet) {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        (db, mock_client, wallet)
+    }
+
+    async fn add_paid_quote(db: &TestDb, amount: Amount, signing_key: Option<SecretKey>) -> String {
+        let mut mint_quote = test_mint_quote(test_mint_url());
+        mint_quote.state = MintQuoteState::Paid;
+        mint_quote.amount = Some(amount);
+        mint_quote.amount_paid = amount;
+        mint_quote.secret_key = signing_key;
+        let quote_id = mint_quote.id.clone();
+        db.add_mint_quote(mint_quote).await.expect("add mint quote");
+        quote_id
+    }
+
+    /// A paid, unlocked quote and the saga prepared to mint it with `split`.
+    async fn prepared_unlocked_mint<'a>(
+        wallet: &'a Wallet,
+        db: &TestDb,
+        split: Vec<Amount>,
+        spending_conditions: Option<SpendingConditions>,
+    ) -> (String, MintSaga<'a, Prepared>) {
+        let total = split
+            .iter()
+            .copied()
+            .fold(Amount::ZERO, |acc, amt| acc + amt);
+        let quote_id = add_paid_quote(db, total, None).await;
+        let prepared = MintSaga::new(wallet)
+            .prepare(&quote_id, SplitTarget::Values(split), spending_conditions)
+            .await
+            .expect("prepare mint saga");
+        (quote_id, prepared)
+    }
+
+    pub(super) fn bolt11_quote_status_response(
+        quote_id: &str,
+        amount: Amount,
+        state: MintQuoteState,
+    ) -> cdk_common::mint_quote::MintQuoteResponse<String> {
+        let amount_issued = if state == MintQuoteState::Issued {
+            amount
+        } else {
+            Amount::ZERO
+        };
+        cdk_common::mint_quote::MintQuoteResponse::Bolt11(cdk_common::MintQuoteBolt11Response {
+            quote: quote_id.to_string(),
+            request: "lnbc100n1test".to_string(),
+            amount: Some(amount),
+            unit: Some(cdk_common::CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            state,
+            expiry: Some(9_999_999_999),
+            pubkey: None,
+            amount_paid: amount,
+            amount_issued,
+            updated_at: 1,
+        })
+    }
+
+    /// Sign a blinded message using `MockMintConnector`'s key schedule (`2^n` -> `[n + 1; 32]`).
+    pub(super) fn mock_sign_output(output: &BlindedMessage) -> BlindSignature {
+        let exponent = u64::from(output.amount).trailing_zeros() as u8;
+        let key = SecretKey::from_slice(&[exponent + 1; 32]).expect("valid key");
+        BlindSignature {
+            amount: output.amount,
+            keyset_id: output.keyset_id,
+            c: crate::dhke::sign_message(&key, &output.blinded_secret).expect("sign output"),
+            dleq: None,
+        }
+    }
+
+    pub(super) fn restore_signed(
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<crate::nuts::RestoreResponse, Error> {
+        Ok(crate::nuts::RestoreResponse {
+            signatures: outputs.iter().map(mock_sign_output).collect(),
+            outputs,
+        })
+    }
+
+    pub(super) fn restore_empty() -> Result<crate::nuts::RestoreResponse, Error> {
+        Ok(crate::nuts::RestoreResponse {
+            outputs: vec![],
+            signatures: vec![],
+        })
+    }
+
+    fn service_unavailable() -> Error {
+        Error::HttpError(Some(503), "Service Unavailable".to_string())
+    }
+
+    pub(super) async fn assert_quote_unreserved(db: &TestDb, quote_id: &str) {
+        assert!(db
+            .get_mint_quote(quote_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_by_operation
+            .is_none());
+    }
+
+    async fn assert_tx_status(db: &TestDb, saga_id: uuid::Uuid, expected: TransactionStatus) {
+        let tx = db
+            .get_transaction(cdk_common::wallet::TransactionId::from_saga_id(saga_id))
+            .await
+            .unwrap()
+            .expect("transaction exists");
+        assert_eq!(tx.status, expected);
+    }
+
+    /// On any issue refusal (`IssuedQuote`, `BlindedMessageAlreadySigned`, or
+    /// `TransactionUnbalanced`), execute recovers all outputs via `/restore`—
+    /// including spending-condition outputs whose random secrets cannot be
+    /// derived from counters.
+    #[tokio::test]
+    async fn test_execute_recovers_outputs_on_refusal() {
+        let cases = [
+            (Error::IssuedQuote, false),
+            (Error::IssuedQuote, true),
+            (Error::BlindedMessageAlreadySigned, false),
+            (Error::BlindedMessageAlreadySigned, true),
+            (Error::TransactionUnbalanced(4, 8, 0), false),
+        ];
+
+        for (refusal_err, with_conditions) in cases {
+            let (db, mock_client, wallet) = setup_signing_wallet().await;
+            let conditions = with_conditions
+                .then(|| SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None));
+            let (quote_id, prepared) =
+                prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], conditions).await;
+            let operation_id = prepared.state_data.operation_id;
+            let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+            mock_client.set_mint_quote_status_response(
+                &quote_id,
+                bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+            );
+            mock_client.push_post_mint_response(Err(refusal_err));
+            mock_client._set_restore_response(restore_signed(outputs));
+
+            let proofs = prepared
+                .execute()
+                .await
+                .expect("refused outputs with complete restore are recovered")
+                .into_proofs();
+
+            assert_eq!(proofs.total_amount().expect("total"), Amount::from(8));
+            assert_eq!(
+                db.get_proofs(None, None, None, None).await.unwrap().len(),
+                1
+            );
+            assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+            assert_quote_unreserved(&db, &quote_id).await;
+        }
+    }
+
+    /// When `/restore` returns no signatures after `IssuedQuote` or
+    /// `TransactionUnbalanced`, nothing was issued and the saga is compensated.
+    #[tokio::test]
+    async fn test_execute_compensates_when_refusal_has_no_restorable_outputs() {
+        for refusal_err in [Error::IssuedQuote, Error::TransactionUnbalanced(4, 8, 0)] {
+            let expected_discriminant = std::mem::discriminant(&refusal_err);
+            let (db, mock_client, wallet) = setup_signing_wallet().await;
+            let (quote_id, prepared) =
+                prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+            let operation_id = prepared.state_data.operation_id;
+
+            mock_client.push_post_mint_response(Err(refusal_err));
+            mock_client._set_restore_response(restore_empty());
+
+            let err = prepared.execute().await.expect_err("must return refusal");
+            assert_eq!(std::mem::discriminant(&err), expected_discriminant);
+            assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+            assert_quote_unreserved(&db, &quote_id).await;
+            assert!(db
+                .get_proofs(None, None, None, None)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    /// When the mint explicitly reports `BlindedMessageAlreadySigned` yet
+    /// `/restore` returns empty, the saga must remain pending for later recovery.
+    #[tokio::test]
+    async fn test_execute_keeps_saga_pending_when_already_signed_has_no_restorable_outputs() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (_quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+        let operation_id = prepared.state_data.operation_id;
+
+        mock_client.push_post_mint_response(Err(Error::BlindedMessageAlreadySigned));
+        mock_client._set_restore_response(restore_empty());
+
+        assert!(matches!(
+            prepared.execute().await,
+            Err(Error::BlindedMessageAlreadySigned)
+        ));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        assert!(db
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// When `/restore` fails (503 / 404) or returns only a partial subset after
+    /// an issue refusal, execute keeps the saga pending so later recovery can
+    /// settle it once `/restore` succeeds.
+    #[tokio::test]
+    async fn test_execute_keeps_saga_pending_when_restore_is_unavailable_or_partial() {
+        for restore_response in [
+            Err(service_unavailable()),
+            Err(Error::HttpError(Some(404), "Not Found".to_string())),
+        ] {
+            let (db, mock_client, wallet) = setup_signing_wallet().await;
+            let (quote_id, prepared) =
+                prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+            let operation_id = prepared.state_data.operation_id;
+            let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+            mock_client.set_mint_quote_status_response(
+                &quote_id,
+                bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+            );
+            mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+            mock_client._set_restore_response(restore_response);
+
+            assert!(matches!(prepared.execute().await, Err(Error::IssuedQuote)));
+            assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+
+            // Once `/restore` recovers, crash recovery completes the saga.
+            mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+            mock_client._set_restore_response(restore_signed(outputs));
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+            assert_eq!(report.recovered, 1);
+            assert_eq!(report.failed, 0);
+            assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+            assert_eq!(
+                db.get_proofs(None, None, None, None).await.unwrap().len(),
+                1
+            );
+        }
+
+        // Strict subset from `/restore` also keeps the saga pending without
+        // discarding outputs or fabricating a partial issuance.
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (_quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(4), Amount::from(4)], None)
+                .await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(restore_signed(vec![outputs[0].clone()]));
+
+        assert!(matches!(prepared.execute().await, Err(Error::IssuedQuote)));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        assert!(db
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Pending spending-condition outputs survive dropping the wallet (e.g. app
+    /// restart) after a temporary `/restore` outage and recover once `/restore`
+    /// succeeds.
+    #[tokio::test]
+    async fn test_pending_spending_condition_outputs_recover_after_wallet_reopen() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], Some(conditions)).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        let expected_secret = prepared.state_data.premint_secrets.secrets[0]
+            .secret
+            .clone();
+
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(Err(service_unavailable()));
+
+        assert!(matches!(prepared.execute().await, Err(Error::IssuedQuote)));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        drop(wallet);
+
+        // Reopen a fresh wallet instance on the same database once `/restore` recovers.
+        let reopened = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(restore_signed(outputs));
+
+        let report = reopened.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        let proofs = db.get_proofs(None, None, None, None).await.unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].proof.secret, expected_secret);
+        assert_quote_unreserved(&db, &quote_id).await;
+    }
+
+    /// Once the mint reports `BlindedMessageAlreadySigned` (11003), a subsequent
+    /// replay limit rejection (e.g. mint lowered `max_outputs`) during recovery
+    /// must not discard the pending saga before `/restore` can settle it.
+    #[tokio::test]
+    async fn test_already_signed_pending_saga_survives_later_replay_limit_error() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Err(Error::BlindedMessageAlreadySigned));
+        mock_client._set_restore_response(Err(service_unavailable()));
+
+        assert!(matches!(
+            prepared.execute().await,
+            Err(Error::BlindedMessageAlreadySigned)
+        ));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+
+        // Mint lowers max_outputs while `/restore` is still unavailable.
+        mock_client.push_post_mint_response(Err(Error::MaxOutputsExceeded { actual: 1, max: 0 }));
+        mock_client._set_restore_response(Err(service_unavailable()));
+        let during_outage = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(during_outage.failed, 1);
+        assert_eq!(during_outage.compensated, 0);
+        assert_eq!(during_outage.recovered, 0);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+
+        // Once `/restore` recovers, recovery completes and saves the proof.
+        mock_client._set_restore_response(restore_signed(outputs));
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        assert_eq!(
+            db.get_proofs(None, None, None, None).await.unwrap().len(),
+            1
+        );
+    }
+
+    /// Replaying a locked mint quote reuses the exact NUT-20 signature from the
+    /// original request so a NUT-19 response cache can satisfy replay even when
+    /// `/restore` is unavailable.
+    #[tokio::test]
+    async fn test_locked_quote_replay_reuses_exact_request_signature_for_nut19_cache() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let quote_id = add_paid_quote(&db, Amount::from(8), Some(SecretKey::generate())).await;
+
+        let prepared = MintSaga::new(&wallet)
+            .prepare(&quote_id, SplitTarget::Values(vec![Amount::from(8)]), None)
+            .await
+            .unwrap();
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        let cached_response = MintResponse {
+            signatures: vec![mock_sign_output(&outputs[0])],
+        };
+
+        // First attempt times out after reaching the mint; `/restore` is unavailable.
+        mock_client.push_post_mint_response(Err(Error::Timeout));
+        mock_client._set_restore_response(Err(service_unavailable()));
+        assert!(matches!(prepared.execute().await, Err(Error::Timeout)));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+
+        // Recovery replays with the exact cached request signature.
+        mock_client.push_post_mint_response(Ok(cached_response));
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+
+        let requests = mock_client.post_mint_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1.signature.is_some());
+        assert_eq!(requests[0].1.signature, requests[1].1.signature);
+        assert_eq!(requests[0].1.outputs, requests[1].1.outputs);
+    }
+
+    /// When a wallet reuses outputs already signed for an earlier quote (e.g.
+    /// stale counter), refusal settlement must not credit an unissued quote or
+    /// return the earlier quote's proofs.
+    #[tokio::test]
+    async fn test_refusal_recovery_rejects_outputs_signed_for_earlier_quote() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+        // Quote B is still Paid (amount_issued = 0) on the mint, while `/restore`
+        // returns signatures belonging to an earlier issuance of the same B_.
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Paid),
+        );
+        mock_client.push_post_mint_response(Err(Error::BlindedMessageAlreadySigned));
+        mock_client._set_restore_response(restore_signed(outputs));
+
+        let err = prepared.execute().await.expect_err(
+            "must not return proofs from an earlier quote when current quote is unissued",
+        );
+        assert!(matches!(err, Error::BlindedMessageAlreadySigned));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        assert!(db
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_tx_status(&db, operation_id, TransactionStatus::Pending).await;
+    }
+
+    /// Interleaved single and batch preparations on the same keyset must keep
+    /// their exact allocated counter ranges rather than overwriting them from
+    /// the shared keyset counter during `execute`.
+    #[tokio::test]
+    async fn test_interleaved_single_and_batch_prepares_preserve_exact_recovery_counters() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+
+        let (quote_a, prepared_a) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(4), Amount::from(4)], None)
+                .await;
+        let quote_b1_id = add_paid_quote(&db, Amount::from(8), None).await;
+        let quote_b2_id = add_paid_quote(&db, Amount::from(16), None).await;
+
+        let prepared_b = MintSaga::new(&wallet)
+            .prepare_batch(
+                &[quote_b1_id.as_str(), quote_b2_id.as_str()],
+                SplitTarget::None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (_quote_c, prepared_c) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+
+        // Execute A AFTER B and C have already advanced the shared keyset counter.
+        let op_a = prepared_a.state_data.operation_id;
+        let outputs_a = prepared_a.state_data.premint_secrets.blinded_messages();
+        mock_client.set_mint_quote_status_response(
+            &quote_a,
+            bolt11_quote_status_response(&quote_a, Amount::from(8), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(Err(service_unavailable()));
+        assert!(matches!(
+            prepared_a.execute().await,
+            Err(Error::IssuedQuote)
+        ));
+
+        let expected_b_end = 2 + prepared_b.state_data.premint_secrets.len() as u32;
+        for (op_id, start, end) in [
+            (op_a, 0, 2),
+            (prepared_b.state_data.operation_id, 2, expected_b_end),
+            (
+                prepared_c.state_data.operation_id,
+                expected_b_end,
+                expected_b_end + 1,
+            ),
+        ] {
+            let saga = db.get_saga(&op_id).await.unwrap().unwrap();
+            let OperationData::Mint(data) = &saga.data else {
+                panic!("expected mint saga data");
+            };
+            assert_eq!(data.counter_start, Some(start));
+            assert_eq!(data.counter_end, Some(end));
+        }
+
+        // Crash recovery of saga A uses its exact counters (0..2) and succeeds.
+        let saga_a = db.get_saga(&op_a).await.unwrap().unwrap();
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(restore_signed(outputs_a));
+        let action = wallet.resume_issue_saga(&saga_a).await.unwrap();
+        assert_eq!(action, crate::wallet::recovery::RecoveryAction::Recovered);
+        assert_eq!(
+            db.get_proofs(None, None, None, None).await.unwrap().len(),
+            2
+        );
+    }
+
+    /// A lost response followed by `IssuedQuote` during a `/restore` outage and
+    /// a later lowered `max_outputs` limit must preserve spending-condition
+    /// recovery secrets until `/restore` succeeds.
+    #[tokio::test]
+    async fn test_issued_quote_refusal_with_spending_conditions_survives_later_replay_limit() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], Some(conditions)).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        let expected_secret = prepared.state_data.premint_secrets.secrets[0]
+            .secret
+            .clone();
+
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+        );
+
+        // 1. Initial send loses response (Timeout).
+        mock_client.push_post_mint_response(Err(Error::Timeout));
+        assert!(matches!(prepared.execute().await, Err(Error::Timeout)));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+
+        // 2. First recovery replay gets IssuedQuote from an older mint while `/restore` is 503.
+        // 3. Mint lowers max_outputs while `/restore` is still 503; saga must survive both rounds.
+        for replay_err in [
+            Error::IssuedQuote,
+            Error::MaxOutputsExceeded { actual: 1, max: 0 },
+        ] {
+            mock_client.push_post_mint_response(Err(replay_err));
+            mock_client._set_restore_response(Err(service_unavailable()));
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+            assert_eq!(report.failed, 1);
+            assert_eq!(report.compensated, 0);
+            assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        }
+
+        // 4. Once `/restore` recovers, spending-condition proof is reconstructed.
+        mock_client._set_restore_response(restore_signed(outputs));
+        let final_recovery = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(final_recovery.recovered, 1);
+        assert_eq!(final_recovery.failed, 0);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        let proofs = db.get_proofs(None, None, None, None).await.unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].proof.secret, expected_secret);
+    }
+
+    /// Even when replay falls back to `/restore` after an ambiguous error
+    /// (`Timeout`), the wallet must not credit an unissued quote with signatures
+    /// belonging to an earlier issuance.
+    #[tokio::test]
+    async fn test_timeout_restore_fallback_rejects_outputs_from_earlier_quote() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+        // Initial mint times out, then recovery replay also times out so it falls
+        // back to `/restore`, which returns signatures from an earlier quote while
+        // the current quote is still Paid (unissued).
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Paid),
+        );
+        mock_client.push_post_mint_response(Err(Error::Timeout));
+        assert!(matches!(prepared.execute().await, Err(Error::Timeout)));
+
+        mock_client.push_post_mint_response(Err(Error::Timeout));
+        mock_client._set_restore_response(restore_signed(outputs));
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        assert!(db
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_tx_status(&db, operation_id, TransactionStatus::Pending).await;
+    }
+
+    /// Single and batch legacy NUT-20 fallback retries persist their legacy
+    /// signatures before sending so recovery replays the exact legacy fallback
+    /// payload FIRST and hits a warm NUT-19 cache even when `/restore` is
+    /// unavailable (without resending the primary signature that a mint might
+    /// reject with `IssuedQuote` before verifying the signature).
+    #[tokio::test]
+    async fn test_legacy_retry_reuses_exact_signatures_for_nut19_cache() {
+        for is_batch in [false, true] {
+            let (db, client, wallet) = setup_signing_wallet().await;
+            let quote_id = add_paid_quote(&db, Amount::from(8), Some(SecretKey::generate())).await;
+
+            let prepared = if is_batch {
+                MintSaga::new(&wallet)
+                    .prepare_batch(
+                        &[quote_id.as_str()],
+                        SplitTarget::Values(vec![Amount::from(8)]),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                MintSaga::new(&wallet)
+                    .prepare(&quote_id, SplitTarget::Values(vec![Amount::from(8)]), None)
+                    .await
+                    .unwrap()
+            };
+            let outputs = prepared.state_data.premint_secrets.blinded_messages();
+            let cached_response = MintResponse {
+                signatures: vec![mock_sign_output(&outputs[0])],
+            };
+
+            let push_resp = |resp| {
+                if is_batch {
+                    client.push_post_batch_mint_response(resp);
+                } else {
+                    client.push_post_mint_response(resp);
+                }
+            };
+            push_resp(Err(Error::SignatureMissingOrInvalid));
+            push_resp(Err(Error::Timeout));
+            client._set_restore_response(Err(service_unavailable()));
+            assert!(matches!(prepared.execute().await, Err(Error::Timeout)));
+
+            // Recovery immediately replays the exact cached legacy payload (request #3),
+            // hitting the warm NUT-19 cache without sending the primary payload first.
+            push_resp(Ok(cached_response));
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+            assert_eq!(report.recovered, 1);
+
+            if is_batch {
+                let reqs = client.post_batch_mint_requests();
+                assert_eq!(reqs.len(), 3);
+                assert_eq!(reqs[1].1.signatures, reqs[2].1.signatures);
+                assert_ne!(reqs[0].1.signatures, reqs[1].1.signatures);
+            } else {
+                let reqs = client.post_mint_requests();
+                assert_eq!(reqs.len(), 3);
+                assert_eq!(reqs[1].1.signature, reqs[2].1.signature);
+                assert_ne!(reqs[0].1.signature, reqs[1].1.signature);
+            }
+        }
+    }
+
+    /// When the mint lowers `max_outputs` after issuing a multi-output
+    /// spending-condition request, `/restore` chunks requests to stay within
+    /// the current limit and still settles the original full output set.
+    #[tokio::test]
+    async fn test_chunked_restore_recovers_two_output_spending_condition_saga_under_lower_limit() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let conditions = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let (quote_id, prepared) = prepared_unlocked_mint(
+            &wallet,
+            &db,
+            vec![Amount::from(4), Amount::from(4)],
+            Some(conditions),
+        )
+        .await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        assert_eq!(outputs.len(), 2);
+
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        // Full 2-output `/restore` hits the lowered limit of 1, then each
+        // 1-output chunk succeeds and the combined response settles both proofs.
+        mock_client.push_restore_response(Err(Error::MaxOutputsExceeded { actual: 2, max: 1 }));
+        for output in outputs {
+            mock_client.push_restore_response(restore_signed(vec![output]));
+        }
+
+        let proofs = prepared
+            .execute()
+            .await
+            .expect("chunked /restore under lowered max_outputs must settle full output set")
+            .into_proofs();
+        assert_eq!(proofs.len(), 2);
+        assert_eq!(proofs.total_amount().unwrap(), Amount::from(8));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+    }
+
+    /// Even when a reusable quote's cumulative `amount_issued` covers a new
+    /// saga's amount, recovery must refuse to attribute proofs that already
+    /// belong to an earlier completed transaction under a different saga ID on
+    /// that same quote.
+    #[tokio::test]
+    async fn test_refusal_recovery_rejects_outputs_owned_by_earlier_saga_on_same_reusable_quote() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(8)], None).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        let output_y = hash_to_curve(
+            prepared.state_data.premint_secrets.secrets[0]
+                .secret
+                .as_bytes(),
+        )
+        .unwrap();
+
+        // Record an earlier completed incoming transaction on the SAME quote
+        // under a different saga ID that already owns `output_y`.
+        let earlier_saga_id = uuid::Uuid::new_v4();
+        db.add_transaction(Transaction {
+            mint_url: test_mint_url(),
+            direction: TransactionDirection::Incoming,
+            amount: Amount::from(8),
+            fee: Amount::ZERO,
+            unit: cdk_common::CurrencyUnit::Sat,
+            ys: vec![output_y],
+            timestamp: unix_time(),
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: Some(quote_id.clone()),
+            payment_request: Some("lnbc100n1test".to_string()),
+            payment_proof: None,
+            payment_method: Some(PaymentMethod::Known(KnownMethod::Bolt11)),
+            saga_id: Some(earlier_saga_id),
+            status: TransactionStatus::Completed,
+        })
+        .await
+        .unwrap();
+
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            bolt11_quote_status_response(&quote_id, Amount::from(8), MintQuoteState::Issued),
+        );
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(restore_signed(outputs));
+
+        let err = prepared
+            .execute()
+            .await
+            .expect_err("must not re-attribute proofs already owned by earlier saga on same quote");
+        assert!(matches!(err, Error::IssuedQuote));
+        assert!(db.get_saga(&operation_id).await.unwrap().is_some());
+        assert_tx_status(&db, operation_id, TransactionStatus::Pending).await;
+    }
+
+    /// Live `execute` completion uses `insert_proofs_if_absent` so a proof that
+    /// was already recovered concurrently and transitioned to `Reserved` or
+    /// `Spent` is never overwritten back to `Unspent`.
+    #[tokio::test]
+    async fn test_live_execute_completion_preserves_reserved_and_spent_proofs() {
+        let (db, mock_client, wallet) = setup_signing_wallet().await;
+        let (_quote_id, prepared) =
+            prepared_unlocked_mint(&wallet, &db, vec![Amount::from(4), Amount::from(4)], None)
+                .await;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+        let signatures: Vec<_> = outputs.iter().map(mock_sign_output).collect();
+        let keys = wallet.keyset(outputs[0].keyset_id).await.unwrap().keys;
+        let constructed = construct_proofs(
+            signatures.clone(),
+            prepared.state_data.premint_secrets.rs(),
+            prepared.state_data.premint_secrets.secrets(),
+            &keys,
+        )
+        .unwrap();
+
+        // Simulate concurrent recovery publishing both proofs and another
+        // operation reserving the first and spending the second before live
+        // `execute` writes its proofs.
+        let spender_op = uuid::Uuid::new_v4();
+        let mut reserved_info = ProofInfo::new(
+            constructed[0].clone(),
+            test_mint_url(),
+            State::Reserved,
+            cdk_common::CurrencyUnit::Sat,
+        )
+        .unwrap();
+        reserved_info.used_by_operation = Some(spender_op);
+        let spent_info = ProofInfo::new(
+            constructed[1].clone(),
+            test_mint_url(),
+            State::Spent,
+            cdk_common::CurrencyUnit::Sat,
+        )
+        .unwrap();
+        let reserved_y = reserved_info.y;
+        let spent_y = spent_info.y;
+        db.update_proofs(vec![reserved_info, spent_info], vec![])
+            .await
+            .unwrap();
+
+        mock_client.push_post_mint_response(Ok(MintResponse { signatures }));
+        let _proofs = prepared.execute().await.unwrap().into_proofs();
+
+        let stored = db
+            .get_proofs_by_ys(vec![reserved_y, spent_y])
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        let stored_reserved = stored.iter().find(|p| p.y == reserved_y).unwrap();
+        assert_eq!(stored_reserved.state, State::Reserved);
+        assert_eq!(stored_reserved.used_by_operation, Some(spender_op));
+        let stored_spent = stored.iter().find(|p| p.y == spent_y).unwrap();
+        assert_eq!(stored_spent.state, State::Spent);
     }
 
     #[tokio::test]

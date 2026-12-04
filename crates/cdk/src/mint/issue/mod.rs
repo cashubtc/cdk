@@ -746,6 +746,143 @@ impl Mint {
         check_batch_ids(quote_ids, max_batch_size)
     }
 
+    fn outputs_signed_by(
+        outputs: &[BlindedMessage],
+        signed: &[(cdk_common::BlindSignature, PublicKey)],
+    ) -> bool {
+        let signed_secrets: std::collections::HashSet<PublicKey> =
+            signed.iter().map(|(_, secret)| *secret).collect();
+        outputs
+            .iter()
+            .all(|output| signed_secrets.contains(&output.blinded_secret))
+    }
+
+    /// The error for a mint request rejected because its quote moved on
+    ///
+    /// A request that repeats one the mint already issued may find its quote
+    /// already issued, or (for multi-payment quotes) still paid with a
+    /// different mintable amount. Because issuance is atomic, every output of
+    /// that repeated request is already signed, which is NUT-00 error 11003
+    /// rather than `rejection`: the wallet must recover those signatures, not
+    /// discard the outputs.
+    ///
+    /// For single-quote requests, signatures are checked against the specific
+    /// quote so outputs previously signed for a different quote do not masquerade
+    /// as an issuance of this quote. When only a strict subset of outputs is
+    /// already signed (e.g. counter overlap with a different earlier request),
+    /// keep `rejection` so wallets that only recover complete output sets on
+    /// 11003 are not stranded.
+    async fn already_signed_or(&self, input: &MintInput, rejection: Error) -> Error {
+        let outputs = input.outputs();
+        if outputs.is_empty() {
+            return rejection;
+        }
+
+        match input {
+            MintInput::Single(req) => {
+                match self
+                    .localstore
+                    .get_blind_signatures_and_secret_for_quote(&req.quote)
+                    .await
+                {
+                    Ok(signed_for_quote) => {
+                        if Self::outputs_signed_by(outputs, &signed_for_quote) {
+                            Error::BlindedMessageAlreadySigned
+                        } else {
+                            rejection
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Could not look up quote signatures for a rejected mint request: {err}"
+                        );
+                        rejection
+                    }
+                }
+            }
+            MintInput::Batch(_) => {
+                // Every quote in a batch must actually have been issued (and cover
+                // its requested amount when known) for this batch to be a repeat.
+                // Furthermore, if a quote's non-single issued capacity cannot cover
+                // this batch and its single-quote signatures do not cover these
+                // outputs, then the quote was issued separately rather than by this
+                // batch. Reusable multi-payment quotes that had an earlier single
+                // issuance followed by a batch issuance will still have sufficient
+                // remaining issued capacity and proceed to the batch output check.
+                for entry in input.quote_entries() {
+                    match (
+                        self.localstore.get_mint_quote(&entry.quote_id).await,
+                        self.localstore
+                            .get_blind_signatures_and_secret_for_quote(&entry.quote_id)
+                            .await,
+                    ) {
+                        (Ok(Some(quote)), Ok(signed_for_quote)) => {
+                            let issued_total = quote.amount_issued().value();
+                            let required_issued = if quote.payment_method.is_bolt11() {
+                                quote.amount.as_ref().map(Amount::value)
+                            } else {
+                                entry.expected_amount
+                            };
+                            if issued_total == 0
+                                || required_issued.is_some_and(|required| issued_total < required)
+                            {
+                                return rejection;
+                            }
+
+                            if !signed_for_quote.is_empty() {
+                                let single_signed_total = Amount::try_sum(
+                                    signed_for_quote.iter().map(|(sig, _)| sig.amount),
+                                )
+                                .ok()
+                                .map(u64::from);
+                                let cannot_be_covered_by_batch =
+                                    single_signed_total.is_some_and(|single_total| {
+                                        let remaining = issued_total.saturating_sub(single_total);
+                                        remaining == 0
+                                            || required_issued
+                                                .is_some_and(|required| remaining < required)
+                                    });
+                                if cannot_be_covered_by_batch
+                                    && !Self::outputs_signed_by(outputs, &signed_for_quote)
+                                {
+                                    return rejection;
+                                }
+                            }
+                        }
+                        (Ok(None), Ok(_)) => return rejection,
+                        (Err(err), _) | (_, Err(err)) => {
+                            tracing::warn!(
+                                "Could not look up quote signatures for a rejected batch mint request: {err}"
+                            );
+                            return rejection;
+                        }
+                    }
+                }
+
+                let blinded_secrets = outputs
+                    .iter()
+                    .map(|output| output.blinded_secret)
+                    .collect::<Vec<PublicKey>>();
+
+                match self.localstore.get_blind_signatures(&blinded_secrets).await {
+                    Ok(signatures)
+                        if signatures.len() == blinded_secrets.len()
+                            && signatures.iter().all(Option::is_some) =>
+                    {
+                        Error::BlindedMessageAlreadySigned
+                    }
+                    Ok(_) => rejection,
+                    Err(err) => {
+                        tracing::warn!(
+                            "Could not look up signatures for a rejected mint request: {err}"
+                        );
+                        rejection
+                    }
+                }
+            }
+        }
+    }
+
     /// Processes a mint request to issue new tokens
     ///
     /// Supports both single (NUT-04) and batch (NUT-29) mint requests.
@@ -768,9 +905,14 @@ impl Mint {
         #[cfg(feature = "prometheus")]
         let metrics = super::MintMetricGuard::new("process_mint_request");
 
+        let validation_err = input.validate().err();
+        let is_valid = validation_err.is_none();
+
         let result = async {
             // Phase 1: Validate input structure
-            input.validate()?;
+            if let Some(err) = validation_err {
+                return Err(err);
+            }
 
             let nut29_settings = if let MintInput::Batch(batch) = &input {
                 let mint_info = self.mint_info().await?;
@@ -1023,7 +1165,49 @@ impl Mint {
             // locks. The database returns the quotes in request order, while locking
             // them by ID, so reversed batch requests cannot deadlock each other.
             let locked_quotes = tx.get_mint_quotes_by_ids(&quote_ids).await?;
-            let mut issuance_events = Vec::with_capacity(quote_ids.len());
+
+            // Validate every locked quote and its remaining mintable amount BEFORE
+            // reserving blinded messages so a concurrent request that finds its quote
+            // moved on (Issued or OverIssue) reaches `already_signed_or` rather than
+            // returning 11003 on a strict subset overlap in `add_blinded_messages`.
+            let validated_quotes = (|| -> Result<Vec<_>, Error> {
+                let mut validated = Vec::with_capacity(quote_ids.len());
+                for (quote_id, mint_quote) in quote_ids.iter().zip(locked_quotes) {
+                    let mut mint_quote = mint_quote.ok_or(Error::UnknownQuote)?;
+
+                    // Re-validate state within transaction (protects against race conditions)
+                    match mint_quote.state() {
+                        MintQuoteState::Unpaid => return Err(Error::UnpaidQuote),
+                        MintQuoteState::Issued => return Err(Error::IssuedQuote),
+                        MintQuoteState::Paid => (),
+                    }
+
+                    let amount_issued = if input.is_batch() {
+                        // For batch: each quote is issued for its expected amount
+                        // (outputs are shared, not split per-quote)
+                        expected_amounts
+                            .get(quote_id)
+                            .cloned()
+                            .ok_or(Error::UnknownQuote)?
+                    } else {
+                        // For single: issued amount = total outputs amount
+                        outputs_amount.clone()
+                    };
+
+                    mint_quote.add_issuance(amount_issued.clone())?;
+                    validated.push((quote_id, mint_quote, amount_issued));
+                }
+                Ok(validated)
+            })();
+            let validated_quotes = match validated_quotes {
+                Ok(quotes) => quotes,
+                Err(err) => {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
+            };
+
+            let mut issuance_events = Vec::with_capacity(validated_quotes.len());
 
             // For batch minting, outputs are shared across all quotes and should be persisted once.
             if input.is_batch() {
@@ -1039,36 +1223,9 @@ impl Mint {
                     .await?;
             }
 
-            for (quote_id, mint_quote) in quote_ids.iter().zip(locked_quotes) {
-                let mut mint_quote = mint_quote.ok_or(Error::UnknownQuote)?;
-
-                // Re-validate state within transaction (protects against race conditions)
-                match mint_quote.state() {
-                    MintQuoteState::Unpaid => {
-                        return Err(Error::UnpaidQuote);
-                    }
-                    MintQuoteState::Issued => {
-                        return Err(Error::IssuedQuote);
-                    }
-                    MintQuoteState::Paid => (),
-                }
-
-                let amount_issued = if input.is_batch() {
-                    // For batch: each quote is issued for its expected amount
-                    // (outputs are shared, not split per-quote)
-                    expected_amounts
-                        .get(quote_id)
-                        .cloned()
-                        .ok_or(Error::UnknownQuote)?
-                } else {
-                    // For single: issued amount = total outputs amount
-                    outputs_amount.clone()
-                };
-
-                let operation = Operation::new_mint(
-                    amount_issued.clone().into(),
-                    mint_quote.payment_method.clone(),
-                );
+            for (quote_id, mut mint_quote, amount_issued) in validated_quotes {
+                let operation =
+                    Operation::new_mint(amount_issued.into(), mint_quote.payment_method.clone());
 
                 if !input.is_batch() {
                     tx.add_blinded_messages(Some(quote_id), input.outputs(), &operation)
@@ -1083,7 +1240,6 @@ impl Mint {
                     .await?;
                 }
 
-                mint_quote.add_issuance(amount_issued)?;
                 tx.update_mint_quote(&mut mint_quote).await?;
                 issuance_events.push(mint_quote.clone());
 
@@ -1119,6 +1275,15 @@ impl Mint {
             })
         }
         .await;
+
+        let result = match result {
+            Err(
+                err @ (Error::IssuedQuote
+                | Error::TransactionUnbalanced(_, _, _)
+                | Error::OverIssue),
+            ) if is_valid => Err(self.already_signed_or(&input, err).await),
+            other => other,
+        };
 
         #[cfg(feature = "prometheus")]
         {
@@ -1455,7 +1620,7 @@ mod batch_mint_tests {
         let now = cdk_common::util::unix_time();
         let quote = MintQuote::new(
             Some(quote_id.clone()),
-            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
+            format!("bc1q-{quote_id}"),
             CurrencyUnit::Sat,
             None,
             0,
@@ -1476,7 +1641,7 @@ mod batch_mint_tests {
         quote
             .add_payment(
                 Amount::new(paid_amount, CurrencyUnit::Sat),
-                "onchain-test-payment".to_string(),
+                format!("onchain-test-payment-{quote_id}"),
                 None,
             )
             .unwrap();
@@ -1734,6 +1899,564 @@ mod batch_mint_tests {
             matches!(err, Error::BlindedMessageAlreadySigned),
             "unexpected error: {err:?}"
         );
+    }
+
+    async fn add_onchain_payment(
+        mint: &Mint,
+        quote_id: &QuoteId,
+        paid_amount: u64,
+        payment_id: &str,
+    ) {
+        let mut tx = mint.localstore().begin_transaction().await.unwrap();
+        let mut quote = tx.get_mint_quote(quote_id).await.unwrap().unwrap();
+        quote
+            .add_payment(
+                Amount::new(paid_amount, CurrencyUnit::Sat),
+                payment_id.to_string(),
+                None,
+            )
+            .unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn issue_single(mint: &Mint, quote: QuoteId, amount: u64) -> MintRequest<QuoteId> {
+        let request = mint_request_for_amount(mint, quote, amount);
+        mint.process_mint_request(crate::mint::MintInput::Single(request.clone()))
+            .await
+            .expect("single mint request should succeed");
+        request
+    }
+
+    fn batch_mint_req(
+        quotes: Vec<QuoteId>,
+        quote_amounts: Option<Vec<u64>>,
+        outputs: Vec<BlindedMessage>,
+    ) -> BatchMintRequest<QuoteId> {
+        BatchMintRequest {
+            quotes,
+            quote_amounts: quote_amounts.map(|amts| amts.into_iter().map(Amount::from).collect()),
+            outputs,
+            signatures: None,
+        }
+    }
+
+    async fn mint_err(mint: &Mint, input: crate::mint::MintInput) -> Error {
+        mint.process_mint_request(input)
+            .await
+            .expect_err("mint request must fail")
+    }
+
+    #[tokio::test]
+    async fn test_repeated_mint_request_reports_blinded_message_already_signed() {
+        let mint = create_test_mint().await;
+        let quote_id = paid_mint_quote(&mint, 64).await;
+        let request = issue_single(&mint, quote_id.clone(), 64).await;
+
+        let repeat_err = mint_err(&mint, crate::mint::MintInput::Single(request)).await;
+        assert!(
+            matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated outputs: {repeat_err:?}"
+        );
+
+        let fresh_request = mint_request_for_amount(&mint, quote_id, 64);
+        let fresh_err = mint_err(&mint, crate::mint::MintInput::Single(fresh_request)).await;
+        assert!(
+            matches!(fresh_err, Error::IssuedQuote),
+            "unexpected error for fresh outputs: {fresh_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_full_output_overlap_from_other_quote_preserves_rejection_error() {
+        let mint = create_test_mint().await;
+
+        // Issue quote A so its outputs are all signed in the mint DB.
+        let quote_a = add_paid_onchain_mint_quote(&mint, 64).await;
+        let reused_outputs = issue_single(&mint, quote_a, 64).await.outputs;
+
+        // Case 1: Quote B is issued with different outputs; repeating Quote A's outputs
+        // against Quote B must return IssuedQuote, not BlindedMessageAlreadySigned.
+        let quote_b = add_paid_onchain_mint_quote(&mint, 64).await;
+        issue_single(&mint, quote_b.clone(), 64).await;
+
+        let issued_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Single(MintRequest {
+                quote: quote_b,
+                outputs: reused_outputs.clone(),
+                signature: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(issued_err, Error::IssuedQuote),
+            "unexpected error for cross-quote overlap on issued quote: {issued_err:?}"
+        );
+
+        // Case 2: Quote C only has 32 sats mintable; sending Quote A's 64-sat outputs
+        // must preserve TransactionUnbalanced, not masquerade as 11003 for Quote C.
+        let quote_c = add_paid_onchain_mint_quote(&mint, 32).await;
+        let unbalanced_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Single(MintRequest {
+                quote: quote_c,
+                outputs: reused_outputs,
+                signature: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(unbalanced_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "unexpected error for cross-quote overlap on unbalanced quote: {unbalanced_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_overlap_with_separately_issued_quotes_preserves_issued_quote() {
+        let mint = create_test_mint().await;
+        configure_nut29(&mint, Some(10), Some(vec!["onchain".to_string()])).await;
+
+        // Issue quote 0 so its outputs are signed in the mint DB.
+        let earlier_quote = add_paid_onchain_mint_quote(&mint, 64).await;
+        let reused_outputs = issue_single(&mint, earlier_quote, 64).await.outputs;
+
+        // Issue quote A and quote B separately with their own outputs.
+        let quote_a = add_paid_onchain_mint_quote(&mint, 32).await;
+        let quote_b = add_paid_onchain_mint_quote(&mint, 32).await;
+        issue_single(&mint, quote_a.clone(), 32).await;
+        issue_single(&mint, quote_b.clone(), 32).await;
+
+        // Sending a batch for [quote_a, quote_b] with earlier_quote's outputs must
+        // report IssuedQuote rather than 11003, since those quotes were issued separately.
+        let err = mint_err(
+            &mint,
+            crate::mint::MintInput::Batch(batch_mint_req(
+                vec![quote_a, quote_b],
+                Some(vec![32, 32]),
+                reused_outputs,
+            )),
+        )
+        .await;
+        assert!(
+            matches!(err, Error::IssuedQuote),
+            "expected IssuedQuote for batch whose quotes were issued separately, got: {err:?}"
+        );
+
+        // Reusable multi-payment quote: issued 32 sats singly, receives another 64 sats,
+        // then issued 64 sats in a batch. An exact replay of that batch must still return
+        // BlindedMessageAlreadySigned (11003) despite the earlier single issuance.
+        let reusable_quote = add_paid_onchain_mint_quote(&mint, 32).await;
+        issue_single(&mint, reusable_quote.clone(), 32).await;
+
+        add_onchain_payment(&mint, &reusable_quote, 64, "onchain-reusable-payment-2").await;
+        let batch_outputs = mint_request_for_amount(&mint, reusable_quote.clone(), 64).outputs;
+        let batch_request = batch_mint_req(vec![reusable_quote], Some(vec![64]), batch_outputs);
+        mint.process_mint_request(crate::mint::MintInput::Batch(batch_request.clone()))
+            .await
+            .expect("batch issuance on reusable quote should succeed");
+
+        let repeat_batch_err = mint_err(&mint, crate::mint::MintInput::Batch(batch_request)).await;
+        assert!(
+            matches!(repeat_batch_err, Error::BlindedMessageAlreadySigned),
+            "exact batch replay after earlier single issuance must return 11003, got: {repeat_batch_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_overlap_with_unissued_or_under_issued_quote_preserves_rejection_error() {
+        let mint = create_test_mint().await;
+        configure_nut29(&mint, Some(10), Some(vec!["onchain".to_string()])).await;
+
+        // Issue an earlier batch of 64 sats so its outputs are signed with quote_id = None.
+        let earlier_quote = add_paid_onchain_mint_quote(&mint, 64).await;
+        let reused_outputs = mint_request_for_amount(&mint, earlier_quote.clone(), 64).outputs;
+        mint.process_mint_request(crate::mint::MintInput::Batch(batch_mint_req(
+            vec![earlier_quote.clone()],
+            Some(vec![64]),
+            reused_outputs.clone(),
+        )))
+        .await
+        .expect("earlier batch issuance should succeed");
+
+        // Case 1: Fresh unissued quote with only 32 sats mintable. Reusing 64-sat batch
+        // outputs against it must preserve TransactionUnbalanced, not return 11003.
+        let unissued_quote = add_paid_onchain_mint_quote(&mint, 32).await;
+        let unbalanced_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Batch(batch_mint_req(
+                vec![unissued_quote.clone()],
+                Some(vec![64]),
+                reused_outputs.clone(),
+            )),
+        )
+        .await;
+        assert!(
+            matches!(unbalanced_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "expected TransactionUnbalanced for unissued quote, got: {unbalanced_err:?}"
+        );
+
+        // Case 2: Batch combining an issued batch quote with an unissued quote must preserve
+        // IssuedQuote rather than returning 11003.
+        let mixed_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Batch(batch_mint_req(
+                vec![earlier_quote, unissued_quote],
+                Some(vec![32, 32]),
+                reused_outputs.clone(),
+            )),
+        )
+        .await;
+        assert!(
+            matches!(mixed_err, Error::IssuedQuote),
+            "expected IssuedQuote for batch with an unissued quote, got: {mixed_err:?}"
+        );
+
+        // Case 3: Reusable quote issued 32 sats singly and 32 sats in a batch (total 64,
+        // non-single batch capacity = 32), then receives 32 more sats. Reusing 64-sat
+        // outputs from another batch with quote_amounts=[64] must preserve TransactionUnbalanced.
+        let reusable_quote = add_paid_onchain_mint_quote(&mint, 32).await;
+        issue_single(&mint, reusable_quote.clone(), 32).await;
+        add_onchain_payment(&mint, &reusable_quote, 32, "onchain-under-issued-payment-2").await;
+        mint.process_mint_request(crate::mint::MintInput::Batch(batch_mint_req(
+            vec![reusable_quote.clone()],
+            Some(vec![32]),
+            mint_request_for_amount(&mint, reusable_quote.clone(), 32).outputs,
+        )))
+        .await
+        .expect("32-sat batch issuance should succeed");
+        add_onchain_payment(&mint, &reusable_quote, 32, "onchain-under-issued-payment-3").await;
+
+        let under_issued_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Batch(batch_mint_req(
+                vec![reusable_quote],
+                Some(vec![64]),
+                reused_outputs,
+            )),
+        )
+        .await;
+        assert!(
+            matches!(under_issued_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "expected TransactionUnbalanced when remaining batch capacity < requested, got: {under_issued_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_batch_mint_strict_subset_overlap_preserves_issued_quote() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use cdk_common::work_pool::Admission;
+        use cdk_signatory::db_signatory::DbSignatory;
+        use cdk_signatory::signatory::{
+            ReconstructDleqArguments, RotateKeyArguments, Signatory, SignatoryKeySet,
+            SignatoryKeysets,
+        };
+        use tokio::sync::{Barrier, Notify};
+
+        struct BarrierSignatory {
+            inner: Arc<dyn Signatory + Send + Sync>,
+            second_marker: Arc<Mutex<Option<PublicKey>>>,
+            both_signed: Arc<Barrier>,
+            release_second: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Signatory for BarrierSignatory {
+            fn name(&self) -> String {
+                self.inner.name()
+            }
+
+            async fn blind_sign(
+                &self,
+                blinded_messages: Vec<BlindedMessage>,
+                admission: Admission,
+            ) -> Result<Vec<cdk_common::BlindSignature>, Error> {
+                let marker = *self.second_marker.lock().unwrap();
+                let is_second = marker.is_some_and(|target| {
+                    blinded_messages
+                        .iter()
+                        .any(|bm| bm.blinded_secret == target)
+                });
+                let signatures = self.inner.blind_sign(blinded_messages, admission).await?;
+                if marker.is_some() {
+                    // Hold both concurrent batch requests after Phase 3 (paid check)
+                    // and Phase 4 (blind_sign), before either enters Phase 5.
+                    self.both_signed.wait().await;
+                    if is_second {
+                        // Role is pinned by request identity so task_1 always commits
+                        // first and notifies task_2 without any scheduling deadlock.
+                        self.release_second.notified().await;
+                    }
+                }
+                Ok(signatures)
+            }
+
+            async fn verify_proofs(&self, proofs: Vec<cdk_common::Proof>) -> Result<(), Error> {
+                self.inner.verify_proofs(proofs).await
+            }
+
+            async fn keysets(&self) -> Result<SignatoryKeysets, Error> {
+                self.inner.keysets().await
+            }
+
+            async fn subscribe_keysets(
+                &self,
+            ) -> Result<tokio::sync::watch::Receiver<SignatoryKeysets>, Error> {
+                self.inner.subscribe_keysets().await
+            }
+
+            async fn rotate_keyset(
+                &self,
+                args: RotateKeyArguments,
+            ) -> Result<SignatoryKeySet, Error> {
+                self.inner.rotate_keyset(args).await
+            }
+
+            async fn reconstruct_dleq(
+                &self,
+                args: Vec<ReconstructDleqArguments>,
+            ) -> Result<Vec<cdk_common::BlindSignature>, Error> {
+                self.inner.reconstruct_dleq(args).await
+            }
+        }
+
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let mnemonic = Mnemonic::generate(12).unwrap();
+        let supported_units = HashMap::from([(
+            CurrencyUnit::Sat,
+            (0, (0..32).map(|i| 1u64 << i).collect::<Vec<u64>>()),
+        )]);
+        let inner_signatory: Arc<dyn Signatory + Send + Sync> = Arc::new(
+            DbSignatory::new(
+                db.clone(),
+                &mnemonic.to_seed_normalized(""),
+                supported_units,
+                HashMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let second_marker = Arc::new(Mutex::new(None));
+        let both_signed = Arc::new(Barrier::new(2));
+        let release_second = Arc::new(Notify::new());
+        let signatory: Arc<dyn Signatory + Send + Sync> = Arc::new(BarrierSignatory {
+            inner: inner_signatory,
+            second_marker: second_marker.clone(),
+            both_signed,
+            release_second: release_second.clone(),
+        });
+
+        let mut mint_builder = MintBuilder::new(db.clone());
+        let fake_wallet = Arc::new(FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 0.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::default(),
+            HashSet::default(),
+            0,
+            CurrencyUnit::Sat,
+        ));
+        mint_builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(1, 10_000),
+                fake_wallet,
+            )
+            .await
+            .unwrap();
+        let mint = Arc::new(
+            mint_builder
+                .with_name("test mint".to_string())
+                .with_description("concurrent batch mint test".to_string())
+                .with_urls(vec!["https://test-mint".to_string()])
+                .with_batch_minting(Some(10), Some(vec!["bolt11".to_string()]))
+                .build_with_signatory(signatory)
+                .await
+                .unwrap(),
+        );
+        mint.set_quote_ttl(QuoteTTL::new(10000, 10000))
+            .await
+            .unwrap();
+        mint.start().await.unwrap();
+
+        let quote_id = paid_mint_quote(&mint, 64).await;
+        let shared_output = mint_request_for_amount(&mint, quote_id.clone(), 32).outputs[0].clone();
+        let other_output_1 =
+            mint_request_for_amount(&mint, quote_id.clone(), 32).outputs[0].clone();
+        let other_output_2 =
+            mint_request_for_amount(&mint, quote_id.clone(), 32).outputs[0].clone();
+
+        *second_marker.lock().unwrap() = Some(other_output_2.blinded_secret);
+
+        let batch_1 = batch_mint_req(
+            vec![quote_id.clone()],
+            Some(vec![64]),
+            vec![shared_output.clone(), other_output_1],
+        );
+        let batch_2 = batch_mint_req(
+            vec![quote_id],
+            Some(vec![64]),
+            vec![shared_output, other_output_2],
+        );
+
+        let mint_1 = mint.clone();
+        let release_for_1 = release_second.clone();
+        let task_1 = tokio::spawn(async move {
+            let res = mint_1
+                .process_mint_request(crate::mint::MintInput::Batch(batch_1))
+                .await;
+            release_for_1.notify_one();
+            res
+        });
+
+        let mint_2 = mint.clone();
+        let task_2 = tokio::spawn(async move {
+            mint_2
+                .process_mint_request(crate::mint::MintInput::Batch(batch_2))
+                .await
+        });
+
+        let (res_1, res_2) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(task_1, task_2)
+        })
+        .await
+        .expect("concurrent batch mint tasks must not deadlock");
+        let ok_res = res_1.unwrap().expect("first batch must succeed");
+        let err_res = res_2
+            .unwrap()
+            .expect_err("second batch with strict subset overlap must fail");
+        assert_eq!(ok_res.signatures.len(), 2);
+        assert!(
+            matches!(err_res, Error::IssuedQuote),
+            "concurrent batch with strict subset overlap must return IssuedQuote, got: {err_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_partially_signed_outputs_preserve_rejection_error() {
+        let mint = create_test_mint().await;
+
+        // First issue a 32-sat quote so we have one already-signed output.
+        let earlier_quote = add_paid_onchain_mint_quote(&mint, 32).await;
+        let signed_output = issue_single(&mint, earlier_quote, 32).await.outputs[0].clone();
+
+        // Case 1: IssuedQuote with 1 signed output + 1 fresh output must return IssuedQuote,
+        // not BlindedMessageAlreadySigned, so wallets without partial 11003 recovery are not stranded.
+        let issued_quote = add_paid_onchain_mint_quote(&mint, 64).await;
+        issue_single(&mint, issued_quote.clone(), 64).await;
+
+        let fresh_output =
+            mint_request_for_amount(&mint, issued_quote.clone(), 32).outputs[0].clone();
+        let partial_issued_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Single(MintRequest {
+                quote: issued_quote,
+                outputs: vec![signed_output.clone(), fresh_output],
+                signature: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(partial_issued_err, Error::IssuedQuote),
+            "unexpected error for partially signed outputs on issued quote: {partial_issued_err:?}"
+        );
+
+        // Case 2: TransactionUnbalanced with 1 signed output + 1 fresh output must preserve
+        // TransactionUnbalanced rather than turning into BlindedMessageAlreadySigned.
+        let multi_quote = add_paid_onchain_mint_quote(&mint, 32).await;
+        let fresh_output_2 =
+            mint_request_for_amount(&mint, multi_quote.clone(), 32).outputs[0].clone();
+        let partial_unbalanced_err = mint_err(
+            &mint,
+            crate::mint::MintInput::Single(MintRequest {
+                quote: multi_quote,
+                outputs: vec![signed_output, fresh_output_2],
+                signature: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                partial_unbalanced_err,
+                Error::TransactionUnbalanced(32, 64, 0)
+            ),
+            "unexpected error for partially signed unbalanced outputs: {partial_unbalanced_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repeated_single_multi_payment_mint_request_reports_blinded_message_already_signed(
+    ) {
+        let mint = create_test_mint().await;
+        let quote_id = add_paid_onchain_mint_quote(&mint, 64).await;
+        let request = issue_single(&mint, quote_id.clone(), 64).await;
+
+        // Second payment arrives so the quote stays Paid with only 32 sats mintable
+        add_onchain_payment(&mint, &quote_id, 32, "onchain-test-payment-2").await;
+
+        let repeat_err = mint_err(&mint, crate::mint::MintInput::Single(request)).await;
+        assert!(
+            matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated outputs: {repeat_err:?}"
+        );
+
+        let fresh_request = mint_request_for_amount(&mint, quote_id, 64);
+        let fresh_err = mint_err(&mint, crate::mint::MintInput::Single(fresh_request)).await;
+        assert!(
+            matches!(fresh_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "unexpected error for fresh outputs: {fresh_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repeated_batch_multi_payment_mint_request_reports_blinded_message_already_signed()
+    {
+        let mint = create_test_mint().await;
+        configure_nut29(&mint, Some(10), Some(vec!["onchain".to_string()])).await;
+
+        // Case 1: expected_amount > mintable (explicit quote_amounts)
+        // Case 2: outputs_amount < total_expected_value (no quote_amounts, larger subsequent payment)
+        let cases = [
+            (Some(vec![64]), 32u64, "onchain-test-payment-2", 32u64),
+            (None, 128u64, "onchain-test-payment-3", 128u64),
+        ];
+
+        for (quote_amounts, second_payment, payment_id, expected_mintable) in cases {
+            let quote_id = add_paid_onchain_mint_quote(&mint, 64).await;
+            let outputs = mint_request_for_amount(&mint, quote_id.clone(), 64).outputs;
+            let batch_request =
+                batch_mint_req(vec![quote_id.clone()], quote_amounts.clone(), outputs);
+            mint.process_mint_request(crate::mint::MintInput::Batch(batch_request.clone()))
+                .await
+                .expect("batch mint request should succeed");
+
+            add_onchain_payment(&mint, &quote_id, second_payment, payment_id).await;
+
+            let repeat_err = mint_err(&mint, crate::mint::MintInput::Batch(batch_request)).await;
+            assert!(
+                matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+                "unexpected error for repeated batch outputs: {repeat_err:?}"
+            );
+
+            let fresh_batch = batch_mint_req(
+                vec![quote_id.clone()],
+                quote_amounts,
+                mint_request_for_amount(&mint, quote_id, 64).outputs,
+            );
+            let fresh_err = mint_err(&mint, crate::mint::MintInput::Batch(fresh_batch)).await;
+            assert!(
+                matches!(
+                    fresh_err,
+                    Error::TransactionUnbalanced(actual, 64, 0) if actual == expected_mintable
+                ),
+                "unexpected error for fresh batch outputs: {fresh_err:?}"
+            );
+        }
     }
 
     #[tokio::test]

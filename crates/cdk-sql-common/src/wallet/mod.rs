@@ -180,6 +180,106 @@ where
         }
         Ok(q)
     }
+
+    // 17 parameters per row keep each batch below SQLite's legacy
+    // 999-parameter limit (58 * 17 = 986) while reducing round trips.
+    const PROOF_INSERT_BATCH_SIZE: usize = 58;
+
+    fn build_insert_proofs_query(
+        chunk: &[ProofInfo],
+    ) -> Result<(String, Vec<Value>), database::Error> {
+        let mut sql = String::with_capacity(640 + chunk.len() * 72);
+        sql.push_str(
+            "INSERT INTO proof \
+             (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
+             VALUES ",
+        );
+        let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 17);
+        let mut p = 1usize;
+
+        for (idx, proof) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let _ = write!(
+                sql,
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                p,
+                p + 1,
+                p + 2,
+                p + 3,
+                p + 4,
+                p + 5,
+                p + 6,
+                p + 7,
+                p + 8,
+                p + 9,
+                p + 10,
+                p + 11,
+                p + 12,
+                p + 13,
+                p + 14,
+                p + 15,
+                p + 16
+            );
+            p += 17;
+
+            values.push(Value::from(proof.y.to_bytes().to_vec()));
+            values.push(Value::from(proof.mint_url.to_string()));
+            values.push(Value::from(proof.state.to_string()));
+            values.push(Value::from(
+                proof
+                    .spending_condition
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok()),
+            ));
+            values.push(Value::from(proof.unit.to_string()));
+            values.push(Value::from(i64::try_from(u64::from(proof.proof.amount))?));
+            values.push(Value::from(proof.proof.keyset_id.to_string()));
+            values.push(Value::from(proof.proof.secret.to_string()));
+            values.push(Value::from(proof.proof.c.to_bytes().to_vec()));
+            values.push(Value::from(
+                proof
+                    .proof
+                    .witness
+                    .as_ref()
+                    .and_then(|w| serde_json::to_string(w).ok()),
+            ));
+            values.push(Value::from(
+                proof
+                    .proof
+                    .dleq
+                    .as_ref()
+                    .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
+            ));
+            values.push(Value::from(
+                proof
+                    .proof
+                    .dleq
+                    .as_ref()
+                    .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
+            ));
+            values.push(Value::from(
+                proof
+                    .proof
+                    .dleq
+                    .as_ref()
+                    .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
+            ));
+            values.push(Value::from(
+                proof.used_by_operation.map(|id| id.to_string()),
+            ));
+            values.push(Value::from(
+                proof.created_by_operation.map(|id| id.to_string()),
+            ));
+            values.push(Value::from(proof.derivation_index.map(i64::from)));
+            values.push(Value::from(
+                proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
+            ));
+        }
+
+        Ok((sql, values))
+    }
 }
 
 #[async_trait]
@@ -819,10 +919,6 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), database::Error> {
-        // 17 parameters per row keep each batch below SQLite's legacy
-        // 999-parameter limit (58 * 17 = 986) while reducing round trips.
-        const INSERT_BATCH_SIZE: usize = 58;
-
         let tx = self.pool.begin_transaction().await?;
 
         // PostgreSQL rejects a multi-row upsert that hits the same `y` twice; keep
@@ -854,97 +950,8 @@ where
             }
         };
 
-        for chunk in deduped_added.chunks(INSERT_BATCH_SIZE) {
-            let mut sql = String::with_capacity(640 + chunk.len() * 72);
-            sql.push_str(
-                "INSERT INTO proof \
-                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
-                 VALUES ",
-            );
-            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 17);
-            let mut p = 1usize;
-
-            for (idx, proof) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    sql.push_str(", ");
-                }
-                let _ = write!(
-                    sql,
-                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
-                    p,
-                    p + 1,
-                    p + 2,
-                    p + 3,
-                    p + 4,
-                    p + 5,
-                    p + 6,
-                    p + 7,
-                    p + 8,
-                    p + 9,
-                    p + 10,
-                    p + 11,
-                    p + 12,
-                    p + 13,
-                    p + 14,
-                    p + 15,
-                    p + 16
-                );
-                p += 17;
-
-                values.push(Value::from(proof.y.to_bytes().to_vec()));
-                values.push(Value::from(proof.mint_url.to_string()));
-                values.push(Value::from(proof.state.to_string()));
-                values.push(Value::from(
-                    proof
-                        .spending_condition
-                        .as_ref()
-                        .and_then(|s| serde_json::to_string(s).ok()),
-                ));
-                values.push(Value::from(proof.unit.to_string()));
-                values.push(Value::from(i64::try_from(u64::from(proof.proof.amount))?));
-                values.push(Value::from(proof.proof.keyset_id.to_string()));
-                values.push(Value::from(proof.proof.secret.to_string()));
-                values.push(Value::from(proof.proof.c.to_bytes().to_vec()));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .witness
-                        .as_ref()
-                        .and_then(|w| serde_json::to_string(w).ok()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof.used_by_operation.map(|id| id.to_string()),
-                ));
-                values.push(Value::from(
-                    proof.created_by_operation.map(|id| id.to_string()),
-                ));
-                values.push(Value::from(proof.derivation_index.map(i64::from)));
-                values.push(Value::from(
-                    proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
-                ));
-            }
-
+        for chunk in deduped_added.chunks(Self::PROOF_INSERT_BATCH_SIZE) {
+            let (mut sql, values) = Self::build_insert_proofs_query(chunk)?;
             sql.push_str(
                 " ON CONFLICT(y) DO UPDATE SET \
                     mint_url = excluded.mint_url, \
@@ -978,6 +985,29 @@ where
                 .await?;
         }
 
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    #[instrument(skip(self, proofs))]
+    async fn insert_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), database::Error> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let mut seen = HashSet::with_capacity(proofs.len());
+        let deduped: Vec<ProofInfo> = proofs
+            .into_iter()
+            .filter(|proof| seen.insert(proof.y))
+            .collect();
+
+        let tx = self.pool.begin_transaction().await?;
+        for chunk in deduped.chunks(Self::PROOF_INSERT_BATCH_SIZE) {
+            let (mut sql, values) = Self::build_insert_proofs_query(chunk)?;
+            sql.push_str(" ON CONFLICT(y) DO NOTHING");
+            Statement::from_positional(sql, values).execute(&tx).await?;
+        }
         tx.commit().await?;
 
         Ok(())

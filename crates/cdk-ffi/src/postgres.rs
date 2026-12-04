@@ -29,10 +29,18 @@ impl WalletPostgresDatabase {
         let inner = rt
             .block_on(async move { cdk_postgres::new_wallet_pg_database(url.as_str()).await })
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(WalletPostgresDatabase {
+        let wrapped = Arc::new(WalletPostgresDatabase {
             inner: FfiWalletDatabaseWrapper::new(inner),
             _runtime: rt,
-        }))
+        });
+        crate::database::register_native_wallet_db(&wrapped, wrapped.inner.inner_arc());
+        Ok(wrapped)
+    }
+}
+
+impl Drop for WalletPostgresDatabase {
+    fn drop(&mut self) {
+        crate::database::unregister_native_wallet_db(self);
     }
 }
 

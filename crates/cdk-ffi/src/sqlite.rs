@@ -24,6 +24,20 @@ pub struct WalletSqliteDatabase {
     _runtime: crate::runtime::RuntimeGuard,
 }
 
+impl WalletSqliteDatabase {
+    fn from_native(
+        db: CdkWalletSqliteDatabase,
+        runtime: crate::runtime::RuntimeGuard,
+    ) -> Arc<Self> {
+        let wrapped = Arc::new(Self {
+            inner: FfiWalletDatabaseWrapper::new(db),
+            _runtime: runtime,
+        });
+        crate::database::register_native_wallet_db(&wrapped, wrapped.inner.inner_arc());
+        wrapped
+    }
+}
+
 #[uniffi::export]
 impl WalletSqliteDatabase {
     /// Create a new SQLite wallet database at `file_path`.
@@ -37,10 +51,7 @@ impl WalletSqliteDatabase {
         let db = rt
             .block_on(async move { CdkWalletSqliteDatabase::new(file_path.as_str()).await })
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(Self {
-            inner: FfiWalletDatabaseWrapper::new(db),
-            _runtime: rt,
-        }))
+        Ok(Self::from_native(db, rt))
     }
 
     /// Create an in-memory database
@@ -50,10 +61,13 @@ impl WalletSqliteDatabase {
         let db = rt
             .block_on(async move { cdk_sqlite::wallet::memory::empty().await })
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(Self {
-            inner: FfiWalletDatabaseWrapper::new(db),
-            _runtime: rt,
-        }))
+        Ok(Self::from_native(db, rt))
+    }
+}
+
+impl Drop for WalletSqliteDatabase {
+    fn drop(&mut self) {
+        crate::database::unregister_native_wallet_db(self);
     }
 }
 

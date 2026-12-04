@@ -1,7 +1,8 @@
 //! FFI Database bindings
 
+use core::fmt;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cdk_common::bitcoin::bip32::DerivationPath;
 use cdk_common::database::WalletDatabase as CdkWalletDatabase;
@@ -308,6 +309,14 @@ pub trait WalletDatabase: Send + Sync {
     async fn release_mint_quote(&self, operation_id: String) -> Result<(), FfiError>;
 }
 
+/// Shared lock serializing proof read-check-write operations across all custom
+/// FFI `WalletDatabaseBridge` instances in the process, including separate
+/// bridges constructed independently over the same underlying foreign store.
+fn custom_store_proof_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Internal bridge trait to convert from the FFI trait to the CDK database trait
 /// This allows us to bridge between the UniFFI trait and the CDK's internal database trait
 struct WalletDatabaseBridge {
@@ -320,8 +329,8 @@ impl WalletDatabaseBridge {
     }
 }
 
-impl std::fmt::Debug for WalletDatabaseBridge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for WalletDatabaseBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WalletDatabaseBridge")
     }
 }
@@ -706,6 +715,7 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         added: Vec<cdk::types::ProofInfo>,
         removed_ys: Vec<cdk::nuts::PublicKey>,
     ) -> Result<(), cdk::cdk_database::Error> {
+        let _guard = custom_store_proof_write_lock().lock().await;
         let ffi_added: Vec<ProofInfo> = added.into_iter().map(Into::into).collect();
         let ffi_removed_ys: Vec<PublicKey> = removed_ys.into_iter().map(Into::into).collect();
         self.ffi_db
@@ -714,11 +724,48 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
             .map_err(into_database_error)
     }
 
+    async fn insert_proofs_if_absent(
+        &self,
+        proofs: Vec<cdk::types::ProofInfo>,
+    ) -> Result<(), cdk::cdk_database::Error> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+        let _guard = custom_store_proof_write_lock().lock().await;
+        let ffi_ys: Vec<PublicKey> = proofs.iter().map(|proof| proof.y.into()).collect();
+        let existing_ys: std::collections::HashSet<cdk::nuts::PublicKey> = self
+            .ffi_db
+            .get_proofs_by_ys(ffi_ys)
+            .await
+            .map_err(into_database_error)?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<cdk::types::ProofInfo>, FfiError>>()
+            .map_err(into_database_error)?
+            .into_iter()
+            .map(|proof| proof.y)
+            .collect();
+        let mut seen = std::collections::HashSet::with_capacity(proofs.len());
+        let new_proofs: Vec<ProofInfo> = proofs
+            .into_iter()
+            .filter(|proof| !existing_ys.contains(&proof.y) && seen.insert(proof.y))
+            .map(Into::into)
+            .collect();
+        if !new_proofs.is_empty() {
+            self.ffi_db
+                .update_proofs(new_proofs, vec![])
+                .await
+                .map_err(into_database_error)?;
+        }
+        Ok(())
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<cdk::nuts::PublicKey>,
         state: cdk::nuts::State,
     ) -> Result<(), cdk::cdk_database::Error> {
+        let _guard = custom_store_proof_write_lock().lock().await;
         let ffi_ys: Vec<PublicKey> = ys.into_iter().map(Into::into).collect();
         let ffi_state = state.into();
         self.ffi_db
@@ -945,6 +992,7 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         ys: Vec<cdk::nuts::PublicKey>,
         operation_id: &uuid::Uuid,
     ) -> Result<(), cdk::cdk_database::Error> {
+        let _guard = custom_store_proof_write_lock().lock().await;
         let ffi_ys: Vec<PublicKey> = ys.into_iter().map(Into::into).collect();
         self.ffi_db
             .reserve_proofs(ffi_ys, operation_id.to_string())
@@ -956,6 +1004,7 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         &self,
         operation_id: &uuid::Uuid,
     ) -> Result<(), cdk::cdk_database::Error> {
+        let _guard = custom_store_proof_write_lock().lock().await;
         self.ffi_db
             .release_proofs(operation_id.to_string())
             .await
@@ -1070,7 +1119,7 @@ where
         + From<cdk_common::database::Error>
         + 'static,
 {
-    inner: T,
+    inner: Arc<T>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -1104,7 +1153,7 @@ where
     /// Creates a new instance wrapping the given database
     pub fn new(inner: T) -> Arc<Self> {
         Arc::new(Self {
-            inner,
+            inner: Arc::new(inner),
             _phantom: std::marker::PhantomData,
         })
     }
@@ -1115,6 +1164,11 @@ where
     /// of the standard WalletDatabase trait (e.g., Supabase JWT token management).
     pub fn inner(&self) -> &T {
         &self.inner
+    }
+
+    /// Returns a cloned handle to the inner native database.
+    pub fn inner_arc(&self) -> Arc<T> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -2264,11 +2318,160 @@ pub fn create_wallet_db(backend: WalletDbBackend) -> Result<Arc<dyn WalletDataba
     }
 }
 
+pub(crate) type DynCdkWalletDatabase =
+    Arc<dyn CdkWalletDatabase<cdk::cdk_database::Error> + Send + Sync>;
+
+type WeakCdkWalletDatabase = Weak<dyn CdkWalletDatabase<cdk::cdk_database::Error> + Send + Sync>;
+
+fn native_wallet_db_registry() -> &'static Mutex<HashMap<usize, WeakCdkWalletDatabase>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, WeakCdkWalletDatabase>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_native_wallet_db<T>(handle: &Arc<T>, native: DynCdkWalletDatabase) {
+    let key = Arc::as_ptr(handle) as *const () as usize;
+    let mut registry = native_wallet_db_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.insert(key, Arc::downgrade(&native));
+}
+
+pub(crate) fn unregister_native_wallet_db<T>(handle: &T) {
+    let key = std::ptr::from_ref(handle) as *const () as usize;
+    let mut registry = native_wallet_db_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.remove(&key);
+}
+
+fn lookup_native_wallet_db(ffi_db: &Arc<dyn WalletDatabase>) -> Option<DynCdkWalletDatabase> {
+    let key = Arc::as_ptr(ffi_db) as *const () as usize;
+    let registry = native_wallet_db_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.get(&key).and_then(Weak::upgrade)
+}
+
 /// Helper function to create a CDK database from the FFI trait
+///
+/// Built-in Rust FFI databases (`WalletSqliteDatabase`, `WalletPostgresDatabase`,
+/// `WalletSupabaseDatabase`) are dispatched directly to their underlying native
+/// [`CdkWalletDatabase`] so atomic operations such as `insert_proofs_if_absent`
+/// execute natively (including across processes/devices) without going through
+/// the foreign callback bridge.
 pub fn create_cdk_database_from_ffi(
     ffi_db: Arc<dyn WalletDatabase>,
 ) -> Arc<dyn CdkWalletDatabase<cdk::cdk_database::Error> + Send + Sync> {
+    if let Some(native) = lookup_native_wallet_db(&ffi_db) {
+        return Arc::new(KeepAliveWalletDatabase {
+            inner: native,
+            _owner: ffi_db,
+        });
+    }
     Arc::new(WalletDatabaseBridge::new(ffi_db))
+}
+
+/// Wrapper that keeps an FFI database handle (and any runtime guard it owns)
+/// alive for as long as any `Wallet` or `WalletRepository` holds the underlying
+/// native database handle.
+struct KeepAliveWalletDatabase {
+    inner: DynCdkWalletDatabase,
+    _owner: Arc<dyn WalletDatabase>,
+}
+
+impl fmt::Debug for KeepAliveWalletDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+macro_rules! impl_keep_alive_wallet_database {
+    ($(
+        async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> Result<$ret:ty, cdk::cdk_database::Error>;
+    )*) => {
+        #[async_trait::async_trait]
+        impl CdkWalletDatabase<cdk::cdk_database::Error> for KeepAliveWalletDatabase {
+            $(
+                async fn $name(&self $(, $arg : $ty)*) -> Result<$ret, cdk::cdk_database::Error> {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+impl_keep_alive_wallet_database! {
+    async fn close(&self) -> Result<(), cdk::cdk_database::Error>;
+    async fn get_mint(&self, mint_url: cdk::mint_url::MintUrl) -> Result<Option<cdk::nuts::MintInfo>, cdk::cdk_database::Error>;
+    async fn get_mints(&self) -> Result<HashMap<cdk::mint_url::MintUrl, Option<cdk::nuts::MintInfo>>, cdk::cdk_database::Error>;
+    async fn get_mint_keysets(&self, mint_url: cdk::mint_url::MintUrl) -> Result<Option<Vec<cdk::nuts::KeySetInfo>>, cdk::cdk_database::Error>;
+    async fn get_keyset_by_id(&self, keyset_id: &cdk::nuts::Id) -> Result<Option<cdk::nuts::KeySetInfo>, cdk::cdk_database::Error>;
+    async fn get_mint_quote(&self, quote_id: &str) -> Result<Option<cdk::wallet::MintQuote>, cdk::cdk_database::Error>;
+    async fn get_mint_quotes(&self) -> Result<Vec<cdk::wallet::MintQuote>, cdk::cdk_database::Error>;
+    async fn get_unissued_mint_quotes(&self) -> Result<Vec<cdk::wallet::MintQuote>, cdk::cdk_database::Error>;
+    async fn get_melt_quote(&self, quote_id: &str) -> Result<Option<cdk::wallet::MeltQuote>, cdk::cdk_database::Error>;
+    async fn get_melt_quotes(&self) -> Result<Vec<cdk::wallet::MeltQuote>, cdk::cdk_database::Error>;
+    async fn get_keys(&self, id: &cdk::nuts::Id) -> Result<Option<cdk::nuts::Keys>, cdk::cdk_database::Error>;
+    async fn get_proofs(
+        &self,
+        mint_url: Option<cdk::mint_url::MintUrl>,
+        unit: Option<cdk::nuts::CurrencyUnit>,
+        state: Option<Vec<cdk::nuts::State>>,
+        spending_conditions: Option<Vec<cdk::nuts::SpendingConditions>>,
+    ) -> Result<Vec<cdk::types::ProofInfo>, cdk::cdk_database::Error>;
+    async fn get_proofs_by_ys(&self, ys: Vec<cdk::nuts::PublicKey>) -> Result<Vec<cdk::types::ProofInfo>, cdk::cdk_database::Error>;
+    async fn get_balance(
+        &self,
+        mint_url: Option<cdk::mint_url::MintUrl>,
+        unit: Option<cdk::nuts::CurrencyUnit>,
+        state: Option<Vec<cdk::nuts::State>>,
+        keyset_filter: Option<cdk::cdk_database::BalanceKeysetFilter>,
+    ) -> Result<u64, cdk::cdk_database::Error>;
+    async fn get_transaction(&self, transaction_id: cdk::wallet::types::TransactionId) -> Result<Option<cdk::wallet::types::Transaction>, cdk::cdk_database::Error>;
+    async fn list_transactions(
+        &self,
+        mint_url: Option<cdk::mint_url::MintUrl>,
+        direction: Option<cdk::wallet::types::TransactionDirection>,
+        unit: Option<cdk::nuts::CurrencyUnit>,
+    ) -> Result<Vec<cdk::wallet::types::Transaction>, cdk::cdk_database::Error>;
+    async fn update_proofs(&self, added: Vec<cdk::types::ProofInfo>, removed_ys: Vec<cdk::nuts::PublicKey>) -> Result<(), cdk::cdk_database::Error>;
+    async fn insert_proofs_if_absent(&self, proofs: Vec<cdk::types::ProofInfo>) -> Result<(), cdk::cdk_database::Error>;
+    async fn update_proofs_state(&self, ys: Vec<cdk::nuts::PublicKey>, state: cdk::nuts::State) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_transaction(&self, transaction: cdk::wallet::types::Transaction) -> Result<(), cdk::cdk_database::Error>;
+    async fn update_mint_url(&self, old_mint_url: cdk::mint_url::MintUrl, new_mint_url: cdk::mint_url::MintUrl) -> Result<(), cdk::cdk_database::Error>;
+    async fn increment_keyset_counter(&self, keyset_id: &cdk::nuts::Id, count: u32) -> Result<u32, cdk::cdk_database::Error>;
+    async fn increment_derivation_counter(&self, namespace: &str, count: u32) -> Result<u32, cdk::cdk_database::Error>;
+    async fn reserve_derivation_index(&self, namespace: &str, minimum_index: u32) -> Result<u32, cdk::cdk_database::Error>;
+    async fn add_mint(&self, mint_url: cdk::mint_url::MintUrl, mint_info: Option<cdk::nuts::MintInfo>) -> Result<(), cdk::cdk_database::Error>;
+    async fn remove_mint(&self, mint_url: cdk::mint_url::MintUrl) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_mint_keysets(&self, mint_url: cdk::mint_url::MintUrl, keysets: Vec<cdk::nuts::KeySetInfo>) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_mint_quote(&self, quote: cdk::wallet::MintQuote) -> Result<(), cdk::cdk_database::Error>;
+    async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_melt_quote(&self, quote: cdk::wallet::MeltQuote) -> Result<(), cdk::cdk_database::Error>;
+    async fn remove_melt_quote(&self, quote_id: &str) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_keys(&self, keyset: cdk::nuts::KeySet) -> Result<(), cdk::cdk_database::Error>;
+    async fn remove_keys(&self, id: &cdk::nuts::Id) -> Result<(), cdk::cdk_database::Error>;
+    async fn remove_transaction(&self, transaction_id: cdk::wallet::types::TransactionId) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_saga(&self, saga: WalletSaga) -> Result<(), cdk::cdk_database::Error>;
+    async fn get_saga(&self, id: &uuid::Uuid) -> Result<Option<WalletSaga>, cdk::cdk_database::Error>;
+    async fn update_saga(&self, saga: WalletSaga) -> Result<bool, cdk::cdk_database::Error>;
+    async fn delete_saga(&self, id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn get_incomplete_sagas(&self) -> Result<Vec<WalletSaga>, cdk::cdk_database::Error>;
+    async fn reserve_proofs(&self, ys: Vec<cdk::nuts::PublicKey>, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn release_proofs(&self, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn get_reserved_proofs(&self, operation_id: &uuid::Uuid) -> Result<Vec<cdk::types::ProofInfo>, cdk::cdk_database::Error>;
+    async fn reserve_melt_quote(&self, quote_id: &str, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn release_melt_quote(&self, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn reserve_mint_quote(&self, quote_id: &str, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn release_mint_quote(&self, operation_id: &uuid::Uuid) -> Result<(), cdk::cdk_database::Error>;
+    async fn kv_read(&self, primary_namespace: &str, secondary_namespace: &str, key: &str) -> Result<Option<Vec<u8>>, cdk::cdk_database::Error>;
+    async fn kv_list(&self, primary_namespace: &str, secondary_namespace: &str) -> Result<Vec<String>, cdk::cdk_database::Error>;
+    async fn kv_write(&self, primary_namespace: &str, secondary_namespace: &str, key: &str, value: &[u8]) -> Result<(), cdk::cdk_database::Error>;
+    async fn kv_remove(&self, primary_namespace: &str, secondary_namespace: &str, key: &str) -> Result<(), cdk::cdk_database::Error>;
+    async fn add_p2pk_key(&self, pubkey: &cdk::nuts::PublicKey, derivation_path: DerivationPath, derivation_index: u32) -> Result<(), cdk::cdk_database::Error>;
+    async fn get_p2pk_key(&self, pubkey: &cdk::nuts::PublicKey) -> Result<Option<cdk_common::wallet::P2PKSigningKey>, cdk::cdk_database::Error>;
+    async fn list_p2pk_keys(&self) -> Result<Vec<cdk_common::wallet::P2PKSigningKey>, cdk::cdk_database::Error>;
+    async fn latest_p2pk(&self) -> Result<Option<cdk_common::wallet::P2PKSigningKey>, cdk::cdk_database::Error>;
 }
 
 #[cfg(test)]
@@ -2507,5 +2710,462 @@ mod tests {
                 vec![expected.clone()]
             );
         }
+    }
+
+    fn temp_sqlite_path(prefix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("{prefix}-{}.sqlite", uuid::Uuid::new_v4()))
+    }
+
+    fn make_test_proof(amount: u64, secret: &str) -> CdkProofInfo {
+        let mint_url: cdk::mint_url::MintUrl = "https://mint.example.com".parse().unwrap();
+        let keyset_id = cdk::nuts::Id::from_bytes(&[0x00, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let proof = CdkProof::new(
+            cdk::Amount::from(amount),
+            keyset_id,
+            cdk::secret::Secret::new(secret),
+            CdkSecretKey::generate().public_key(),
+        );
+        CdkProofInfo::new(proof, mint_url, State::Unspent, CdkCurrencyUnit::Sat).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_wallet_store_sqlite_uses_native_insert_proofs_if_absent() {
+        let path = temp_sqlite_path("cdk-ffi-store-insert-if-absent");
+        let ffi_db = resolve_wallet_store(WalletStore::Sqlite {
+            path: path.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        let localstore = create_cdk_database_from_ffi(ffi_db);
+
+        let mut reserved = make_test_proof(8, "ffi-reserved-secret");
+        let op_id = uuid::Uuid::new_v4();
+        reserved.state = State::Reserved;
+        reserved.used_by_operation = Some(op_id);
+
+        let mut spent = make_test_proof(16, "ffi-spent-secret");
+        spent.state = State::Spent;
+
+        let fresh = make_test_proof(32, "ffi-fresh-secret");
+
+        localstore
+            .update_proofs(vec![reserved.clone(), spent.clone()], vec![])
+            .await
+            .unwrap();
+
+        let mut reserved_unspent = reserved.clone();
+        reserved_unspent.state = State::Unspent;
+        reserved_unspent.used_by_operation = None;
+        let mut spent_unspent = spent.clone();
+        spent_unspent.state = State::Unspent;
+
+        localstore
+            .insert_proofs_if_absent(vec![reserved_unspent, spent_unspent, fresh.clone()])
+            .await
+            .unwrap();
+
+        let stored = localstore
+            .get_proofs_by_ys(vec![reserved.y, spent.y, fresh.y])
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        let stored_reserved = stored.iter().find(|p| p.y == reserved.y).unwrap();
+        assert_eq!(stored_reserved.state, State::Reserved);
+        assert_eq!(stored_reserved.used_by_operation, Some(op_id));
+        let stored_spent = stored.iter().find(|p| p.y == spent.y).unwrap();
+        assert_eq!(stored_spent.state, State::Spent);
+        let stored_fresh = stored.iter().find(|p| p.y == fresh.y).unwrap();
+        assert_eq!(stored_fresh.state, State::Unspent);
+
+        drop(localstore);
+        let _ = std::fs::remove_file(path);
+    }
+
+    struct PausingCustomWalletDb {
+        inner: Arc<dyn WalletDatabase>,
+        pause_after_absence_read: std::sync::atomic::AtomicBool,
+        absence_read_done: Arc<tokio::sync::Notify>,
+        resume_upsert: Arc<tokio::sync::Notify>,
+        update_proofs_entered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    macro_rules! impl_pausing_custom_wallet_db {
+        (
+            overrides { $($overrides:tt)* }
+            delegate {
+                $(async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> Result<$ret:ty, FfiError>;)*
+            }
+        ) => {
+            #[async_trait::async_trait]
+            impl WalletDatabase for PausingCustomWalletDb {
+                $($overrides)*
+                $(
+                    async fn $name(&self $(, $arg : $ty)*) -> Result<$ret, FfiError> {
+                        self.inner.$name($($arg),*).await
+                    }
+                )*
+            }
+        };
+    }
+
+    impl_pausing_custom_wallet_db! {
+        overrides {
+            async fn get_proofs_by_ys(&self, ys: Vec<PublicKey>) -> Result<Vec<ProofInfo>, FfiError> {
+                let result = self.inner.get_proofs_by_ys(ys).await?;
+                if result.is_empty()
+                    && self
+                        .pause_after_absence_read
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.absence_read_done.notify_one();
+                    self.resume_upsert.notified().await;
+                }
+                Ok(result)
+            }
+
+            async fn update_proofs(
+                &self,
+                added: Vec<ProofInfo>,
+                removed_ys: Vec<PublicKey>,
+            ) -> Result<(), FfiError> {
+                self.update_proofs_entered
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.update_proofs(added, removed_ys).await
+            }
+        }
+        delegate {
+            async fn get_mint(&self, mint_url: MintUrl) -> Result<Option<MintInfo>, FfiError>;
+            async fn get_mints(&self) -> Result<HashMap<MintUrl, Option<MintInfo>>, FfiError>;
+            async fn get_mint_keysets(&self, mint_url: MintUrl) -> Result<Option<Vec<KeySetInfo>>, FfiError>;
+            async fn get_keyset_by_id(&self, keyset_id: Id) -> Result<Option<KeySetInfo>, FfiError>;
+            async fn get_mint_quote(&self, quote_id: String) -> Result<Option<MintQuote>, FfiError>;
+            async fn get_mint_quotes(&self) -> Result<Vec<MintQuote>, FfiError>;
+            async fn get_unissued_mint_quotes(&self) -> Result<Vec<MintQuote>, FfiError>;
+            async fn get_melt_quote(&self, quote_id: String) -> Result<Option<MeltQuote>, FfiError>;
+            async fn get_melt_quotes(&self) -> Result<Vec<MeltQuote>, FfiError>;
+            async fn get_keys(&self, id: Id) -> Result<Option<Keys>, FfiError>;
+            async fn get_proofs(
+                &self,
+                mint_url: Option<MintUrl>,
+                unit: Option<CurrencyUnit>,
+                state: Option<Vec<ProofState>>,
+                spending_conditions: Option<Vec<SpendingConditions>>,
+            ) -> Result<Vec<ProofInfo>, FfiError>;
+            async fn get_balance(
+                &self,
+                mint_url: Option<MintUrl>,
+                unit: Option<CurrencyUnit>,
+                state: Option<Vec<ProofState>>,
+                keyset_filter: Option<BalanceKeysetFilter>,
+            ) -> Result<u64, FfiError>;
+            async fn get_transaction(&self, transaction_id: TransactionId) -> Result<Option<Transaction>, FfiError>;
+            async fn list_transactions(
+                &self,
+                mint_url: Option<MintUrl>,
+                direction: Option<TransactionDirection>,
+                unit: Option<CurrencyUnit>,
+            ) -> Result<Vec<Transaction>, FfiError>;
+            async fn kv_read(&self, primary_namespace: String, secondary_namespace: String, key: String) -> Result<Option<Vec<u8>>, FfiError>;
+            async fn kv_list(&self, primary_namespace: String, secondary_namespace: String) -> Result<Vec<String>, FfiError>;
+            async fn add_p2pk_key(&self, pubkey: PublicKey, derivation_path: String, derivation_index: u32) -> Result<(), FfiError>;
+            async fn get_p2pk_key(&self, pubkey: PublicKey) -> Result<Option<P2PKSigningKey>, FfiError>;
+            async fn list_p2pk_keys(&self) -> Result<Vec<P2PKSigningKey>, FfiError>;
+            async fn latest_p2pk(&self) -> Result<Option<P2PKSigningKey>, FfiError>;
+            async fn kv_write(&self, primary_namespace: String, secondary_namespace: String, key: String, value: Vec<u8>) -> Result<(), FfiError>;
+            async fn kv_remove(&self, primary_namespace: String, secondary_namespace: String, key: String) -> Result<(), FfiError>;
+            async fn update_proofs_state(&self, ys: Vec<PublicKey>, state: ProofState) -> Result<(), FfiError>;
+            async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError>;
+            async fn remove_transaction(&self, transaction_id: TransactionId) -> Result<(), FfiError>;
+            async fn update_mint_url(&self, old_mint_url: MintUrl, new_mint_url: MintUrl) -> Result<(), FfiError>;
+            async fn increment_keyset_counter(&self, keyset_id: Id, count: u32) -> Result<u32, FfiError>;
+            async fn increment_derivation_counter(&self, namespace: String, count: u32) -> Result<u32, FfiError>;
+            async fn reserve_derivation_index(&self, namespace: String, minimum_index: u32) -> Result<u32, FfiError>;
+            async fn add_mint(&self, mint_url: MintUrl, mint_info: Option<MintInfo>) -> Result<(), FfiError>;
+            async fn remove_mint(&self, mint_url: MintUrl) -> Result<(), FfiError>;
+            async fn add_mint_keysets(&self, mint_url: MintUrl, keysets: Vec<KeySetInfo>) -> Result<(), FfiError>;
+            async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), FfiError>;
+            async fn remove_mint_quote(&self, quote_id: String) -> Result<(), FfiError>;
+            async fn add_melt_quote(&self, quote: MeltQuote) -> Result<(), FfiError>;
+            async fn remove_melt_quote(&self, quote_id: String) -> Result<(), FfiError>;
+            async fn add_keys(&self, keyset: KeySet) -> Result<(), FfiError>;
+            async fn remove_keys(&self, id: Id) -> Result<(), FfiError>;
+            async fn add_saga(&self, saga_json: String) -> Result<(), FfiError>;
+            async fn get_saga(&self, id: String) -> Result<Option<String>, FfiError>;
+            async fn update_saga(&self, saga_json: String) -> Result<bool, FfiError>;
+            async fn delete_saga(&self, id: String) -> Result<(), FfiError>;
+            async fn get_incomplete_sagas(&self) -> Result<Vec<String>, FfiError>;
+            async fn reserve_proofs(&self, ys: Vec<PublicKey>, operation_id: String) -> Result<(), FfiError>;
+            async fn release_proofs(&self, operation_id: String) -> Result<(), FfiError>;
+            async fn get_reserved_proofs(&self, operation_id: String) -> Result<Vec<ProofInfo>, FfiError>;
+            async fn reserve_melt_quote(&self, quote_id: String, operation_id: String) -> Result<(), FfiError>;
+            async fn release_melt_quote(&self, operation_id: String) -> Result<(), FfiError>;
+            async fn reserve_mint_quote(&self, quote_id: String, operation_id: String) -> Result<(), FfiError>;
+            async fn release_mint_quote(&self, operation_id: String) -> Result<(), FfiError>;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ffi_custom_store_preserves_concurrent_proof_reservation() {
+        let backing_db = crate::sqlite::WalletSqliteDatabase::new_in_memory().unwrap();
+        let absence_read_done = Arc::new(tokio::sync::Notify::new());
+        let resume_upsert = Arc::new(tokio::sync::Notify::new());
+        let update_proofs_entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let custom_store: Arc<dyn WalletDatabase> = Arc::new(PausingCustomWalletDb {
+            inner: backing_db as Arc<dyn WalletDatabase>,
+            pause_after_absence_read: std::sync::atomic::AtomicBool::new(true),
+            absence_read_done: absence_read_done.clone(),
+            resume_upsert: resume_upsert.clone(),
+            update_proofs_entered: update_proofs_entered.clone(),
+        });
+
+        // Construct two independent wallets via the public constructor over the
+        // same custom store so each gets its own bridge instance.
+        let mnemonic = bip39::Mnemonic::generate(12).unwrap().to_string();
+        let new_wallet = || {
+            crate::wallet::Wallet::new(
+                "https://mint.example.com".to_string(),
+                CurrencyUnit::Sat,
+                mnemonic.clone(),
+                WalletStore::Custom {
+                    db: custom_store.clone(),
+                },
+                crate::WalletConfig {
+                    target_proof_count: None,
+                    rate_limit: None,
+                },
+            )
+            .unwrap()
+        };
+        let wallet1 = new_wallet();
+        let wallet2 = new_wallet();
+        let bridge1 = wallet1.inner().localstore.clone();
+        let bridge2 = wallet2.inner().localstore.clone();
+
+        let info = make_test_proof(8, "ffi-custom-concurrent-secret");
+        let op_id = uuid::Uuid::new_v4();
+        let y = info.y;
+
+        // Bridge 2 begins `insert_proofs_if_absent` on an empty store and pauses
+        // right after its `get_proofs_by_ys` absence read, before its upsert.
+        let info_for_bridge2 = info.clone();
+        let bridge2_task = tokio::spawn(async move {
+            bridge2
+                .insert_proofs_if_absent(vec![info_for_bridge2])
+                .await
+                .unwrap();
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            absence_read_done.notified(),
+        )
+        .await
+        .expect("bridge2 should reach absence read");
+
+        // Bridge 1 concurrently attempts to insert and reserve the same proof.
+        // Without cross-bridge serialization, Bridge 1 would interleave here
+        // and Bridge 2's later upsert would reset the reservation to Unspent.
+        let info_for_bridge1 = info.clone();
+        let bridge1_for_task = bridge1.clone();
+        let bridge1_task = tokio::spawn(async move {
+            bridge1_for_task
+                .update_proofs(vec![info_for_bridge1], vec![])
+                .await
+                .unwrap();
+            bridge1_for_task
+                .reserve_proofs(vec![y], &op_id)
+                .await
+                .unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            update_proofs_entered.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "bridge1 must not interleave its write while bridge2 is between absence read and upsert"
+        );
+
+        resume_upsert.notify_one();
+
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(bridge1_task, bridge2_task)
+        })
+        .await
+        .expect("both bridges should complete without deadlock");
+        r1.unwrap();
+        r2.unwrap();
+
+        let stored = bridge1.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(op_id));
+    }
+
+    #[test]
+    fn ffi_wallet_outlives_dropped_repository_on_sync_caller() {
+        let path = temp_sqlite_path("cdk-ffi-repo-lifetime");
+        let mnemonic = bip39::Mnemonic::generate(12).unwrap().to_string();
+        let repo = crate::wallet_repository::WalletRepository::new_with_config(
+            mnemonic,
+            WalletStore::Sqlite {
+                path: path.to_string_lossy().to_string(),
+            },
+            crate::wallet_repository::WalletRepositoryConfig::default(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mint_url = MintUrl {
+            url: "https://mint.example.com".to_string(),
+        };
+        let wallet = rt.block_on(async {
+            repo.create_wallet(mint_url.clone(), Some(CurrencyUnit::Sat), None)
+                .await
+                .unwrap();
+            repo.get_wallet(mint_url, CurrencyUnit::Sat).await.unwrap()
+        });
+
+        // Drop the repository; the retained wallet's store must still own the runtime.
+        drop(repo);
+
+        let balance = rt.block_on(async { wallet.total_balance().await.unwrap() });
+        assert_eq!(balance.value, 0);
+
+        drop(wallet);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_wallet_store_builtin_sqlite_uses_native_dispatch_and_unregisters_on_drop() {
+        let sqlite_db = crate::sqlite::WalletSqliteDatabase::new_in_memory().unwrap();
+        let ffi_db: Arc<dyn WalletDatabase> = sqlite_db.clone();
+        assert!(
+            lookup_native_wallet_db(&ffi_db).is_some(),
+            "built-in WalletSqliteDatabase must register its native handle"
+        );
+
+        let localstore = create_cdk_database_from_ffi(
+            resolve_wallet_store(WalletStore::Custom { db: ffi_db.clone() }).unwrap(),
+        );
+
+        let mut reserved = make_test_proof(8, "ffi-custom-builtin-sqlite-secret");
+        let op_id = uuid::Uuid::new_v4();
+        reserved.state = State::Reserved;
+        reserved.used_by_operation = Some(op_id);
+        let y = reserved.y;
+
+        localstore
+            .update_proofs(vec![reserved.clone()], vec![])
+            .await
+            .unwrap();
+
+        let mut overwrite = reserved;
+        overwrite.state = State::Unspent;
+        overwrite.used_by_operation = None;
+        localstore
+            .insert_proofs_if_absent(vec![overwrite])
+            .await
+            .unwrap();
+
+        let stored = localstore.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(op_id));
+
+        let key = Arc::as_ptr(&sqlite_db) as *const () as usize;
+        drop(localstore);
+        drop(ffi_db);
+        drop(sqlite_db);
+
+        let registry = native_wallet_db_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !registry.contains_key(&key),
+            "built-in FFI database handle must unregister on Drop"
+        );
+    }
+
+    #[cfg(feature = "supabase")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_wallet_store_builtin_supabase_uses_native_ignore_duplicates() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_server = Arc::clone(&captured);
+
+        let server_thread = std::thread::spawn(move || {
+            // Serve:
+            // 1. GET wallet_encryption_metadata -> []
+            // 2. POST wallet_encryption_metadata -> 201
+            // 3. POST proof?on_conflict=y,wallet_id -> 201
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                captured_server.lock().unwrap().push(req);
+
+                let response = if first_line.starts_with("GET ") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                } else {
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let supabase_db = crate::supabase::WalletSupabaseDatabase::new(
+            format!("http://{addr}"),
+            "test-api-key".to_string(),
+        )
+        .await
+        .unwrap();
+        supabase_db
+            .set_encryption_password("test-password".to_string())
+            .await
+            .unwrap();
+
+        let ffi_db: Arc<dyn WalletDatabase> = supabase_db.clone();
+        assert!(
+            lookup_native_wallet_db(&ffi_db).is_some(),
+            "built-in WalletSupabaseDatabase must register its native handle"
+        );
+
+        let localstore = create_cdk_database_from_ffi(
+            resolve_wallet_store(WalletStore::Custom { db: ffi_db }).unwrap(),
+        );
+
+        let info = make_test_proof(8, "ffi-custom-builtin-supabase-secret");
+
+        localstore
+            .insert_proofs_if_absent(vec![info])
+            .await
+            .unwrap();
+
+        server_thread.join().unwrap();
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let insert_req = &requests[2];
+        assert!(
+            insert_req.starts_with("POST /rest/v1/proof?on_conflict=y,wallet_id "),
+            "expected native Supabase insert-if-absent request, got: {insert_req}"
+        );
+        let lower = insert_req.to_ascii_lowercase();
+        assert!(
+            lower.contains("prefer: resolution=ignore-duplicates,missing=default"),
+            "expected ignore-duplicates Prefer header, got: {insert_req}"
+        );
+
+        let key = Arc::as_ptr(&supabase_db) as *const () as usize;
+        drop(localstore);
+        drop(supabase_db);
+        let registry = native_wallet_db_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!registry.contains_key(&key));
     }
 }
