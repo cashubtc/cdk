@@ -16,11 +16,13 @@ use cdk_common::nuts::{
     MintMethodSettings, MintVersion, MppMethodSettings, Proof,
 };
 use cdk_common::wallet::{MeltQuote, MintQuote};
+use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
 use cdk_common::{
     Amount, CheckStateRequest, CheckStateResponse, MeltQuoteCreateResponse, MeltQuoteRequest,
     MeltQuoteResponse, MeltRequest, MintQuoteRequest, MintQuoteResponse, MintRequest, MintResponse,
     RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -508,6 +510,27 @@ pub struct MockMintConnector {
     /// Unlike `check_state_response`, this answers for the ys the wallet
     /// actually asked about (unknown ys are Unspent).
     pub proof_states: Mutex<HashMap<crate::nuts::PublicKey, State>>,
+    /// Answer for every post_check_state call neither of the above covers.
+    ///
+    /// For a caller that polls on a timer and cannot stage one response per
+    /// call. The one-shot still wins while it holds a response, and so does
+    /// `proof_states` while it holds any.
+    pub standing_check_state_response: Mutex<Option<CheckStateResponse>>,
+    /// Captured post_check_state requests.
+    pub check_state_requests: Mutex<Vec<CheckStateRequest>>,
+    /// One socket pair for connect_websocket to hand over, for driving the
+    /// NUT-17 loop against a scripted peer.
+    pub websocket_pair: Mutex<Option<(WsSender, WsReceiver)>>,
+    /// What connect_websocket fails with once no pair is left to hand over.
+    ///
+    /// A function pointer because [`WsError`] is not `Clone`, so every call
+    /// rebuilds the same error; a caller that retries sees it again.
+    pub websocket_error: Mutex<Option<fn() -> WsError>>,
+    /// How many times connect_websocket was called.
+    pub websocket_attempts: Mutex<usize>,
+    /// Holds connect_websocket until notified, so a test can park the wallet
+    /// in its connect phase and act while it waits there.
+    pub websocket_connect_gate: Mutex<Option<Arc<Notify>>>,
     /// Response for post_restore calls
     pub restore_response: Mutex<Option<Result<RestoreResponse, Error>>>,
     /// Response for get_melt_quote_status calls
@@ -609,6 +632,12 @@ impl MockMintConnector {
             mint_info: Mutex::new(mint_info),
             check_state_response: Mutex::new(None),
             proof_states: Mutex::new(HashMap::new()),
+            standing_check_state_response: Mutex::new(None),
+            check_state_requests: Mutex::new(Vec::new()),
+            websocket_pair: Mutex::new(None),
+            websocket_error: Mutex::new(None),
+            websocket_attempts: Mutex::new(0),
+            websocket_connect_gate: Mutex::new(None),
             restore_response: Mutex::new(None),
             melt_quote_status_response: Mutex::new(None),
             melt_quote_status_responses: Mutex::new(std::collections::VecDeque::new()),
@@ -647,6 +676,31 @@ impl MockMintConnector {
     /// Set the state the mock mint reports for a proof `y`.
     pub fn set_proof_state(&self, y: crate::nuts::PublicKey, state: State) {
         self.proof_states.lock().unwrap().insert(y, state);
+    }
+
+    pub fn set_standing_check_state_response(&self, response: CheckStateResponse) {
+        *self.standing_check_state_response.lock().unwrap() = Some(response);
+    }
+
+    pub fn check_state_requests(&self) -> Vec<CheckStateRequest> {
+        self.check_state_requests.lock().unwrap().clone()
+    }
+
+    pub fn set_websocket_error(&self, error: fn() -> WsError) {
+        *self.websocket_error.lock().unwrap() = Some(error);
+    }
+
+    pub fn set_websocket_pair(&self, pair: (WsSender, WsReceiver)) {
+        *self.websocket_pair.lock().unwrap() = Some(pair);
+    }
+
+    pub fn websocket_attempts(&self) -> usize {
+        *self.websocket_attempts.lock().unwrap()
+    }
+
+    /// Park every later connect_websocket call until `gate` is notified.
+    pub fn set_websocket_connect_gate(&self, gate: Arc<Notify>) {
+        *self.websocket_connect_gate.lock().unwrap() = Some(gate);
     }
 
     pub fn set_mint_keys_response(&self, response: Result<Vec<KeySet>, Error>) {
@@ -923,6 +977,30 @@ impl MockMintConnector {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl MintConnector for MockMintConnector {
+    /// Never dials a socket, so a subscribing wallet under test reaches no
+    /// network through the trait's default implementation.
+    async fn connect_websocket(
+        &self,
+        _url: &str,
+        _headers: &[(&str, &str)],
+    ) -> Result<(WsSender, WsReceiver), WsError> {
+        *self.websocket_attempts.lock().unwrap() += 1;
+
+        let gate = self.websocket_connect_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+
+        if let Some(pair) = self.websocket_pair.lock().unwrap().take() {
+            return Ok(pair);
+        }
+
+        Err(match *self.websocket_error.lock().unwrap() {
+            Some(error) => error(),
+            None => WsError::NotSupported("MockMintConnector serves no websocket".to_string()),
+        })
+    }
+
     fn ensure_payment_request_deliverable(&self, url: &str) -> Result<(), Error> {
         match *self.payment_request_deliverability.lock().unwrap() {
             PaymentRequestDeliverability::Unsupported => {
@@ -1117,27 +1195,36 @@ impl MintConnector for MockMintConnector {
         &self,
         request: CheckStateRequest,
     ) -> Result<CheckStateResponse, Error> {
+        self.check_state_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+
         if let Some(response) = self.check_state_response.lock().unwrap().take() {
             return response;
         }
 
-        let proof_states = self.proof_states.lock().unwrap();
-        assert!(
-            !proof_states.is_empty(),
-            "MockMintConnector: post_check_state called without configured response"
-        );
+        let proof_states = self.proof_states.lock().unwrap().clone();
+        if !proof_states.is_empty() {
+            return Ok(CheckStateResponse {
+                states: request
+                    .ys
+                    .into_iter()
+                    .map(|y| ProofState {
+                        y,
+                        state: proof_states.get(&y).copied().unwrap_or(State::Unspent),
+                        witness: None,
+                    })
+                    .collect(),
+            });
+        }
 
-        Ok(CheckStateResponse {
-            states: request
-                .ys
-                .into_iter()
-                .map(|y| ProofState {
-                    y,
-                    state: proof_states.get(&y).copied().unwrap_or(State::Unspent),
-                    witness: None,
-                })
-                .collect(),
-        })
+        Ok(self
+            .standing_check_state_response
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("MockMintConnector: post_check_state called without configured response"))
     }
 
     async fn post_restore(&self, _request: RestoreRequest) -> Result<RestoreResponse, Error> {
