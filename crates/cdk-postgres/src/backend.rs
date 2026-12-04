@@ -97,8 +97,8 @@ impl SqlBackend for PostgresBackend {
     type Transaction = PostgresTransaction;
 
     fn new(config: Self::Config) -> Result<Self, Error> {
-        let max_connections = config.max_connections();
-        let connection_timeout = config.connection_timeout();
+        let max_connections = config.max_connections()?;
+        let connection_timeout = config.connection_timeout()?;
         let (driver, tls) = config.driver_config()?;
         // `Fast` only checks that the connection is still open, like the pool
         // this replaces. `Clean` must not be used: `DISCARD ALL` would reset
