@@ -574,7 +574,8 @@
             '';
             postgres-tests = mkDepsCiLayer "postgres-tests" ''
               cargo clippy --profile ci -p cdk-postgres
-              cargo test --profile ci -p cdk-postgres --no-run
+              cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus
+              cargo test --profile ci -p cdk-postgres --features prometheus --no-run
               cargo test --profile ci -p cdk-integration-tests --test signatory_rotation --no-run
             '';
           };
@@ -1878,8 +1879,9 @@
                 CDK_MINTD_DATABASE_URL = "postgresql://${postgresConf.pgUser}:${postgresConf.pgPassword}@localhost:${postgresConf.pgPort}/${postgresConf.pgDatabase}";
                 buildPhaseCargoCommand = ''
                   cargo clippy --profile ci -p cdk-postgres -- -D warnings
+                  cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus -- -D warnings
                   start-postgres
-                  cargo test --profile ci -p cdk-postgres -- --test-threads 8
+                  cargo test --profile ci -p cdk-postgres --features prometheus -- --test-threads 8
                   cargo test --profile ci -p cdk-integration-tests --test signatory_rotation
                   stop-postgres
                 '';
