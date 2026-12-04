@@ -115,15 +115,12 @@ fuzz_target!(|input: Input| {
         };
 
         // Single-proof pairing verification must accept the honest proof...
-        batch_verify_bls_messages(&[mint_secret.public_key()], &[c], &[p.secret.as_slice()])
+        batch_verify_bls_messages(&[mint_secret.public_key()], &[c], &[&p.secret])
             .expect("honest v3 proof must verify");
         // ...and reject a different message.
         let mut wrong = p.secret.clone();
         wrong.push(0xff);
-        assert!(
-            batch_verify_bls_messages(&[mint_secret.public_key()], &[c], &[wrong.as_slice()])
-                .is_err()
-        );
+        assert!(batch_verify_bls_messages(&[mint_secret.public_key()], &[c], &[&wrong]).is_err());
 
         mint_pubkeys.push(mint_secret.public_key());
         signatures.push(c);

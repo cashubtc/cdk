@@ -218,6 +218,7 @@ pub fn construct_proofs(
             witness: None,
             dleq,
             p2pk_e: None,
+            spend_info: None,
         };
 
         proofs.push(proof);
@@ -290,23 +291,6 @@ pub fn verify_proof_with_mint_key(
     )
 }
 
-/// Verify BLS blind signature using pairings.
-pub fn verify_bls_blind_signature(
-    mint_pubkey: MintPublicKey,
-    blinded_signature: DhkePoint,
-    blinded_message: DhkePoint,
-) -> Result<(), Error> {
-    if bls::verify_blind_signature_pairing(
-        &blinded_signature.as_bls()?,
-        &blinded_message.as_bls()?,
-        &mint_pubkey.as_bls()?,
-    ) {
-        return Ok(());
-    }
-
-    Err(Error::TokenNotVerified)
-}
-
 /// Batch verify BLS proofs using pairings.
 pub fn batch_verify_bls_messages(
     mint_pubkeys: &[MintPublicKey],
@@ -323,6 +307,39 @@ pub fn batch_verify_bls_messages(
         .collect::<Result<Vec<_>, _>>()?;
 
     if bls::batch_verify_pairing(&mint_pubkeys, &unblinded_messages, messages) {
+        return Ok(());
+    }
+
+    Err(Error::TokenNotVerified)
+}
+
+/// Verify BLS blind signatures together with one batched pairing check.
+///
+/// Checks `e(blinded_signature, G2) == e(blinded_message, mint_pubkey)` for
+/// each `(mint_pubkey, blinded_signature, blinded_message)` triple.
+pub fn batch_verify_bls_blind_signatures(
+    mint_pubkeys: &[MintPublicKey],
+    blinded_signatures: &[DhkePoint],
+    blinded_messages: &[DhkePoint],
+) -> Result<(), Error> {
+    let mint_pubkeys = mint_pubkeys
+        .iter()
+        .map(MintPublicKey::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+    let blinded_signatures = blinded_signatures
+        .iter()
+        .map(DhkePoint::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+    let blinded_messages = blinded_messages
+        .iter()
+        .map(DhkePoint::as_bls)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if bls::batch_verify_blind_signature_pairing(
+        &mint_pubkeys,
+        &blinded_signatures,
+        &blinded_messages,
+    ) {
         return Ok(());
     }
 
@@ -575,13 +592,20 @@ mod tests {
         .pop()
         .expect("one proof");
 
-        let message = [proof.secret.as_bytes()];
-        batch_verify_bls_messages(&[mint_secret.public_key()], &[proof.c], &message)
-            .expect("valid pairing");
-        let wrong_mint_pubkey = MintSecretKey::bls_from_slice(&[8u8; 32])
-            .unwrap()
-            .public_key();
-        assert!(batch_verify_bls_messages(&[wrong_mint_pubkey], &[proof.c], &message).is_err());
+        batch_verify_bls_messages(
+            &[mint_secret.public_key()],
+            &[proof.c],
+            &[proof.secret.as_bytes()],
+        )
+        .expect("valid pairing");
+        assert!(batch_verify_bls_messages(
+            &[MintSecretKey::bls_from_slice(&[8u8; 32])
+                .unwrap()
+                .public_key()],
+            &[proof.c],
+            &[proof.secret.as_bytes()]
+        )
+        .is_err());
     }
 
     #[test]
@@ -661,7 +685,7 @@ mod tests {
         batch_verify_bls_messages(
             &[mint_secret.public_key()],
             &[unblinded_signature],
-            &[secret_msg.as_slice()],
+            &[secret_msg],
         )
         .expect("pairing verification");
     }
@@ -675,23 +699,24 @@ mod tests {
         let mint_secret = MintSecretKey::generate_bls().expect("OS randomness");
         let blinded_signature = sign_message(&mint_secret, &blinded).expect("sign");
 
-        verify_bls_blind_signature(mint_secret.public_key(), blinded_signature, blinded)
-            .expect("valid blind signature pairing");
+        let verify = |mint_pubkey, blinded_message| {
+            batch_verify_bls_blind_signatures(
+                &[mint_pubkey],
+                &[blinded_signature],
+                &[blinded_message],
+            )
+        };
+        verify(mint_secret.public_key(), blinded).expect("valid blind signature pairing");
 
         let wrong_mint_pubkey = MintSecretKey::generate_bls()
             .expect("OS randomness")
             .public_key();
-        assert!(verify_bls_blind_signature(wrong_mint_pubkey, blinded_signature, blinded).is_err());
+        assert!(verify(wrong_mint_pubkey, blinded).is_err());
 
         let (wrong_blinded, _) =
             blind_message_for_version(b"wrong_message", None, KeySetVersion::Version02)
                 .expect("blind");
-        assert!(verify_bls_blind_signature(
-            mint_secret.public_key(),
-            blinded_signature,
-            wrong_blinded
-        )
-        .is_err());
+        assert!(verify(mint_secret.public_key(), wrong_blinded).is_err());
     }
 
     #[test]
@@ -761,7 +786,7 @@ mod tests {
         batch_verify_bls_messages(
             &[mint_secret.public_key()],
             &[unblinded_signature],
-            &[secret_msg.as_slice()],
+            &[secret_msg],
         )
         .expect("pairing verification");
 
@@ -944,5 +969,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(y, expected_y);
+    }
+
+    /// tests/00-tests.md transcript vectors: the mint's blind signatures
+    /// under keyset 022546ab... (scalars 7, 13, 29, 71 for 1, 2, 4, 8)
+    #[test]
+    fn test_v3_transcript_vector_blind_signatures() {
+        let scalar =
+            |n: u8| MintSecretKey::bls_from_slice(&[[0u8; 31].as_slice(), &[n]].concat()).unwrap();
+        let b = |hex: &str| DhkePoint::from_hex_for_version(hex, KeySetVersion::Version02).unwrap();
+        let b1 = b("b42a0bcc39598db1dca617aeea6bc367f2566636826dc961a54faae15b3b8d10afc1cb0206e70ab3b0e12c2b9478cd55");
+        let b2 = b("a14669f181e074cc466e2a165c47ab7db5b3939e42b349f1201874033943ef279f36476e627ab1c937e8ea6a76448fc2");
+        // Partial mint: 4 sat on the first B_
+        assert_eq!(
+            sign_message(&scalar(29), &b1).unwrap().to_hex(),
+            "98a471f36a34323f96a1b5783bd98829f9fc69687a9c4f6774c23d89b8f0f2c93e8510992c7942e1980746138c90ae26"
+        );
+        // Melt change: 1 and 2 sat on the blank outputs, in order
+        assert_eq!(
+            sign_message(&scalar(7), &b1).unwrap().to_hex(),
+            "b8323ba04c279ce45cfd572020ceedd2925f5112769fdc97f8669f9b0e9080d78cc28c1846d59157f8fa6e329c90ad3d"
+        );
+        assert_eq!(
+            sign_message(&scalar(13), &b2).unwrap().to_hex(),
+            "a5845c6eff7c6eb2a1b17e7579ed880c1b335e137f1527c143b82c7e606f366bee79d7f9937799fb9941f1e9a060c752"
+        );
     }
 }
