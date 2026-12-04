@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 
+use cdk_sql_common::database::SqlBackend;
 use tokio_postgres::config::{Host, SslMode as PgSslMode};
 
 use super::*;
@@ -317,5 +318,37 @@ fn quoted_or_escaped_schema_records_the_legacy_literal_name() {
         let config = PgConfig::from(input);
         assert_eq!(config.schema.as_deref(), Some(schema), "{input}");
         assert_eq!(config.legacy_schema.as_deref(), legacy, "{input}");
+    }
+}
+
+#[test]
+fn max_connections_must_be_between_one_and_the_limit() {
+    for (max_connections, valid) in [
+        (0, false),
+        (1, true),
+        (MAX_CONNECTIONS_LIMIT, true),
+        (MAX_CONNECTIONS_LIMIT + 1, false),
+        (usize::MAX, false),
+    ] {
+        let config = PgConfig::new("host=localhost", None, Some(max_connections), None);
+        assert_eq!(config.validate().is_ok(), valid, "{max_connections}");
+        assert_eq!(
+            crate::PostgresBackend::new(config).is_ok(),
+            valid,
+            "{max_connections}"
+        );
+    }
+}
+
+#[test]
+fn connection_timeout_must_be_at_least_one_second() {
+    for (timeout_secs, valid) in [(Some(0), false), (Some(1), true), (None, true)] {
+        let config = PgConfig::new("host=localhost", None, None, timeout_secs);
+        assert_eq!(config.validate().is_ok(), valid, "{timeout_secs:?}");
+        assert_eq!(
+            crate::PostgresBackend::new(config).is_ok(),
+            valid,
+            "{timeout_secs:?}"
+        );
     }
 }

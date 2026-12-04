@@ -13,6 +13,10 @@ use crate::SslMode;
 /// Default maximum number of connections in the pool
 const DEFAULT_MAX_CONNECTIONS: usize = 20;
 
+/// Largest accepted pool size. Deadpool allocates every slot when the pool is
+/// built, so an unbounded value can abort the process.
+const MAX_CONNECTIONS_LIMIT: usize = 1000;
+
 /// Default connection timeout in seconds
 const DEFAULT_CONNECTION_TIMEOUT_SECS: u64 = 10;
 
@@ -52,6 +56,13 @@ pub(crate) enum ConfigError {
     Schema,
     #[error("Invalid PostgreSQL connection string")]
     ConnectionString,
+    #[error(
+        "PostgreSQL max_connections must be between 1 and {}",
+        MAX_CONNECTIONS_LIMIT
+    )]
+    MaxConnections,
+    #[error("PostgreSQL connection_timeout must be at least 1 second")]
+    ConnectionTimeout,
     #[error(
         "The configured PostgreSQL schema name contains quotes or escapes, and a schema \
          with the literal name earlier versions used exists. Rename that schema to the \
@@ -104,11 +115,14 @@ impl PgConfig {
         }
     }
 
-    /// Validate connection parameters and construct the configured TLS connector.
+    /// Validate connection parameters, the pool size, the timeout, and
+    /// construct the configured TLS connector.
     ///
     /// Does not open a connection or verify the server's certificate. Uses the
     /// same TLS policy and connector construction as connection establishment.
     pub fn validate(&self) -> Result<(), Error> {
+        self.max_connections()?;
+        self.connection_timeout()?;
         self.driver_config().map(|_| ())
     }
 
@@ -146,14 +160,22 @@ impl PgConfig {
         Ok((driver, policy))
     }
 
-    /// Maximum number of pooled connections.
-    pub(crate) fn max_connections(&self) -> usize {
-        self.max_connections
+    /// Maximum number of pooled connections, between 1 and
+    /// [`MAX_CONNECTIONS_LIMIT`].
+    pub(crate) fn max_connections(&self) -> Result<usize, ConfigError> {
+        match (1..=MAX_CONNECTIONS_LIMIT).contains(&self.max_connections) {
+            true => Ok(self.max_connections),
+            false => Err(ConfigError::MaxConnections),
+        }
     }
 
-    /// Timeout for waiting on, creating, and recycling a pooled connection.
-    pub(crate) fn connection_timeout(&self) -> Duration {
-        self.connection_timeout
+    /// Timeout for waiting on, creating, and recycling a pooled connection,
+    /// at least one second.
+    pub(crate) fn connection_timeout(&self) -> Result<Duration, ConfigError> {
+        match self.connection_timeout.is_zero() {
+            false => Ok(self.connection_timeout),
+            true => Err(ConfigError::ConnectionTimeout),
+        }
     }
 
     /// Build the driver configuration and TLS connector used to connect.
