@@ -43,6 +43,7 @@ use cdk_common::{PaymentMethod, SecretKey};
 use tracing::instrument;
 
 use self::compensation::{MintCompensation, ReleaseMintQuote};
+use self::resume::RefusedIssue;
 use self::state::{Finalized, Initial, Prepared, PreparedMintRequest};
 use crate::amount::SplitTarget;
 use crate::dhke::{construct_proofs, hash_to_curve};
@@ -113,6 +114,15 @@ async fn post_unsigned_mint_fallback(
             None
         }
     }
+}
+
+/// Whether a mint's rejection of a sent request leaves open that it issued
+/// the outputs
+///
+/// A request that reaches the mint twice is answered the second time from the
+/// quote as the first left it: issued.
+fn mint_may_have_issued(error: &Error) -> bool {
+    matches!(error, Error::IssuedQuote)
 }
 
 async fn post_mint_request_with_legacy_fallback(
@@ -1190,6 +1200,49 @@ impl<'a> MintSaga<'a, Prepared> {
                     state_data: finalized_data,
                 })
             }
+            // The mint answers a request it already issued with one of these
+            // errors, so they do not show that nothing was issued. Recover
+            // the outputs before giving them up.
+            Err(e) if mint_may_have_issued(&e) => {
+                tracing::warn!(
+                    "Mint saga execution failed ({}) after the request was sent. Checking for issued outputs.",
+                    e
+                );
+                let settled = match wallet.localstore.get_saga(&operation_id).await {
+                    Ok(Some(saga)) => wallet.settle_refused_issue(&saga).await,
+                    Ok(None) => Ok(RefusedIssue::Pending),
+                    Err(db_err) => Err(db_err.into()),
+                };
+                match settled {
+                    Ok(RefusedIssue::Recovered(proofs)) => {
+                        clear_compensations(&mut compensations).await;
+                        Ok(MintSaga {
+                            wallet,
+                            compensations,
+                            state_data: Finalized {
+                                proofs: proofs
+                                    .into_iter()
+                                    .map(|proof_info| proof_info.proof)
+                                    .collect(),
+                            },
+                        })
+                    }
+                    Ok(RefusedIssue::NothingIssued) => {
+                        // Settling released the quote and deleted the saga.
+                        clear_compensations(&mut compensations).await;
+                        Err(e)
+                    }
+                    Ok(RefusedIssue::Pending) => Err(e),
+                    Err(settle_err) => {
+                        tracing::warn!(
+                            "Mint saga {} could not be settled: {}. Keeping it for recovery.",
+                            operation_id,
+                            settle_err
+                        );
+                        Err(e)
+                    }
+                }
+            }
             Err(e) => {
                 if e.is_definitive_failure() {
                     tracing::warn!(
@@ -1596,6 +1649,119 @@ mod tests {
             "npub.cash fallback goes out unsigned"
         );
         assert_eq!(requests[0].1.outputs, requests[2].1.outputs);
+    }
+
+    type TestDb =
+        Arc<dyn cdk_common::database::WalletDatabase<cdk_common::database::Error> + Send + Sync>;
+
+    /// A paid, unlocked quote and the saga prepared to mint it in one output
+    async fn prepared_unlocked_mint<'a>(
+        wallet: &'a Wallet,
+        db: &TestDb,
+    ) -> (String, MintSaga<'a, Prepared>) {
+        let mut mint_quote = test_mint_quote(test_mint_url());
+        mint_quote.state = MintQuoteState::Paid;
+        mint_quote.amount = Some(Amount::from(8));
+        mint_quote.amount_paid = Amount::from(8);
+        let quote_id = mint_quote.id.clone();
+        db.add_mint_quote(mint_quote).await.expect("add mint quote");
+
+        let prepared = MintSaga::new(wallet)
+            .prepare(&quote_id, SplitTarget::Values(vec![Amount::from(8)]), None)
+            .await
+            .expect("prepare mint saga");
+        (quote_id, prepared)
+    }
+
+    /// A mint that already issued a request refuses its repeat because the
+    /// quote is issued. The saga recovers the outputs rather than giving
+    /// them up.
+    #[tokio::test]
+    async fn test_execute_recovers_outputs_when_mint_reports_quote_issued() {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let (quote_id, prepared) = prepared_unlocked_mint(&wallet, &db).await;
+        let operation_id = prepared.state_data.operation_id;
+        let outputs = prepared.state_data.premint_secrets.blinded_messages();
+
+        // The request is refused, yet restore has its signature.
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        // The mock mint signs amount 2^n with the key [n + 1; 32]
+        let key = SecretKey::from_slice(&[4; 32]).expect("valid key");
+        let signature = BlindSignature {
+            amount: Amount::from(8),
+            keyset_id: outputs[0].keyset_id,
+            c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).expect("sign output"),
+            dleq: None,
+        };
+        mock_client._set_restore_response(Ok(crate::nuts::RestoreResponse {
+            outputs,
+            signatures: vec![signature],
+        }));
+
+        let proofs = prepared
+            .execute()
+            .await
+            .expect("issued outputs are recovered")
+            .into_proofs();
+
+        assert_eq!(proofs.total_amount().expect("total"), Amount::from(8));
+        let stored = db
+            .get_proofs(None, None, None, None)
+            .await
+            .expect("get proofs");
+        assert_eq!(stored.len(), 1);
+        assert!(db
+            .get_saga(&operation_id)
+            .await
+            .expect("get saga")
+            .is_none());
+        let quote = db
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("get mint quote")
+            .expect("mint quote exists");
+        assert!(quote.used_by_operation.is_none());
+    }
+
+    /// When the mint has no signatures for the refused request, nothing was
+    /// issued and the saga is compensated as before.
+    #[tokio::test]
+    async fn test_execute_compensates_when_issued_quote_has_no_restorable_outputs() {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let (quote_id, prepared) = prepared_unlocked_mint(&wallet, &db).await;
+        let operation_id = prepared.state_data.operation_id;
+
+        mock_client.push_post_mint_response(Err(Error::IssuedQuote));
+        mock_client._set_restore_response(Ok(crate::nuts::RestoreResponse {
+            outputs: vec![],
+            signatures: vec![],
+        }));
+
+        let result = prepared.execute().await;
+
+        assert!(matches!(result, Err(Error::IssuedQuote)));
+        assert!(db
+            .get_saga(&operation_id)
+            .await
+            .expect("get saga")
+            .is_none());
+        let quote = db
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("get mint quote")
+            .expect("mint quote exists");
+        assert!(quote.used_by_operation.is_none());
+        let stored = db
+            .get_proofs(None, None, None, None)
+            .await
+            .expect("get proofs");
+        assert!(stored.is_empty());
     }
 
     #[tokio::test]

@@ -36,6 +36,17 @@ fn is_mint_limit_error(error: &Error) -> bool {
     )
 }
 
+/// How settling a mint request the mint refused ended
+#[derive(Debug)]
+pub(crate) enum RefusedIssue {
+    /// The mint had issued the outputs; these are their proofs
+    Recovered(Vec<ProofInfo>),
+    /// The mint issued nothing and the saga was compensated
+    NothingIssued,
+    /// The outcome could not be decided; the saga is kept
+    Pending,
+}
+
 impl Wallet {
     /// Resume an incomplete issue saga after crash recovery.
     ///
@@ -169,6 +180,71 @@ impl Wallet {
                 );
                 Ok(RecoveryAction::Skipped)
             }
+        }
+    }
+
+    /// Settle a mint request that the mint refused after it was sent.
+    ///
+    /// The refusal shows the mint is done with the request, so `/restore`
+    /// decides it: a signature for every output means the mint had issued
+    /// the request, and none means it never did. Crash recovery cannot read
+    /// an empty restore that way, since its request may still be in flight.
+    pub(crate) async fn settle_refused_issue(
+        &self,
+        saga: &WalletSaga,
+    ) -> Result<RefusedIssue, Error> {
+        let data = match &saga.data {
+            OperationData::Mint(data) => data,
+            _ => {
+                return Err(Error::Custom(format!(
+                    "Invalid operation data type for issue saga {}",
+                    saga.id
+                )))
+            }
+        };
+        let output_count = data.blinded_messages.as_ref().map_or(0, Vec::len);
+
+        let recovery_result = self
+            .restore_outputs_with_result(
+                &saga.id,
+                "Issue",
+                data.blinded_messages.as_deref(),
+                data.counter_start,
+                data.counter_end,
+                OutputRecoveryMode::Partial,
+            )
+            .await?;
+
+        match recovery_result {
+            OutputRecoveryResult::Restored(proofs) if proofs.len() == output_count => {
+                self.localstore
+                    .update_proofs(proofs.clone(), vec![])
+                    .await?;
+
+                self.record_recovered_issue_transaction(&saga.id, data, &proofs)
+                    .await?;
+                self.update_transaction_status_by_saga_id(saga.id, TransactionStatus::Completed)
+                    .await?;
+
+                self.release_quote_and_delete_saga(&saga.id).await?;
+                Ok(RefusedIssue::Recovered(proofs))
+            }
+            OutputRecoveryResult::Restored(proofs) => {
+                tracing::warn!(
+                    "Issue saga {} - mint restored {} of {} outputs, keeping it pending",
+                    saga.id,
+                    proofs.len(),
+                    output_count
+                );
+                Ok(RefusedIssue::Pending)
+            }
+            OutputRecoveryResult::EmptyResponse => {
+                self.update_transaction_status_by_saga_id(saga.id, TransactionStatus::Failed)
+                    .await?;
+                self.compensate_issue(&saga.id).await?;
+                Ok(RefusedIssue::NothingIssued)
+            }
+            OutputRecoveryResult::Unavailable => Ok(RefusedIssue::Pending),
         }
     }
 
