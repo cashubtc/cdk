@@ -32,6 +32,14 @@ use crate::wallet::blind_signature::{
 use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
 
+/// Source of premint secrets for unblinding recovered outputs.
+enum OutputRecoverySecrets<'a> {
+    /// Re-derive deterministic secrets from the keyset counter range.
+    CounterRange { start: u32, end: u32 },
+    /// Use the premint secrets still held in memory (covers random spending-condition secrets).
+    PreMint(&'a PreMintSecrets),
+}
+
 /// Parameters for recovering outputs using stored blinded messages.
 ///
 /// This struct captures the common data needed across swap, receive, and issue
@@ -39,10 +47,8 @@ use crate::{Error, Wallet};
 struct OutputRecoveryParams<'a> {
     /// The blinded messages stored during the original operation
     blinded_messages: &'a [BlindedMessage],
-    /// Counter start for re-deriving secrets
-    counter_start: u32,
-    /// Counter end for re-deriving secrets
-    counter_end: u32,
+    /// Source of secrets for unblinding restored signatures
+    secrets: OutputRecoverySecrets<'a>,
 }
 
 /// Whether all requested outputs must have been signed.
@@ -409,6 +415,35 @@ impl Wallet {
             .await
     }
 
+    /// Restore outputs using premint secrets still held in memory.
+    ///
+    /// Unlike [`Self::restore_outputs_with_result`], this does not re-derive
+    /// secrets from the keyset counter, so it also recovers outputs created
+    /// with random spending-condition secrets.
+    pub(crate) async fn restore_outputs_with_premint_secrets(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_type: &str,
+        blinded_messages: &[BlindedMessage],
+        premint_secrets: &PreMintSecrets,
+        mode: OutputRecoveryMode,
+    ) -> Result<OutputRecoveryResult, Error> {
+        if blinded_messages.is_empty() {
+            return Ok(OutputRecoveryResult::Unavailable);
+        }
+
+        self.recover_outputs_from_blinded_messages(
+            saga_id,
+            saga_type,
+            OutputRecoveryParams {
+                blinded_messages,
+                secrets: OutputRecoverySecrets::PreMint(premint_secrets),
+            },
+            mode,
+        )
+        .await
+    }
+
     /// Recover NUT-08 change signatures already included in a paid quote.
     pub(crate) async fn recover_melt_change_signatures(
         &self,
@@ -427,8 +462,10 @@ impl Wallet {
             "Melt",
             OutputRecoveryParams {
                 blinded_messages,
-                counter_start,
-                counter_end,
+                secrets: OutputRecoverySecrets::CounterRange {
+                    start: counter_start,
+                    end: counter_end,
+                },
             },
             OutputRecoveryMode::Partial,
             RestoreResponse {
@@ -637,12 +674,15 @@ impl Wallet {
         // Get keyset ID from the first blinded message
         let keyset_id = params.blinded_messages[0].keyset_id;
 
-        let premint_secrets = PreMintSecrets::restore_batch(
-            keyset_id,
-            &self.seed,
-            params.counter_start,
-            params.counter_end,
-        )?;
+        let restored_premint_secrets;
+        let premint_secrets = match params.secrets {
+            OutputRecoverySecrets::PreMint(secrets) => secrets,
+            OutputRecoverySecrets::CounterRange { start, end } => {
+                restored_premint_secrets =
+                    PreMintSecrets::restore_batch(keyset_id, &self.seed, start, end)?;
+                &restored_premint_secrets
+            }
+        };
 
         let premints_by_blinded_secret = premint_secrets
             .secrets
@@ -761,8 +801,10 @@ impl Wallet {
 
         Some(OutputRecoveryParams {
             blinded_messages,
-            counter_start,
-            counter_end,
+            secrets: OutputRecoverySecrets::CounterRange {
+                start: counter_start,
+                end: counter_end,
+            },
         })
     }
 
