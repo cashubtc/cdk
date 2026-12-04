@@ -439,6 +439,8 @@ macro_rules! mint_db_test {
             update_proofs_state_updates_proofs_with_state,
             update_proofs_state_refuses_stale_state,
             update_proofs_state_refuses_partially_stale_state,
+            get_proof_ys_by_quote_id,
+            proofs_with_state_ys_match_proofs_order,
             get_mint_quotes_by_ids,
             get_melt_quotes_by_request_lookup_id,
             lock_melt_quote_and_related,

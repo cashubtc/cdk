@@ -683,8 +683,10 @@ where
         p2pk_e: None,
     }];
 
-    let expected_ys1: Vec<_> = proofs1.iter().map(|p| p.c).collect();
-    let expected_ys2: Vec<_> = proofs2.iter().map(|p| p.c).collect();
+    let unknown_quote_id = QuoteId::new();
+
+    let expected_ys1: Vec<_> = proofs1.iter().map(|p| p.y().unwrap()).collect();
+    let expected_ys2: Vec<_> = proofs2.iter().map(|p| p.y().unwrap()).collect();
 
     // Add proofs with different quote ids
     let mut tx = Database::begin_transaction(&db).await.unwrap();
@@ -704,16 +706,37 @@ where
     .unwrap();
     tx.commit().await.unwrap();
 
-    // Get ys for first quote
+    // Get ys via database reader
     let ys1 = db.get_proof_ys_by_quote_id(&quote_id1).await.unwrap();
     assert_eq!(ys1.len(), 2);
     assert!(ys1.contains(&expected_ys1[0]));
     assert!(ys1.contains(&expected_ys1[1]));
 
-    // Get ys for second quote
     let ys2 = db.get_proof_ys_by_quote_id(&quote_id2).await.unwrap();
-    assert_eq!(ys2.len(), 1);
-    assert!(ys2.contains(&expected_ys2[0]));
+    assert_eq!(ys2, expected_ys2);
+
+    let ys_unknown = db
+        .get_proof_ys_by_quote_id(&unknown_quote_id)
+        .await
+        .unwrap();
+    assert!(ys_unknown.is_empty());
+
+    // Get ys via transaction reader
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let tx_ys1 = tx.get_proof_ys_by_quote_id(&quote_id1).await.unwrap();
+    assert_eq!(tx_ys1.len(), 2);
+    assert!(tx_ys1.contains(&expected_ys1[0]));
+    assert!(tx_ys1.contains(&expected_ys1[1]));
+
+    let tx_ys2 = tx.get_proof_ys_by_quote_id(&quote_id2).await.unwrap();
+    assert_eq!(tx_ys2, expected_ys2);
+
+    let tx_ys_unknown = tx
+        .get_proof_ys_by_quote_id(&unknown_quote_id)
+        .await
+        .unwrap();
+    assert!(tx_ys_unknown.is_empty());
+    tx.rollback().await.unwrap();
 }
 
 /// Test getting proofs states
@@ -1231,4 +1254,72 @@ where
     );
 
     tx.rollback().await.unwrap();
+}
+
+/// Test that `ProofsWithState::ys()` stays aligned with its proofs across
+/// `add_proofs` and `get_proofs`, even when inputs are not sorted by `Y`.
+pub async fn proofs_with_state_ys_match_proofs_order<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let keyset_id = setup_keyset(&db).await;
+
+    let mut proofs: Vec<_> = (1..=3)
+        .map(|i| Proof {
+            amount: Amount::from(i * 100),
+            keyset_id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        })
+        .collect();
+
+    // Reverse-sort by compressed Y bytes so input order differs from ascending
+    // primary-key order used by SQL lock acquisition and `ORDER BY y`.
+    proofs.sort_by(|left, right| {
+        right
+            .y()
+            .unwrap()
+            .to_bytes()
+            .cmp(&left.y().unwrap().to_bytes())
+    });
+    let expected_ys: Vec<_> = proofs.iter().map(|p| p.y().unwrap()).collect();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let added = tx
+        .add_proofs(
+            proofs.clone(),
+            None,
+            &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(added.len(), proofs.len());
+    assert_eq!(added.ys().len(), added.len());
+    for (proof, y) in added.iter().zip(added.ys()) {
+        assert_eq!(*y, proof.y().unwrap());
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut fetched = tx.get_proofs(&expected_ys).await.unwrap();
+
+    assert_eq!(fetched.len(), proofs.len());
+    assert_eq!(fetched.ys().len(), fetched.len());
+    for (proof, y) in fetched.iter().zip(fetched.ys()) {
+        assert_eq!(*y, proof.y().unwrap());
+    }
+
+    tx.update_proofs_state(&mut fetched, State::Pending)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        db.get_proofs_states(&expected_ys).await.unwrap(),
+        vec![Some(State::Pending); proofs.len()]
+    );
 }

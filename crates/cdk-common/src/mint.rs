@@ -70,9 +70,16 @@ pub enum OperationKind {
 /// // Persist the state change
 /// tx.update_proofs_state(&mut proofs, State::Spent).await?;
 /// ```
+///
+/// # Ys
+///
+/// The Y (`hash_to_curve(secret)`) of each proof is kept alongside the proofs,
+/// in the same order, so the database layer can address the rows without
+/// hashing the secrets again on every state update.
 #[derive(Debug)]
 pub struct ProofsWithState {
     proofs: Proofs,
+    ys: Vec<PublicKey>,
     /// The current state of the proofs
     pub state: State,
 }
@@ -92,11 +99,34 @@ impl ProofsWithState {
     ///
     /// This constructor assumes all proofs share the given state. It is typically
     /// called by the database layer after verifying state consistency.
-    pub fn new(proofs: Proofs, current_state: State) -> Self {
-        Self {
-            proofs,
-            state: current_state,
+    ///
+    /// `ys` must hold the Y of each proof, in the same order as `proofs`. The
+    /// database layer already has them, either computed to store the proofs or
+    /// read back as the primary key. Returns an error if the lengths differ.
+    pub fn new(
+        proofs: Proofs,
+        ys: Vec<PublicKey>,
+        current_state: State,
+    ) -> Result<Self, crate::database::Error> {
+        if proofs.len() != ys.len() {
+            return Err(crate::database::Error::Internal(
+                "Proofs and Ys have different lengths".to_string(),
+            ));
         }
+
+        Ok(Self {
+            proofs,
+            ys,
+            state: current_state,
+        })
+    }
+
+    /// The Y of each proof, in the same order as the proofs.
+    ///
+    /// These are the Ys given at construction, so reading them does not hash
+    /// the secrets again.
+    pub fn ys(&self) -> &[PublicKey] {
+        &self.ys
     }
 }
 
@@ -2417,5 +2447,42 @@ mod tests {
         )
         .expect_err("empty onchain fee_options on reload must be rejected");
         assert!(matches!(err, crate::Error::OnchainFeeOptionsEmpty));
+    }
+
+    #[test]
+    fn proofs_with_state_new_checks_ys_length_and_preserves_order() {
+        use std::str::FromStr;
+
+        use cashu::secret::Secret;
+        use cashu::{Proof, ProofsMethods, SecretKey};
+
+        let keyset_id = Id::from_str("009a1f293253e41e").unwrap();
+        let make_proof = |amount: u64| Proof {
+            amount: Amount::from(amount),
+            keyset_id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+
+        let proofs = vec![make_proof(1), make_proof(2)];
+        let ys = proofs.ys().unwrap();
+
+        let err = ProofsWithState::new(proofs.clone(), ys[..1].to_vec(), State::Unspent)
+            .expect_err("fewer Ys than proofs must fail");
+        assert!(matches!(err, crate::database::Error::Internal(_)));
+
+        let mut extra_ys = ys.clone();
+        extra_ys.push(SecretKey::generate().public_key());
+        let err = ProofsWithState::new(proofs.clone(), extra_ys, State::Unspent)
+            .expect_err("more Ys than proofs must fail");
+        assert!(matches!(err, crate::database::Error::Internal(_)));
+
+        let with_state = ProofsWithState::new(proofs, ys.clone(), State::Unspent)
+            .expect("matching lengths succeed");
+        assert_eq!(with_state.ys(), ys.as_slice());
+        assert_eq!(with_state.state, State::Unspent);
     }
 }
