@@ -566,6 +566,8 @@ pub struct MockMintConnector {
     /// Response for DNS TXT resolution calls
     #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
     pub dns_txt_response: Mutex<Option<Result<Vec<String>, Error>>>,
+    /// Keyset returned by get_mint_keyset regardless of the requested ID
+    pub mint_keyset_override: Mutex<Option<KeySet>>,
 }
 
 impl Default for MockMintConnector {
@@ -609,6 +611,7 @@ impl MockMintConnector {
             lnurl_invoice_response: Mutex::new(None),
             #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
             dns_txt_response: Mutex::new(None),
+            mint_keyset_override: Mutex::new(None),
         }
     }
 
@@ -661,6 +664,11 @@ impl MockMintConnector {
             Ok(mint_info) => *self.mint_info.lock().unwrap() = mint_info,
             Err(_) => unimplemented!("error responses for mint info state are not supported"),
         }
+    }
+
+    /// Answer every get_mint_keyset call with `keyset`, whatever ID is asked for.
+    pub fn set_mint_keyset_override(&self, keyset: Option<KeySet>) {
+        *self.mint_keyset_override.lock().unwrap() = keyset;
     }
 
     pub fn set_active_keyset(&self, keyset: KeySet) {
@@ -910,6 +918,9 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_keyset(&self, keyset_id: Id) -> Result<crate::nuts::KeySet, Error> {
+        if let Some(keyset) = self.mint_keyset_override.lock().unwrap().clone() {
+            return Ok(keyset);
+        }
         self.keysets
             .lock()
             .unwrap()

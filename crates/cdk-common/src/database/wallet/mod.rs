@@ -124,7 +124,10 @@ where
     /// Remove Mint from storage
     async fn remove_mint(&self, mint_url: MintUrl) -> Result<(), Err>;
 
-    /// Add mint keyset to storage
+    /// Add mint keysets to storage
+    ///
+    /// A keyset that is already stored has its unit, active flag, input fee
+    /// and final expiry replaced with the given values.
     async fn add_mint_keysets(
         &self,
         mint_url: MintUrl,
