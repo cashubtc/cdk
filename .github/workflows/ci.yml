@@ -79,6 +79,28 @@ jobs:
         run: nix develop --fallback -i -L .#stable --command typos
       - name: Merge tooling tests
         run: nix develop --fallback -i -L .#merge-tools --command just test-merge
+      - name: actionlint
+        run: nix develop --fallback -i -L .#stable --command actionlint
+      # A local action is resolved when the workflow runs, and actionlint does
+      # not check that it exists, so a dangling reference first fails on
+      # release day.
+      - name: Local actions and reusable workflows exist
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS= read -r ref; do
+            case "${ref}" in
+              *.yml|*.yaml)
+                [ -f "${ref}" ] || { echo "::error::${ref} is referenced but does not exist"; status=1; }
+                continue
+                ;;
+            esac
+            if [ ! -f "${ref}/action.yml" ] && [ ! -f "${ref}/action.yaml" ]; then
+              echo "::error::${ref} is referenced by a workflow but has no action.yml"
+              status=1
+            fi
+          done < <(grep -rho 'uses:[[:space:]]*\./[^[:space:]]*' .github/workflows/ | awk '{print $2}' | sort -u)
+          exit "${status}"
       # The release workflows build the bindings with --locked, so a lock that
       # drifted from Cargo.toml would otherwise first surface on release day.
       - name: Cargo.lock is up to date
@@ -94,6 +116,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Compile every fuzz target and run seeded smoke tests
         run: |
+          # shellcheck disable=SC2016
           nix develop --fallback -i -L .#nightly --command bash -c '
             set -euo pipefail
             cargo check --manifest-path fuzz/Cargo.toml --bins
@@ -469,7 +492,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Test
         env:
           CDK_LN_DIAGNOSTICS_DIR: ${{ runner.temp }}/ln-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.database }}
@@ -500,7 +523,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Test
         run: |
           export CDK_ITEST_ARCHIVE='${{ steps.archive.outputs.path }}'
@@ -521,7 +544,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Test fake mint
         run: |
           export CDK_ITEST_ARCHIVE='${{ steps.archive.outputs.path }}'
@@ -542,7 +565,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Test pure
         run: |
           export CDK_ITEST_ARCHIVE='${{ steps.archive.outputs.path }}'
@@ -573,7 +596,7 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Test
         run: |
           export CDK_ITEST_ARCHIVE='${{ steps.archive.outputs.path }}'
@@ -646,11 +669,13 @@ jobs:
         uses: actions/checkout@v5
       - name: Resolve nextest archive path
         id: archive
-        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> $GITHUB_OUTPUT
+        run: echo "path=$(nix build .#itest-archive --print-out-paths --no-link)/itest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       - name: Start Keycloak with Backup
         run: |
           docker compose -f misc/keycloak/docker-compose-recover.yml up -d
-          until docker logs $(docker ps -q --filter "ancestor=quay.io/keycloak/keycloak:26.8.2-3") | grep "Keycloak 26.8.2 on JVM"; do sleep 1; done
+          until container="$(docker ps -q --filter "ancestor=quay.io/keycloak/keycloak:26.8.2-3")" && [ -n "${container}" ] && docker logs "${container}" | grep -q "Keycloak 26.8.2 on JVM"; do
+            sleep 1
+          done
       - name: Verify Keycloak Import
         run: |
           # Wait a bit more for import to complete
@@ -661,7 +686,15 @@ jobs:
             exit 1
           fi
           # Check if the realm endpoint is accessible (better verification than log grep)
-          "$curl_bin" -fsS http://127.0.0.1:8080/realms/cdk-test-realm/.well-known/openid-configuration > /dev/null && echo "Keycloak realm successfully imported" || (docker logs $(docker ps -q --filter "ancestor=quay.io/keycloak/keycloak:26.8.2-3") && exit 1)
+          if "$curl_bin" -fsS http://127.0.0.1:8080/realms/cdk-test-realm/.well-known/openid-configuration > /dev/null; then
+            echo "Keycloak realm successfully imported"
+          else
+            container="$(docker ps -q --filter "ancestor=quay.io/keycloak/keycloak:26.8.2-3")"
+            if [ -n "${container}" ]; then
+              docker logs "${container}"
+            fi
+            exit 1
+          fi
       - name: Test fake auth mint
         run: |
           export CDK_ITEST_ARCHIVE='${{ steps.archive.outputs.path }}'
@@ -737,6 +770,23 @@ jobs:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
         run: misc/attic_push_devshells.sh ffi
+
+  python-binding-tests:
+    name: "Python binding tests"
+    runs-on: self-hosted
+    timeout-minutes: 30
+    needs: pre-commit-checks
+    steps:
+      - name: checkout
+        uses: actions/checkout@v5
+      - uses: cachix/cachix-action@v17
+        with:
+          name: cashudevkit
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          useDaemon: false
+        continue-on-error: true
+      - name: Build the wheel and test it
+        run: nix develop --fallback -i -L .#ffi --command just test-python
 
   dart-binding-tests:
     name: "Dart binding tests"
@@ -821,7 +871,7 @@ jobs:
           mkdir -p target/bindings/go target/release
           cp -r "$result"/bindings/* target/bindings/go/
           cp "$lib" target/release/
-          chmod -R u+w target/bindings/go target/release/$(basename "$lib")
+          chmod -R u+w target/bindings/go "target/release/$(basename "$lib")"
       - name: Run Go tests
         run: nix develop --fallback -L .#bindings --command just test-go
       - name: Push Go bindings to Attic
@@ -867,7 +917,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [pre-commit-checks, rusqlite-compat, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, ffi-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
+    needs: [pre-commit-checks, rusqlite-compat, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, ffi-tests, python-binding-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
     steps:
       - name: Verify required jobs
         uses: actions/github-script@v8
