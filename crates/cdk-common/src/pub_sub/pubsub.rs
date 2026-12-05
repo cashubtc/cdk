@@ -142,13 +142,12 @@ where
         }
         drop(index_storage);
 
-        let inner = self.inner.clone();
-        let subscribed_to_for_spawn = subscribed_to.clone();
-
-        spawn(async move {
-            // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
-            inner.fetch_events(subscribed_to_for_spawn, sender).await;
-        });
+        // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
+        //
+        // The back-fill is not tied to the subscription. It may be the one
+        // that learns of a state change and tells every other subscriber, so
+        // it runs to its end even if this subscription is dropped first.
+        spawn(self.inner.backfill(subscribed_to.clone(), sender));
 
         Ok(ActiveSubscription::new(
             subscription_internal_id,
