@@ -826,8 +826,8 @@ impl Wallet {
     /// Convenience method that creates a subscription to receive notifications
     /// when any of the given mint quotes change state (e.g., Unpaid → Paid → Issued).
     ///
-    /// Use `recv()` on the returned `ActiveSubscription` to receive updates as
-    /// `NotificationPayload::MintQuoteUpdate`.
+    /// Use `recv()` on the returned `ActiveSubscription` to receive the mint
+    /// quote update variant for the requested payment method.
     /// The returned subscription may keep polling or receiving network events
     /// until it is dropped or closed. Mobile hosts should cancel, drop, or stop
     /// waiting on subscriptions during app background transitions when
