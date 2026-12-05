@@ -49,9 +49,11 @@ pub struct SwapRequest {
 
 impl SwapRequest {
     /// Create new [`SwapRequest`]
+    ///
+    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
     pub fn new(inputs: Proofs, outputs: Vec<BlindedMessage>) -> Self {
         Self {
-            inputs: inputs.without_dleqs(),
+            inputs: inputs.without_dleqs().without_p2pk_e(),
             outputs,
         }
     }
@@ -241,5 +243,49 @@ mod tests {
         .unwrap();
 
         assert_eq!(response.promises_amount().unwrap(), Amount::from(12));
+    }
+
+    #[test]
+    fn test_swap_request_new_strips_dleq_and_p2pk_e() {
+        use std::str::FromStr;
+
+        use crate::nuts::{ProofDleq, PublicKey};
+        use crate::SecretKey;
+
+        let req: SwapRequest = serde_json::from_str(SWAP_REQUEST_JSON).unwrap();
+        let ephemeral = PublicKey::from_str(
+            "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+        )
+        .unwrap();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+
+        let mut inputs = req.inputs().clone();
+        for proof in &mut inputs {
+            proof.dleq = Some(dleq.clone());
+            proof.p2pk_e = Some(ephemeral);
+        }
+
+        let swap_request = SwapRequest::new(inputs.clone(), req.outputs().clone());
+
+        assert_eq!(swap_request.inputs().len(), inputs.len());
+        for (stripped, original) in swap_request.inputs().iter().zip(inputs.iter()) {
+            assert!(stripped.dleq.is_none());
+            assert!(stripped.p2pk_e.is_none());
+            assert_eq!(stripped.amount, original.amount);
+            assert_eq!(stripped.keyset_id, original.keyset_id);
+            assert_eq!(stripped.secret, original.secret);
+            assert_eq!(stripped.c, original.c);
+            assert_eq!(stripped.witness, original.witness);
+        }
+
+        let serialized = serde_json::to_value(&swap_request).unwrap();
+        for input in serialized["inputs"].as_array().unwrap() {
+            assert!(input.get("dleq").is_none());
+            assert!(input.get("p2pk_e").is_none());
+        }
     }
 }

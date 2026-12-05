@@ -824,4 +824,52 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn test_receive_p2bk_strips_p2pk_e_before_post_swap() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let receiver_sk = SecretKey::from_slice(&[7; 32]).unwrap();
+        let receiver_pk = receiver_sk.public_key();
+        let ephemeral_sk = SecretKey::from_slice(&[9; 32]).unwrap();
+        let ephemeral_pk = ephemeral_sk.public_key();
+
+        let r = crate::nuts::nut28::ecdh_kdf(&ephemeral_sk, &receiver_pk, 0).unwrap();
+        let blinded_pk = crate::nuts::nut28::blind_public_key(&receiver_pk, &r).unwrap();
+        let conditions = crate::nuts::SpendingConditions::new_p2pk(blinded_pk, None);
+
+        let nut10_secret: crate::nuts::nut10::Secret = conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+        input.p2pk_e = Some(ephemeral_pk);
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![receiver_sk],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        assert!(sent_inputs[0].p2pk_e.is_none());
+        assert!(sent_inputs[0].verify_p2pk().is_ok());
+
+        let serialized = serde_json::to_value(&swap_requests[0]).unwrap();
+        assert!(serialized["inputs"][0].get("p2pk_e").is_none());
+    }
 }

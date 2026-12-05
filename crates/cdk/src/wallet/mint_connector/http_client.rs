@@ -963,8 +963,12 @@ where
     async fn post_melt(
         &self,
         method: &PaymentMethod,
-        request: MeltRequest<String>,
+        mut request: MeltRequest<String>,
     ) -> Result<MeltQuoteResponse<String>, Error> {
+        for proof in request.inputs_mut() {
+            proof.p2pk_e = None;
+        }
+
         let method_name = payment_method_path_segment(method)?;
         let auth_token = self
             .get_auth_token(Method::Post, RoutePath::Melt(method.to_string()))
@@ -1023,7 +1027,11 @@ where
 
     /// Swap Token [NUT-03]
     #[instrument(skip(self, swap_request), fields(mint_url = %self.mint_url))]
-    async fn post_swap(&self, swap_request: SwapRequest) -> Result<SwapResponse, Error> {
+    async fn post_swap(&self, mut swap_request: SwapRequest) -> Result<SwapResponse, Error> {
+        for proof in swap_request.inputs_mut() {
+            proof.p2pk_e = None;
+        }
+
         let auth_token = self.get_auth_token(Method::Post, RoutePath::Swap).await?;
 
         self.retriable_http_request(
@@ -2392,5 +2400,124 @@ mod tests {
             get_urls.lock().expect("lock").is_empty(),
             "invalid LNURL callback must be rejected before transport"
         );
+    }
+
+    #[tokio::test]
+    async fn test_post_swap_strips_p2pk_e_from_deserialized_request() {
+        let transport = MockTransport {
+            post_response: Arc::new(Mutex::new(Some(
+                serde_json::json!({ "signatures": [] }).to_string(),
+            ))),
+            ..Default::default()
+        };
+        let captured = transport.captured_payload.clone();
+        let mint_url = MintUrl::from_str("https://mint.example.com").expect("parse url");
+        let client = HttpClient::with_transport(mint_url, transport, None);
+
+        let request: SwapRequest = serde_json::from_value(serde_json::json!({
+            "inputs": [{
+                "amount": 2,
+                "id": "00bfa73302d12ffd",
+                "secret": "test_secret",
+                "C": "02c97ee3d1db41cf0a3ddb601724be8711a032950811bf326f8219c50c4808d3cd",
+                "p2pk_e": "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39"
+            }],
+            "outputs": []
+        }))
+        .expect("deserialize swap request");
+        assert!(request.inputs()[0].p2pk_e.is_some());
+
+        client.post_swap(request).await.expect("post_swap succeeds");
+
+        let body = captured
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("captured swap body");
+        assert!(body["inputs"][0].get("p2pk_e").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_post_melt_strips_p2pk_e_from_deserialized_requests() {
+        let melt_json = serde_json::json!({
+            "quote": "quote-1",
+            "inputs": [{
+                "amount": 2,
+                "id": "00bfa73302d12ffd",
+                "secret": "test_secret",
+                "C": "02c97ee3d1db41cf0a3ddb601724be8711a032950811bf326f8219c50c4808d3cd",
+                "p2pk_e": "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39"
+            }]
+        });
+
+        // Bolt11 melt
+        let transport = MockTransport {
+            post_response: Arc::new(Mutex::new(Some(
+                serde_json::json!({
+                    "quote": "quote-1",
+                    "amount": 2,
+                    "fee_reserve": 0,
+                    "state": "PAID",
+                    "expiry": 9999999
+                })
+                .to_string(),
+            ))),
+            ..Default::default()
+        };
+        let captured = transport.captured_payload.clone();
+        let mint_url = MintUrl::from_str("https://mint.example.com").expect("parse url");
+        let client = HttpClient::with_transport(mint_url.clone(), transport, None);
+
+        let request: MeltRequest<String> =
+            serde_json::from_value(melt_json.clone()).expect("deserialize bolt11 melt request");
+        assert!(request.inputs()[0].p2pk_e.is_some());
+
+        client
+            .post_melt(&PaymentMethod::Known(KnownMethod::Bolt11), request)
+            .await
+            .expect("bolt11 post_melt succeeds");
+
+        let body = captured
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("captured bolt11 melt body");
+        assert!(body["inputs"][0].get("p2pk_e").is_none());
+
+        // Onchain melt (builds MeltOnchainRequest from MeltRequest)
+        let transport = MockTransport {
+            post_response: Arc::new(Mutex::new(Some(
+                serde_json::json!({
+                    "quote": "quote-1",
+                    "amount": 2,
+                    "unit": "sat",
+                    "state": "PAID",
+                    "expiry": 9999999,
+                    "request": "bc1qexample",
+                    "fee_options": []
+                })
+                .to_string(),
+            ))),
+            ..Default::default()
+        };
+        let captured = transport.captured_payload.clone();
+        let client = HttpClient::with_transport(mint_url, transport, None);
+
+        let request = serde_json::from_value::<MeltRequest<String>>(melt_json)
+            .expect("deserialize onchain melt request")
+            .fee_index(0);
+        assert!(request.inputs()[0].p2pk_e.is_some());
+
+        client
+            .post_melt(&PaymentMethod::Known(KnownMethod::Onchain), request)
+            .await
+            .expect("onchain post_melt succeeds");
+
+        let body = captured
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("captured onchain melt body");
+        assert!(body["inputs"][0].get("p2pk_e").is_none());
     }
 }

@@ -142,10 +142,12 @@ where
     Q: Serialize + DeserializeOwned,
 {
     /// Create new [`MeltRequest`]
+    ///
+    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
     pub fn new(quote: Q, inputs: Proofs, outputs: Option<Vec<BlindedMessage>>) -> Self {
         Self {
             quote,
-            inputs: inputs.without_dleqs(),
+            inputs: inputs.without_dleqs().without_p2pk_e(),
             outputs,
             prefer_async: false,
             fee_index: None,
@@ -1188,5 +1190,55 @@ mod tests {
         let decoded: MeltQuoteCustomResponse<String> =
             from_str(&to_string(&response).expect("serializes")).expect("parses");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn test_melt_request_new_strips_dleq_and_p2pk_e() {
+        use std::str::FromStr;
+
+        use crate::nuts::{Id, Proof, ProofDleq, PublicKey};
+        use crate::secret::Secret;
+        use crate::SecretKey;
+
+        let c = PublicKey::from_str(
+            "02c97ee3d1db41cf0a3ddb601724be8711a032950811bf326f8219c50c4808d3cd",
+        )
+        .unwrap();
+        let ephemeral = PublicKey::from_str(
+            "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+        )
+        .unwrap();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+
+        let mut proof = Proof::new(
+            Amount::from(4),
+            Id::from_str("00bfa73302d12ffd").unwrap(),
+            Secret::new("test_secret"),
+            c,
+        );
+        proof.dleq = Some(dleq);
+        proof.p2pk_e = Some(ephemeral);
+
+        let melt_request = MeltRequest::new("quote_1".to_string(), vec![proof.clone()], None);
+
+        assert_eq!(melt_request.inputs().len(), 1);
+        let stripped = &melt_request.inputs()[0];
+        assert!(stripped.dleq.is_none());
+        assert!(stripped.p2pk_e.is_none());
+        assert_eq!(stripped.amount, proof.amount);
+        assert_eq!(stripped.keyset_id, proof.keyset_id);
+        assert_eq!(stripped.secret, proof.secret);
+        assert_eq!(stripped.c, proof.c);
+        assert_eq!(stripped.witness, proof.witness);
+
+        let serialized = serde_json::to_value(&melt_request).unwrap();
+        for input in serialized["inputs"].as_array().unwrap() {
+            assert!(input.get("dleq").is_none());
+            assert!(input.get("p2pk_e").is_none());
+        }
     }
 }
