@@ -746,6 +746,30 @@ impl Mint {
         check_batch_ids(quote_ids, max_batch_size)
     }
 
+    /// The error for a mint request rejected because its quote moved on
+    ///
+    /// A request that repeats one the mint already issued finds its quote
+    /// issued, or its v3 witness stale. Its outputs are then already signed,
+    /// which is NUT-00 error 11003 rather than `rejection`: the wallet must
+    /// recover those signatures, not discard the outputs.
+    async fn already_signed_or(&self, outputs: &[BlindedMessage], rejection: Error) -> Error {
+        let blinded_secrets = outputs
+            .iter()
+            .map(|output| output.blinded_secret)
+            .collect::<Vec<PublicKey>>();
+
+        match self.localstore.get_blind_signatures(&blinded_secrets).await {
+            Ok(signatures) if signatures.iter().any(Option::is_some) => {
+                Error::BlindedMessageAlreadySigned
+            }
+            Ok(_) => rejection,
+            Err(err) => {
+                tracing::warn!("Could not look up signatures for a rejected mint request: {err}");
+                rejection
+            }
+        }
+    }
+
     /// Processes a mint request to issue new tokens
     ///
     /// Supports both single (NUT-04) and batch (NUT-29) mint requests.
@@ -868,7 +892,9 @@ impl Mint {
                                 entry.quote_id
                             );
                         }
-                        return Err(Error::IssuedQuote);
+                        return Err(self
+                            .already_signed_or(input.outputs(), Error::IssuedQuote)
+                            .await);
                     }
                     MintQuoteState::Paid => (),
                 }
@@ -1048,7 +1074,10 @@ impl Mint {
                         return Err(Error::UnpaidQuote);
                     }
                     MintQuoteState::Issued => {
-                        return Err(Error::IssuedQuote);
+                        tx.rollback().await?;
+                        return Err(self
+                            .already_signed_or(input.outputs(), Error::IssuedQuote)
+                            .await);
                     }
                     MintQuoteState::Paid => (),
                 }
