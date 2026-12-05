@@ -59,8 +59,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [x] | [x] | [x] | `d5f12cd1e` |
 | **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [x] | [x] | [x] | `e5ee9e482` |
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [x] | [x] | [x] | `25e9f6f21` |
-| **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | committed below |
-| **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [ ] | [ ] | [ ] | — |
+| **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | `b88ca1892` |
+| **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | committed below |
 | **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [ ] | [ ] | [ ] | — |
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [ ] | [ ] | [ ] | — |
 | **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [ ] | [ ] | [ ] | — |
@@ -204,7 +204,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P1-06 (Review #6): `Mint` Apply Silently Accepts Reused Blinded Outputs on `Paid` Quotes
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/helpers.rs:402-430` (`validate_federation_mint_quote_states_for_signing`)
   - `crates/cdk/src/mint/federation/application.rs:2350-2473, 4059-4170`

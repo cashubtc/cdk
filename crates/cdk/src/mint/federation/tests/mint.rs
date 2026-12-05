@@ -1745,3 +1745,119 @@ async fn apply_federation_batch_mint_rejects_nut20_output_mutation_before_signin
         "batch mutated NUT-20 output set must fail before any member share is stored"
     );
 }
+
+#[tokio::test]
+async fn apply_federation_mint_rejects_reused_blinded_outputs_on_paid_quote() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Mint Q1 with blinded output B1.
+    let q1 = QuoteId::new();
+    for envelope in [
+        runtime_config.mint_quote_operation(
+            q1.clone(),
+            bolt11_quote_request(1),
+            bolt11_quote_response(&q1, 1),
+        ),
+        runtime_config.mint_quote_payment_observation(
+            q1.clone(),
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MintQuoteState::Paid,
+            Amount::from(1),
+            Amount::ZERO,
+            Some("reused-output-q1-payment".to_string()),
+        ),
+    ] {
+        let entry = appended_entry(&mut journal, envelope);
+        persist_and_apply_entry(&mint, &entry).await;
+    }
+    let reused_output = output_for_runtime(&runtime_config, b"reused blinded output across quotes");
+    let q1_mint_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .mint_operation(MintInput::Single(MintRequest {
+                quote: q1.clone(),
+                outputs: vec![reused_output.clone()],
+                signature: None,
+            }))
+            .expect("q1 mint op"),
+    );
+    persist_and_apply_entry(&mint, &q1_mint_entry).await;
+
+    // 2. Pay a fresh quote Q2 and attempt to mint Q2 reusing B1.
+    let q2 = QuoteId::new();
+    for envelope in [
+        runtime_config.mint_quote_operation(
+            q2.clone(),
+            bolt11_quote_request(1),
+            bolt11_quote_response(&q2, 1),
+        ),
+        runtime_config.mint_quote_payment_observation(
+            q2.clone(),
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MintQuoteState::Paid,
+            Amount::from(1),
+            Amount::ZERO,
+            Some("reused-output-q2-payment".to_string()),
+        ),
+    ] {
+        let entry = appended_entry(&mut journal, envelope);
+        persist_and_apply_entry(&mint, &entry).await;
+    }
+
+    let q2_mint_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .mint_operation(MintInput::Single(MintRequest {
+                quote: q2.clone(),
+                outputs: vec![reused_output.clone()],
+                signature: None,
+            }))
+            .expect("q2 mint op"),
+    );
+    persist_journal_entry(&localstore, &q2_mint_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&q2_mint_entry))
+        .await
+        .expect_err("Mint(Q2) reusing blinded output from Q1 must be rejected");
+    assert!(
+        matches!(err, cdk_common::Error::BlindedMessageAlreadySigned),
+        "expected BlindedMessageAlreadySigned, got: {err}"
+    );
+    assert!(
+        crate::mint::is_definitive_federation_apply_rejection(&err),
+        "BlindedMessageAlreadySigned must be a definitive rejection"
+    );
+
+    // Q2 must remain Paid (not Issued) with zero signature shares stored.
+    let q2_stored = localstore
+        .get_mint_quote(&q2)
+        .await
+        .expect("q2 lookup")
+        .expect("q2 quote");
+    assert_eq!(q2_stored.state(), MintQuoteState::Paid);
+    assert_eq!(
+        q2_stored.amount_issued(),
+        Amount::ZERO.with_unit(CurrencyUnit::Sat)
+    );
+    assert!(localstore
+        .get_federation_signature_shares(FederationSignatureShareKey::Output {
+            operation_id: q2_mint_entry.operation_id,
+            output_index: 0,
+        })
+        .await
+        .expect("q2 shares")
+        .is_empty());
+
+    // Also verify the single-entry apply path rejects with BlindedMessageAlreadySigned.
+    let single_err = mint
+        .apply_accepted_federation_operation(&q2_mint_entry)
+        .await
+        .expect_err("single-entry Mint(Q2) reusing blinded output must be rejected");
+    assert!(matches!(
+        single_err,
+        cdk_common::Error::BlindedMessageAlreadySigned
+    ));
+}

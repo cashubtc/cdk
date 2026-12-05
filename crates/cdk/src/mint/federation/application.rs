@@ -2353,18 +2353,31 @@ impl Mint {
                     .iter()
                     .filter(|sig| sig.is_some())
                     .count();
+                let operation_owns_existing_signatures = if signatures_present == 0 {
+                    false
+                } else {
+                    let op_uuid = federation_operation_uuid(entry.operation_id);
+                    let existing_op_secrets =
+                        tx.get_blinded_secrets_by_operation_id(&op_uuid).await?;
+                    existing_op_secrets.len() == prepared.blinded_secrets.len()
+                        && prepared
+                            .blinded_secrets
+                            .iter()
+                            .all(|secret| existing_op_secrets.contains(secret))
+                };
+                validate_federation_mint_quote_states_for_signing(
+                    &quotes,
+                    &expected_amounts,
+                    signatures_present,
+                    existing_signatures.len(),
+                    operation_owns_existing_signatures,
+                )?;
                 if signatures_present != 0 && signatures_present != existing_signatures.len() {
                     return Err(Error::Custom(
                         "federation mint replay found partially persisted signatures".to_string(),
                     )
                     .into());
                 }
-                validate_federation_mint_quote_states_for_signing(
-                    &quotes,
-                    &expected_amounts,
-                    signatures_present,
-                    existing_signatures.len(),
-                )?;
 
                 for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
                     let required_amount = quote
@@ -4061,17 +4074,28 @@ impl Mint {
                 .iter()
                 .filter(|sig| sig.is_some())
                 .count();
-            if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                return Err(Error::Custom(
-                    "federation mint replay found partially persisted signatures".to_string(),
-                ));
-            }
+            let operation_owns_existing_signatures = if signatures_present == 0 {
+                false
+            } else {
+                let op_uuid = federation_operation_uuid(operation_id);
+                let existing_op_secrets = tx.get_blinded_secrets_by_operation_id(&op_uuid).await?;
+                existing_op_secrets.len() == blinded_secrets.len()
+                    && blinded_secrets
+                        .iter()
+                        .all(|secret| existing_op_secrets.contains(secret))
+            };
             validate_federation_mint_quote_states_for_signing(
                 &quotes,
                 &expected_amounts,
                 signatures_present,
                 existing_signatures.len(),
+                operation_owns_existing_signatures,
             )?;
+            if signatures_present != 0 && signatures_present != existing_signatures.len() {
+                return Err(Error::Custom(
+                    "federation mint replay found partially persisted signatures".to_string(),
+                ));
+            }
 
             for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
                 let required_amount = quote

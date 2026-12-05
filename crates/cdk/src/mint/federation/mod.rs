@@ -42,7 +42,10 @@ pub fn is_definitive_federation_apply_rejection(error: &Error) -> bool {
     error.is_definitive_failure()
         || matches!(
             error,
-            Error::PendingQuote | Error::TokenAlreadySpent | Error::TokenPending
+            Error::PendingQuote
+                | Error::TokenAlreadySpent
+                | Error::TokenPending
+                | Error::BlindedMessageAlreadySigned
         )
 }
 
