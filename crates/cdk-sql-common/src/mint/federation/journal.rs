@@ -3050,7 +3050,7 @@ where
                  LIMIT 1"
             ))?
             .bind("operation_id", operation_id.to_string())
-            .bind("next_index", next_index as i64)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
             .fetch_one(connection)
             .await?
         }
@@ -3076,7 +3076,7 @@ where
                 )"
             ))?
             .bind("conflict_key_json", serde_json::to_string(conflict_key)?)
-            .bind("next_index", next_index as i64)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
             .fetch_one(connection)
             .await?
         }
@@ -3449,7 +3449,7 @@ where
                             )"
                         ))?
                         .bind_vec("operation_ids", chunk.to_vec())?
-                        .bind("next_index", next_index as i64)
+                        .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
                         .fetch_all(&*conn)
                         .await?
                     }
@@ -3494,7 +3494,7 @@ where
                             )"
                         ))?
                         .bind_vec("conflict_keys", chunk.to_vec())?
-                        .bind("next_index", next_index as i64)
+                        .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
                         .fetch_all(&*conn)
                         .await?
                     }

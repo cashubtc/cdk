@@ -1168,7 +1168,7 @@ impl Mint {
             // outputs, which are all this observation reports.
             let mut tx = self.localstore.begin_transaction().await?;
             let internally_settled = self
-                .federation_internal_settlement_amount_before(&mut tx, &quote, u64::MAX)
+                .federation_internal_settlement_amount_before(&mut tx, &quote, None)
                 .await;
             tx.rollback().await?;
             let chain_credited = quote
@@ -1199,6 +1199,16 @@ impl Mint {
                 quote.payment_method.clone(),
             ))
             .ok_or(Error::UnsupportedUnit)?;
+        let mut tx = self.localstore.begin_transaction().await?;
+        let internally_settled = self
+            .federation_internal_settlement_amount_before(&mut tx, &quote, None)
+            .await;
+        tx.rollback().await?;
+        let internally_settled = internally_settled?;
+        let mut external_paid = quote
+            .amount_paid()
+            .checked_sub(&internally_settled)
+            .map_err(|_| Error::AmountOverflow)?;
         let payments = processor
             .check_incoming_payment_status(&quote.request_lookup_id)
             .await?;
@@ -1229,12 +1239,13 @@ impl Mint {
                 payment_label = Some(durable_payment_label);
                 payment_id = Some(candidate_payment_id);
             }
-            observed_quote.add_payment(amount, payment.payment_id, None)?;
+            observed_quote.add_payment(amount.clone(), payment.payment_id, None)?;
+            external_paid = external_paid
+                .checked_add(&amount)
+                .map_err(|_| Error::AmountOverflow)?;
         }
 
-        if observed_quote.state() != MintQuoteState::Paid
-            || observed_quote.amount_paid().value() == 0
-        {
+        if observed_quote.state() != MintQuoteState::Paid || external_paid.value() == 0 {
             return Ok(None);
         }
         if payment_id.is_none() {
@@ -1250,7 +1261,7 @@ impl Mint {
             observer: config.member_id(),
             method: observed_quote.payment_method.clone(),
             state: MintQuoteState::Paid,
-            amount_paid: observed_quote.amount_paid().into(),
+            amount_paid: external_paid.into(),
             amount_issued: observed_quote.amount_issued().into(),
             payment_id,
             payment_proof: None,
@@ -3354,7 +3365,7 @@ impl Mint {
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         self.federation_internal_settlement_amount_before_with_history_start(
             tx,
@@ -3369,7 +3380,7 @@ impl Mint {
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
         preloaded_history_start: Option<Option<u64>>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         let mut total = Amount::new(0, quote.unit.clone());
@@ -3411,12 +3422,12 @@ impl Mint {
     }
 
     /// Whether the accepted melt of `melt_quote` applied before
-    /// `before_operation_index`.
+    /// `before_operation_index` (or at any index when `None`).
     async fn federation_melt_applied_before_with_history_start(
         &self,
         tx: &mut database::mint::DynMintTransaction,
         melt_quote: &QuoteId,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
         preloaded_history_start: Option<Option<u64>>,
     ) -> Result<bool, Error> {
         let key = FederationOperationConflictKey::Melt {
@@ -3426,10 +3437,7 @@ impl Mint {
         // A conflicting melt on the same quote is ordered but rejected; look
         // past it for the applied one.
         while let Some(entry) = tx
-            .get_federation_journal_entry(
-                FederationJournalEntryKey::ConflictKey(&key),
-                Some(before),
-            )
+            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), before)
             .await?
         {
             if entry.status() == FederationOperationStatus::Applied
@@ -3437,19 +3445,20 @@ impl Mint {
             {
                 return Ok(true);
             }
-            if entry.index >= before {
+            if before.is_some_and(|bound| entry.index >= bound) {
                 return Err(Error::Internal);
             }
-            before = entry.index;
+            before = Some(entry.index);
         }
         // No retained melt is ordered before the operation. A melt applied
         // later does not count. Otherwise the melt left the retained history
         // (a state transfer base or the retention floor), which lies at or
         // before the operation being checked.
-        if tx
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), None)
-            .await?
-            .is_some_and(|entry| entry.status() == FederationOperationStatus::Applied)
+        if before_operation_index.is_some()
+            && tx
+                .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), None)
+                .await?
+                .is_some_and(|entry| entry.status() == FederationOperationStatus::Applied)
         {
             return Ok(false);
         }
@@ -3457,18 +3466,19 @@ impl Mint {
             Some(history_start) => history_start,
             None => self.federation_history_start().await?,
         };
-        Ok(history_start.is_some_and(|history_start| history_start <= before_operation_index))
+        Ok(history_start.is_some_and(|history_start| {
+            before_operation_index.is_none_or(|bound| history_start <= bound)
+        }))
     }
 
     /// Whether consensus evidence covers `required_amount` paid to `quote`
     /// before the operation at `before_operation_index`.
     ///
-    /// Two kinds of evidence exist: a payment observation quorum for payments
-    /// a backend saw, and applied internal settlements. On-chain observations
-    /// report only the accepted chain outputs, so internal settlements add to
-    /// them. Other methods' observations report the quote's cumulative paid
-    /// amount, which may already include an internal settlement, so the two
-    /// are alternatives there and never add up.
+    /// Two kinds of evidence exist: a payment observation quorum for external
+    /// payments a backend saw, and applied internal melt settlements. External
+    /// payment observations report only external payments, so internal
+    /// settlements add to them across every payment method without double
+    /// counting.
     async fn federation_mint_payment_evidence_covers_amount(
         &self,
         tx: &mut database::mint::DynMintTransaction,
@@ -3501,20 +3511,16 @@ impl Mint {
             .federation_internal_settlement_amount_before_with_history_start(
                 tx,
                 quote,
-                before_operation_index,
+                Some(before_operation_index),
                 Some(history_start),
             )
             .await?;
         if &internal >= required_amount {
             return Ok(true);
         }
-        let observed_required = if quote.payment_method.is_onchain() {
-            required_amount
-                .checked_sub(&internal)
-                .map_err(|_| Error::AmountOverflow)?
-        } else {
-            required_amount.clone()
-        };
+        let observed_required = required_amount
+            .checked_sub(&internal)
+            .map_err(|_| Error::AmountOverflow)?;
         self.federation_mint_payment_quorum_covers_amount_at_or_before(
             quote,
             &observed_required,
@@ -3893,21 +3899,17 @@ impl Mint {
         preloaded_history_start: Option<u64>,
     ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
         let mut paid_notification = None;
-        // On-chain observations report only accepted chain outputs. An
-        // internal settlement credits the quote apart from them, so it is
-        // left out when comparing; other methods report the quote's
-        // cumulative paid amount.
-        let internally_settled = if quote.payment_method.is_onchain() {
-            self.federation_internal_settlement_amount_before_with_history_start(
+        // External payment observations report only external payments observed
+        // for the quote; internal melt settlements credit the quote separately
+        // and add on top of external observations across all payment methods.
+        let internally_settled = self
+            .federation_internal_settlement_amount_before_with_history_start(
                 tx,
                 quote,
-                u64::MAX,
+                None,
                 Some(preloaded_history_start),
             )
-            .await?
-        } else {
-            Amount::new(0, quote.unit.clone())
-        };
+            .await?;
 
         for record in observations {
             let FederationPaymentObservation::MintQuote(observation) = &record.observation else {

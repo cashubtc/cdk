@@ -60,8 +60,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [x] | [x] | [x] | `e5ee9e482` |
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [x] | [x] | [x] | `25e9f6f21` |
 | **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | `b88ca1892` |
-| **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | committed below |
-| **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [ ] | [ ] | [ ] | — |
+| **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | `5fdd7fddf` |
+| **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | committed below |
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [ ] | [ ] | [ ] | — |
 | **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [ ] | [ ] | [ ] | — |
 | **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [ ] | [ ] | [ ] | — |
@@ -223,7 +223,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P1-07 (Review #7): Mixed External Payment + Internal Melt Settlement Freezes Funds on BOLT12 / Custom Quotes
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/application.rs:3478-3511` (`federation_mint_payment_evidence_covers_amount_with_history_start`)
   - `crates/cdk/src/mint/federation/application.rs:3887-3925` (`apply_mint_payment_observations_to_quote_with_history_start`)

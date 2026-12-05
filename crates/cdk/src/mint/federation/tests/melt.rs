@@ -4316,3 +4316,206 @@ async fn lease_takeover_after_author_backend_success_keeps_matching_paid_evidenc
     assert_eq!(takeover.state, MeltQuoteState::Paid);
     assert_eq!(takeover.payment_id, Some(expected_payment_id));
 }
+
+#[tokio::test]
+async fn mixed_external_and_internal_settlement_on_reusable_custom_quote_mints_full_amount() {
+    use cdk_common::nuts::{
+        MeltQuoteCustomRequest, MintQuoteCustomRequest, MintQuoteCustomResponse,
+    };
+
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let method = PaymentMethod::Custom("reusable".to_string());
+
+    // Helper: create a reusable custom MintQuote.
+    let create_reusable_quote =
+        |journal: &mut InMemoryFederationJournal, quote_id: &QuoteId, req_str: &str| {
+            appended_entry(
+                journal,
+                runtime_config.mint_quote_operation(
+                    quote_id.clone(),
+                    MintQuoteRequest::Custom {
+                        method: method.clone(),
+                        request: MintQuoteCustomRequest {
+                            amount: Some(Amount::from(1)),
+                            unit: CurrencyUnit::Sat,
+                            description: None,
+                            pubkey: None,
+                            extra: serde_json::Value::Null,
+                        },
+                    },
+                    MintQuoteResponse::Custom {
+                        method: method.clone(),
+                        response: MintQuoteCustomResponse {
+                            quote: quote_id.to_string(),
+                            request: req_str.to_string(),
+                            amount: None,
+                            unit: Some(CurrencyUnit::Sat),
+                            method: method.clone(),
+                            amount_paid: Amount::ZERO,
+                            amount_issued: Amount::ZERO,
+                            updated_at: 0,
+                            expiry: None,
+                            pubkey: None,
+                            extra: serde_json::Value::Null,
+                        },
+                    },
+                ),
+            )
+        };
+
+    // Helper: settle 1 sat internally to `req_str`.
+    let make_internal_melt_entries =
+        |journal: &mut InMemoryFederationJournal, req_str: &str, proof_label_prefix: &str| {
+            let melt_quote = QuoteId::new();
+            let melt_quote_entry = appended_entry(
+                journal,
+                melt_quote_op(
+                    &runtime_config,
+                    melt_quote.clone(),
+                    MeltQuoteRequest::Custom(MeltQuoteCustomRequest {
+                        method: "reusable".to_string(),
+                        request: req_str.to_string(),
+                        unit: CurrencyUnit::Sat,
+                        amount: Some(Amount::from(1)),
+                        extra: serde_json::Value::Null,
+                    }),
+                ),
+            );
+            let melt_entry = appended_entry(
+                journal,
+                runtime_config
+                    .melt_operation(MeltRequest::new(
+                        melt_quote,
+                        vec![
+                            proof_for_runtime(&runtime_config, &format!("{proof_label_prefix}-1")),
+                            proof_for_runtime(&runtime_config, &format!("{proof_label_prefix}-2")),
+                        ],
+                        None,
+                    ))
+                    .expect("melt op"),
+            );
+            (melt_quote_entry, melt_entry)
+        };
+
+    // --- Ordering 1: External 1 sat FIRST, Internal melt 1 sat SECOND ---
+    let q1 = QuoteId::new();
+    let req1 = "custom-reusable-request-1";
+    let q1_entry = create_reusable_quote(&mut journal, &q1, req1);
+    persist_and_apply_entry(&mint, &q1_entry).await;
+
+    let ext_obs_1 = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_payment_observation(
+            q1.clone(),
+            method.clone(),
+            MintQuoteState::Paid,
+            Amount::from(1),
+            Amount::ZERO,
+            Some("ext-reusable-1".to_string()),
+        ),
+    );
+    persist_and_apply_entry(&mint, &ext_obs_1).await;
+
+    let (mq1, m1) = make_internal_melt_entries(&mut journal, req1, "mixed-order1");
+    persist_and_apply_entry(&mint, &mq1).await;
+    persist_and_apply_entry(&mint, &m1).await;
+
+    let stored_q1 = localstore
+        .get_mint_quote(&q1)
+        .await
+        .expect("q1 lookup")
+        .expect("q1");
+    assert_eq!(stored_q1.amount_paid().value(), 2);
+
+    // Over-issuance (3 sat) must be rejected.
+    let over_mint_1 = internal_settlement_mint_entry(
+        &mut journal,
+        &runtime_config,
+        &q1,
+        3,
+        None,
+        "mixed-order1-over",
+    );
+    persist_journal_entry(&localstore, &over_mint_1).await;
+    assert!(matches!(
+        mint.apply_federation_journal_entries(std::slice::from_ref(&over_mint_1))
+            .await,
+        Err(Error::UnpaidQuote)
+    ));
+
+    // Minting the full 2 sat (1 external + 1 internal) MUST succeed!
+    let full_mint_1 = internal_settlement_mint_entry(
+        &mut journal,
+        &runtime_config,
+        &q1,
+        2,
+        None,
+        "mixed-order1-full",
+    );
+    persist_and_apply_entry(&mint, &full_mint_1).await;
+    assert_mint_quote_issued(&localstore, &q1, 2).await;
+
+    // --- Ordering 2: Internal melt 1 sat FIRST, External 1 sat SECOND ---
+    let q2 = QuoteId::new();
+    let req2 = "custom-reusable-request-2";
+    let q2_entry = create_reusable_quote(&mut journal, &q2, req2);
+    persist_and_apply_entry(&mint, &q2_entry).await;
+
+    let (mq2, m2) = make_internal_melt_entries(&mut journal, req2, "mixed-order2");
+    persist_and_apply_entry(&mint, &mq2).await;
+    persist_and_apply_entry(&mint, &m2).await;
+
+    let ext_obs_2 = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_payment_observation(
+            q2.clone(),
+            method.clone(),
+            MintQuoteState::Paid,
+            Amount::from(1),
+            Amount::ZERO,
+            Some("ext-reusable-2".to_string()),
+        ),
+    );
+    persist_and_apply_entry(&mint, &ext_obs_2).await;
+
+    let stored_q2 = localstore
+        .get_mint_quote(&q2)
+        .await
+        .expect("q2 lookup")
+        .expect("q2");
+    assert_eq!(
+        stored_q2.amount_paid().value(),
+        2,
+        "internal 1 sat + external 1 sat must total exactly 2 sat"
+    );
+
+    // Over-issuance (3 sat) must be rejected.
+    let over_mint_2 = internal_settlement_mint_entry(
+        &mut journal,
+        &runtime_config,
+        &q2,
+        3,
+        None,
+        "mixed-order2-over",
+    );
+    persist_journal_entry(&localstore, &over_mint_2).await;
+    assert!(matches!(
+        mint.apply_federation_journal_entries(std::slice::from_ref(&over_mint_2))
+            .await,
+        Err(Error::UnpaidQuote)
+    ));
+
+    // Minting the full 2 sat MUST succeed!
+    let full_mint_2 = internal_settlement_mint_entry(
+        &mut journal,
+        &runtime_config,
+        &q2,
+        2,
+        None,
+        "mixed-order2-full",
+    );
+    persist_and_apply_entry(&mint, &full_mint_2).await;
+    assert_mint_quote_issued(&localstore, &q2, 2).await;
+}
