@@ -466,9 +466,8 @@ impl PaymentRequest {
                             http_target =
                                 Some(String::from_utf8(value).map_err(|_| Error::InvalidUtf8)?);
                         }
-                        None => {
-                            // kind should always be present if there's a target
-                        }
+                        // The target cannot be decoded before its kind is known.
+                        None => reader.ignored_fields = true,
                         _ => return Err(Error::InvalidStructure),
                     }
                 }
@@ -1118,6 +1117,34 @@ mod tests {
             PaymentRequest::decode_transport(&bytes),
             Err(Error::InvalidStructure)
         ));
+    }
+
+    #[test]
+    fn test_target_before_transport_kind_is_reported_as_ignored() {
+        let mut transport = TlvWriter::new();
+        transport
+            .write_tlv(0x02, b"https://example.com/first")
+            .unwrap();
+        transport.write_tlv(0x01, &[0x01]).unwrap();
+        transport
+            .write_tlv(0x02, b"https://example.com/second")
+            .unwrap();
+        let mut request = TlvWriter::new();
+        request.write_tlv(0x07, &transport.into_bytes()).unwrap();
+        let encoded = bech32::encode_upper::<Bech32m>(
+            Hrp::parse_unchecked(CREQ_B_HRP),
+            &request.into_bytes(),
+        )
+        .unwrap();
+
+        let (decoded, ignored_fields) =
+            PaymentRequest::from_encoded_with_ignored_fields(&encoded).unwrap();
+        assert!(ignored_fields);
+        assert_eq!(decoded.transports[0].target, "https://example.com/second");
+        assert_eq!(
+            PaymentRequest::from_bech32_string(&encoded).unwrap(),
+            decoded
+        );
     }
 
     #[test]
