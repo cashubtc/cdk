@@ -117,15 +117,11 @@ async fn finalize_melt_common<'a>(
         Some(change) if !change.is_empty() => {
             let num_change_proof = change.len();
 
-            let num_change_proof = match (
-                premint_secrets.len() < num_change_proof,
-                premint_secrets.secrets().len() < num_change_proof,
-            ) {
-                (true, _) | (_, true) => {
-                    tracing::error!("Mismatch in change promises to change");
-                    premint_secrets.len()
-                }
-                _ => num_change_proof,
+            let num_change_proof = if premint_secrets.len() < num_change_proof {
+                tracing::error!("Mismatch in change promises to change");
+                premint_secrets.len()
+            } else {
+                num_change_proof
             };
 
             validate_mint_response_signatures(
@@ -140,14 +136,19 @@ async fn finalize_melt_common<'a>(
 
             // The blanks' keyset signs the change, even if it has since rotated out (NUT-08).
             let change_keys = wallet
-                .keyset_with_policy(premint_secrets.keyset_id, keyset_policy)
-                .await?
-                .keys;
+                .keyset_keys_with_policy(premint_secrets.keyset_id, keyset_policy)
+                .await?;
 
             Some(construct_proofs(
                 change,
-                premint_secrets.rs()[..num_change_proof].to_vec(),
-                premint_secrets.secrets()[..num_change_proof].to_vec(),
+                premint_secrets.secrets[..num_change_proof]
+                    .iter()
+                    .map(|p| p.r.clone())
+                    .collect(),
+                premint_secrets.secrets[..num_change_proof]
+                    .iter()
+                    .map(|p| p.secret.clone())
+                    .collect(),
                 &change_keys,
             )?)
         }
@@ -191,16 +192,18 @@ async fn finalize_melt_common<'a>(
     };
 
     // Add new (change) proofs to the database
-    wallet
-        .localstore
-        .update_proofs(change_proof_infos, vec![])
-        .await?;
+    if !change_proof_infos.is_empty() {
+        wallet
+            .localstore
+            .update_proofs(change_proof_infos, vec![])
+            .await?;
+    }
 
     // Mark input proofs as Spent instead of deleting them
     let spent_ys = final_proofs.ys()?;
     wallet
         .localstore
-        .update_proofs_state(spent_ys, State::Spent)
+        .update_proofs_state(spent_ys.clone(), State::Spent)
         .await?;
 
     wallet
@@ -210,7 +213,7 @@ async fn finalize_melt_common<'a>(
             amount: quote_info.amount,
             fee,
             unit: wallet.unit.clone(),
-            ys: final_proofs.ys()?,
+            ys: spent_ys,
             timestamp: unix_time(),
             memo: None,
             metadata,
@@ -376,8 +379,24 @@ impl<'a> MeltSaga<'a, Initial> {
         // loaded before taking this lock, so no network request holds it.
         let selection_guard = self.wallet.proof_selection_lock.lock().await;
 
-        let available_proofs = self.wallet.get_unspent_proofs().await?;
-        let derivation_indices = self.wallet.unspent_proof_derivation_indices().await?;
+        let proof_infos = self
+            .wallet
+            .localstore
+            .get_proofs(
+                Some(self.wallet.mint_url.clone()),
+                Some(self.wallet.unit.clone()),
+                Some(vec![State::Unspent]),
+                None,
+            )
+            .await?;
+        let mut available_proofs = Vec::with_capacity(proof_infos.len());
+        let mut derivation_indices = HashMap::new();
+        for info in proof_infos {
+            if let Some(index) = info.derivation_index {
+                derivation_indices.insert(info.proof.clone(), index);
+            }
+            available_proofs.push(info.proof);
+        }
 
         let exact_input_proofs = Wallet::select_proofs_with_derivation_indices(
             inputs_needed_amount,

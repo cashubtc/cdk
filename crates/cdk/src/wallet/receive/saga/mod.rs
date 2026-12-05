@@ -32,6 +32,7 @@
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
@@ -49,7 +50,7 @@ use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{Conditions, Id, Keys, Proofs, PublicKey, SecretKey, SigFlag, State};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -143,108 +144,126 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .collect();
 
         // Process each proof: verify DLEQ, handle P2PK/HTLC
+        let mut cached_keyset_keys: Option<(Id, Arc<Keys>)> = None;
         for proof in &mut proofs {
             // Verify that proof DLEQ is valid
             if proof.dleq.is_some() {
-                let keys = self
-                    .wallet
-                    .keyset_with_policy(proof.keyset_id, keyset_policy)
-                    .await?
-                    .keys;
+                let keys = match &cached_keyset_keys {
+                    Some((cached_id, keys)) if *cached_id == proof.keyset_id => keys,
+                    _ => {
+                        let keys = self
+                            .wallet
+                            .keyset_keys_with_policy(proof.keyset_id, keyset_policy)
+                            .await?;
+                        &cached_keyset_keys.insert((proof.keyset_id, keys)).1
+                    }
+                };
                 let key = keys.amount_key(proof.amount).ok_or(Error::AmountKey)?;
                 proof.verify_dleq(key)?;
             }
 
-            if let Ok(secret) =
-                <crate::secret::Secret as TryInto<crate::nuts::nut10::Secret>>::try_into(
-                    proof.secret.clone(),
-                )
+            if proof
+                .secret
+                .as_bytes()
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                == Some(&b'[')
             {
-                let conditions: Result<Conditions, _> = secret
-                    .secret_data()
-                    .tags()
-                    .cloned()
-                    .unwrap_or_default()
-                    .try_into();
-                if let Ok(conditions) = conditions {
-                    let mut pubkeys = Vec::new();
+                if let Ok(secret) =
+                    <crate::secret::Secret as TryInto<crate::nuts::nut10::Secret>>::try_into(
+                        proof.secret.clone(),
+                    )
+                {
+                    let conditions: Result<Conditions, _> = secret
+                        .secret_data()
+                        .tags()
+                        .cloned()
+                        .unwrap_or_default()
+                        .try_into();
+                    if let Ok(conditions) = conditions {
+                        let mut pubkeys = Vec::new();
 
-                    match secret.kind() {
-                        Kind::P2PK => {
-                            let data_key = PublicKey::from_str(secret.secret_data().data())?;
-                            pubkeys.push(data_key);
-                        }
-                        Kind::HTLC => {
-                            // HTLC data is a hash, not a pubkey.
-                            // Add the pre-image and skip slot 0 pubkey.
-                            let hashed_preimage = secret.secret_data().data();
-                            match hashed_to_preimage.get(hashed_preimage) {
-                                Some(preimage) => proof.add_preimage(preimage.to_string()),
-                                // Without the preimage only the refund path can
-                                // spend it, which opens once the locktime passed
-                                None if conditions
-                                    .locktime
-                                    .is_some_and(|locktime| locktime < unix_time()) => {}
-                                None => return Err(Error::PreimageNotProvided),
+                        match secret.kind() {
+                            Kind::P2PK => {
+                                let data_key = PublicKey::from_str(secret.secret_data().data())?;
+                                pubkeys.push(data_key);
                             }
+                            Kind::HTLC => {
+                                // HTLC data is a hash, not a pubkey.
+                                // Add the pre-image and skip slot 0 pubkey.
+                                let hashed_preimage = secret.secret_data().data();
+                                match hashed_to_preimage.get(hashed_preimage) {
+                                    Some(preimage) => proof.add_preimage(preimage.to_string()),
+                                    // Without the preimage only the refund path can
+                                    // spend it, which opens once the locktime passed
+                                    None if conditions
+                                        .locktime
+                                        .is_some_and(|locktime| locktime < unix_time()) => {}
+                                    None => return Err(Error::PreimageNotProvided),
+                                }
 
-                            // For HTLC, there is no slot 0 pubkey. But slot index for the tags still starts at 1!
+                                // For HTLC, there is no slot 0 pubkey. But slot index for the tags still starts at 1!
+                            }
                         }
-                    }
-                    if let Some(mut cond_pubkeys) = conditions.pubkeys {
-                        pubkeys.append(&mut cond_pubkeys);
-                    }
-                    if let Some(mut refund_keys) = conditions.refund_keys {
-                        pubkeys.append(&mut refund_keys);
-                    }
-
-                    if proof.p2pk_e.is_some() {
-                        if let Some(last_index) = pubkeys.len().checked_sub(1) {
-                            p2bk_slot(secret.kind(), last_index)?;
+                        if let Some(mut cond_pubkeys) = conditions.pubkeys {
+                            pubkeys.append(&mut cond_pubkeys);
                         }
-                    }
+                        if let Some(mut refund_keys) = conditions.refund_keys {
+                            pubkeys.append(&mut refund_keys);
+                        }
 
-                    for (i, pubkey) in pubkeys.iter().enumerate() {
-                        let x_only_pubkey = pubkey.x_only_public_key();
-
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            p2pk_signing_keys.entry(x_only_pubkey)
-                        {
-                            if let Some(secret_key) = self.wallet.get_signing_key(pubkey).await? {
-                                entry.insert(secret_key.clone());
+                        if proof.p2pk_e.is_some() {
+                            if let Some(last_index) = pubkeys.len().checked_sub(1) {
+                                p2bk_slot(secret.kind(), last_index)?;
                             }
                         }
 
-                        if let Some(ephemeral_key) = proof.p2pk_e {
-                            let slot = p2bk_slot(secret.kind(), i)?;
-                            for signing_key in p2pk_signing_keys.values() {
-                                if let Ok(r) =
-                                    crate::nuts::nut28::ecdh_kdf(signing_key, &ephemeral_key, slot)
+                        for (i, pubkey) in pubkeys.iter().enumerate() {
+                            let x_only_pubkey = pubkey.x_only_public_key();
+
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                p2pk_signing_keys.entry(x_only_pubkey)
+                            {
+                                if let Some(secret_key) =
+                                    self.wallet.get_signing_key(pubkey).await?
                                 {
-                                    if let Ok(derived_key) =
-                                        crate::nuts::nut28::derive_signing_key_bip340(
-                                            signing_key,
-                                            &r,
-                                            pubkey,
-                                        )
-                                    {
-                                        proof.sign_p2pk(derived_key)?;
-                                        break;
-                                    }
+                                    entry.insert(secret_key.clone());
                                 }
                             }
-                        } else if let Some(signing) = p2pk_signing_keys.get(&x_only_pubkey) {
-                            proof.sign_p2pk(signing.to_owned().clone())?;
+
+                            if let Some(ephemeral_key) = proof.p2pk_e {
+                                let slot = p2bk_slot(secret.kind(), i)?;
+                                for signing_key in p2pk_signing_keys.values() {
+                                    if let Ok(r) = crate::nuts::nut28::ecdh_kdf(
+                                        signing_key,
+                                        &ephemeral_key,
+                                        slot,
+                                    ) {
+                                        if let Ok(derived_key) =
+                                            crate::nuts::nut28::derive_signing_key_bip340(
+                                                signing_key,
+                                                &r,
+                                                pubkey,
+                                            )
+                                        {
+                                            proof.sign_p2pk(derived_key)?;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if let Some(signing) = p2pk_signing_keys.get(&x_only_pubkey) {
+                                proof.sign_p2pk(signing.to_owned().clone())?;
+                            }
                         }
-                    }
 
-                    match secret.kind() {
-                        Kind::P2PK => proof.verify_p2pk()?,
-                        Kind::HTLC => proof.verify_htlc()?,
-                    }
+                        match secret.kind() {
+                            Kind::P2PK => proof.verify_p2pk()?,
+                            Kind::HTLC => proof.verify_htlc()?,
+                        }
 
-                    if conditions.sig_flag.eq(&SigFlag::SigAll) {
-                        _sig_flag = SigFlag::SigAll;
+                        if conditions.sig_flag.eq(&SigFlag::SigAll) {
+                            _sig_flag = SigFlag::SigAll;
+                        }
                     }
                 }
             }
@@ -286,12 +305,10 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         let keys = self
             .wallet
-            .keyset(self.state_data.active_keyset_id)
-            .await?
-            .keys;
+            .keyset_keys_with_policy(self.state_data.active_keyset_id, Default::default())
+            .await?;
 
         let proofs = self.state_data.proofs.clone();
-        let proofs_ys = proofs.ys()?;
 
         let fee_breakdown = self.wallet.get_proofs_fee(&proofs).await?;
 
@@ -311,10 +328,11 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 )
             })
             .collect::<Result<Vec<ProofInfo>, _>>()?;
+        let proofs_ys: Vec<PublicKey> = proofs_info.iter().map(|p| p.y).collect();
 
         self.wallet
             .localstore
-            .update_proofs(proofs_info.clone(), vec![])
+            .update_proofs(proofs_info, vec![])
             .await?;
 
         let mut saga = WalletSaga::new(
@@ -338,7 +356,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             &mut self.compensations,
             Box::new(RemovePendingProofs {
                 localstore: self.wallet.localstore.clone(),
-                proof_ys: proofs_info.iter().map(|p| p.y).collect(),
+                proof_ys: proofs_ys.clone(),
                 saga_id: operation_id,
             }),
         )
@@ -492,10 +510,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         self.wallet
             .localstore
-            .update_proofs(
-                recv_proof_infos,
-                proofs_info.into_iter().map(|p| p.y).collect(),
-            )
+            .update_proofs(recv_proof_infos, proofs_ys.clone())
             .await?;
 
         self.wallet

@@ -16,23 +16,6 @@ use crate::{ensure_cdk, Amount, Error, Wallet};
 mod inactive_fee_tests;
 
 impl Wallet {
-    pub(crate) async fn unspent_proof_derivation_indices(
-        &self,
-    ) -> Result<HashMap<Proof, u32>, Error> {
-        Ok(self
-            .localstore
-            .get_proofs(
-                Some(self.mint_url.clone()),
-                Some(self.unit.clone()),
-                Some(vec![State::Unspent]),
-                None,
-            )
-            .await?
-            .into_iter()
-            .filter_map(|proof| proof.derivation_index.map(|index| (proof.proof, index)))
-            .collect())
-    }
-
     /// Get unspent proofs for mint
     #[instrument(skip(self))]
     pub async fn get_unspent_proofs(&self) -> Result<Proofs, Error> {
