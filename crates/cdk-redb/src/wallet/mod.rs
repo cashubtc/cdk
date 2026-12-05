@@ -871,8 +871,10 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
                 let keyset = if let Some(existing_keyset) = existing_keyset {
                     let mut existing_keyset: KeySetInfo = serde_json::from_str(&existing_keyset)?;
 
+                    existing_keyset.unit = keyset.unit;
                     existing_keyset.active = keyset.active;
                     existing_keyset.input_fee_ppk = keyset.input_fee_ppk;
+                    existing_keyset.final_expiry = keyset.final_expiry;
 
                     existing_keyset
                 } else {
