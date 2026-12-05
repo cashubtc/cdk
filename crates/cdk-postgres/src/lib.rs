@@ -296,6 +296,17 @@ impl DatabaseExecutor for PostgresConnection {
         "postgres"
     }
 
+    fn supports_shared_access() -> bool {
+        true
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        Some(
+            "SELECT pg_catalog.pg_advisory_xact_lock(\
+             pg_catalog.hashtextextended('cdk:migrations:' || pg_catalog.current_schema(), 0))",
+        )
+    }
+
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         pg_execute(self.inner().await?, statement).await
     }
