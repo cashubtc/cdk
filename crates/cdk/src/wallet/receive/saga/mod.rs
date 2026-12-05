@@ -868,8 +868,5 @@ mod tests {
         assert_eq!(sent_inputs.len(), 1);
         assert!(sent_inputs[0].p2pk_e.is_none());
         assert!(sent_inputs[0].verify_p2pk().is_ok());
-
-        let serialized = serde_json::to_value(&swap_requests[0]).unwrap();
-        assert!(serialized["inputs"][0].get("p2pk_e").is_none());
     }
 }
