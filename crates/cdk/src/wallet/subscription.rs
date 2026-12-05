@@ -7,13 +7,16 @@
 //! the HTTP client.
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nut17::ws::{
     RawNotificationInner, RawWsMessageOrResponse, WsMethodRequest, WsRequest, WsUnsubscribeRequest,
-    JSON_RPC_VERSION,
+    JSON_RPC_VERSION, WS_SERVER_BUSY_CODE,
 };
 use cdk_common::nut17::{deserialize_payload_for_kind, Kind, NotificationId};
 use cdk_common::parking_lot::RwLock;
@@ -22,7 +25,8 @@ use cdk_common::pub_sub::remote_consumer::{
 };
 use cdk_common::pub_sub::{Error as PubsubError, Spec, Subscriber};
 use cdk_common::subscription::WalletParams;
-use cdk_common::ws_client::WsError;
+use cdk_common::task::sleep;
+use cdk_common::ws_client::{WsError, WsSender};
 use cdk_common::{CheckStateRequest, Method, PaymentMethod, RoutePath};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -219,31 +223,16 @@ impl SubscriptionClient {
             .map(|json| (request.id, json))
             .ok()
     }
-}
 
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-impl Transport for SubscriptionClient {
-    type Spec = MintSubTopics;
-
-    fn new_name(&self) -> <Self::Spec as Spec>::SubscriptionId {
-        new_subscription_id()
-    }
-
-    async fn stream(
+    /// Fetches the current state of each topic over HTTP.
+    ///
+    /// Takes the relay by reference so the websocket loop, which keeps one for
+    /// the life of the connection, can poll the topics the mint has no room
+    /// for without giving it up.
+    async fn poll_topics(
         &self,
-        ctrls: mpsc::Receiver<StreamCtrl<Self::Spec>>,
-        topics: Vec<SubscribeMessage<Self::Spec>>,
-        reply_to: InternalRelay<Self::Spec>,
-    ) -> Result<(), PubsubError> {
-        stream_client(self, ctrls, topics, reply_to).await
-    }
-
-    /// Poll on demand
-    async fn poll(
-        &self,
-        topics: Vec<SubscribeMessage<Self::Spec>>,
-        reply_to: InternalRelay<Self::Spec>,
+        topics: Vec<SubscribeMessage<MintSubTopics>>,
+        reply_to: &InternalRelay<MintSubTopics>,
     ) -> Result<(), PubsubError> {
         let proofs = topics
             .iter()
@@ -469,6 +458,34 @@ impl Transport for SubscriptionClient {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl Transport for SubscriptionClient {
+    type Spec = MintSubTopics;
+
+    fn new_name(&self) -> <Self::Spec as Spec>::SubscriptionId {
+        new_subscription_id()
+    }
+
+    async fn stream(
+        &self,
+        ctrls: mpsc::Receiver<StreamCtrl<Self::Spec>>,
+        topics: Vec<SubscribeMessage<Self::Spec>>,
+        reply_to: InternalRelay<Self::Spec>,
+    ) -> Result<(), PubsubError> {
+        stream_client(self, ctrls, topics, reply_to).await
+    }
+
+    /// Poll on demand
+    async fn poll(
+        &self,
+        topics: Vec<SubscribeMessage<Self::Spec>>,
+        reply_to: InternalRelay<Self::Spec>,
+    ) -> Result<(), PubsubError> {
+        self.poll_topics(topics, &reply_to).await
+    }
+}
+
 fn new_subscription_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -537,39 +554,38 @@ async fn stream_client(
 
     tracing::debug!("Connected to {}", url);
 
-    for (name, index) in topics {
-        let kind = SubscriptionClient::subscription_kind(&index);
-        let (request_id, req) = if let Some(req) = client.get_sub_request(name.clone(), index) {
-            req
-        } else {
-            continue;
-        };
-
-        sub_id_to_kind.insert(name.clone(), kind);
-        sender.send(req).await.map_err(map_ws_error)?;
-        pending_requests.insert(request_id, PendingRequest::Subscribe { sub_id: name });
+    for (name, topic) in topics {
+        send_subscribe(
+            client,
+            &mut sender,
+            &mut sub_id_to_kind,
+            &mut pending_requests,
+            name,
+            topic,
+        )
+        .await?;
     }
+
+    let mut retries = RetrySchedule::default();
 
     loop {
         tokio::select! {
             Some(msg) = ctrl.recv() => {
                 match msg {
                     StreamCtrl::Subscribe(msg) => {
-                        let kind = SubscriptionClient::subscription_kind(&msg.1);
-                        let (request_id, req) = if let Some(req) = client.get_sub_request(msg.0.clone(), msg.1) {
-                            req
-                        } else {
-                            continue;
-                        };
-                        sub_id_to_kind.insert(msg.0.clone(), kind);
-                        sender.send(req).await.map_err(map_ws_error)?;
-                        pending_requests.insert(
-                            request_id,
-                            PendingRequest::Subscribe { sub_id: msg.0 },
-                        );
+                        send_subscribe(
+                            client,
+                            &mut sender,
+                            &mut sub_id_to_kind,
+                            &mut pending_requests,
+                            msg.0,
+                            msg.1,
+                        )
+                        .await?;
                     }
                     StreamCtrl::Unsubscribe(msg) => {
                         sub_id_to_kind.remove(&msg);
+                        retries.cancel(&msg);
                         let (request_id, req) = if let Some(req) = client.get_unsub_request(msg.clone()) {
                             req
                         } else {
@@ -607,25 +623,172 @@ async fn stream_client(
                 match handle_server_message(&msg, &sub_id_to_kind, &mut pending_requests) {
                     ServerMessageAction::Ignore => continue,
                     ServerMessageAction::Deliver(payload) => reply_to.send(*payload),
+                    ServerMessageAction::Retry((sub_id, topic)) => {
+                        sub_id_to_kind.remove(&sub_id);
+                        retries.refuse(sub_id, topic);
+                    }
                     ServerMessageAction::Fail(err) => return Err(err),
+                }
+            }
+            () = retries.wait() => {
+                let due = retries.take_due();
+
+                poll_refused(client, due.clone(), &reply_to).await;
+
+                for (name, topic) in due {
+                    send_subscribe(
+                        client,
+                        &mut sender,
+                        &mut sub_id_to_kind,
+                        &mut pending_requests,
+                        name,
+                        topic,
+                    )
+                    .await?;
                 }
             }
         }
     }
 }
 
+/// First delay before a refused subscription is asked for again, matching the
+/// consumer's reconnect window so a wallet does not learn two rhythms.
+const SUBSCRIBE_RETRY_BACKOFF: Duration = Duration::from_millis(2_000);
+
+/// Longest delay between attempts at a refused subscription.
+const SUBSCRIBE_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(30_000);
+
+/// Subscriptions the mint refused, and when to ask for them again.
+///
+/// The delay grows per round rather than per subscription: a refusal is the
+/// mint's statement about this connection, so one schedule for the connection
+/// is the right granularity and costs one timer however many are waiting.
+#[derive(Default)]
+struct RetrySchedule {
+    refused: HashMap<String, NotificationId<String>>,
+    backoff: Option<Duration>,
+    timer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl RetrySchedule {
+    /// Keeps the subscription id the mint refused, because the consumer's
+    /// registry maps the topic to that name and a later unsubscribe carries it.
+    fn refuse(&mut self, sub_id: String, topic: NotificationId<String>) {
+        self.refused.insert(sub_id, topic);
+
+        if self.timer.is_none() {
+            let delay = self.backoff.unwrap_or(SUBSCRIBE_RETRY_BACKOFF);
+            self.timer = Some(Box::pin(sleep(delay)));
+        }
+    }
+
+    /// Drops a subscription the consumer no longer wants.
+    fn cancel(&mut self, sub_id: &str) {
+        self.refused.remove(sub_id);
+    }
+
+    /// Resolves when the refused subscriptions are due, and never while there
+    /// are none.
+    ///
+    /// Cancelling this leaves the part-elapsed timer in place, so traffic on a
+    /// busy connection cannot keep pushing the retry out.
+    async fn wait(&mut self) {
+        match self.timer.as_mut() {
+            Some(timer) => {
+                timer.await;
+                self.timer = None;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Takes everything due and grows the delay for the round after this one.
+    ///
+    /// A cancelled subscription leaves its timer armed, so an empty round
+    /// happens and must not spend a doubling that the next refusal would then
+    /// wait out.
+    fn take_due(&mut self) -> Vec<SubscribeMessage<MintSubTopics>> {
+        let due: Vec<SubscribeMessage<MintSubTopics>> = self.refused.drain().collect();
+
+        if due.is_empty() {
+            return due;
+        }
+
+        self.backoff = Some(
+            self.backoff
+                .unwrap_or(SUBSCRIBE_RETRY_BACKOFF)
+                .saturating_mul(2)
+                .min(SUBSCRIBE_RETRY_MAX_BACKOFF),
+        );
+
+        due
+    }
+}
+
+/// Fetches the state of the subscriptions the mint had no room for, so a topic
+/// waiting for a slot still sees changes while it waits.
+///
+/// A failure is tolerable because the topic keeps its place in the schedule and
+/// the next round polls it again, so it is logged rather than ending a stream
+/// that is serving every other subscription.
+async fn poll_refused(
+    client: &SubscriptionClient,
+    topics: Vec<SubscribeMessage<MintSubTopics>>,
+    reply_to: &InternalRelay<MintSubTopics>,
+) {
+    if let Err(err) = client.poll_topics(topics, reply_to).await {
+        tracing::warn!(
+            "Could not poll the subscriptions the mint refused: {:?}",
+            err
+        );
+    }
+}
+
+/// Sends one subscribe frame and records what it is waiting for.
+///
+/// Shared by the initial subscriptions, the consumer's later requests and the
+/// retries, so a retried subscription cannot drift from a first attempt.
+async fn send_subscribe(
+    client: &SubscriptionClient,
+    sender: &mut WsSender,
+    sub_id_to_kind: &mut HashMap<String, Kind>,
+    pending_requests: &mut HashMap<usize, PendingRequest>,
+    name: String,
+    topic: NotificationId<String>,
+) -> Result<(), PubsubError> {
+    let kind = SubscriptionClient::subscription_kind(&topic);
+    let Some((request_id, req)) = client.get_sub_request(name.clone(), topic.clone()) else {
+        return Ok(());
+    };
+
+    sub_id_to_kind.insert(name.clone(), kind);
+    sender.send(req).await.map_err(map_ws_error)?;
+    pending_requests.insert(
+        request_id,
+        PendingRequest::Subscribe {
+            sub_id: name,
+            topic,
+        },
+    );
+
+    Ok(())
+}
+
+#[derive(Debug)]
 enum ServerMessageAction {
     Deliver(Box<NotificationPayload>),
     Ignore,
+    /// Poll this one over HTTP and ask again, the mint has no room for it.
+    Retry(SubscribeMessage<MintSubTopics>),
     Fail(PubsubError),
 }
 
 /// Decide what a frame from the server means for the websocket loop.
 ///
-/// Only an error answering a request this client is still waiting on ends the
-/// stream. An error carrying a `null` or unknown id says nothing about the
-/// running subscriptions, and ending the stream over one would interrupt every
-/// subscription sharing the connection until the consumer's backoff elapses.
+/// A mint with no room for one subscription keeps the stream, because every
+/// other subscription on the connection shares it and the refused one will fit
+/// later. Any other refusal ends the stream, so the consumer falls back to
+/// polling instead of asking a mint that will say no again.
 fn handle_server_message(
     raw: &str,
     sub_id_to_kind: &HashMap<String, Kind>,
@@ -696,14 +859,33 @@ fn handle_server_message(
         }
         RawWsMessageOrResponse::ErrorResponse(error) => {
             match error.id.and_then(|id| pending_requests.remove(&id)) {
-                Some(request) => {
-                    tracing::debug!(
-                        "Received an error from server for {} request and subId {}: {}",
-                        request.method(),
-                        request.sub_id(),
-                        error.error.message
+                Some(PendingRequest::Subscribe { sub_id, topic }) => {
+                    if error.error.code != WS_SERVER_BUSY_CODE {
+                        tracing::warn!(
+                            "Ending the stream, the mint refused subscription {} with code {}: {}",
+                            sub_id,
+                            error.error.code,
+                            escape_log_value(&error.error.message)
+                        );
+                        return ServerMessageAction::Fail(PubsubError::InternalStr(
+                            error.error.message,
+                        ));
+                    }
+
+                    tracing::warn!(
+                        "The mint has no room for subscription {}, asking again shortly: {}",
+                        sub_id,
+                        escape_log_value(&error.error.message)
                     );
-                    ServerMessageAction::Fail(PubsubError::InternalStr(error.error.message))
+                    ServerMessageAction::Retry((sub_id, topic))
+                }
+                Some(PendingRequest::Unsubscribe { sub_id }) => {
+                    tracing::debug!(
+                        "The mint refused unsubscribe for subId {}: {}",
+                        sub_id,
+                        escape_log_value(&error.error.message)
+                    );
+                    ServerMessageAction::Ignore
                 }
                 None => {
                     tracing::debug!(
@@ -720,8 +902,15 @@ fn handle_server_message(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingRequest {
-    Subscribe { sub_id: String },
-    Unsubscribe { sub_id: String },
+    /// Carries the topic so a refused subscription can be asked for again
+    /// without reading the consumer's registry back.
+    Subscribe {
+        sub_id: String,
+        topic: NotificationId<String>,
+    },
+    Unsubscribe {
+        sub_id: String,
+    },
 }
 
 impl PendingRequest {
@@ -734,7 +923,7 @@ impl PendingRequest {
 
     fn sub_id(&self) -> &str {
         match self {
-            Self::Subscribe { sub_id } | Self::Unsubscribe { sub_id } => sub_id,
+            Self::Subscribe { sub_id, .. } | Self::Unsubscribe { sub_id } => sub_id,
         }
     }
 }
@@ -833,23 +1022,29 @@ mod tests {
     }
 
     fn error_frame(id: serde_json::Value) -> String {
+        error_frame_with_code(id, -32700, "Parse error")
+    }
+
+    fn error_frame_with_code(id: serde_json::Value, code: i64, message: &str) -> String {
         json!({
             "jsonrpc": "2.0",
-            "error": { "code": -32700, "message": "Parse error" },
+            "error": { "code": code, "message": message },
             "id": id
         })
         .to_string()
     }
 
+    fn pending_subscribe(sub_id: &str) -> PendingRequest {
+        PendingRequest::Subscribe {
+            sub_id: sub_id.to_string(),
+            topic: NotificationId::MintQuoteBolt11(format!("quote-for-{sub_id}")),
+        }
+    }
+
     #[test]
     fn error_without_an_id_does_not_stop_the_stream() {
         let sub_id_to_kind = HashMap::from([("sub-id".to_string(), Kind::ProofState)]);
-        let mut pending_requests = HashMap::from([(
-            1,
-            PendingRequest::Subscribe {
-                sub_id: "sub-id".to_string(),
-            },
-        )]);
+        let mut pending_requests = HashMap::from([(1, pending_subscribe("sub-id"))]);
 
         assert!(matches!(
             handle_server_message(
@@ -888,12 +1083,64 @@ mod tests {
         ));
     }
 
+    /// A mint with no room for one subscription has said nothing about the
+    /// connection every other subscription shares.
     #[test]
-    fn error_for_a_pending_request_stops_the_stream() {
+    fn a_subscription_the_mint_has_no_room_for_is_asked_for_again() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::from([(1, pending_subscribe("sub-id"))]);
+
+        match handle_server_message(
+            &error_frame_with_code(json!(1), -32000, "Server busy"),
+            &sub_id_to_kind,
+            &mut pending_requests,
+        ) {
+            ServerMessageAction::Retry((sub_id, topic)) => {
+                assert_eq!(sub_id, "sub-id");
+                assert_eq!(
+                    topic,
+                    NotificationId::MintQuoteBolt11("quote-for-sub-id".to_string())
+                );
+            }
+            action => panic!("expected a retry, got {action:?}"),
+        }
+        assert!(pending_requests.is_empty());
+    }
+
+    /// Any code but server-busy is a refusal that will not change, and the
+    /// consumer polls the topics over HTTP once the stream is gone.
+    #[test]
+    fn a_subscription_the_mint_will_not_serve_ends_the_stream() {
+        let sub_id_to_kind = HashMap::new();
+
+        for code in [-32700, -32600, -32601, -32602, -32603] {
+            let mut pending_requests = HashMap::from([(1, pending_subscribe("sub-id"))]);
+
+            match handle_server_message(
+                &error_frame_with_code(json!(1), code, "Invalid params"),
+                &sub_id_to_kind,
+                &mut pending_requests,
+            ) {
+                ServerMessageAction::Fail(err) => {
+                    assert!(
+                        err.to_string().contains("Invalid params"),
+                        "the mint's message reaches the consumer: {err}"
+                    );
+                }
+                action => panic!("expected {code} to end the stream, got {action:?}"),
+            }
+            assert!(pending_requests.is_empty());
+        }
+    }
+
+    /// A mint that will not drop a subscription it has no record of leaves the
+    /// client nothing to do, and the connection is worth more than the answer.
+    #[test]
+    fn error_for_a_pending_unsubscribe_is_ignored() {
         let sub_id_to_kind = HashMap::new();
         let mut pending_requests = HashMap::from([(
             1,
-            PendingRequest::Subscribe {
+            PendingRequest::Unsubscribe {
                 sub_id: "sub-id".to_string(),
             },
         )]);
@@ -904,9 +1151,132 @@ mod tests {
                 &sub_id_to_kind,
                 &mut pending_requests
             ),
-            ServerMessageAction::Fail(PubsubError::InternalStr(_))
+            ServerMessageAction::Ignore
         ));
         assert!(pending_requests.is_empty());
+    }
+
+    #[test]
+    fn a_refused_subscribe_leaves_the_other_requests_pending() {
+        let sub_id_to_kind = HashMap::new();
+        let mut pending_requests = HashMap::from([
+            (1, pending_subscribe("first")),
+            (2, pending_subscribe("second")),
+        ]);
+
+        assert!(matches!(
+            handle_server_message(
+                &error_frame_with_code(json!(1), -32000, "Server busy"),
+                &sub_id_to_kind,
+                &mut pending_requests
+            ),
+            ServerMessageAction::Retry(_)
+        ));
+        assert_eq!(pending_requests.get(&2), Some(&pending_subscribe("second")));
+    }
+
+    fn topic(name: &str) -> NotificationId<String> {
+        NotificationId::MintQuoteBolt11(name.to_string())
+    }
+
+    #[test]
+    fn a_refusal_is_scheduled_once_per_subscription() {
+        let mut retries = RetrySchedule::default();
+
+        retries.refuse("sub-id".to_string(), topic("quote"));
+        retries.refuse("sub-id".to_string(), topic("quote"));
+
+        assert_eq!(
+            retries.take_due(),
+            vec![("sub-id".to_string(), topic("quote"))]
+        );
+        assert!(retries.take_due().is_empty());
+    }
+
+    #[test]
+    fn each_round_doubles_the_delay_up_to_the_cap() {
+        let mut retries = RetrySchedule::default();
+        let mut delays = Vec::new();
+
+        for _ in 0..6 {
+            retries.refuse("sub-id".to_string(), topic("quote"));
+            retries.take_due();
+            delays.push(retries.backoff.expect("a delay for the next round"));
+        }
+
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelling_drops_a_subscription_the_consumer_no_longer_wants() {
+        let mut retries = RetrySchedule::default();
+
+        retries.refuse("sub-id".to_string(), topic("quote"));
+        retries.cancel("sub-id");
+
+        assert!(retries.take_due().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_leaves_the_next_refusal_its_first_delay() {
+        let mut retries = RetrySchedule::default();
+
+        retries.refuse("sub-id".to_string(), topic("quote"));
+        retries.cancel("sub-id");
+
+        tokio::time::timeout(SUBSCRIBE_RETRY_BACKOFF, retries.wait())
+            .await
+            .expect("the cancelled subscription still leaves its timer armed");
+        assert!(retries.take_due().is_empty());
+        assert_eq!(retries.backoff, None, "an empty round costs no delay");
+
+        retries.refuse("other".to_string(), topic("other-quote"));
+        assert!(
+            tokio::time::timeout(SUBSCRIBE_RETRY_BACKOFF / 2, retries.wait())
+                .await
+                .is_err(),
+            "the schedule waits its delay"
+        );
+        tokio::time::timeout(SUBSCRIBE_RETRY_BACKOFF, retries.wait())
+            .await
+            .expect("a cancelled round does not push the next refusal out");
+        assert_eq!(retries.take_due().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_schedule_waits_the_backoff_before_firing() {
+        let mut retries = RetrySchedule::default();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), retries.wait())
+                .await
+                .is_err(),
+            "an empty schedule never fires"
+        );
+
+        retries.refuse("first".to_string(), topic("first-quote"));
+        assert!(
+            tokio::time::timeout(SUBSCRIBE_RETRY_BACKOFF / 2, retries.wait())
+                .await
+                .is_err(),
+            "the schedule waits its delay"
+        );
+
+        retries.refuse("second".to_string(), topic("second-quote"));
+        tokio::time::timeout(SUBSCRIBE_RETRY_BACKOFF, retries.wait())
+            .await
+            .expect("a later refusal does not push the deadline out");
+        assert_eq!(retries.take_due().len(), 2);
     }
 
     #[test]
@@ -933,12 +1303,7 @@ mod tests {
             subscribe_response(1, "sub-id"),
             error_frame(json!(1)),
         ] {
-            let mut pending_requests = HashMap::from([(
-                1,
-                PendingRequest::Subscribe {
-                    sub_id: "sub-id".to_string(),
-                },
-            )]);
+            let mut pending_requests = HashMap::from([(1, pending_subscribe("sub-id"))]);
 
             assert!(
                 matches!(

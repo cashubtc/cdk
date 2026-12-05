@@ -573,8 +573,20 @@ pub(crate) fn validate_settings(settings: &config::Settings) -> Result<()> {
     validate_auth_config(settings)?;
     validate_management_rpc_config(settings)?;
     validate_prometheus_config(settings)?;
+    validate_ws_limits(&settings.limits)?;
 
     Ok(())
+}
+
+/// Rejects websocket ceilings the endpoint could not serve, naming the key to
+/// edit: the library names its fields without the prefix this section uses.
+fn validate_ws_limits(limits: &config::Limits) -> Result<()> {
+    limits.ws_limits().validate().map_err(|err| {
+        anyhow!(
+            "Invalid limits configuration [limits].ws_{}: {err}",
+            err.field()
+        )
+    })
 }
 
 fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
@@ -2283,6 +2295,7 @@ impl PreparedMintd {
             cache,
             custom_methods,
             settings.info.enable_info_page.unwrap_or(true),
+            settings.limits.ws_limits(),
         )
         .await?;
 
@@ -5701,5 +5714,43 @@ backend = "fakewallet"
         .expect("config with env port override should load");
 
         assert_eq!(settings.info.listen_port, 9090);
+    }
+
+    #[test]
+    fn the_shipped_websocket_limits_are_servable() {
+        validate_ws_limits(&config::Limits::default()).expect("defaults are servable");
+    }
+
+    #[test]
+    fn a_websocket_limit_that_refuses_every_client_names_its_key() {
+        for (limits, key) in [
+            (
+                config::Limits {
+                    ws_max_connections: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_connections",
+            ),
+            (
+                config::Limits {
+                    ws_max_subscriptions_per_connection: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_subscriptions_per_connection",
+            ),
+            (
+                config::Limits {
+                    ws_max_filters_per_subscription: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_filters_per_subscription",
+            ),
+        ] {
+            let err = validate_ws_limits(&limits).expect_err("zero is not servable");
+            assert!(
+                err.to_string().contains(key),
+                "{key} should be named, got {err}"
+            );
+        }
     }
 }

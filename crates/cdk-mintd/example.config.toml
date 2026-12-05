@@ -401,9 +401,21 @@ max_delay_time = 3
 # restore = "blind"
 # check_proof_state = "none"
 
-# Transaction limits for DoS protection (optional, defaults shown)
+# Transaction and websocket limits for DoS protection (optional, defaults shown)
 [limits]
 # Maximum number of inputs allowed per transaction (swap/melt)
 max_inputs = 1000
 # Maximum number of outputs allowed per transaction (mint/swap/melt)
 max_outputs = 1000
+# Maximum concurrent websocket connections across the whole mint. A connection
+# past this is refused before the upgrade, with HTTP 503. Each one holds a file
+# descriptor, so the process needs an open-file limit above this value. There is
+# no per-client cap: a reverse proxy sees the real client address and is the
+# right place for that policy.
+ws_max_connections = 4096
+# Maximum concurrent subscriptions on one websocket connection. A wallet opens
+# one per quote or proof it is watching.
+ws_max_subscriptions_per_connection = 64
+# Maximum filters accepted in a single websocket subscription request. A client
+# watching more topics than this splits them across subscriptions.
+ws_max_filters_per_subscription = 64

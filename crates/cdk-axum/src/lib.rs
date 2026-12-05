@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use auth::create_auth_router;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -27,12 +27,26 @@ mod custom_router;
 mod router_handlers;
 mod ws;
 
+use ws::{WsConnectionGuard, WsConnectionLimiter};
+pub use ws::{WsLimits, WsLimitsError, WsLimitsField};
+
 /// CDK Mint State
 #[derive(Clone)]
 #[allow(missing_debug_implementations)]
 pub struct MintState {
     mint: Arc<Mint>,
     cache: Arc<cache::HttpCache>,
+    ws_limiter: Arc<WsConnectionLimiter>,
+}
+
+impl MintState {
+    fn ws_limits(&self) -> &WsLimits {
+        self.ws_limiter.limits()
+    }
+
+    fn claim_ws_connection(&self) -> Option<WsConnectionGuard> {
+        self.ws_limiter.try_acquire()
+    }
 }
 
 /// Create mint [`Router`] with required endpoints for cashu mint with the default cache
@@ -40,7 +54,14 @@ pub struct MintState {
 /// The `custom_methods` parameter should include all custom payment methods supported
 /// by the payment processor, including "bolt11" and "bolt12" if they are supported.
 pub async fn create_mint_router(mint: Arc<Mint>, custom_methods: Vec<String>) -> Result<Router> {
-    create_mint_router_with_custom_cache(mint, Default::default(), custom_methods, false).await
+    create_mint_router_with_custom_cache(
+        mint,
+        Default::default(),
+        custom_methods,
+        false,
+        WsLimits::default(),
+    )
+    .await
 }
 
 const CORS_ALLOW_ORIGIN: HeaderValue = HeaderValue::from_static("*");
@@ -77,16 +98,23 @@ async fn cors_middleware(
 ///
 /// The `custom_methods` parameter should include all custom payment methods supported
 /// by the payment processor, including "bolt11" and "bolt12" if they are supported.
+///
+/// `ws_limits` is checked here so a configuration the endpoint could not serve
+/// fails at startup instead of at the first subscription.
 #[allow(unused_mut, unused_variables)]
 pub async fn create_mint_router_with_custom_cache(
     mint: Arc<Mint>,
     cache: HttpCache,
     custom_methods: Vec<String>,
     enable_info_page: bool,
+    ws_limits: WsLimits,
 ) -> Result<Router> {
+    ws_limits.validate().context("Invalid WebSocket limits")?;
+
     let state = MintState {
         mint,
         cache: Arc::new(cache),
+        ws_limiter: Arc::new(WsConnectionLimiter::new(ws_limits)),
     };
 
     let v1_router = Router::new()
