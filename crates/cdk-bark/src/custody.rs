@@ -796,7 +796,6 @@ fn validate_authorization_entry(
                 transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
                     && transition.action_id == plan.action_id
                     && transition.quote == plan.quote
-                    && transition.actor == plan.actor
                     && transition.plan_operation_id == plan_entry.operation_id
                     && transition.payment_hash == plan.payment_hash
                     && transition.attempt > plan.attempt
@@ -1136,8 +1135,22 @@ const fn operation_tag(operation: bark::custody::VtxoSigningOperation) -> u8 {
 #[cfg(test)]
 mod tests {
     use bark::custody::VtxoSigningOperation;
+    use bitcoin::hashes::Hash;
+    use cdk_common::federation::{
+        FederationApplicationState, FederationId, FederationJournalDigest, FederationJournalEntry,
+        FederationOperationEnvelope, FederationOperationId, MemberId,
+    };
+    use cdk_common::Amount;
+    use cdk_federation_bark::{
+        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkActionTransition, FederationBarkArtifact,
+        FederationBarkArtifactKind, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkOperation, FederationBarkSemanticPhase, FederationBarkVtxoId,
+        FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoOutput,
+        FEDERATION_BARK_OPERATION_VERSION,
+    };
 
-    use super::signing_operation_is_authorized;
+    use super::{signing_operation_is_authorized, validate_authorization_entry};
 
     #[test]
     fn refresh_round_authorizes_its_forfeit_phase() {
@@ -1157,5 +1170,110 @@ mod tests {
             VtxoSigningOperation::LightningSend,
             VtxoSigningOperation::Forfeit,
         ));
+    }
+
+    #[test]
+    fn validate_authorization_entry_allows_actor_failover() {
+        let member_1 = MemberId::new(1).expect("member 1");
+        let member_2 = MemberId::new(2).expect("member 2");
+        let action_id = FederationBarkActionId::from_bytes([7; 32]).expect("action id");
+        let pred_id = FederationOperationId::from_bytes([8; 32]);
+        let input_bytes = vec![0xaa; 16];
+        let input_hash = FederationBarkDigest::from_bytes(
+            bitcoin::hashes::sha256::Hash::hash(&input_bytes).to_byte_array(),
+        )
+        .expect("input hash");
+        let input_artifact = FederationBarkArtifact {
+            kind: FederationBarkArtifactKind::Vtxo,
+            hash: input_hash,
+            bytes: input_bytes,
+        };
+        let mut plan = FederationBarkActionPlan {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: None,
+            kind: FederationBarkActionKind::Refresh,
+            actor: member_1,
+            predecessor_operation_id: pred_id,
+            payment_hash: None,
+            inputs: vec![FederationBarkVtxoInput {
+                vtxo_id: FederationBarkVtxoId::from_bytes([1; 36]).expect("vtxo id"),
+                locator: FederationBarkVtxoLocator::vtxo_custody(0),
+                amount: Amount::from(5_000),
+            }],
+            outputs: vec![FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                amount: Amount::from(5_000),
+                artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
+            }],
+            revocation_locator: None,
+            external_amount: Amount::ZERO,
+            fee_amount: Amount::ZERO,
+            fee_bound: Amount::ZERO,
+            certified_receive_htlcs: None,
+            artifacts: Vec::new(),
+            external_id: FederationBarkExternalId::derive_refresh(action_id, pred_id, 1)
+                .expect("external id"),
+            signer_set: vec![member_1, member_2],
+            attempt: 1,
+            expires_at: 880,
+        };
+        plan.bind_refresh_artifacts(800, 900, [input_artifact])
+            .expect("bind refresh artifacts");
+
+        let plan_op = FederationBarkOperation::ActionPlan(plan.clone());
+        let plan_commitment = plan_op.commitment().expect("plan commitment");
+        let plan_envelope = FederationOperationEnvelope::new(
+            FederationId::from_bytes([5; 32]),
+            federation_bark_application_operation(plan_op).expect("app op"),
+        );
+        let plan_entry = FederationJournalEntry {
+            index: 1,
+            operation_id: plan_envelope.operation_id().expect("op id"),
+            conflict_keys: Vec::new(),
+            envelope: plan_envelope,
+            previous_order_digest: FederationJournalDigest::from_bytes([0; 32]),
+            order_digest: FederationJournalDigest::from_bytes([1; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        };
+
+        // Operator failover rotates actor from member_1 -> member_2 with attempt = 2.
+        let retry = FederationBarkActionTransition {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id: plan.action_id,
+            quote: plan.quote.clone(),
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            actor: member_2,
+            plan_operation_id: plan_entry.operation_id,
+            predecessor_operation_id: plan_entry.operation_id,
+            payment_hash: plan.payment_hash,
+            request_hash: plan_commitment,
+            result_hash: FederationBarkDigest::from_bytes([9; 32]).expect("digest"),
+            external_id: plan.external_id,
+            signer_set: vec![member_1, member_2],
+            attempt: 2,
+            evidence_certificate: None,
+            artifacts: Vec::new(),
+            vtxo_transitions: Vec::new(),
+        };
+        let retry_op = FederationBarkOperation::ActionTransition(retry);
+        let retry_envelope = FederationOperationEnvelope::new(
+            FederationId::from_bytes([5; 32]),
+            federation_bark_application_operation(retry_op).expect("retry app op"),
+        );
+        let retry_entry = FederationJournalEntry {
+            index: 2,
+            operation_id: retry_envelope.operation_id().expect("retry op id"),
+            conflict_keys: Vec::new(),
+            envelope: retry_envelope,
+            previous_order_digest: FederationJournalDigest::from_bytes([1; 32]),
+            order_digest: FederationJournalDigest::from_bytes([2; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        };
+
+        validate_authorization_entry(&plan_entry, &retry_entry)
+            .expect("accepted actor-failover SigningAttemptAdvanced must authorize standby actor");
     }
 }

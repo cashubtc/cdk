@@ -240,7 +240,7 @@ impl Mint {
                             "successful observation does not follow an action result",
                         ));
                     };
-                    match action.phase {
+                    match action.effective_phase() {
                         FederationBarkSemanticPhase::ReceiveClaimed => {
                             let amount = transition
                                 .vtxo_transitions
@@ -334,7 +334,7 @@ impl Mint {
                             "failed observation does not follow an action result",
                         ));
                     };
-                    let (amount, fee, expected_result_hash) = match action.phase {
+                    let (amount, fee, expected_result_hash) = match action.effective_phase() {
                         FederationBarkSemanticPhase::SendHtlcsCosigned => {
                             let plan_entry = self
                                 .localstore()
@@ -358,10 +358,36 @@ impl Mint {
                                     "outgoing HTLC result references a non-send plan",
                                 ));
                             }
+                            let cosigned_result_hash = if transition.phase
+                                == FederationBarkSemanticPhase::SendHtlcsCosigned
+                            {
+                                transition.result_hash
+                            } else {
+                                store
+                                    .bark_action_transitions(action.action_id)
+                                    .await?
+                                    .into_iter()
+                                    .filter_map(|record| {
+                                        match record.operation {
+                                        FederationBarkOperation::ActionTransition(prior)
+                                            if prior.phase
+                                                == FederationBarkSemanticPhase::SendHtlcsCosigned =>
+                                        {
+                                            Some((record.operation_index, prior.result_hash))
+                                        }
+                                        _ => None,
+                                    }
+                                    })
+                                    .max_by_key(|(index, _)| *index)
+                                    .map(|(_, hash)| hash)
+                                    .ok_or_else(|| {
+                                        bark_state_error("accepted HTLC result is missing")
+                                    })?
+                            };
                             (
                                 plan.external_amount,
                                 plan.fee_amount,
-                                federation_bark_send_failed_result(&plan, transition.result_hash)?
+                                federation_bark_send_failed_result(&plan, cosigned_result_hash)?
                                     .hash,
                             )
                         }
@@ -442,15 +468,42 @@ impl Mint {
                     }
                 } else if observation.status == FederationBarkObservationStatus::Accepted
                     && matches!(
-                        action.phase,
+                        action.effective_phase(),
                         FederationBarkSemanticPhase::RefreshPlanned
                             | FederationBarkSemanticPhase::ExitPlanned
                     )
                 {
-                    let FederationBarkOperation::ActionPlan(plan) = &action.operation else {
-                        return Err(bark_state_error(
-                            "maintenance trigger observation has no accepted plan",
-                        ));
+                    let plan = match &action.operation {
+                        FederationBarkOperation::ActionPlan(plan) => plan.clone(),
+                        FederationBarkOperation::ActionTransition(transition) => {
+                            let plan_entry = self
+                                .localstore()
+                                .get_federation_journal_entry(
+                                    FederationJournalEntryKey::Operation(
+                                        transition.plan_operation_id,
+                                    ),
+                                    None,
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    bark_state_error(
+                                        "maintenance trigger observation has no accepted plan",
+                                    )
+                                })?;
+                            match bark_operation(&plan_entry.envelope.operation)? {
+                                FederationBarkOperation::ActionPlan(plan) => plan,
+                                _ => {
+                                    return Err(bark_state_error(
+                                        "maintenance trigger observation has no accepted plan",
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(bark_state_error(
+                                "maintenance trigger observation has no accepted plan",
+                            ));
+                        }
                     };
                     let amount = if plan.kind == FederationBarkActionKind::Refresh {
                         plan.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
@@ -1335,7 +1388,7 @@ impl Mint {
                     transition,
                     FederationBarkActionKind::EmergencyExit,
                 )?;
-                if action.phase != FederationBarkSemanticPhase::ExitPlanned
+                if action.effective_phase() != FederationBarkSemanticPhase::ExitPlanned
                     || transition.predecessor_operation_id != action.latest_operation_id
                 {
                     return Err(bark_state_error(

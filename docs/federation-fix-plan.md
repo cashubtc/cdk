@@ -58,8 +58,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [x] | [x] | [x] | `ae8a286e5` |
 | **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [x] | [x] | [x] | `d5f12cd1e` |
 | **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [x] | [x] | [x] | `e5ee9e482` |
-| **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [x] | [x] | [x] | committed below |
-| **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [ ] | [ ] | [ ] | — |
+| **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [x] | [x] | [x] | `25e9f6f21` |
+| **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | committed below |
 | **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [ ] | [ ] | [ ] | — |
 | **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [ ] | [ ] | [ ] | — |
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [ ] | [ ] | [ ] | — |
@@ -177,7 +177,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P1-05 (Review #5): Bark Emergency Exit Escalation Bypassed & Operator Failover Bricked
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/maintenance.rs:308-324`
   - `crates/cdk-bark/src/custody.rs:793-810`
