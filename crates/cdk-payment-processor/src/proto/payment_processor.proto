@@ -25,6 +25,10 @@ message SettingsResponse {
   Bolt12Settings bolt12 = 3;
   map<string, string> custom = 4;
   OnchainSettings onchain = 5;
+  // Network the backend settles on, as named in NUT-04 (e.g. "bitcoin", "regtest")
+  optional string network = 6;
+  // True if the backend simulates payments instead of moving real funds
+  bool simulated = 7;
 }
 
 message OnchainSettings {

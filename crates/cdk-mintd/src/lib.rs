@@ -1956,6 +1956,22 @@ async fn reconcile_canonical_configuration(
     );
     let mut stored_mint_info = mint.mint_info().await?;
     stored_mint_info.version = Some(mint_version);
+    // These follow the configured backends, not what an earlier run stored.
+    stored_mint_info.demo = configured_mint_info.demo;
+    for stored in stored_mint_info.nuts.nut04.methods.iter_mut() {
+        stored.network = configured_mint_info
+            .nuts
+            .nut04
+            .get_settings(&stored.unit, &stored.method)
+            .and_then(|configured| configured.network);
+    }
+    for stored in stored_mint_info.nuts.nut05.methods.iter_mut() {
+        stored.network = configured_mint_info
+            .nuts
+            .nut05
+            .get_settings(&stored.unit, &stored.method)
+            .and_then(|configured| configured.network);
+    }
     mint.set_mint_info(stored_mint_info).await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
@@ -3315,6 +3331,86 @@ engine = "sqlite"
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
+    async fn preserve_mode_refreshes_demo_and_network_from_configuration() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+        let mut builder = MintBuilder::new(database.clone());
+        builder
+            .configure_unit(CurrencyUnit::Sat, Default::default())
+            .expect("configure unit");
+        let mint = builder
+            .build_with_seed(database.clone(), &[7; 32])
+            .await
+            .expect("build mint");
+        let method = cdk::nuts::nut04::MintMethodSettings {
+            method: cdk::nuts::PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+            unit: CurrencyUnit::Sat,
+            method_name: None,
+            network: Some(cdk::nuts::nut04::Network::Bitcoin),
+            min_amount: None,
+            max_amount: None,
+            options: None,
+        };
+        let mut stored_info = MintBuilder::new(database.clone())
+            .with_name("rpc-managed".to_owned())
+            .current_mint_info();
+        stored_info.nuts.nut04.methods.push(method.clone());
+        mint.set_mint_info(stored_info)
+            .await
+            .expect("set stored mint info");
+
+        for (demo, network) in [
+            (Some(true), Some(cdk::nuts::nut04::Network::Regtest)),
+            (None, None),
+        ] {
+            let mut configured = MintBuilder::new(database.clone()).current_mint_info();
+            configured.demo = demo;
+            configured
+                .nuts
+                .nut04
+                .methods
+                .push(cdk::nuts::nut04::MintMethodSettings {
+                    network: network.clone(),
+                    ..method.clone()
+                });
+            reconcile_canonical_configuration(&mint, configured, QuoteTTL::new(1, 2), true)
+                .await
+                .expect("preserve RPC-managed canonical values");
+            let info = mint.mint_info().await.expect("mint info");
+            assert_eq!(info.demo, demo);
+            assert_eq!(info.nuts.nut04.methods[0].network, network);
+            assert_eq!(info.name.as_deref(), Some("rpc-managed"));
+        }
+
+        // A builder seeded from the database must not hand stored values back.
+        let mut stored_info = mint.mint_info().await.expect("mint info");
+        stored_info.demo = Some(true);
+        stored_info.nuts.nut04.methods[0].network = Some(cdk::nuts::nut04::Network::Regtest);
+        mint.set_mint_info(stored_info)
+            .await
+            .expect("set stored mint info");
+        let mut seeded = MintBuilder::new(database.clone());
+        seeded
+            .init_from_db_if_present()
+            .await
+            .expect("seed builder from database");
+        reconcile_canonical_configuration(
+            &mint,
+            seeded.current_mint_info(),
+            QuoteTTL::new(1, 2),
+            true,
+        )
+        .await
+        .expect("preserve RPC-managed canonical values");
+        let info = mint.mint_info().await.expect("mint info");
+        assert_eq!(info.demo, None);
+        assert_eq!(info.nuts.nut04.methods[0].network, None);
+        assert_eq!(info.name.as_deref(), Some("rpc-managed"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
     async fn preserve_mode_seeds_empty_mint_and_missing_quote_ttl() {
         use cdk_sqlite::mint::memory;
 
@@ -3997,6 +4093,7 @@ backend = "fakewallet"
                 .expect("dispatcher should succeed");
 
         let mint_info = builder.current_mint_info();
+        assert_eq!(mint_info.demo, Some(true));
         let units: Vec<_> = mint_info
             .nuts
             .nut04
@@ -4142,6 +4239,7 @@ backend = "fakewallet"
             mint_info.nuts.nut04.methods.is_empty(),
             "PaymentBackendType::None should not register any methods"
         );
+        assert_eq!(mint_info.demo, None);
     }
 
     #[cfg(all(feature = "fakewallet", feature = "sqlite"))]
@@ -4205,6 +4303,7 @@ backend = "fakewallet"
                 .expect("fakewallet onchain should succeed");
 
         let mint_info = builder.current_mint_info();
+        assert_eq!(mint_info.demo, Some(true));
         let methods: Vec<_> = mint_info
             .nuts
             .nut04
@@ -4568,6 +4667,7 @@ backend = "fakewallet"
                 method: PaymentMethod::Known(KnownMethod::Bolt11),
                 unit: CurrencyUnit::Sat,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,
@@ -4576,6 +4676,7 @@ backend = "fakewallet"
                 method: PaymentMethod::Known(KnownMethod::Bolt12),
                 unit: CurrencyUnit::Sat,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,
@@ -4584,6 +4685,7 @@ backend = "fakewallet"
                 method: PaymentMethod::Known(KnownMethod::Bolt11),
                 unit: CurrencyUnit::Msat,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,
@@ -4592,6 +4694,7 @@ backend = "fakewallet"
                 method: PaymentMethod::Custom("paypal".to_string()),
                 unit: CurrencyUnit::Usd,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,
@@ -4600,6 +4703,7 @@ backend = "fakewallet"
                 method: PaymentMethod::Custom("paypal".to_string()),
                 unit: CurrencyUnit::Eur,
                 method_name: None,
+                network: None,
                 min_amount: None,
                 max_amount: None,
                 options: None,

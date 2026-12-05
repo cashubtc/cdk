@@ -2,7 +2,7 @@
 
 #![doc = include_str!("../README.md")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ use bitcoin::hashes::sha256;
 use cdk_common::amount::Amount;
 use cdk_common::common::FeeReserve;
 use cdk_common::database::DynKVStore;
+use cdk_common::nuts::nut04::Network;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
     self, Bolt11IncomingPaymentOptions, Bolt12IncomingPaymentOptions,
@@ -23,8 +24,8 @@ use cdk_common::payment::{
 use cdk_common::util::{hex, unix_time};
 use cdk_common::{Bolt11Invoice, QuoteId};
 use cln_rpc::model::requests::{
-    DecodeRequest, FetchinvoiceRequest, InvoiceRequest, ListinvoicesRequest, ListpaysRequest,
-    OfferRequest, WaitanyinvoiceRequest, XpayRequest,
+    DecodeRequest, FetchinvoiceRequest, GetinfoRequest, InvoiceRequest, ListinvoicesRequest,
+    ListpaysRequest, OfferRequest, WaitanyinvoiceRequest, XpayRequest,
 };
 use cln_rpc::model::responses::{
     DecodeResponse, InvoiceResponse, ListinvoicesInvoices, ListinvoicesInvoicesStatus,
@@ -58,6 +59,7 @@ pub struct Cln {
     fee_reserve: FeeReserve,
     expose_private_channels: bool,
     bolt12: bool,
+    network: Network,
     wait_invoice_cancel_token: CancellationToken,
     wait_invoice_is_active: Arc<AtomicBool>,
     kv_store: DynKVStore,
@@ -74,17 +76,22 @@ impl std::fmt::Debug for Cln {
 
 impl Cln {
     /// Create new [`Cln`]
+    ///
+    /// Asks the node for its network, so the node must be reachable.
     pub async fn new(
         rpc_socket: PathBuf,
         fee_reserve: FeeReserve,
         expose_private_channels: bool,
         kv_store: DynKVStore,
     ) -> Result<Self, Error> {
+        let network = Self::node_network(&rpc_socket).await?;
+
         Ok(Self {
             rpc_socket,
             fee_reserve,
             expose_private_channels,
             bolt12: true,
+            network,
             wait_invoice_cancel_token: CancellationToken::new(),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,
@@ -96,6 +103,14 @@ impl Cln {
         self.bolt12 = bolt12;
         self
     }
+
+    /// Network reported by the node's `getinfo`
+    async fn node_network(rpc_socket: &Path) -> Result<Network, Error> {
+        let mut cln_client = cln_rpc::ClnRpc::new(rpc_socket).await?;
+        let info = cln_client.call_typed(&GetinfoRequest {}).await?;
+
+        Ok(Network::from(info.network))
+    }
 }
 
 #[async_trait]
@@ -106,6 +121,8 @@ impl MintPayment for Cln {
         use std::collections::HashMap;
         Ok(SettingsResponse {
             unit: CurrencyUnit::Msat.to_string(),
+            network: Some(self.network.clone()),
+            simulated: false,
             bolt11: Some(payment::Bolt11Settings {
                 mpp: true,
                 amountless: true,
@@ -1710,6 +1727,7 @@ mod tests {
             },
             expose_private_channels: false,
             bolt12: true,
+            network: Network::Regtest,
             wait_invoice_cancel_token: CancellationToken::new(),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,
@@ -1769,6 +1787,72 @@ mod tests {
             }))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_reads_the_network_from_the_node() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let socket = TestRpcSocket::new();
+            let listener = UnixListener::bind(&socket.0).unwrap();
+            let fee_reserve = FeeReserve {
+                min_fee_reserve: Amount::ZERO,
+                percent_fee_reserve: 0.0,
+            };
+            let node = async {
+                let (connection, _) = listener.accept().await.unwrap();
+                let mut connection = Framed::new(connection, cln_rpc::codec::JsonCodec::default());
+                let request = connection.next().await.unwrap().unwrap();
+                assert_eq!(request["method"], "getinfo");
+                connection
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": {
+                            "id": format!("02{}", "01".repeat(32)),
+                            "alias": "test",
+                            "color": "000000",
+                            "num_peers": 0,
+                            "num_pending_channels": 0,
+                            "num_active_channels": 0,
+                            "num_inactive_channels": 0,
+                            "version": "test",
+                            "lightning-dir": "/tmp",
+                            "blockheight": 1,
+                            "network": "signet",
+                            "fees_collected_msat": 0,
+                            "address": []
+                        }
+                    }))
+                    .await
+                    .unwrap();
+            };
+            let (cln, ()) = tokio::join!(
+                Cln::new(
+                    socket.0.clone(),
+                    fee_reserve.clone(),
+                    false,
+                    Arc::new(UnusedKvStore)
+                ),
+                node
+            );
+
+            let settings = cln.unwrap().get_settings().await.unwrap();
+            assert_eq!(settings.network, Some(Network::Signet));
+            assert!(!settings.simulated);
+
+            // Without a node there is no network to report.
+            drop(listener);
+            assert!(Cln::new(
+                socket.0.clone(),
+                fee_reserve,
+                false,
+                Arc::new(UnusedKvStore)
+            )
+            .await
+            .is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
