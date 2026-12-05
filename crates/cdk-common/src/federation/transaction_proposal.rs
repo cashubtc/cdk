@@ -146,6 +146,12 @@ canonical_hash_id!(
     "Canonical identifier for one complete unsigned transaction proposal."
 );
 
+/// Canonical internal address allocation key for an on-chain batch's change output.
+#[must_use]
+pub fn federation_onchain_change_allocation_key(batch_id: FederationOnchainBatchId) -> String {
+    format!("wallet-change-{batch_id}")
+}
+
 /// Epoch, application, network, and policy scope shared by one batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

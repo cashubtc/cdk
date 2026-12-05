@@ -56,8 +56,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | ID | Part | Severity | Summary | Reproduced | Fixed | Verified | Commit |
 |---|---|---|---|---|---|---|---|
 | **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [x] | [x] | [x] | `ae8a286e5` |
-| **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [x] | [x] | [x] | committed below |
-| **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [ ] | [ ] | [ ] | — |
+| **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [x] | [x] | [x] | `d5f12cd1e` |
+| **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [x] | [x] | [x] | committed below |
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [ ] | [ ] | [ ] | — |
 | **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [ ] | [ ] | [ ] | — |
 | **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [ ] | [ ] | [ ] | — |
@@ -133,7 +133,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P1-03 (Review #3): Unvalidated `change_output.derivation_index` Strands Change Funds & Collapsed-Round Race
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/transaction_policy.rs:405-421`
   - `crates/cdk/src/mint/federation/transaction_state.rs:62-167, 170-245`

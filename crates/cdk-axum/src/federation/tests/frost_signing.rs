@@ -1637,7 +1637,7 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
         .federation_config()
         .expect("runtime")
         .address_allocation_operation(
-            "batch-change",
+            cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
             application.application_id,
             1,
             FederationAddressKeychain::Internal,

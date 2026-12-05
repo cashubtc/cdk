@@ -596,6 +596,7 @@ async fn deposit_observation_replayed_after_its_window_changes_nothing_even_once
         }],
         ProposalOptions::default(),
     );
+    super::transaction_policy::seed_change_allocation_for_proposal(&localstore, &proposal).await;
     let proposal_entry = entry_after(
         &replay,
         runtime
@@ -780,6 +781,7 @@ async fn transaction_lineage_replayed_after_its_window_changes_nothing_once_repl
     setup.commit().await.expect("commit setup");
 
     let original = build_proposal(&runtime, &batch, vec![input], ProposalOptions::default());
+    super::transaction_policy::seed_change_allocation_for_proposal(&localstore, &original).await;
     let original_id = original.proposal_id().expect("original id");
     let original_proposal = runtime
         .transaction_proposal_operation(original.clone())

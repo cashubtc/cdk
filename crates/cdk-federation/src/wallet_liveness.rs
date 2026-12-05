@@ -535,7 +535,7 @@ impl FederationWalletLivenessWorker {
             ));
         }
 
-        let change_key = change_allocation_key(batch.batch_id);
+        let change_key = cdk::federation::federation_onchain_change_allocation_key(batch.batch_id);
         let allocation_scope = FederationAddressAllocationScope {
             application_id: batch.scope.application_id,
             application_key_epoch: batch.scope.application_key_epoch,
@@ -1221,8 +1221,9 @@ fn bounded_fee_rate_value(
     estimated.clamp(minimum.max(1), maximum.max(minimum).max(1))
 }
 
+#[cfg(test)]
 fn change_allocation_key(batch_id: FederationOnchainBatchId) -> String {
-    format!("wallet-change-{batch_id}")
+    cdk::federation::federation_onchain_change_allocation_key(batch_id)
 }
 
 fn lease_attempt(now_epoch_millis: u128, lease: Duration) -> u32 {

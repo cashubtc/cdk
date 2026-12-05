@@ -459,7 +459,7 @@ impl RbfFederation {
             .federation_config()
             .expect("runtime")
             .address_allocation_operation(
-                "rbf-change",
+                cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
                 application.application_id,
                 1,
                 FederationAddressKeychain::Internal,

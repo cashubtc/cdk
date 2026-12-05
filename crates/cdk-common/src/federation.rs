@@ -242,8 +242,8 @@ pub use self::state_transfer::{
 pub use self::suffix_verifier::{FederationSuffixVerifier, VerifiedFederationSuffix};
 pub use self::transaction_proposal::{
     add_pending_federation_onchain_intent_in_tx, authorize_federation_transaction_broadcast_in_tx,
-    load_federation_accepted_transaction_in_tx, load_federation_completed_payment_for_quote_in_tx,
-    load_federation_onchain_intent_in_tx,
+    federation_onchain_change_allocation_key, load_federation_accepted_transaction_in_tx,
+    load_federation_completed_payment_for_quote_in_tx, load_federation_onchain_intent_in_tx,
     load_federation_transaction_lineage_for_quote_settlement_in_tx,
     load_federation_utxo_reservation_in_tx, mark_federation_transaction_signed_in_tx,
     read_federation_accepted_transaction, read_federation_completed_payment_for_quote,
