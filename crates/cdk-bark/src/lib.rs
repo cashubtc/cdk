@@ -28,6 +28,8 @@ mod recovery_driver;
 mod runtime;
 #[cfg(feature = "federation-bark")]
 mod secret_store;
+#[cfg(feature = "federation-bark")]
+mod signing_validation;
 
 #[cfg(all(test, feature = "federation-bark"))]
 mod tests;
@@ -84,6 +86,10 @@ pub use self::secret_store::{
     FederatedBarkReceiveSecretTerminalRef, FederatedBarkResumableReceiveSecret,
     FEDERATED_BARK_RECEIVE_SECRET_MINIMUM_RETENTION_DAYS,
     FEDERATED_BARK_RECEIVE_SECRET_ORPHAN_RETENTION_SECONDS,
+};
+#[cfg(feature = "federation-bark")]
+pub use self::signing_validation::{
+    validate_bark_signing_transcript, ValidatedBarkSigningTranscript,
 };
 #[cfg(feature = "federation-bark")]
 pub use cdk_bitcoin_wallet::{

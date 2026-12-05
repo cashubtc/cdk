@@ -62,7 +62,13 @@ pub async fn post_frost_signing_commitment(
         .map_err(federation_error_response)?;
     let commitment = signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .commit(&state.mint, &context, &derivation, &authorization)
+        .commit(
+            &state.mint,
+            &context,
+            &derivation,
+            &authorization,
+            Some(verified.sender()),
+        )
         .await
         .map_err(signing_error_response)?;
     state
@@ -104,6 +110,7 @@ pub async fn post_frost_signing_package(
             nonce_id,
             &authorization,
             &commitments,
+            Some(verified.sender()),
         )
         .await
         .map_err(signing_error_response)?;
@@ -136,7 +143,13 @@ pub async fn post_frost_signing_abort(
         .map_err(federation_error_response)?;
     signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .abort(&state.mint, &context, &authorization, reason)
+        .abort(
+            &state.mint,
+            &context,
+            &authorization,
+            reason,
+            Some(verified.sender()),
+        )
         .await
         .map_err(signing_error_response)?;
     state
@@ -174,6 +187,7 @@ pub async fn post_frost_aggregate_result(
             &authorization,
             package_hash,
             signature,
+            Some(verified.sender()),
         )
         .await
         .map_err(signing_error_response)?;
@@ -210,7 +224,7 @@ pub async fn post_frost_signing_batch_commitment(
         .map_err(federation_error_response)?;
     let commitments = signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .commit_batch(&state.mint, &items)
+        .commit_batch(&state.mint, &items, Some(verified.sender()))
         .await
         .map_err(signing_error_response)?;
     state
@@ -251,7 +265,7 @@ pub async fn post_frost_signing_batch_package(
         .map_err(federation_error_response)?;
     let shares = signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .sign_batch(&state.mint, &items)
+        .sign_batch(&state.mint, &items, Some(verified.sender()))
         .await
         .map_err(signing_error_response)?;
     state
@@ -288,7 +302,7 @@ pub async fn post_frost_signing_batch_abort(
         .map_err(federation_error_response)?;
     signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .abort_batch(&state.mint, &items, reason)
+        .abort_batch(&state.mint, &items, reason, Some(verified.sender()))
         .await
         .map_err(signing_error_response)?;
     state
@@ -324,7 +338,7 @@ pub async fn post_frost_aggregate_batch_result(
         .map_err(federation_error_response)?;
     signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .record_aggregate_batch(&state.mint, &items)
+        .record_aggregate_batch(&state.mint, &items, Some(verified.sender()))
         .await
         .map_err(signing_error_response)?;
     state

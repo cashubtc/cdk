@@ -861,6 +861,13 @@ fn bark_custody_authorization_tracks_attempt_across_durable_checkpoints() {
         4,
         4,
     ));
+    assert!(!is_current(
+        Kind::EmergencyExit,
+        Phase::ExitPlanned,
+        None,
+        1,
+        1,
+    ));
     assert!(is_current(
         Kind::EmergencyExit,
         Phase::ExitRegistered,
@@ -1768,4 +1775,393 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
         }
     }
     server.abort();
+}
+
+#[cfg(feature = "federation-bark")]
+#[tokio::test]
+async fn bark_custody_rejects_arbitrary_message_oracle() {
+    use cdk::federation::{
+        federation_bark_application_operation, federation_bark_custody_transcript_hash,
+        federation_bark_frost_applications, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkActionRecord, FederationBarkArtifact,
+        FederationBarkArtifactKind, FederationBarkAuthorizationReference,
+        FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkFrostApplicationConfig, FederationBarkFrostAuthorization,
+        FederationBarkFrostRegistrationAdapter, FederationBarkOperation,
+        FederationBarkPolicyConfig, FederationBarkProjectionSnapshot,
+        FederationBarkReceiveAntiDosPolicy, FederationBarkRecoveryApplicationConfig,
+        FederationBarkRecoverySetupConfig, FederationBarkSemanticPhase, FederationBarkVtxoId,
+        FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoOutput,
+        FederationBarkVtxoRecord, FederationBarkVtxoState, FederationDkgCeremonyId,
+        FederationFrostDkgContext, FederationFrostRootPublicConfig, FederationFrostRootRecord,
+        FederationFrostWalletConfig, FederationOperationId, FEDERATION_BARK_AUTHORIZATION_VERSION,
+        FEDERATION_BARK_OPERATION_VERSION,
+    };
+    use cdk_common::federation::FederationApplicationState;
+
+    let (mut public_config, first, second, third) = transport_config_three();
+    let private_configs = [first, second, third];
+    let roots = frost_roots(public_config.federation_id.to_bytes(), 3, 2);
+    let dkg_context = FederationFrostDkgContext::new(
+        &public_config,
+        FederationDkgCeremonyId::from_bytes([61; 32]),
+        1,
+    )
+    .expect("FROST context");
+    let root_record = FederationFrostRootRecord {
+        context: dkg_context,
+        member_id: member_id(1),
+        public_package: roots[0].public().encode(),
+        encrypted_root_share: roots[0]
+            .seal(
+                &SecretEncryptionKey::new([1; 32]).expect("key"),
+                &mut cdk_federation::test_support::cdk_frost::rand_core::OsRng,
+            )
+            .expect("sealed root")
+            .to_bytes(),
+    };
+    let root_public =
+        FederationFrostRootPublicConfig::from_dkg_record(&public_config, &root_record)
+            .expect("public root");
+    let server_secret =
+        cdk_common::bitcoin::secp256k1::SecretKey::from_slice(&[91; 32]).expect("server secret");
+    let server_pubkey = server_secret.public_key(&cdk_common::bitcoin::secp256k1::Secp256k1::new());
+    let policy = FederationBarkPolicyConfig::new(
+        0,
+        0,
+        10,
+        5_000,
+        18,
+        18,
+        144,
+        18,
+        30,
+        FederationBarkReceiveAntiDosPolicy::ProtectedToken,
+    )
+    .expect("Bark policy");
+    let bark_app = FederationBarkFrostApplicationConfig::new(
+        &public_config,
+        &root_public,
+        1,
+        cdk_common::bitcoin::Network::Regtest,
+        server_pubkey,
+        policy,
+    )
+    .expect("Bark application");
+    let recovery_app = FederationBarkRecoveryApplicationConfig::new(
+        &public_config,
+        &root_public,
+        FederationBarkRecoverySetupConfig {
+            application_key_epoch: 1,
+            network: cdk_common::bitcoin::Network::Regtest,
+            minimum_confirmations: 2,
+            fee_policy_version: 1,
+        },
+    )
+    .expect("Bark recovery application");
+    let applications = federation_bark_frost_applications(
+        &public_config,
+        &root_public,
+        bark_app.clone(),
+        recovery_app,
+    )
+    .expect("Bark applications");
+    public_config.frost_wallet = Some(
+        FederationFrostWalletConfig::new(&public_config, root_public.clone(), None, applications)
+            .expect("Bark wallet config"),
+    );
+    public_config.validate().expect("validated Bark config");
+
+    let bark_public = bark_app
+        .derived_public_package(&public_config, &root_public)
+        .expect("Bark public package");
+    let registration = bark_public.registration();
+    let locator = FederationBarkVtxoLocator::vtxo_custody(7);
+    let output_locator = FederationBarkVtxoLocator::vtxo_custody(8);
+    let action_id = FederationBarkActionId::from_bytes([71; 32]).expect("action id");
+    let input = FederationBarkVtxoInput {
+        vtxo_id: FederationBarkVtxoId::from_bytes([72; 36]).expect("vtxo id"),
+        locator,
+        amount: 50_000.into(),
+    };
+    use cdk_common::bitcoin::hashes::Hash;
+    let input_bytes = vec![76; 96];
+    let input_hash = FederationBarkDigest::from_bytes(
+        cdk_common::bitcoin::hashes::sha256::Hash::hash(&input_bytes).to_byte_array(),
+    )
+    .expect("input hash");
+    let input_artifact = FederationBarkArtifact {
+        kind: FederationBarkArtifactKind::Vtxo,
+        hash: input_hash,
+        bytes: input_bytes,
+    };
+    let output = FederationBarkVtxoOutput {
+        locator: output_locator,
+        amount: 50_000.into(),
+        artifact_hash: FederationBarkDigest::from_bytes([77; 32]).expect("output hash"),
+    };
+    let predecessor_operation_id = FederationOperationId::from_bytes([73; 32]);
+    let mut plan = FederationBarkActionPlan {
+        version: FEDERATION_BARK_OPERATION_VERSION,
+        action_id,
+        quote: None,
+        kind: FederationBarkActionKind::Refresh,
+        actor: member_id(1),
+        predecessor_operation_id,
+        payment_hash: None,
+        inputs: vec![input],
+        outputs: vec![output],
+        revocation_locator: None,
+        external_amount: 0.into(),
+        fee_amount: 0.into(),
+        fee_bound: 0.into(),
+        artifacts: Vec::new(),
+        certified_receive_htlcs: None,
+        external_id: FederationBarkExternalId::derive_refresh(
+            action_id,
+            predecessor_operation_id,
+            1,
+        )
+        .expect("refresh external id"),
+        signer_set: vec![member_id(1), member_id(2)],
+        attempt: 1,
+        expires_at: 880,
+    };
+    plan.bind_refresh_artifacts(800, 900, [input_artifact.clone()])
+        .expect("bind refresh artifacts");
+    let bark_op = FederationBarkOperation::ActionPlan(plan.clone());
+    let plan_commitment = bark_op.commitment().expect("plan commitment");
+    let operation = federation_bark_application_operation(bark_op.clone()).expect("app op");
+    let envelope =
+        cdk::federation::FederationOperationEnvelope::new(public_config.federation_id, operation)
+            .authorize(&private_configs[0])
+            .expect("signed envelope");
+    let mut journal = cdk::federation::InMemoryFederationJournal::new();
+    let entry = journal
+        .append(envelope)
+        .expect("append plan")
+        .entry()
+        .clone();
+
+    // Stand up 3 members with REAL validate_bark_authorization (empty fixed map)
+    // and REAL FederationBarkFrostRegistrationAdapter.
+    let transport = RouterFederationTransportRegistry::default();
+    for (index, (private, root)) in private_configs.iter().zip(roots).enumerate() {
+        let mut manager = ParticipantKeyManager::with_nonce_store(
+            root,
+            SecretEncryptionKey::new([u8::try_from(index + 201).expect("key"); 32])
+                .expect("nonce key"),
+            MemoryNonceStore::default(),
+        )
+        .expect("manager");
+        manager
+            .register_application(
+                FederationBarkFrostRegistrationAdapter::new(&bark_app).expect("bark adapter"),
+            )
+            .expect("register bark adapter");
+        let signing_runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
+            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+            [],
+        );
+        let mut state =
+            federation_route_state_for_private(public_config.clone(), private.clone()).await;
+        // Seed accepted applied journal entry + reserved VTXO + active action in Bark store.
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("seed tx");
+        tx.add_federation_journal_entry(&entry)
+            .await
+            .expect("append entry");
+        tx.record_federation_operation_application_state_deferred(
+            &entry,
+            &FederationApplicationState::Applied {},
+        )
+        .await
+        .expect("mark applied");
+        tx.advance_federation_application_frontier()
+            .await
+            .expect("advance frontier");
+        let snapshot = FederationBarkProjectionSnapshot {
+            actions: vec![FederationBarkActionRecord {
+                action_id,
+                quote: plan.quote.clone(),
+                payment_hash: plan.payment_hash,
+                action_kind: Some(FederationBarkActionKind::Refresh),
+                phase: FederationBarkSemanticPhase::RefreshPlanned,
+                signing_retry_phase: None,
+                actor: member_id(1),
+                attempt: 1,
+                origin_operation_id: entry.operation_id,
+                origin_operation_index: entry.index,
+                latest_operation_id: entry.operation_id,
+                latest_operation_index: entry.index,
+                predecessor_operation_id: Some(plan.predecessor_operation_id),
+                plan_operation_id: Some(entry.operation_id),
+                operation_commitment: plan_commitment,
+                operation: bark_op.clone(),
+                quote_settled_operation_index: None,
+            }],
+            vtxos: vec![FederationBarkVtxoRecord {
+                vtxo_id: input.vtxo_id,
+                locator,
+                amount: input.amount,
+                expiry_height: 1_000,
+                state: FederationBarkVtxoState::Reserved,
+                artifact: FederationBarkArtifact {
+                    kind: FederationBarkArtifactKind::Vtxo,
+                    hash: FederationBarkDigest::from_bytes([76; 32]).expect("hash"),
+                    bytes: vec![76; 32],
+                },
+                reservation_action_id: Some(action_id),
+                origin_operation_id: entry.operation_id,
+                origin_operation_index: entry.index,
+                latest_operation_id: entry.operation_id,
+                latest_operation_index: entry.index,
+            }],
+            ..Default::default()
+        };
+        tx.install_federation_application_rows(&snapshot.materialized_rows().expect("bark rows"))
+            .await
+            .expect("install bark snapshot");
+        tx.commit().await.expect("commit seed");
+
+        state
+            .federation
+            .set_frost_signing_for_test(Some(signing_runtime));
+        transport.insert(
+            public_config
+                .member(private.member_id)
+                .expect("member")
+                .federation_api_url
+                .clone(),
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(state),
+        );
+    }
+
+    // Compromised non-actor Member 3 attempts to get a threshold Schnorr signature
+    // over an attacker-chosen arbitrary message `[0x42; 32]`.
+    let attacker_client = FederationRestPeerClient::new(
+        transport.clone(),
+        &public_config,
+        private_configs[2].clone(),
+    )
+    .expect("attacker client");
+    let attacker_message = [0x42; 32];
+    let mut forged_transcript = plan_commitment.to_bytes().to_vec();
+    forged_transcript.extend_from_slice(b"attacker-chosen-arbitrary-payload");
+    let transcript_hash =
+        federation_bark_custody_transcript_hash(&forged_transcript).expect("transcript hash");
+    let derived = bark_app
+        .open_public_adapter(
+            &public_config,
+            &root_public,
+            cdk_common::bitcoin::Network::Regtest,
+            server_pubkey,
+            1,
+            1,
+        )
+        .expect("public adapter")
+        .derive(cdk_federation::test_support::cdk_frost_bark::BarkKeyLocator::vtxo(locator.index))
+        .expect("derived vtxo key");
+    let reference = FederationBarkAuthorizationReference {
+        version: FEDERATION_BARK_AUTHORIZATION_VERSION,
+        federation_id: public_config.federation_id,
+        application_id: bark_app.application_id,
+        root_key_epoch: bark_app.root_key_epoch,
+        application_key_epoch: bark_app.application_key_epoch,
+        application_derivation_version: bark_app.derivation_version,
+        accepted_operation_id: entry.operation_id,
+        accepted_operation_index: entry.index,
+        action_id,
+        phase: FederationBarkSemanticPhase::RefreshPlanned,
+        object_ordinal: 999,
+        operation_kind: bark_op.kind(),
+        plan_or_result_hash: plan_commitment,
+        locator,
+        protocol: FederationBarkCustodyProtocol::Frost,
+        transcript_hash,
+        signer_set: vec![member_id(1), member_id(2)],
+        attempt: 1,
+        network: bark_app.network,
+        ark_server_public_key: server_pubkey.serialize(),
+    };
+    let typed_auth = FederationBarkFrostAuthorization::new(
+        reference,
+        attacker_message,
+        derived.signing_derivation(),
+        forged_transcript,
+    )
+    .expect("typed auth");
+    let scope = SigningAuthorizationScope::new(
+        public_config.federation_id.to_bytes(),
+        RootKeyEpoch::new(1).expect("epoch"),
+        registration,
+        derived.signing_derivation().binding(),
+        typed_auth.reference.commitment().expect("ref").to_bytes(),
+        attacker_message,
+    )
+    .expect("scope");
+    let signer_set = [
+        cdk_federation::test_support::cdk_frost::MemberId::new(1).expect("m1"),
+        cdk_federation::test_support::cdk_frost::MemberId::new(2).expect("m2"),
+    ];
+    let context = SigningSessionContext::new_for_protocol(
+        scope,
+        1,
+        signer_set,
+        CustodyProtocol::OrdinaryFrost,
+    )
+    .expect("context");
+    let auth_request = AuthorizationRequest::new(
+        registration.id(),
+        registration.key_epoch(),
+        registration.derivation_version(),
+        context.session_id(),
+        typed_auth.canonical_bytes().expect("canonical"),
+    )
+    .expect("auth request");
+
+    // 1) Non-actor Member 3 must be rejected even with a forged transcript.
+    let coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &attacker_client,
+        bark_public.clone(),
+    );
+    let result = coordinator
+        .sign(
+            &public_config,
+            &context,
+            derived.signing_derivation(),
+            &auth_request,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "non-actor member must not obtain threshold Bark signatures"
+    );
+
+    // 2) Even the authorized actor (Member 1) with a forged message / transcript must be rejected.
+    let actor_client =
+        FederationRestPeerClient::new(transport, &public_config, private_configs[0].clone())
+            .expect("actor client");
+    let actor_coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &actor_client,
+        bark_public,
+    );
+    let actor_result = actor_coordinator
+        .sign(
+            &public_config,
+            &context,
+            derived.signing_derivation(),
+            &auth_request,
+        )
+        .await;
+    assert!(
+        actor_result.is_err(),
+        "even the authorized actor MUST NOT sign an arbitrary message for a Bark VTXO"
+    );
 }

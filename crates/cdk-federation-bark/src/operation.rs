@@ -1083,10 +1083,9 @@ pub const fn federation_bark_custody_attempt_is_current(
         FederationBarkActionKind::Refresh => {
             matches!(effective_phase, FederationBarkSemanticPhase::RefreshPlanned)
         }
-        FederationBarkActionKind::EmergencyExit => matches!(
-            effective_phase,
-            FederationBarkSemanticPhase::ExitPlanned | FederationBarkSemanticPhase::ExitRegistered
-        ),
+        FederationBarkActionKind::EmergencyExit => {
+            matches!(effective_phase, FederationBarkSemanticPhase::ExitRegistered)
+        }
     }
 }
 

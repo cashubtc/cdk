@@ -55,7 +55,7 @@ cargo test -p cdk-sqlite --features federation-bark
 
 | ID | Part | Severity | Summary | Reproduced | Fixed | Verified | Commit |
 |---|---|---|---|---|---|---|---|
-| **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [ ] | [ ] | [ ] | — |
+| **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [x] | [x] | [x] | committed below |
 | **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [ ] | [ ] | [ ] | — |
 | **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [ ] | [ ] | [ ] | — |
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [ ] | [ ] | [ ] | — |
@@ -89,7 +89,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ## Part 1 — Critical: Fund Loss & Custody Compromise
 
 ### P1-01 (Review #1): Arbitrary-Message Threshold Signing Oracle in Bark Custody
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/frost_signing.rs:2651-2843` (`validate_bark_authorization`)
   - `crates/cdk-federation-bark/src/operation.rs:1056-1091, 3308-3378, 3502-3529`
