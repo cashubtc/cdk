@@ -55,8 +55,8 @@ cargo test -p cdk-sqlite --features federation-bark
 
 | ID | Part | Severity | Summary | Reproduced | Fixed | Verified | Commit |
 |---|---|---|---|---|---|---|---|
-| **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [x] | [x] | [x] | committed below |
-| **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [ ] | [ ] | [ ] | — |
+| **P1-01** | Part 1 | Critical | Bark custody arbitrary-message threshold signing oracle | [x] | [x] | [x] | `ae8a286e5` |
+| **P1-02** | Part 1 | Critical | Single member un-reserves `Reserved` UTXOs (double-spend) & freezes post-liability UTXOs | [x] | [x] | [x] | committed below |
 | **P1-03** | Part 1 | Critical | Unvalidated `change_output.derivation_index` strands change / collapsed-round race | [ ] | [ ] | [ ] | — |
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [ ] | [ ] | [ ] | — |
 | **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [ ] | [ ] | [ ] | — |
@@ -114,7 +114,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P1-02 (Review #2): Single Byzantine Member Un-Reserves `Reserved` UTXOs (Double-Spend) & Permanently Freezes Post-Liability UTXOs
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/chain_observation.rs:822-829, 862-871, 883-902, 947-970, 1016-1025, 1323-1327`
   - `crates/cdk/src/mint/federation/chain_observation.rs:37-131`

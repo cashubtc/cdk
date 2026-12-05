@@ -823,9 +823,16 @@ impl FederationChainObservationState {
             || utxo.minimum_confirmations != minimum_confirmations
             || utxo.outpoint != observation.outpoint
         {
-            quarantine(utxo, observation.observer);
+            let changed = record_conflict(utxo, observation.observer);
+            let outcome_state = utxo.state;
             self.validate()?;
-            return Ok(FederationChainObservationOutcome::Quarantined);
+            return Ok(if outcome_state == FederationWalletUtxoState::Quarantined {
+                FederationChainObservationOutcome::Quarantined
+            } else if changed {
+                FederationChainObservationOutcome::Updated(outcome_state)
+            } else {
+                FederationChainObservationOutcome::Existing(outcome_state)
+            });
         }
 
         if observation.observation_epoch < utxo.observation_epoch {
@@ -865,9 +872,16 @@ impl FederationChainObservationState {
                 return Err(invalid_state("deposit evidence contains a reorg payload"));
             };
             if !observation.same_output(existing_observation) {
-                quarantine(utxo, observation.observer);
+                let changed = record_conflict(utxo, observation.observer);
+                let outcome_state = utxo.state;
                 self.validate()?;
-                return Ok(FederationChainObservationOutcome::Quarantined);
+                return Ok(if outcome_state == FederationWalletUtxoState::Quarantined {
+                    FederationChainObservationOutcome::Quarantined
+                } else if changed {
+                    FederationChainObservationOutcome::Updated(outcome_state)
+                } else {
+                    FederationChainObservationOutcome::Existing(outcome_state)
+                });
             }
             if observation.observation_epoch < existing_observation.observation_epoch
                 || (observation.observation_epoch == existing_observation.observation_epoch
@@ -898,15 +912,16 @@ impl FederationChainObservationState {
         utxo.observations.insert(observation.observer, evidence);
         utxo.observation_epoch = observation.observation_epoch;
         if !fields_match || block_conflict {
-            quarantine(utxo, observation.observer);
+            record_conflict(utxo, observation.observer);
         }
 
         // Pre-liability quorum adoption: when exactly one current-epoch
         // field set reaches the spendability quorum and it differs from the
         // established fields, adopt it and recompute the conflict diagnostic
         // so a first liar cannot permanently fix incorrect fields. A
-        // confirmed block is never replaced by unconfirmed votes.
-        if !utxo.liability_issued {
+        // confirmed block is never replaced by unconfirmed votes, and a
+        // reserved UTXO's fields are never rewritten.
+        if !utxo.liability_issued && utxo.state != FederationWalletUtxoState::Reserved {
             if let Some((txout, allocation, block)) = utxo.quorum_backed_field_set() {
                 let block_adoption_allowed = block.is_some() || utxo.block.is_none();
                 if block_adoption_allowed
@@ -943,11 +958,13 @@ impl FederationChainObservationState {
 
         // One member cannot permanently quarantine accepted funds: while no
         // liability is issued, a matching observer quorum repairs the UTXO
-        // and recomputes its state. Post-liability quarantines remain sticky.
+        // and recomputes its state unless conflicts themselves reached quorum.
+        // Post-liability quarantines remain sticky.
         let repair_quarantine = utxo.state == FederationWalletUtxoState::Quarantined
             && !utxo.liability_issued
             && usize::from(utxo.required_observers)
-                <= usize::from(utxo.matching_confirmed_observers());
+                <= usize::from(utxo.matching_confirmed_observers())
+            && utxo.conflicting_observers.len() < usize::from(utxo.required_observers);
         if !(matches!(
             utxo.state,
             FederationWalletUtxoState::Quarantined
@@ -1019,9 +1036,16 @@ impl FederationChainObservationState {
                 observation.disconnected_block_height,
             ))
         {
-            quarantine(utxo, observation.observer);
+            let changed = record_conflict(utxo, observation.observer);
+            let outcome_state = utxo.state;
             self.validate()?;
-            return Ok(FederationChainObservationOutcome::Quarantined);
+            return Ok(if outcome_state == FederationWalletUtxoState::Quarantined {
+                FederationChainObservationOutcome::Quarantined
+            } else if changed {
+                FederationChainObservationOutcome::Updated(outcome_state)
+            } else {
+                FederationChainObservationOutcome::Existing(outcome_state)
+            });
         }
         if observation.observation_epoch > utxo.observation_epoch {
             return Err(invalid_observation(
@@ -1050,7 +1074,9 @@ impl FederationChainObservationState {
         // quorum that spendability requires. Minority reorg evidence is
         // retained as diagnostic only.
         if utxo.has_current_epoch_reorg() {
-            utxo.state = FederationWalletUtxoState::Reorged;
+            if utxo.state != FederationWalletUtxoState::Reserved {
+                utxo.state = FederationWalletUtxoState::Reorged;
+            }
             utxo.liability_alarm |= utxo.liability_issued;
         }
         let outcome_state = utxo.state;
@@ -1320,10 +1346,33 @@ fn utxo_is_spendable_at_or_before(utxo: &FederationWalletUtxo, max_operation_ind
         >= usize::from(utxo.required_observers)
 }
 
-fn quarantine(utxo: &mut FederationWalletUtxo, observer: MemberId) {
-    utxo.conflicting_observers.insert(observer);
-    utxo.state = FederationWalletUtxoState::Quarantined;
-    utxo.liability_alarm |= utxo.liability_issued;
+/// Record a conflicting observer on `utxo`.
+///
+/// Reserved and spent UTXOs never leave their sticky/terminal state due to
+/// conflicting observations, and an already quorum-established UTXO is only
+/// quarantined (and post-liability alarmed) once conflicting observers
+/// themselves reach the required observer quorum. Returns whether any field on
+/// `utxo` changed.
+fn record_conflict(utxo: &mut FederationWalletUtxo, observer: MemberId) -> bool {
+    let inserted = utxo.conflicting_observers.insert(observer);
+    if matches!(
+        utxo.state,
+        FederationWalletUtxoState::Reserved | FederationWalletUtxoState::Spent
+    ) {
+        return inserted;
+    }
+    let has_confirmed_quorum = utxo.matching_confirmed_observers() >= utxo.required_observers;
+    let conflict_quorum_reached =
+        utxo.conflicting_observers.len() >= usize::from(utxo.required_observers);
+    if !has_confirmed_quorum || conflict_quorum_reached {
+        let changed = inserted
+            || utxo.state != FederationWalletUtxoState::Quarantined
+            || (utxo.liability_issued && !utxo.liability_alarm);
+        utxo.state = FederationWalletUtxoState::Quarantined;
+        utxo.liability_alarm |= utxo.liability_issued;
+        return changed;
+    }
+    inserted
 }
 
 const UTXO_ROW: &str = "utxo";
@@ -3188,8 +3237,9 @@ mod tests {
             )
             .expect("issue liability");
 
-        // A late liar cannot adopt anything after liability: the conflict
-        // stays quarantined with the alarm raised.
+        // A single late liar below quorum cannot freeze or alarm a post-liability
+        // UTXO, and never adopts minority fields; the conflict is recorded as
+        // diagnostic only.
         let mut liar = observation(
             3,
             Some(block(9, 100, 2)),
@@ -3198,14 +3248,35 @@ mod tests {
         liar.txout.value = Amount::from_sat(49_999);
         apply_with_policy(&mut state, &liar, 2, 2, 4);
         let utxo = state.utxo(outpoint(3)).expect("utxo");
-        assert_eq!(utxo.state, FederationWalletUtxoState::Quarantined);
-        assert!(utxo.liability_alarm);
+        assert_eq!(utxo.state, FederationWalletUtxoState::Spendable);
+        assert!(!utxo.liability_alarm);
         assert_eq!(
             utxo.txout.value,
             Amount::from_sat(50_000),
             "post-liability fields never adopt a minority set"
         );
         assert!(utxo.conflicting_observers.contains(&member(3)));
+
+        // Once conflicting observers reach quorum post-liability, the UTXO
+        // quarantines with the alarm raised, stays sticky, and still never
+        // adopts the conflicting fields.
+        let mut second_conflict = observation(
+            4,
+            Some(block(9, 100, 2)),
+            FederationChainSourceScope::Independent,
+        );
+        second_conflict.txout.value = Amount::from_sat(49_999);
+        apply_with_policy(&mut state, &second_conflict, 2, 2, 5);
+        let utxo = state.utxo(outpoint(3)).expect("utxo");
+        assert_eq!(utxo.state, FederationWalletUtxoState::Quarantined);
+        assert!(utxo.liability_alarm);
+        assert_eq!(
+            utxo.txout.value,
+            Amount::from_sat(50_000),
+            "post-liability fields never adopt even a conflicting quorum"
+        );
+        assert!(utxo.conflicting_observers.contains(&member(3)));
+        assert!(utxo.conflicting_observers.contains(&member(4)));
     }
 
     #[test]
@@ -3347,5 +3418,165 @@ mod tests {
             assert!(holder.spend_reserved_utxos(&[spent], 23).is_err());
             assert_eq!(holder, kept);
         }
+    }
+
+    #[test]
+    fn single_byzantine_member_cannot_unreserve_or_quarantine_reserved_utxo() {
+        for liability in [false, true] {
+            let mut state = FederationChainObservationState::new();
+            for (operation, observer) in [(2, 1), (3, 2)] {
+                let evidence = observation(
+                    observer,
+                    Some(block(9, 100, 2)),
+                    FederationChainSourceScope::Independent,
+                );
+                apply_with_policy(&mut state, &evidence, 2, 2, operation);
+            }
+            if liability {
+                state
+                    .mark_liability_issued(outpoint(3))
+                    .expect("issue liability");
+            }
+            state
+                .reserve_utxos(&[outpoint(3)])
+                .expect("reserve spendable utxo");
+            assert_eq!(
+                state.utxo(outpoint(3)).expect("utxo").state,
+                FederationWalletUtxoState::Reserved
+            );
+
+            // Single Byzantine member sends conflicting deposit value.
+            let mut bad_value = observation(
+                3,
+                Some(block(9, 100, 2)),
+                FederationChainSourceScope::Independent,
+            );
+            bad_value.txout.value = Amount::from_sat(49_999);
+            let outcome = apply_with_policy(&mut state, &bad_value, 2, 2, 4);
+            let utxo = state.utxo(outpoint(3)).expect("utxo after bad value");
+            assert_eq!(
+                utxo.state,
+                FederationWalletUtxoState::Reserved,
+                "single Byzantine deposit conflict must not change Reserved state (liability={liability}, outcome={outcome:?})"
+            );
+            assert!(
+                !utxo.liability_alarm,
+                "single Byzantine deposit conflict must not raise liability alarm on Reserved UTXO"
+            );
+            assert!(utxo.conflicting_observers.contains(&member(3)));
+
+            // Single Byzantine member sends mismatched-block reorg.
+            let bad_reorg = FederationDepositReorgObservation {
+                outpoint: outpoint(3),
+                disconnected_block_hash: BlockHash::from_byte_array([77; 32]),
+                disconnected_block_height: 999,
+                observation_epoch: 0,
+                observer: member(3),
+                source: FederationChainSourceDescriptor::new(
+                    FederationChainSourceScope::Independent,
+                    "source-3",
+                )
+                .expect("source"),
+            };
+            state
+                .apply_reorg(&bad_reorg, FederationOperationId::from_bytes([5; 32]), 5)
+                .expect("mismatched reorg recorded");
+            let utxo = state.utxo(outpoint(3)).expect("utxo after bad reorg");
+            assert_eq!(
+                utxo.state,
+                FederationWalletUtxoState::Reserved,
+                "single Byzantine mismatched reorg must not change Reserved state (liability={liability})"
+            );
+            assert!(!utxo.liability_alarm);
+
+            // Existing reservation remains spendable only via spend_reserved_utxos.
+            assert!(state.reserve_utxos(&[outpoint(3)]).is_err());
+            state
+                .spend_reserved_utxos(&[outpoint(3)], 6)
+                .expect("reserved utxo must remain spendable by its reservation owner");
+        }
+    }
+
+    #[test]
+    fn single_byzantine_member_cannot_freeze_post_liability_spendable_utxo() {
+        // 1) Conflicting deposit value from single Byzantine observer (member 3, quorum=2).
+        let mut state = FederationChainObservationState::new();
+        for (operation, observer) in [(2, 1), (3, 2)] {
+            let evidence = observation(
+                observer,
+                Some(block(9, 100, 2)),
+                FederationChainSourceScope::Independent,
+            );
+            apply_with_policy(&mut state, &evidence, 2, 2, operation);
+        }
+        state
+            .mark_liability_issued(outpoint(3))
+            .expect("issue liability");
+
+        let mut liar = observation(
+            3,
+            Some(block(9, 100, 2)),
+            FederationChainSourceScope::Independent,
+        );
+        liar.txout.value = Amount::from_sat(49_999);
+        let outcome = apply_with_policy(&mut state, &liar, 2, 2, 4);
+        let utxo = state.utxo(outpoint(3)).expect("utxo");
+        assert_eq!(
+            outcome,
+            FederationChainObservationOutcome::Updated(FederationWalletUtxoState::Spendable)
+        );
+        assert_eq!(
+            utxo.state,
+            FederationWalletUtxoState::Spendable,
+            "single Byzantine conflicting deposit must not freeze post-liability UTXO"
+        );
+        assert!(
+            !utxo.liability_alarm,
+            "single Byzantine conflicting deposit must not latch liability alarm"
+        );
+        assert!(utxo.conflicting_observers.contains(&member(3)));
+        assert!(state
+            .quote_payment_at_or_before("quote-1", u64::MAX)
+            .expect("quote payment")
+            .is_some());
+
+        // 2) Mismatched-block reorg from single Byzantine observer (member 3).
+        let bad_reorg = FederationDepositReorgObservation {
+            outpoint: outpoint(3),
+            disconnected_block_hash: BlockHash::from_byte_array([88; 32]),
+            disconnected_block_height: 101,
+            observation_epoch: 0,
+            observer: member(3),
+            source: FederationChainSourceDescriptor::new(
+                FederationChainSourceScope::Independent,
+                "source-3",
+            )
+            .expect("source"),
+        };
+        state
+            .apply_reorg(&bad_reorg, FederationOperationId::from_bytes([5; 32]), 5)
+            .expect("mismatched reorg recorded");
+        let utxo = state.utxo(outpoint(3)).expect("utxo after bad reorg");
+        assert_eq!(
+            utxo.state,
+            FederationWalletUtxoState::Spendable,
+            "single Byzantine mismatched reorg must not freeze post-liability UTXO"
+        );
+        assert!(!utxo.liability_alarm);
+
+        // 3) Equivocating deposit from an existing observer (member 2) reaches conflict quorum (2 >= 2)
+        // and DOES quarantine and latch liability alarm, without ever adopting new fields.
+        let mut second_conflict = observation(
+            2,
+            Some(block(9, 100, 2)),
+            FederationChainSourceScope::Independent,
+        );
+        second_conflict.txout.value = Amount::from_sat(49_999);
+        let outcome = apply_with_policy(&mut state, &second_conflict, 2, 2, 6);
+        assert_eq!(outcome, FederationChainObservationOutcome::Quarantined);
+        let utxo = state.utxo(outpoint(3)).expect("quarantined utxo");
+        assert_eq!(utxo.state, FederationWalletUtxoState::Quarantined);
+        assert!(utxo.liability_alarm);
+        assert_eq!(utxo.txout.value, Amount::from_sat(50_000));
     }
 }
