@@ -483,6 +483,10 @@ pub struct MeltQuoteCustomResponse {
     /// These fields are flattened into the JSON representation, allowing
     /// custom payment methods to include additional data without nesting.
     pub extra: Option<String>,
+    /// Change blind signatures, when present
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub change: Option<Vec<BlindSignature>>,
 }
 
 impl From<cdk::nuts::MeltQuoteCustomResponse<String>> for MeltQuoteCustomResponse {
@@ -504,6 +508,9 @@ impl From<cdk::nuts::MeltQuoteCustomResponse<String>> for MeltQuoteCustomRespons
             request: response.request,
             unit: response.unit.map(Into::into),
             extra,
+            change: response
+                .change
+                .map(|signatures| signatures.into_iter().map(Into::into).collect()),
         }
     }
 }

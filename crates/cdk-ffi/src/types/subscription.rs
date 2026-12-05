@@ -252,6 +252,7 @@ mod tests {
     use crate::types::{CurrencyUnit, PaymentMethod, QuoteState};
 
     const PUBKEY: &str = "03d56ce4e446a85bbdaa547b4ec2b073d40ff802831352b8272b7dd7a4de5a7cac";
+    const KEYSET_ID: &str = "009a1f293253e41e";
 
     fn quote_notification(kind: &str, payload: Value) -> NotificationPayload {
         let event: MintEvent<String> =
@@ -310,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_melt_notification_preserves_method_and_extra() {
+    fn custom_melt_notification_preserves_method_extra_and_change() {
         let payload = quote_notification(
             "arkoor_melt_quote",
             json!({
@@ -320,6 +321,7 @@ mod tests {
                 "state": "PAID",
                 "expiry": 100,
                 "payment_preimage": "custom-payment-proof",
+                "change": [{ "id": KEYSET_ID, "amount": 1, "C_": PUBKEY }],
                 "note": "melt-specific"
             }),
         );
@@ -333,6 +335,13 @@ mod tests {
         assert_eq!(quote.state, QuoteState::Paid);
         assert_eq!(quote.fee_reserve.unwrap().value, 2);
         assert_eq!(quote.payment_proof.as_deref(), Some("custom-payment-proof"));
+        let change = quote.change.unwrap();
+        let [signature] = change.as_slice() else {
+            panic!("expected one change signature");
+        };
+        assert_eq!(signature.amount.value, 1);
+        assert_eq!(signature.keyset_id, KEYSET_ID);
+        assert_eq!(signature.c, PUBKEY);
         assert_eq!(
             serde_json::from_str::<Value>(&quote.extra.unwrap()).unwrap(),
             json!({ "note": "melt-specific" })
@@ -370,7 +379,6 @@ mod tests {
 
     #[test]
     fn bolt12_melt_notification_preserves_change_signatures() {
-        const KEYSET_ID: &str = "009a1f293253e41e";
         let dleq_e = "01".repeat(32);
         let dleq_s = "02".repeat(32);
         let payload = quote_notification(
