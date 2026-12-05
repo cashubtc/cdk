@@ -375,9 +375,7 @@ async fn rollback_melt_quote_inner(
 
     // Publish proof state changes
     if proofs_recovered {
-        for pk in input_ys.iter() {
-            pubsub.proof_state((*pk, State::Unspent));
-        }
+        pubsub.proof_states(input_ys.iter().map(|pk| (*pk, State::Unspent)));
     }
 
     let quote_reset = quote_option.is_some();
@@ -825,9 +823,7 @@ pub(crate) async fn finalize_melt_core(
     tx.commit().await?;
 
     // Publish proof state changes
-    for pk in input_ys.iter() {
-        pubsub.proof_state((*pk, State::Spent));
-    }
+    pubsub.proof_states(input_ys.iter().map(|pk| (*pk, State::Spent)));
 
     // Clone the proofs out of the Acquired wrapper so that no database
     // row locks are held after this function returns.
@@ -992,9 +988,7 @@ pub async fn finalize_melt_quote(
         let proofs = proofs_with_state.to_vec();
         tx.commit().await?;
         if spend_pending {
-            for pk in input_ys.iter() {
-                pubsub.proof_state((*pk, State::Spent));
-            }
+            pubsub.proof_states(input_ys.iter().map(|pk| (*pk, State::Spent)));
         }
         (proofs, locked_quote)
     } else {

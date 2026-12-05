@@ -61,12 +61,13 @@ where
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Publish an event to all listenrs
-    #[inline(always)]
-    fn publish_internal(event: S::Event, listeners_index: &TopicTree<S>) -> Result<(), Error> {
-        let index_storage = listeners_index.read();
-
-        let mut sent = HashSet::new();
+    /// Deliver an event to every listener in an already locked index
+    fn deliver(
+        event: S::Event,
+        index_storage: &BTreeMap<(S::Topic, usize), Subscriber<S>>,
+        sent: &mut HashSet<usize>,
+    ) {
+        sent.clear();
         for topic in event.get_topics() {
             for ((subscription_index, unique_id), sender) in
                 index_storage.range((topic.clone(), 0)..)
@@ -74,46 +75,97 @@ where
                 if subscription_index.cmp(&topic) != Ordering::Equal {
                     break;
                 }
-                if sent.contains(&unique_id) {
+                if !sent.insert(*unique_id) {
                     continue;
                 }
-                sent.insert(unique_id);
                 sender.send(event.clone());
             }
         }
+    }
+
+    /// Publish an event to all listenrs
+    fn publish_internal(event: S::Event, listeners_index: &TopicTree<S>) -> Result<(), Error> {
+        let index_storage = listeners_index.read();
+
+        Self::deliver(event, &index_storage, &mut HashSet::new());
 
         Ok(())
     }
 
-    /// Broadcast an event to all listeners
-    #[inline(always)]
+    /// Broadcast an event to all listeners right away
+    ///
+    /// Delivery never waits on a subscriber, so it is done inline rather than
+    /// in a spawned task.
+    ///
+    /// # Ordering
+    ///
+    /// Calls made one after the other deliver their events in that order.
+    /// Concurrent publishers are not ordered relative to each other, and the
+    /// initial events of a new subscription are sent by a separate task, so
+    /// they may interleave with events published while it is being set up.
     pub fn publish<E>(&self, event: E)
     where
         E: Into<S::Event>,
     {
-        let topics = self.listeners_topics.clone();
-        let event = event.into();
+        let _ = self.publish_now(event);
+    }
 
-        spawn(async move {
-            let _ = Self::publish_internal(event, &topics);
-        });
+    /// Broadcast a batch of events to all listeners right away
+    ///
+    /// The listeners index is locked once for the whole batch and no task is
+    /// spawned: delivery never waits on a subscriber, so it is done inline.
+    /// The iterator is consumed and its items converted before the index is
+    /// locked, and it is not consumed at all when there are no active
+    /// subscribers.
+    ///
+    /// # Ordering
+    ///
+    /// Events within a batch are delivered in iteration order, and batches
+    /// published one after the other are delivered in that order. Concurrent
+    /// publishers may interleave with a batch, see [`Pubsub::publish`].
+    pub fn publish_many<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<S::Event>,
+    {
+        if self.active_subscribers() == 0 {
+            // Nobody is listening, there is nothing to deliver
+            return;
+        }
+
+        // Run the caller's iterator and conversions before taking the lock, so
+        // that code we do not control never runs while the index is locked
+        let events = events
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<S::Event>>();
+
+        let index_storage = self.listeners_topics.read();
+        let mut sent = HashSet::new();
+
+        for event in events {
+            Self::deliver(event, &index_storage, &mut sent);
+        }
     }
 
     /// Broadcast an event to all listeners right away, blocking the current thread
     ///
     /// This function takes an Arc to the storage struct, the event_id, the kind
     /// and the vent to broadcast
-    #[inline(always)]
     pub fn publish_now<E>(&self, event: E) -> Result<(), Error>
     where
         E: Into<S::Event>,
     {
+        if self.active_subscribers() == 0 {
+            // Nobody is listening, there is nothing to deliver
+            return Ok(());
+        }
+
         let event = event.into();
         Self::publish_internal(event, &self.listeners_topics)
     }
 
     /// Subscribe proving custom sender/receiver mpsc
-    #[inline(always)]
     pub fn subscribe_with<I>(
         &self,
         request: I,
