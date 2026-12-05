@@ -61,8 +61,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-04** | Part 1 | Critical | Wallet `FederatedMintConnector` `melt_change_outputs` cap leak + live finalization loses change | [x] | [x] | [x] | `25e9f6f21` |
 | **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | `b88ca1892` |
 | **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | `5fdd7fddf` |
-| **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | committed below |
-| **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [ ] | [ ] | [ ] | — |
+| **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | `a0abd9c38` |
+| **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | committed below |
 | **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [ ] | [ ] | [ ] | — |
 | **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [ ] | [ ] | [ ] | — |
 | **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [ ] | [ ] | [ ] | — |
@@ -250,7 +250,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ## Part 2 — Critical: Consensus Halts, Deterministic Forks & Bricked Recovery / State Transfer
 
 ### P2-01 (Review #8): Unauthenticated Permanent Federation-Wide Consensus Halt via Public `/v1/swap` or `/v1/mint`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/application.rs:2213-2255, 4244-4292, 2350-2361, 4059-4068`
   - `crates/cdk-sql-common/src/mint/proofs.rs:129-188, 367-420`

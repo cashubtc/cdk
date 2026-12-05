@@ -411,12 +411,20 @@ impl MeltSaga<Initial> {
         .await?;
 
         // Add change output blinded messages
-        tx.add_blinded_messages(
-            Some(melt_request.quote_id()),
-            melt_request.outputs().as_ref().unwrap_or(&Vec::new()),
-            &operation,
-        )
-        .await?;
+        if let Err(err) = tx
+            .add_blinded_messages(
+                Some(melt_request.quote_id()),
+                melt_request.outputs().as_ref().unwrap_or(&Vec::new()),
+                &operation,
+            )
+            .await
+        {
+            tx.rollback().await?;
+            return Err(match err {
+                cdk_common::database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                other => Error::Database(other),
+            });
+        }
 
         // Get blinded secrets for compensation
         let blinded_secrets: Vec<PublicKey> = melt_request

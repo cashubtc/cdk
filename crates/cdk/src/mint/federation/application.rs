@@ -2227,7 +2227,45 @@ impl Mint {
                 {
                     Ok(proofs) => proofs,
                     Err(database::Error::Duplicate | database::Error::AttemptUpdateSpentProof) => {
-                        tx.get_proofs(&prepared.input_ys).await?
+                        let proof_states = tx.get_proofs_states(&prepared.input_ys).await?;
+                        if !proof_states.is_empty()
+                            && proof_states
+                                .iter()
+                                .all(|state| *state == Some(State::Spent))
+                        {
+                            let existing_signatures =
+                                tx.get_blind_signatures(&prepared.blinded_secrets).await?;
+                            let signatures_present = existing_signatures
+                                .iter()
+                                .filter(|sig| sig.is_some())
+                                .count();
+                            if signatures_present == existing_signatures.len()
+                                && signatures_present > 0
+                            {
+                                return Err(BatchEntryError::NeedsSingleOpFallback);
+                            }
+                            return Err(Error::TokenAlreadySpent.into());
+                        }
+                        if proof_states.contains(&Some(State::Spent)) {
+                            return Err(Error::TokenAlreadySpent.into());
+                        }
+                        if proof_states.iter().any(|state| {
+                            matches!(
+                                state,
+                                Some(State::Pending | State::Reserved | State::PendingSpent)
+                            )
+                        }) {
+                            return Err(Error::TokenPending.into());
+                        }
+                        if !proof_states.is_empty()
+                            && proof_states
+                                .iter()
+                                .all(|state| *state == Some(State::Unspent))
+                        {
+                            tx.get_proofs(&prepared.input_ys).await?
+                        } else {
+                            return Err(Error::TokenPending.into());
+                        }
                     }
                     Err(err) => return Err(err.into()),
                 };
@@ -2241,15 +2279,8 @@ impl Mint {
 
                 match proofs.state {
                     State::Unspent if signatures_present == 0 => {}
-                    State::Unspent if signatures_present == existing_signatures.len() => {
-                        return Err(Error::BlindedMessageAlreadySigned.into());
-                    }
                     State::Unspent => {
-                        return Err(Error::Custom(
-                            "federation swap found partially persisted signatures for fresh inputs"
-                                .to_string(),
-                        )
-                        .into());
+                        return Err(Error::BlindedMessageAlreadySigned.into());
                     }
                     State::Spent
                         if signatures_present == existing_signatures.len()
@@ -2285,7 +2316,13 @@ impl Mint {
                         operation.request.outputs(),
                         &prepared.swap_plan.operation,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => {
+                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
+                        }
+                        other => BatchEntryError::from(other),
+                    })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, None)
                         .await?;
                     tx.add_completed_operation(
@@ -2384,10 +2421,7 @@ impl Mint {
                     operation_owns_existing_signatures,
                 )?;
                 if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                    return Err(Error::Custom(
-                        "federation mint replay found partially persisted signatures".to_string(),
-                    )
-                    .into());
+                    return Err(Error::BlindedMessageAlreadySigned.into());
                 }
 
                 for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
@@ -2466,7 +2500,13 @@ impl Mint {
                         prepared.input.outputs(),
                         &operation_record,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => {
+                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
+                        }
+                        other => BatchEntryError::from(other),
+                    })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, quote_id)
                         .await?;
                     let fee_by_keyset = HashMap::new();
@@ -4094,9 +4134,7 @@ impl Mint {
                 operation_owns_existing_signatures,
             )?;
             if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                return Err(Error::Custom(
-                    "federation mint replay found partially persisted signatures".to_string(),
-                ));
+                return Err(Error::BlindedMessageAlreadySigned);
             }
 
             for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
@@ -4167,7 +4205,11 @@ impl Mint {
                     false => quote_ids.first().cloned(),
                 };
                 tx.add_blinded_messages(quote_id.as_ref(), input.outputs(), &operation_record)
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
+                    })?;
                 tx.add_blind_signatures(&blinded_secrets, &signatures, quote_id)
                     .await?;
                 let fee_by_keyset = HashMap::new();
@@ -4273,7 +4315,53 @@ impl Mint {
             {
                 Ok(proofs) => proofs,
                 Err(database::Error::Duplicate | database::Error::AttemptUpdateSpentProof) => {
-                    tx.get_proofs(&input_ys).await?
+                    let proof_states = tx.get_proofs_states(&input_ys).await?;
+                    if !proof_states.is_empty()
+                        && proof_states
+                            .iter()
+                            .all(|state| *state == Some(State::Spent))
+                    {
+                        let existing_signatures = tx.get_blind_signatures(&blinded_secrets).await?;
+                        let signatures_present = existing_signatures
+                            .iter()
+                            .filter(|sig| sig.is_some())
+                            .count();
+                        if signatures_present == existing_signatures.len()
+                            && signatures_present > 0
+                            && completed_swap
+                        {
+                            let share_set =
+                                config.swap_signature_shares(entry, &operation.request)?;
+                            let signature_share_records =
+                                FederationSignatureShareRecord::from_accepted_journal_entry(
+                                    &share_set, entry,
+                                )?;
+                            tx.add_federation_signature_shares(&signature_share_records)
+                                .await?;
+                            return Ok((false, signature_share_records));
+                        }
+                        return Err(Error::TokenAlreadySpent);
+                    }
+                    if proof_states.contains(&Some(State::Spent)) {
+                        return Err(Error::TokenAlreadySpent);
+                    }
+                    if proof_states.iter().any(|state| {
+                        matches!(
+                            state,
+                            Some(State::Pending | State::Reserved | State::PendingSpent)
+                        )
+                    }) {
+                        return Err(Error::TokenPending);
+                    }
+                    if !proof_states.is_empty()
+                        && proof_states
+                            .iter()
+                            .all(|state| *state == Some(State::Unspent))
+                    {
+                        tx.get_proofs(&input_ys).await?
+                    } else {
+                        return Err(Error::TokenPending);
+                    }
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -4286,15 +4374,7 @@ impl Mint {
 
             match proofs.state {
                 State::Unspent if signatures_present == 0 => {}
-                State::Unspent if signatures_present == existing_signatures.len() => {
-                    return Err(Error::BlindedMessageAlreadySigned)
-                }
-                State::Unspent => {
-                    return Err(Error::Custom(
-                        "federation swap found partially persisted signatures for fresh inputs"
-                            .to_string(),
-                    ))
-                }
+                State::Unspent => return Err(Error::BlindedMessageAlreadySigned),
                 State::Spent
                     if signatures_present == existing_signatures.len()
                         && signatures_present > 0
@@ -4328,7 +4408,11 @@ impl Mint {
                 tx.add_federation_signature_shares(&signature_share_records)
                     .await?;
                 tx.add_blinded_messages(None, operation.request.outputs(), &operation_record)
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
+                    })?;
                 tx.add_blind_signatures(&blinded_secrets, &signatures, None)
                     .await?;
                 tx.add_completed_operation(&operation_record, &fee_breakdown.per_keyset)
