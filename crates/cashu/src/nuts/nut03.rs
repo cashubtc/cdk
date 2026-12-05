@@ -7,8 +7,7 @@ use thiserror::Error;
 
 #[cfg(feature = "wallet")]
 use super::nut00::PreMintSecrets;
-use super::nut00::{BlindSignature, BlindedMessage, Proofs};
-use super::ProofsMethods;
+use super::nut00::{strip_wallet_metadata, BlindSignature, BlindedMessage, Proofs};
 use crate::Amount;
 
 /// NUT03 Error
@@ -49,9 +48,11 @@ pub struct SwapRequest {
 
 impl SwapRequest {
     /// Create new [`SwapRequest`]
+    ///
+    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
     pub fn new(inputs: Proofs, outputs: Vec<BlindedMessage>) -> Self {
         Self {
-            inputs: inputs.without_dleqs(),
+            inputs: strip_wallet_metadata(inputs),
             outputs,
         }
     }
@@ -241,5 +242,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(response.promises_amount().unwrap(), Amount::from(12));
+    }
+
+    #[test]
+    fn test_swap_request_new_strips_dleq_and_p2pk_e() {
+        let proof = crate::nuts::nut00::tests::proof_with_wallet_metadata();
+        let expected_witness = serde_json::to_value(&proof).unwrap()["witness"].clone();
+
+        let swap_request = SwapRequest::new(vec![proof], vec![]);
+
+        let serialized = serde_json::to_value(&swap_request).unwrap();
+        let input = &serialized["inputs"][0];
+        assert!(input.get("dleq").is_none());
+        assert!(input.get("p2pk_e").is_none());
+        assert_eq!(input.get("witness"), Some(&expected_witness));
     }
 }
