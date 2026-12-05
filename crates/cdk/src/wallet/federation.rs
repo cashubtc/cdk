@@ -1,6 +1,6 @@
 //! Wallet-side federation validation and aggregation helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
@@ -250,8 +250,53 @@ pub struct FederatedMintConnector {
     /// Original blinded change outputs retained per melt quote so status
     /// recovery can verify every member's change share and ignore invalid
     /// members instead of letting one bad share poison an honest threshold.
-    melt_change_outputs:
-        Arc<tokio::sync::RwLock<BTreeMap<String, Vec<cdk_common::BlindedMessage>>>>,
+    melt_change_outputs: Arc<tokio::sync::RwLock<RetainedMeltChangeOutputs>>,
+}
+
+/// Bounded FIFO store for melt change blinded messages retained for verified
+/// status recovery. Evicts the oldest entry when full so long-lived wallets
+/// never silently drop active melt quotes after 1,024 melts.
+#[derive(Debug, Default)]
+struct RetainedMeltChangeOutputs {
+    entries: BTreeMap<String, (u64, Vec<cdk_common::BlindedMessage>)>,
+    order: VecDeque<(u64, String)>,
+    next_generation: u64,
+}
+
+impl RetainedMeltChangeOutputs {
+    fn insert(&mut self, quote_id: String, outputs: Vec<cdk_common::BlindedMessage>) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.entries.insert(quote_id.clone(), (generation, outputs));
+        self.order.push_back((generation, quote_id));
+        while self.entries.len() > FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES {
+            let Some((queued_gen, oldest_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|(current_gen, _)| *current_gen == queued_gen)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        if self.order.len() > FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES * 2 {
+            self.order.retain(|(queued_gen, key)| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|(current_gen, _)| *current_gen == *queued_gen)
+            });
+        }
+    }
+
+    fn get(&self, quote_id: &str) -> Option<&Vec<cdk_common::BlindedMessage>> {
+        self.entries.get(quote_id).map(|(_, outputs)| outputs)
+    }
+
+    fn remove(&mut self, quote_id: &str) {
+        self.entries.remove(quote_id);
+    }
 }
 
 /// Maximum number of melt quotes whose change outputs the connector retains
@@ -682,7 +727,9 @@ impl FederatedMintConnector {
             valid_member_connectors_cache: Arc::new(tokio::sync::RwLock::new(
                 valid_member_connectors_cache,
             )),
-            melt_change_outputs: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+            melt_change_outputs: Arc::new(tokio::sync::RwLock::new(
+                RetainedMeltChangeOutputs::default(),
+            )),
         })
     }
 
@@ -1815,6 +1862,11 @@ impl FederatedMintConnector {
             validate_melt_response_metadata(first_response, response, *member_id)?;
         }
 
+        let is_terminal_state = matches!(
+            first_response.state(),
+            MeltQuoteState::Paid | MeltQuoteState::Failed | MeltQuoteState::Unpaid
+        );
+
         let Some(first_change) = first_response.change() else {
             for (member_id, response) in &matching_responses {
                 if response.change().is_some() {
@@ -1823,6 +1875,9 @@ impl FederatedMintConnector {
                         member_id
                     )));
                 }
+            }
+            if is_terminal_state {
+                self.melt_change_outputs.write().await.remove(quote_id);
             }
             return Ok(first_response.clone());
         };
@@ -1838,6 +1893,9 @@ impl FederatedMintConnector {
                         )))
                     }
                 }
+            }
+            if is_terminal_state {
+                self.melt_change_outputs.write().await.remove(quote_id);
             }
             return Ok(first_response.clone());
         }
@@ -2284,12 +2342,10 @@ impl MintConnector for FederatedMintConnector {
             // The wallet's own durable copies remain the long-term home; this
             // bounded store covers in-process recovery after an ambiguous
             // melt response.
-            let mut retained = self.melt_change_outputs.write().await;
-            if retained.contains_key(request.quote())
-                || retained.len() < FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES
-            {
-                retained.insert(request.quote().to_string(), outputs.clone());
-            }
+            self.melt_change_outputs
+                .write()
+                .await
+                .insert(request.quote().to_string(), outputs.clone());
         }
         self.validate_member_active_keysets().await?;
 
@@ -2300,6 +2356,26 @@ impl MintConnector for FederatedMintConnector {
                 async move { connector.post_melt(&method, request).await }
             })
             .await;
+        match &result {
+            Ok(response)
+                if matches!(
+                    response.state(),
+                    MeltQuoteState::Failed | MeltQuoteState::Unpaid
+                ) =>
+            {
+                self.melt_change_outputs
+                    .write()
+                    .await
+                    .remove(request.quote());
+            }
+            Err(err) if err.is_definitive_failure() => {
+                self.melt_change_outputs
+                    .write()
+                    .await
+                    .remove(request.quote());
+            }
+            _ => {}
+        }
         #[cfg(feature = "prometheus")]
         if result.is_err() {
             self.record_aggregation_failure("melt");

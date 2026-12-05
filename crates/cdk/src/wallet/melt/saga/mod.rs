@@ -32,7 +32,7 @@
 //! | `[compensated]` | Payment failed/cancelled, proofs and quote released |
 //! | `[skipped]` | Payment still pending, will retry on next recovery |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cdk_common::amount::SplitTarget;
 use cdk_common::dhke::construct_proofs;
@@ -50,7 +50,7 @@ use self::state::{Finalized, Initial, MeltRequested, PaymentPending, Prepared};
 use super::MeltConfirmOptions;
 use crate::nuts::nut00::{KnownMethod, ProofsMethods};
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
-use crate::nuts::{MeltRequest, PreMintSecrets, Proofs, State};
+use crate::nuts::{MeltRequest, PreMint, PreMintSecrets, Proofs, RestoreRequest, State};
 use crate::util::unix_time;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -110,7 +110,13 @@ async fn finalize_melt_common<'a>(
         .await?
         .keys;
 
-    let change_proofs = match change {
+    // When finalizing a paid melt over a federated connector, status checks
+    // strip change signatures if the connector no longer retains the original
+    // blinded outputs (e.g. after a restart or connector rebuild). Recover any
+    // signed change outputs via the output-bound `/v1/restore` endpoint using
+    // the persisted `premint_secrets` before deleting the saga so change is
+    // never silently burned.
+    let (change_proofs, change_premints): (Option<Proofs>, Vec<&PreMint>) = match change {
         Some(change) => {
             let num_change_proof = change.len();
 
@@ -135,14 +141,72 @@ async fn finalize_melt_common<'a>(
             )
             .await?;
 
-            Some(construct_proofs(
+            let proofs = construct_proofs(
                 change,
                 premint_secrets.rs()[..num_change_proof].to_vec(),
                 premint_secrets.secrets()[..num_change_proof].to_vec(),
                 &active_keys,
-            )?)
+            )?;
+            let matched_premints = premint_secrets.secrets[..num_change_proof].iter().collect();
+            (Some(proofs), matched_premints)
         }
-        None => None,
+        None if state == MeltQuoteState::Paid
+            && !premint_secrets.secrets.is_empty()
+            && wallet.mint_connector().confirm_paid_melt_notification() =>
+        {
+            let restore_response = wallet
+                .client
+                .post_restore(RestoreRequest {
+                    outputs: premint_secrets.blinded_messages(),
+                })
+                .await?;
+            if restore_response.outputs.len() != restore_response.signatures.len() {
+                return Err(Error::InvalidMintResponse(
+                    "restore response output count does not match signature count".to_string(),
+                ));
+            }
+            if restore_response.signatures.is_empty() {
+                (None, Vec::new())
+            } else {
+                let mut seen = HashSet::with_capacity(restore_response.outputs.len());
+                let mut matched_premints = Vec::with_capacity(restore_response.outputs.len());
+                for output in &restore_response.outputs {
+                    if !seen.insert(output.blinded_secret) {
+                        return Err(Error::InvalidMintResponse(
+                            "restore response contained duplicate change output".to_string(),
+                        ));
+                    }
+                    let premint = premint_secrets
+                        .secrets
+                        .iter()
+                        .find(|candidate| {
+                            candidate.blinded_message.blinded_secret == output.blinded_secret
+                        })
+                        .ok_or_else(|| {
+                            Error::InvalidMintResponse(
+                                "restore response returned an unrequested change output"
+                                    .to_string(),
+                            )
+                        })?;
+                    matched_premints.push(premint);
+                }
+
+                validate_mint_response_signatures(
+                    wallet,
+                    &restore_response.signatures,
+                    matched_premints.iter().map(|p| &p.blinded_message),
+                    SignatureAmountValidation::AllowZeroAmountPlaceholder,
+                )
+                .await?;
+
+                let rs = matched_premints.iter().map(|p| p.r.clone()).collect();
+                let secrets = matched_premints.iter().map(|p| p.secret.clone()).collect();
+                let proofs =
+                    construct_proofs(restore_response.signatures, rs, secrets, &active_keys)?;
+                (Some(proofs), matched_premints)
+            }
+        }
+        None => (None, Vec::new()),
     };
 
     let proofs_total = final_proofs.total_amount()?;
@@ -164,7 +228,7 @@ async fn finalize_melt_common<'a>(
     let change_proof_infos = match change_proofs.clone() {
         Some(change_proofs) => change_proofs
             .into_iter()
-            .zip(&premint_secrets.secrets)
+            .zip(change_premints)
             .map(|(proof, premint)| {
                 let proof_info = ProofInfo::new(
                     proof,
@@ -2104,5 +2168,187 @@ mod tests {
             .expect("quote should be stored");
         assert_eq!(stored_quote.state, MeltQuoteState::Paid);
         assert_eq!(stored_quote.payment_proof.as_deref(), Some("preimage123"));
+    }
+
+    #[tokio::test]
+    async fn test_finalize_melt_recovers_missing_change_via_restore_on_federated_connector() {
+        use crate::nuts::{RestoreRequest, RestoreResponse};
+        use crate::wallet::mint_connector::MintConnector;
+
+        #[derive(Debug)]
+        struct FederatedStatusWithoutChangeConnector {
+            inner: Arc<MockMintConnector>,
+        }
+
+        #[async_trait::async_trait]
+        impl MintConnector for FederatedStatusWithoutChangeConnector {
+            fn confirm_paid_melt_notification(&self) -> bool {
+                true
+            }
+            async fn resolve_dns_txt(&self, domain: &str) -> Result<Vec<String>, Error> {
+                self.inner.resolve_dns_txt(domain).await
+            }
+            async fn fetch_lnurl_pay_request(
+                &self,
+                url: &str,
+            ) -> Result<crate::wallet::LnurlPayResponse, Error> {
+                self.inner.fetch_lnurl_pay_request(url).await
+            }
+            async fn fetch_lnurl_invoice(
+                &self,
+                url: &str,
+            ) -> Result<crate::wallet::LnurlPayInvoiceResponse, Error> {
+                self.inner.fetch_lnurl_invoice(url).await
+            }
+            async fn get_mint_info(&self) -> Result<cdk_common::MintInfo, Error> {
+                self.inner.get_mint_info().await
+            }
+            async fn get_mint_keys(&self) -> Result<Vec<cdk_common::KeySet>, Error> {
+                self.inner.get_mint_keys().await
+            }
+            async fn get_mint_keyset(
+                &self,
+                keyset_id: cdk_common::Id,
+            ) -> Result<cdk_common::KeySet, Error> {
+                self.inner.get_mint_keyset(keyset_id).await
+            }
+            async fn get_mint_keysets(&self) -> Result<cdk_common::KeysetResponse, Error> {
+                self.inner.get_mint_keysets().await
+            }
+            async fn post_mint_quote(
+                &self,
+                request: cdk_common::MintQuoteRequest,
+            ) -> Result<cdk_common::MintQuoteResponse<String>, Error> {
+                self.inner.post_mint_quote(request).await
+            }
+            async fn get_mint_quote_status(
+                &self,
+                method: PaymentMethod,
+                quote_id: &str,
+            ) -> Result<cdk_common::MintQuoteResponse<String>, Error> {
+                self.inner.get_mint_quote_status(method, quote_id).await
+            }
+            async fn post_mint(
+                &self,
+                method: &PaymentMethod,
+                request: cdk_common::MintRequest<String>,
+            ) -> Result<cdk_common::MintResponse, Error> {
+                self.inner.post_mint(method, request).await
+            }
+            async fn post_batch_check_mint_quote_status(
+                &self,
+                method: &PaymentMethod,
+                request: cdk_common::BatchCheckMintQuoteRequest<String>,
+            ) -> Result<Vec<cdk_common::MintQuoteResponse<String>>, Error> {
+                self.inner
+                    .post_batch_check_mint_quote_status(method, request)
+                    .await
+            }
+            async fn post_batch_mint(
+                &self,
+                method: &PaymentMethod,
+                request: cdk_common::BatchMintRequest<String>,
+            ) -> Result<cdk_common::MintResponse, Error> {
+                self.inner.post_batch_mint(method, request).await
+            }
+            async fn post_melt_quote(
+                &self,
+                request: cdk_common::MeltQuoteRequest,
+            ) -> Result<cdk_common::MeltQuoteCreateResponse<String>, Error> {
+                self.inner.post_melt_quote(request).await
+            }
+            async fn get_melt_quote_status(
+                &self,
+                method: PaymentMethod,
+                quote_id: &str,
+            ) -> Result<MeltQuoteResponse<String>, Error> {
+                self.inner.get_melt_quote_status(method, quote_id).await
+            }
+            async fn post_melt(
+                &self,
+                method: &PaymentMethod,
+                request: cdk_common::MeltRequest<String>,
+            ) -> Result<MeltQuoteResponse<String>, Error> {
+                self.inner.post_melt(method, request).await
+            }
+            async fn post_swap(
+                &self,
+                swap_request: cdk_common::SwapRequest,
+            ) -> Result<cdk_common::SwapResponse, Error> {
+                self.inner.post_swap(swap_request).await
+            }
+            async fn post_check_state(
+                &self,
+                request: cdk_common::CheckStateRequest,
+            ) -> Result<cdk_common::CheckStateResponse, Error> {
+                self.inner.post_check_state(request).await
+            }
+            async fn post_restore(
+                &self,
+                request: RestoreRequest,
+            ) -> Result<RestoreResponse, Error> {
+                self.inner.post_restore(request).await
+            }
+            async fn get_auth_wallet(&self) -> Option<crate::wallet::AuthWallet> {
+                self.inner.get_auth_wallet().await
+            }
+            async fn set_auth_wallet(&self, wallet: Option<crate::wallet::AuthWallet>) {
+                self.inner.set_auth_wallet(wallet).await
+            }
+        }
+
+        let db = create_test_db().await;
+        let inner = Arc::new(MockMintConnector::new());
+        inner.reset_default_mint_state();
+
+        let keyset_id = test_keyset_id();
+        let quote = test_melt_quote();
+        let final_proofs = vec![test_proof_info(keyset_id, 1008, test_mint_url()).proof];
+        let premint_secrets =
+            PreMintSecrets::blank(keyset_id, Amount::from(8)).expect("blank premint secrets");
+        let change_output = premint_secrets.blinded_messages()[0].clone();
+        let change_sig = BlindSignature {
+            amount: Amount::from(8),
+            keyset_id,
+            c: change_output.blinded_secret,
+            dleq: None,
+        };
+        inner._set_restore_response(Ok(RestoreResponse {
+            outputs: vec![change_output],
+            signatures: vec![change_sig],
+        }));
+
+        let federated_connector = FederatedStatusWithoutChangeConnector { inner };
+        let wallet = crate::wallet::WalletBuilder::new()
+            .mint_url(test_mint_url())
+            .unit(CurrencyUnit::Sat)
+            .localstore(db.clone())
+            .seed([42u8; 64])
+            .client(federated_connector)
+            .build()
+            .expect("build federated test wallet");
+
+        // Connector stripped change to None (e.g., connector rebuilt while melt was Pending).
+        let finalized = finalize_melt_common(
+            &wallet,
+            new_compensations(),
+            Uuid::new_v4(),
+            &quote,
+            &final_proofs,
+            &premint_secrets,
+            MeltQuoteState::Paid,
+            Some("preimage-abc".to_string()),
+            None,
+            HashMap::new(),
+            Default::default(),
+        )
+        .await
+        .expect("finalize melt must recover change via restore");
+
+        let recovered_change = finalized
+            .into_change()
+            .expect("change proofs must be recovered via /v1/restore when status stripped change");
+        assert_eq!(recovered_change.len(), 1);
+        assert_eq!(recovered_change[0].amount, Amount::from(8));
     }
 }

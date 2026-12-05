@@ -437,3 +437,78 @@ async fn federated_mint_connector_aggregates_restore_signature_shares() {
         },
     );
 }
+
+#[tokio::test]
+async fn federated_melt_change_outputs_evicts_stale_entries_after_cap() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let change_outputs = blinded_change_outputs(&bundle);
+    let mut mocks = Vec::new();
+    let mut connectors = BTreeMap::new();
+    for id in [member_id(1), member_id(2), member_id(3)] {
+        let connector = Arc::new(MockMintConnector::new());
+        set_member_advertisement_with_keyset(&connector, &bundle, id, advertised.clone());
+        let status = match melt_response(&bundle, id, &change_outputs) {
+            MeltQuoteResponse::Bolt11(response) => response,
+            _ => panic!("expected bolt11 melt response"),
+        };
+        connector.set_melt_quote_status_response(Ok(status));
+        mocks.push((id, Arc::clone(&connector)));
+        connectors.insert(id, connector as Arc<dyn MintConnector + Send + Sync>);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+
+    // Perform 1,024 melts with change outputs (reaching the retention cap).
+    let cap = crate::wallet::federation::FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES;
+    for i in 0..cap {
+        for (_, mock) in &mocks {
+            mock.set_post_melt_response(Ok(melt_response_without_change()));
+        }
+        connector
+            .post_melt(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MeltRequest::new(
+                    format!("melt-quote-{i}"),
+                    Vec::new(),
+                    Some(change_outputs.clone()),
+                ),
+            )
+            .await
+            .expect("melt response");
+    }
+
+    // The 1,025th melt must NOT be silently dropped from melt_change_outputs.
+    let newest_quote = format!("melt-quote-{cap}");
+    for (_, mock) in &mocks {
+        mock.set_post_melt_response(Ok(melt_response_without_change()));
+    }
+    connector
+        .post_melt(
+            &PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltRequest::new(
+                newest_quote.clone(),
+                Vec::new(),
+                Some(change_outputs.clone()),
+            ),
+        )
+        .await
+        .expect("1025th melt response");
+
+    let status = connector
+        .get_melt_quote_status(PaymentMethod::Known(KnownMethod::Bolt11), &newest_quote)
+        .await
+        .expect("status for 1025th melt");
+    assert!(
+        status.change().is_some(),
+        "newest melt quote must retain change outputs for verified status aggregation after >1024 melts"
+    );
+    assert_aggregate_response_valid(
+        &bundle,
+        &signed_change_outputs(&change_outputs),
+        &MintResponse {
+            signatures: status.change().cloned().expect("change signatures"),
+        },
+    );
+}
