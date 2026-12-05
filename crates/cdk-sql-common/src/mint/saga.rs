@@ -79,7 +79,7 @@ where
     RM: SqlBackend + 'static,
 {
     async fn saga_write_time(&mut self, kind: mint::OperationKind) -> Result<u64, Error> {
-        if kind == mint::OperationKind::Swap && RM::Connection::name() == "postgres" {
+        if kind == mint::OperationKind::Swap && RM::Connection::supports_shared_access() {
             self.melt_lease_time().await
         } else {
             Ok(unix_time())

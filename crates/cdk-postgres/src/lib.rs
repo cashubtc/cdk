@@ -296,6 +296,17 @@ impl DatabaseExecutor for PostgresConnection {
         "postgres"
     }
 
+    fn supports_shared_access() -> bool {
+        true
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        Some(
+            "SELECT pg_catalog.pg_advisory_xact_lock(\
+             pg_catalog.hashtextextended('cdk:migrations:' || pg_catalog.current_schema(), 0))",
+        )
+    }
+
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         pg_execute(self.inner().await?, statement).await
     }
@@ -354,6 +365,15 @@ mod test {
     }
 
     mint_db_test!(provide_mint_db);
+
+    /// The stores see the pooled connection, not the driver connection, so the
+    /// pool wrapper has to report the driver's shared-access support.
+    #[test]
+    fn pooled_connection_reports_shared_access() {
+        type Pooled = cdk_sql_common::pool::PooledResource<PgConnectionPool>;
+        assert!(<Pooled as DatabaseExecutor>::supports_shared_access());
+        assert!(<Pooled as DatabaseExecutor>::migration_lock_statement().is_some());
+    }
 
     #[tokio::test]
     async fn inner_does_not_lose_wakeup_during_initialization() {

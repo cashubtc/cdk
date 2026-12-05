@@ -473,6 +473,14 @@ where
         RM::Connection::name()
     }
 
+    fn supports_shared_access() -> bool {
+        RM::Connection::supports_shared_access()
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        RM::Connection::migration_lock_statement()
+    }
+
     async fn execute(&self, statement: Statement) -> Result<usize, DatabaseError> {
         (**self).execute(statement).await
     }
