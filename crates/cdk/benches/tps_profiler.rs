@@ -20,7 +20,7 @@ use cdk::dhke::{
     blind_message, construct_proofs, hash_e, hash_to_curve, sign_message, unblind_message,
     verify_message,
 };
-use cdk::mint::{Mint, MintBuilder, MintInput, MintMeltLimits, MintServer};
+use cdk::mint::{Admission, Mint, MintBuilder, MintInput, MintMeltLimits, MintServer};
 use cdk::nuts::nut00::{KnownMethod, ProofsMethods};
 use cdk::nuts::nut10::SpendingConditionVerification;
 use cdk::nuts::nut23::MintQuoteBolt11Request;
@@ -444,7 +444,10 @@ async fn premint_valid_proofs(
         }
     }
 
-    let sigs = mint.blind_sign(blinded_messages).await.unwrap();
+    let sigs = mint
+        .blind_sign(blinded_messages, Admission::Unbounded)
+        .await
+        .unwrap();
     let all_proofs = construct_proofs(sigs, rs, secrets, &keys).unwrap();
 
     let batches: Vec<Vec<Proof>> = all_proofs
@@ -701,7 +704,10 @@ async fn run_suite_signatory() {
             rs.push(r);
             secrets.push(s);
         }
-        let sigs = db_sig.blind_sign(sample_msgs.clone()).await.unwrap();
+        let sigs = db_sig
+            .blind_sign(sample_msgs.clone(), Admission::Unbounded)
+            .await
+            .unwrap();
         let sample_proofs = construct_proofs(sigs, rs, secrets, &keys).unwrap();
 
         for (name, sig) in [
@@ -755,7 +761,11 @@ async fn run_suite_signatory() {
                         let mut lats = Vec::with_capacity(ops_per_worker);
                         for _ in 0..ops_per_worker {
                             let t0 = Instant::now();
-                            black_box(sig.blind_sign(msgs.clone()).await.unwrap());
+                            black_box(
+                                sig.blind_sign(msgs.clone(), Admission::Unbounded)
+                                    .await
+                                    .unwrap(),
+                            );
                             lats.push(t0.elapsed().as_secs_f64() * 1e6);
                         }
                         lats

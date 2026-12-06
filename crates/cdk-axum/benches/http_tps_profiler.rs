@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bip39::Mnemonic;
 use cdk::dhke::{blind_message, construct_proofs};
-use cdk::mint::{Mint, MintBuilder, MintMeltLimits};
+use cdk::mint::{Admission, Mint, MintBuilder, MintMeltLimits};
 use cdk::nuts::nut00::{KnownMethod, ProofsMethods};
 use cdk::nuts::{
     BlindedMessage, CheckStateRequest, CurrencyUnit, Id, PaymentMethod, Proof, SwapRequest,
@@ -243,7 +243,10 @@ async fn premint_valid_proofs(
         }
     }
 
-    let sigs = mint.blind_sign(blinded_messages).await.unwrap();
+    let sigs = mint
+        .blind_sign(blinded_messages, Admission::Unbounded)
+        .await
+        .unwrap();
     let all_proofs = construct_proofs(sigs, rs, secrets, &keys).unwrap();
     let batches = all_proofs
         .chunks(denoms.len())
