@@ -162,14 +162,21 @@ impl FederationOnchainTransactionPolicy {
     /// Choose the inputs and fee rate of a payment transaction.
     ///
     /// `utxos` are the spendable wallet outputs with their values. Inputs are
-    /// taken largest first (ties by outpoint, so every proposer agrees) until
-    /// they pay `recipients_sat` to `recipient_count` outputs and keep the
-    /// change above `change_dust_sat` even if the fee grows to
-    /// `maximum_fee_sat`, so the change can fund any replacement the reserves
-    /// allow. The fee rate is `fee_rate_sat_per_vb`, lowered when needed so
-    /// the fee stays within `maximum_fee_sat`, the payments'
-    /// accepted reserves, but never below the policy minimum. Returns `None`
-    /// when no selection within the policy's `maximum_inputs` satisfies this.
+    /// taken largest first (ties by outpoint, so every proposer agrees) in
+    /// three rate-capped tiers:
+    /// 1. Cover `recipients_sat`, full `maximum_fee_sat` headroom, and
+    ///    `change_dust_sat` so change can fund any future replacement up to
+    ///    accepted reserves.
+    /// 2. Cover `recipients_sat`, the actual estimated fee at the capped rate,
+    ///    and `change_dust_sat` (non-dust change without full RBF headroom).
+    /// 3. Cover `recipients_sat` and the actual estimated fee at the capped
+    ///    rate with no change output, provided the unreturned excess remains
+    ///    within `maximum_fee_sat`.
+    ///
+    /// In every tier the fee rate is `fee_rate_sat_per_vb`, lowered when
+    /// needed so the fee stays within `maximum_fee_sat` but never below the
+    /// policy minimum. Returns `None` when no selection within the policy's
+    /// `maximum_inputs` satisfies any tier.
     #[must_use]
     pub fn select_payment_inputs(
         self,
@@ -183,22 +190,61 @@ impl FederationOnchainTransactionPolicy {
         let mut ordered = utxos.to_vec();
         ordered.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
         let minimum_rate = self.minimum_fee_rate_sat_per_vb();
-        let output_count = recipient_count.saturating_add(1);
+        let output_count_with_change = recipient_count.saturating_add(1);
+
+        let select_with_change = |require_full_headroom: bool| {
+            let mut input_sum = 0_u64;
+            for (index, (_, value)) in ordered.iter().enumerate().take(self.maximum_inputs) {
+                input_sum = input_sum.saturating_add(*value);
+                let vbytes =
+                    Self::estimated_vbytes(index.saturating_add(1), output_count_with_change);
+                let rate = fee_rate_sat_per_vb.min(maximum_fee_sat / vbytes.max(1));
+                if rate < minimum_rate {
+                    // More inputs only make the transaction larger.
+                    return None;
+                }
+                let fee_requirement = match require_full_headroom {
+                    true => maximum_fee_sat.max(vbytes.saturating_mul(rate)),
+                    false => vbytes.saturating_mul(rate),
+                };
+                let required = recipients_sat
+                    .saturating_add(fee_requirement)
+                    .saturating_add(change_dust_sat);
+                if input_sum >= required {
+                    let selected = ordered
+                        .iter()
+                        .take(index.saturating_add(1))
+                        .map(|(outpoint, _)| *outpoint)
+                        .collect();
+                    return Some((selected, rate));
+                }
+            }
+            None
+        };
+
+        // Tier 1 (ideal): full RBF reserve headroom + non-dust change.
+        if let Some(selection) = select_with_change(true) {
+            return Some(selection);
+        }
+        // Tier 2: actual estimated fee at capped rate + non-dust change.
+        if let Some(selection) = select_with_change(false) {
+            return Some(selection);
+        }
+        // Tier 3: exact / no-change spend at capped rate with excess <= maximum_fee_sat.
         let mut input_sum = 0_u64;
         for (index, (_, value)) in ordered.iter().enumerate().take(self.maximum_inputs) {
             input_sum = input_sum.saturating_add(*value);
-            let vbytes = Self::estimated_vbytes(index.saturating_add(1), output_count);
+            let vbytes = Self::estimated_vbytes(index.saturating_add(1), recipient_count);
             let rate = fee_rate_sat_per_vb.min(maximum_fee_sat / vbytes.max(1));
             if rate < minimum_rate {
-                // More inputs only make the transaction larger.
                 return None;
             }
-            // The change keeps the whole reserve above dust, so it can
-            // absorb a replacement fee up to the accepted reserves.
-            let required = recipients_sat
-                .saturating_add(maximum_fee_sat.max(vbytes.saturating_mul(rate)))
-                .saturating_add(change_dust_sat);
-            if input_sum >= required {
+            let min_fee = vbytes.saturating_mul(rate);
+            let required = recipients_sat.saturating_add(min_fee);
+            let Some(excess_fee) = input_sum.checked_sub(recipients_sat) else {
+                continue;
+            };
+            if input_sum >= required && excess_fee <= maximum_fee_sat {
                 let selected = ordered
                     .iter()
                     .take(index.saturating_add(1))

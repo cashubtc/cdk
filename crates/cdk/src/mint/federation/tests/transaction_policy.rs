@@ -1368,6 +1368,45 @@ fn payment_fee_rate_is_lowered_to_fit_the_accepted_reserves() {
         .is_none());
 }
 
+#[test]
+fn select_payment_inputs_falls_back_to_actual_fee_and_exact_spend_tiers() {
+    let policy = policy_v1();
+    let big = selection_outpoint(99);
+    let mut utxos = (1..=9)
+        .map(|seed| (selection_outpoint(seed), 1_000))
+        .collect::<Vec<_>>();
+    utxos.push((big, 100_000));
+
+    // Tier 2: total wallet balance (109k) is below recipients (80k) + maximum_fee_sat (32_900)
+    // + dust (330) = 113_230, but the single 100k UTXO easily covers 80k + actual fee
+    // (155 vB * 50 sat/vB = 7_750 sat) + non-dust change.
+    let (selected, rate) = policy
+        .select_payment_inputs(&utxos, 80_000, 1, 50, 32_900, 330)
+        .expect("tier 2 must select the single 100k UTXO with non-dust change");
+    assert_eq!(selected, vec![big]);
+    assert_eq!(rate, 50);
+
+    // Tier 3: no-change spend when inputs cover recipients + exact fee without
+    // exceeding maximum_fee_sat (excess 300 sat <= 658 sat).
+    let exact = selection_outpoint(50);
+    let (selected, rate) = policy
+        .select_payment_inputs(&[(exact, 10_300)], 10_000, 1, 2, 658, 330)
+        .expect("tier 3 must select an exact/no-change spend within maximum_fee_sat");
+    assert_eq!(selected, vec![exact]);
+    assert_eq!(rate, 2);
+
+    // Tier 3 must NOT select a no-change spend whose unreturned excess exceeds
+    // maximum_fee_sat (excess 700 sat > 658 sat, and change would be below dust
+    // since 700 - 310 = 390 >= 330? Wait: 10_600 has leftover 600 < 310 + 330 = 640
+    // and excess 600 <= 658, whereas 10_600 with maximum_fee_sat = 500 has excess 600 > 500).
+    assert!(
+        policy
+            .select_payment_inputs(&[(exact, 10_600)], 10_000, 1, 2, 500, 330)
+            .is_none(),
+        "tier 3 must reject no-change spends whose excess exceeds maximum_fee_sat"
+    );
+}
+
 pub(super) async fn seed_change_allocation_for_proposal<D>(
     store: &std::sync::Arc<D>,
     proposal: &FederationTransactionProposal,

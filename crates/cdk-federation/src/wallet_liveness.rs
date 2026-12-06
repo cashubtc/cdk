@@ -16,7 +16,7 @@ use cdk::federation::{
     FederationTransactionProposalId, FederationTransactionRecipientOutput,
     FederationTransactionScope, FederationWalletLivenessActivity, FederationWalletLivenessSchedule,
     FederationWalletLivenessStatus, FederationWalletUtxoState,
-    FEDERATION_MAX_ONCHAIN_BATCH_INTENTS, FEDERATION_MAX_ONCHAIN_PROPOSAL_INPUTS,
+    FEDERATION_MAX_ONCHAIN_BATCH_INTENTS,
 };
 use cdk_common::bitcoin::{Amount, FeeRate};
 use cdk_http_client::Transport;
@@ -1081,11 +1081,8 @@ fn wallet_for_scope(
 /// Inputs and fee rate for a batch's payment transaction.
 ///
 /// Only the inputs the payments need are spent, so payers fund their own
-/// payment and not a sweep of the whole wallet. When no selection fits the
-/// accepted fee reserves (for example a payment needing more inputs than its
-/// reserve covers even at the minimum rate), the transaction falls back to
-/// spending the first spendable outputs by outpoint, as before, and fails
-/// later if its fee still exceeds the reserves.
+/// payment and not a sweep of the whole wallet. Fails closed when no tiered
+/// largest-first, rate-capped selection satisfies the accepted fee reserves.
 fn payment_inputs(
     policy: cdk::mint::FederationOnchainTransactionPolicy,
     batch: &FederationOnchainPaymentBatch,
@@ -1112,23 +1109,20 @@ fn payment_inputs(
     let change_dust_sat = cdk_common::bitcoin::TxOut::minimal_non_dust(change_script.clone())
         .value
         .to_sat();
-    if let Some(selection) = policy.select_payment_inputs(
-        &values,
-        recipients_sat,
-        batch.intents.len(),
-        fee_rate_sat_per_vb,
-        maximum_fee_sat,
-        change_dust_sat,
-    ) {
-        return Ok(selection);
-    }
-    let mut outpoints = values
-        .iter()
-        .map(|(outpoint, _)| *outpoint)
-        .take(FEDERATION_MAX_ONCHAIN_PROPOSAL_INPUTS)
-        .collect::<Vec<_>>();
-    outpoints.sort();
-    Ok((outpoints, fee_rate_sat_per_vb))
+    policy
+        .select_payment_inputs(
+            &values,
+            recipients_sat,
+            batch.intents.len(),
+            fee_rate_sat_per_vb,
+            maximum_fee_sat,
+            change_dust_sat,
+        )
+        .ok_or_else(|| {
+            cdk::Error::Custom(
+                "insufficient spendable UTXOs within accepted fee reserves".to_string(),
+            )
+        })
 }
 
 fn fee_contributions(
@@ -1447,6 +1441,106 @@ mod tests {
         );
         assert!(replacement_fee_sat(policy, 5, 600, 500, 724).is_err());
         assert!(replacement_fee_sat(policy, u64::MAX, 500, 500, 1_000).is_err());
+    }
+
+    #[test]
+    fn payment_inputs_does_not_sweep_unsorted_utxos_at_uncapped_fee_rate() {
+        use cdk_common::bitcoin::hashes::Hash;
+        use cdk_common::bitcoin::{OutPoint, TxOut, Txid};
+        use cdk_common::federation::{
+            FederationAddressKeychain, FederationAllocatedAddressRef, FederationWalletUtxo,
+            FederationWalletUtxoState,
+        };
+
+        let policy =
+            cdk::mint::FederationOnchainTransactionPolicy::for_version(1).expect("fee policy");
+        let application_id =
+            FederationFrostApplicationId::from_bytes([7; 32]).expect("application id");
+        let scope = FederationTransactionScope {
+            root_key_epoch: 1,
+            application_id,
+            application_key_epoch: 1,
+            network: Network::Regtest,
+            policy_version: 1,
+        };
+        let change_script = ScriptBuf::from_bytes([vec![0x51, 32], vec![9; 32]].concat());
+        let make_utxo = |marker: u8, value_sat: u64| FederationWalletUtxo {
+            outpoint: OutPoint::new(Txid::from_byte_array([marker; 32]), 0),
+            txout: TxOut {
+                value: Amount::from_sat(value_sat),
+                script_pubkey: change_script.clone(),
+            },
+            allocation: FederationAllocatedAddressRef {
+                application_id,
+                application_key_epoch: 1,
+                quote: format!("q-{marker}"),
+                keychain: FederationAddressKeychain::External,
+                derivation_index: u32::from(marker),
+            },
+            block: None,
+            state: FederationWalletUtxoState::Spendable,
+            required_observers: 1,
+            minimum_confirmations: 1,
+            observation_epoch: 0,
+            observations: BTreeMap::new(),
+            reorg_observations: BTreeMap::new(),
+            conflicting_observers: BTreeSet::new(),
+            liability_issued: false,
+            liability_alarm: false,
+            spent_operation_index: None,
+        };
+
+        let mut utxos = (1..=9)
+            .map(|marker| make_utxo(marker, 1_000))
+            .collect::<Vec<_>>();
+        let big_utxo = make_utxo(99, 100_000);
+        let big_outpoint = big_utxo.outpoint;
+        utxos.push(big_utxo);
+        let refs = utxos.iter().collect::<Vec<_>>();
+
+        let intent = FederationOnchainPaymentIntent::new(
+            "melt-80k".to_string(),
+            FederationOperationId::from_bytes([42; 32]),
+            change_script.clone(),
+            80_000,
+            32_900,
+            0,
+            1,
+            1,
+            scope,
+        )
+        .expect("intent");
+        let batch = FederationOnchainPaymentBatch::new(vec![intent], 1).expect("batch");
+
+        let (selected, rate) =
+            payment_inputs(policy, &batch, &refs, 50, &change_script).expect("valid selection");
+        assert_eq!(
+            selected,
+            vec![big_outpoint],
+            "must pick only the single 100k UTXO rather than sweeping all 10 UTXOs"
+        );
+        assert_eq!(rate, 50);
+
+        // When no valid selection exists within maximum_fee_sat, fail closed
+        // instead of sweeping unsorted UTXOs at an uncapped rate.
+        let unpayable_intent = FederationOnchainPaymentIntent::new(
+            "melt-too-small-fee".to_string(),
+            FederationOperationId::from_bytes([43; 32]),
+            change_script.clone(),
+            80_000,
+            100,
+            0,
+            1,
+            2,
+            scope,
+        )
+        .expect("unpayable intent");
+        let unpayable_batch =
+            FederationOnchainPaymentBatch::new(vec![unpayable_intent], 2).expect("unpayable batch");
+        assert!(
+            payment_inputs(policy, &unpayable_batch, &refs, 50, &change_script).is_err(),
+            "must fail closed instead of falling back to an unsorted uncapped sweep"
+        );
     }
 
     #[tokio::test]
