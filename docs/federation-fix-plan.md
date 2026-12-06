@@ -78,8 +78,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P3-04** | Part 3 | High | RBF replacement mis-zips `fee_contributions` against BDK-shuffled `recipient_outputs` | [x] | [x] | [x] | `e12829c11` |
 | **P3-05** | Part 3 | High | `select_payment_inputs` over-reservation fallback sweeps unsorted UTXOs at uncapped fee rate | [x] | [x] | [x] | `c19095cc0` |
 | **P3-06** | Part 3 | High | `submit_federated_bark_melt_with_plan` drops Cashu rejection errors & breaks idempotent retries / VTXO races | [x] | [x] | [x] | `1acc67d6b` |
-| **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [x] | [x] | [x] | committed below |
-| **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [ ] | [ ] | [ ] | — |
+| **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [x] | [x] | [x] | `3e32181b5` |
+| **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [x] | [x] | [x] | committed below |
 | **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [ ] | [ ] | [ ] | — |
 | **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [ ] | [ ] | [ ] | — |
 | **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [ ] | [ ] | [ ] | — |
@@ -568,7 +568,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P3-08 (Review #23b): Bark Concurrent Receive-Quote Locator Collision Bricks NUT-19 Retries for 24h
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/node/incoming.rs:1118-1193, 1431-1446`
   - `crates/cdk-bark/src/secret_store.rs:449-480, 706-715`

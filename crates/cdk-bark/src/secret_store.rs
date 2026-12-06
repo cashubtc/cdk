@@ -705,14 +705,40 @@ impl FederatedBarkReceiveSecretStore {
             match existing {
                 Some(existing) => {
                     let record = decode_record(&existing)?;
-                    if record.binding != request.binding || record.record_hash != record_hash {
-                        return Err(Error::ReceiveSecretConflict);
-                    }
                     let secret = self.decrypt_record(&record)?;
                     if secret.as_bytes() != request.secret().as_bytes() {
                         return Err(Error::ReceiveSecretConflict);
                     }
-                    existing_acknowledgement = record.acknowledgement;
+                    if record.binding == request.binding && record.record_hash == record_hash {
+                        existing_acknowledgement = record.acknowledgement;
+                    } else if record.accepted.is_none()
+                        && record.terminal.is_none()
+                        && can_rebind_unaccepted_locator(&record.binding, &request.binding)
+                    {
+                        let mut updated = StoredReceiveSecret {
+                            version: STORE_SCHEMA_VERSION,
+                            binding: request.binding.clone(),
+                            record_hash,
+                            ciphertext: Vec::new(),
+                            received_at,
+                            acknowledgement: None,
+                            accepted: None,
+                            terminal: None,
+                        };
+                        updated.ciphertext = seal(
+                            &self.encryption_key,
+                            &encryption_aad(&updated)?,
+                            request.secret().as_bytes(),
+                            rng,
+                        )?;
+                        let encoded = encode_record(&updated)?;
+                        table
+                            .insert(key.as_slice(), encoded.as_slice())
+                            .map_err(|_| Error::ReceiveSecretPersistence)?;
+                        existing_acknowledgement = None;
+                    } else {
+                        return Err(Error::ReceiveSecretConflict);
+                    }
                 }
                 None => {
                     let mut record = StoredReceiveSecret {
@@ -866,6 +892,34 @@ impl FederatedBarkReceiveSecretStore {
         let _ = self.decrypt_record(record)?;
         Ok(())
     }
+}
+
+fn can_rebind_unaccepted_locator(
+    existing: &FederationBarkReceiveSecretBinding,
+    replacement: &FederationBarkReceiveSecretBinding,
+) -> bool {
+    existing.federation_id == replacement.federation_id
+        && existing.action_id == replacement.action_id
+        && existing.quote == replacement.quote
+        && existing.actor == replacement.actor
+        && existing.cashu_amount == replacement.cashu_amount
+        && existing.gross_amount == replacement.gross_amount
+        && existing.receive_fee == replacement.receive_fee
+        && existing.minimum_net_amount == replacement.minimum_net_amount
+        && existing.unit == replacement.unit
+        && existing.description_hash == replacement.description_hash
+        && existing.payment_hash == replacement.payment_hash
+        && existing.preimage_commitment == replacement.preimage_commitment
+        && existing.ark_server == replacement.ark_server
+        && existing.network == replacement.network
+        && existing.minimum_cltv_delta == replacement.minimum_cltv_delta
+        && existing.fee_policy_version == replacement.fee_policy_version
+        && existing.anti_dos_policy_version == replacement.anti_dos_policy_version
+        && existing.receive_proof == replacement.receive_proof
+        && existing.destination.version == replacement.destination.version
+        && existing.destination.role == replacement.destination.role
+        && replacement.destination.index > existing.destination.index
+        && replacement.expires_at >= existing.expires_at
 }
 
 fn encode_record(record: &StoredReceiveSecret) -> Result<Vec<u8>, Error> {
