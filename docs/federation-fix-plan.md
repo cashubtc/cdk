@@ -77,8 +77,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P3-03** | Part 3 | High | AlephBFT local loopback conflates inbound `Full` backpressure with closed receiver, halting consensus | [x] | [x] | [x] | `0348087ae` |
 | **P3-04** | Part 3 | High | RBF replacement mis-zips `fee_contributions` against BDK-shuffled `recipient_outputs` | [x] | [x] | [x] | `e12829c11` |
 | **P3-05** | Part 3 | High | `select_payment_inputs` over-reservation fallback sweeps unsorted UTXOs at uncapped fee rate | [x] | [x] | [x] | `c19095cc0` |
-| **P3-06** | Part 3 | High | `submit_federated_bark_melt_with_plan` drops Cashu rejection errors & breaks idempotent retries / VTXO races | [x] | [x] | [x] | committed below |
-| **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [ ] | [ ] | [ ] | — |
+| **P3-06** | Part 3 | High | `submit_federated_bark_melt_with_plan` drops Cashu rejection errors & breaks idempotent retries / VTXO races | [x] | [x] | [x] | `1acc67d6b` |
+| **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [x] | [x] | [x] | committed below |
 | **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [ ] | [ ] | [ ] | — |
 | **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [ ] | [ ] | [ ] | — |
 | **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [ ] | [ ] | [ ] | — |
@@ -552,7 +552,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P3-07 (Review #23a): Bark `FederatedBarkRecoveryDriver::reconcile` Advances `local_frontier` Past Unreplayed Operations
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/recovery_driver.rs:97-250` (lines 106-109, 243-245)
   - `crates/cdk-bark/src/node/projection.rs:32-59`
