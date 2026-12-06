@@ -187,10 +187,43 @@ impl Mint {
         &self,
         proposal_id: FederationTransactionProposalId,
     ) -> Result<FederationAcceptedTransaction, Error> {
+        self.federation_transaction_authorization(proposal_id, false)
+            .await
+    }
+
+    /// Authorize post-signing FROST aggregate-result recording for an exact locally applied transaction.
+    ///
+    /// Permits `Signed`, `BroadcastPending`, and `Broadcast` states in addition to `Accepted`
+    /// so delayed Round 3 aggregate-result notifications are validated instead of failing after
+    /// `TransactionSigned` applies.
+    pub async fn federation_transaction_aggregate_authorization(
+        &self,
+        proposal_id: FederationTransactionProposalId,
+    ) -> Result<FederationAcceptedTransaction, Error> {
+        self.federation_transaction_authorization(proposal_id, true)
+            .await
+    }
+
+    async fn federation_transaction_authorization(
+        &self,
+        proposal_id: FederationTransactionProposalId,
+        allow_signed: bool,
+    ) -> Result<FederationAcceptedTransaction, Error> {
         let accepted = read_federation_accepted_transaction(&self.localstore(), proposal_id)
             .await?
             .ok_or_else(|| invalid("transaction is not accepted for signing"))?;
-        if accepted.state != FederationAcceptedTransactionState::Accepted {
+        let state_allowed = if allow_signed {
+            matches!(
+                accepted.state,
+                FederationAcceptedTransactionState::Accepted
+                    | FederationAcceptedTransactionState::Signed
+                    | FederationAcceptedTransactionState::BroadcastPending
+                    | FederationAcceptedTransactionState::Broadcast
+            )
+        } else {
+            accepted.state == FederationAcceptedTransactionState::Accepted
+        };
+        if !state_allowed {
             return Err(invalid("transaction is not active for signing"));
         }
         let runtime = self

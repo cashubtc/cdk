@@ -141,6 +141,8 @@ pub struct FederationRestPeerClient<T = Async> {
     next_sequence: Arc<AtomicU64>,
     pub outbound_admission: Arc<tokio::sync::Semaphore>,
     #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+    frost_aggregate_outbound_admission: Arc<tokio::sync::Semaphore>,
+    #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
     aggregate_notifier: Option<Arc<dyn FrostAggregateResultNotifier>>,
 }
 
@@ -193,6 +195,10 @@ where
                 sync_config.private_rest_outbound_concurrency_limit,
             )),
             #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+            frost_aggregate_outbound_admission: Arc::new(tokio::sync::Semaphore::new(
+                sync_config.private_rest_outbound_concurrency_limit,
+            )),
+            #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
             aggregate_notifier: None,
         };
         #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
@@ -230,7 +236,31 @@ where
         P: Serialize + Send + Sync,
         R: DeserializeOwned,
     {
-        let _permit = match self.outbound_admission.clone().try_acquire_owned() {
+        self.http_post_with_timeout_and_admission(
+            &self.outbound_admission,
+            member,
+            endpoint,
+            operation,
+            payload,
+            timeout,
+        )
+        .await
+    }
+
+    async fn http_post_with_timeout_and_admission<P, R>(
+        &self,
+        admission: &Arc<tokio::sync::Semaphore>,
+        member: &MemberConfigPublic,
+        endpoint: &str,
+        operation: &str,
+        payload: &P,
+        timeout: Duration,
+    ) -> anyhow::Result<R>
+    where
+        P: Serialize + Send + Sync,
+        R: DeserializeOwned,
+    {
+        let _permit = match admission.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 return Err(FederationRestPeerClientError::OutboundAdmissionFull {
@@ -950,7 +980,8 @@ where
             cdk_frost::SigningSessionContext::decode(&notification.context)?.session_id();
         let request = self.signed_request(member, kind, notification.clone())?;
         let response: FederationSignedRequest<FederationFrostSigningAck> = self
-            .http_post_with_timeout(
+            .http_post_with_timeout_and_admission(
+                &self.frost_aggregate_outbound_admission,
                 member,
                 "frost/signing/results",
                 "FROST aggregate-result notification",
@@ -1075,7 +1106,8 @@ where
             .collect::<Vec<_>>();
         let signed = self.signed_request(member, kind, notification.clone())?;
         let response: FederationSignedRequest<FederationFrostBatchSigningAck> = self
-            .http_post_with_timeout(
+            .http_post_with_timeout_and_admission(
+                &self.frost_aggregate_outbound_admission,
                 member,
                 "frost/signing/results/batch",
                 "FROST batch aggregate-result notification",
