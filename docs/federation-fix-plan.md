@@ -79,8 +79,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P3-05** | Part 3 | High | `select_payment_inputs` over-reservation fallback sweeps unsorted UTXOs at uncapped fee rate | [x] | [x] | [x] | `c19095cc0` |
 | **P3-06** | Part 3 | High | `submit_federated_bark_melt_with_plan` drops Cashu rejection errors & breaks idempotent retries / VTXO races | [x] | [x] | [x] | `1acc67d6b` |
 | **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [x] | [x] | [x] | `3e32181b5` |
-| **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [x] | [x] | [x] | committed below |
-| **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [ ] | [ ] | [ ] | — |
+| **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [x] | [x] | [x] | `46d69e157` |
+| **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [x] | [x] | [x] | committed below |
 | **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [ ] | [ ] | [ ] | — |
 | **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [ ] | [ ] | [ ] | — |
 
@@ -584,7 +584,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P3-09 (Review #23c): Bark Outgoing `SendSucceeded` Evidence-Delivery Wake Double-Shifts Fallback Collector Round
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/node/outgoing.rs:542-558, 900-906`
   - `crates/cdk-axum/src/federation/bark_secret_routes.rs:113-119, 169-176`

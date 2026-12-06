@@ -101,6 +101,23 @@ pub async fn advance_federated_bark_melt_quote(
     observer_fallback_round: u32,
     wait_for_backend_update: bool,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    advance_federated_bark_melt_quote_inner(
+        state,
+        quote_id,
+        observer_fallback_round,
+        None,
+        wait_for_backend_update,
+    )
+    .await
+}
+
+async fn advance_federated_bark_melt_quote_inner(
+    state: &dyn FederatedBarkNode,
+    quote_id: &QuoteId,
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
+    wait_for_backend_update: bool,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = state
         .mint()
         .federation_config()
@@ -540,8 +557,9 @@ pub async fn advance_federated_bark_melt_quote(
                         })?;
                         let required =
                             u16::try_from(success_required).map_err(|_| cdk::Error::Internal)?;
-                        let collector_fallback_round = scheduled_bark_evidence_collector_round(
+                        let collector_fallback_round = outgoing_evidence_collector_round(
                             observer_fallback_round,
+                            collector_fallback_round_override,
                             required,
                         );
                         let certificate = collect_bark_evidence_certificate(
@@ -896,6 +914,16 @@ pub async fn advance_federated_bark_melt_quote(
     Ok(FederationPaymentAdvancement::Progressed)
 }
 
+fn outgoing_evidence_collector_round(
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
+    required: u16,
+) -> u32 {
+    collector_fallback_round_override.unwrap_or_else(|| {
+        scheduled_bark_evidence_collector_round(observer_fallback_round, required)
+    })
+}
+
 /// Advance a melt quote after a peer delivered Bark evidence, without waiting
 /// for a backend update.
 pub async fn advance_federated_bark_melt_quote_from_evidence_delivery(
@@ -903,7 +931,14 @@ pub async fn advance_federated_bark_melt_quote_from_evidence_delivery(
     quote_id: &QuoteId,
     collector_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
-    advance_federated_bark_melt_quote(state, quote_id, collector_fallback_round, false).await
+    advance_federated_bark_melt_quote_inner(
+        state,
+        quote_id,
+        collector_fallback_round,
+        Some(collector_fallback_round),
+        false,
+    )
+    .await
 }
 
 fn validate_bark_melt_submit_response(
@@ -1292,6 +1327,31 @@ mod tests {
         assert!(
             matches!(err, cdk::Error::TokenAlreadySpent),
             "expected TokenAlreadySpent, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn outgoing_evidence_delivery_wake_does_not_double_shift_standby_collector_round() {
+        use super::super::evidence::bark_evidence_collector;
+        use super::outgoing_evidence_collector_round;
+
+        // 3-of-5 federation with actor Member 1 offline: standby collector is
+        // Member 4 at collector_fallback_round = 3.
+        let members = [member(1), member(2), member(3), member(4), member(5)];
+        let actor = member(1);
+        let required = 3u16;
+        let delivered_round = 3u32;
+        assert_eq!(
+            bark_evidence_collector(members, actor, delivered_round),
+            Some(member(4))
+        );
+
+        let effective_round =
+            outgoing_evidence_collector_round(delivered_round, Some(delivered_round), required);
+        assert_eq!(
+            bark_evidence_collector(members, actor, effective_round),
+            Some(member(4)),
+            "standby collector Member 4 woken at round 3 must stay collector instead of shifting to Member 5"
         );
     }
 }
