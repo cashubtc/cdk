@@ -95,6 +95,8 @@ use super::peer_client::FederationRestPeerClientError;
 use super::*;
 
 mod aleph_bft_routes;
+#[cfg(feature = "federation-bark")]
+mod bark_melt;
 mod dkg_driver;
 mod dkg_setup_routes;
 mod dkg_transcript_signature;

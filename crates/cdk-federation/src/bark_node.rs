@@ -61,7 +61,7 @@ impl cdk_bark::FederatedBarkNode for FederationNode {
         &self,
         envelopes: Vec<FederationOperationEnvelope>,
     ) -> BoxFuture<'_, Result<Vec<FederationSubmitOperationResponse>, cdk::Error>> {
-        Box::pin(self.submit_federation_ordered_successor_group(envelopes))
+        Box::pin(self.submit_federation_ordered_successor_group_raw(envelopes))
     }
 
     async fn validate_envelope_admission(

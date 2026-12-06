@@ -452,6 +452,25 @@ impl FederationNode {
         &self,
         envelopes: Vec<FederationOperationEnvelope>,
     ) -> Result<Vec<FederationSubmitOperationResponse>, cdk::Error> {
+        let operation_ids = envelopes
+            .iter()
+            .map(FederationOperationEnvelope::operation_id)
+            .collect::<Result<Vec<_>, _>>()?;
+        let responses = self
+            .submit_federation_ordered_successor_group_raw(envelopes)
+            .await?;
+        for (response, operation_id) in responses.iter().zip(operation_ids) {
+            validate_federation_submit_response(response, operation_id)?;
+        }
+        Ok(responses)
+    }
+
+    /// Submit an ordered successor group and validate each response's identity
+    /// without failing early if a trailing opportunistic successor is rejected.
+    pub async fn submit_federation_ordered_successor_group_raw(
+        &self,
+        envelopes: Vec<FederationOperationEnvelope>,
+    ) -> Result<Vec<FederationSubmitOperationResponse>, cdk::Error> {
         let Some(first) = envelopes.first() else {
             return Err(FederationError::AlephBft(
                 cdk::federation::FederationAlephBftError::OrderedGroupInvalid {
@@ -473,7 +492,7 @@ impl FederationNode {
         self.ensure_federation_ready_for_public_submit().await?;
         let responses = self.federation.submit_envelope_group(envelopes).await?;
         for (response, operation_id) in responses.iter().zip(operation_ids) {
-            validate_federation_submit_response(response, operation_id)?;
+            response.validate(operation_id)?;
         }
         Ok(responses)
     }

@@ -5,6 +5,8 @@
 //! than naming them as dependencies of the HTTP adapter.
 
 pub use aleph_bft;
+#[cfg(feature = "federation-bark")]
+pub use cdk_bark;
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
 pub use cdk_bitcoin_wallet;
 pub use cdk_frost;
