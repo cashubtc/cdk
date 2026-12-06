@@ -168,15 +168,7 @@ impl FederationTransactionBroadcaster {
             let Some(broadcast) = accepted.broadcast.as_ref() else {
                 continue;
             };
-            if accepted.state == FederationAcceptedTransactionState::Confirmed
-                || broadcast.observations.iter().any(|record| {
-                    record.observation.observer == observer
-                        && matches!(
-                            record.observation.result,
-                            FederationTransactionBroadcastResult::Confirmed { .. }
-                        )
-                })
-            {
+            if accepted.state == FederationAcceptedTransactionState::Confirmed {
                 continue;
             }
             let attempt = broadcast
@@ -201,22 +193,26 @@ impl FederationTransactionBroadcaster {
                 Some(_) => super::latency::FederationLatencyOutcome::Success,
                 None => super::latency::FederationLatencyOutcome::Pending,
             });
-            if let Some(confirmation) = confirmation {
-                let observation = FederationTransactionBroadcastObservation {
-                    proposal_id: signed.proposal_id,
-                    txid: signed.txid,
-                    observer,
-                    attempt,
-                    result: FederationTransactionBroadcastResult::Confirmed {
-                        block_hash: confirmation.block_hash,
-                        block_height: confirmation.block_height,
-                        confirmation_depth: confirmation.confirmation_depth,
-                    },
-                    detail: None,
-                };
-                submit_observation(state, runtime, observation).await?;
-                submitted = submitted.saturating_add(1);
-                continue;
+            match confirmation_observation_action(accepted, broadcast, observer, confirmation) {
+                ConfirmationPollDecision::WaitOrDone => continue,
+                ConfirmationPollDecision::SubmitConfirmed(confirmation) => {
+                    let observation = FederationTransactionBroadcastObservation {
+                        proposal_id: signed.proposal_id,
+                        txid: signed.txid,
+                        observer,
+                        attempt,
+                        result: FederationTransactionBroadcastResult::Confirmed {
+                            block_hash: confirmation.block_hash,
+                            block_height: confirmation.block_height,
+                            confirmation_depth: confirmation.confirmation_depth,
+                        },
+                        detail: None,
+                    };
+                    submit_observation(state, runtime, observation).await?;
+                    submitted = submitted.saturating_add(1);
+                    continue;
+                }
+                ConfirmationPollDecision::NotConfirmed => {}
             }
             if !rebroadcast_is_eligible(accepted, &transaction_state) {
                 continue;
@@ -306,6 +302,49 @@ impl FederationTransactionBroadcaster {
                 }
             }
         });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmationPollDecision {
+    WaitOrDone,
+    SubmitConfirmed(cdk_bdk::FederatedTransactionConfirmation),
+    NotConfirmed,
+}
+
+fn confirmation_observation_action(
+    accepted: &FederationAcceptedTransaction,
+    broadcast: &cdk::federation::FederationTransactionBroadcastState,
+    observer: cdk::federation::MemberId,
+    confirmation: Option<cdk_bdk::FederatedTransactionConfirmation>,
+) -> ConfirmationPollDecision {
+    if accepted.state == FederationAcceptedTransactionState::Confirmed {
+        return ConfirmationPollDecision::WaitOrDone;
+    }
+    let Some(confirmation) = confirmation else {
+        return ConfirmationPollDecision::NotConfirmed;
+    };
+    let minimum_confirmations = broadcast.settlement_policy.minimum_confirmations;
+    if confirmation.confirmation_depth < minimum_confirmations {
+        return ConfirmationPollDecision::WaitOrDone;
+    }
+    let already_recorded_matching_confirmation = broadcast.observations.iter().any(|record| {
+        record.observation.observer == observer
+            && matches!(
+                record.observation.result,
+                FederationTransactionBroadcastResult::Confirmed {
+                    block_hash,
+                    block_height,
+                    confirmation_depth,
+                } if block_hash == confirmation.block_hash
+                    && block_height == confirmation.block_height
+                    && confirmation_depth >= minimum_confirmations
+            )
+    });
+    if already_recorded_matching_confirmation {
+        ConfirmationPollDecision::WaitOrDone
+    } else {
+        ConfirmationPollDecision::SubmitConfirmed(confirmation)
     }
 }
 

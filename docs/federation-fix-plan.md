@@ -69,8 +69,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [x] | [x] | [x] | `9a7d4482a` |
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [x] | [x] | [x] | `34fa679c8` |
 | **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | `cdda46494` |
-| **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [x] | [x] | [x] | committed below |
-| **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [ ] | [ ] | [ ] | — |
+| **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [x] | [x] | [x] | `89cd5c78e` |
+| **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [x] | [x] | [x] | committed below |
 | **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [ ] | [ ] | [ ] | — |
 | **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [ ] | [ ] | [ ] | — |
 | **P3-02** | Part 3 | High | Recovery checkpoint `federation_materialized_state_floor` divergence & post-state-transfer premature pruning | [ ] | [ ] | [ ] | — |
@@ -398,7 +398,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-09 (Review #15): Permanent On-Chain Melt/Settlement Deadlock When `minimum_confirmations > 1` (and 1-Block Reorg)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/broadcast.rs:171-181, 199-220`
   - `crates/cdk-bitcoin-wallet/src/federation.rs:596-614`

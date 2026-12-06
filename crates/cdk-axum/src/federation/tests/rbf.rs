@@ -133,7 +133,18 @@ impl Drop for RbfFederation {
 
 impl RbfFederation {
     async fn new() -> (Self, FederationTransactionProposal) {
+        Self::new_with_policy(1, 1).await
+    }
+
+    async fn new_with_policy(
+        minimum_confirmations: u32,
+        required_observers: u16,
+    ) -> (Self, FederationTransactionProposal) {
         let (mut config, first, second, third) = transport_config_three();
+        if required_observers > 1 {
+            config.payment_observation_policy =
+                FederationPaymentObservationPolicy::member_quorum(required_observers);
+        }
         let roots = super::frost_signing::frost_roots(config.federation_id.to_bytes(), 3, 2);
         let public = roots[0].public();
         let root = FederationFrostRootPublicConfig {
@@ -164,7 +175,7 @@ impl RbfFederation {
             &root,
             1,
             BitcoinNetwork::Regtest,
-            FederationOnchainConfirmationPolicy::new(1).expect("confirmations"),
+            FederationOnchainConfirmationPolicy::new(minimum_confirmations).expect("confirmations"),
             1,
         )
         .expect("application");
@@ -322,7 +333,7 @@ impl RbfFederation {
                             confirmation: Some(FederationDepositConfirmation {
                                 block_hash: genesis_block(BitcoinNetwork::Regtest).block_hash(),
                                 block_height: 0,
-                                confirmation_depth: 1,
+                                confirmation_depth: minimum_confirmations,
                             }),
                             observation_epoch: 0,
                             observer,
@@ -888,6 +899,219 @@ async fn assert_rbf_lifecycle(original_wins: bool) {
         0,
         "terminal loser must remain inactive"
     );
+}
+
+#[tokio::test]
+async fn broadcaster_confirms_transaction_when_minimum_confirmations_is_two() {
+    let (federation, original) = RbfFederation::new_with_policy(2, 2).await;
+    let original_id = original.proposal_id().expect("original id");
+    let runtime = federation.states[0]
+        .mint
+        .federation_config()
+        .expect("runtime");
+    federation.states[0]
+        .submit_federation_envelope(
+            runtime
+                .transaction_proposal_operation(original.clone())
+                .expect("proposal operation"),
+        )
+        .await
+        .expect("submit original")
+        .ensure_accepted()
+        .expect("accept original");
+    federation.replicate(0).await;
+    let signed = federation.sign(&original).await;
+    federation.broadcast(0, original_id).await;
+
+    let genesis = genesis_block(BitcoinNetwork::Regtest);
+    let mut block1 = Block {
+        header: genesis.header,
+        txdata: vec![signed.transaction().expect("signed tx bytes")],
+    };
+    block1.header.prev_blockhash = genesis.block_hash();
+    block1.header.time += 1;
+    block1.header.merkle_root = block1.compute_merkle_root().expect("block1 merkle root");
+    for wallet in &federation.wallets {
+        let mut storage = wallet.engine().wallet_with_db.lock().await;
+        storage
+            .wallet
+            .apply_block(&block1, 1)
+            .expect("apply block 1");
+        storage.persist().expect("persist block 1");
+    }
+
+    // At depth 1 (< minimum_confirmations == 2), broadcaster must not confirm or poison state.
+    federation.broadcast(0, original_id).await;
+    federation.broadcast(1, original_id).await;
+    assert_ne!(
+        federation.states[0]
+            .mint
+            .federation_transaction_state()
+            .await
+            .expect("tx state at depth 1")
+            .accepted_transaction(original_id)
+            .expect("accepted tx")
+            .state,
+        cdk::federation::FederationAcceptedTransactionState::Confirmed
+    );
+
+    // Mine block 2 on top of block 1 so confirmation depth reaches 2.
+    let mut block2 = Block {
+        header: block1.header,
+        txdata: Vec::new(),
+    };
+    block2.header.prev_blockhash = block1.block_hash();
+    block2.header.time += 1;
+    block2.header.merkle_root = block2
+        .compute_merkle_root()
+        .unwrap_or(block1.header.merkle_root);
+    for wallet in &federation.wallets {
+        let mut storage = wallet.engine().wallet_with_db.lock().await;
+        storage
+            .wallet
+            .apply_block(&block2, 2)
+            .expect("apply block 2");
+        storage.persist().expect("persist block 2");
+    }
+
+    federation.broadcast(0, original_id).await;
+    federation.broadcast(1, original_id).await;
+
+    for state in &federation.states {
+        let transactions = state
+            .mint
+            .federation_transaction_state()
+            .await
+            .expect("tx state at depth 2");
+        assert_eq!(
+            transactions
+                .accepted_transaction(original_id)
+                .expect("accepted tx")
+                .state,
+            cdk::federation::FederationAcceptedTransactionState::Confirmed,
+            "transaction must reach Confirmed once depth reaches minimum_confirmations=2"
+        );
+    }
+}
+
+#[tokio::test]
+async fn broadcaster_resubmits_confirmation_after_one_block_reorg_changes_block_hash() {
+    let (federation, original) = RbfFederation::new_with_policy(1, 2).await;
+    let original_id = original.proposal_id().expect("original id");
+    let runtime = federation.states[0]
+        .mint
+        .federation_config()
+        .expect("runtime");
+    federation.states[0]
+        .submit_federation_envelope(
+            runtime
+                .transaction_proposal_operation(original.clone())
+                .expect("proposal operation"),
+        )
+        .await
+        .expect("submit original")
+        .ensure_accepted()
+        .expect("accept original");
+    federation.replicate(0).await;
+    let signed = federation.sign(&original).await;
+    federation.broadcast(0, original_id).await;
+
+    let genesis = genesis_block(BitcoinNetwork::Regtest);
+    let tx_bytes = signed.transaction().expect("signed tx bytes");
+
+    // Member 0 initially observes tx in orphan block 1A (height 1) and submits Confirmed(1A).
+    let mut orphan_block = Block {
+        header: genesis.header,
+        txdata: vec![tx_bytes.clone()],
+    };
+    orphan_block.header.prev_blockhash = genesis.block_hash();
+    orphan_block.header.time += 1;
+    orphan_block.header.merkle_root = orphan_block.compute_merkle_root().expect("orphan merkle");
+    {
+        let mut storage = federation.wallets[0].engine().wallet_with_db.lock().await;
+        storage
+            .wallet
+            .apply_block(&orphan_block, 1)
+            .expect("apply orphan block 1A");
+        storage.persist().expect("persist orphan block 1A");
+    }
+    assert_eq!(federation.broadcast(0, original_id).await, 1);
+    assert_ne!(
+        federation.states[0]
+            .mint
+            .federation_transaction_state()
+            .await
+            .expect("tx state after single orphan observation")
+            .accepted_transaction(original_id)
+            .expect("accepted tx")
+            .state,
+        cdk::federation::FederationAcceptedTransactionState::Confirmed,
+        "single orphan observation must not settle without quorum"
+    );
+
+    // Reorg: canonical chain has block 1B (different time/hash) + block 2B on top.
+    let mut canonical_block1 = Block {
+        header: genesis.header,
+        txdata: vec![tx_bytes],
+    };
+    canonical_block1.header.prev_blockhash = genesis.block_hash();
+    canonical_block1.header.time += 2;
+    canonical_block1.header.merkle_root = canonical_block1
+        .compute_merkle_root()
+        .expect("canonical1 merkle");
+    assert_ne!(canonical_block1.block_hash(), orphan_block.block_hash());
+
+    let mut canonical_block2 = Block {
+        header: canonical_block1.header,
+        txdata: Vec::new(),
+    };
+    canonical_block2.header.prev_blockhash = canonical_block1.block_hash();
+    canonical_block2.header.time += 1;
+    for wallet in &federation.wallets {
+        let mut storage = wallet.engine().wallet_with_db.lock().await;
+        storage
+            .wallet
+            .apply_block(&canonical_block1, 1)
+            .expect("apply canonical block 1B");
+        storage
+            .wallet
+            .apply_block(&canonical_block2, 2)
+            .expect("apply canonical block 2B");
+        storage.persist().expect("persist canonical chain");
+    }
+
+    // Both member 0 (re-submitting for canonical block 1B) and member 1 confirm cleanly!
+    assert_eq!(
+        federation.broadcast(0, original_id).await,
+        1,
+        "member 0 must re-submit Confirmed for canonical block 1B after reorg"
+    );
+    assert_eq!(federation.broadcast(1, original_id).await, 1);
+
+    for state in &federation.states {
+        let transactions = state
+            .mint
+            .federation_transaction_state()
+            .await
+            .expect("tx state after reorg");
+        let accepted = transactions
+            .accepted_transaction(original_id)
+            .expect("accepted tx");
+        assert_eq!(
+            accepted.state,
+            cdk::federation::FederationAcceptedTransactionState::Confirmed,
+            "transaction must reach Confirmed on canonical block 1B after 1-block reorg"
+        );
+        assert_eq!(
+            accepted
+                .broadcast
+                .as_ref()
+                .and_then(|b| b.settlement.as_ref())
+                .map(|s| s.block_hash),
+            Some(canonical_block1.block_hash()),
+            "settlement must bind to canonical block 1B, not orphan block 1A"
+        );
+    }
 }
 
 #[tokio::test]
