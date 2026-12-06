@@ -1121,6 +1121,25 @@ where
     .await
 }
 
+fn observation_record_for_operation(
+    operation: &FederationBarkOperation,
+) -> Result<cdk_federation_bark::FederationBarkMemberObservation, Error> {
+    match operation {
+        FederationBarkOperation::MemberObservation(observation) => Ok(observation.clone()),
+        FederationBarkOperation::EvidenceCertificate(certificate) => {
+            let observer = certificate
+                .attestations
+                .first()
+                .ok_or_else(|| invalid_projection("Bark evidence certificate has no signer"))?
+                .signer;
+            Ok(certificate.observation_for(observer))
+        }
+        _ => Err(invalid_projection(
+            "Bark observation row does not hold a member observation or evidence certificate",
+        )),
+    }
+}
+
 async fn apply_observation<C>(
     connection: &C,
     entry: &FederationJournalEntry,
@@ -1228,16 +1247,9 @@ where
         FederationBarkOperation::ActionTransition(transition) => {
             apply_action_transition(connection, entry, operation, transition).await
         }
-        FederationBarkOperation::MemberObservation(observation) => {
-            apply_observation(connection, entry, operation, observation).await
-        }
-        FederationBarkOperation::EvidenceCertificate(certificate) => {
-            let observer = certificate
-                .attestations
-                .first()
-                .ok_or_else(|| invalid_projection("Bark evidence certificate has no signer"))?
-                .signer;
-            let observation = certificate.observation_for(observer);
+        FederationBarkOperation::MemberObservation(_)
+        | FederationBarkOperation::EvidenceCertificate(_) => {
+            let observation = observation_record_for_operation(operation)?;
             apply_observation(connection, entry, operation, &observation).await
         }
     }
@@ -1372,12 +1384,7 @@ where
         insert_transition(connection, transition).await?;
     }
     for observation in &snapshot.observations {
-        let FederationBarkOperation::MemberObservation(member_observation) = &observation.operation
-        else {
-            return Err(invalid_projection(
-                "Bark observation row does not hold a member observation",
-            ));
-        };
+        let member_observation = observation_record_for_operation(&observation.operation)?;
         query(
             r#"
             INSERT INTO federation_bark_observations

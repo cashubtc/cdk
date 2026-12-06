@@ -65,8 +65,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | `376831a2f` |
 | **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [x] | [x] | [x] | `c889b840c` |
 | **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [x] | [x] | [x] | `820cd539a` |
-| **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [x] | [x] | [x] | committed below |
-| **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [ ] | [ ] | [ ] | — |
+| **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [x] | [x] | [x] | `9f66887bd` |
+| **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [x] | [x] | [x] | committed below |
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [ ] | [ ] | [ ] | — |
 | **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [ ] | [ ] | [ ] | — |
 | **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [ ] | [ ] | [ ] | — |
@@ -331,7 +331,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-05 (Review #12a): State Transfer Permanently Bricked by Bark `EvidenceCertificate` Rows
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-sql-common/src/mint/federation/bark_projection.rs:1137-1169, 1234-1242, 1374-1406`
 - **Root Cause:** `apply_bark_operation` writes `FederationBarkOperation::EvidenceCertificate` records into `federation_bark_observations`, but `install_bark_projection_rows` unconditionally rejects any observation row whose `operation` is not `FederationBarkOperation::MemberObservation`.
