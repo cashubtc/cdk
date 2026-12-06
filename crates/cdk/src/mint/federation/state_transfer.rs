@@ -93,13 +93,13 @@ impl Mint {
     pub async fn federation_current_materialized_state_floor(&self) -> Result<u64, Error> {
         let db = self.localstore();
         match db
-            .get_federation_checkpoint(FederationCheckpointSelector::Latest(
+            .get_federation_checkpoint_quorum(FederationCheckpointSelector::Latest(
                 cdk_common::federation::FederationCheckpointKind::Scheduled,
             ))
             .await?
         {
-            Some(checkpoint) => Ok(db
-                .get_federation_materialized_state_floor(&checkpoint)
+            Some(quorum) => Ok(db
+                .get_federation_materialized_state_floor(&quorum.checkpoint)
                 .await?),
             None => Ok(0),
         }

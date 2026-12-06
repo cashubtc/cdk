@@ -1363,9 +1363,10 @@ where
 }
 
 /// Journal index below which `checkpoint`'s materialized-state digest leaves
-/// out terminal entities: the retention floor it sets as the latest
-/// scheduled checkpoint, before pins, or zero with no scheduled checkpoint
-/// below it.
+/// out terminal entities: the retention floor it sets over its anchored
+/// scheduled predecessor, before pins, or zero when no anchored predecessor
+/// is present locally (first scheduled checkpoint, pre-scheduled recovery
+/// checkpoint, or state-transfer base).
 async fn federation_materialized_state_floor<C>(
     connection: &C,
     checkpoint: &FederationCheckpoint,
@@ -1373,38 +1374,41 @@ async fn federation_materialized_state_floor<C>(
 where
     C: DatabaseExecutor,
 {
-    let checkpoint_id = checkpoint
-        .id()
-        .map_err(|e| Error::Internal(format!("Invalid federation checkpoint: {e}")))?;
-    let previous = query(
-        r#"
-        SELECT checkpoint_id, checkpoint_json
-        FROM federation_checkpoints
-        WHERE checkpoint_kind = :checkpoint_kind
-          AND checkpoint_id <> :checkpoint_id
-          AND finalized_next_item_index < :finalized_next_item_index
-          AND journal_next_index <= :journal_next_index
-        ORDER BY
-            scheduled_checkpoint_sequence DESC,
-            finalized_next_item_index DESC,
-            checkpoint_id DESC
-        LIMIT 1
-        "#,
-    )?
-    .bind(
-        "checkpoint_kind",
-        checkpoint_kind_to_str(FederationCheckpointKind::Scheduled),
-    )
-    .bind("checkpoint_id", checkpoint_id.to_string())
-    .bind(
-        "finalized_next_item_index",
-        checkpoint.finalized_next_item_index as i64,
-    )
-    .bind("journal_next_index", checkpoint.journal_next_index as i64)
-    .fetch_one(connection)
-    .await?
-    .map(sql_row_to_federation_checkpoint)
-    .transpose()?;
+    let Some(anchor_id) = checkpoint.scheduled_anchor_id else {
+        return Ok(0);
+    };
+    let sql = match checkpoint.kind {
+        FederationCheckpointKind::Recovery => {
+            r#"
+            SELECT c.checkpoint_id, c.checkpoint_json
+            FROM federation_checkpoints AS c
+            INNER JOIN federation_checkpoint_quorums AS q
+                ON q.checkpoint_id = c.checkpoint_id
+            WHERE c.checkpoint_id = :checkpoint_id
+              AND c.checkpoint_kind = :checkpoint_kind
+            LIMIT 1
+            "#
+        }
+        FederationCheckpointKind::Scheduled => {
+            r#"
+            SELECT checkpoint_id, checkpoint_json
+            FROM federation_checkpoints
+            WHERE checkpoint_id = :checkpoint_id
+              AND checkpoint_kind = :checkpoint_kind
+            LIMIT 1
+            "#
+        }
+    };
+    let previous = query(sql)?
+        .bind("checkpoint_id", anchor_id.to_string())
+        .bind(
+            "checkpoint_kind",
+            checkpoint_kind_to_str(FederationCheckpointKind::Scheduled),
+        )
+        .fetch_one(connection)
+        .await?
+        .map(sql_row_to_federation_checkpoint)
+        .transpose()?;
     match previous {
         Some(previous) => Ok(federation_unpinned_retention_floor(
             connection, checkpoint, &previous,

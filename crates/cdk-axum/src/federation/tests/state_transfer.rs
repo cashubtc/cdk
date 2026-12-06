@@ -250,7 +250,12 @@ async fn wiped_member_installs_checkpoint_state_then_catches_up_and_restores() {
     // digest.
     let mut tampered_window = window.clone();
     tampered_window.entries[5].application =
-        cdk::federation::FederationApplicationState::ConsensusRejected {};
+        cdk::federation::FederationApplicationState::Rejected {
+            response: cdk::error::ErrorResponse::new(
+                cdk::error::ErrorCode::TokenAlreadySpent,
+                "tampered".to_string(),
+            ),
+        };
     let refused = third
         .mint
         .install_federation_state_transfer(&scheduled_quorum, &rows, tampered_window)
