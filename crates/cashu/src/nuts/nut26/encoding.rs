@@ -419,6 +419,7 @@ impl PaymentRequest {
         let mut pubkey: Option<Vec<u8>> = None;
         let mut tags: Vec<(String, Vec<String>)> = Vec::new();
         let mut http_target: Option<String> = None;
+        let mut seen_target = false;
 
         while let Some((tag, value)) = reader.read_tlv()? {
             match tag {
@@ -434,6 +435,10 @@ impl PaymentRequest {
                 }
                 0x02 => {
                     // target: bytes (interpretation depends on kind)
+                    if seen_target {
+                        return Err(Error::InvalidStructure);
+                    }
+                    seen_target = true;
                     match kind {
                         Some(0x00) => {
                             // nostr: 32-byte x-only pubkey
@@ -2794,6 +2799,25 @@ mod tests {
             PaymentRequest::from_bech32_string(&encoded),
             Err(Error::InvalidStructure)
         ));
+    }
+
+    #[test]
+    fn test_decode_rejects_duplicate_transport_target() {
+        let pk = [1; 32];
+        let url = b"https://example.com/payment";
+        for (kind, target) in [(0, pk.as_slice()), (1, url.as_slice())] {
+            let mut transport = TlvWriter::new();
+            transport.write_tlv(0x01, &[kind]).unwrap();
+            transport.write_tlv(0x02, target).unwrap();
+            transport.write_tlv(0x02, target).unwrap();
+
+            let mut request = TlvWriter::new();
+            request.write_tlv(0x07, &transport.into_bytes()).unwrap();
+            assert!(matches!(
+                PaymentRequest::from_bech32_bytes(&request.into_bytes()),
+                Err(Error::InvalidStructure)
+            ));
+        }
     }
 
     #[test]
