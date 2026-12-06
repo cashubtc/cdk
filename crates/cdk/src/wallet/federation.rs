@@ -172,8 +172,7 @@ impl<'a> RequestShareVerification<'a> {
                 Err(err) => invalid_members.push(format!("member {} ignored: {}", member_id, err)),
             }
         }
-        let share_sets =
-            group_by_view(valid_shares, |(_, verified)| Ok(verified.metadata.clone()))?;
+        let share_sets = group_by_view(valid_shares, |(_, verified)| Ok(verified.metadata.clone()));
 
         let max_valid_group = share_sets
             .iter()
@@ -1271,6 +1270,14 @@ impl FederatedMintConnector {
             )
             .await;
 
+        if !aggregate.as_ref().is_some_and(Result::is_ok) && results.responses.len() >= threshold {
+            aggregate = Some(self.aggregate_restore_response_with_verifier(
+                requested_outputs,
+                &results.responses,
+                &mut verifier,
+            ));
+        }
+
         if let Some(response) = aggregate {
             return response;
         }
@@ -1285,13 +1292,17 @@ impl FederatedMintConnector {
 
     async fn collect_melt_quote_status_responses<F, Fut>(
         &self,
+        quote_id: &str,
         mut call_member: F,
-    ) -> Result<Vec<(MemberId, MeltQuoteResponse<String>)>, Error>
+    ) -> Result<MeltQuoteResponse<String>, Error>
     where
         F: FnMut(Arc<dyn MintConnector + Send + Sync>) -> Fut,
         Fut: Future<Output = Result<MeltQuoteResponse<String>, Error>>,
     {
         let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
+        let retained_outputs = self.melt_change_outputs.read().await.get(quote_id).cloned();
+        let mut aggregate = None;
+        let mut verifier = RequestShareVerification::new(self, ShareAmountValidation::Change);
         let results = self
             .collect_member_results(
                 |_member_id, connector| call_member(connector),
@@ -1299,13 +1310,38 @@ impl FederatedMintConnector {
                 self.config.member_request_max_retries,
                 "melt quote status",
                 |responses, _failures| {
-                    has_threshold_matching_melt_quote_status(responses, threshold)
+                    if responses.len() >= threshold {
+                        aggregate = Some(self.aggregate_melt_quote_status_response_with_verifier(
+                            retained_outputs.as_deref(),
+                            responses,
+                            &mut verifier,
+                        ));
+                    }
+                    aggregate.as_ref().is_some_and(Result::is_ok)
                 },
             )
             .await;
 
-        if results.responses.len() >= threshold {
-            return Ok(results.responses);
+        if !aggregate.as_ref().is_some_and(Result::is_ok) && results.responses.len() >= threshold {
+            aggregate = Some(self.aggregate_melt_quote_status_response_with_verifier(
+                retained_outputs.as_deref(),
+                &results.responses,
+                &mut verifier,
+            ));
+        }
+
+        if let Some(outcome) = aggregate {
+            let (response, evict_change, omitted_unverified_change) = outcome?;
+            if omitted_unverified_change {
+                tracing::warn!(
+                    quote_id,
+                    "omitting unverified federation melt status change; recover it from persisted outputs"
+                );
+            }
+            if evict_change {
+                self.melt_change_outputs.write().await.remove(quote_id);
+            }
+            return Ok(response);
         }
 
         Err(Error::InvalidMintResponse(format!(
@@ -1351,25 +1387,42 @@ impl FederatedMintConnector {
 
     async fn collect_batch_mint_quote_status_responses<F, Fut>(
         &self,
+        expected_count: usize,
         mut call_member: F,
-    ) -> Result<Vec<(MemberId, Vec<MintQuoteResponse<String>>)>, Error>
+    ) -> Result<Vec<MintQuoteResponse<String>>, Error>
     where
         F: FnMut(Arc<dyn MintConnector + Send + Sync>) -> Fut,
         Fut: Future<Output = Result<Vec<MintQuoteResponse<String>>, Error>>,
     {
         let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
+        let mut aggregate = None;
         let results = self
             .collect_member_results(
                 |_member_id, connector| call_member(connector),
                 Some(self.config.quote_status_member_timeout),
                 self.config.member_request_max_retries,
                 "batch mint quote status",
-                |responses, _failures| responses.len() >= threshold,
+                |responses, _failures| {
+                    if responses.len() >= threshold {
+                        aggregate =
+                            Some(self.aggregate_batch_mint_quote_status_response(
+                                expected_count,
+                                responses,
+                            ));
+                    }
+                    aggregate.as_ref().is_some_and(Result::is_ok)
+                },
             )
             .await;
 
-        if results.responses.len() >= threshold {
-            return Ok(results.responses);
+        if !aggregate.as_ref().is_some_and(Result::is_ok) && results.responses.len() >= threshold {
+            aggregate = Some(
+                self.aggregate_batch_mint_quote_status_response(expected_count, &results.responses),
+            );
+        }
+
+        if let Some(response) = aggregate {
+            return response;
         }
 
         Err(Error::InvalidMintResponse(format!(
@@ -1583,15 +1636,12 @@ impl FederatedMintConnector {
                 "federation melt quote creation response omitted its quote id".to_string(),
             )
         })?;
-        let member_responses = self
-            .collect_melt_quote_status_responses(|connector| {
+        let visible_response = self
+            .collect_melt_quote_status_responses(quote_id, |connector| {
                 let method = method.clone();
                 let quote_id = quote_id.clone();
                 async move { connector.get_melt_quote_status(method, &quote_id).await }
             })
-            .await?;
-        let visible_response = self
-            .aggregate_melt_quote_status_response(quote_id, &member_responses)
             .await?;
         if visible_response.method() != response.method() || visible_response.quote() != quote_id {
             return Err(Error::InvalidMintResponse(
@@ -1600,15 +1650,6 @@ impl FederatedMintConnector {
         }
 
         Ok(())
-    }
-
-    fn aggregate_member_responses(
-        &self,
-        outputs: &[BlindedMessage],
-        member_responses: &[(MemberId, MintResponse)],
-        amount_validation: ShareAmountValidation,
-    ) -> Result<MintResponse, Error> {
-        RequestShareVerification::new(self, amount_validation).aggregate(outputs, member_responses)
     }
 
     fn valid_member_share_set(
@@ -1794,7 +1835,7 @@ impl FederatedMintConnector {
         let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
         let groups = group_by_view(member_responses, |(member_id, response)| {
             mint_quote_status_consensus_view(*member_id, response)
-        })?;
+        });
 
         first_quorum(groups, threshold)
             .and_then(|(_, members)| members.first().map(|(_, response)| response.clone()))
@@ -1825,7 +1866,7 @@ impl FederatedMintConnector {
                 .iter()
                 .map(|response| mint_quote_status_consensus_view(*member_id, response))
                 .collect::<Result<Vec<_>, _>>()
-        })?;
+        });
 
         first_quorum(groups, threshold)
             .and_then(|(_, members)| members.first().map(|(_, response)| response.clone()))
@@ -1837,11 +1878,12 @@ impl FederatedMintConnector {
             })
     }
 
-    async fn aggregate_melt_quote_status_response(
+    fn aggregate_melt_quote_status_response_with_verifier(
         &self,
-        quote_id: &str,
+        retained_outputs: Option<&[BlindedMessage]>,
         member_responses: &[(MemberId, MeltQuoteResponse<String>)],
-    ) -> Result<MeltQuoteResponse<String>, Error> {
+        verifier: &mut RequestShareVerification<'_>,
+    ) -> Result<(MeltQuoteResponse<String>, bool, bool), Error> {
         let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
         let matching_responses = matching_melt_quote_status_group(member_responses, threshold)
             .ok_or_else(|| {
@@ -1876,10 +1918,7 @@ impl FederatedMintConnector {
                     )));
                 }
             }
-            if is_terminal_state {
-                self.melt_change_outputs.write().await.remove(quote_id);
-            }
-            return Ok(first_response.clone());
+            return Ok((first_response.clone(), is_terminal_state, false));
         };
 
         if first_change.is_empty() {
@@ -1894,17 +1933,13 @@ impl FederatedMintConnector {
                     }
                 }
             }
-            if is_terminal_state {
-                self.melt_change_outputs.write().await.remove(quote_id);
-            }
-            return Ok(first_response.clone());
+            return Ok((first_response.clone(), is_terminal_state, false));
         }
 
         // When the original blinded change outputs are retained from the melt
         // request, verify every member share against them and ignore invalid
         // members until a valid threshold remains. One malformed or invalid
         // share must not poison an honest threshold.
-        let retained_outputs = self.melt_change_outputs.read().await.get(quote_id).cloned();
         if let Some(outputs) = retained_outputs {
             let change_responses = matching_responses
                 .iter()
@@ -1920,15 +1955,10 @@ impl FederatedMintConnector {
                         "member did not return melt status change signatures".to_string(),
                     )
                 })?;
-            let aggregate_change = self.aggregate_member_responses(
-                &outputs,
-                &change_responses,
-                ShareAmountValidation::Change,
-            )?;
+            let aggregate_change = verifier.aggregate(outputs, &change_responses)?;
             let mut response = first_response.clone();
             set_melt_response_change(&mut response, Some(aggregate_change.signatures));
-            self.melt_change_outputs.write().await.remove(quote_id);
-            return Ok(response);
+            return Ok((response, true, false));
         }
 
         // A rebuilt connector does not possess the original blinded outputs,
@@ -1936,14 +1966,10 @@ impl FederatedMintConnector {
         // status but omit unverified change. Wallet saga recovery persists the
         // exact blinded messages before submission and restores them through
         // the output-bound restore path.
-        tracing::warn!(
-            quote_id,
-            "omitting unverified federation melt status change; recover it from persisted outputs"
-        );
         let mut response = first_response.clone();
         set_melt_response_change(&mut response, None);
 
-        Ok(response)
+        Ok((response, false, true))
     }
 
     fn aggregate_restore_response_with_verifier(
@@ -1992,7 +2018,7 @@ impl FederatedMintConnector {
         let groups = group_by_view(member_responses, |(member_id, response)| {
             validate_check_state_response(request, response, *member_id)?;
             Ok(response.states.clone())
-        })?;
+        });
 
         first_quorum(groups, threshold)
             .and_then(|(_, members)| members.first().map(|(_, response)| response.clone()))
@@ -2008,7 +2034,9 @@ impl FederatedMintConnector {
 /// Groups `items` by the view `view_of` computes, keeping first-seen order.
 ///
 /// Member responses are grouped by the part that must agree for a quorum.
-fn group_by_view<T, V, I, F>(items: I, mut view_of: F) -> Result<Vec<(V, Vec<T>)>, Error>
+/// Responses whose `view_of` returns an error are logged and skipped so up to
+/// `n - threshold` malformed member responses cannot poison an honest quorum.
+fn group_by_view<T, V, I, F>(items: I, mut view_of: F) -> Vec<(V, Vec<T>)>
 where
     I: IntoIterator<Item = T>,
     V: PartialEq,
@@ -2016,13 +2044,19 @@ where
 {
     let mut groups: Vec<(V, Vec<T>)> = Vec::new();
     for item in items {
-        let view = view_of(&item)?;
+        let view = match view_of(&item) {
+            Ok(view) => view,
+            Err(err) => {
+                tracing::warn!("ignoring invalid federation member response: {}", err);
+                continue;
+            }
+        };
         match groups.iter().position(|(candidate, _)| *candidate == view) {
             Some(index) => groups[index].1.push(item),
             None => groups.push((view, vec![item])),
         }
     }
-    Ok(groups)
+    groups
 }
 
 /// The first group, in first-seen order, with at least `threshold` members.
@@ -2244,19 +2278,16 @@ impl MintConnector for FederatedMintConnector {
         request: BatchCheckMintQuoteRequest<String>,
     ) -> Result<Vec<MintQuoteResponse<String>>, Error> {
         let expected_count = request.quotes.len();
-        let member_responses = self
-            .collect_batch_mint_quote_status_responses(|connector| {
-                let method = method.clone();
-                let request = request.clone();
-                async move {
-                    connector
-                        .post_batch_check_mint_quote_status(&method, request)
-                        .await
-                }
-            })
-            .await?;
-
-        self.aggregate_batch_mint_quote_status_response(expected_count, &member_responses)
+        self.collect_batch_mint_quote_status_responses(expected_count, |connector| {
+            let method = method.clone();
+            let request = request.clone();
+            async move {
+                connector
+                    .post_batch_check_mint_quote_status(&method, request)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn post_batch_mint(
@@ -2315,16 +2346,12 @@ impl MintConnector for FederatedMintConnector {
         method: PaymentMethod,
         quote_id: &str,
     ) -> Result<MeltQuoteResponse<String>, Error> {
-        let member_responses = self
-            .collect_melt_quote_status_responses(|connector| {
-                let method = method.clone();
-                let quote_id = quote_id.to_string();
-                async move { connector.get_melt_quote_status(method, &quote_id).await }
-            })
-            .await?;
-
-        self.aggregate_melt_quote_status_response(quote_id, &member_responses)
-            .await
+        self.collect_melt_quote_status_responses(quote_id, |connector| {
+            let method = method.clone();
+            let quote_id = quote_id.to_string();
+            async move { connector.get_melt_quote_status(method, &quote_id).await }
+        })
+        .await
     }
 
     async fn post_melt(
@@ -2605,23 +2632,16 @@ fn melt_quote_status_view(response: &MeltQuoteResponse<String>) -> MeltQuoteStat
     }
 }
 
-fn has_threshold_matching_melt_quote_status(
-    responses: &[(MemberId, MeltQuoteResponse<String>)],
-    threshold: usize,
-) -> bool {
-    matching_melt_quote_status_group(responses, threshold).is_some()
-}
-
 fn has_threshold_matching_mint_quote_status(
     responses: &[(MemberId, MintQuoteResponse<String>)],
     threshold: usize,
 ) -> bool {
     // Compare the same view the aggregator compares, so members that only
     // differ in `updated_at` count toward one quorum.
-    group_by_view(responses, |(member_id, response)| {
+    let groups = group_by_view(responses, |(member_id, response)| {
         mint_quote_status_consensus_view(*member_id, response)
-    })
-    .is_ok_and(|groups| first_quorum(groups, threshold).is_some())
+    });
+    first_quorum(groups, threshold).is_some()
 }
 
 fn matching_melt_quote_status_group(
@@ -2633,8 +2653,7 @@ fn matching_melt_quote_status_group(
             .iter()
             .map(|(member_id, response)| (*member_id, response)),
         |(_, response)| Ok(melt_quote_status_view(response)),
-    )
-    .ok()?;
+    );
 
     groups
         .into_iter()
@@ -2674,7 +2693,7 @@ fn matching_restore_response_group<'a>(
             validate_restore_response(requested_outputs, response, *member_id)?;
             Ok(response.outputs.clone())
         },
-    )?;
+    );
 
     first_quorum(groups, threshold)
         .map(|(_, members)| members)

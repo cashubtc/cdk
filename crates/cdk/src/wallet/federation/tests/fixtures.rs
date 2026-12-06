@@ -178,14 +178,32 @@ pub(super) fn threshold_four_bundle() -> TrustedDealerConfigBundle {
                     true,
                     0,
                     None,
-                    BTreeMap::from([(
-                        Amount::from(1),
-                        vec![
-                            BlsSecretKey::from_reduced_bytes(&[2; 32]),
-                            BlsSecretKey::from_reduced_bytes(&[3; 32]),
-                            BlsSecretKey::from_reduced_bytes(&[4; 32]),
-                        ],
-                    )]),
+                    BTreeMap::from([
+                        (
+                            Amount::from(1),
+                            vec![
+                                BlsSecretKey::from_reduced_bytes(&[2; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[3; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[4; 32]),
+                            ],
+                        ),
+                        (
+                            Amount::from(2),
+                            vec![
+                                BlsSecretKey::from_reduced_bytes(&[4; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[5; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[6; 32]),
+                            ],
+                        ),
+                        (
+                            Amount::from(4),
+                            vec![
+                                BlsSecretKey::from_reduced_bytes(&[6; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[7; 32]),
+                                BlsSecretKey::from_reduced_bytes(&[8; 32]),
+                            ],
+                        ),
+                    ]),
                 )],
             )
             .expect("trusted dealer 3-of-4 bundle")
@@ -1334,5 +1352,155 @@ pub(super) fn assert_aggregate_response_valid(
             .expect("amount key");
         verify_bls_blind_signature(aggregate_key, signature.c, output.blinded_secret)
             .expect("aggregate signature verifies");
+    }
+}
+
+pub(super) struct DelayedMemberConnector {
+    inner: Arc<dyn MintConnector + Send + Sync>,
+    delay: Duration,
+}
+
+impl fmt::Debug for DelayedMemberConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DelayedMemberConnector")
+            .field("delay", &self.delay)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DelayedMemberConnector {
+    pub(super) fn new(inner: Arc<dyn MintConnector + Send + Sync>, delay: Duration) -> Self {
+        Self { inner, delay }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl MintConnector for DelayedMemberConnector {
+    #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
+    async fn resolve_dns_txt(&self, domain: &str) -> Result<Vec<String>, crate::Error> {
+        self.inner.resolve_dns_txt(domain).await
+    }
+
+    async fn fetch_lnurl_pay_request(
+        &self,
+        url: &str,
+    ) -> Result<crate::lightning_address::LnurlPayResponse, crate::Error> {
+        self.inner.fetch_lnurl_pay_request(url).await
+    }
+
+    async fn fetch_lnurl_invoice(
+        &self,
+        url: &str,
+    ) -> Result<crate::lightning_address::LnurlPayInvoiceResponse, crate::Error> {
+        self.inner.fetch_lnurl_invoice(url).await
+    }
+
+    async fn get_mint_keys(&self) -> Result<Vec<KeySet>, crate::Error> {
+        self.inner.get_mint_keys().await
+    }
+
+    async fn get_mint_keyset(&self, keyset_id: Id) -> Result<KeySet, crate::Error> {
+        self.inner.get_mint_keyset(keyset_id).await
+    }
+
+    async fn get_mint_keysets(&self) -> Result<KeysetResponse, crate::Error> {
+        self.inner.get_mint_keysets().await
+    }
+
+    async fn post_mint_quote(
+        &self,
+        request: MintQuoteRequest,
+    ) -> Result<MintQuoteResponse<String>, crate::Error> {
+        self.inner.post_mint_quote(request).await
+    }
+
+    async fn post_mint(
+        &self,
+        method: &PaymentMethod,
+        request: MintRequest<String>,
+    ) -> Result<MintResponse, crate::Error> {
+        self.inner.post_mint(method, request).await
+    }
+
+    async fn post_batch_check_mint_quote_status(
+        &self,
+        method: &PaymentMethod,
+        request: BatchCheckMintQuoteRequest<String>,
+    ) -> Result<Vec<MintQuoteResponse<String>>, crate::Error> {
+        tokio::time::sleep(self.delay).await;
+        self.inner
+            .post_batch_check_mint_quote_status(method, request)
+            .await
+    }
+
+    async fn post_batch_mint(
+        &self,
+        method: &PaymentMethod,
+        request: BatchMintRequest<String>,
+    ) -> Result<MintResponse, crate::Error> {
+        self.inner.post_batch_mint(method, request).await
+    }
+
+    async fn post_melt_quote(
+        &self,
+        request: MeltQuoteRequest,
+    ) -> Result<MeltQuoteCreateResponse<String>, crate::Error> {
+        self.inner.post_melt_quote(request).await
+    }
+
+    async fn get_mint_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<MintQuoteResponse<String>, crate::Error> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.get_mint_quote_status(method, quote_id).await
+    }
+
+    async fn get_melt_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<MeltQuoteResponse<String>, crate::Error> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.get_melt_quote_status(method, quote_id).await
+    }
+
+    async fn post_melt(
+        &self,
+        method: &PaymentMethod,
+        request: MeltRequest<String>,
+    ) -> Result<MeltQuoteResponse<String>, crate::Error> {
+        self.inner.post_melt(method, request).await
+    }
+
+    async fn post_swap(&self, request: SwapRequest) -> Result<SwapResponse, crate::Error> {
+        self.inner.post_swap(request).await
+    }
+
+    async fn get_mint_info(&self) -> Result<MintInfo, crate::Error> {
+        self.inner.get_mint_info().await
+    }
+
+    async fn post_check_state(
+        &self,
+        request: CheckStateRequest,
+    ) -> Result<CheckStateResponse, crate::Error> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.post_check_state(request).await
+    }
+
+    async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, crate::Error> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.post_restore(request).await
+    }
+
+    async fn get_auth_wallet(&self) -> Option<crate::wallet::AuthWallet> {
+        self.inner.get_auth_wallet().await
+    }
+
+    async fn set_auth_wallet(&self, wallet: Option<crate::wallet::AuthWallet>) {
+        self.inner.set_auth_wallet(wallet).await
     }
 }

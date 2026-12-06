@@ -71,8 +71,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | `cdda46494` |
 | **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [x] | [x] | [x] | `89cd5c78e` |
 | **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [x] | [x] | [x] | `a3e4db12f` |
-| **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [x] | [x] | [x] | committed below |
-| **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [ ] | [ ] | [ ] | — |
+| **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [x] | [x] | [x] | `564a5f58f` |
+| **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [x] | [x] | [x] | committed below |
 | **P3-02** | Part 3 | High | Recovery checkpoint `federation_materialized_state_floor` divergence & post-state-transfer premature pruning | [ ] | [ ] | [ ] | — |
 | **P3-03** | Part 3 | High | AlephBFT local loopback conflates inbound `Full` backpressure with closed receiver, halting consensus | [ ] | [ ] | [ ] | — |
 | **P3-04** | Part 3 | High | RBF replacement mis-zips `fee_contributions` against BDK-shuffled `recipient_outputs` | [ ] | [ ] | [ ] | — |
@@ -445,7 +445,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ## Part 3 — High: BFT Safety/Liveness Regressions, Fee Corruption & Transport/Recovery Bugs
 
 ### P3-01 (Review #17): Single Byzantine Member Breaks Wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, and `get_melt_quote_status`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/wallet/federation.rs:1239-1270, 1305-1334, 1762-1791, 1928-1968, 2588-2611`
 - **Root Cause:** `group_by_view` aborts on the first invalid member response via `?` instead of filtering invalid responses out; `collect_melt_quote_status_responses` stops before verifying BLS change shares; `collect_batch_mint_quote_status_responses` stops at `responses.len() >= threshold` without checking view agreement.

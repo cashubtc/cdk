@@ -60,19 +60,21 @@ async fn federated_mint_connector_aggregates_fake_wallet_member_shares() {
         .expect("mint response");
     assert_aggregate_response_valid(&bundle, &outputs, &mint_response);
 
+    let batch_outputs =
+        blinded_outputs_for_keyset(&active_keyset(&bundle), b"fake-wallet-batch-mint");
     let batch_response = connector
         .post_batch_mint(
             &PaymentMethod::Known(KnownMethod::Bolt11),
             BatchMintRequest {
                 quotes: vec![fake_quote_id],
                 quote_amounts: None,
-                outputs: outputs.clone(),
+                outputs: batch_outputs.clone(),
                 signatures: None,
             },
         )
         .await
         .expect("batch mint response");
-    assert_aggregate_response_valid(&bundle, &outputs, &batch_response);
+    assert_aggregate_response_valid(&bundle, &batch_outputs, &batch_response);
 
     let swap_outputs = blinded_outputs_for_keyset(&active_keyset(&bundle), b"fake-wallet-swap");
     let swap_response = connector
