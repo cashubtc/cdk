@@ -1770,3 +1770,82 @@ async fn virtual_musig_batch_preserves_order_and_aborts_on_partial_failure() {
         2
     );
 }
+
+#[test]
+fn concurrent_receive_locator_collision_rebinds_unaccepted_secret_for_retry() {
+    let config = federated_config();
+    let private = private_member(&config, 2);
+    let directory = tempfile::tempdir().expect("temp dir");
+    let key = std::sync::Arc::new(
+        FederatedBarkReceiveSecretEncryptionKey::new([77; 32]).expect("encryption key"),
+    );
+    let store = FederatedBarkReceiveSecretStore::open(directory.path().join("rebind.redb"), key)
+        .expect("open secret store");
+
+    let preimage = [88u8; 32];
+    let mut binding_k = receive_binding(&config, 2, &preimage);
+    binding_k.destination = FederationBarkVtxoLocator::vtxo_custody(5);
+    let mailbox_k = public_key(5).serialize();
+    binding_k.mailbox_id = mailbox_k;
+    binding_k.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k).expect("mailbox scope k");
+
+    let req_k =
+        FederationBarkPrepareReceiveSecretRequest::new(binding_k.clone(), member(2), preimage);
+    let ack_k = store
+        .prepare_receive_secret(&req_k, member(1), &config, &private, 1_000)
+        .expect("initial prepare at locator 5");
+    ack_k.verify(&config, &binding_k).expect("verify ack k");
+
+    // Suppose Q1 won consensus on Locator(5), so Q2's ReceiveIntent was never
+    // accepted. On NUT-19 retry, Q2 allocates Locator(6) with the same preimage.
+    let mut binding_k_plus_1 = binding_k.clone();
+    binding_k_plus_1.destination = FederationBarkVtxoLocator::vtxo_custody(6);
+    let mailbox_k_plus_1 = public_key(6).serialize();
+    binding_k_plus_1.mailbox_id = mailbox_k_plus_1;
+    binding_k_plus_1.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k_plus_1)
+            .expect("mailbox scope k+1");
+    let req_k_plus_1 = FederationBarkPrepareReceiveSecretRequest::new(
+        binding_k_plus_1.clone(),
+        member(2),
+        preimage,
+    );
+
+    let ack_k_plus_1 = store
+        .prepare_receive_secret(&req_k_plus_1, member(1), &config, &private, 1_005)
+        .expect("unaccepted collided receive secret must re-bind cleanly to locator 6");
+    ack_k_plus_1
+        .verify(&config, &binding_k_plus_1)
+        .expect("verify ack k+1");
+
+    // Replaying the older locator (5) must now fail closed.
+    assert!(matches!(
+        store.prepare_receive_secret(&req_k, member(1), &config, &private, 1_010),
+        Err(Error::ReceiveSecretConflict)
+    ));
+
+    // Once accepted in consensus, re-binding even to a higher locator (7) must fail closed.
+    store
+        .mark_intent_accepted(
+            binding_k_plus_1.action_id,
+            FederatedBarkReceiveSecretAcceptedRef {
+                operation_id: FederationOperationId::from_bytes([66; 32]),
+                operation_index: 12,
+            },
+        )
+        .expect("mark accepted");
+    let mut binding_k_plus_2 = binding_k_plus_1.clone();
+    binding_k_plus_2.destination = FederationBarkVtxoLocator::vtxo_custody(7);
+    let mailbox_k_plus_2 = public_key(7).serialize();
+    binding_k_plus_2.mailbox_id = mailbox_k_plus_2;
+    binding_k_plus_2.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k_plus_2)
+            .expect("mailbox scope k+2");
+    let req_k_plus_2 =
+        FederationBarkPrepareReceiveSecretRequest::new(binding_k_plus_2, member(2), preimage);
+    assert!(matches!(
+        store.prepare_receive_secret(&req_k_plus_2, member(1), &config, &private, 1_020),
+        Err(Error::ReceiveSecretConflict)
+    ));
+}

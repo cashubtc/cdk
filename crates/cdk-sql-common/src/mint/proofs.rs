@@ -418,6 +418,17 @@ where
         let state = first_state.unwrap_or(State::Unspent);
         Ok(ProofsWithState::new(proofs, state).into())
     }
+
+    async fn get_proofs_states(
+        &mut self,
+        ys: &[PublicKey],
+    ) -> Result<Vec<Option<State>>, Self::Err> {
+        if ys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current_states = get_current_states(&self.inner, ys, false).await?;
+        Ok(ys.iter().map(|y| current_states.get(y).copied()).collect())
+    }
 }
 
 #[async_trait]

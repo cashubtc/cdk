@@ -437,3 +437,262 @@ async fn federated_mint_connector_aggregates_restore_signature_shares() {
         },
     );
 }
+
+#[tokio::test]
+async fn federated_melt_change_outputs_evicts_stale_entries_after_cap() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let change_outputs = blinded_change_outputs(&bundle);
+    let mut mocks = Vec::new();
+    let mut connectors = BTreeMap::new();
+    for id in [member_id(1), member_id(2), member_id(3)] {
+        let connector = Arc::new(MockMintConnector::new());
+        set_member_advertisement_with_keyset(&connector, &bundle, id, advertised.clone());
+        let status = match melt_response(&bundle, id, &change_outputs) {
+            MeltQuoteResponse::Bolt11(response) => response,
+            _ => panic!("expected bolt11 melt response"),
+        };
+        connector.set_melt_quote_status_response(Ok(status));
+        mocks.push((id, Arc::clone(&connector)));
+        connectors.insert(id, connector as Arc<dyn MintConnector + Send + Sync>);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+
+    // Perform 1,024 melts with change outputs (reaching the retention cap).
+    let cap = crate::wallet::federation::FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES;
+    for i in 0..cap {
+        for (_, mock) in &mocks {
+            mock.set_post_melt_response(Ok(melt_response_without_change()));
+        }
+        connector
+            .post_melt(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MeltRequest::new(
+                    format!("melt-quote-{i}"),
+                    Vec::new(),
+                    Some(change_outputs.clone()),
+                ),
+            )
+            .await
+            .expect("melt response");
+    }
+
+    // The 1,025th melt must NOT be silently dropped from melt_change_outputs.
+    let newest_quote = format!("melt-quote-{cap}");
+    for (_, mock) in &mocks {
+        mock.set_post_melt_response(Ok(melt_response_without_change()));
+    }
+    connector
+        .post_melt(
+            &PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltRequest::new(
+                newest_quote.clone(),
+                Vec::new(),
+                Some(change_outputs.clone()),
+            ),
+        )
+        .await
+        .expect("1025th melt response");
+
+    let status = connector
+        .get_melt_quote_status(PaymentMethod::Known(KnownMethod::Bolt11), &newest_quote)
+        .await
+        .expect("status for 1025th melt");
+    assert!(
+        status.change().is_some(),
+        "newest melt quote must retain change outputs for verified status aggregation after >1024 melts"
+    );
+    assert_aggregate_response_valid(
+        &bundle,
+        &signed_change_outputs(&change_outputs),
+        &MintResponse {
+            signatures: status.change().cloned().expect("change signatures"),
+        },
+    );
+}
+
+#[tokio::test]
+async fn federated_batch_mint_quote_status_ignores_fast_malformed_member() {
+    let bundle = threshold_four_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let expected = vec![
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-quote-1",
+            MintQuoteState::Paid,
+        )),
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-quote-2",
+            MintQuoteState::Unpaid,
+        )),
+    ];
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2), member_id(3), member_id(4)] {
+        let mock = MockMintConnector::new();
+        mock.set_active_keyset(advertised.clone());
+        if id == member_id(1) {
+            // Fast Byzantine member returns wrong-length batch response.
+            mock.set_batch_mint_quote_status_response(Ok(expected[0..1].to_vec()));
+        } else {
+            mock.set_batch_mint_quote_status_response(Ok(expected.clone()));
+        }
+        let member_connector: Arc<dyn MintConnector + Send + Sync> = if id == member_id(4) {
+            Arc::new(DelayedMemberConnector::new(
+                Arc::new(mock),
+                Duration::from_millis(40),
+            ))
+        } else {
+            Arc::new(mock)
+        };
+        connectors.insert(id, member_connector);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    let response = connector
+        .post_batch_check_mint_quote_status(
+            &PaymentMethod::Known(KnownMethod::Bolt11),
+            BatchCheckMintQuoteRequest {
+                quotes: vec!["batch-quote-1".to_string(), "batch-quote-2".to_string()],
+            },
+        )
+        .await
+        .expect("honest threshold must succeed despite one fast malformed batch status response");
+
+    assert_eq!(response.len(), 2);
+}
+
+#[tokio::test]
+async fn federated_batch_mint_quote_status_waits_for_matching_view_quorum() {
+    let bundle = threshold_four_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let expected = vec![
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-view-1",
+            MintQuoteState::Paid,
+        )),
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-view-2",
+            MintQuoteState::Paid,
+        )),
+    ];
+    let mismatched = vec![
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-view-1",
+            MintQuoteState::Unpaid,
+        )),
+        MintQuoteResponse::Bolt11(mint_quote_status_response_for(
+            "batch-view-2",
+            MintQuoteState::Unpaid,
+        )),
+    ];
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2), member_id(3), member_id(4)] {
+        let mock = MockMintConnector::new();
+        mock.set_active_keyset(advertised.clone());
+        if id == member_id(1) {
+            mock.set_batch_mint_quote_status_response(Ok(mismatched.clone()));
+        } else {
+            mock.set_batch_mint_quote_status_response(Ok(expected.clone()));
+        }
+        let member_connector: Arc<dyn MintConnector + Send + Sync> = if id == member_id(4) {
+            Arc::new(DelayedMemberConnector::new(
+                Arc::new(mock),
+                Duration::from_millis(40),
+            ))
+        } else {
+            Arc::new(mock)
+        };
+        connectors.insert(id, member_connector);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    let response = connector
+        .post_batch_check_mint_quote_status(
+            &PaymentMethod::Known(KnownMethod::Bolt11),
+            BatchCheckMintQuoteRequest {
+                quotes: vec!["batch-view-1".to_string(), "batch-view-2".to_string()],
+            },
+        )
+        .await
+        .expect("honest threshold must succeed despite one fast mismatched batch status view");
+
+    assert_eq!(response.len(), 2);
+}
+
+#[tokio::test]
+async fn federated_melt_quote_status_waits_past_fast_invalid_change_share() {
+    let bundle = threshold_four_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let change_outputs = blinded_change_outputs(&bundle);
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2), member_id(3), member_id(4)] {
+        let mock = MockMintConnector::new();
+        set_member_advertisement_with_keyset(&mock, &bundle, id, advertised.clone());
+        mock.set_post_melt_response(Ok(MeltQuoteResponse::Bolt11(
+            melt_response_without_change_with_state(MeltQuoteState::Pending),
+        )));
+        let mut status = match melt_response(&bundle, id, &change_outputs) {
+            MeltQuoteResponse::Bolt11(response) => response,
+            _ => panic!("expected bolt11 melt response"),
+        };
+        if id == member_id(1) {
+            // Fast Byzantine member returns matching Paid metadata with invalid BLS share.
+            for signature in status
+                .change
+                .iter_mut()
+                .flat_map(|change| change.iter_mut())
+            {
+                signature.c = PublicKey::from(BlsG1PublicKey::hash_to_curve(
+                    b"fast byzantine invalid change share".as_slice(),
+                ));
+            }
+        }
+        mock.set_melt_quote_status_response(Ok(status));
+        let member_connector: Arc<dyn MintConnector + Send + Sync> = if id == member_id(4) {
+            Arc::new(DelayedMemberConnector::new(
+                Arc::new(mock),
+                Duration::from_millis(40),
+            ))
+        } else {
+            Arc::new(mock)
+        };
+        connectors.insert(id, member_connector);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    // Prime melt_change_outputs via a pending post_melt.
+    let pending = connector
+        .post_melt(
+            &PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltRequest::new(
+                "melt-quote".to_string(),
+                Vec::new(),
+                Some(change_outputs.clone()),
+            ),
+        )
+        .await
+        .expect("pending melt response");
+    assert_eq!(pending.state(), MeltQuoteState::Pending);
+
+    // M1 (Byzantine) + M2 + M3 reply immediately; M4 arrives after 40ms.
+    // Fanout must verify BLS shares before stopping so M4 is awaited.
+    let response = connector
+        .get_melt_quote_status(PaymentMethod::Known(KnownMethod::Bolt11), "melt-quote")
+        .await
+        .expect("melt quote status must wait for valid threshold BLS change shares");
+
+    assert_aggregate_response_valid(
+        &bundle,
+        &signed_change_outputs(&change_outputs),
+        &MintResponse {
+            signatures: response.change().cloned().expect("change signatures"),
+        },
+    );
+}

@@ -438,6 +438,8 @@ pub(crate) async fn rollback_melt_quote_in_transaction(
 #[must_use = "melt notifications must be published after the transaction commits"]
 pub(crate) struct MeltNotifications {
     proof_states: Vec<(PublicKey, State)>,
+    #[cfg(feature = "federation")]
+    mint_quote_payments: Vec<(crate::mint::MintQuote, Amount<CurrencyUnit>)>,
     quote_statuses: Vec<MeltQuoteStatusNotification>,
     #[cfg(feature = "prometheus")]
     confirmed_payments: Vec<(MeltQuote, Amount<CurrencyUnit>)>,
@@ -456,6 +458,7 @@ impl MeltNotifications {
     #[cfg(feature = "federation")]
     pub(crate) fn extend(&mut self, other: Self) {
         self.proof_states.extend(other.proof_states);
+        self.mint_quote_payments.extend(other.mint_quote_payments);
         self.quote_statuses.extend(other.quote_statuses);
         #[cfg(feature = "prometheus")]
         self.confirmed_payments.extend(other.confirmed_payments);
@@ -465,6 +468,11 @@ impl MeltNotifications {
     pub(crate) fn publish(self, pubsub: &PubSubManager) {
         for proof_state in self.proof_states {
             pubsub.proof_state(proof_state);
+        }
+
+        #[cfg(feature = "federation")]
+        for (mint_quote, amount_paid) in self.mint_quote_payments {
+            pubsub.mint_quote_payment(&mint_quote, amount_paid);
         }
 
         for status in self.quote_statuses {
@@ -715,27 +723,6 @@ impl FederationSignatureShareProvenance {
 }
 
 #[cfg(feature = "federation")]
-async fn federation_signature_share_provenance_for_operation(
-    db: &DynMintDatabase,
-    federation_operation_id: FederationOperationId,
-) -> Result<FederationSignatureShareProvenance, Error> {
-    let entry = db
-        .get_federation_journal_entry(
-            FederationJournalEntryKey::Operation(federation_operation_id),
-            None,
-        )
-        .await?
-        .ok_or_else(|| {
-            Error::Custom(
-                "federation operation must be accepted in the journal before signing change"
-                    .to_string(),
-            )
-        })?;
-
-    Ok(FederationSignatureShareProvenance::new(entry))
-}
-
-#[cfg(feature = "federation")]
 async fn federation_signature_share_provenance_in_transaction(
     tx: &mut DynMintTransaction,
     federation_operation_id: FederationOperationId,
@@ -768,12 +755,11 @@ impl PreparedFederationMeltChange {
 }
 
 #[cfg(feature = "federation")]
-pub(crate) enum FederationInternalMeltSettlement {
-    NotInternal,
-    Finalized {
-        quote: Box<MeltQuote>,
-        change_sigs: Option<Vec<BlindSignature>>,
-    },
+#[derive(Debug)]
+pub(crate) struct FederationMeltExecutionOutcome {
+    pub(crate) response: cdk_common::MeltQuoteResponse<QuoteId>,
+    pub(crate) notifications: MeltNotifications,
+    pub(crate) signature_share_records: Vec<FederationSignatureShareRecord>,
 }
 
 #[cfg(feature = "federation")]
@@ -1547,137 +1533,77 @@ pub(crate) async fn finalize_federation_melt_in_transaction(
 
 #[cfg(feature = "federation")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn finalize_federation_internal_melt_quote(
-    mint: &super::super::Mint,
-    db: &DynMintDatabase,
-    pubsub: &PubSubManager,
-    quote: &MeltQuote,
+async fn settle_federation_internal_melt_in_transaction(
+    tx: &mut DynMintTransaction,
+    config: &FederationRuntimeConfig,
+    mut locked_quote: Acquired<MeltQuote>,
+    mut mint_quote: Acquired<crate::mint::MintQuote>,
+    mut proofs: Acquired<mint_types::ProofsWithState>,
+    input_ys: Vec<PublicKey>,
+    inputs_amount: Amount<CurrencyUnit>,
+    inputs_fee: Amount<CurrencyUnit>,
+    change_outputs: Vec<BlindedMessage>,
     operation_id: uuid::Uuid,
     federation_operation_id: FederationOperationId,
-) -> Result<FederationInternalMeltSettlement, Error> {
-    let request = quote.request.to_string();
-
-    let mut read_tx = db.begin_transaction().await?;
-    let Some(mint_quote) = read_tx.get_mint_quote_by_request(&request).await? else {
-        read_tx.rollback().await?;
-        return Ok(FederationInternalMeltSettlement::NotInternal);
-    };
-    if mint_quote.unit != quote.unit {
-        read_tx.rollback().await?;
-        return Ok(FederationInternalMeltSettlement::NotInternal);
-    }
-    let Some(melt_request_info) = read_tx
-        .get_melt_request_and_blinded_messages(&quote.id)
-        .await?
-    else {
-        read_tx.rollback().await?;
-        return Err(Error::Internal);
-    };
-    read_tx.rollback().await?;
-
-    let total_spent = quote.amount();
-    let signature_share_provenance =
-        federation_signature_share_provenance_for_operation(db, federation_operation_id).await?;
-    let config = mint
-        .effective_federation_config()
-        .await?
-        .ok_or(Error::Internal)?;
-    let prepared_change = prepare_federation_melt_change(
-        &config,
-        &quote.id,
-        federation_operation_id,
-        signature_share_provenance,
-        FederationMeltChange {
-            inputs_amount: melt_request_info.inputs_amount.clone(),
-            total_spent: total_spent.clone(),
-            inputs_fee: melt_request_info.inputs_fee.clone(),
-            outputs: melt_request_info.change_outputs.clone(),
-        },
-    )?;
-
-    let mut tx = db.begin_transaction().await?;
-    let mut mint_quote = match tx.get_mint_quote_by_request(&request).await? {
-        Some(mint_quote) if mint_quote.unit == quote.unit => mint_quote,
-        _ => {
-            tx.rollback().await?;
-            return Ok(FederationInternalMeltSettlement::NotInternal);
-        }
-    };
-
+    entry: Option<&FederationJournalEntry>,
+    delete_saga: bool,
+) -> Result<FederationMeltExecutionOutcome, Error> {
     if (mint_quote.state() == MintQuoteState::Issued || mint_quote.state() == MintQuoteState::Paid)
         && mint_quote.payment_method
             == crate::mint::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11)
     {
-        tx.rollback().await?;
         return Err(Error::RequestAlreadyPaid);
     }
 
-    let melt_request_info = match tx.get_melt_request_and_blinded_messages(&quote.id).await? {
-        Some(info) => info,
-        None => {
-            tx.rollback().await?;
-            return Err(Error::Internal);
-        }
-    };
-
     if let Some(ref amount) = mint_quote.amount {
-        if amount > &melt_request_info.inputs_amount {
-            tx.rollback().await?;
+        if amount > &inputs_amount {
             return Err(Error::InsufficientFunds);
         }
     }
 
-    let mut locked_quote = load_melt_quotes_exclusively(&mut tx, &quote.id).await?;
     if locked_quote.state == MeltQuoteState::Paid {
-        tx.rollback().await?;
         return Err(Error::PaidQuote);
     }
 
-    let input_ys = tx.get_proof_ys_by_quote_id(&quote.id).await?;
-    if input_ys.is_empty() {
-        tx.rollback().await?;
-        return Err(Error::Internal);
-    }
-
-    let net_inputs = match melt_request_info
-        .inputs_amount
-        .checked_sub(&melt_request_info.inputs_fee)
-    {
-        Ok(net_inputs) => net_inputs,
-        Err(err) => {
-            tx.rollback().await?;
-            return Err(err.into());
-        }
-    };
-    let total_spent = match total_spent.convert_to(net_inputs.unit()) {
-        Ok(total_spent) => total_spent,
-        Err(err) => {
-            tx.rollback().await?;
-            return Err(err.into());
-        }
-    };
-
+    let net_inputs = inputs_amount.checked_sub(&inputs_fee)?;
+    let total_spent = locked_quote.amount().convert_to(net_inputs.unit())?;
     if net_inputs < total_spent {
         tracing::error!(
             "Over paid internal melt quote {}: net_inputs ({}) < total_spent ({}).",
-            quote.id,
+            locked_quote.id,
             net_inputs.display_with_unit(),
             total_spent.display_with_unit(),
         );
     }
 
-    let payment_lookup_id = quote
-        .request_lookup_id
-        .clone()
-        .unwrap_or_else(|| cdk_common::payment::PaymentIdentifier::CustomId(quote.id.to_string()));
+    let signature_share_provenance = match entry {
+        Some(entry) => FederationSignatureShareProvenance::new(entry.clone()),
+        None => {
+            federation_signature_share_provenance_in_transaction(tx, federation_operation_id)
+                .await?
+        }
+    };
+    let prepared_change = prepare_federation_melt_change(
+        config,
+        &locked_quote.id,
+        federation_operation_id,
+        signature_share_provenance,
+        FederationMeltChange {
+            inputs_amount: inputs_amount.clone(),
+            total_spent: locked_quote.amount(),
+            inputs_fee,
+            outputs: change_outputs,
+        },
+    )?;
+
+    let payment_lookup_id = locked_quote.request_lookup_id.clone().unwrap_or_else(|| {
+        cdk_common::payment::PaymentIdentifier::CustomId(locked_quote.id.to_string())
+    });
 
     // The accepted operation orders this payment but carries no wall-clock
     // evidence. Zero records an unknown time without confusing journal order
     // with a Unix timestamp.
-    if let Err(err) = mint_quote.add_payment(total_spent.clone(), quote.id.to_string(), Some(0)) {
-        tx.rollback().await?;
-        return Err(err);
-    }
+    mint_quote.add_payment(total_spent.clone(), locked_quote.id.to_string(), Some(0))?;
     tx.update_mint_quote(&mut mint_quote).await?;
 
     tx.update_melt_quote_state(&mut locked_quote, MeltQuoteState::Paid, None)
@@ -1689,11 +1615,7 @@ pub(crate) async fn finalize_federation_internal_melt_quote(
             .await?;
     }
 
-    let mut proofs = tx.get_proofs(&input_ys).await?;
-    if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
-        tx.rollback().await?;
-        return Err(err);
-    }
+    Mint::update_proofs_state(tx, &mut proofs, State::Spent).await?;
 
     if !prepared_change.signature_share_records.is_empty() {
         tx.add_federation_signature_shares(&prepared_change.signature_share_records)
@@ -1704,7 +1626,7 @@ pub(crate) async fn finalize_federation_internal_melt_quote(
         tx.add_blind_signatures(
             &prepared_change.blinded_secrets,
             change_sigs,
-            Some(quote.id.clone()),
+            Some(locked_quote.id.clone()),
         )
         .await?;
     }
@@ -1712,24 +1634,18 @@ pub(crate) async fn finalize_federation_internal_melt_quote(
     let fee_breakdown =
         crate::mint::verification::calculate_proofs_fee(&config.keysets(), &proofs)?;
     let change_amount = match prepared_change.change_sigs.as_ref() {
-        Some(sigs) => match Amount::try_sum(sigs.iter().map(|sig| sig.amount)) {
-            Ok(amount) => amount,
-            Err(err) => {
-                tx.rollback().await?;
-                return Err(err.into());
-            }
-        },
+        Some(sigs) => Amount::try_sum(sigs.iter().map(|sig| sig.amount))?,
         None => Amount::default(),
     };
 
-    tx.delete_melt_request(&quote.id).await?;
+    tx.delete_melt_request(&locked_quote.id).await?;
 
     // Consensus orders completion but does not attest its wall-clock time.
     let mut operation = mint_types::Operation::new(
         operation_id,
         mint_types::OperationKind::Melt,
         Amount::ZERO,
-        melt_request_info.inputs_amount.clone().into(),
+        inputs_amount.into(),
         fee_breakdown.total,
         Some(0),
         Some(locked_quote.payment_method.clone()),
@@ -1738,29 +1654,314 @@ pub(crate) async fn finalize_federation_internal_melt_quote(
     operation.set_payment_details(locked_quote.amount().into(), Amount::ZERO);
     tx.add_completed_operation(&operation, &fee_breakdown.per_keyset)
         .await?;
-    tx.delete_saga(&operation_id).await?;
+
+    if delete_saga {
+        tx.delete_saga(&operation_id).await?;
+    }
 
     let paid_mint_quote = mint_quote.inner();
     let paid_melt_quote = locked_quote.inner();
-    tx.commit().await?;
 
-    for pk in input_ys.iter() {
-        pubsub.proof_state((*pk, State::Spent));
+    let mut notifications = MeltNotifications::default();
+    for pk in input_ys {
+        notifications.proof_states.push((pk, State::Spent));
     }
-    pubsub.mint_quote_payment(&paid_mint_quote, paid_mint_quote.amount_paid());
-    pubsub.melt_quote_status(
-        &paid_melt_quote,
+    let mint_amount_paid = paid_mint_quote.amount_paid();
+    notifications
+        .mint_quote_payments
+        .push((paid_mint_quote, mint_amount_paid));
+    notifications
+        .quote_statuses
+        .push(MeltQuoteStatusNotification {
+            quote: paid_melt_quote.clone(),
+            payment_proof: None,
+            change: prepared_change.change_sigs.clone(),
+            state: MeltQuoteState::Paid,
+        });
+    #[cfg(feature = "prometheus")]
+    notifications
+        .confirmed_payments
+        .push((paid_melt_quote.clone(), total_spent));
+
+    Ok(FederationMeltExecutionOutcome {
+        response: paid_melt_quote.into_response(prepared_change.change_sigs),
+        notifications,
+        signature_share_records: prepared_change.signature_share_records,
+    })
+}
+
+/// Execute a consensus-accepted federated melt inside a single database transaction.
+///
+/// Setup (quote transition to `Pending`, proof/output insertion) and either
+/// internal settlement (`Paid` + mint quote credit + change signatures) or
+/// external-payment setup (`melt_request` + `Saga`) happen atomically in `tx`
+/// with no intermediate commit boundary.
+#[cfg(feature = "federation")]
+pub(crate) async fn execute_federation_melt_in_transaction(
+    tx: &mut DynMintTransaction,
+    config: &FederationRuntimeConfig,
+    melt_request: &cdk_common::nuts::MeltRequest<QuoteId>,
+    verification: crate::mint::verification::Verification,
+    federation_operation_id: FederationOperationId,
+    entry: Option<&FederationJournalEntry>,
+) -> Result<FederationMeltExecutionOutcome, Error> {
+    use cdk_common::nut00::ProofsMethods;
+
+    let crate::mint::verification::Verification {
+        amount: input_amount,
+    } = verification;
+    let input_unit = Some(input_amount.unit().clone());
+    let operation_id = crate::mint::federation::federation_operation_uuid(federation_operation_id);
+    let input_ys = melt_request.inputs().ys()?;
+
+    let mut quote = load_melt_quotes_exclusively(tx, melt_request.quote()).await?;
+
+    match quote.state {
+        MeltQuoteState::Unknown => {
+            tracing::warn!(
+                "Federated melt quote {} has unexpected durable Unknown state",
+                quote.id
+            );
+            return Err(Error::UnknownPaymentState);
+        }
+        MeltQuoteState::Paid => {
+            let stored_input_ys = tx.get_proof_ys_by_quote_id(&quote.id).await?;
+            let stored_input_set = stored_input_ys
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            let request_input_set = input_ys
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            if stored_input_ys.len() != input_ys.len() || stored_input_set != request_input_set {
+                return Err(Error::RequestAlreadyPaid);
+            }
+
+            let mut notifications = MeltNotifications::default();
+            if let Some(saga) = tx.get_melt_saga_by_quote_id(&quote.id).await? {
+                notifications.extend(
+                    Mint::resume_paid_federation_melt_finalization_in_transaction(
+                        tx,
+                        config,
+                        &mut quote,
+                        &saga,
+                        federation_operation_id,
+                    )
+                    .await?,
+                );
+            }
+            return Ok(FederationMeltExecutionOutcome {
+                response: quote.inner().into_response(None),
+                notifications,
+                signature_share_records: Vec::new(),
+            });
+        }
+        MeltQuoteState::Pending => {
+            let saga = tx.get_melt_saga_by_quote_id(&quote.id).await?;
+            let op_id_str = federation_operation_id.to_string();
+            if saga
+                .as_ref()
+                .and_then(|saga| saga.federation_operation_id.as_deref())
+                != Some(op_id_str.as_str())
+            {
+                return Err(Error::PendingQuote);
+            }
+
+            // If a pre-existing Pending saga targets a local mint quote of the
+            // same unit (e.g. recovery from an earlier multi-tx crash), finish
+            // internal settlement atomically inside this transaction rather
+            // than silently leaving the quote Pending.
+            let request_str = quote.request.to_string();
+            if let Some(mint_quote) = tx
+                .get_mint_quote_by_request(&request_str)
+                .await?
+                .filter(|mq| mq.unit == quote.unit)
+            {
+                let melt_request_info = tx
+                    .get_melt_request_and_blinded_messages(&quote.id)
+                    .await?
+                    .ok_or(Error::Internal)?;
+                let stored_input_ys = tx.get_proof_ys_by_quote_id(&quote.id).await?;
+                if stored_input_ys.is_empty() {
+                    return Err(Error::Internal);
+                }
+                let proofs = tx.get_proofs(&stored_input_ys).await?;
+                return settle_federation_internal_melt_in_transaction(
+                    tx,
+                    config,
+                    quote,
+                    mint_quote,
+                    proofs,
+                    stored_input_ys,
+                    melt_request_info.inputs_amount,
+                    melt_request_info.inputs_fee,
+                    melt_request_info.change_outputs,
+                    operation_id,
+                    federation_operation_id,
+                    entry,
+                    true,
+                )
+                .await;
+            }
+
+            return Ok(FederationMeltExecutionOutcome {
+                response: quote.inner().into_response(None),
+                notifications: MeltNotifications::default(),
+                signature_share_records: Vec::new(),
+            });
+        }
+        MeltQuoteState::Unpaid | MeltQuoteState::Failed => {}
+    }
+
+    let fee_breakdown =
+        crate::mint::verification::calculate_proofs_fee(&config.keysets(), melt_request.inputs())?;
+    let setup_operation = mint_types::Operation::new(
+        operation_id,
+        mint_types::OperationKind::Melt,
+        Amount::ZERO,
+        input_amount.clone().into(),
+        fee_breakdown.total,
         None,
-        prepared_change.change_sigs.clone(),
-        MeltQuoteState::Paid,
+        Some(quote.payment_method.clone()),
     );
 
-    #[cfg(feature = "prometheus")]
-    record_confirmed_payment_metrics(&paid_melt_quote, &total_spent);
+    let mut proofs = tx
+        .add_proofs(
+            melt_request.inputs().clone(),
+            Some(melt_request.quote_id().to_owned()),
+            &setup_operation,
+        )
+        .await
+        .map_err(|err| match err {
+            database::Error::Duplicate => Error::TokenPending,
+            database::Error::AttemptUpdateSpentProof => Error::TokenAlreadySpent,
+            other => Error::Database(other),
+        })?;
 
-    Ok(FederationInternalMeltSettlement::Finalized {
-        quote: Box::new(paid_melt_quote),
-        change_sigs: prepared_change.change_sigs,
+    if input_unit != Some(quote.unit.clone()) {
+        return Err(Error::UnitMismatch);
+    }
+
+    if quote.payment_method
+        == crate::mint::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Onchain)
+    {
+        let Some(fee_index) = melt_request.selected_fee_index() else {
+            tracing::warn!(
+                quote_id = %quote.id,
+                "onchain melt rejected: request is missing selected fee_index",
+            );
+            return Err(Error::InvalidPaymentRequest);
+        };
+
+        if let Err(err) = quote.select_onchain_fee_option(fee_index) {
+            let available: Vec<u32> = quote
+                .fee_options()
+                .iter()
+                .map(|option| option.fee_index)
+                .collect();
+            tracing::warn!(
+                quote_id = %quote.id,
+                requested_fee_index = fee_index,
+                available_fee_indices = ?available,
+                "onchain melt rejected: selected fee_index is not valid for this quote: {err}",
+            );
+            return Err(err);
+        }
+    }
+
+    let inputs_fee = fee_breakdown.total.with_unit(quote.unit.clone());
+    let fee_reserve = quote.fee_reserve();
+    let required_total = quote
+        .amount()
+        .checked_add(&fee_reserve)?
+        .checked_add(&inputs_fee)?;
+    if input_amount < required_total {
+        tracing::info!(
+            "Melt request unbalanced: inputs {}, amount {}, fee_reserve {}, input_fee {}, required {}",
+            input_amount,
+            quote.amount(),
+            fee_reserve,
+            inputs_fee,
+            required_total
+        );
+        return Err(Error::TransactionUnbalanced(
+            input_amount.to_u64(),
+            quote.amount().value(),
+            inputs_fee.checked_add(&fee_reserve)?.value(),
+        ));
+    }
+
+    tx.update_melt_quote_state(&mut quote, MeltQuoteState::Pending, None)
+        .await?;
+
+    let change_outputs = melt_request.outputs().clone().unwrap_or_default();
+    tx.add_blinded_messages(
+        Some(melt_request.quote_id()),
+        &change_outputs,
+        &setup_operation,
+    )
+    .await
+    .map_err(|err| match err {
+        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+        other => Error::Database(other),
+    })?;
+
+    let inputs_amount = melt_request.inputs_amount()?.with_unit(quote.unit.clone());
+    let request_str = quote.request.to_string();
+    if let Some(mint_quote) = tx
+        .get_mint_quote_by_request(&request_str)
+        .await?
+        .filter(|mq| mq.unit == quote.unit)
+    {
+        return settle_federation_internal_melt_in_transaction(
+            tx,
+            config,
+            quote,
+            mint_quote,
+            proofs,
+            input_ys,
+            inputs_amount,
+            inputs_fee,
+            change_outputs,
+            operation_id,
+            federation_operation_id,
+            entry,
+            false,
+        )
+        .await;
+    }
+
+    Mint::update_proofs_state(tx, &mut proofs, State::Pending).await?;
+    tx.add_melt_request(melt_request.quote_id(), inputs_amount, inputs_fee)
+        .await?;
+
+    let mut saga = mint_types::Saga::new_melt(
+        operation_id,
+        mint_types::MeltSagaState::SetupComplete,
+        quote.id.to_string(),
+    );
+    saga.federation_operation_id = Some(federation_operation_id.to_string());
+    tx.add_saga(&saga).await?;
+
+    let pending_quote = quote.inner();
+    let mut notifications = MeltNotifications::default();
+    for pk in input_ys {
+        notifications.proof_states.push((pk, State::Pending));
+    }
+    notifications
+        .quote_statuses
+        .push(MeltQuoteStatusNotification {
+            quote: pending_quote.clone(),
+            payment_proof: None,
+            change: None,
+            state: MeltQuoteState::Pending,
+        });
+
+    Ok(FederationMeltExecutionOutcome {
+        response: pending_quote.into_response(None),
+        notifications,
+        signature_share_records: Vec::new(),
     })
 }
 

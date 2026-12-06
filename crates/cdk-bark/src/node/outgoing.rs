@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use cdk::federation::{
-    FederationBarkActionKind, FederationBarkDigest, FederationBarkEvidencePhase,
-    FederationBarkMemberObservation, FederationBarkObservationStatus, FederationBarkOperation,
-    FederationBarkSemanticPhase, FederationOperationEnvelope, FederationOperationId,
-    FederationPaymentAdvancement, FederationPaymentObservationContext,
+    FederationAlephBftError, FederationBarkActionKind, FederationBarkDigest,
+    FederationBarkEvidencePhase, FederationBarkMemberObservation, FederationBarkObservationStatus,
+    FederationBarkOperation, FederationBarkSemanticPhase, FederationError,
+    FederationJournalAppendOutcome, FederationOperationEnvelope, FederationOperationId,
+    FederationOperationStatus, FederationPaymentAdvancement, FederationPaymentObservationContext,
     FederationSubmitOperationResponse, MemberId,
 };
 use cdk::mint::QuoteId;
@@ -98,6 +99,23 @@ pub async fn advance_federated_bark_melt_quote(
     state: &dyn FederatedBarkNode,
     quote_id: &QuoteId,
     observer_fallback_round: u32,
+    wait_for_backend_update: bool,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    advance_federated_bark_melt_quote_inner(
+        state,
+        quote_id,
+        observer_fallback_round,
+        None,
+        wait_for_backend_update,
+    )
+    .await
+}
+
+async fn advance_federated_bark_melt_quote_inner(
+    state: &dyn FederatedBarkNode,
+    quote_id: &QuoteId,
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
     wait_for_backend_update: bool,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = state
@@ -539,8 +557,9 @@ pub async fn advance_federated_bark_melt_quote(
                         })?;
                         let required =
                             u16::try_from(success_required).map_err(|_| cdk::Error::Internal)?;
-                        let collector_fallback_round = scheduled_bark_evidence_collector_round(
+                        let collector_fallback_round = outgoing_evidence_collector_round(
                             observer_fallback_round,
+                            collector_fallback_round_override,
                             required,
                         );
                         let certificate = collect_bark_evidence_certificate(
@@ -895,6 +914,16 @@ pub async fn advance_federated_bark_melt_quote(
     Ok(FederationPaymentAdvancement::Progressed)
 }
 
+fn outgoing_evidence_collector_round(
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
+    required: u16,
+) -> u32 {
+    collector_fallback_round_override.unwrap_or_else(|| {
+        scheduled_bark_evidence_collector_round(observer_fallback_round, required)
+    })
+}
+
 /// Advance a melt quote after a peer delivered Bark evidence, without waiting
 /// for a backend update.
 pub async fn advance_federated_bark_melt_quote_from_evidence_delivery(
@@ -902,7 +931,47 @@ pub async fn advance_federated_bark_melt_quote_from_evidence_delivery(
     quote_id: &QuoteId,
     collector_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
-    advance_federated_bark_melt_quote(state, quote_id, collector_fallback_round, false).await
+    advance_federated_bark_melt_quote_inner(
+        state,
+        quote_id,
+        collector_fallback_round,
+        Some(collector_fallback_round),
+        false,
+    )
+    .await
+}
+
+fn validate_bark_melt_submit_response(
+    response: &FederationSubmitOperationResponse,
+    operation_id: FederationOperationId,
+) -> Result<(), cdk::Error> {
+    response.validate(operation_id)?;
+    if response.outcome.entry().status() == FederationOperationStatus::Rejected {
+        if let Some(rejection) = response.outcome.entry().rejection().cloned() {
+            return Err(cdk::Error::from(rejection));
+        }
+    }
+    response.ensure_accepted()?;
+    Ok(())
+}
+
+fn handle_bark_melt_group_responses(
+    quote_id: &QuoteId,
+    melt_operation_id: FederationOperationId,
+    responses: &[FederationSubmitOperationResponse],
+) -> Result<FederationSubmitOperationResponse, cdk::Error> {
+    let [melt_response, plan_response] = responses else {
+        return Err(cdk::Error::Internal);
+    };
+    validate_bark_melt_submit_response(melt_response, melt_operation_id)?;
+    if let Err(err) = plan_response.ensure_accepted() {
+        tracing::debug!(
+            quote = %quote_id,
+            "Inline Bark melt plan was not accepted after melt applied; background observer will plan it: {}",
+            err
+        );
+    }
+    Ok(melt_response.clone())
 }
 
 /// Publish the wallet-authored melt and its deterministic Bark send plan in
@@ -924,8 +993,29 @@ pub async fn submit_federated_bark_melt_with_plan(
         .wait_for_prior_wallet_publisher(melt_operation_id)
         .await?
     {
-        response.validate(melt_operation_id)?;
-        response.ensure_accepted()?;
+        validate_bark_melt_submit_response(&response, melt_operation_id)?;
+        return Ok(response);
+    }
+
+    // If the melt operation is already in the local journal (for example on an
+    // idempotent retry reaching the rank-0 publisher), reuse its consensus
+    // outcome instead of building a second conflicting plan.
+    if let Some(existing) = state
+        .mint()
+        .localstore()
+        .get_federation_journal_entry(
+            FederationJournalEntryKey::Operation(melt_operation_id),
+            None,
+        )
+        .await?
+    {
+        let response = match existing.status() {
+            FederationOperationStatus::Accepted => state.submit_envelope(melt_envelope).await?,
+            _ => FederationSubmitOperationResponse::from_outcome(
+                FederationJournalAppendOutcome::Duplicate(existing),
+            ),
+        };
+        validate_bark_melt_submit_response(&response, melt_operation_id)?;
         return Ok(response);
     }
 
@@ -949,12 +1039,8 @@ pub async fn submit_federated_bark_melt_with_plan(
         .copied()
         .take(usize::from(application.threshold))
         .collect::<Vec<_>>();
-    let expires_at = runtime
-        .lightning_send_expiry_height()
-        .await
-        .map_err(|_| cdk::Error::InvalidPaymentRequest)?;
-    let plan = runtime
-        .propose_lightning_send(
+    let plan_envelope = match runtime.lightning_send_expiry_height().await {
+        Ok(expires_at) => match runtime.propose_lightning_send(
             &quote,
             melt_operation_id,
             projection.snapshot(),
@@ -964,20 +1050,51 @@ pub async fn submit_federated_bark_melt_with_plan(
                 attempt: 1,
                 expires_at,
             },
-        )
-        .map_err(|_| cdk::Error::InvalidPaymentRequest)?;
-    let plan_envelope = federation.operation_envelope(super::bark_federation_operation(
-        FederationBarkOperation::ActionPlan(plan),
-    )?);
-    let responses = state
-        .submit_ordered_successor_group(vec![melt_envelope, plan_envelope])
-        .await?;
-    let [melt_response, plan_response] = responses.as_slice() else {
-        return Err(cdk::Error::Internal);
+        ) {
+            Ok(plan) => Some(
+                federation.operation_envelope(super::bark_federation_operation(
+                    FederationBarkOperation::ActionPlan(plan),
+                )?),
+            ),
+            Err(err) => {
+                tracing::debug!(
+                    quote = %quote_id,
+                    "Deferring inline Bark melt plan to background observer: {}",
+                    err
+                );
+                None
+            }
+        },
+        Err(err) => {
+            tracing::debug!(
+                quote = %quote_id,
+                "Deferring inline Bark melt plan because expiry height is unavailable: {}",
+                err
+            );
+            None
+        }
     };
-    melt_response.ensure_accepted()?;
-    plan_response.ensure_accepted()?;
-    Ok(melt_response.clone())
+    let Some(plan_envelope) = plan_envelope else {
+        let melt_response = state.submit_envelope(melt_envelope).await?;
+        validate_bark_melt_submit_response(&melt_response, melt_operation_id)?;
+        return Ok(melt_response);
+    };
+
+    let responses = match state
+        .submit_ordered_successor_group(vec![melt_envelope.clone(), plan_envelope])
+        .await
+    {
+        Ok(responses) => responses,
+        Err(cdk::Error::Federation(FederationError::AlephBft(
+            FederationAlephBftError::OrderedGroupInvalid { .. },
+        ))) => {
+            let melt_response = state.submit_envelope(melt_envelope).await?;
+            validate_bark_melt_submit_response(&melt_response, melt_operation_id)?;
+            return Ok(melt_response);
+        }
+        Err(err) => return Err(err),
+    };
+    handle_bark_melt_group_responses(quote_id, melt_operation_id, &responses)
 }
 
 async fn send_transition_entry(
@@ -1145,5 +1262,96 @@ mod tests {
         assert!(!should_skip_initial_send_probe(0, actor, peer, 1, true));
         // Later observation epochs (retries) must probe first.
         assert!(!should_skip_initial_send_probe(0, actor, actor, 2, true));
+    }
+
+    #[test]
+    fn handle_bark_melt_group_responses_survives_plan_rejection_and_preserves_melt_cashu_error() {
+        use cdk::error::{ErrorCode, ErrorResponse};
+        use cdk::federation::{
+            FederationApplicationState, FederationId, FederationJournalAppendOutcome,
+            FederationJournalDigest, FederationJournalEntry, FederationMeltOperation,
+            FederationOperation, FederationOperationEnvelope, FederationSubmitOperationResponse,
+        };
+        use cdk::mint::QuoteId;
+        use cdk::nuts::MeltRequest;
+
+        use super::handle_bark_melt_group_responses;
+
+        let quote_id = QuoteId::new();
+        let envelope = FederationOperationEnvelope::new(
+            FederationId::from_bytes([1; 32]),
+            FederationOperation::Melt(FederationMeltOperation {
+                request: MeltRequest::new(quote_id.to_string(), Vec::new(), None),
+            }),
+        );
+        let melt_op_id = envelope.operation_id().expect("melt op id");
+        let make_response = |application: FederationApplicationState| {
+            FederationSubmitOperationResponse::from_outcome(
+                FederationJournalAppendOutcome::Appended(FederationJournalEntry {
+                    index: 0,
+                    operation_id: melt_op_id,
+                    envelope: envelope.clone(),
+                    conflict_keys: envelope.operation.conflict_keys(),
+                    previous_order_digest: FederationJournalDigest::genesis(),
+                    order_digest: FederationJournalDigest::from_bytes([2; 32]),
+                    consensus_evidence: None,
+                    application,
+                }),
+            )
+        };
+
+        // Case 1: Melt applied while inline plan lost a VTXO conflict race.
+        let applied_melt = make_response(FederationApplicationState::Applied {});
+        let conflicted_plan = make_response(FederationApplicationState::ConsensusRejected {});
+        let accepted = handle_bark_melt_group_responses(
+            &quote_id,
+            melt_op_id,
+            &[applied_melt, conflicted_plan.clone()],
+        )
+        .expect("applied melt must succeed even when inline plan is consensus-rejected");
+        assert_eq!(accepted.outcome.entry().operation_id, melt_op_id);
+
+        // Case 2: Melt rejected with Cashu TokenAlreadySpent preserves exact error.
+        let rejected_melt = make_response(FederationApplicationState::Rejected {
+            response: ErrorResponse::new(
+                ErrorCode::TokenAlreadySpent,
+                "Token already spent".to_string(),
+            ),
+        });
+        let err = handle_bark_melt_group_responses(
+            &quote_id,
+            melt_op_id,
+            &[rejected_melt, conflicted_plan],
+        )
+        .expect_err("rejected melt must return Cashu error");
+        assert!(
+            matches!(err, cdk::Error::TokenAlreadySpent),
+            "expected TokenAlreadySpent, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn outgoing_evidence_delivery_wake_does_not_double_shift_standby_collector_round() {
+        use super::super::evidence::bark_evidence_collector;
+        use super::outgoing_evidence_collector_round;
+
+        // 3-of-5 federation with actor Member 1 offline: standby collector is
+        // Member 4 at collector_fallback_round = 3.
+        let members = [member(1), member(2), member(3), member(4), member(5)];
+        let actor = member(1);
+        let required = 3u16;
+        let delivered_round = 3u32;
+        assert_eq!(
+            bark_evidence_collector(members, actor, delivered_round),
+            Some(member(4))
+        );
+
+        let effective_round =
+            outgoing_evidence_collector_round(delivered_round, Some(delivered_round), required);
+        assert_eq!(
+            bark_evidence_collector(members, actor, effective_round),
+            Some(member(4)),
+            "standby collector Member 4 woken at round 3 must stay collector instead of shifting to Member 5"
+        );
     }
 }

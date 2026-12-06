@@ -681,7 +681,7 @@ impl FederatedBarkRuntime {
         let mut transition = exit_transition(
             self.member_id,
             accepted_plan,
-            accepted_plan.operation_id,
+            action.latest_operation_id,
             &plan,
             projection,
             &evidence,
@@ -796,11 +796,7 @@ impl FederatedBarkRuntime {
         let mut transition = exit_transition(
             self.member_id,
             accepted_plan,
-            if custody_attempt.entry.operation_id == accepted_plan.operation_id {
-                registered_entry.operation_id
-            } else {
-                custody_attempt.entry.operation_id
-            },
+            exit_publish_predecessor_operation_id(&custody_attempt.entry, registered_entry),
             &plan,
             projection,
             &evidence,
@@ -1023,5 +1019,74 @@ impl FederatedBarkRuntime {
                 })
             })
             .collect()
+    }
+}
+
+fn exit_publish_predecessor_operation_id(
+    custody_entry: &FederationJournalEntry,
+    registered_entry: &FederationJournalEntry,
+) -> cdk_common::federation::FederationOperationId {
+    if custody_entry.index > registered_entry.index {
+        custody_entry.operation_id
+    } else {
+        registered_entry.operation_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cdk_common::federation::{
+        FederationApplicationState, FederationId, FederationJournalDigest, FederationJournalEntry,
+        FederationOperation, FederationOperationEnvelope, FederationOperationId,
+    };
+
+    use super::exit_publish_predecessor_operation_id;
+
+    fn entry_at(index: u64, marker: u8) -> FederationJournalEntry {
+        FederationJournalEntry {
+            index,
+            operation_id: FederationOperationId::from_bytes([marker; 32]),
+            conflict_keys: Vec::new(),
+            envelope: FederationOperationEnvelope::new(
+                FederationId::from_bytes([1; 32]),
+                FederationOperation::AddressAllocation(
+                    cdk_common::federation::FederationAddressAllocationOperation {
+                        quote: format!("q-{marker}"),
+                        application_id:
+                            cdk_common::federation::FederationFrostApplicationId::from_bytes(
+                                [1; 32],
+                            )
+                            .expect("app id"),
+                        application_key_epoch: 1,
+                        keychain: cdk_common::federation::FederationAddressKeychain::Internal,
+                    },
+                ),
+            ),
+            previous_order_digest: FederationJournalDigest::from_bytes([0; 32]),
+            order_digest: FederationJournalDigest::from_bytes([marker; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        }
+    }
+
+    #[test]
+    fn exit_publish_predecessor_follows_latest_of_registered_and_failover() {
+        let plan = entry_at(1, 1);
+        let failover_during_planned = entry_at(2, 2);
+        let registered = entry_at(3, 3);
+        let failover_during_registered = entry_at(4, 4);
+
+        assert_eq!(
+            exit_publish_predecessor_operation_id(&plan, &registered),
+            registered.operation_id
+        );
+        assert_eq!(
+            exit_publish_predecessor_operation_id(&failover_during_planned, &registered),
+            registered.operation_id
+        );
+        assert_eq!(
+            exit_publish_predecessor_operation_id(&failover_during_registered, &registered),
+            failover_during_registered.operation_id
+        );
     }
 }

@@ -404,6 +404,7 @@ pub(super) fn validate_federation_mint_quote_states_for_signing(
     expected_amounts: &[Amount<CurrencyUnit>],
     signatures_present: usize,
     expected_signature_count: usize,
+    operation_owns_existing_signatures: bool,
 ) -> Result<(), Error> {
     if quotes.len() != expected_amounts.len() {
         return Err(Error::Internal);
@@ -411,12 +412,18 @@ pub(super) fn validate_federation_mint_quote_states_for_signing(
 
     for (quote, amount_issued) in quotes.iter().zip(expected_amounts) {
         match quote.state() {
-            MintQuoteState::Paid => {}
+            MintQuoteState::Paid => {
+                if signatures_present != 0 {
+                    return Err(Error::BlindedMessageAlreadySigned);
+                }
+            }
             MintQuoteState::Issued => {
                 if quote.amount_issued() < amount_issued.clone() {
                     return Err(Error::IssuedQuote);
                 }
-                if signatures_present != expected_signature_count {
+                if signatures_present != expected_signature_count
+                    || !operation_owns_existing_signatures
+                {
                     return Err(Error::IssuedQuote);
                 }
             }

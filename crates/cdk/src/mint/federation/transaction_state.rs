@@ -10,16 +10,18 @@ use cdk_common::database::mint::FederationJournalEntryKey;
 use cdk_common::error::Error;
 use cdk_common::federation::{
     add_pending_federation_onchain_intent_in_tx, authorize_federation_transaction_broadcast_in_tx,
-    load_federation_accepted_transaction_in_tx, load_federation_chain_utxos_in_tx,
+    federation_onchain_change_allocation_key, load_federation_accepted_transaction_in_tx,
+    load_federation_address_allocation_in_tx, load_federation_chain_utxos_in_tx,
     load_federation_onchain_intent_in_tx, load_federation_utxo_reservation_in_tx,
     mark_federation_transaction_signed_in_tx, read_federation_accepted_transaction,
-    read_federation_chain_utxos, read_federation_state, read_federation_transaction_lineage,
-    record_federation_transaction_broadcast_observation_in_tx,
+    read_federation_address_allocation, read_federation_chain_utxos, read_federation_state,
+    read_federation_transaction_lineage, record_federation_transaction_broadcast_observation_in_tx,
     reserve_federation_chain_utxos_in_tx, FederationAcceptedTransaction,
-    FederationAcceptedTransactionState, FederationChainObservationState, FederationError,
-    FederationJournalEntry, FederationOnchainPaymentIntent, FederationOnchainPaymentIntentRecord,
-    FederationOperation, FederationOperationId, FederationOperationStatus,
-    FederationSignedTransaction, FederationTransactionBroadcastIntent,
+    FederationAcceptedTransactionState, FederationAddressAllocation,
+    FederationAddressAllocationScope, FederationAddressKeychain, FederationChainObservationState,
+    FederationError, FederationJournalEntry, FederationOnchainPaymentIntent,
+    FederationOnchainPaymentIntentRecord, FederationOperation, FederationOperationId,
+    FederationOperationStatus, FederationSignedTransaction, FederationTransactionBroadcastIntent,
     FederationTransactionBroadcastObservation, FederationTransactionProposal,
     FederationTransactionProposalId, FederationTransactionScope, FederationTransactionState,
     FederationTransactionStateOutcome, LoadedFederationTransactionLineage, MemberId,
@@ -79,6 +81,20 @@ impl Mint {
                     .await?;
             let chain_state =
                 load_federation_chain_utxos_in_tx(&mut transaction, &outpoints).await?;
+            if proposal.change_output.is_some() {
+                let change_scope = FederationAddressAllocationScope {
+                    application_id: proposal.scope.application_id,
+                    application_key_epoch: proposal.scope.application_key_epoch,
+                };
+                let change_key = federation_onchain_change_allocation_key(proposal.batch_id);
+                let change_allocation = load_federation_address_allocation_in_tx(
+                    &mut transaction,
+                    change_scope,
+                    &change_key,
+                )
+                .await?;
+                validate_change_output_allocation(proposal, change_allocation.as_ref())?;
+            }
 
             let outcome = match lineage.accepted_transaction(proposal_id) {
                 Some(existing) => {
@@ -171,10 +187,43 @@ impl Mint {
         &self,
         proposal_id: FederationTransactionProposalId,
     ) -> Result<FederationAcceptedTransaction, Error> {
+        self.federation_transaction_authorization(proposal_id, false)
+            .await
+    }
+
+    /// Authorize post-signing FROST aggregate-result recording for an exact locally applied transaction.
+    ///
+    /// Permits `Signed`, `BroadcastPending`, and `Broadcast` states in addition to `Accepted`
+    /// so delayed Round 3 aggregate-result notifications are validated instead of failing after
+    /// `TransactionSigned` applies.
+    pub async fn federation_transaction_aggregate_authorization(
+        &self,
+        proposal_id: FederationTransactionProposalId,
+    ) -> Result<FederationAcceptedTransaction, Error> {
+        self.federation_transaction_authorization(proposal_id, true)
+            .await
+    }
+
+    async fn federation_transaction_authorization(
+        &self,
+        proposal_id: FederationTransactionProposalId,
+        allow_signed: bool,
+    ) -> Result<FederationAcceptedTransaction, Error> {
         let accepted = read_federation_accepted_transaction(&self.localstore(), proposal_id)
             .await?
             .ok_or_else(|| invalid("transaction is not accepted for signing"))?;
-        if accepted.state != FederationAcceptedTransactionState::Accepted {
+        let state_allowed = if allow_signed {
+            matches!(
+                accepted.state,
+                FederationAcceptedTransactionState::Accepted
+                    | FederationAcceptedTransactionState::Signed
+                    | FederationAcceptedTransactionState::BroadcastPending
+                    | FederationAcceptedTransactionState::Broadcast
+            )
+        } else {
+            accepted.state == FederationAcceptedTransactionState::Accepted
+        };
+        if !state_allowed {
             return Err(invalid("transaction is not active for signing"));
         }
         let runtime = self
@@ -227,6 +276,17 @@ impl Mint {
             .collect::<Vec<_>>();
         let chain_state = read_federation_chain_utxos(&self.localstore(), &outpoints).await?;
         ensure_existing_reservations(&lineage, &chain_state, &accepted)?;
+        if accepted.proposal.change_output.is_some() {
+            let change_scope = FederationAddressAllocationScope {
+                application_id: accepted.proposal.scope.application_id,
+                application_key_epoch: accepted.proposal.scope.application_key_epoch,
+            };
+            let change_key = federation_onchain_change_allocation_key(accepted.proposal.batch_id);
+            let change_allocation =
+                read_federation_address_allocation(&self.localstore(), change_scope, &change_key)
+                    .await?;
+            validate_change_output_allocation(&accepted.proposal, change_allocation.as_ref())?;
+        }
         let recomputed = runtime.revalidate_accepted_onchain_transaction_proposal(
             &chain_state,
             lineage.intents(),
@@ -528,6 +588,26 @@ fn ensure_existing_reservations(
                 "accepted transaction wallet reservation is not materialized",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_change_output_allocation(
+    proposal: &FederationTransactionProposal,
+    allocation: Option<&FederationAddressAllocation>,
+) -> Result<(), Error> {
+    let Some(change) = &proposal.change_output else {
+        return Ok(());
+    };
+    let allocation = allocation.ok_or_else(|| {
+        invalid("transaction change output has no accepted internal address allocation")
+    })?;
+    if allocation.keychain != FederationAddressKeychain::Internal
+        || allocation.derivation_index != change.derivation_index
+    {
+        return Err(invalid(
+            "transaction change output does not match its accepted internal address allocation",
+        ));
     }
     Ok(())
 }

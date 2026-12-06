@@ -608,6 +608,16 @@ mod test {
 
     #[cfg(feature = "federation-bark")]
     #[tokio::test]
+    async fn federation_bark_evidence_certificate_state_transfer_install() {
+        cdk_sql_common::federation_bark_test_support::federation_bark_evidence_certificate_state_transfer_install(
+            provide_db("federation_bark_evidence_cert_source".to_string()).await,
+            provide_db("federation_bark_evidence_cert_installed".to_string()).await,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "federation-bark")]
+    #[tokio::test]
     async fn federation_bark_action_reads() {
         cdk_sql_common::federation_bark_test_support::federation_bark_action_reads(
             provide_db("federation_bark_action_reads".to_string()).await,

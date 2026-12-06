@@ -274,3 +274,94 @@ async fn federated_mint_connector_sets_auth_wallet_on_all_members() {
         assert_eq!(member.auth_wallet_set_count(), 2);
     }
 }
+
+#[tokio::test]
+async fn federated_restore_ignores_fast_malformed_member_response() {
+    let bundle = threshold_four_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let restore_outputs = blinded_change_outputs(&bundle);
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2), member_id(3), member_id(4)] {
+        let mock = MockMintConnector::new();
+        set_member_advertisement_with_keyset(&mock, &bundle, id, advertised.clone());
+        if id == member_id(1) {
+            // Fast Byzantine member returns mismatched outputs/signatures length.
+            let mut malformed = restore_response(&bundle, id, &restore_outputs);
+            malformed.signatures.pop();
+            mock._set_restore_response(Ok(malformed));
+        } else {
+            mock._set_restore_response(Ok(restore_response(&bundle, id, &restore_outputs)));
+        }
+        let member_connector: Arc<dyn MintConnector + Send + Sync> = if id == member_id(4) {
+            Arc::new(DelayedMemberConnector::new(
+                Arc::new(mock),
+                Duration::from_millis(40),
+            ))
+        } else {
+            Arc::new(mock)
+        };
+        connectors.insert(id, member_connector);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    let response = connector
+        .post_restore(RestoreRequest {
+            outputs: restore_outputs.clone(),
+        })
+        .await
+        .expect("honest threshold must succeed despite one malformed restore response");
+
+    assert_eq!(response.outputs, restore_outputs);
+    assert_aggregate_response_valid(
+        &bundle,
+        &signed_change_outputs(&restore_outputs),
+        &MintResponse {
+            signatures: response.signatures,
+        },
+    );
+}
+
+#[tokio::test]
+async fn federated_check_state_ignores_fast_malformed_member_response() {
+    let bundle = threshold_four_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let ys = vec![
+        PublicKey::from(BlsG1PublicKey::hash_to_curve(b"byz-check-state-y-1")),
+        PublicKey::from(BlsG1PublicKey::hash_to_curve(b"byz-check-state-y-2")),
+    ];
+    let expected = proof_state_response(&ys, &[State::Unspent, State::Spent]);
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2), member_id(3), member_id(4)] {
+        let mock = MockMintConnector::new();
+        set_member_advertisement_with_keyset(&mock, &bundle, id, advertised.clone());
+        if id == member_id(1) {
+            // Fast Byzantine member returns truncated/malformed states.
+            let mut malformed = expected.clone();
+            malformed.states.pop();
+            mock.set_check_state_response(Ok(malformed));
+        } else {
+            mock.set_check_state_response(Ok(expected.clone()));
+        }
+        let member_connector: Arc<dyn MintConnector + Send + Sync> = if id == member_id(4) {
+            Arc::new(DelayedMemberConnector::new(
+                Arc::new(mock),
+                Duration::from_millis(40),
+            ))
+        } else {
+            Arc::new(mock)
+        };
+        connectors.insert(id, member_connector);
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    let response = connector
+        .post_check_state(CheckStateRequest { ys })
+        .await
+        .expect("honest threshold must succeed despite one malformed check-state response");
+
+    assert_eq!(response, expected);
+}

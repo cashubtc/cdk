@@ -1363,9 +1363,10 @@ where
 }
 
 /// Journal index below which `checkpoint`'s materialized-state digest leaves
-/// out terminal entities: the retention floor it sets as the latest
-/// scheduled checkpoint, before pins, or zero with no scheduled checkpoint
-/// below it.
+/// out terminal entities: the retention floor it sets over its anchored
+/// scheduled predecessor, before pins, or zero when no anchored predecessor
+/// is present locally (first scheduled checkpoint, pre-scheduled recovery
+/// checkpoint, or state-transfer base).
 async fn federation_materialized_state_floor<C>(
     connection: &C,
     checkpoint: &FederationCheckpoint,
@@ -1373,38 +1374,41 @@ async fn federation_materialized_state_floor<C>(
 where
     C: DatabaseExecutor,
 {
-    let checkpoint_id = checkpoint
-        .id()
-        .map_err(|e| Error::Internal(format!("Invalid federation checkpoint: {e}")))?;
-    let previous = query(
-        r#"
-        SELECT checkpoint_id, checkpoint_json
-        FROM federation_checkpoints
-        WHERE checkpoint_kind = :checkpoint_kind
-          AND checkpoint_id <> :checkpoint_id
-          AND finalized_next_item_index < :finalized_next_item_index
-          AND journal_next_index <= :journal_next_index
-        ORDER BY
-            scheduled_checkpoint_sequence DESC,
-            finalized_next_item_index DESC,
-            checkpoint_id DESC
-        LIMIT 1
-        "#,
-    )?
-    .bind(
-        "checkpoint_kind",
-        checkpoint_kind_to_str(FederationCheckpointKind::Scheduled),
-    )
-    .bind("checkpoint_id", checkpoint_id.to_string())
-    .bind(
-        "finalized_next_item_index",
-        checkpoint.finalized_next_item_index as i64,
-    )
-    .bind("journal_next_index", checkpoint.journal_next_index as i64)
-    .fetch_one(connection)
-    .await?
-    .map(sql_row_to_federation_checkpoint)
-    .transpose()?;
+    let Some(anchor_id) = checkpoint.scheduled_anchor_id else {
+        return Ok(0);
+    };
+    let sql = match checkpoint.kind {
+        FederationCheckpointKind::Recovery => {
+            r#"
+            SELECT c.checkpoint_id, c.checkpoint_json
+            FROM federation_checkpoints AS c
+            INNER JOIN federation_checkpoint_quorums AS q
+                ON q.checkpoint_id = c.checkpoint_id
+            WHERE c.checkpoint_id = :checkpoint_id
+              AND c.checkpoint_kind = :checkpoint_kind
+            LIMIT 1
+            "#
+        }
+        FederationCheckpointKind::Scheduled => {
+            r#"
+            SELECT checkpoint_id, checkpoint_json
+            FROM federation_checkpoints
+            WHERE checkpoint_id = :checkpoint_id
+              AND checkpoint_kind = :checkpoint_kind
+            LIMIT 1
+            "#
+        }
+    };
+    let previous = query(sql)?
+        .bind("checkpoint_id", anchor_id.to_string())
+        .bind(
+            "checkpoint_kind",
+            checkpoint_kind_to_str(FederationCheckpointKind::Scheduled),
+        )
+        .fetch_one(connection)
+        .await?
+        .map(sql_row_to_federation_checkpoint)
+        .transpose()?;
     match previous {
         Some(previous) => Ok(federation_unpinned_retention_floor(
             connection, checkpoint, &previous,
@@ -2162,6 +2166,14 @@ where
         before: Option<u64>,
     ) -> Result<Option<FederationJournalEntry>, Self::Err> {
         federation_journal_entry(&self.inner, key, before).await
+    }
+
+    async fn get_federation_applied_conflict_key_index(
+        &mut self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err> {
+        federation_applied_conflict_key_index(&self.inner, conflict_key, before).await
     }
 
     async fn add_federation_journal_entry(
@@ -3034,6 +3046,32 @@ where
     C: DatabaseExecutor,
 {
     let row = match (key, before) {
+        (FederationJournalEntryKey::Index(operation_index), None) => {
+            query(federation_journal_entry_select!(
+                "WHERE operation_index = :operation_index"
+            ))?
+            .bind(
+                "operation_index",
+                i64::try_from(operation_index).unwrap_or(i64::MAX),
+            )
+            .fetch_one(connection)
+            .await?
+        }
+        (FederationJournalEntryKey::Index(operation_index), Some(next_index)) => {
+            if operation_index >= next_index {
+                None
+            } else {
+                query(federation_journal_entry_select!(
+                    "WHERE operation_index = :operation_index"
+                ))?
+                .bind(
+                    "operation_index",
+                    i64::try_from(operation_index).unwrap_or(i64::MAX),
+                )
+                .fetch_one(connection)
+                .await?
+            }
+        }
         (FederationJournalEntryKey::Operation(operation_id), None) => {
             query(federation_journal_entry_select!(
                 "WHERE operation_id = :operation_id ORDER BY operation_index DESC LIMIT 1"
@@ -3050,7 +3088,7 @@ where
                  LIMIT 1"
             ))?
             .bind("operation_id", operation_id.to_string())
-            .bind("next_index", next_index as i64)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
             .fetch_one(connection)
             .await?
         }
@@ -3076,12 +3114,69 @@ where
                 )"
             ))?
             .bind("conflict_key_json", serde_json::to_string(conflict_key)?)
-            .bind("next_index", next_index as i64)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
             .fetch_one(connection)
             .await?
         }
     };
     row.map(sql_row_to_federation_journal_entry).transpose()
+}
+
+/// Highest `operation_index` of an `Applied` journal entry that reserved
+/// `conflict_key`, optionally restricted to indices strictly below `before`.
+async fn federation_applied_conflict_key_index<C>(
+    connection: &C,
+    conflict_key: &FederationOperationConflictKey,
+    before: Option<u64>,
+) -> Result<Option<u64>, Error>
+where
+    C: DatabaseExecutor,
+{
+    let conflict_key_json = serde_json::to_string(conflict_key)?;
+    let status_applied = status_to_str(FederationOperationStatus::Applied);
+    let column = match before {
+        None => {
+            query(
+                r#"
+                SELECT k.operation_index
+                FROM federation_journal_conflict_keys AS k
+                INNER JOIN federation_journal_entries AS e
+                    ON e.operation_index = k.operation_index
+                WHERE k.conflict_key_json = :conflict_key_json
+                  AND e.status = :status
+                ORDER BY k.operation_index DESC
+                LIMIT 1
+                "#,
+            )?
+            .bind("conflict_key_json", conflict_key_json)
+            .bind("status", status_applied)
+            .pluck(connection)
+            .await?
+        }
+        Some(next_index) => {
+            query(
+                r#"
+                SELECT k.operation_index
+                FROM federation_journal_conflict_keys AS k
+                INNER JOIN federation_journal_entries AS e
+                    ON e.operation_index = k.operation_index
+                WHERE k.conflict_key_json = :conflict_key_json
+                  AND k.operation_index < :next_index
+                  AND e.status = :status
+                ORDER BY k.operation_index DESC
+                LIMIT 1
+                "#,
+            )?
+            .bind("conflict_key_json", conflict_key_json)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
+            .bind("status", status_applied)
+            .pluck(connection)
+            .await?
+        }
+    };
+    column
+        .map(|col| Ok::<u64, Error>(column_as_number!(col)))
+        .transpose()
 }
 
 /// The stored checkpoint `selector` names.
@@ -3400,6 +3495,19 @@ where
         federation_journal_entry(&*conn, key, before).await
     }
 
+    async fn get_federation_applied_conflict_key_index(
+        &self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        federation_applied_conflict_key_index(&*conn, conflict_key, before).await
+    }
+
     async fn get_federation_journal_entries_by_keys(
         &self,
         operation_ids: &[FederationOperationId],
@@ -3449,7 +3557,7 @@ where
                             )"
                         ))?
                         .bind_vec("operation_ids", chunk.to_vec())?
-                        .bind("next_index", next_index as i64)
+                        .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
                         .fetch_all(&*conn)
                         .await?
                     }
@@ -3494,7 +3602,7 @@ where
                             )"
                         ))?
                         .bind_vec("conflict_keys", chunk.to_vec())?
-                        .bind("next_index", next_index as i64)
+                        .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
                         .fetch_all(&*conn)
                         .await?
                     }
@@ -3559,6 +3667,55 @@ where
                     Error::Internal(format!("Invalid federation application state: {e}"))
                 })?;
                 states.insert(operation_id, (operation_index, application));
+            }
+        }
+        Ok(states)
+    }
+
+    async fn get_federation_journal_application_states_by_indices(
+        &self,
+        operation_indices: &[u64],
+    ) -> Result<std::collections::BTreeMap<u64, FederationApplicationState>, Self::Err> {
+        if operation_indices.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let unique_indices = operation_indices
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
+            .collect::<Vec<_>>();
+        let mut states = std::collections::BTreeMap::new();
+        for chunk in unique_indices.chunks(FEDERATION_SQL_IN_CLAUSE_CHUNK_SIZE) {
+            let rows = query(
+                r#"
+                SELECT operation_index, status, rejection_json
+                FROM federation_journal_entries
+                WHERE operation_index IN (:operation_indices)
+                ORDER BY operation_index ASC
+                "#,
+            )?
+            .bind_vec("operation_indices", chunk.to_vec())?
+            .fetch_all(&*conn)
+            .await?;
+            for row in rows {
+                unpack_into!(let (operation_index, status, rejection_json) = row);
+                let operation_index: u64 = column_as_number!(operation_index);
+                let application = FederationApplicationState::from_parts(
+                    operation_index,
+                    status_from_str(&column_as_string!(&status))?,
+                    optional_json(&rejection_json, "journal rejection")?,
+                )
+                .map_err(|e| {
+                    Error::Internal(format!("Invalid federation application state: {e}"))
+                })?;
+                states.insert(operation_index, application);
             }
         }
         Ok(states)

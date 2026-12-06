@@ -1168,7 +1168,7 @@ impl Mint {
             // outputs, which are all this observation reports.
             let mut tx = self.localstore.begin_transaction().await?;
             let internally_settled = self
-                .federation_internal_settlement_amount_before(&mut tx, &quote, u64::MAX)
+                .federation_internal_settlement_amount_before(&mut tx, &quote, None)
                 .await;
             tx.rollback().await?;
             let chain_credited = quote
@@ -1199,6 +1199,16 @@ impl Mint {
                 quote.payment_method.clone(),
             ))
             .ok_or(Error::UnsupportedUnit)?;
+        let mut tx = self.localstore.begin_transaction().await?;
+        let internally_settled = self
+            .federation_internal_settlement_amount_before(&mut tx, &quote, None)
+            .await;
+        tx.rollback().await?;
+        let internally_settled = internally_settled?;
+        let mut external_paid = quote
+            .amount_paid()
+            .checked_sub(&internally_settled)
+            .map_err(|_| Error::AmountOverflow)?;
         let payments = processor
             .check_incoming_payment_status(&quote.request_lookup_id)
             .await?;
@@ -1229,12 +1239,13 @@ impl Mint {
                 payment_label = Some(durable_payment_label);
                 payment_id = Some(candidate_payment_id);
             }
-            observed_quote.add_payment(amount, payment.payment_id, None)?;
+            observed_quote.add_payment(amount.clone(), payment.payment_id, None)?;
+            external_paid = external_paid
+                .checked_add(&amount)
+                .map_err(|_| Error::AmountOverflow)?;
         }
 
-        if observed_quote.state() != MintQuoteState::Paid
-            || observed_quote.amount_paid().value() == 0
-        {
+        if observed_quote.state() != MintQuoteState::Paid || external_paid.value() == 0 {
             return Ok(None);
         }
         if payment_id.is_none() {
@@ -1250,7 +1261,7 @@ impl Mint {
             observer: config.member_id(),
             method: observed_quote.payment_method.clone(),
             state: MintQuoteState::Paid,
-            amount_paid: observed_quote.amount_paid().into(),
+            amount_paid: external_paid.into(),
             amount_issued: observed_quote.amount_issued().into(),
             payment_id,
             payment_proof: None,
@@ -1558,22 +1569,17 @@ impl Mint {
             return Ok(Vec::new());
         }
 
-        let operation_ids = entries
-            .iter()
-            .map(|entry| entry.operation_id)
-            .collect::<Vec<_>>();
+        let operation_indices = entries.iter().map(|entry| entry.index).collect::<Vec<_>>();
         let persisted_states = self
             .localstore
-            .get_federation_journal_application_states(&operation_ids)
+            .get_federation_journal_application_states_by_indices(&operation_indices)
             .await?;
 
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut pending_batch: Vec<&FederationJournalEntry> = Vec::new();
 
         for entry in entries {
-            let persisted = persisted_states
-                .get(&entry.operation_id)
-                .map(|(_, state)| state);
+            let persisted = persisted_states.get(&entry.index);
             match persisted {
                 Some(
                     state @ (FederationApplicationState::Applied {}
@@ -2216,7 +2222,45 @@ impl Mint {
                 {
                     Ok(proofs) => proofs,
                     Err(database::Error::Duplicate | database::Error::AttemptUpdateSpentProof) => {
-                        tx.get_proofs(&prepared.input_ys).await?
+                        let proof_states = tx.get_proofs_states(&prepared.input_ys).await?;
+                        if !proof_states.is_empty()
+                            && proof_states
+                                .iter()
+                                .all(|state| *state == Some(State::Spent))
+                        {
+                            let existing_signatures =
+                                tx.get_blind_signatures(&prepared.blinded_secrets).await?;
+                            let signatures_present = existing_signatures
+                                .iter()
+                                .filter(|sig| sig.is_some())
+                                .count();
+                            if signatures_present == existing_signatures.len()
+                                && signatures_present > 0
+                            {
+                                return Err(BatchEntryError::NeedsSingleOpFallback);
+                            }
+                            return Err(Error::TokenAlreadySpent.into());
+                        }
+                        if proof_states.contains(&Some(State::Spent)) {
+                            return Err(Error::TokenAlreadySpent.into());
+                        }
+                        if proof_states.iter().any(|state| {
+                            matches!(
+                                state,
+                                Some(State::Pending | State::Reserved | State::PendingSpent)
+                            )
+                        }) {
+                            return Err(Error::TokenPending.into());
+                        }
+                        if !proof_states.is_empty()
+                            && proof_states
+                                .iter()
+                                .all(|state| *state == Some(State::Unspent))
+                        {
+                            tx.get_proofs(&prepared.input_ys).await?
+                        } else {
+                            return Err(Error::TokenPending.into());
+                        }
                     }
                     Err(err) => return Err(err.into()),
                 };
@@ -2230,15 +2274,8 @@ impl Mint {
 
                 match proofs.state {
                     State::Unspent if signatures_present == 0 => {}
-                    State::Unspent if signatures_present == existing_signatures.len() => {
-                        return Err(Error::BlindedMessageAlreadySigned.into());
-                    }
                     State::Unspent => {
-                        return Err(Error::Custom(
-                            "federation swap found partially persisted signatures for fresh inputs"
-                                .to_string(),
-                        )
-                        .into());
+                        return Err(Error::BlindedMessageAlreadySigned.into());
                     }
                     State::Spent
                         if signatures_present == existing_signatures.len()
@@ -2274,7 +2311,13 @@ impl Mint {
                         operation.request.outputs(),
                         &prepared.swap_plan.operation,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => {
+                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
+                        }
+                        other => BatchEntryError::from(other),
+                    })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, None)
                         .await?;
                     tx.add_completed_operation(
@@ -2353,18 +2396,28 @@ impl Mint {
                     .iter()
                     .filter(|sig| sig.is_some())
                     .count();
-                if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                    return Err(Error::Custom(
-                        "federation mint replay found partially persisted signatures".to_string(),
-                    )
-                    .into());
-                }
+                let operation_owns_existing_signatures = if signatures_present == 0 {
+                    false
+                } else {
+                    let op_uuid = federation_operation_uuid(entry.operation_id);
+                    let existing_op_secrets =
+                        tx.get_blinded_secrets_by_operation_id(&op_uuid).await?;
+                    existing_op_secrets.len() == prepared.blinded_secrets.len()
+                        && prepared
+                            .blinded_secrets
+                            .iter()
+                            .all(|secret| existing_op_secrets.contains(secret))
+                };
                 validate_federation_mint_quote_states_for_signing(
                     &quotes,
                     &expected_amounts,
                     signatures_present,
                     existing_signatures.len(),
+                    operation_owns_existing_signatures,
                 )?;
+                if signatures_present != 0 && signatures_present != existing_signatures.len() {
+                    return Err(Error::BlindedMessageAlreadySigned.into());
+                }
 
                 for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
                     let required_amount = quote
@@ -2442,7 +2495,13 @@ impl Mint {
                         prepared.input.outputs(),
                         &operation_record,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => {
+                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
+                        }
+                        other => BatchEntryError::from(other),
+                    })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, quote_id)
                         .await?;
                     let fee_by_keyset = HashMap::new();
@@ -2658,12 +2717,12 @@ impl Mint {
     ) -> Result<bool, Error> {
         if let Some(persisted_entry) = self
             .localstore
-            .get_federation_journal_entry(
-                FederationJournalEntryKey::Operation(entry.operation_id),
-                None,
-            )
+            .get_federation_journal_entry(FederationJournalEntryKey::Index(entry.index), None)
             .await?
         {
+            if persisted_entry.operation_id != entry.operation_id {
+                return Err(Error::Internal);
+            }
             match persisted_entry.status() {
                 FederationOperationStatus::Applied => return Ok(false),
                 FederationOperationStatus::Rejected => {
@@ -3134,20 +3193,6 @@ impl Mint {
         recovery_state.save(transaction).await
     }
 
-    async fn require_prior_applied_melt_quote(
-        &self,
-        quote: &QuoteId,
-        max_operation_index: u64,
-    ) -> Result<(), Error> {
-        self.require_prior_applied_quote_operation(
-            FederationOperationConflictKey::MeltQuote {
-                quote: quote.to_string(),
-            },
-            max_operation_index,
-        )
-        .await
-    }
-
     async fn require_prior_applied_mint_quote(
         &self,
         quote: &QuoteId,
@@ -3181,12 +3226,9 @@ impl Mint {
         history_start: Option<u64>,
     ) -> Result<(), Error> {
         let applied_before = tx
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&quote_key), None)
+            .get_federation_applied_conflict_key_index(&quote_key, Some(max_operation_index))
             .await?
-            .is_some_and(|entry| {
-                entry.index < max_operation_index
-                    && entry.status() == FederationOperationStatus::Applied
-            });
+            .is_some();
 
         if applied_before {
             return Ok(());
@@ -3229,12 +3271,9 @@ impl Mint {
     ) -> Result<(), Error> {
         let applied_before = self
             .localstore
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&quote_key), None)
+            .get_federation_applied_conflict_key_index(&quote_key, Some(max_operation_index))
             .await?
-            .is_some_and(|entry| {
-                entry.index < max_operation_index
-                    && entry.status() == FederationOperationStatus::Applied
-            });
+            .is_some();
 
         if applied_before {
             return Ok(());
@@ -3341,7 +3380,7 @@ impl Mint {
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         self.federation_internal_settlement_amount_before_with_history_start(
             tx,
@@ -3356,7 +3395,7 @@ impl Mint {
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
         preloaded_history_start: Option<Option<u64>>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         let mut total = Amount::new(0, quote.unit.clone());
@@ -3398,45 +3437,34 @@ impl Mint {
     }
 
     /// Whether the accepted melt of `melt_quote` applied before
-    /// `before_operation_index`.
+    /// `before_operation_index` (or at any index when `None`).
     async fn federation_melt_applied_before_with_history_start(
         &self,
         tx: &mut database::mint::DynMintTransaction,
         melt_quote: &QuoteId,
-        before_operation_index: u64,
+        before_operation_index: Option<u64>,
         preloaded_history_start: Option<Option<u64>>,
     ) -> Result<bool, Error> {
         let key = FederationOperationConflictKey::Melt {
             quote: melt_quote.to_string(),
         };
-        let mut before = before_operation_index;
-        // A conflicting melt on the same quote is ordered but rejected; look
-        // past it for the applied one.
-        while let Some(entry) = tx
-            .get_federation_journal_entry(
-                FederationJournalEntryKey::ConflictKey(&key),
-                Some(before),
-            )
-            .await?
-        {
-            if entry.status() == FederationOperationStatus::Applied
-                && matches!(entry.envelope.operation, FederationOperation::Melt(_))
-            {
-                return Ok(true);
-            }
-            if entry.index >= before {
-                return Err(Error::Internal);
-            }
-            before = entry.index;
-        }
-        // No retained melt is ordered before the operation. A melt applied
-        // later does not count. Otherwise the melt left the retained history
-        // (a state transfer base or the retention floor), which lies at or
-        // before the operation being checked.
         if tx
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), None)
+            .get_federation_applied_conflict_key_index(&key, before_operation_index)
             .await?
-            .is_some_and(|entry| entry.status() == FederationOperationStatus::Applied)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // No retained applied melt is ordered before the operation. An applied
+        // melt at or after the bound does not count, even if a later rejected
+        // melt also recorded the same conflict key. Otherwise the melt left the
+        // retained history (a state transfer base or the retention floor),
+        // which lies at or before the operation being checked.
+        if before_operation_index.is_some()
+            && tx
+                .get_federation_applied_conflict_key_index(&key, None)
+                .await?
+                .is_some()
         {
             return Ok(false);
         }
@@ -3444,18 +3472,19 @@ impl Mint {
             Some(history_start) => history_start,
             None => self.federation_history_start().await?,
         };
-        Ok(history_start.is_some_and(|history_start| history_start <= before_operation_index))
+        Ok(history_start.is_some_and(|history_start| {
+            before_operation_index.is_none_or(|bound| history_start <= bound)
+        }))
     }
 
     /// Whether consensus evidence covers `required_amount` paid to `quote`
     /// before the operation at `before_operation_index`.
     ///
-    /// Two kinds of evidence exist: a payment observation quorum for payments
-    /// a backend saw, and applied internal settlements. On-chain observations
-    /// report only the accepted chain outputs, so internal settlements add to
-    /// them. Other methods' observations report the quote's cumulative paid
-    /// amount, which may already include an internal settlement, so the two
-    /// are alternatives there and never add up.
+    /// Two kinds of evidence exist: a payment observation quorum for external
+    /// payments a backend saw, and applied internal melt settlements. External
+    /// payment observations report only external payments, so internal
+    /// settlements add to them across every payment method without double
+    /// counting.
     async fn federation_mint_payment_evidence_covers_amount(
         &self,
         tx: &mut database::mint::DynMintTransaction,
@@ -3488,20 +3517,16 @@ impl Mint {
             .federation_internal_settlement_amount_before_with_history_start(
                 tx,
                 quote,
-                before_operation_index,
+                Some(before_operation_index),
                 Some(history_start),
             )
             .await?;
         if &internal >= required_amount {
             return Ok(true);
         }
-        let observed_required = if quote.payment_method.is_onchain() {
-            required_amount
-                .checked_sub(&internal)
-                .map_err(|_| Error::AmountOverflow)?
-        } else {
-            required_amount.clone()
-        };
+        let observed_required = required_amount
+            .checked_sub(&internal)
+            .map_err(|_| Error::AmountOverflow)?;
         self.federation_mint_payment_quorum_covers_amount_at_or_before(
             quote,
             &observed_required,
@@ -3872,7 +3897,7 @@ impl Mint {
         .await
     }
 
-    async fn apply_mint_payment_observations_to_quote_with_history_start(
+    pub(super) async fn apply_mint_payment_observations_to_quote_with_history_start(
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &mut database::mint::Acquired<MintQuote>,
@@ -3880,21 +3905,17 @@ impl Mint {
         preloaded_history_start: Option<u64>,
     ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
         let mut paid_notification = None;
-        // On-chain observations report only accepted chain outputs. An
-        // internal settlement credits the quote apart from them, so it is
-        // left out when comparing; other methods report the quote's
-        // cumulative paid amount.
-        let internally_settled = if quote.payment_method.is_onchain() {
-            self.federation_internal_settlement_amount_before_with_history_start(
+        // External payment observations report only external payments observed
+        // for the quote; internal melt settlements credit the quote separately
+        // and add on top of external observations across all payment methods.
+        let internally_settled = self
+            .federation_internal_settlement_amount_before_with_history_start(
                 tx,
                 quote,
-                u64::MAX,
+                None,
                 Some(preloaded_history_start),
             )
-            .await?
-        } else {
-            Amount::new(0, quote.unit.clone())
-        };
+            .await?;
 
         for record in observations {
             let FederationPaymentObservation::MintQuote(observation) = &record.observation else {
@@ -4061,17 +4082,26 @@ impl Mint {
                 .iter()
                 .filter(|sig| sig.is_some())
                 .count();
-            if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                return Err(Error::Custom(
-                    "federation mint replay found partially persisted signatures".to_string(),
-                ));
-            }
+            let operation_owns_existing_signatures = if signatures_present == 0 {
+                false
+            } else {
+                let op_uuid = federation_operation_uuid(operation_id);
+                let existing_op_secrets = tx.get_blinded_secrets_by_operation_id(&op_uuid).await?;
+                existing_op_secrets.len() == blinded_secrets.len()
+                    && blinded_secrets
+                        .iter()
+                        .all(|secret| existing_op_secrets.contains(secret))
+            };
             validate_federation_mint_quote_states_for_signing(
                 &quotes,
                 &expected_amounts,
                 signatures_present,
                 existing_signatures.len(),
+                operation_owns_existing_signatures,
             )?;
+            if signatures_present != 0 && signatures_present != existing_signatures.len() {
+                return Err(Error::BlindedMessageAlreadySigned);
+            }
 
             for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
                 let required_amount = quote
@@ -4141,7 +4171,11 @@ impl Mint {
                     false => quote_ids.first().cloned(),
                 };
                 tx.add_blinded_messages(quote_id.as_ref(), input.outputs(), &operation_record)
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
+                    })?;
                 tx.add_blind_signatures(&blinded_secrets, &signatures, quote_id)
                     .await?;
                 let fee_by_keyset = HashMap::new();
@@ -4247,7 +4281,53 @@ impl Mint {
             {
                 Ok(proofs) => proofs,
                 Err(database::Error::Duplicate | database::Error::AttemptUpdateSpentProof) => {
-                    tx.get_proofs(&input_ys).await?
+                    let proof_states = tx.get_proofs_states(&input_ys).await?;
+                    if !proof_states.is_empty()
+                        && proof_states
+                            .iter()
+                            .all(|state| *state == Some(State::Spent))
+                    {
+                        let existing_signatures = tx.get_blind_signatures(&blinded_secrets).await?;
+                        let signatures_present = existing_signatures
+                            .iter()
+                            .filter(|sig| sig.is_some())
+                            .count();
+                        if signatures_present == existing_signatures.len()
+                            && signatures_present > 0
+                            && completed_swap
+                        {
+                            let share_set =
+                                config.swap_signature_shares(entry, &operation.request)?;
+                            let signature_share_records =
+                                FederationSignatureShareRecord::from_accepted_journal_entry(
+                                    &share_set, entry,
+                                )?;
+                            tx.add_federation_signature_shares(&signature_share_records)
+                                .await?;
+                            return Ok((false, signature_share_records));
+                        }
+                        return Err(Error::TokenAlreadySpent);
+                    }
+                    if proof_states.contains(&Some(State::Spent)) {
+                        return Err(Error::TokenAlreadySpent);
+                    }
+                    if proof_states.iter().any(|state| {
+                        matches!(
+                            state,
+                            Some(State::Pending | State::Reserved | State::PendingSpent)
+                        )
+                    }) {
+                        return Err(Error::TokenPending);
+                    }
+                    if !proof_states.is_empty()
+                        && proof_states
+                            .iter()
+                            .all(|state| *state == Some(State::Unspent))
+                    {
+                        tx.get_proofs(&input_ys).await?
+                    } else {
+                        return Err(Error::TokenPending);
+                    }
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -4260,15 +4340,7 @@ impl Mint {
 
             match proofs.state {
                 State::Unspent if signatures_present == 0 => {}
-                State::Unspent if signatures_present == existing_signatures.len() => {
-                    return Err(Error::BlindedMessageAlreadySigned)
-                }
-                State::Unspent => {
-                    return Err(Error::Custom(
-                        "federation swap found partially persisted signatures for fresh inputs"
-                            .to_string(),
-                    ))
-                }
+                State::Unspent => return Err(Error::BlindedMessageAlreadySigned),
                 State::Spent
                     if signatures_present == existing_signatures.len()
                         && signatures_present > 0
@@ -4302,7 +4374,11 @@ impl Mint {
                 tx.add_federation_signature_shares(&signature_share_records)
                     .await?;
                 tx.add_blinded_messages(None, operation.request.outputs(), &operation_record)
-                    .await?;
+                    .await
+                    .map_err(|err| match err {
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
+                    })?;
                 tx.add_blind_signatures(&blinded_secrets, &signatures, None)
                     .await?;
                 tx.add_completed_operation(&operation_record, &fee_breakdown.per_keyset)
@@ -4747,44 +4823,85 @@ impl Mint {
         let operation_id = entry.operation_id;
         let request = MeltRequest::<QuoteId>::try_from(operation.request.clone())
             .map_err(|_| Error::UnknownQuote)?;
-        self.require_prior_applied_melt_quote(request.quote(), entry.index)
+        let config = self
+            .effective_federation_config()
+            .await?
+            .ok_or(Error::Internal)?;
+        let verification = self
+            .validate_federation_melt_request(&config, &request, operation_id)
             .await?;
-        let melt_remains_pending = match self.melt_federation(&request, operation_id).await {
-            Ok(response) => match response.state() {
-                cdk_common::MeltQuoteState::Pending => true,
-                cdk_common::MeltQuoteState::Paid => false,
-                cdk_common::MeltQuoteState::Unpaid
-                | cdk_common::MeltQuoteState::Failed
-                | cdk_common::MeltQuoteState::Unknown => return Err(Error::Internal),
-            },
-            Err(Error::PaymentFailed) => true,
-            Err(err) => return Err(err),
-        };
+        let was_already_paid = self
+            .check_terminal_paid_federation_melt_replay(request.quote(), &request)
+            .await?;
+        let history_start = self.federation_history_start().await?;
 
         let mut transaction = self.localstore.begin_transaction().await?;
         let outcome = async {
-            let quote = transaction
-                .get_melt_quote(request.quote())
-                .await?
-                .ok_or(Error::UnknownQuote)?;
-            if melt_remains_pending {
-                let runtime = self.federation_config().ok_or(Error::Internal)?;
-                persist_pending_onchain_intent(
-                    &mut transaction,
-                    runtime,
-                    &quote,
-                    operation_id,
-                    federation_accepted_order(entry),
-                )
-                .await
-            } else if quote.state == cdk_common::MeltQuoteState::Paid {
-                Ok(())
-            } else {
-                Err(Error::Internal)
+            Self::require_prior_applied_quote_operation_in_tx(
+                &mut transaction,
+                FederationOperationConflictKey::MeltQuote {
+                    quote: request.quote().to_string(),
+                },
+                entry.index,
+                history_start,
+            )
+            .await?;
+
+            let execution = crate::mint::melt::shared::execute_federation_melt_in_transaction(
+                &mut transaction,
+                &config,
+                &request,
+                verification,
+                operation_id,
+                Some(entry),
+            )
+            .await?;
+
+            match execution.response.state() {
+                cdk_common::MeltQuoteState::Pending => {
+                    let quote = transaction
+                        .get_melt_quote(request.quote())
+                        .await?
+                        .ok_or(Error::UnknownQuote)?;
+                    persist_pending_onchain_intent(
+                        &mut transaction,
+                        &config,
+                        &quote,
+                        operation_id,
+                        federation_accepted_order(entry),
+                    )
+                    .await?;
+                }
+                cdk_common::MeltQuoteState::Paid => {}
+                cdk_common::MeltQuoteState::Unpaid
+                | cdk_common::MeltQuoteState::Failed
+                | cdk_common::MeltQuoteState::Unknown => return Err(Error::Internal),
             }
+
+            #[cfg(test)]
+            if crate::test_helpers::mint::should_fail_for("FEDERATION_MELT_APPLY_BEFORE_COMMIT") {
+                return Err(Error::Internal);
+            }
+
+            Ok(execution)
         }
         .await;
-        finish_federation_apply_transaction(transaction, entry, outcome).await
+        let execution = finish_federation_apply_transaction(transaction, entry, outcome).await?;
+
+        if was_already_paid {
+            self.verify_completed_federation_melt_operation(operation_id)
+                .await?;
+        }
+        if !execution.signature_share_records.is_empty() {
+            cache_committed_signature_shares(
+                &self.localstore,
+                operation_id,
+                execution.signature_share_records,
+            );
+        }
+        execution.notifications.publish(&self.pubsub_manager);
+
+        Ok(())
     }
 
     pub(in crate::mint) async fn verify_federation_inputs_with_context(

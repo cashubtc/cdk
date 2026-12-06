@@ -61,16 +61,30 @@ impl FederationNodeRuntime {
             .await?
             .filter(|_| !keep_terminal_entities)
         {
-            for _ in 0..FEDERATION_RETENTION_MAX_BATCHES_PER_PROMOTION {
-                let batch = mint
-                    .prune_federation_terminal_state(
-                        floor.journal_start,
-                        FEDERATION_RETENTION_PRUNE_BATCH_ROWS,
-                    )
-                    .await?;
-                deleted = deleted.saturating_add(batch);
-                if batch == 0 {
-                    break;
+            let trusted_floor = match db
+                .get_federation_checkpoint_quorum(FederationCheckpointSelector::Trusted)
+                .await?
+            {
+                Some(quorum) => {
+                    db.get_federation_materialized_state_floor(&quorum.checkpoint)
+                        .await?
+                }
+                None => 0,
+            };
+            let scheduled_floor = mint.federation_current_materialized_state_floor().await?;
+            let terminal_prune_floor = floor.journal_start.min(trusted_floor).min(scheduled_floor);
+            if terminal_prune_floor > 0 {
+                for _ in 0..FEDERATION_RETENTION_MAX_BATCHES_PER_PROMOTION {
+                    let batch = mint
+                        .prune_federation_terminal_state(
+                            terminal_prune_floor,
+                            FEDERATION_RETENTION_PRUNE_BATCH_ROWS,
+                        )
+                        .await?;
+                    deleted = deleted.saturating_add(batch);
+                    if batch == 0 {
+                        break;
+                    }
                 }
             }
         }

@@ -477,10 +477,7 @@ async fn failed_mint_apply_preserves_materialized_digest_and_replays_on_restart(
         .apply_federation_journal_entries(std::slice::from_ref(&mint_entry))
         .await
         .expect_err("conflicting blinded message must fail mint apply");
-    assert!(matches!(
-        err,
-        cdk::Error::Database(cdk_common::database::Error::Duplicate)
-    ));
+    assert!(matches!(err, cdk::Error::BlindedMessageAlreadySigned));
 
     let after_entries = db
         .get_federation_journal_entries(FederationIndexRange::ALL)
@@ -616,10 +613,7 @@ async fn failed_swap_apply_preserves_materialized_digest_and_replays_on_restart(
         .apply_federation_journal_entries(std::slice::from_ref(&swap_entry))
         .await
         .expect_err("conflicting blinded message must fail swap apply");
-    assert!(matches!(
-        err,
-        cdk::Error::Database(cdk_common::database::Error::Duplicate)
-    ));
+    assert!(matches!(err, cdk::Error::BlindedMessageAlreadySigned));
 
     let after_entries = db
         .get_federation_journal_entries(FederationIndexRange::ALL)

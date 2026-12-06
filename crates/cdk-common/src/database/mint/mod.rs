@@ -485,6 +485,12 @@ pub trait ProofsTransaction {
         ys: &[PublicKey],
     ) -> Result<Acquired<ProofsWithState>, Self::Err>;
 
+    /// Get [`Proofs`] states inside this transaction without requiring all rows to exist or share a single state.
+    async fn get_proofs_states(
+        &mut self,
+        ys: &[PublicKey],
+    ) -> Result<Vec<Option<State>>, Self::Err>;
+
     /// Remove [`Proofs`]
     async fn remove_proofs(
         &mut self,

@@ -994,3 +994,222 @@ async fn batch_apply_mixed_valid_and_deterministically_rejected_swaps_in_one_uni
     assert_eq!(replay[1].2.status(), FederationOperationStatus::Rejected);
     assert_eq!(replay[2].2.status(), FederationOperationStatus::Applied);
 }
+
+#[tokio::test]
+async fn apply_federation_swap_and_mint_deterministically_reject_mixed_inputs_and_reused_outputs() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Seed one spent proof (p_spent) and one signed output (out_signed).
+    let p_spent = proof_for_runtime(&runtime_config, "p2-01 spent input");
+    let out_signed = output_for_runtime(&runtime_config, b"p2-01 already signed output");
+    let seed_swap = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_spent.clone()],
+                vec![out_signed.clone()],
+            ))
+            .expect("seed swap"),
+    );
+    persist_and_apply_entry(&mint, &seed_swap).await;
+
+    // 2. Seed one pending proof (p_pending) and one pending blinded change output via a pending melt.
+    let melt_quote_id = QuoteId::new();
+    let melt_quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(
+            &runtime_config,
+            melt_quote_id.clone(),
+            pending_melt_quote_request(1_000),
+        ),
+    );
+    persist_and_apply_entry(&mint, &melt_quote_entry).await;
+
+    let p_pending = proof_for_runtime(&runtime_config, "p2-01 pending melt input");
+    let p_pending_2 = proof_for_runtime(&runtime_config, "p2-01 pending melt input 2");
+    let out_pending_change = output_for_runtime(&runtime_config, b"p2-01 pending melt change");
+    let melt_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .melt_operation(MeltRequest::new(
+                melt_quote_id,
+                vec![p_pending.clone(), p_pending_2],
+                Some(vec![out_pending_change.clone()]),
+            ))
+            .expect("pending melt operation"),
+    );
+    persist_and_apply_entry(&mint, &melt_entry).await;
+
+    // 3. Adversarial swaps that must deterministically reject (never halt / Failed):
+    let p_fresh_1 = proof_for_runtime(&runtime_config, "p2-01 fresh 1");
+    let p_fresh_2 = proof_for_runtime(&runtime_config, "p2-01 fresh 2");
+    let p_fresh_3 = proof_for_runtime(&runtime_config, "p2-01 fresh 3");
+    let p_fresh_4 = proof_for_runtime(&runtime_config, "p2-01 fresh 4");
+    let p_fresh_5 = proof_for_runtime(&runtime_config, "p2-01 fresh 5");
+    let p_fresh_6 = proof_for_runtime(&runtime_config, "p2-01 fresh 6");
+
+    // Case A: [spent, fresh]
+    let swap_spent_fresh = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_spent.clone(), p_fresh_1.clone()],
+                vec![
+                    output_for_runtime(&runtime_config, b"p2-01 case a out 1"),
+                    output_for_runtime(&runtime_config, b"p2-01 case a out 2"),
+                ],
+            ))
+            .expect("swap spent+fresh"),
+    );
+    // Case B: [spent, pending]
+    let swap_spent_pending = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_spent.clone(), p_pending.clone()],
+                vec![
+                    output_for_runtime(&runtime_config, b"p2-01 case b out 1"),
+                    output_for_runtime(&runtime_config, b"p2-01 case b out 2"),
+                ],
+            ))
+            .expect("swap spent+pending"),
+    );
+    // Case C: [pending, fresh]
+    let swap_pending_fresh = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_pending.clone(), p_fresh_2.clone()],
+                vec![
+                    output_for_runtime(&runtime_config, b"p2-01 case c out 1"),
+                    output_for_runtime(&runtime_config, b"p2-01 case c out 2"),
+                ],
+            ))
+            .expect("swap pending+fresh"),
+    );
+    // Case D: [fresh] -> [already_signed]
+    let swap_reused_output = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_fresh_3.clone()],
+                vec![out_signed.clone()],
+            ))
+            .expect("swap reused output"),
+    );
+    // Case E: [fresh, fresh] -> [already_signed, fresh_out]
+    let swap_partial_reused_output = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_fresh_4.clone(), p_fresh_5.clone()],
+                vec![
+                    out_signed.clone(),
+                    output_for_runtime(&runtime_config, b"p2-01 case e out 2"),
+                ],
+            ))
+            .expect("swap partial reused output"),
+    );
+    // Case F: [fresh] -> [pending_melt_change]
+    let swap_pending_change_output = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_fresh_6.clone()],
+                vec![out_pending_change.clone()],
+            ))
+            .expect("swap pending change output"),
+    );
+    // Follow-up valid swap to prove application continues cleanly and fresh proofs were not burned.
+    let followup_out = output_for_runtime(&runtime_config, b"p2-01 followup out");
+    let followup_swap = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(vec![p_fresh_1], vec![followup_out]))
+            .expect("followup swap"),
+    );
+
+    let batch = vec![
+        swap_spent_fresh,
+        swap_spent_pending,
+        swap_pending_fresh,
+        swap_reused_output,
+        swap_partial_reused_output,
+        swap_pending_change_output,
+        followup_swap,
+    ];
+    for entry in &batch {
+        persist_journal_entry(&localstore, entry).await;
+    }
+
+    let outcomes = mint
+        .apply_federation_journal_entries_batch(&batch, true)
+        .await
+        .expect("adversarial batch must not halt consensus");
+    assert_eq!(outcomes.len(), batch.len());
+    for (idx, (_, newly_applied, state)) in outcomes[..6].iter().enumerate() {
+        assert!(!newly_applied, "adversarial case {idx} must not apply");
+        assert_eq!(
+            state.status(),
+            FederationOperationStatus::Rejected,
+            "adversarial case {idx} must record Rejected, got {state:?}"
+        );
+    }
+    assert_eq!(outcomes[6].2.status(), FederationOperationStatus::Applied);
+    assert!(outcomes[6].1);
+
+    let frontier = localstore
+        .get_federation_checkpoint_frontier()
+        .await
+        .expect("checkpoint frontier");
+    assert_eq!(frontier.application_next_index, frontier.journal_next_index);
+
+    // Also test single-op fallback path directly for mixed inputs and partial output reuse.
+    let single_spent_fresh = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_spent, p_fresh_2.clone()],
+                vec![
+                    output_for_runtime(&runtime_config, b"p2-01 single a out 1"),
+                    output_for_runtime(&runtime_config, b"p2-01 single a out 2"),
+                ],
+            ))
+            .expect("single swap spent+fresh"),
+    );
+    let single_partial_out = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(
+                vec![p_fresh_2, p_fresh_3],
+                vec![
+                    out_signed,
+                    output_for_runtime(&runtime_config, b"p2-01 single b out 2"),
+                ],
+            ))
+            .expect("single swap partial out"),
+    );
+    let single_pending_out = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(vec![p_fresh_4], vec![out_pending_change]))
+            .expect("single swap pending out"),
+    );
+    for entry in [
+        &single_spent_fresh,
+        &single_partial_out,
+        &single_pending_out,
+    ] {
+        persist_journal_entry(&localstore, entry).await;
+        let err = mint
+            .apply_accepted_federation_operation(entry)
+            .await
+            .expect_err("single-op adversarial swap must return Err");
+        assert!(
+            crate::mint::federation::is_definitive_federation_apply_rejection(&err),
+            "single-op error must be definitive apply rejection, got {err:?}"
+        );
+    }
+}

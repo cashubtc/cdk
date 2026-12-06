@@ -146,6 +146,12 @@ canonical_hash_id!(
     "Canonical identifier for one complete unsigned transaction proposal."
 );
 
+/// Canonical internal address allocation key for an on-chain batch's change output.
+#[must_use]
+pub fn federation_onchain_change_allocation_key(batch_id: FederationOnchainBatchId) -> String {
+    format!("wallet-change-{batch_id}")
+}
+
 /// Epoch, application, network, and policy scope shared by one batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1397,6 +1403,33 @@ impl FederationFrostSigningAuthorizationReference {
                 "FROST signing authorization requires an active accepted transaction",
             ));
         }
+        Self::build(accepted, input_index)
+    }
+
+    /// Build a reference for post-signing aggregate-result validation.
+    ///
+    /// Background Round 3 aggregate-result notifications can arrive after
+    /// `TransactionSigned` or broadcast transitions advance `accepted.state`
+    /// past `Accepted`.
+    pub fn new_for_aggregate_result(
+        accepted: &FederationAcceptedTransaction,
+        input_index: usize,
+    ) -> Result<Self> {
+        if !matches!(
+            accepted.state,
+            FederationAcceptedTransactionState::Accepted
+                | FederationAcceptedTransactionState::Signed
+                | FederationAcceptedTransactionState::BroadcastPending
+                | FederationAcceptedTransactionState::Broadcast
+        ) {
+            return Err(invalid(
+                "FROST aggregate result requires an active accepted or signed transaction",
+            ));
+        }
+        Self::build(accepted, input_index)
+    }
+
+    fn build(accepted: &FederationAcceptedTransaction, input_index: usize) -> Result<Self> {
         accepted.proposal.validate()?;
         validate_policy_audit(&accepted.proposal, &accepted.policy_audit)?;
         let input_index = u32::try_from(input_index)
@@ -1490,14 +1523,34 @@ impl FederationCdkOnchainFrostAuthorization {
         derivation: &cdk_frost::SigningDerivation,
     ) -> Result<Self> {
         let reference = FederationFrostSigningAuthorizationReference::new(accepted, input_index)?;
-        Ok(Self {
+        Ok(Self::from_reference(reference, derivation))
+    }
+
+    /// Build a typed authorization for post-signing aggregate-result validation.
+    pub fn new_for_aggregate_result(
+        accepted: &FederationAcceptedTransaction,
+        input_index: usize,
+        derivation: &cdk_frost::SigningDerivation,
+    ) -> Result<Self> {
+        let reference = FederationFrostSigningAuthorizationReference::new_for_aggregate_result(
+            accepted,
+            input_index,
+        )?;
+        Ok(Self::from_reference(reference, derivation))
+    }
+
+    fn from_reference(
+        reference: FederationFrostSigningAuthorizationReference,
+        derivation: &cdk_frost::SigningDerivation,
+    ) -> Self {
+        Self {
             version: CDK_ONCHAIN_FROST_AUTHORIZATION_VERSION,
             proposal_id: reference.proposal_id(),
             input_index: reference.input_index(),
             authorization_reference: reference.commitment(),
             message: reference.sighash(),
             derivation: derivation.encode(),
-        })
+        }
     }
 
     /// Decode, bound, and fully validate a typed adapter payload.

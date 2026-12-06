@@ -3743,6 +3743,20 @@ impl FederationConsensusRuntime {
         self.journal_mut()
             .update_application_state(operation_id, application)
     }
+
+    /// Update the local application state for the exact entry at `operation_index`.
+    pub fn update_application_state_at_index(
+        &mut self,
+        operation_index: u64,
+        operation_id: FederationOperationId,
+        application: FederationApplicationState,
+    ) -> Result<FederationJournalEntry> {
+        self.journal_mut().update_application_state_at_index(
+            operation_index,
+            operation_id,
+            application,
+        )
+    }
 }
 
 fn validate_runtime_roster<I>(

@@ -35,7 +35,13 @@ pub async fn post_bark_virtual_musig_commitment(
         .map_err(federation_error_response)?;
     let commitment = signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .commit_bark_virtual_musig(&state.mint, &context, &derivation, &authorization)
+        .commit_bark_virtual_musig(
+            &state.mint,
+            &context,
+            &derivation,
+            &authorization,
+            Some(verified.sender()),
+        )
         .await
         .map_err(signing_error_response)?;
     state
@@ -78,6 +84,7 @@ pub async fn post_bark_virtual_musig_partial(
             &authorization,
             &commitments,
             &transcript,
+            Some(verified.sender()),
         )
         .await
         .map_err(signing_error_response)?;
@@ -114,7 +121,14 @@ pub async fn post_bark_threshold_dh(
         .map_err(federation_error_response)?;
     let share = signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .bark_threshold_dh(&state.mint, &context, &derivation, &authorization, &request)
+        .bark_threshold_dh(
+            &state.mint,
+            &context,
+            &derivation,
+            &authorization,
+            &request,
+            Some(verified.sender()),
+        )
         .await
         .map_err(signing_error_response)?;
     state
@@ -146,7 +160,13 @@ pub async fn post_bark_custody_abort(
         .map_err(federation_error_response)?;
     signing_runtime(&state)
         .ok_or_else(signing_unavailable_response)?
-        .abort_bark_custody(&state.mint, &context, &authorization, reason)
+        .abort_bark_custody(
+            &state.mint,
+            &context,
+            &authorization,
+            reason,
+            Some(verified.sender()),
+        )
         .await
         .map_err(signing_error_response)?;
     state

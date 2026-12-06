@@ -93,13 +93,13 @@ impl Mint {
     pub async fn federation_current_materialized_state_floor(&self) -> Result<u64, Error> {
         let db = self.localstore();
         match db
-            .get_federation_checkpoint(FederationCheckpointSelector::Latest(
+            .get_federation_checkpoint_quorum(FederationCheckpointSelector::Latest(
                 cdk_common::federation::FederationCheckpointKind::Scheduled,
             ))
             .await?
         {
-            Some(checkpoint) => Ok(db
-                .get_federation_materialized_state_floor(&checkpoint)
+            Some(quorum) => Ok(db
+                .get_federation_materialized_state_floor(&quorum.checkpoint)
                 .await?),
             None => Ok(0),
         }
@@ -361,6 +361,12 @@ fn materialized_entity_rows(
         )?));
     }
 
+    let stored_melt_quotes_index = source
+        .melt_quotes
+        .iter()
+        .map(|quote| (quote.id.to_string(), quote))
+        .collect::<HashMap<_, _>>();
+
     let mut stored_mint_quotes = source
         .mint_quotes
         .iter()
@@ -368,18 +374,14 @@ fn materialized_entity_rows(
         .collect::<HashMap<_, _>>();
     for quote in mint_quotes {
         let row = match stored_mint_quotes.remove(&quote) {
-            Some(stored) => mint_quote_row(stored)?,
+            Some(stored) => mint_quote_row(stored, &stored_melt_quotes_index)?,
             None => FederationMaterializedStateRow::new(MINT_QUOTES, quote)
                 .with_field("missing", "true"),
         };
         rows.push(FederationStateSnapshotRow::new(row));
     }
 
-    let mut stored_melt_quotes = source
-        .melt_quotes
-        .iter()
-        .map(|quote| (quote.id.to_string(), quote))
-        .collect::<HashMap<_, _>>();
+    let mut stored_melt_quotes = stored_melt_quotes_index;
     for quote in melt_quotes {
         let row = match stored_melt_quotes.remove(&quote) {
             Some(stored) => melt_quote_row(stored)?,
@@ -520,29 +522,51 @@ fn keyset_row(
 
 fn mint_quote_row(
     quote: &FederationMintQuoteState,
+    melt_quotes: &HashMap<String, &MeltQuote>,
 ) -> Result<FederationMaterializedStateRow, Error> {
-    Ok(
-        FederationMaterializedStateRow::new(MINT_QUOTES, quote.id.to_string())
-            .with_field("amount", optional_amount_value(quote.amount.as_ref()))
-            .with_field("unit", quote.unit.to_string())
-            .with_field("request", quote.request.clone())
-            .with_field("expiry", quote.expiry.to_string())
-            .with_field("amount_paid", quote.amount_paid.value().to_string())
-            .with_field("amount_issued", quote.amount_issued.value().to_string())
-            .with_field("state", quote.state.to_string())
-            .with_field("payment_method", quote.payment_method.to_string())
-            .with_field(
-                "request_lookup_id",
-                canonical_json_field(&quote.request_lookup_id)?,
-            )
-            .with_field(
-                "pubkey",
-                quote
-                    .pubkey
-                    .map(|pubkey| pubkey.to_hex())
-                    .unwrap_or_default(),
-            ),
-    )
+    let mut internal_settlements = quote
+        .payments
+        .iter()
+        .filter(|(payment_id, amount)| {
+            melt_quotes.get(payment_id).is_some_and(|melt_quote| {
+                melt_quote.state == cdk_common::MeltQuoteState::Paid
+                    && melt_quote.unit == quote.unit
+                    && melt_quote.request.to_string() == quote.request
+                    && melt_quote.amount().value() == *amount
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    internal_settlements.sort();
+    internal_settlements.dedup();
+
+    let mut row = FederationMaterializedStateRow::new(MINT_QUOTES, quote.id.to_string())
+        .with_field("amount", optional_amount_value(quote.amount.as_ref()))
+        .with_field("unit", quote.unit.to_string())
+        .with_field("request", quote.request.clone())
+        .with_field("expiry", quote.expiry.to_string())
+        .with_field("amount_paid", quote.amount_paid.value().to_string())
+        .with_field("amount_issued", quote.amount_issued.value().to_string())
+        .with_field("state", quote.state.to_string())
+        .with_field("payment_method", quote.payment_method.to_string())
+        .with_field(
+            "request_lookup_id",
+            canonical_json_field(&quote.request_lookup_id)?,
+        )
+        .with_field(
+            "pubkey",
+            quote
+                .pubkey
+                .map(|pubkey| pubkey.to_hex())
+                .unwrap_or_default(),
+        );
+    if !internal_settlements.is_empty() {
+        row = row.with_field(
+            "internal_settlements",
+            canonical_json_field(&internal_settlements)?,
+        );
+    }
+    Ok(row)
 }
 
 fn melt_quote_row(quote: &MeltQuote) -> Result<FederationMaterializedStateRow, Error> {

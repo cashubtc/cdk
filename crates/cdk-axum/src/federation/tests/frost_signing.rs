@@ -861,6 +861,13 @@ fn bark_custody_authorization_tracks_attempt_across_durable_checkpoints() {
         4,
         4,
     ));
+    assert!(!is_current(
+        Kind::EmergencyExit,
+        Phase::ExitPlanned,
+        None,
+        1,
+        1,
+    ));
     assert!(is_current(
         Kind::EmergencyExit,
         Phase::ExitRegistered,
@@ -1630,7 +1637,7 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
         .federation_config()
         .expect("runtime")
         .address_allocation_operation(
-            "batch-change",
+            cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
             application.application_id,
             1,
             FederationAddressKeychain::Internal,
@@ -1767,5 +1774,1070 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
             );
         }
     }
+    server.abort();
+}
+
+#[cfg(feature = "federation-bark")]
+#[tokio::test]
+async fn bark_custody_rejects_arbitrary_message_oracle() {
+    use cdk::federation::{
+        federation_bark_application_operation, federation_bark_custody_transcript_hash,
+        federation_bark_frost_applications, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkActionRecord, FederationBarkArtifact,
+        FederationBarkArtifactKind, FederationBarkAuthorizationReference,
+        FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkFrostApplicationConfig, FederationBarkFrostAuthorization,
+        FederationBarkFrostRegistrationAdapter, FederationBarkOperation,
+        FederationBarkPolicyConfig, FederationBarkProjectionSnapshot,
+        FederationBarkReceiveAntiDosPolicy, FederationBarkRecoveryApplicationConfig,
+        FederationBarkRecoverySetupConfig, FederationBarkSemanticPhase, FederationBarkVtxoId,
+        FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoOutput,
+        FederationBarkVtxoRecord, FederationBarkVtxoState, FederationDkgCeremonyId,
+        FederationFrostDkgContext, FederationFrostRootPublicConfig, FederationFrostRootRecord,
+        FederationFrostWalletConfig, FederationOperationId, FEDERATION_BARK_AUTHORIZATION_VERSION,
+        FEDERATION_BARK_OPERATION_VERSION,
+    };
+    use cdk_common::federation::FederationApplicationState;
+
+    let (mut public_config, first, second, third) = transport_config_three();
+    let private_configs = [first, second, third];
+    let roots = frost_roots(public_config.federation_id.to_bytes(), 3, 2);
+    let dkg_context = FederationFrostDkgContext::new(
+        &public_config,
+        FederationDkgCeremonyId::from_bytes([61; 32]),
+        1,
+    )
+    .expect("FROST context");
+    let root_record = FederationFrostRootRecord {
+        context: dkg_context,
+        member_id: member_id(1),
+        public_package: roots[0].public().encode(),
+        encrypted_root_share: roots[0]
+            .seal(
+                &SecretEncryptionKey::new([1; 32]).expect("key"),
+                &mut cdk_federation::test_support::cdk_frost::rand_core::OsRng,
+            )
+            .expect("sealed root")
+            .to_bytes(),
+    };
+    let root_public =
+        FederationFrostRootPublicConfig::from_dkg_record(&public_config, &root_record)
+            .expect("public root");
+    let server_secret =
+        cdk_common::bitcoin::secp256k1::SecretKey::from_slice(&[91; 32]).expect("server secret");
+    let server_pubkey = server_secret.public_key(&cdk_common::bitcoin::secp256k1::Secp256k1::new());
+    let policy = FederationBarkPolicyConfig::new(
+        0,
+        0,
+        10,
+        5_000,
+        18,
+        18,
+        144,
+        18,
+        30,
+        FederationBarkReceiveAntiDosPolicy::ProtectedToken,
+    )
+    .expect("Bark policy");
+    let bark_app = FederationBarkFrostApplicationConfig::new(
+        &public_config,
+        &root_public,
+        1,
+        cdk_common::bitcoin::Network::Regtest,
+        server_pubkey,
+        policy,
+    )
+    .expect("Bark application");
+    let recovery_app = FederationBarkRecoveryApplicationConfig::new(
+        &public_config,
+        &root_public,
+        FederationBarkRecoverySetupConfig {
+            application_key_epoch: 1,
+            network: cdk_common::bitcoin::Network::Regtest,
+            minimum_confirmations: 2,
+            fee_policy_version: 1,
+        },
+    )
+    .expect("Bark recovery application");
+    let applications = federation_bark_frost_applications(
+        &public_config,
+        &root_public,
+        bark_app.clone(),
+        recovery_app,
+    )
+    .expect("Bark applications");
+    public_config.frost_wallet = Some(
+        FederationFrostWalletConfig::new(&public_config, root_public.clone(), None, applications)
+            .expect("Bark wallet config"),
+    );
+    public_config.validate().expect("validated Bark config");
+
+    let bark_public = bark_app
+        .derived_public_package(&public_config, &root_public)
+        .expect("Bark public package");
+    let registration = bark_public.registration();
+    let locator = FederationBarkVtxoLocator::vtxo_custody(7);
+    let output_locator = FederationBarkVtxoLocator::vtxo_custody(8);
+    let action_id = FederationBarkActionId::from_bytes([71; 32]).expect("action id");
+    let input = FederationBarkVtxoInput {
+        vtxo_id: FederationBarkVtxoId::from_bytes([72; 36]).expect("vtxo id"),
+        locator,
+        amount: 50_000.into(),
+    };
+    use cdk_common::bitcoin::hashes::Hash;
+    let input_bytes = vec![76; 96];
+    let input_hash = FederationBarkDigest::from_bytes(
+        cdk_common::bitcoin::hashes::sha256::Hash::hash(&input_bytes).to_byte_array(),
+    )
+    .expect("input hash");
+    let input_artifact = FederationBarkArtifact {
+        kind: FederationBarkArtifactKind::Vtxo,
+        hash: input_hash,
+        bytes: input_bytes,
+    };
+    let output = FederationBarkVtxoOutput {
+        locator: output_locator,
+        amount: 50_000.into(),
+        artifact_hash: FederationBarkDigest::from_bytes([77; 32]).expect("output hash"),
+    };
+    let predecessor_operation_id = FederationOperationId::from_bytes([73; 32]);
+    let mut plan = FederationBarkActionPlan {
+        version: FEDERATION_BARK_OPERATION_VERSION,
+        action_id,
+        quote: None,
+        kind: FederationBarkActionKind::Refresh,
+        actor: member_id(1),
+        predecessor_operation_id,
+        payment_hash: None,
+        inputs: vec![input],
+        outputs: vec![output],
+        revocation_locator: None,
+        external_amount: 0.into(),
+        fee_amount: 0.into(),
+        fee_bound: 0.into(),
+        artifacts: Vec::new(),
+        certified_receive_htlcs: None,
+        external_id: FederationBarkExternalId::derive_refresh(
+            action_id,
+            predecessor_operation_id,
+            1,
+        )
+        .expect("refresh external id"),
+        signer_set: vec![member_id(1), member_id(2)],
+        attempt: 1,
+        expires_at: 880,
+    };
+    plan.bind_refresh_artifacts(800, 900, [input_artifact.clone()])
+        .expect("bind refresh artifacts");
+    let bark_op = FederationBarkOperation::ActionPlan(plan.clone());
+    let plan_commitment = bark_op.commitment().expect("plan commitment");
+    let operation = federation_bark_application_operation(bark_op.clone()).expect("app op");
+    let envelope =
+        cdk::federation::FederationOperationEnvelope::new(public_config.federation_id, operation)
+            .authorize(&private_configs[0])
+            .expect("signed envelope");
+    let mut journal = cdk::federation::InMemoryFederationJournal::new();
+    let entry = journal
+        .append(envelope)
+        .expect("append plan")
+        .entry()
+        .clone();
+
+    // Stand up 3 members with REAL validate_bark_authorization (empty fixed map)
+    // and REAL FederationBarkFrostRegistrationAdapter.
+    let transport = RouterFederationTransportRegistry::default();
+    for (index, (private, root)) in private_configs.iter().zip(roots).enumerate() {
+        let mut manager = ParticipantKeyManager::with_nonce_store(
+            root,
+            SecretEncryptionKey::new([u8::try_from(index + 201).expect("key"); 32])
+                .expect("nonce key"),
+            MemoryNonceStore::default(),
+        )
+        .expect("manager");
+        manager
+            .register_application(
+                FederationBarkFrostRegistrationAdapter::new(&bark_app).expect("bark adapter"),
+            )
+            .expect("register bark adapter");
+        let signing_runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
+            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+            [],
+        );
+        let mut state =
+            federation_route_state_for_private(public_config.clone(), private.clone()).await;
+        // Seed accepted applied journal entry + reserved VTXO + active action in Bark store.
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("seed tx");
+        tx.add_federation_journal_entry(&entry)
+            .await
+            .expect("append entry");
+        tx.record_federation_operation_application_state_deferred(
+            &entry,
+            &FederationApplicationState::Applied {},
+        )
+        .await
+        .expect("mark applied");
+        tx.advance_federation_application_frontier()
+            .await
+            .expect("advance frontier");
+        let snapshot = FederationBarkProjectionSnapshot {
+            actions: vec![FederationBarkActionRecord {
+                action_id,
+                quote: plan.quote.clone(),
+                payment_hash: plan.payment_hash,
+                action_kind: Some(FederationBarkActionKind::Refresh),
+                phase: FederationBarkSemanticPhase::RefreshPlanned,
+                signing_retry_phase: None,
+                actor: member_id(1),
+                attempt: 1,
+                origin_operation_id: entry.operation_id,
+                origin_operation_index: entry.index,
+                latest_operation_id: entry.operation_id,
+                latest_operation_index: entry.index,
+                predecessor_operation_id: Some(plan.predecessor_operation_id),
+                plan_operation_id: Some(entry.operation_id),
+                operation_commitment: plan_commitment,
+                operation: bark_op.clone(),
+                quote_settled_operation_index: None,
+            }],
+            vtxos: vec![FederationBarkVtxoRecord {
+                vtxo_id: input.vtxo_id,
+                locator,
+                amount: input.amount,
+                expiry_height: 1_000,
+                state: FederationBarkVtxoState::Reserved,
+                artifact: FederationBarkArtifact {
+                    kind: FederationBarkArtifactKind::Vtxo,
+                    hash: FederationBarkDigest::from_bytes([76; 32]).expect("hash"),
+                    bytes: vec![76; 32],
+                },
+                reservation_action_id: Some(action_id),
+                origin_operation_id: entry.operation_id,
+                origin_operation_index: entry.index,
+                latest_operation_id: entry.operation_id,
+                latest_operation_index: entry.index,
+            }],
+            ..Default::default()
+        };
+        tx.install_federation_application_rows(&snapshot.materialized_rows().expect("bark rows"))
+            .await
+            .expect("install bark snapshot");
+        tx.commit().await.expect("commit seed");
+
+        state
+            .federation
+            .set_frost_signing_for_test(Some(signing_runtime));
+        transport.insert(
+            public_config
+                .member(private.member_id)
+                .expect("member")
+                .federation_api_url
+                .clone(),
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(state),
+        );
+    }
+
+    // Compromised non-actor Member 3 attempts to get a threshold Schnorr signature
+    // over an attacker-chosen arbitrary message `[0x42; 32]`.
+    let attacker_client = FederationRestPeerClient::new(
+        transport.clone(),
+        &public_config,
+        private_configs[2].clone(),
+    )
+    .expect("attacker client");
+    let attacker_message = [0x42; 32];
+    let mut forged_transcript = plan_commitment.to_bytes().to_vec();
+    forged_transcript.extend_from_slice(b"attacker-chosen-arbitrary-payload");
+    let transcript_hash =
+        federation_bark_custody_transcript_hash(&forged_transcript).expect("transcript hash");
+    let derived = bark_app
+        .open_public_adapter(
+            &public_config,
+            &root_public,
+            cdk_common::bitcoin::Network::Regtest,
+            server_pubkey,
+            1,
+            1,
+        )
+        .expect("public adapter")
+        .derive(cdk_federation::test_support::cdk_frost_bark::BarkKeyLocator::vtxo(locator.index))
+        .expect("derived vtxo key");
+    let reference = FederationBarkAuthorizationReference {
+        version: FEDERATION_BARK_AUTHORIZATION_VERSION,
+        federation_id: public_config.federation_id,
+        application_id: bark_app.application_id,
+        root_key_epoch: bark_app.root_key_epoch,
+        application_key_epoch: bark_app.application_key_epoch,
+        application_derivation_version: bark_app.derivation_version,
+        accepted_operation_id: entry.operation_id,
+        accepted_operation_index: entry.index,
+        action_id,
+        phase: FederationBarkSemanticPhase::RefreshPlanned,
+        object_ordinal: 999,
+        operation_kind: bark_op.kind(),
+        plan_or_result_hash: plan_commitment,
+        locator,
+        protocol: FederationBarkCustodyProtocol::Frost,
+        transcript_hash,
+        signer_set: vec![member_id(1), member_id(2)],
+        attempt: 1,
+        network: bark_app.network,
+        ark_server_public_key: server_pubkey.serialize(),
+    };
+    let typed_auth = FederationBarkFrostAuthorization::new(
+        reference,
+        attacker_message,
+        derived.signing_derivation(),
+        forged_transcript,
+    )
+    .expect("typed auth");
+    let scope = SigningAuthorizationScope::new(
+        public_config.federation_id.to_bytes(),
+        RootKeyEpoch::new(1).expect("epoch"),
+        registration,
+        derived.signing_derivation().binding(),
+        typed_auth.reference.commitment().expect("ref").to_bytes(),
+        attacker_message,
+    )
+    .expect("scope");
+    let signer_set = [
+        cdk_federation::test_support::cdk_frost::MemberId::new(1).expect("m1"),
+        cdk_federation::test_support::cdk_frost::MemberId::new(2).expect("m2"),
+    ];
+    let context = SigningSessionContext::new_for_protocol(
+        scope,
+        1,
+        signer_set,
+        CustodyProtocol::OrdinaryFrost,
+    )
+    .expect("context");
+    let auth_request = AuthorizationRequest::new(
+        registration.id(),
+        registration.key_epoch(),
+        registration.derivation_version(),
+        context.session_id(),
+        typed_auth.canonical_bytes().expect("canonical"),
+    )
+    .expect("auth request");
+
+    // 1) Non-actor Member 3 must be rejected even with a forged transcript.
+    let coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &attacker_client,
+        bark_public.clone(),
+    );
+    let result = coordinator
+        .sign(
+            &public_config,
+            &context,
+            derived.signing_derivation(),
+            &auth_request,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "non-actor member must not obtain threshold Bark signatures"
+    );
+
+    // 2) Even the authorized actor (Member 1) with a forged message / transcript must be rejected.
+    let actor_client =
+        FederationRestPeerClient::new(transport, &public_config, private_configs[0].clone())
+            .expect("actor client");
+    let actor_coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &actor_client,
+        bark_public,
+    );
+    let actor_result = actor_coordinator
+        .sign(
+            &public_config,
+            &context,
+            derived.signing_derivation(),
+            &auth_request,
+        )
+        .await;
+    assert!(
+        actor_result.is_err(),
+        "even the authorized actor MUST NOT sign an arbitrary message for a Bark VTXO"
+    );
+}
+
+#[cfg(feature = "federation-bdk")]
+#[tokio::test]
+async fn round3_aggregate_notification_does_not_starve_critical_outbound_admission() {
+    use cdk::federation::{
+        FederationFrostAggregateResultNotification, FederationFrostBatchAggregateResultItem,
+        FederationFrostBatchAggregateResultNotification,
+    };
+    use cdk_federation::test_support::cdk_frost::{
+        ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch, ApplicationRegistration,
+        AuthorizationRequest, RootKeyEpoch, SigningAuthorizationScope, SigningSessionContext,
+    };
+
+    let (public_config, first_private, second_private) = transport_config();
+    let second_state =
+        federation_route_state_for_private(public_config.clone(), second_private.clone()).await;
+    let transport = RouterFederationTransportRegistry::default();
+    let second_member = public_config
+        .member(second_private.member_id)
+        .expect("second member")
+        .clone();
+    transport.insert(
+        second_member.federation_api_url.clone(),
+        Router::new()
+            .nest("/api/federation/v1", create_federation_router())
+            .with_state(second_state),
+    );
+    transport.delay_next_posts_before_delivery(
+        "frost/signing/results/batch",
+        second_member.member_id,
+        [Duration::from_millis(400)],
+    );
+
+    let sync_config = FederationPeerSyncConfig {
+        private_rest_outbound_concurrency_limit: 1,
+        ..FederationPeerSyncConfig::default()
+    };
+    let client = FederationRestPeerClient::new_with_config(
+        transport,
+        &public_config,
+        first_private,
+        sync_config,
+    )
+    .expect("peer client");
+
+    let reg = ApplicationRegistration::new(
+        ApplicationId::from_bytes([1; 32]).expect("app id"),
+        ApplicationKeyEpoch::new(1).expect("key epoch"),
+        ApplicationDerivationVersion::new(1).expect("derivation version"),
+        [9; 32],
+    )
+    .expect("registration");
+    let auth_scope = SigningAuthorizationScope::new(
+        public_config.federation_id.to_bytes(),
+        RootKeyEpoch::new(1).expect("epoch"),
+        reg,
+        [2; 32],
+        [3; 32],
+        [4; 32],
+    )
+    .expect("scope");
+    let context = SigningSessionContext::new(
+        auth_scope,
+        1,
+        [
+            cdk_federation::test_support::cdk_frost::MemberId::new(1).expect("m1"),
+            cdk_federation::test_support::cdk_frost::MemberId::new(2).expect("m2"),
+        ],
+    )
+    .expect("context");
+    let auth_req = AuthorizationRequest::new(
+        reg.id(),
+        reg.key_epoch(),
+        reg.derivation_version(),
+        context.session_id(),
+        vec![5; 16],
+    )
+    .expect("auth req");
+    let notification = FederationFrostBatchAggregateResultNotification {
+        version: 2,
+        items: vec![FederationFrostBatchAggregateResultItem {
+            input_index: 0,
+            notification: FederationFrostAggregateResultNotification {
+                version: 2,
+                context: context.encode(),
+                authorization: auth_req.encode(),
+                package_hash: [6; 32],
+                signature: vec![7; 64],
+            },
+        }],
+    };
+
+    let client_for_bg = client.clone();
+    let peer_for_bg = second_member.clone();
+    let bg = tokio::spawn(async move {
+        let _ = client_for_bg
+            .notify_frost_aggregate_results_batch(&peer_for_bg, &notification)
+            .await;
+    });
+
+    // Wait until the background Round 3 POST is in flight and holding its permit.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // A critical private-REST POST on the main client must NOT be rejected
+    // with OutboundAdmissionFull because of the background Round 3 notification.
+    let summary_result = client.checkpoint_summary(&second_member, false, None).await;
+    assert!(
+        summary_result.is_ok(),
+        "background Round 3 notification must not starve critical outbound admission: {summary_result:?}"
+    );
+
+    bg.abort();
+}
+
+#[cfg(feature = "federation-bdk")]
+#[tokio::test]
+async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mismatch() {
+    use cdk::federation::{
+        federation_wallet_signing_attempt_at, FederationAcceptedTransactionState,
+        FederationAddressAllocation, FederationAddressKeychain, FederationAllocatedAddressRef,
+        FederationCdkOnchainFrostAuthorization, FederationChainObservationState,
+        FederationChainSourceDescriptor, FederationChainSourceScope, FederationDepositConfirmation,
+        FederationDepositObservation, FederationFrostAggregateResultNotification,
+        FederationFrostApplicationConfig, FederationFrostBatchAggregateResultItem,
+        FederationFrostBatchAggregateResultNotification, FederationFrostRootPublicConfig,
+        FederationFrostWalletConfig, FederationOnchainConfirmationPolicy,
+        FederationOnchainPaymentBatch, FederationOnchainPaymentIntent,
+        FederationOnchainPaymentIntentRecord, FederationTransactionChangeOutput,
+        FederationTransactionInput, FederationTransactionProposal,
+        FederationTransactionRecipientOutput, FederationTransactionScope,
+        FederationTransactionState, FederationWalletLivenessSchedule,
+    };
+    use cdk_common::bitcoin::hashes::Hash;
+    use cdk_common::bitcoin::{
+        absolute, blockdata::constants::genesis_block, transaction, Amount as BitcoinAmount,
+        FeeRate, Network as BitcoinNetwork, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxOut, Txid, Witness,
+    };
+    use cdk_federation::test_support::cdk_bitcoin_wallet::{
+        ChainSource, EsploraConfig, FederatedBdkWallet, FederatedWalletConfig,
+        FederatedWalletKeychain, FederatedWalletScope,
+    };
+    use cdk_federation::test_support::cdk_frost::{
+        AuthorizationRequest, MemoryNonceStore, ParticipantKeyManager, SecretEncryptionKey,
+        SigningAuthorizationScope, SigningSessionContext,
+    };
+    use cdk_federation::test_support::cdk_frost_bip32::{FrostBip32, WalletBranch, WalletIndex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (mut config, first, second, third) = transport_config_three();
+    let roots = frost_roots(config.federation_id.to_bytes(), 3, 2);
+    let public = roots[0].public();
+    let root = FederationFrostRootPublicConfig {
+        version: 2,
+        federation_id: config.federation_id,
+        setup_authorization: config.setup_authorization,
+        ceremony_id: FederationDkgCeremonyId::from_bytes([81; 32]),
+        root_key_epoch: 1,
+        dkg_protocol_version: public.dkg_protocol_version(),
+        ciphersuite_version: 1,
+        threshold: 2,
+        participant_mapping: config
+            .members
+            .keys()
+            .map(|member| (*member, member.get()))
+            .collect(),
+        verification_shares: public
+            .verifying_shares()
+            .iter()
+            .map(|(member, share)| (MemberId::new(member.get()).expect("member"), *share))
+            .collect(),
+        untweaked_group_key: public.group_key(),
+        transcript_binding: public.transcript_binding(),
+        canonical_public_package: public.encode(),
+    };
+    let application = FederationFrostApplicationConfig::new_cdk_onchain(
+        &config,
+        &root,
+        1,
+        BitcoinNetwork::Regtest,
+        FederationOnchainConfirmationPolicy::new(1).expect("confirmations"),
+        1,
+    )
+    .expect("application");
+    config.frost_wallet = Some(
+        FederationFrostWalletConfig::new(
+            &config,
+            root.clone(),
+            Some(application.clone()),
+            Default::default(),
+        )
+        .expect("wallet config"),
+    );
+    let scope = FederationTransactionScope {
+        root_key_epoch: 1,
+        application_id: application.application_id,
+        application_key_epoch: 1,
+        network: BitcoinNetwork::Regtest,
+        policy_version: 1,
+    };
+
+    let genesis = genesis_block(BitcoinNetwork::Regtest);
+    let blocks = serde_json::json!([{
+        "id": genesis.block_hash(), "height": 0, "version": 1,
+        "timestamp": genesis.header.time, "tx_count": 1,
+        "size": 285, "weight": 1140, "merkle_root": genesis.header.merkle_root,
+        "previousblockhash": null, "mediantime": genesis.header.time,
+        "nonce": genesis.header.nonce, "bits": genesis.header.bits.to_consensus(),
+        "difficulty": 1.0
+    }]);
+    let backend_router = Router::new().route(
+        "/blocks",
+        axum::routing::get(move || async move { axum::Json(blocks) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let source = ChainSource::Esplora(EsploraConfig {
+        url: format!("http://{}", listener.local_addr().expect("addr")),
+        parallel_requests: 1,
+        request_timeout_secs: 2,
+        max_retries: 0,
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, backend_router)
+            .await
+            .expect("esplora server");
+    });
+
+    let transport = RouterFederationTransportRegistry::default();
+    let mut states = Vec::new();
+    let mut wallets = Vec::new();
+    let mut directories = Vec::new();
+    for (private, root_pkg) in [first, second, third].into_iter().zip(roots) {
+        let mut state = federation_route_state_for_private(config.clone(), private.clone()).await;
+        let mut manager = ParticipantKeyManager::with_nonce_store(
+            root_pkg,
+            SecretEncryptionKey::new([private.member_id.get() as u8; 32]).expect("key"),
+            MemoryNonceStore::default(),
+        )
+        .expect("FROST manager");
+        manager
+            .register_application(
+                cdk::federation::FederationCdkOnchainFrostAuthorizationAdapter::new(&application)
+                    .expect("adapter"),
+            )
+            .expect("register");
+        let signing = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
+            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+            [],
+        );
+        state.federation.set_frost_signing_for_test(Some(signing));
+        let directory = tempfile::tempdir().expect("dir");
+        let wallet_scope = FederatedWalletScope::new(
+            config.federation_id.to_bytes(),
+            application.application_id.to_bytes(),
+            1,
+            1,
+            application.descriptor_commitment,
+        )
+        .expect("wallet scope");
+        let wallet = FederatedBdkWallet::open(
+            FederatedWalletConfig::new(
+                wallet_scope,
+                &application.external_descriptor,
+                &application.internal_descriptor,
+                BitcoinNetwork::Regtest,
+            )
+            .expect("descriptors"),
+            source.clone(),
+            directory.path(),
+        )
+        .expect("wallet");
+        wallet.sync_once().await.expect("sync");
+        wallet
+            .reconcile_revealed_counters(1, 1)
+            .await
+            .expect("reveal");
+        transport.insert(
+            config
+                .member(private.member_id)
+                .expect("member")
+                .federation_api_url
+                .clone(),
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(state.clone()),
+        );
+        wallets.push(wallet);
+        states.push(state);
+        directories.push(directory);
+    }
+
+    let utxo_out = TxOut {
+        value: BitcoinAmount::from_sat(50_000),
+        script_pubkey: config
+            .frost_wallet
+            .as_ref()
+            .expect("wallet")
+            .derive_cdk_onchain_script(
+                &config,
+                application.application_id,
+                1,
+                FederationAddressKeychain::External,
+                0,
+            )
+            .expect("script"),
+    };
+    let funding = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([82; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![utxo_out.clone()],
+    };
+    let outpoint = OutPoint::new(funding.compute_txid(), 0);
+    let allocation = FederationAddressAllocation {
+        quote: "r3-deposit".to_string(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: 0,
+        operation_id: FederationOperationId::from_bytes([11; 32]),
+        operation_index: 1,
+    };
+    let allocation_ref = FederationAllocatedAddressRef {
+        application_id: application.application_id,
+        application_key_epoch: 1,
+        quote: allocation.quote.clone(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: 0,
+    };
+    let mut chain = FederationChainObservationState::new();
+    for observer in [member_id(1), member_id(2)] {
+        chain
+            .apply_deposit(
+                &FederationDepositObservation {
+                    allocation: allocation_ref.clone(),
+                    outpoint,
+                    txout: utxo_out.clone(),
+                    confirmation: Some(FederationDepositConfirmation {
+                        block_hash: genesis.block_hash(),
+                        block_height: 0,
+                        confirmation_depth: 1,
+                    }),
+                    observation_epoch: 0,
+                    observer,
+                    source: FederationChainSourceDescriptor::new(
+                        FederationChainSourceScope::Independent,
+                        format!("r3-source-{observer}"),
+                    )
+                    .expect("source"),
+                },
+                &allocation,
+                &utxo_out.script_pubkey,
+                2,
+                1,
+                FederationOperationId::from_bytes([observer.get() as u8 + 30; 32]),
+                10,
+            )
+            .expect("deposit");
+    }
+    for wallet in &wallets {
+        wallet
+            .engine()
+            .apply_accepted_transaction(funding.clone(), 1)
+            .await
+            .expect("apply funding");
+    }
+    let recipient = ScriptBuf::from_bytes([vec![0, 32], vec![12; 32]].concat());
+    let intent = FederationOnchainPaymentIntent::new(
+        "r3-payment".to_string(),
+        FederationOperationId::from_bytes([83; 32]),
+        recipient.clone(),
+        10_000,
+        5_000,
+        0,
+        1,
+        1,
+        scope,
+    )
+    .expect("intent");
+    let batch = FederationOnchainPaymentBatch::new(vec![intent.clone()], 1).expect("batch");
+    let change_script = wallets[0]
+        .peek_federated_script(FederatedWalletKeychain::Internal, 0)
+        .await;
+    let psbt = wallets[0]
+        .engine()
+        .build_federated_psbt(
+            &[(recipient.clone(), 10_000)],
+            FeeRate::from_sat_per_vb(2).expect("fee rate"),
+            change_script.clone(),
+            &[outpoint],
+        )
+        .await
+        .expect("psbt");
+    let fee = psbt.fee().expect("fee").to_sat();
+    let recipient_index = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == recipient)
+        .expect("recipient");
+    let change_index = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == change_script)
+        .expect("change");
+    let proposal = FederationTransactionProposal::new(
+        &batch,
+        member_id(1),
+        psbt.unsigned_tx.clone(),
+        vec![FederationTransactionInput {
+            outpoint,
+            previous_output: utxo_out,
+            allocation: allocation_ref,
+        }],
+        vec![FederationTransactionRecipientOutput {
+            intent_id: intent.intent_id().expect("intent id"),
+            output_index: recipient_index as u32,
+            output: psbt.unsigned_tx.output[recipient_index].clone(),
+            fee_contribution_sat: fee,
+        }],
+        Some(FederationTransactionChangeOutput {
+            derivation_index: 0,
+            output_index: change_index as u32,
+            output: psbt.unsigned_tx.output[change_index].clone(),
+        }),
+        fee,
+        None,
+    )
+    .expect("proposal");
+    let proposal_id = proposal.proposal_id().expect("proposal id");
+    let mut tx_state = FederationTransactionState::new();
+    tx_state
+        .add_pending_intent(FederationOnchainPaymentIntentRecord::pending(intent).expect("record"))
+        .expect("pending");
+    let runtime0 = states[0].mint.federation_config().expect("runtime");
+    let change_alloc = runtime0
+        .address_allocation_operation(
+            cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
+            application.application_id,
+            1,
+            FederationAddressKeychain::Internal,
+        )
+        .expect("change alloc");
+    let proposal_env = runtime0
+        .transaction_proposal_operation(proposal.clone())
+        .expect("proposal env");
+    for state in &states {
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("tx");
+        cdk_common::federation::write_federation_state(&mut tx, tx_state.clone())
+            .await
+            .expect("seed tx_state");
+        cdk_common::federation::write_federation_state(&mut tx, chain.clone())
+            .await
+            .expect("seed chain");
+        tx.commit().await.expect("commit");
+        state
+            .submit_federation_envelope(change_alloc.clone())
+            .await
+            .expect("submit change")
+            .ensure_accepted()
+            .expect("accept change");
+        state
+            .submit_federation_envelope(proposal_env.clone())
+            .await
+            .expect("submit proposal")
+            .ensure_accepted()
+            .expect("accept proposal");
+    }
+
+    let attempt = federation_wallet_signing_attempt_at(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    );
+    let plan = FederationWalletLivenessSchedule::new(
+        proposal_id.to_bytes(),
+        config.members.keys().copied(),
+        2,
+    )
+    .expect("schedule")
+    .signing_plan(attempt)
+    .expect("plan");
+    let app_public = application
+        .derived_public_package(runtime0.public_config(), &root)
+        .expect("app public");
+    let client = FederationRestPeerClient::new(
+        transport,
+        runtime0.public_config(),
+        runtime0.private_config().clone(),
+    )
+    .expect("client");
+
+    // Capture accepted state BEFORE signing so we build the exact Round 3
+    // payload the coordinator produces prior to TransactionSigned.
+    let accepted_before_sign = states[0]
+        .mint
+        .federation_transaction_state()
+        .await
+        .expect("state")
+        .accepted_transaction(proposal_id)
+        .expect("accepted")
+        .clone();
+
+    let signed = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &client,
+        app_public.clone(),
+    )
+    .with_local_signer(
+        runtime0.member_id(),
+        states[0].mint.as_ref(),
+        states[0]
+            .federation
+            .frost_signing()
+            .expect("signing runtime"),
+    )
+    .sign_accepted_transaction(
+        &states[0],
+        &wallets[0],
+        proposal_id,
+        attempt,
+        plan.signer_set
+            .iter()
+            .map(|member| {
+                cdk_federation::test_support::cdk_frost::MemberId::new(member.get())
+                    .expect("signer")
+            })
+            .collect(),
+    )
+    .await
+    .expect("sign accepted transaction");
+
+    // Replicate TransactionSigned to every member so accepted.state == Signed.
+    let signed_env = runtime0.transaction_signed_operation(signed.clone());
+    for state in &states[1..] {
+        state
+            .submit_federation_envelope(signed_env.clone())
+            .await
+            .expect("submit signed")
+            .ensure_accepted()
+            .expect("accept signed");
+    }
+    let signer_idx = plan
+        .signer_set
+        .iter()
+        .copied()
+        .find(|m| *m != member_id(1))
+        .expect("remote signer")
+        .get() as usize
+        - 1;
+    let signer_state = &states[signer_idx];
+    assert_eq!(
+        signer_state
+            .mint
+            .federation_transaction_state()
+            .await
+            .expect("state")
+            .accepted_transaction(proposal_id)
+            .expect("accepted")
+            .state,
+        FederationAcceptedTransactionState::Signed
+    );
+
+    // Round 1/2 signing authorization must STILL fail after TransactionSigned.
+    assert!(
+        signer_state
+            .mint
+            .federation_transaction_signing_authorization(proposal_id)
+            .await
+            .is_err(),
+        "Round 1/2 signing authorization must remain closed after TransactionSigned"
+    );
+
+    // Build the exact Round 3 notification from accepted_before_sign (as the
+    // coordinator does) and deliver it AFTER TransactionSigned has applied.
+    let sighash = accepted_before_sign.policy_audit.taproot_sighashes[0];
+    let adapter = FrostBip32::new(app_public.clone(), application.network).expect("adapter");
+    let derived = adapter
+        .derive(WalletBranch::External, WalletIndex::new(0).expect("index"))
+        .expect("derived");
+    let typed = FederationCdkOnchainFrostAuthorization::new(
+        &accepted_before_sign,
+        0,
+        derived.signing_derivation(),
+    )
+    .expect("typed");
+    let auth_scope = SigningAuthorizationScope::new(
+        config.federation_id.to_bytes(),
+        cdk_federation::test_support::cdk_frost::RootKeyEpoch::new(1).expect("epoch"),
+        app_public.registration(),
+        derived.signing_derivation().binding(),
+        typed.authorization_reference,
+        sighash,
+    )
+    .expect("scope");
+    let context = SigningSessionContext::new(
+        auth_scope,
+        attempt,
+        plan.signer_set.iter().map(|m| {
+            cdk_federation::test_support::cdk_frost::MemberId::new(m.get()).expect("signer")
+        }),
+    )
+    .expect("context");
+    let auth_req = AuthorizationRequest::new(
+        app_public.registration().id(),
+        app_public.registration().key_epoch(),
+        app_public.registration().derivation_version(),
+        context.session_id(),
+        typed.to_bytes().expect("bytes"),
+    )
+    .expect("auth req");
+    let audit = &signed.input_signatures[0];
+    let notification = FederationFrostBatchAggregateResultNotification {
+        version: 2,
+        items: vec![FederationFrostBatchAggregateResultItem {
+            input_index: 0,
+            notification: FederationFrostAggregateResultNotification {
+                version: 2,
+                context: context.encode(),
+                authorization: auth_req.encode(),
+                package_hash: audit.package_hash,
+                signature: audit.signature.clone(),
+            },
+        }],
+    };
+    let decoded = notification.decode().expect("decode notification");
+    let signer_runtime = signer_state
+        .federation
+        .frost_signing()
+        .expect("signer runtime");
+    signer_runtime
+        .record_aggregate_batch(&signer_state.mint, &decoded, Some(member_id(1)))
+        .await
+        .expect("Round 3 aggregate result must be accepted even after TransactionSigned applies");
+
+    // Single Round 3 aggregate-result recording must also succeed after TransactionSigned.
+    signer_runtime
+        .record_aggregate(
+            &signer_state.mint,
+            &decoded[0].context,
+            &decoded[0].authorization,
+            decoded[0].package_hash,
+            decoded[0].signature,
+            Some(member_id(1)),
+        )
+        .await
+        .expect("single Round 3 aggregate result must be accepted after TransactionSigned");
+
+    // Tampered signature (valid R point, altered scalar s) must still be rejected.
+    let mut bad_notification = notification;
+    bad_notification.items[0].notification.signature[63] ^= 0x01;
+    let bad_decoded = bad_notification.decode().expect("decode bad");
+    let bad_err = signer_runtime
+        .record_aggregate_batch(&signer_state.mint, &bad_decoded, Some(member_id(1)))
+        .await
+        .expect_err("tampered aggregate signature must be rejected after TransactionSigned");
+    assert!(
+        bad_err
+            .to_string()
+            .contains("aggregate result signature differs from signed transaction"),
+        "unexpected error for tampered aggregate signature: {bad_err}"
+    );
+
     server.abort();
 }

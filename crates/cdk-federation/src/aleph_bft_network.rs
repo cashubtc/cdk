@@ -691,7 +691,7 @@ where
 
             if include_local {
                 if let Err(err) =
-                    queue_local_aleph_bft_network_delivery(handle, Some(outbound.data))
+                    queue_local_aleph_bft_network_delivery(handle, Some(outbound.data)).await
                 {
                     pump_timer.finish(crate::latency::FederationLatencyOutcome::Error);
                     for queue in peer_queues.values() {
@@ -1187,7 +1187,7 @@ where
         };
         outcome.messages_drained = outcome.messages_drained.saturating_add(1);
         let delivery = cdk_aleph_bft_network_delivery(keychain, config, outbound)?;
-        queue_local_aleph_bft_network_delivery(handle, delivery.local_message)?;
+        queue_local_aleph_bft_network_delivery(handle, delivery.local_message).await?;
         deliveries.push(delivery.retry_delivery);
     }
     let delivery_outcomes = join_all(deliveries.iter().map(|delivery| {
@@ -1278,7 +1278,7 @@ where
         };
         outcome.messages_drained = outcome.messages_drained.saturating_add(1);
         let delivery = cdk_aleph_bft_network_delivery(keychain, config, outbound)?;
-        queue_local_aleph_bft_network_delivery(handle, delivery.local_message)?;
+        queue_local_aleph_bft_network_delivery(handle, delivery.local_message).await?;
         deliveries.push(delivery.retry_delivery);
     }
     let delivery_outcomes = join_all(deliveries.iter().map(|delivery| {
@@ -1404,7 +1404,7 @@ where
     })
 }
 
-fn queue_local_aleph_bft_network_delivery<D>(
+async fn queue_local_aleph_bft_network_delivery<D>(
     handle: &CdkAlephBftNetworkHandle<D>,
     local_message: Option<D>,
 ) -> Result<(), cdk::Error> {
@@ -1413,7 +1413,8 @@ fn queue_local_aleph_bft_network_delivery<D>(
     };
 
     handle
-        .queue_incoming(local_message)
+        .send_incoming(local_message)
+        .await
         .map_err(|_| cdk::Error::Custom("AlephBFT local network receiver is closed".to_string()))
 }
 
@@ -2123,5 +2124,124 @@ mod tests {
             .expect("pump task shutdown timeout")
             .expect("pump task join")
             .expect("pump task ok");
+    }
+
+    #[tokio::test]
+    async fn network_pump_local_loopback_applies_backpressure_when_incoming_queue_is_full() {
+        let bundle = three_member_test_bundle();
+        let local_id = MemberId::new(1).expect("member 1");
+        let local_private = bundle.private_configs[&local_id].clone();
+        let keychain = CdkAlephBftKeychain::try_new(&bundle.public_config, local_private.clone())
+            .expect("keychain");
+        let transport = PeerFanoutTestTransport {
+            federation_id: bundle.public_config.federation_id,
+            slow_member_port: 18099,
+            slow_release: Arc::new(Notify::new()),
+            slow_started: Arc::new(Notify::new()),
+            deliveries: Arc::new(Mutex::new(Vec::new())),
+            delivery_notify: Arc::new(Notify::new()),
+        };
+        let client = FederationRestPeerClient::new(transport, &bundle.public_config, local_private)
+            .expect("peer client");
+        let (mut network, mut handle) = CdkAlephBftNetwork::<u64>::new_pair_with_capacity(2);
+
+        // Saturate the bounded inbound channel completely before starting the pump.
+        handle.queue_incoming(1).expect("queue first inbound");
+        handle.queue_incoming(2).expect("queue second inbound");
+        network.send(3, Recipient::Everyone);
+
+        let pump_task = tokio::spawn(async move {
+            run_cdk_aleph_bft_network_pump(
+                &mut handle,
+                &keychain,
+                &client,
+                CdkAlephBftNetworkPumpConfig {
+                    session_id: 9,
+                    max_messages_per_tick: 8,
+                    max_peer_deliveries_per_message: 8,
+                },
+            )
+            .await
+        });
+
+        // Give the pump a chance to dequeue the outbound message and encounter
+        // the full inbound channel.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !pump_task.is_finished(),
+            "pump must wait on inbound backpressure instead of halting consensus"
+        );
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            received.push(
+                tokio::time::timeout(Duration::from_secs(1), network.next_event())
+                    .await
+                    .expect("local loopback drain timeout")
+                    .expect("local loopback event"),
+            );
+        }
+        assert_eq!(received, vec![1, 2, 3]);
+
+        // Closing the network stops the pump cleanly.
+        drop(network);
+        tokio::time::timeout(Duration::from_secs(1), pump_task)
+            .await
+            .expect("pump task shutdown timeout")
+            .expect("pump task join")
+            .expect("pump task ok");
+    }
+
+    #[tokio::test]
+    async fn network_pump_local_loopback_errors_when_receiver_closes_under_backpressure() {
+        let bundle = three_member_test_bundle();
+        let local_id = MemberId::new(1).expect("member 1");
+        let local_private = bundle.private_configs[&local_id].clone();
+        let keychain = CdkAlephBftKeychain::try_new(&bundle.public_config, local_private.clone())
+            .expect("keychain");
+        let transport = PeerFanoutTestTransport {
+            federation_id: bundle.public_config.federation_id,
+            slow_member_port: 18099,
+            slow_release: Arc::new(Notify::new()),
+            slow_started: Arc::new(Notify::new()),
+            deliveries: Arc::new(Mutex::new(Vec::new())),
+            delivery_notify: Arc::new(Notify::new()),
+        };
+        let client = FederationRestPeerClient::new(transport, &bundle.public_config, local_private)
+            .expect("peer client");
+        let (network, mut handle) = CdkAlephBftNetwork::<u64>::new_pair_with_capacity(1);
+
+        handle.queue_incoming(1).expect("fill inbound queue");
+        network.send(2, Recipient::Everyone);
+
+        let pump_task = tokio::spawn(async move {
+            run_cdk_aleph_bft_network_pump(
+                &mut handle,
+                &keychain,
+                &client,
+                CdkAlephBftNetworkPumpConfig {
+                    session_id: 10,
+                    max_messages_per_tick: 8,
+                    max_peer_deliveries_per_message: 8,
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !pump_task.is_finished(),
+            "pump should remain blocked on full inbound queue while receiver is alive"
+        );
+
+        drop(network);
+        let result = tokio::time::timeout(Duration::from_secs(1), pump_task)
+            .await
+            .expect("pump task exit timeout")
+            .expect("pump task join");
+        assert!(
+            result.is_err(),
+            "closing the local receiver must terminate the pump with an error"
+        );
     }
 }

@@ -596,6 +596,7 @@ async fn deposit_observation_replayed_after_its_window_changes_nothing_even_once
         }],
         ProposalOptions::default(),
     );
+    super::transaction_policy::seed_change_allocation_for_proposal(&localstore, &proposal).await;
     let proposal_entry = entry_after(
         &replay,
         runtime
@@ -780,6 +781,7 @@ async fn transaction_lineage_replayed_after_its_window_changes_nothing_once_repl
     setup.commit().await.expect("commit setup");
 
     let original = build_proposal(&runtime, &batch, vec![input], ProposalOptions::default());
+    super::transaction_policy::seed_change_allocation_for_proposal(&localstore, &original).await;
     let original_id = original.proposal_id().expect("original id");
     let original_proposal = runtime
         .transaction_proposal_operation(original.clone())
@@ -1202,5 +1204,280 @@ async fn bark_intent_and_observation_replayed_after_their_window_are_already_app
     assert_eq!(
         apply_window_replay(&mint, &localstore, &observation_replay).await,
         WindowReplay::AlreadyApplied
+    );
+}
+
+#[tokio::test]
+async fn post_window_rejected_mismatched_quote_does_not_shadow_applied_quote_or_fork_members() {
+    let runtime_config = runtime_config();
+    let (mint_full, db_full) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Session 0: apply MintQuote(Q) and MeltQuote(MQ).
+    let mint_quote_id = QuoteId::new();
+    let mint_quote_env = runtime_config.mint_quote_operation(
+        mint_quote_id.clone(),
+        MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(1),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: mint_quote_id.to_string(),
+            request: format!("invoice-{mint_quote_id}"),
+            amount: Some(Amount::from(1)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+    let mint_quote_entry = appended_entry(&mut journal, mint_quote_env);
+
+    let melt_quote_id = QuoteId::new();
+    let melt_quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(
+            &runtime_config,
+            melt_quote_id.clone(),
+            pending_melt_quote_request(1_000),
+        ),
+    );
+
+    for entry in [&mint_quote_entry, &melt_quote_entry] {
+        persist_and_apply_entry(&mint_full, entry).await;
+    }
+
+    // Session 17: accept + apply-reject a mismatched MintQuote(Q) and mismatched MeltQuote(MQ).
+    let mismatched_mint_quote = runtime_config.mint_quote_operation(
+        mint_quote_id.clone(),
+        MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(2),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: mint_quote_id.to_string(),
+            request: format!("mismatched-invoice-{mint_quote_id}"),
+            amount: Some(Amount::from(2)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+    let mismatched_mint_entry = window_replay_entry(
+        &journal,
+        &mismatched_mint_quote,
+        runtime_config.private_config(),
+    );
+
+    let mismatched_melt_quote = melt_quote_op(
+        &runtime_config,
+        melt_quote_id.clone(),
+        pending_melt_quote_request(2_000),
+    );
+    let mismatched_melt_entry = window_replay_entry_after(
+        &mismatched_mint_entry,
+        &mismatched_melt_quote,
+        runtime_config.private_config(),
+    );
+
+    for entry in [&mismatched_mint_entry, &mismatched_melt_entry] {
+        persist_journal_entry(&db_full, entry).await;
+        let outcomes = mint_full
+            .apply_federation_journal_entries_batch(std::slice::from_ref(entry), true)
+            .await
+            .expect("mismatched quote batch apply");
+        assert_eq!(outcomes[0].2.status(), FederationOperationStatus::Rejected);
+    }
+
+    // Now apply MintQuotePayment(Q), Mint(Q), and Melt(MQ) on BOTH members!
+    let paid_env = runtime_config.mint_quote_payment_observation(
+        mint_quote_id.clone(),
+        PaymentMethod::Known(KnownMethod::Bolt11),
+        MintQuoteState::Paid,
+        Amount::from(1),
+        Amount::ZERO,
+        Some("p2-03-paid".to_string()),
+    );
+    let paid_entry = window_replay_entry_after(
+        &mismatched_melt_entry,
+        &paid_env,
+        runtime_config.private_config(),
+    );
+    let mint_out = output_for_runtime(&runtime_config, b"p2-03-mint-out");
+    let mint_env = runtime_config
+        .mint_operation(MintInput::Single(MintRequest {
+            quote: mint_quote_id.clone(),
+            outputs: vec![mint_out],
+            signature: None,
+        }))
+        .expect("mint op");
+    let mint_entry =
+        window_replay_entry_after(&paid_entry, &mint_env, runtime_config.private_config());
+
+    let melt_env = runtime_config
+        .melt_operation(MeltRequest::new(
+            melt_quote_id.clone(),
+            vec![
+                proof_for_runtime(&runtime_config, "p2-03-melt-in-1"),
+                proof_for_runtime(&runtime_config, "p2-03-melt-in-2"),
+            ],
+            None,
+        ))
+        .expect("melt op");
+    let melt_entry =
+        window_replay_entry_after(&mint_entry, &melt_env, runtime_config.private_config());
+
+    for entry in [&paid_entry, &mint_entry, &melt_entry] {
+        persist_journal_entry(&db_full, entry).await;
+        let outcomes = mint_full
+            .apply_federation_journal_entries_batch(std::slice::from_ref(entry), true)
+            .await
+            .unwrap_or_else(|err| panic!("full-history apply failed: {err:?}"));
+        assert_eq!(
+            outcomes[0].2.status(),
+            FederationOperationStatus::Applied,
+            "full-history member must apply post-window operation at index {}",
+            entry.index
+        );
+    }
+
+    // Even after a later rejected Melt on the same quote, the applied Melt index must remain visible
+    // and never be shadowed by the higher-indexed Rejected row.
+    let conflicting_melt_env = runtime_config
+        .melt_operation(MeltRequest::new(
+            melt_quote_id.clone(),
+            vec![
+                proof_for_runtime(&runtime_config, "p2-03-conflict-melt-in-1"),
+                proof_for_runtime(&runtime_config, "p2-03-conflict-melt-in-2"),
+            ],
+            None,
+        ))
+        .expect("conflicting melt op");
+    let conflicting_melt_entry = window_replay_entry_after(
+        &melt_entry,
+        &conflicting_melt_env,
+        runtime_config.private_config(),
+    );
+    persist_journal_entry(&db_full, &conflicting_melt_entry).await;
+    let conflict_outcomes = mint_full
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&conflicting_melt_entry), true)
+        .await
+        .expect("conflicting melt batch apply");
+    assert_eq!(
+        conflict_outcomes[0].2.status(),
+        FederationOperationStatus::Rejected
+    );
+
+    let melt_key = cdk_common::federation::FederationOperationConflictKey::Melt {
+        quote: melt_quote_id.to_string(),
+    };
+    assert_eq!(
+        db_full
+            .get_federation_applied_conflict_key_index(&melt_key, None)
+            .await
+            .expect("applied melt conflict key lookup"),
+        Some(melt_entry.index)
+    );
+    assert_eq!(
+        db_full
+            .get_federation_applied_conflict_key_index(&melt_key, Some(melt_entry.index))
+            .await
+            .expect("applied melt conflict key before lookup"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn batch_apply_with_repeated_operation_id_across_window_applies_earlier_entry_and_advances_frontier(
+) {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Entry 0 (session 0, Accepted): creates MintQuote(Q).
+    let quote_id = QuoteId::new();
+    let quote_env = runtime_config.mint_quote_operation(
+        quote_id.clone(),
+        MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(1),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: quote_id.to_string(),
+            request: format!("p2-08-invoice-{quote_id}"),
+            amount: Some(Amount::from(1)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+    let entry_0 = appended_entry(&mut journal, quote_env.clone());
+    assert_eq!(entry_0.index, 0);
+    assert_eq!(entry_0.status(), FederationOperationStatus::Accepted);
+
+    // Entry 1 (session 17, ConsensusRejected): same operation_id re-ordered after validity window
+    // and consensus-rejected (e.g. colliding with a conflict key held by an intervening session).
+    let mut entry_1 = window_replay_entry(&journal, &quote_env, runtime_config.private_config());
+    entry_1.application = FederationApplicationState::ConsensusRejected {};
+    assert_eq!(entry_1.index, 1);
+    assert_eq!(entry_1.operation_id, entry_0.operation_id);
+
+    // Lagging member persists both entries from one catch-up page before applying them.
+    persist_journal_entry(&localstore, &entry_0).await;
+    persist_journal_entry(&localstore, &entry_1).await;
+
+    let outcomes = mint
+        .apply_federation_journal_entries_batch(&[entry_0.clone(), entry_1.clone()], true)
+        .await
+        .expect("batch apply across repeated operation_id");
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(
+        outcomes[0].2.status(),
+        FederationOperationStatus::Applied,
+        "earlier Accepted entry at index 0 must be applied, not skipped due to later index 1"
+    );
+    assert!(outcomes[0].1, "entry 0 must be newly applied");
+    assert_eq!(
+        outcomes[1].2,
+        FederationApplicationState::ConsensusRejected {}
+    );
+    assert!(!outcomes[1].1);
+
+    // Quote must be materialized and application_next_index MUST advance to 2!
+    assert!(
+        localstore
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("mint quote lookup")
+            .is_some(),
+        "entry 0 must have materialized the mint quote"
+    );
+    let frontier = localstore
+        .get_federation_checkpoint_frontier()
+        .await
+        .expect("checkpoint frontier");
+    assert_eq!(
+        frontier.application_next_index, 2,
+        "application_next_index must not stall at index 0"
     );
 }

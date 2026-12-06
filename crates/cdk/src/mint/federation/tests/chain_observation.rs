@@ -849,3 +849,123 @@ async fn accepted_onchain_outputs_pay_one_quote_and_reuse_existing_mint_flow() {
         Some(allocation)
     );
 }
+
+#[tokio::test]
+async fn single_byzantine_member_cannot_unreserve_or_freeze_via_mint_apply() {
+    let mut runtimes = runtime_configs_for_members(3, 2);
+    let application_id = super::address_allocation::attach_address_application(&mut runtimes[0]);
+    super::address_allocation::attach_address_application(&mut runtimes[1]);
+    super::address_allocation::attach_address_application(&mut runtimes[2]);
+    for runtime in &mut runtimes {
+        runtime.public_config_mut().payment_observation_policy =
+            FederationPaymentObservationPolicy::member_quorum(2);
+    }
+    let runtime_1 = runtimes.remove(0);
+    let runtime_2 = runtimes.remove(0);
+    let runtime_3 = runtimes.remove(0);
+
+    let (mint, store) = federated_test_mint(runtime_1.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Allocate and confirm a pre-liability deposit UTXO, then reserve it.
+    let alloc_entry = appended_entry(
+        &mut journal,
+        runtime_1
+            .address_allocation_operation(
+                "quote-reserved-byzantine",
+                application_id,
+                3,
+                cdk_common::federation::FederationAddressKeychain::External,
+            )
+            .expect("allocation"),
+    );
+    persist_and_apply_entry(&mint, &alloc_entry).await;
+    let allocation = cdk_common::federation::FederationAddressAllocation {
+        quote: "quote-reserved-byzantine".to_string(),
+        keychain: cdk_common::federation::FederationAddressKeychain::External,
+        derivation_index: 0,
+        operation_id: alloc_entry.operation_id,
+        operation_index: alloc_entry.index,
+    };
+    let outpoint = OutPoint::new(Txid::from_byte_array([41; 32]), 1);
+    for r in [&runtime_1, &runtime_2] {
+        let obs = confirmed_observation(r, application_id, &allocation, r.member_id(), 2);
+        let entry = appended_entry(
+            &mut journal,
+            r.chain_observation_operation(obs).expect("obs"),
+        );
+        persist_and_apply_entry(&mint, &entry).await;
+    }
+    {
+        let mut tx = store.begin_transaction().await.expect("begin tx");
+        cdk_common::federation::reserve_federation_chain_utxos_in_tx(&mut tx, &[outpoint])
+            .await
+            .expect("reserve utxo");
+        tx.commit().await.expect("commit reserve");
+    }
+
+    // Single Byzantine member submits conflicting deposit and mismatched reorg via real apply path.
+    let mut bad_obs = confirmed_observation(
+        &runtime_3,
+        application_id,
+        &allocation,
+        runtime_3.member_id(),
+        2,
+    );
+    let FederationChainObservation::Deposit(ref mut bad_deposit) = bad_obs else {
+        panic!("deposit");
+    };
+    bad_deposit.txout.value = BitcoinAmount::from_sat(12_345);
+    let bad_entry = appended_entry(
+        &mut journal,
+        runtime_3
+            .chain_observation_operation(bad_obs)
+            .expect("bad obs"),
+    );
+    persist_and_apply_entry(&mint, &bad_entry).await;
+
+    let bad_reorg = FederationChainObservation::Reorg(FederationDepositReorgObservation {
+        outpoint,
+        disconnected_block_hash: BlockHash::from_byte_array([99; 32]),
+        disconnected_block_height: 999,
+        observation_epoch: 0,
+        observer: runtime_3.member_id(),
+        source: FederationChainSourceDescriptor::new(
+            FederationChainSourceScope::Shared,
+            "shared-regtest-source",
+        )
+        .expect("source"),
+    });
+    let bad_reorg_entry = appended_entry(
+        &mut journal,
+        runtime_3
+            .chain_observation_operation(bad_reorg)
+            .expect("bad reorg"),
+    );
+    persist_and_apply_entry(&mint, &bad_reorg_entry).await;
+
+    let reserved_utxo = mint
+        .federation_chain_observation_state()
+        .await
+        .expect("state")
+        .utxo(outpoint)
+        .expect("utxo")
+        .clone();
+    assert_eq!(reserved_utxo.state, FederationWalletUtxoState::Reserved);
+    assert!(!reserved_utxo.liability_alarm);
+    assert!(reserved_utxo
+        .conflicting_observers
+        .contains(&runtime_3.member_id()));
+
+    // Verify durable persistence across restart.
+    drop(mint);
+    let restarted = restart_federated_test_mint(runtime_1, store).await;
+    let restarted_utxo = restarted
+        .federation_chain_observation_state()
+        .await
+        .expect("restarted state")
+        .utxo(outpoint)
+        .expect("restarted utxo")
+        .clone();
+    assert_eq!(restarted_utxo, reserved_utxo);
+}

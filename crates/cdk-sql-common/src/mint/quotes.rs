@@ -429,6 +429,11 @@ pub(super) async fn get_federation_mint_quote_states_inner<T>(
 where
     T: DatabaseExecutor,
 {
+    if quote_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bound_quote_ids: Vec<String> = quote_ids.iter().map(ToString::to_string).collect();
     let rows = query(
         r#"
         SELECT
@@ -451,18 +456,53 @@ where
         WHERE id IN (:quote_ids)
         "#,
     )?
-    .bind_vec(
-        "quote_ids",
-        quote_ids.iter().map(ToString::to_string).collect(),
-    )?
+    .bind_vec("quote_ids", bound_quote_ids.clone())?
     .fetch_all(executor)
     .await?;
+
+    let payment_rows = query(
+        r#"
+        SELECT quote_id, payment_id, amount
+        FROM mint_quote_payments
+        WHERE quote_id IN (:quote_ids)
+        ORDER BY quote_id ASC, payment_id ASC, amount ASC
+        "#,
+    )?
+    .bind_vec("quote_ids", bound_quote_ids)?
+    .fetch_all(executor)
+    .await?;
+
+    let mut payments_by_quote: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for row in payment_rows {
+        unpack_into!(
+            let (
+                quote_id,
+                payment_id,
+                amount
+            ) = row
+        );
+        let quote_id = column_as_string!(&quote_id);
+        let payment_id = column_as_string!(&payment_id);
+        let amount: u64 = column_as_number!(amount);
+        payments_by_quote
+            .entry(quote_id)
+            .or_default()
+            .push((payment_id, amount));
+    }
 
     let mut quote_map = rows
         .into_iter()
         .map(|row| {
             let quote = sql_row_to_mint_quote(row, Vec::new(), Vec::new())?;
-            Ok((quote.id.clone(), FederationMintQuoteState::from(quote)))
+            let id = quote.id.clone();
+            let id_str = id.to_string();
+            let mut state = FederationMintQuoteState::from(quote);
+            if let Some(mut payments) = payments_by_quote.remove(&id_str) {
+                payments.sort();
+                payments.dedup();
+                state.payments = payments;
+            }
+            Ok((id, state))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;
 

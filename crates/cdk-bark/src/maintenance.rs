@@ -305,8 +305,7 @@ where
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
 
-    if action.phase == FederationBarkSemanticPhase::RefreshPlanned
-        && controls.automatic_emergency_exit
+    if should_auto_escalate_refresh_to_exit(&action, controls)
         && runtime
             .emergency_exit_due(&projection, &plan_entry)
             .await
@@ -921,6 +920,14 @@ fn has_confirmation_quorum(
         .any(|observers| observers.len() >= usize::from(threshold))
 }
 
+fn should_auto_escalate_refresh_to_exit(
+    action: &FederationBarkActionRecord,
+    controls: crate::FederatedBarkMaintenanceControls,
+) -> bool {
+    action.effective_phase() == FederationBarkSemanticPhase::RefreshPlanned
+        && controls.automatic_emergency_exit
+}
+
 fn next_observation_epoch<E>(
     projection: &FederationBarkProjectionSnapshot,
     action_id: FederationBarkActionId,
@@ -944,4 +951,147 @@ where
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)
+}
+
+#[cfg(test)]
+mod tests {
+    use cdk_common::federation::{
+        FederationApplicationState, FederationId, FederationJournalDigest, FederationJournalEntry,
+        FederationOperationEnvelope, FederationOperationId, MemberId,
+    };
+    use cdk_common::Amount;
+    use cdk_federation_bark::{
+        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkActionRecord, FederationBarkActionTransition,
+        FederationBarkArtifact, FederationBarkArtifactKind, FederationBarkDigest,
+        FederationBarkExternalId, FederationBarkOperation, FederationBarkSemanticPhase,
+        FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoLocator,
+        FederationBarkVtxoOutput, FEDERATION_BARK_OPERATION_VERSION,
+    };
+
+    use super::should_auto_escalate_refresh_to_exit;
+
+    #[test]
+    fn refresh_auto_escalates_to_exit_after_signing_attempt_advanced() {
+        use bitcoin::hashes::Hash;
+
+        let member_1 = MemberId::new(1).expect("member 1");
+        let member_2 = MemberId::new(2).expect("member 2");
+        let action_id = FederationBarkActionId::from_bytes([11; 32]).expect("action id");
+        let pred_id = FederationOperationId::from_bytes([12; 32]);
+        let input_bytes = vec![0xbb; 16];
+        let input_hash = FederationBarkDigest::from_bytes(
+            bitcoin::hashes::sha256::Hash::hash(&input_bytes).to_byte_array(),
+        )
+        .expect("input hash");
+        let input_artifact = FederationBarkArtifact {
+            kind: FederationBarkArtifactKind::Vtxo,
+            hash: input_hash,
+            bytes: input_bytes,
+        };
+        let mut plan = FederationBarkActionPlan {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: None,
+            kind: FederationBarkActionKind::Refresh,
+            actor: member_1,
+            predecessor_operation_id: pred_id,
+            payment_hash: None,
+            inputs: vec![FederationBarkVtxoInput {
+                vtxo_id: FederationBarkVtxoId::from_bytes([1; 36]).expect("vtxo id"),
+                locator: FederationBarkVtxoLocator::vtxo_custody(0),
+                amount: Amount::from(5_000),
+            }],
+            outputs: vec![FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                amount: Amount::from(5_000),
+                artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
+            }],
+            revocation_locator: None,
+            external_amount: Amount::ZERO,
+            fee_amount: Amount::ZERO,
+            fee_bound: Amount::ZERO,
+            certified_receive_htlcs: None,
+            artifacts: Vec::new(),
+            external_id: FederationBarkExternalId::derive_refresh(action_id, pred_id, 1)
+                .expect("external id"),
+            signer_set: vec![member_1, member_2],
+            attempt: 1,
+            expires_at: 880,
+        };
+        plan.bind_refresh_artifacts(800, 900, [input_artifact])
+            .expect("bind refresh artifacts");
+
+        let plan_op = FederationBarkOperation::ActionPlan(plan.clone());
+        let plan_commitment = plan_op.commitment().expect("commitment");
+        let plan_env = FederationOperationEnvelope::new(
+            FederationId::from_bytes([3; 32]),
+            federation_bark_application_operation(plan_op.clone()).expect("op"),
+        );
+        let plan_entry = FederationJournalEntry {
+            index: 1,
+            operation_id: plan_env.operation_id().expect("id"),
+            conflict_keys: Vec::new(),
+            envelope: plan_env,
+            previous_order_digest: FederationJournalDigest::from_bytes([0; 32]),
+            order_digest: FederationJournalDigest::from_bytes([1; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        };
+        let head = FederationBarkActionRecord::new(&plan_entry, &plan_op).expect("head");
+        let retry_op = FederationBarkOperation::ActionTransition(FederationBarkActionTransition {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id: plan.action_id,
+            quote: None,
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            actor: member_2,
+            plan_operation_id: plan_entry.operation_id,
+            predecessor_operation_id: plan_entry.operation_id,
+            payment_hash: None,
+            request_hash: plan_commitment,
+            result_hash: FederationBarkDigest::from_bytes([9; 32]).expect("digest"),
+            external_id: plan.external_id,
+            signer_set: vec![member_1, member_2],
+            attempt: 2,
+            evidence_certificate: None,
+            artifacts: Vec::new(),
+            vtxo_transitions: Vec::new(),
+        });
+        let retry_env = FederationOperationEnvelope::new(
+            FederationId::from_bytes([3; 32]),
+            federation_bark_application_operation(retry_op.clone()).expect("retry op"),
+        );
+        let retry_entry = FederationJournalEntry {
+            index: 2,
+            operation_id: retry_env.operation_id().expect("id"),
+            conflict_keys: Vec::new(),
+            envelope: retry_env,
+            previous_order_digest: FederationJournalDigest::from_bytes([1; 32]),
+            order_digest: FederationJournalDigest::from_bytes([2; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        };
+        let retried = head.advanced(&retry_entry, &retry_op).expect("retried");
+        assert_eq!(
+            retried.phase,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced
+        );
+        assert_eq!(
+            retried.effective_phase(),
+            FederationBarkSemanticPhase::RefreshPlanned
+        );
+
+        let auto_controls = crate::FederatedBarkMaintenanceControls {
+            automatic_refresh: true,
+            automatic_emergency_exit: true,
+        };
+        assert!(should_auto_escalate_refresh_to_exit(
+            &retried,
+            auto_controls
+        ));
+        assert!(!should_auto_escalate_refresh_to_exit(
+            &retried,
+            crate::FederatedBarkMaintenanceControls::default()
+        ));
+    }
 }

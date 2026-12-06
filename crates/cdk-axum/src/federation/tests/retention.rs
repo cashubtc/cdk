@@ -1089,3 +1089,257 @@ async fn member_holding_state_below_every_peer_floor_halts_then_rejoins_after_re
         .await
         .is_none_or(|status| !status.is_reset_required()));
 }
+
+#[tokio::test]
+async fn recovery_checkpoint_ignores_unquorumed_scheduled_candidate_for_materialized_floor() {
+    let (mut public_config, first_private, second_private, third_private) =
+        transport_config_three();
+    public_config.checkpoint_policy = FederationCheckpointPolicy::new(3, 3).expect("policy");
+    let first =
+        federation_route_state_for_private(public_config.clone(), first_private.clone()).await;
+    let second =
+        federation_route_state_for_private(public_config.clone(), second_private.clone()).await;
+    let third =
+        federation_route_state_for_private(public_config.clone(), third_private.clone()).await;
+
+    // All three members reach and promote scheduled checkpoint S1 (journal 3).
+    let quote = QuoteId::new();
+    let paid = paid_observation_envelope(&first, &quote);
+    let (mint, _) = mint_operation_envelope(&first, &quote, b"p3-02 recovery floor mint");
+    let sessions = spaced_sessions(0, 7);
+    let (_, s1_quorums) = order_envelopes_and_promote(
+        &[&first, &second, &third],
+        vec![
+            (sessions[0], mint_quote_envelope(&first, &QuoteId::new())),
+            (sessions[1], mint_quote_envelope(&first, &quote)),
+            (sessions[2], paid),
+        ],
+    )
+    .await;
+    assert_eq!(s1_quorums.len(), 1);
+    let s1 = s1_quorums[0].checkpoint.clone();
+    let s1_id = s1.id().expect("S1 id");
+
+    // First and second retire the quote at index 3 and reach scheduled
+    // candidate S2 (journal 6) WITHOUT promoting S2 (no quorum persisted).
+    order_envelope(&[&first, &second], sessions[3], mint).await;
+    order_quote(&[&first, &second], sessions[4]).await;
+    order_quote(&[&first, &second], sessions[5]).await;
+    let s2_candidate = latest_scheduled(&first)
+        .await
+        .expect("S2 candidate on first");
+    assert_eq!(s2_candidate.scheduled_checkpoint_sequence, 2);
+    assert_eq!(
+        trusted_checkpoint_id(&first).await,
+        Some(s1_id),
+        "S2 must remain an un-quorumed candidate"
+    );
+
+    // Order one more operation past S2 (journal 7, item 7) so a recovery
+    // barrier anchored to S1 captures recovery checkpoint R (journal 7, item 8)
+    // without triggering S3 (which would need 3 items past S2).
+    order_quote(&[&first, &second], sessions[6]).await;
+
+    // Order a recovery barrier anchored to S1 on first and second, then promote
+    // recovery checkpoint R across first and second.
+    let barrier_payload = {
+        let consensus = first
+            .federation
+            .consensus()
+            .expect("consensus")
+            .lock()
+            .await;
+        let status = consensus.status();
+        FederationAlephBftUnitPayload::new(
+            status.federation_id,
+            status.local_member,
+            status.session,
+            consensus.next_unit_index(),
+            vec![FederationConsensusItem::recovery_barrier(
+                FederationRecoveryBarrier::new(
+                    public_config.federation_id,
+                    s1.scheduled_checkpoint_sequence,
+                    Some(s1_id),
+                    status.next_item_index,
+                )
+                .expect("recovery barrier anchored to S1"),
+            )],
+        )
+        .expect("barrier unit")
+    };
+    for state in [&first, &second] {
+        state
+            .federation
+            .apply_finalized_unit(barrier_payload.clone())
+            .await
+            .expect("apply recovery barrier unit");
+    }
+    let recovery = first
+        .mint
+        .localstore()
+        .get_federation_checkpoint(FederationCheckpointSelector::Latest(
+            FederationCheckpointKind::Recovery,
+        ))
+        .await
+        .expect("recovery lookup")
+        .expect("recovery candidate on first");
+    assert_eq!(recovery.scheduled_anchor_id, Some(s1_id));
+    let recovery_id = recovery.id().expect("recovery checkpoint id");
+    let first_sig =
+        FederationCheckpointSignature::new_signed(&recovery, &first_private).expect("first sig");
+    let second_sig =
+        FederationCheckpointSignature::new_signed(&recovery, &second_private).expect("second sig");
+    first
+        .federation
+        .persist_checkpoint_signature(recovery_id, &second_sig)
+        .await
+        .expect("promote R on first");
+    second
+        .federation
+        .persist_checkpoint_signature(recovery_id, &first_sig)
+        .await
+        .expect("promote R on second");
+    assert_eq!(trusted_checkpoint_id(&first).await, Some(recovery_id));
+    assert_eq!(trusted_checkpoint_id(&second).await, Some(recovery_id));
+
+    // Third (still at S1, never saw un-quorumed S2) catches up to R and runs
+    // the materialized-state audit.
+    let transport = RouterFederationTransportRegistry::default();
+    for (state, private) in [(&first, &first_private), (&second, &second_private)] {
+        transport.insert(
+            public_config
+                .member(private.member_id)
+                .expect("peer member")
+                .federation_api_url
+                .clone(),
+            router_for(state),
+        );
+    }
+    let client = FederationRestPeerClient::new_with_config(
+        transport,
+        &public_config,
+        third_private.clone(),
+        FederationPeerSyncConfig::default(),
+    )
+    .expect("third peer client");
+    let peers = public_config
+        .members
+        .values()
+        .filter(|member| member.member_id != third_private.member_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    for _ in 0..4 {
+        run_federation_peer_sync_round(&third, &client, &peers).await;
+        if trusted_checkpoint_id(&third).await == Some(recovery_id) {
+            break;
+        }
+    }
+    assert_eq!(trusted_checkpoint_id(&third).await, Some(recovery_id));
+
+    third
+        .federation
+        .audit_trusted_checkpoint_materialized_state()
+        .await
+        .expect("recovery checkpoint audit must match on lagging member without un-quorumed S2");
+}
+
+#[tokio::test]
+async fn state_transfer_prune_does_not_delete_terminal_rows_covered_by_installed_checkpoint() {
+    let (mut public_config, first_private, second_private, third_private) =
+        transport_config_three();
+    public_config.checkpoint_policy = FederationCheckpointPolicy::new(4, 4).expect("policy");
+    let first =
+        federation_route_state_for_private(public_config.clone(), first_private.clone()).await;
+    let second =
+        federation_route_state_for_private(public_config.clone(), second_private.clone()).await;
+    let third =
+        federation_route_state_for_private(public_config.clone(), third_private.clone()).await;
+    let peer_states = [&first, &second];
+
+    // S1 (indices 0..4) in session 0.
+    order_and_promote(&peer_states, &[0, 0, 0, 0]).await;
+
+    // S2 (indices 4..8) in session 0, including quote + paid at indices 6, 7.
+    let quote = QuoteId::new();
+    let paid = paid_observation_envelope(&first, &quote);
+    let (mint, _) = mint_operation_envelope(&first, &quote, b"p3-02 state transfer prune mint");
+    order_envelopes_and_promote(
+        &peer_states,
+        vec![
+            (0, mint_quote_envelope(&first, &QuoteId::new())),
+            (0, mint_quote_envelope(&first, &QuoteId::new())),
+            (0, mint_quote_envelope(&first, &quote)),
+            (0, paid),
+        ],
+    )
+    .await;
+
+    // S3 (indices 8..12): index 8 retires the quote in session 0, index 9 is
+    // in session 0, and indices 10..12 jump past the validity window so S3's
+    // state-transfer window starts at journal index 9 > S2.journal_next_index (8).
+    let (_, s3_quorums) = order_envelopes_and_promote(
+        &peer_states,
+        vec![
+            (0, mint),
+            (0, mint_quote_envelope(&first, &QuoteId::new())),
+            (SESSION_STEP, mint_quote_envelope(&first, &QuoteId::new())),
+            (SESSION_STEP, mint_quote_envelope(&first, &QuoteId::new())),
+        ],
+    )
+    .await;
+    let s3 = &s3_quorums.last().expect("S3 quorum").checkpoint;
+    let s3_id = s3.id().expect("S3 id");
+    assert_eq!(s3.journal_next_index, 12);
+    // Confirm the retired observation at index 8 is covered by S3's digest
+    // (S3's floor is S2.journal_next_index == 8).
+    let history = mint_payment_history(&first, &quote).await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].terminal_operation_index, Some(8));
+
+    // Third installs state transfer at S3.
+    let transport = RouterFederationTransportRegistry::default();
+    for (state, private) in [(&first, &first_private), (&second, &second_private)] {
+        transport.insert(
+            public_config
+                .member(private.member_id)
+                .expect("peer member")
+                .federation_api_url
+                .clone(),
+            router_for(state),
+        );
+    }
+    let client = FederationRestPeerClient::new_with_config(
+        transport,
+        &public_config,
+        third_private.clone(),
+        FederationPeerSyncConfig::default(),
+    )
+    .expect("third peer client");
+    let peers = public_config
+        .members
+        .values()
+        .filter(|member| member.member_id != third_private.member_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    run_federation_peer_sync_round(&third, &client, &peers).await;
+    assert_eq!(trusted_checkpoint_id(&third).await, Some(s3_id));
+    let installed_floor = retention_floor(&third)
+        .await
+        .expect("installed retention floor");
+    assert!(
+        installed_floor.journal_start > 8,
+        "installed retention window starts after the terminal row at index 8"
+    );
+
+    // Pruning must not delete terminal rows covered by the installed checkpoint.
+    third
+        .federation
+        .prune_history_below_retention_floor()
+        .await
+        .expect("prune below retention floor");
+    third
+        .federation
+        .audit_trusted_checkpoint_materialized_state()
+        .await
+        .expect("audit at S3 must still succeed after pruning");
+}

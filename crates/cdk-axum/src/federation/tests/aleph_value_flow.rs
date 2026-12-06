@@ -2291,3 +2291,266 @@ async fn wait_for_recorded_operation(state: &MintState, operation_id: Federation
         .await
         .expect("operation recorded before timeout");
 }
+
+#[tokio::test]
+async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consensus() {
+    let pump_config = CdkAlephBftNetworkPumpConfig {
+        session_id: 0,
+        max_messages_per_tick: 256,
+        max_peer_deliveries_per_message: 256,
+    };
+    let session = start_five_member_aleph_bft_live_session(fast_aleph_bft_live_session_options(
+        pump_config,
+        500,
+    ))
+    .await
+    .expect("start adversarial rejection live session");
+    let runtime_config = session.states[0]
+        .mint
+        .federation_config()
+        .expect("member 0 federation config");
+    let signature_threshold =
+        usize::from(session.public_config.threshold_params.signature_threshold);
+    let required_observations = 1_u16;
+    let keyset = session.public_config.keysets[0].clone();
+
+    // Mint 4 real threshold-signed 1-sat proofs on a live paid mint quote.
+    let mint_quote_id = QuoteId::new();
+    let mint_quote = runtime_config.mint_quote_operation(
+        mint_quote_id.clone(),
+        cdk::mint::MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(4),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        cdk::mint::MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: mint_quote_id.to_string(),
+            request: format!("invoice-{mint_quote_id}"),
+            amount: Some(Amount::from(4)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(10_000),
+            pubkey: None,
+        }),
+    );
+    let mint_quote_op =
+        submit_live_operation_allowing_pending_timeout(&session.states[0], mint_quote).await;
+    for state in &session.states {
+        wait_for_applied_operation(state, mint_quote_op).await;
+    }
+    for observer in 1..=required_observations {
+        let paid_obs = mint_payment_observation_envelope_for_member(
+            &session.states[0],
+            &mint_quote_id,
+            observer,
+            4,
+            "p2-01-live-paid",
+        );
+        let paid_op =
+            submit_live_operation_allowing_pending_timeout(&session.states[0], paid_obs).await;
+        for state in &session.states {
+            wait_for_applied_operation(state, paid_op).await;
+        }
+    }
+
+    let secrets = (0..4)
+        .map(|i| cdk::secret::Secret::new(format!("p2-01-live-proof-{i}")))
+        .collect::<Vec<_>>();
+    let outputs = secrets
+        .iter()
+        .map(|secret| {
+            BlindedMessage::new(
+                Amount::from(1),
+                keyset.id,
+                PublicKey::from(BlsG1PublicKey::hash_to_curve(secret.as_bytes())),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mint_env = runtime_config
+        .mint_operation(MintInput::Single(MintRequest {
+            quote: mint_quote_id,
+            outputs: outputs.clone(),
+            signature: None,
+        }))
+        .expect("live mint op");
+    let mint_op =
+        submit_live_operation_allowing_pending_timeout(&session.states[0], mint_env).await;
+    for state in &session.states {
+        wait_for_applied_operation(state, mint_op).await;
+    }
+    let mut proofs = Vec::new();
+    for (index, (output, secret)) in outputs.iter().zip(secrets).enumerate() {
+        proofs.push(
+            proof_from_accepted_output(
+                &session.states,
+                signature_threshold,
+                mint_op,
+                u32::try_from(index).expect("output index"),
+                output,
+                secret,
+            )
+            .await,
+        );
+    }
+
+    // Spend proofs[0] via public post_swap so it is Spent and `already_signed_out` is signed.
+    let p_spent = proofs[0].clone();
+    let p_fresh_1 = proofs[1].clone();
+    let p_fresh_2 = proofs[2].clone();
+    let p_fresh_3 = proofs[3].clone();
+    let already_signed_out = swap_output(&session.states[0], "p2-01-already-signed-out");
+    let seed_resp = crate::router_handlers::post_swap(
+        crate::auth::AuthHeader::None,
+        axum::extract::State(session.states[0].clone()),
+        axum::Json(cdk::nuts::SwapRequest::new(
+            vec![p_spent.clone()],
+            vec![already_signed_out.clone()],
+        )),
+    )
+    .await;
+    assert!(seed_resp.is_ok(), "seed swap should succeed");
+
+    // 1. Public POST /v1/swap with [spent, fresh]
+    let mixed_resp = crate::router_handlers::post_swap(
+        crate::auth::AuthHeader::None,
+        axum::extract::State(session.states[0].clone()),
+        axum::Json(cdk::nuts::SwapRequest::new(
+            vec![p_spent, p_fresh_1.clone()],
+            vec![
+                swap_output(&session.states[0], "p2-01-mixed-1"),
+                swap_output(&session.states[0], "p2-01-mixed-2"),
+            ],
+        )),
+    )
+    .await;
+    assert!(mixed_resp.is_err(), "mixed spent+fresh swap must reject");
+
+    // 2. Public POST /v1/swap with [fresh] -> [already_signed]
+    let reused_resp = crate::router_handlers::post_swap(
+        crate::auth::AuthHeader::None,
+        axum::extract::State(session.states[0].clone()),
+        axum::Json(cdk::nuts::SwapRequest::new(
+            vec![p_fresh_1.clone()],
+            vec![already_signed_out.clone()],
+        )),
+    )
+    .await;
+    assert!(reused_resp.is_err(), "reused output swap must reject");
+
+    // 3. Public POST /v1/swap with [fresh, fresh] -> [already_signed, fresh]
+    let partial_resp = crate::router_handlers::post_swap(
+        crate::auth::AuthHeader::None,
+        axum::extract::State(session.states[0].clone()),
+        axum::Json(cdk::nuts::SwapRequest::new(
+            vec![p_fresh_1.clone(), p_fresh_2],
+            vec![
+                already_signed_out.clone(),
+                swap_output(&session.states[0], "p2-01-partial-fresh"),
+            ],
+        )),
+    )
+    .await;
+    assert!(
+        partial_resp.is_err(),
+        "partially reused output swap must reject"
+    );
+
+    // 4. Paid mint quote + Mint with [already_signed, fresh]
+    let mint_quote_2 = QuoteId::new();
+    let mq2_env = runtime_config.mint_quote_operation(
+        mint_quote_2.clone(),
+        cdk::mint::MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(2),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        cdk::mint::MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: mint_quote_2.to_string(),
+            request: format!("invoice-{mint_quote_2}"),
+            amount: Some(Amount::from(2)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(10_000),
+            pubkey: None,
+        }),
+    );
+    let mq2_op = submit_live_operation_allowing_pending_timeout(&session.states[0], mq2_env).await;
+    for state in &session.states {
+        wait_for_applied_operation(state, mq2_op).await;
+    }
+    for observer in 1..=required_observations {
+        let paid2_obs = mint_payment_observation_envelope_for_member(
+            &session.states[0],
+            &mint_quote_2,
+            observer,
+            2,
+            "p2-01-live-paid-2",
+        );
+        let paid2_op =
+            submit_live_operation_allowing_pending_timeout(&session.states[0], paid2_obs).await;
+        for state in &session.states {
+            wait_for_applied_operation(state, paid2_op).await;
+        }
+    }
+    let bad_mint_env = runtime_config
+        .mint_operation(MintInput::Single(MintRequest {
+            quote: mint_quote_2,
+            outputs: vec![
+                already_signed_out,
+                swap_output(&session.states[0], "p2-01-bad-mint-fresh"),
+            ],
+            signature: None,
+        }))
+        .expect("bad mint op");
+    let bad_mint_op_id = bad_mint_env.operation_id().expect("bad mint op id");
+    let bad_mint_resp = session.states[0]
+        .submit_federation_envelope(bad_mint_env)
+        .await;
+    assert!(
+        matches!(bad_mint_resp, Err(cdk::Error::BlindedMessageAlreadySigned)),
+        "bad mint should return BlindedMessageAlreadySigned, got {bad_mint_resp:?}"
+    );
+    for state in &session.states {
+        wait_for_recorded_operation(state, bad_mint_op_id).await;
+        let entry = state
+            .mint
+            .localstore()
+            .get_federation_journal_entry(
+                FederationJournalEntryKey::Operation(bad_mint_op_id),
+                None,
+            )
+            .await
+            .expect("journal lookup")
+            .expect("bad mint journal entry");
+        assert_eq!(entry.status(), FederationOperationStatus::Rejected);
+    }
+
+    // 5. Consensus must remain completely healthy: a subsequent valid swap succeeds on all 5 members!
+    let followup_out = swap_output(&session.states[0], "p2-01-followup-healthy");
+    let followup_resp = crate::router_handlers::post_swap(
+        crate::auth::AuthHeader::None,
+        axum::extract::State(session.states[0].clone()),
+        axum::Json(cdk::nuts::SwapRequest::new(
+            vec![p_fresh_1, p_fresh_3],
+            vec![
+                followup_out,
+                swap_output(&session.states[0], "p2-01-followup-healthy-2"),
+            ],
+        )),
+    )
+    .await;
+    assert!(
+        followup_resp.is_ok(),
+        "subsequent valid swap must succeed across live consensus after adversarial rejections"
+    );
+}

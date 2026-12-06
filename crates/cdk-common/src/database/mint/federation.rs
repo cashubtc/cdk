@@ -62,6 +62,8 @@ pub struct FederationMintQuoteState {
     pub request_lookup_id: crate::payment::PaymentIdentifier,
     /// NUT-20 public key locking the quote, when the request carried one.
     pub pubkey: Option<PublicKey>,
+    /// Recorded payment `(payment_id, amount)` entries in canonical order.
+    pub payments: Vec<(String, u64)>,
 }
 
 /// One stored proof named by the materialized-state key registry.
@@ -256,6 +258,8 @@ impl FederationIndexRange {
 /// How a journal entry is looked up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FederationJournalEntryKey<'a> {
+    /// The exact entry at this zero-based journal operation index.
+    Index(u64),
     /// The latest entry with this operation id.
     ///
     /// An operation id repeats only after its earlier entry has left the
@@ -333,6 +337,13 @@ impl From<MintMintQuote> for FederationMintQuoteState {
         let amount_paid = quote.amount_paid();
         let amount_issued = quote.amount_issued();
         let state = quote.state();
+        let mut payments = quote
+            .payments
+            .iter()
+            .map(|payment| (payment.payment_id.clone(), payment.amount.value()))
+            .collect::<Vec<_>>();
+        payments.sort();
+        payments.dedup();
         Self {
             id: quote.id,
             amount: quote.amount,
@@ -345,6 +356,7 @@ impl From<MintMintQuote> for FederationMintQuoteState {
             payment_method: quote.payment_method,
             request_lookup_id: quote.request_lookup_id,
             pubkey: quote.pubkey,
+            payments,
         }
     }
 }
@@ -386,6 +398,15 @@ pub trait FederationJournalTransaction {
         key: FederationJournalEntryKey<'_>,
         before: Option<u64>,
     ) -> Result<Option<FederationJournalEntry>, Self::Err>;
+
+    /// Get the highest `operation_index` of an `Applied` journal entry that
+    /// reserved `conflict_key` inside this transaction, ordered strictly before
+    /// `before` when given.
+    async fn get_federation_applied_conflict_key_index(
+        &mut self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err>;
 
     /// Persist one legal post-consensus application state of the latest entry with an operation ID.
     async fn set_federation_operation_application_state(
@@ -866,6 +887,14 @@ pub trait FederationJournalDatabase {
         before: Option<u64>,
     ) -> Result<Option<FederationJournalEntry>, Self::Err>;
 
+    /// Get the highest `operation_index` of an `Applied` journal entry that
+    /// reserved `conflict_key`, ordered strictly before `before` when given.
+    async fn get_federation_applied_conflict_key_index(
+        &self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err>;
+
     /// Get the deduplicated set of latest accepted journal entries matching any
     /// of `operation_ids` or `conflict_keys`, ordered before `before` when it
     /// is given, returned in ascending `index` order.
@@ -917,6 +946,27 @@ pub trait FederationJournalDatabase {
                 .await?
             {
                 states.insert(entry.operation_id, (entry.index, entry.application));
+            }
+        }
+        Ok(states)
+    }
+
+    /// Get the persisted `application_state` for each requested journal
+    /// `operation_index` without decoding full operation envelopes.
+    async fn get_federation_journal_application_states_by_indices(
+        &self,
+        operation_indices: &[u64],
+    ) -> Result<BTreeMap<u64, FederationApplicationState>, Self::Err> {
+        let mut states = BTreeMap::new();
+        for &operation_index in operation_indices {
+            if let Some(entry) = self
+                .get_federation_journal_entry(
+                    FederationJournalEntryKey::Index(operation_index),
+                    None,
+                )
+                .await?
+            {
+                states.insert(entry.index, entry.application);
             }
         }
         Ok(states)

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cdk::federation::{
     FederationBarkProjectionSnapshot, FederationBarkReceiveIntent, FederationJournalEntry,
-    FederationOperationId, FederationOperationStatus,
+    FederationOperationId,
 };
 use cdk::mint::{Mint, QuoteId};
 use cdk_common::database::mint::{FederationIndexRange, FederationJournalEntryKey};
@@ -34,25 +34,27 @@ pub async fn reconcile_federation_bark_runtime(
     runtime: &Arc<FederatedBarkRuntime>,
 ) -> Result<(), cdk::Error> {
     let marker_key = runtime.scope().storage_key();
-    let next_index = read_replay_marker(mint, &marker_key).await?;
+    let retention_start = mint
+        .localstore()
+        .get_federation_retention_floor()
+        .await?
+        .map_or(0, |floor| floor.journal_start);
+    let next_index = read_replay_marker(mint, &marker_key)
+        .await?
+        .max(retention_start);
     let entries = mint
         .localstore()
         .get_federation_journal_entries(FederationIndexRange::starting_at(next_index))
         .await?;
     FederatedBarkRecoveryDriver::new(runtime.clone())
-        .reconcile(&MintReplaySource { mint }, &entries)
+        .reconcile_from(&MintReplaySource { mint }, next_index, &entries)
         .await
         .map_err(|error| -> cdk::Error {
             error
                 .into_federation_error("replay accepted state", None)
                 .into()
         })?;
-    let replayed_until = entries
-        .iter()
-        .find(|entry| entry.status() == FederationOperationStatus::Accepted)
-        .map(|entry| entry.index)
-        .or_else(|| entries.last().map(|entry| entry.index.saturating_add(1)))
-        .unwrap_or(next_index);
+    let replayed_until = crate::recovery_driver::replayed_until_index(next_index, &entries);
     advance_replay_marker(mint, &marker_key, replayed_until).await?;
     runtime.invalidate_projection_cache().await;
     Ok(())

@@ -227,7 +227,13 @@ where
             |local, ()| async move {
                 local
                     .runtime
-                    .commit_bark_virtual_musig(local.mint, context, derivation, authorization)
+                    .commit_bark_virtual_musig(
+                        local.mint,
+                        context,
+                        derivation,
+                        authorization,
+                        Some(local.member_id),
+                    )
                     .await
                     .map_err(anyhow::Error::from)
             },
@@ -310,6 +316,7 @@ where
                         authorization,
                         commitments,
                         transcript,
+                        Some(local.member_id),
                     )
                     .await
                     .map_err(anyhow::Error::from)
@@ -481,7 +488,14 @@ where
             |local, ()| async move {
                 local
                     .runtime
-                    .bark_threshold_dh(local.mint, context, derivation, authorization, request)
+                    .bark_threshold_dh(
+                        local.mint,
+                        context,
+                        derivation,
+                        authorization,
+                        request,
+                        Some(local.member_id),
+                    )
                     .await
                     .map_err(anyhow::Error::from)
             },
@@ -550,7 +564,13 @@ where
             |local, ()| async move {
                 local
                     .runtime
-                    .abort_bark_custody(local.mint, context, authorization, reason)
+                    .abort_bark_custody(
+                        local.mint,
+                        context,
+                        authorization,
+                        reason,
+                        Some(local.member_id),
+                    )
                     .await
                     .map_err(anyhow::Error::from)
             },

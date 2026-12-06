@@ -875,6 +875,7 @@ async fn accepted_proposal_atomically_reserves_replays_restarts_and_gates_signin
         .await
         .expect("write transaction state");
     setup.commit().await.expect("commit setup state");
+    seed_change_allocation_for_proposal(&localstore, &proposal).await;
 
     let invalid = build_proposal(
         &runtime,
@@ -967,6 +968,7 @@ async fn accepted_proposal_atomically_reserves_replays_restarts_and_gates_signin
         .commit()
         .await
         .expect("commit catch-up setup");
+    seed_change_allocation_for_proposal(&catch_up_store, &proposal).await;
     persist_journal_entry(&catch_up_store, &entry).await;
     assert_eq!(
         catch_up
@@ -1151,6 +1153,7 @@ async fn accepted_replacement_uses_the_existing_operation_and_fresh_signing_path
         .await
         .expect("write original transaction state");
     setup.commit().await.expect("commit replacement setup");
+    seed_change_allocation_for_proposal(&localstore, &original).await;
 
     let replacement = replacement_proposal(&runtime, &batch, &original, 500);
     let replacement_id = replacement.proposal_id().expect("replacement id");
@@ -1363,4 +1366,248 @@ fn payment_fee_rate_is_lowered_to_fit_the_accepted_reserves() {
     assert!(policy
         .select_payment_inputs(&utxos, 9_000, 1, 1, 658, 330)
         .is_none());
+}
+
+#[test]
+fn select_payment_inputs_falls_back_to_actual_fee_and_exact_spend_tiers() {
+    let policy = policy_v1();
+    let big = selection_outpoint(99);
+    let mut utxos = (1..=9)
+        .map(|seed| (selection_outpoint(seed), 1_000))
+        .collect::<Vec<_>>();
+    utxos.push((big, 100_000));
+
+    // Tier 2: total wallet balance (109k) is below recipients (80k) + maximum_fee_sat (32_900)
+    // + dust (330) = 113_230, but the single 100k UTXO easily covers 80k + actual fee
+    // (155 vB * 50 sat/vB = 7_750 sat) + non-dust change.
+    let (selected, rate) = policy
+        .select_payment_inputs(&utxos, 80_000, 1, 50, 32_900, 330)
+        .expect("tier 2 must select the single 100k UTXO with non-dust change");
+    assert_eq!(selected, vec![big]);
+    assert_eq!(rate, 50);
+
+    // Tier 3: no-change spend when inputs cover recipients + exact fee without
+    // exceeding maximum_fee_sat (excess 300 sat <= 658 sat).
+    let exact = selection_outpoint(50);
+    let (selected, rate) = policy
+        .select_payment_inputs(&[(exact, 10_300)], 10_000, 1, 2, 658, 330)
+        .expect("tier 3 must select an exact/no-change spend within maximum_fee_sat");
+    assert_eq!(selected, vec![exact]);
+    assert_eq!(rate, 2);
+
+    // Tier 3 must NOT select a no-change spend whose unreturned excess exceeds
+    // maximum_fee_sat (excess 700 sat > 658 sat, and change would be below dust
+    // since 700 - 310 = 390 >= 330? Wait: 10_600 has leftover 600 < 310 + 330 = 640
+    // and excess 600 <= 658, whereas 10_600 with maximum_fee_sat = 500 has excess 600 > 500).
+    assert!(
+        policy
+            .select_payment_inputs(&[(exact, 10_600)], 10_000, 1, 2, 500, 330)
+            .is_none(),
+        "tier 3 must reject no-change spends whose excess exceeds maximum_fee_sat"
+    );
+}
+
+pub(super) async fn seed_change_allocation_for_proposal<D>(
+    store: &std::sync::Arc<D>,
+    proposal: &FederationTransactionProposal,
+) where
+    D: cdk_common::database::MintDatabase<cdk_common::database::Error> + ?Sized,
+{
+    let Some(change) = &proposal.change_output else {
+        return;
+    };
+    let mut tx = store
+        .begin_transaction()
+        .await
+        .expect("begin change allocation seed");
+    for index in 0..=change.derivation_index {
+        let quote = if index == change.derivation_index {
+            cdk_common::federation::federation_onchain_change_allocation_key(proposal.batch_id)
+        } else {
+            format!("seed-internal-{index}")
+        };
+        let op = cdk_common::federation::FederationAddressAllocationOperation {
+            quote,
+            application_id: proposal.scope.application_id,
+            application_key_epoch: proposal.scope.application_key_epoch,
+            keychain: FederationAddressKeychain::Internal,
+        };
+        let mut id_bytes = [0u8; 32];
+        id_bytes[..4].copy_from_slice(&index.to_be_bytes());
+        id_bytes[4] = 0xca;
+        cdk_common::federation::apply_federation_address_allocation_in_tx(
+            &mut tx,
+            &op,
+            FederationOperationId::from_bytes(id_bytes),
+            u64::from(index) + 1,
+        )
+        .await
+        .expect("seed change allocation");
+    }
+    tx.commit().await.expect("commit change allocation seed");
+}
+
+#[tokio::test]
+async fn transaction_proposal_rejects_unallocated_and_mismatched_change_derivation_index() {
+    let (runtime, application_id) = runtime_with_address_application();
+    let (mint, localstore) = federated_test_mint(runtime.clone()).await;
+    let mut chain_state = FederationChainObservationState::new();
+    let input_1 = spendable_input(&runtime, &mut chain_state, 31, 40_000);
+    let input_2 = spendable_input(&runtime, &mut chain_state, 32, 40_000);
+    let (batch_1, records_1) = intents(&runtime);
+
+    // Build a second distinct batch for the collapsed-round race.
+    let batch_2_intents = batch_1
+        .intents
+        .iter()
+        .enumerate()
+        .map(|(index, original)| {
+            FederationOnchainPaymentIntent::new(
+                format!("race-batch-2-{}", original.quote),
+                FederationOperationId::from_bytes([u8::try_from(80 + index).expect("marker"); 32]),
+                original.destination_script.clone(),
+                original.amount_sat,
+                original.maximum_fee_sat,
+                original.fee_tier,
+                original.fee_target_blocks,
+                original.creation_time + 10 + index as u64,
+                original.scope,
+            )
+            .expect("batch 2 intent")
+        })
+        .collect::<Vec<_>>();
+    let batch_2 = FederationOnchainPaymentBatch::new(batch_2_intents, 42).expect("batch 2");
+    let records_2: BTreeMap<_, _> = batch_2
+        .intents
+        .iter()
+        .cloned()
+        .map(|intent| {
+            let record = FederationOnchainPaymentIntentRecord::pending(intent).expect("record");
+            (record.intent_id, record)
+        })
+        .collect();
+
+    let mut transaction_state = FederationTransactionState::new();
+    for record in records_1.values().chain(records_2.values()).cloned() {
+        transaction_state
+            .add_pending_intent(record)
+            .expect("seed pending intent");
+    }
+    let mut setup = localstore.begin_transaction().await.expect("begin setup");
+    cdk_common::federation::write_federation_state(&mut setup, chain_state)
+        .await
+        .expect("write chain state");
+    cdk_common::federation::write_federation_state(&mut setup, transaction_state)
+        .await
+        .expect("write transaction state");
+    setup.commit().await.expect("commit setup");
+
+    // 1. Unallocated far-future change derivation index (2_000_000_000) MUST be rejected.
+    let stranded_change = build_proposal(
+        &runtime,
+        &batch_1,
+        vec![input_1.clone()],
+        ProposalOptions {
+            change_script_index: 2_000_000_000,
+            declared_change_index: 2_000_000_000,
+            ..ProposalOptions::default()
+        },
+    );
+    let stranded_id = stranded_change.proposal_id().expect("stranded id");
+    let stranded_entry = accepted_entry_without_journal(
+        10,
+        runtime
+            .transaction_proposal_operation(stranded_change)
+            .expect("stranded op"),
+    );
+    persist_journal_entry(&localstore, &stranded_entry).await;
+    let stranded_err = mint
+        .apply_accepted_federation_operation(&stranded_entry)
+        .await
+        .expect_err("unallocated change derivation_index must be rejected");
+    assert!(
+        crate::mint::is_definitive_federation_apply_rejection(&stranded_err),
+        "unallocated change rejection must be definitive, got: {stranded_err}"
+    );
+    assert!(mint
+        .federation_transaction_signing_authorization(stranded_id)
+        .await
+        .is_err());
+
+    // 2. Collapsed-round race: allocate batch_1 (index 0) and batch_2 (index 1),
+    // then submit batch_2 with stale change_index = 0.
+    let alloc_1 = accepted_entry_without_journal(
+        11,
+        runtime
+            .address_allocation_operation(
+                format!("wallet-change-{}", batch_1.batch_id),
+                application_id,
+                3,
+                FederationAddressKeychain::Internal,
+            )
+            .expect("alloc 1"),
+    );
+    let alloc_2 = accepted_entry_without_journal(
+        12,
+        runtime
+            .address_allocation_operation(
+                format!("wallet-change-{}", batch_2.batch_id),
+                application_id,
+                3,
+                FederationAddressKeychain::Internal,
+            )
+            .expect("alloc 2"),
+    );
+    persist_and_apply_entry(&mint, &alloc_1).await;
+    persist_and_apply_entry(&mint, &alloc_2).await;
+
+    let stale_race_proposal = build_proposal(
+        &runtime,
+        &batch_2,
+        vec![input_2.clone()],
+        ProposalOptions {
+            change_script_index: 0,
+            declared_change_index: 0,
+            ..ProposalOptions::default()
+        },
+    );
+    let stale_entry = accepted_entry_without_journal(
+        13,
+        runtime
+            .transaction_proposal_operation(stale_race_proposal)
+            .expect("stale race op"),
+    );
+    persist_journal_entry(&localstore, &stale_entry).await;
+    let stale_err = mint
+        .apply_accepted_federation_operation(&stale_entry)
+        .await
+        .expect_err("mismatched change derivation_index in collapsed-round race must be rejected");
+    assert!(
+        crate::mint::is_definitive_federation_apply_rejection(&stale_err),
+        "mismatched change rejection must be definitive, got: {stale_err}"
+    );
+
+    // 3. Retrying batch_2 with its allocated index 1 succeeds and authorizes signing.
+    let valid_batch_2 = build_proposal(
+        &runtime,
+        &batch_2,
+        vec![input_2],
+        ProposalOptions {
+            change_script_index: 1,
+            declared_change_index: 1,
+            ..ProposalOptions::default()
+        },
+    );
+    let valid_id = valid_batch_2.proposal_id().expect("valid id");
+    let valid_entry = accepted_entry_without_journal(
+        14,
+        runtime
+            .transaction_proposal_operation(valid_batch_2)
+            .expect("valid op"),
+    );
+    persist_and_apply_entry(&mint, &valid_entry).await;
+    assert!(mint
+        .federation_transaction_signing_authorization(valid_id)
+        .await
+        .is_ok());
 }

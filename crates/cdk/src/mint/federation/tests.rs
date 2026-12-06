@@ -79,7 +79,14 @@ use super::FederationRuntimeConfig;
 fn runtime_configs_with_signature_threshold(
     signature_threshold: u16,
 ) -> Vec<FederationRuntimeConfig> {
-    let members = (1..=2)
+    runtime_configs_for_members(2, signature_threshold)
+}
+
+fn runtime_configs_for_members(
+    member_count: u16,
+    signature_threshold: u16,
+) -> Vec<FederationRuntimeConfig> {
+    let members = (1..=member_count)
         .map(|id| {
             TrustedDealerMember::new(
                 cdk_common::federation::MemberId::new(id).expect("member id"),
@@ -110,7 +117,7 @@ fn runtime_configs_with_signature_threshold(
         )]),
     );
     let bundle = generate_trusted_dealer_configs(
-        ThresholdParams::with_bft_consensus(2, signature_threshold).expect("params"),
+        ThresholdParams::with_bft_consensus(member_count, signature_threshold).expect("params"),
         members,
         vec![keyset],
     )

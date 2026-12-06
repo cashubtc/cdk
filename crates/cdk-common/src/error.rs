@@ -1004,7 +1004,8 @@ impl Error {
                 | crate::federation::FederationError::RejectedOperation { .. }
                 | crate::federation::FederationError::OperationStateInvalid { .. }
                 | crate::federation::FederationError::ChainObservationInvalid { .. }
-                | crate::federation::FederationError::AddressAllocationInvalid { .. },
+                | crate::federation::FederationError::AddressAllocationInvalid { .. }
+                | crate::federation::FederationError::TransactionProposalInvalid { .. },
             ) => true,
 
             Self::MintErrorResponse(response) => {

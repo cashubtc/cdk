@@ -222,6 +222,15 @@ impl<D> CdkAlephBftNetworkHandle<D> {
             })
     }
 
+    /// Send an inbound message, awaiting capacity when the bounded queue is
+    /// full and failing only when the local network receiver is closed.
+    pub async fn send_incoming(&self, data: D) -> Result<(), mpsc::error::SendError<D>> {
+        self.incoming
+            .send(CdkAlephBftInboundEnvelope { data, byte_len: 0 })
+            .await
+            .map_err(|err| mpsc::error::SendError(err.0.data))
+    }
+
     /// Return a cloneable sender for wiring authenticated inbound transport messages.
     pub fn incoming_sender(&self) -> mpsc::Sender<CdkAlephBftInboundEnvelope<D>> {
         self.incoming.clone()

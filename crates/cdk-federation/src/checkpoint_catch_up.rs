@@ -361,7 +361,8 @@ impl FederationNodeRuntime {
         );
         for local_entry in &local_entries {
             if crate::should_overlay_local_status_after_aleph_bft_recovery(local_entry.status()) {
-                next_consensus.update_application_state(
+                next_consensus.update_application_state_at_index(
+                    local_entry.index,
                     local_entry.operation_id,
                     local_entry.application.clone(),
                 )?;

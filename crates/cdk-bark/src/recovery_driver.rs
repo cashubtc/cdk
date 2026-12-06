@@ -102,11 +102,26 @@ impl FederatedBarkRecoveryDriver {
     where
         S: FederatedBarkReplaySource,
     {
+        self.reconcile_from(source, 0, entries).await
+    }
+
+    /// Rebuild member-local Bark state starting at `base_next_index` (all
+    /// journal entries strictly below `base_next_index` were already replayed
+    /// durably or installed via state transfer).
+    pub async fn reconcile_from<S>(
+        &self,
+        source: &S,
+        base_next_index: u64,
+        entries: &[FederationJournalEntry],
+    ) -> Result<(), Error>
+    where
+        S: FederatedBarkReplaySource,
+    {
         let secret_store = self.runtime.receive_secret_store();
-        for entry in entries
-            .iter()
-            .filter(|entry| entry.status() == FederationOperationStatus::Applied)
-        {
+        let replayed_until = replayed_until_index(base_next_index, entries);
+        for entry in entries.iter().filter(|entry| {
+            entry.index < replayed_until && entry.status() == FederationOperationStatus::Applied
+        }) {
             let Ok(operation) = validate_federation_bark_operation(&entry.envelope.operation)
             else {
                 continue;
@@ -240,7 +255,9 @@ impl FederatedBarkRecoveryDriver {
             }
         }
         self.reconcile_maintenance(source).await?;
-        if let Some(frontier) = source.replay_projection().await?.frontier() {
+        if let Some(frontier) =
+            compute_frontier_after_reconcile(source, base_next_index, entries).await?
+        {
             self.runtime.record_projection_frontier(frontier).await;
         }
         self.runtime
@@ -670,13 +687,208 @@ fn recovery_retry_delay(consecutive_failures: u32) -> Duration {
     )
 }
 
+pub(crate) fn replayed_until_index(
+    base_next_index: u64,
+    entries: &[FederationJournalEntry],
+) -> u64 {
+    entries
+        .iter()
+        .find(|entry| entry.status() == FederationOperationStatus::Accepted)
+        .map(|entry| entry.index)
+        .or_else(|| entries.last().map(|entry| entry.index.saturating_add(1)))
+        .unwrap_or(base_next_index)
+}
+
+async fn compute_frontier_after_reconcile<S>(
+    source: &S,
+    base_next_index: u64,
+    entries: &[FederationJournalEntry],
+) -> Result<Option<u64>, Error>
+where
+    S: FederatedBarkReplaySource,
+{
+    let replayed_until = replayed_until_index(base_next_index, entries);
+    let Some(replayed_max_index) = replayed_until.checked_sub(1) else {
+        return Ok(None);
+    };
+    Ok(source
+        .replay_projection()
+        .await?
+        .frontier()
+        .map(|live_frontier| live_frontier.min(replayed_max_index)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::recovery_retry_delay;
+    use async_trait::async_trait;
+    use cdk_common::federation::{
+        FederationApplicationState, FederationId, FederationJournalDigest, FederationJournalEntry,
+        FederationOperation, FederationOperationEnvelope, FederationOperationId, MemberId,
+    };
+    use cdk_common::mint::MeltQuote;
+    use cdk_common::Amount;
+    use cdk_federation_bark::{
+        federation_bark_application_operation, FederationBarkActionId, FederationBarkDigest,
+        FederationBarkMemberObservation, FederationBarkObservationRecord,
+        FederationBarkObservationStatus, FederationBarkOperation, FederationBarkProjectionSnapshot,
+        FederationBarkReceiveIntent, FEDERATION_BARK_OPERATION_VERSION,
+    };
+
+    use super::{
+        compute_frontier_after_reconcile, recovery_retry_delay, FederatedBarkReplaySource,
+    };
+    use crate::Error;
+
+    struct LiveAdvancingReplaySource {
+        live_frontier_operation_index: u64,
+    }
+
+    #[async_trait]
+    impl FederatedBarkReplaySource for LiveAdvancingReplaySource {
+        async fn replay_projection(&self) -> Result<FederationBarkProjectionSnapshot, Error> {
+            // Simulates a newer Bark operation committing at `live_frontier_operation_index`
+            // between T1 (when `entries` was fetched) and T2 (when `replay_projection` runs).
+            Ok(FederationBarkProjectionSnapshot {
+                observations: vec![FederationBarkObservationRecord {
+                    operation_id: FederationOperationId::from_bytes([99; 32]),
+                    operation_index: self.live_frontier_operation_index,
+                    operation: FederationBarkOperation::MemberObservation(
+                        FederationBarkMemberObservation {
+                            version: FEDERATION_BARK_OPERATION_VERSION,
+                            action_id: FederationBarkActionId::from_bytes([1; 32])
+                                .expect("action id"),
+                            quote: Some("concurrent-quote".to_string()),
+                            observer: MemberId::new(1).expect("member"),
+                            observation_epoch: 1,
+                            source_scope: FederationBarkDigest::from_bytes([2; 32])
+                                .expect("source scope"),
+                            payment_hash: None,
+                            status: FederationBarkObservationStatus::Accepted,
+                            amount: Amount::from(100),
+                            fee: Amount::ZERO,
+                            result_hash: FederationBarkDigest::from_bytes([3; 32])
+                                .expect("result hash"),
+                        },
+                    ),
+                }],
+                ..FederationBarkProjectionSnapshot::default()
+            })
+        }
+
+        async fn replay_entry(
+            &self,
+            _operation_id: FederationOperationId,
+        ) -> Result<FederationJournalEntry, Error> {
+            Err(Error::ReceiveProjectionFailed)
+        }
+
+        async fn replay_receive_intent(
+            &self,
+            _operation_id: FederationOperationId,
+        ) -> Result<FederationBarkReceiveIntent, Error> {
+            Err(Error::ReceiveProjectionFailed)
+        }
+
+        async fn replay_melt_quote(&self, _quote: &str) -> Result<MeltQuote, Error> {
+            Err(Error::ReceiveProjectionFailed)
+        }
+    }
+
+    fn applied_entry(index: u64) -> FederationJournalEntry {
+        let op = FederationBarkOperation::MemberObservation(FederationBarkMemberObservation {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id: FederationBarkActionId::from_bytes([index as u8 + 1; 32])
+                .expect("action id"),
+            quote: Some(format!("q-{index}")),
+            observer: MemberId::new(1).expect("member"),
+            observation_epoch: 1,
+            source_scope: FederationBarkDigest::from_bytes([2; 32]).expect("source scope"),
+            payment_hash: None,
+            status: FederationBarkObservationStatus::Accepted,
+            amount: Amount::from(10),
+            fee: Amount::ZERO,
+            result_hash: FederationBarkDigest::from_bytes([3; 32]).expect("result hash"),
+        });
+        let fed_op: FederationOperation =
+            federation_bark_application_operation(op).expect("application op");
+        let envelope = FederationOperationEnvelope::new(FederationId::from_bytes([1; 32]), fed_op);
+        let operation_id = envelope.operation_id().expect("op id");
+        FederationJournalEntry {
+            index,
+            operation_id,
+            envelope,
+            conflict_keys: Vec::new(),
+            previous_order_digest: FederationJournalDigest::genesis(),
+            order_digest: FederationJournalDigest::from_bytes([index as u8 + 1; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        }
+    }
 
     #[test]
     fn retry_delay_is_bounded() {
         assert_eq!(recovery_retry_delay(1).as_secs(), 5);
         assert_eq!(recovery_retry_delay(64).as_secs(), 300);
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_advance_local_frontier_past_unreplayed_concurrent_operation() {
+        // Entries fetched at T1 only cover indices 0..=5.
+        let entries = (0..=5).map(applied_entry).collect::<Vec<_>>();
+        // Between T1 and T2, a new Bark operation commits at index 10.
+        let source = LiveAdvancingReplaySource {
+            live_frontier_operation_index: 10,
+        };
+
+        let recorded = compute_frontier_after_reconcile(&source, 0, &entries)
+            .await
+            .expect("frontier computation");
+        assert_eq!(
+            recorded,
+            Some(5),
+            "reconcile must cap local_frontier at the replayed snapshot (5), never skipping unreplayed op 10"
+        );
+
+        // On restart with durable marker base_next_index = 10 and empty delta:
+        // live frontier 9 is covered, whereas concurrent op 10 is NOT skipped.
+        assert_eq!(
+            compute_frontier_after_reconcile(
+                &LiveAdvancingReplaySource {
+                    live_frontier_operation_index: 9,
+                },
+                10,
+                &[],
+            )
+            .await
+            .expect("restart frontier"),
+            Some(9)
+        );
+        assert_eq!(
+            compute_frontier_after_reconcile(&source, 10, &[])
+                .await
+                .expect("restart concurrent frontier"),
+            Some(9)
+        );
+        assert_eq!(
+            compute_frontier_after_reconcile(&source, 0, &[])
+                .await
+                .expect("genesis empty frontier"),
+            None
+        );
+
+        // An unapplied Accepted entry at index 2 caps recorded frontier at 1.
+        let mut with_gap = vec![
+            applied_entry(0),
+            applied_entry(1),
+            applied_entry(2),
+            applied_entry(3),
+        ];
+        with_gap[2].application = FederationApplicationState::Accepted {};
+        assert_eq!(
+            compute_frontier_after_reconcile(&source, 0, &with_gap)
+                .await
+                .expect("gap-bounded frontier"),
+            Some(1)
+        );
     }
 }

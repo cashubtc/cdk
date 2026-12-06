@@ -292,6 +292,96 @@ where
     );
 }
 
+/// Verify that state-transfer installation handles Bark `EvidenceCertificate`
+/// rows stored in `federation_bark_observations` identically to live apply.
+pub async fn federation_bark_evidence_certificate_state_transfer_install<DB>(
+    source: DB,
+    installed: DB,
+) where
+    DB: Database<DatabaseError> + crate::FederationBarkStore,
+{
+    let intent = receive_intent();
+    let action_id = intent.action_id;
+    let mut journal = InMemoryFederationJournal::new();
+    let intent_envelope = FederationOperationEnvelope::new(
+        federation_id(),
+        federation_bark_application_operation(crate::FederationBarkOperation::ReceiveIntent(
+            intent.clone(),
+        ))
+        .expect("Bark application operation"),
+    )
+    .authorize(&private_member())
+    .expect("authorize Bark intent");
+    let intent_entry = match journal.append(intent_envelope).expect("append receive") {
+        FederationJournalAppendOutcome::Appended(entry) => entry,
+        FederationJournalAppendOutcome::Duplicate(_) => panic!("unique receive"),
+    };
+    apply_entry(&source, &intent_entry).await;
+
+    let certificate = crate::FederationBarkEvidenceCertificate {
+        binding: crate::FederationBarkEvidenceBinding {
+            version: crate::FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION,
+            federation_id: federation_id(),
+            config_digest: cdk_common::federation::FederationConfigDigest::from_bytes([85; 32]),
+            application_key_epoch: 1,
+            action_id,
+            quote: intent.quote.clone(),
+            phase: crate::FederationBarkEvidencePhase::ReceiveHtlcsReady,
+            evidence_operation_id: intent_entry.operation_id,
+            payment_hash: intent.payment_hash,
+            source_scope: intent.ark_server,
+            status: crate::FederationBarkObservationStatus::Accepted,
+            amount: intent.cashu_amount,
+            fee: Amount::ZERO,
+            evidence_digest: crate::FederationBarkDigest::from_bytes([9; 32])
+                .expect("evidence digest"),
+            attempt: 1,
+        },
+        attestations: vec![crate::FederationBarkEvidenceAttestation {
+            signer: private_member().member_id,
+            signature: cdk_common::federation::FederationOperationSignature::from_slice(&[1; 64])
+                .expect("signature"),
+        }],
+    };
+    let cert_envelope = FederationOperationEnvelope::new(
+        federation_id(),
+        federation_bark_application_operation(crate::FederationBarkOperation::EvidenceCertificate(
+            certificate,
+        ))
+        .expect("Bark evidence certificate operation"),
+    )
+    .authorize(&private_member())
+    .expect("authorize Bark certificate");
+    let cert_entry = match journal.append(cert_envelope).expect("append certificate") {
+        FederationJournalAppendOutcome::Appended(entry) => entry,
+        FederationJournalAppendOutcome::Duplicate(_) => panic!("unique certificate"),
+    };
+    apply_entry(&source, &cert_entry).await;
+
+    let snapshot = source.bark_projection_snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.observations.len(), 1);
+
+    let rows = snapshot
+        .materialized_rows()
+        .expect("Bark rows with evidence certificate");
+    let mut transaction = Database::begin_transaction(&installed)
+        .await
+        .expect("begin install");
+    transaction
+        .install_federation_application_rows(&rows)
+        .await
+        .expect("install Bark rows containing EvidenceCertificate");
+    transaction.commit().await.expect("commit install");
+
+    assert_eq!(
+        installed
+            .bark_projection_snapshot()
+            .await
+            .expect("installed snapshot"),
+        snapshot
+    );
+}
+
 /// Compare focused action reads with complete snapshots at increasing history sizes.
 ///
 /// Reports elapsed read time and returned row counts without timing assertions.

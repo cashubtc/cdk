@@ -1123,10 +1123,12 @@ async fn accepted_invoice(
     let (mut intent, secret) = match resumable {
         Some(resumable) => {
             validate_binding_against_request(federation.member_id(), bolt11, &resumable.binding)?;
-            (
-                intent_from_binding(&resumable.binding, bolt11.description.clone(), Vec::new()),
-                resumable.secret,
-            )
+            let mut intent =
+                intent_from_binding(&resumable.binding, bolt11.description.clone(), Vec::new());
+            if unaccepted_resumable_locator_collides(&projection, &resumable) {
+                rebind_collided_receive_intent(runtime, &projection, &mut intent)?;
+            }
+            (intent, resumable.secret)
         }
         None => fresh_intent(state, quote_id, bolt11, &projection, now).await?,
     };
@@ -1426,6 +1428,54 @@ fn intent_from_binding(
         receive_proof: binding.receive_proof,
         expires_at: binding.expires_at,
     }
+}
+
+fn unaccepted_resumable_locator_collides(
+    projection: &IndexedBarkProjection,
+    resumable: &crate::FederatedBarkResumableReceiveSecret,
+) -> bool {
+    if resumable.accepted.is_some() || projection.action(resumable.binding.action_id).is_some() {
+        return false;
+    }
+    projection
+        .snapshot()
+        .derivation_allocations
+        .iter()
+        .any(|allocation| {
+            allocation.locator == resumable.binding.destination
+                && allocation.action_id != resumable.binding.action_id
+        })
+}
+
+fn rebind_collided_receive_intent(
+    runtime: &crate::FederatedBarkRuntime,
+    projection: &IndexedBarkProjection,
+    intent: &mut FederationBarkReceiveIntent,
+) -> Result<(), cdk::Error> {
+    let projection_next_index = projection
+        .next_locator_index()
+        .ok_or_else(bark_unavailable)?;
+    let min_next_index = projection_next_index.max(
+        intent
+            .destination
+            .index
+            .checked_add(1)
+            .ok_or_else(bark_unavailable)?,
+    );
+    let next_index = runtime
+        .reserve_next_receive_locator_index(min_next_index)
+        .map_err(|_| bark_unavailable())?;
+    if next_index > FEDERATION_MAX_DERIVATION_INDEX {
+        return Err(bark_unavailable());
+    }
+    let mailbox_id = runtime
+        .derive_public_key(next_index)
+        .map_err(|error| error.into_federation_error("derive incoming mailbox", None))?
+        .serialize();
+    intent.destination = FederationBarkVtxoLocator::vtxo_custody(next_index);
+    intent.mailbox_scope = federation_bark_mailbox_scope(&mailbox_id).map_err(cdk::Error::from)?;
+    intent.mailbox_id = mailbox_id;
+    Ok(())
 }
 
 fn validate_binding_against_request(
@@ -1748,6 +1798,86 @@ mod tests {
             map.len(),
             0,
             "map must remove idle entries so it cannot grow unboundedly"
+        );
+    }
+
+    #[test]
+    fn unaccepted_resumable_locator_collision_is_detected_and_accepted_action_is_untouched() {
+        use cdk::federation::{
+            FederationBarkActionId, FederationBarkDerivationAllocationRecord, FederationBarkDigest,
+            FederationBarkProjectionSnapshot, FederationBarkReceiveProof,
+            FederationBarkReceiveSecret, FederationBarkReceiveSecretBinding, FederationBarkUnit,
+            FederationBarkVtxoLocator, FederationId, FederationOperationId, MemberId,
+            FEDERATION_BARK_OPERATION_VERSION,
+        };
+        use cdk::Amount;
+
+        use super::unaccepted_resumable_locator_collides;
+        use crate::{
+            FederatedBarkReceiveSecretAcceptedRef, FederatedBarkResumableReceiveSecret,
+            IndexedBarkProjection,
+        };
+
+        let winning_action = FederationBarkActionId::from_bytes([1; 32]).expect("winning action");
+        let losing_action = FederationBarkActionId::from_bytes([2; 32]).expect("losing action");
+        let collided_locator = FederationBarkVtxoLocator::vtxo_custody(5);
+        let projection = IndexedBarkProjection::from_snapshot(FederationBarkProjectionSnapshot {
+            derivation_allocations: vec![FederationBarkDerivationAllocationRecord {
+                locator: collided_locator,
+                action_id: winning_action,
+                amount: Amount::from(1_000),
+                artifact_hash: None,
+                vtxo_ids: Vec::new(),
+                materialized_amount: Amount::ZERO,
+                operation_id: FederationOperationId::from_bytes([9; 32]),
+                operation_index: 3,
+            }],
+            ..FederationBarkProjectionSnapshot::default()
+        });
+        let binding = FederationBarkReceiveSecretBinding {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            federation_id: FederationId::from_bytes([3; 32]),
+            action_id: losing_action,
+            quote: "q2".to_string(),
+            actor: MemberId::new(2).expect("member"),
+            cashu_amount: Amount::from(1_000),
+            gross_amount: Amount::from(1_000),
+            receive_fee: Amount::ZERO,
+            minimum_net_amount: Amount::from(1_000),
+            unit: FederationBarkUnit::Sat,
+            description_hash: FederationBarkDigest::from_bytes([4; 32]).expect("desc"),
+            payment_hash: FederationBarkDigest::from_bytes([5; 32]).expect("pay"),
+            preimage_commitment: FederationBarkDigest::from_bytes([6; 32]).expect("commit"),
+            destination: collided_locator,
+            mailbox_scope: FederationBarkDigest::from_bytes([7; 32]).expect("scope"),
+            mailbox_id: [2; 33],
+            ark_server: FederationBarkDigest::from_bytes([8; 32]).expect("ark"),
+            network: bitcoin::Network::Regtest,
+            minimum_cltv_delta: 40,
+            fee_policy_version: 1,
+            anti_dos_policy_version: 1,
+            receive_proof: FederationBarkReceiveProof::NoProof,
+            expires_at: 2_000,
+        };
+        let mut resumable = FederatedBarkResumableReceiveSecret {
+            binding,
+            acknowledgement: None,
+            accepted: None,
+            secret: FederationBarkReceiveSecret::from_bytes([11; 32]),
+        };
+
+        assert!(
+            unaccepted_resumable_locator_collides(&projection, &resumable),
+            "unaccepted Q2 holding locator allocated to Q1 must trigger re-bind"
+        );
+
+        resumable.accepted = Some(FederatedBarkReceiveSecretAcceptedRef {
+            operation_id: FederationOperationId::from_bytes([12; 32]),
+            operation_index: 4,
+        });
+        assert!(
+            !unaccepted_resumable_locator_collides(&projection, &resumable),
+            "accepted receive secret must never re-bind"
         );
     }
 }
