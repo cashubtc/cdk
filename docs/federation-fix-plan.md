@@ -68,8 +68,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [x] | [x] | [x] | `9f66887bd` |
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [x] | [x] | [x] | `9a7d4482a` |
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [x] | [x] | [x] | `34fa679c8` |
-| **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | committed below |
-| **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [ ] | [ ] | [ ] | — |
+| **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | `cdda46494` |
+| **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [x] | [x] | [x] | committed below |
 | **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [ ] | [ ] | [ ] | — |
 | **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [ ] | [ ] | [ ] | — |
 | **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [ ] | [ ] | [ ] | — |
@@ -380,7 +380,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-08 (Review #14): Repeated `operation_id` Across 16-Session Window Skips Unapplied Entry & Stalls `application_next_index`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-sql-common/src/mint/federation/journal.rs:3512-3565` (`get_federation_journal_application_states`)
   - `crates/cdk/src/mint/federation/application.rs:1561-1623, 2659-2681`

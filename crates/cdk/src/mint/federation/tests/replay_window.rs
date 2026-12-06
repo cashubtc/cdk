@@ -1399,3 +1399,85 @@ async fn post_window_rejected_mismatched_quote_does_not_shadow_applied_quote_or_
         None
     );
 }
+
+#[tokio::test]
+async fn batch_apply_with_repeated_operation_id_across_window_applies_earlier_entry_and_advances_frontier(
+) {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Entry 0 (session 0, Accepted): creates MintQuote(Q).
+    let quote_id = QuoteId::new();
+    let quote_env = runtime_config.mint_quote_operation(
+        quote_id.clone(),
+        MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(1),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: quote_id.to_string(),
+            request: format!("p2-08-invoice-{quote_id}"),
+            amount: Some(Amount::from(1)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+    let entry_0 = appended_entry(&mut journal, quote_env.clone());
+    assert_eq!(entry_0.index, 0);
+    assert_eq!(entry_0.status(), FederationOperationStatus::Accepted);
+
+    // Entry 1 (session 17, ConsensusRejected): same operation_id re-ordered after validity window
+    // and consensus-rejected (e.g. colliding with a conflict key held by an intervening session).
+    let mut entry_1 = window_replay_entry(&journal, &quote_env, runtime_config.private_config());
+    entry_1.application = FederationApplicationState::ConsensusRejected {};
+    assert_eq!(entry_1.index, 1);
+    assert_eq!(entry_1.operation_id, entry_0.operation_id);
+
+    // Lagging member persists both entries from one catch-up page before applying them.
+    persist_journal_entry(&localstore, &entry_0).await;
+    persist_journal_entry(&localstore, &entry_1).await;
+
+    let outcomes = mint
+        .apply_federation_journal_entries_batch(&[entry_0.clone(), entry_1.clone()], true)
+        .await
+        .expect("batch apply across repeated operation_id");
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(
+        outcomes[0].2.status(),
+        FederationOperationStatus::Applied,
+        "earlier Accepted entry at index 0 must be applied, not skipped due to later index 1"
+    );
+    assert!(outcomes[0].1, "entry 0 must be newly applied");
+    assert_eq!(
+        outcomes[1].2,
+        FederationApplicationState::ConsensusRejected {}
+    );
+    assert!(!outcomes[1].1);
+
+    // Quote must be materialized and application_next_index MUST advance to 2!
+    assert!(
+        localstore
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("mint quote lookup")
+            .is_some(),
+        "entry 0 must have materialized the mint quote"
+    );
+    let frontier = localstore
+        .get_federation_checkpoint_frontier()
+        .await
+        .expect("checkpoint frontier");
+    assert_eq!(
+        frontier.application_next_index, 2,
+        "application_next_index must not stall at index 0"
+    );
+}

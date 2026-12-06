@@ -1569,22 +1569,17 @@ impl Mint {
             return Ok(Vec::new());
         }
 
-        let operation_ids = entries
-            .iter()
-            .map(|entry| entry.operation_id)
-            .collect::<Vec<_>>();
+        let operation_indices = entries.iter().map(|entry| entry.index).collect::<Vec<_>>();
         let persisted_states = self
             .localstore
-            .get_federation_journal_application_states(&operation_ids)
+            .get_federation_journal_application_states_by_indices(&operation_indices)
             .await?;
 
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut pending_batch: Vec<&FederationJournalEntry> = Vec::new();
 
         for entry in entries {
-            let persisted = persisted_states
-                .get(&entry.operation_id)
-                .map(|(_, state)| state);
+            let persisted = persisted_states.get(&entry.index);
             match persisted {
                 Some(
                     state @ (FederationApplicationState::Applied {}
@@ -2722,12 +2717,12 @@ impl Mint {
     ) -> Result<bool, Error> {
         if let Some(persisted_entry) = self
             .localstore
-            .get_federation_journal_entry(
-                FederationJournalEntryKey::Operation(entry.operation_id),
-                None,
-            )
+            .get_federation_journal_entry(FederationJournalEntryKey::Index(entry.index), None)
             .await?
         {
+            if persisted_entry.operation_id != entry.operation_id {
+                return Err(Error::Internal);
+            }
             match persisted_entry.status() {
                 FederationOperationStatus::Applied => return Ok(false),
                 FederationOperationStatus::Rejected => {

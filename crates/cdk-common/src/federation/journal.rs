@@ -1413,6 +1413,32 @@ impl InMemoryFederationJournal {
         entry.application = application;
         Ok(entry.clone())
     }
+
+    /// Update the persisted application state for the exact journal entry at
+    /// `operation_index`, ensuring its `operation_id` matches so repeated
+    /// operation IDs across validity windows never overwrite each other.
+    pub fn update_application_state_at_index(
+        &mut self,
+        operation_index: u64,
+        operation_id: FederationOperationId,
+        application: FederationApplicationState,
+    ) -> Result<FederationJournalEntry> {
+        let local_index = operation_index
+            .checked_sub(self.base_next_index)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| FederationError::UnknownOperation {
+                operation_id: operation_id.to_string(),
+            })?;
+        let entry = self
+            .entries
+            .get_mut(local_index)
+            .filter(|entry| entry.index == operation_index && entry.operation_id == operation_id)
+            .ok_or_else(|| FederationError::UnknownOperation {
+                operation_id: operation_id.to_string(),
+            })?;
+        entry.application = application;
+        Ok(entry.clone())
+    }
 }
 
 fn application_reserves_conflict_keys(application: &FederationApplicationState) -> bool {

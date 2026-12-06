@@ -1658,7 +1658,7 @@ impl FederationNodeRuntime {
             .map(|entry| entry.index.saturating_add(1))
             .max()
             .unwrap_or_default();
-        for (operation_id, newly_applied, application) in outcomes {
+        for (entry, (operation_id, newly_applied, application)) in entries.iter().zip(outcomes) {
             if newly_applied {
                 applied.push(operation_id);
             }
@@ -1670,7 +1670,7 @@ impl FederationNodeRuntime {
                     "federation operation {operation_id} remained non-terminal after journal application"
                 )));
             }
-            terminal_applications.push((operation_id, application));
+            terminal_applications.push((entry.index, operation_id, application));
         }
         self.mark_operation_applications(&terminal_applications)
             .await?;
@@ -1747,13 +1747,10 @@ impl FederationNodeRuntime {
         let Ok(mint) = self.active_mint() else {
             return;
         };
-        let operation_ids = entries
-            .iter()
-            .map(|entry| entry.operation_id)
-            .collect::<Vec<_>>();
+        let operation_indices = entries.iter().map(|entry| entry.index).collect::<Vec<_>>();
         let Ok(states) = mint
             .localstore()
-            .get_federation_journal_application_states(&operation_ids)
+            .get_federation_journal_application_states_by_indices(&operation_indices)
             .await
         else {
             return;
@@ -1762,7 +1759,7 @@ impl FederationNodeRuntime {
         let updates = entries
             .iter()
             .filter_map(|entry| {
-                states.get(&entry.operation_id).map(|(_, state)| {
+                states.get(&entry.index).map(|state| {
                     if matches!(
                         state.status(),
                         FederationOperationStatus::Applied | FederationOperationStatus::Rejected
@@ -1773,7 +1770,7 @@ impl FederationNodeRuntime {
                                 .map_or(next_index, |current| current.max(next_index)),
                         );
                     }
-                    (entry.operation_id, state.clone())
+                    (entry.index, entry.operation_id, state.clone())
                 })
             })
             .collect::<Vec<_>>();
@@ -1796,22 +1793,21 @@ impl FederationNodeRuntime {
         if rejected_peer_entries.is_empty() {
             return Ok(());
         }
-        let operation_ids = rejected_peer_entries
+        let operation_indices = rejected_peer_entries
             .iter()
-            .map(|entry| entry.operation_id)
+            .map(|entry| entry.index)
             .collect::<Vec<_>>();
         let local_states = self
             .active_mint()?
             .localstore()
-            .get_federation_journal_application_states(&operation_ids)
+            .get_federation_journal_application_states_by_indices(&operation_indices)
             .await?;
         for peer_entry in rejected_peer_entries {
-            let (_, local_application) =
-                local_states.get(&peer_entry.operation_id).ok_or_else(|| {
-                    cdk::Error::Federation(FederationError::UnknownOperation {
-                        operation_id: peer_entry.operation_id.to_string(),
-                    })
-                })?;
+            let local_application = local_states.get(&peer_entry.index).ok_or_else(|| {
+                cdk::Error::Federation(FederationError::UnknownOperation {
+                    operation_id: peer_entry.operation_id.to_string(),
+                })
+            })?;
             if *local_application != peer_entry.application {
                 return Err(cdk::Error::from(
                     FederationAlephBftError::RecoveryOperationMismatch {
@@ -1827,14 +1823,18 @@ impl FederationNodeRuntime {
 
     async fn mark_operation_applications(
         &self,
-        operations: &[(FederationOperationId, FederationApplicationState)],
+        operations: &[(u64, FederationOperationId, FederationApplicationState)],
     ) -> Result<(), cdk::Error> {
         let Some(consensus) = &self.consensus() else {
             return Ok(());
         };
         let mut consensus = consensus.lock().await;
-        for (operation_id, application) in operations {
-            consensus.update_application_state(*operation_id, application.clone())?;
+        for (operation_index, operation_id, application) in operations {
+            consensus.update_application_state_at_index(
+                *operation_index,
+                *operation_id,
+                application.clone(),
+            )?;
         }
         Ok(())
     }

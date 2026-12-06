@@ -258,6 +258,8 @@ impl FederationIndexRange {
 /// How a journal entry is looked up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FederationJournalEntryKey<'a> {
+    /// The exact entry at this zero-based journal operation index.
+    Index(u64),
     /// The latest entry with this operation id.
     ///
     /// An operation id repeats only after its earlier entry has left the
@@ -944,6 +946,27 @@ pub trait FederationJournalDatabase {
                 .await?
             {
                 states.insert(entry.operation_id, (entry.index, entry.application));
+            }
+        }
+        Ok(states)
+    }
+
+    /// Get the persisted `application_state` for each requested journal
+    /// `operation_index` without decoding full operation envelopes.
+    async fn get_federation_journal_application_states_by_indices(
+        &self,
+        operation_indices: &[u64],
+    ) -> Result<BTreeMap<u64, FederationApplicationState>, Self::Err> {
+        let mut states = BTreeMap::new();
+        for &operation_index in operation_indices {
+            if let Some(entry) = self
+                .get_federation_journal_entry(
+                    FederationJournalEntryKey::Index(operation_index),
+                    None,
+                )
+                .await?
+            {
+                states.insert(entry.index, entry.application);
             }
         }
         Ok(states)

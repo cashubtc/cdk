@@ -3042,6 +3042,32 @@ where
     C: DatabaseExecutor,
 {
     let row = match (key, before) {
+        (FederationJournalEntryKey::Index(operation_index), None) => {
+            query(federation_journal_entry_select!(
+                "WHERE operation_index = :operation_index"
+            ))?
+            .bind(
+                "operation_index",
+                i64::try_from(operation_index).unwrap_or(i64::MAX),
+            )
+            .fetch_one(connection)
+            .await?
+        }
+        (FederationJournalEntryKey::Index(operation_index), Some(next_index)) => {
+            if operation_index >= next_index {
+                None
+            } else {
+                query(federation_journal_entry_select!(
+                    "WHERE operation_index = :operation_index"
+                ))?
+                .bind(
+                    "operation_index",
+                    i64::try_from(operation_index).unwrap_or(i64::MAX),
+                )
+                .fetch_one(connection)
+                .await?
+            }
+        }
         (FederationJournalEntryKey::Operation(operation_id), None) => {
             query(federation_journal_entry_select!(
                 "WHERE operation_id = :operation_id ORDER BY operation_index DESC LIMIT 1"
@@ -3637,6 +3663,55 @@ where
                     Error::Internal(format!("Invalid federation application state: {e}"))
                 })?;
                 states.insert(operation_id, (operation_index, application));
+            }
+        }
+        Ok(states)
+    }
+
+    async fn get_federation_journal_application_states_by_indices(
+        &self,
+        operation_indices: &[u64],
+    ) -> Result<std::collections::BTreeMap<u64, FederationApplicationState>, Self::Err> {
+        if operation_indices.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let unique_indices = operation_indices
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|index| i64::try_from(index).unwrap_or(i64::MAX))
+            .collect::<Vec<_>>();
+        let mut states = std::collections::BTreeMap::new();
+        for chunk in unique_indices.chunks(FEDERATION_SQL_IN_CLAUSE_CHUNK_SIZE) {
+            let rows = query(
+                r#"
+                SELECT operation_index, status, rejection_json
+                FROM federation_journal_entries
+                WHERE operation_index IN (:operation_indices)
+                ORDER BY operation_index ASC
+                "#,
+            )?
+            .bind_vec("operation_indices", chunk.to_vec())?
+            .fetch_all(&*conn)
+            .await?;
+            for row in rows {
+                unpack_into!(let (operation_index, status, rejection_json) = row);
+                let operation_index: u64 = column_as_number!(operation_index);
+                let application = FederationApplicationState::from_parts(
+                    operation_index,
+                    status_from_str(&column_as_string!(&status))?,
+                    optional_json(&rejection_json, "journal rejection")?,
+                )
+                .map_err(|e| {
+                    Error::Internal(format!("Invalid federation application state: {e}"))
+                })?;
+                states.insert(operation_index, application);
             }
         }
         Ok(states)
