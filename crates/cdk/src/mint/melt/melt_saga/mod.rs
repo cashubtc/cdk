@@ -181,7 +181,7 @@ impl MeltSaga<Initial> {
     }
 
     /// Attach the accepted federation operation ID before setup persists saga state.
-    #[cfg(feature = "federation")]
+    #[cfg(all(test, feature = "federation"))]
     pub fn with_federation_operation_id(
         mut self,
         federation_operation_id: FederationOperationId,
@@ -597,39 +597,6 @@ impl MeltSaga<SetupComplete> {
         // id is observation evidence only; it must not replace the durable
         // handle, and no post-side-effect write is safety-critical.
         Ok(Some(response))
-    }
-
-    #[cfg(feature = "federation")]
-    pub(super) async fn finalize_internal_settlement_federation(
-        self,
-        federation_operation_id: FederationOperationId,
-    ) -> Result<Option<MeltQuoteResponse<QuoteId>>, Error> {
-        match shared::finalize_federation_internal_melt_quote(
-            &self.mint,
-            &self.db,
-            &self.pubsub,
-            &self.state_data.quote,
-            self.operation_id,
-            federation_operation_id,
-        )
-        .await
-        {
-            Ok(shared::FederationInternalMeltSettlement::NotInternal) => Ok(None),
-            Ok(shared::FederationInternalMeltSettlement::Finalized { quote, change_sigs }) => {
-                self.compensations.lock().await.clear();
-
-                #[cfg(feature = "prometheus")]
-                if let Some(metrics) = self.metrics {
-                    metrics.record(true);
-                }
-
-                Ok(Some(quote.into_response(change_sigs)))
-            }
-            Err(err) => {
-                self.compensate_all().await?;
-                Err(err)
-            }
-        }
     }
 
     /// Attempts to settle the melt internally (melt-to-mint on same mint).

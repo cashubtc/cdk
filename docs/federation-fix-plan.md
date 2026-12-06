@@ -62,8 +62,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-05** | Part 1 | Critical | Bark emergency exit escalation bypassed & operator failover bricked (`Refresh`/`Exit`) | [x] | [x] | [x] | `b88ca1892` |
 | **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | `5fdd7fddf` |
 | **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | `a0abd9c38` |
-| **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | committed below |
-| **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [ ] | [ ] | [ ] | — |
+| **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | `376831a2f` |
+| **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [x] | [x] | [x] | committed below |
 | **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [ ] | [ ] | [ ] | — |
 | **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [ ] | [ ] | [ ] | — |
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [ ] | [ ] | [ ] | — |
@@ -277,7 +277,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-02 (Review #9): Multi-Transaction Crash Boundary in `apply_federation_melt` Forks Members on Internal Settlement
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/melt/mod.rs:1416-1560` (`melt_federation`)
   - `crates/cdk/src/mint/federation/application.rs:4742-4788` (`apply_federation_melt`)

@@ -1326,45 +1326,6 @@ impl Mint {
         Ok(())
     }
 
-    /// Finish a federated melt whose saga already recorded a paid outcome.
-    ///
-    /// Runs [`Self::resume_paid_federation_melt_finalization_in_transaction`]
-    /// in one transaction and publishes after it commits.
-    #[cfg(feature = "federation")]
-    pub(crate) async fn resume_paid_federation_melt_finalization(
-        &self,
-        quote: &mut MeltQuote,
-        saga: &cdk_common::mint::Saga,
-        federation_operation_id: FederationOperationId,
-    ) -> Result<(), Error> {
-        // Rebuilding the effective config reads the database, so load it
-        // before the transaction holds the connection.
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = Self::resume_paid_federation_melt_finalization_in_transaction(
-            &mut tx,
-            &config,
-            quote,
-            saga,
-            federation_operation_id,
-        )
-        .await;
-        match outcome {
-            Ok(notifications) => {
-                tx.commit().await?;
-                notifications.publish(&self.pubsub_manager);
-                Ok(())
-            }
-            Err(err) => {
-                tx.rollback().await?;
-                Err(err)
-            }
-        }
-    }
-
     /// Finish a federated melt whose saga is `Finalizing`, inside `tx`.
     ///
     /// Validates that the saga belongs to `federation_operation_id` and
@@ -1410,18 +1371,13 @@ impl Mint {
         .await
     }
 
-    /// Process a federation melt after the exact request has been accepted by consensus.
     #[cfg(feature = "federation")]
-    #[instrument(skip_all)]
-    pub async fn melt_federation(
+    pub(crate) async fn validate_federation_melt_request(
         &self,
+        federation_config: &super::federation::FederationRuntimeConfig,
         melt_request: &MeltRequest<QuoteId>,
         federation_operation_id: FederationOperationId,
-    ) -> Result<MeltQuoteResponse<QuoteId>, Error> {
-        let federation_config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
+    ) -> Result<super::verification::Verification, Error> {
         federation_config.validate_melt_change_outputs(melt_request)?;
         if let Some(outputs) = melt_request.outputs() {
             let outputs_count = outputs.len();
@@ -1445,68 +1401,114 @@ impl Mint {
                 super::federation::FederationProofVerificationContext::MeltApply,
             )
             .await?;
-        let quote_id = melt_request.quote().clone();
-        let quote = self
-            .localstore
-            .get_melt_quote(&quote_id)
-            .await?
-            .ok_or(Error::UnknownQuote)?;
 
-        match quote.state {
-            MeltQuoteState::Unpaid | MeltQuoteState::Failed => {}
-            MeltQuoteState::Pending => {
-                let saga = self.localstore.get_melt_saga_by_quote_id(&quote_id).await?;
-                let operation_id = federation_operation_id.to_string();
-                if saga
-                    .as_ref()
-                    .and_then(|saga| saga.federation_operation_id.as_deref())
-                    != Some(operation_id.as_str())
-                {
-                    return Err(Error::PendingQuote);
+        if let Some(outputs) = melt_request.outputs() {
+            if !outputs.is_empty() {
+                let output_verification = crate::mint::verification::verify_outputs(
+                    &federation_config.change_keysets(),
+                    self.max_outputs,
+                    outputs,
+                )?;
+                if verification.amount.unit() != output_verification.amount.unit() {
+                    return Err(Error::UnitMismatch);
                 }
-            }
-            MeltQuoteState::Paid => {
-                Self::ensure_terminal_federation_melt_matches_request(
-                    &self.localstore,
-                    &quote_id,
-                    melt_request,
-                )
-                .await?;
-            }
-            MeltQuoteState::Unknown => {
-                // Defensive only: backend uncertainty must remain a transient
-                // payment observation, not a durable federated melt quote
-                // state. Base SQL schemas reject UNKNOWN for melt quotes.
-                tracing::warn!(
-                    "Federated melt quote {} has unexpected durable Unknown state",
-                    quote_id
-                );
-                return Err(Error::UnknownPaymentState);
             }
         }
 
-        if quote.state == MeltQuoteState::Paid {
-            if let Some(saga) = self.localstore.get_melt_saga_by_quote_id(&quote_id).await? {
-                let mut paid_quote = quote.clone();
-                self.resume_paid_federation_melt_finalization(
-                    &mut paid_quote,
-                    &saga,
-                    federation_operation_id,
-                )
+        cdk_common::SpendingConditionVerification::verify_spending_conditions(melt_request)?;
+
+        Ok(verification)
+    }
+
+    #[cfg(feature = "federation")]
+    pub(crate) async fn check_terminal_paid_federation_melt_replay(
+        &self,
+        quote_id: &QuoteId,
+        melt_request: &MeltRequest<QuoteId>,
+    ) -> Result<bool, Error> {
+        let Some(existing) = self.localstore.get_melt_quote(quote_id).await? else {
+            return Ok(false);
+        };
+        if existing.state == MeltQuoteState::Paid {
+            Self::ensure_terminal_federation_melt_matches_request(
+                &self.localstore,
+                quote_id,
+                melt_request,
+            )
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[cfg(feature = "federation")]
+    pub(crate) async fn verify_completed_federation_melt_operation(
+        &self,
+        federation_operation_id: FederationOperationId,
+    ) -> Result<(), Error> {
+        let completed_operation_id =
+            super::federation::federation_operation_uuid(federation_operation_id);
+        let completed_operation = self
+            .localstore
+            .get_completed_operation(&completed_operation_id)
+            .await?
+            .ok_or(Error::Internal)?;
+        if completed_operation.kind() != cdk_common::mint::OperationKind::Melt {
+            return Err(Error::Internal);
+        }
+        Ok(())
+    }
+
+    /// Process a federation melt after the exact request has been accepted by consensus.
+    #[cfg(feature = "federation")]
+    #[instrument(skip_all)]
+    pub async fn melt_federation(
+        &self,
+        melt_request: &MeltRequest<QuoteId>,
+        federation_operation_id: FederationOperationId,
+    ) -> Result<MeltQuoteResponse<QuoteId>, Error> {
+        let federation_config = self
+            .effective_federation_config()
+            .await?
+            .ok_or(Error::Internal)?;
+        let verification = self
+            .validate_federation_melt_request(
+                &federation_config,
+                melt_request,
+                federation_operation_id,
+            )
+            .await?;
+        let quote_id = melt_request.quote().clone();
+        let was_already_paid = self
+            .check_terminal_paid_federation_melt_replay(&quote_id, melt_request)
+            .await?;
+
+        let mut tx = self.localstore.begin_transaction().await?;
+        let outcome = shared::execute_federation_melt_in_transaction(
+            &mut tx,
+            &federation_config,
+            melt_request,
+            verification,
+            federation_operation_id,
+            None,
+        )
+        .await;
+        let execution = match outcome {
+            Ok(execution) => {
+                tx.commit().await?;
+                execution
+            }
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
+
+        execution.notifications.publish(&self.pubsub_manager);
+
+        if was_already_paid {
+            self.verify_completed_federation_melt_operation(federation_operation_id)
                 .await?;
-            }
-
-            let completed_operation_id =
-                super::federation::federation_operation_uuid(federation_operation_id);
-            let completed_operation = self
-                .localstore
-                .get_completed_operation(&completed_operation_id)
-                .await?
-                .ok_or(Error::Internal)?;
-            if completed_operation.kind() != cdk_common::mint::OperationKind::Melt {
-                return Err(Error::Internal);
-            }
-
             let quote = self
                 .localstore
                 .get_melt_quote(&quote_id)
@@ -1521,43 +1523,24 @@ impl Mint {
             } else {
                 Some(change)
             };
-
             return Ok(quote.into_response(change_opt));
         }
 
-        if quote.state == MeltQuoteState::Pending {
+        if execution.response.state() == MeltQuoteState::Pending {
             let change = self
                 .localstore
                 .get_blind_signatures_for_quote(&quote_id)
                 .await?;
-            let change_opt = if change.is_empty() {
-                None
-            } else {
-                Some(change)
-            };
-
-            return Ok(quote.into_response(change_opt));
-        }
-
-        let init_saga = MeltSaga::new(
-            Arc::new(self.clone()),
-            self.localstore.clone(),
-            Arc::clone(&self.pubsub_manager),
-        )
-        .with_federation_operation_id(federation_operation_id);
-        let setup_saga = init_saga
-            .setup_melt(melt_request, verification, quote.payment_method.clone())
-            .await?;
-        match setup_saga
-            .finalize_internal_settlement_federation(federation_operation_id)
-            .await?
-        {
-            Some(response) => Ok(response),
-            None => {
-                let mut quote = quote;
-                quote.state = MeltQuoteState::Pending;
-                Ok(quote.into_response(None))
+            if !change.is_empty() {
+                let quote = self
+                    .localstore
+                    .get_melt_quote(&quote_id)
+                    .await?
+                    .ok_or(Error::UnknownQuote)?;
+                return Ok(quote.into_response(Some(change)));
             }
         }
+
+        Ok(execution.response)
     }
 }

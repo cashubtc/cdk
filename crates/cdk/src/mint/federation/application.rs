@@ -3198,20 +3198,6 @@ impl Mint {
         recovery_state.save(transaction).await
     }
 
-    async fn require_prior_applied_melt_quote(
-        &self,
-        quote: &QuoteId,
-        max_operation_index: u64,
-    ) -> Result<(), Error> {
-        self.require_prior_applied_quote_operation(
-            FederationOperationConflictKey::MeltQuote {
-                quote: quote.to_string(),
-            },
-            max_operation_index,
-        )
-        .await
-    }
-
     async fn require_prior_applied_mint_quote(
         &self,
         quote: &QuoteId,
@@ -4857,44 +4843,85 @@ impl Mint {
         let operation_id = entry.operation_id;
         let request = MeltRequest::<QuoteId>::try_from(operation.request.clone())
             .map_err(|_| Error::UnknownQuote)?;
-        self.require_prior_applied_melt_quote(request.quote(), entry.index)
+        let config = self
+            .effective_federation_config()
+            .await?
+            .ok_or(Error::Internal)?;
+        let verification = self
+            .validate_federation_melt_request(&config, &request, operation_id)
             .await?;
-        let melt_remains_pending = match self.melt_federation(&request, operation_id).await {
-            Ok(response) => match response.state() {
-                cdk_common::MeltQuoteState::Pending => true,
-                cdk_common::MeltQuoteState::Paid => false,
-                cdk_common::MeltQuoteState::Unpaid
-                | cdk_common::MeltQuoteState::Failed
-                | cdk_common::MeltQuoteState::Unknown => return Err(Error::Internal),
-            },
-            Err(Error::PaymentFailed) => true,
-            Err(err) => return Err(err),
-        };
+        let was_already_paid = self
+            .check_terminal_paid_federation_melt_replay(request.quote(), &request)
+            .await?;
+        let history_start = self.federation_history_start().await?;
 
         let mut transaction = self.localstore.begin_transaction().await?;
         let outcome = async {
-            let quote = transaction
-                .get_melt_quote(request.quote())
-                .await?
-                .ok_or(Error::UnknownQuote)?;
-            if melt_remains_pending {
-                let runtime = self.federation_config().ok_or(Error::Internal)?;
-                persist_pending_onchain_intent(
-                    &mut transaction,
-                    runtime,
-                    &quote,
-                    operation_id,
-                    federation_accepted_order(entry),
-                )
-                .await
-            } else if quote.state == cdk_common::MeltQuoteState::Paid {
-                Ok(())
-            } else {
-                Err(Error::Internal)
+            Self::require_prior_applied_quote_operation_in_tx(
+                &mut transaction,
+                FederationOperationConflictKey::MeltQuote {
+                    quote: request.quote().to_string(),
+                },
+                entry.index,
+                history_start,
+            )
+            .await?;
+
+            let execution = crate::mint::melt::shared::execute_federation_melt_in_transaction(
+                &mut transaction,
+                &config,
+                &request,
+                verification,
+                operation_id,
+                Some(entry),
+            )
+            .await?;
+
+            match execution.response.state() {
+                cdk_common::MeltQuoteState::Pending => {
+                    let quote = transaction
+                        .get_melt_quote(request.quote())
+                        .await?
+                        .ok_or(Error::UnknownQuote)?;
+                    persist_pending_onchain_intent(
+                        &mut transaction,
+                        &config,
+                        &quote,
+                        operation_id,
+                        federation_accepted_order(entry),
+                    )
+                    .await?;
+                }
+                cdk_common::MeltQuoteState::Paid => {}
+                cdk_common::MeltQuoteState::Unpaid
+                | cdk_common::MeltQuoteState::Failed
+                | cdk_common::MeltQuoteState::Unknown => return Err(Error::Internal),
             }
+
+            #[cfg(test)]
+            if crate::test_helpers::mint::should_fail_for("FEDERATION_MELT_APPLY_BEFORE_COMMIT") {
+                return Err(Error::Internal);
+            }
+
+            Ok(execution)
         }
         .await;
-        finish_federation_apply_transaction(transaction, entry, outcome).await
+        let execution = finish_federation_apply_transaction(transaction, entry, outcome).await?;
+
+        if was_already_paid {
+            self.verify_completed_federation_melt_operation(operation_id)
+                .await?;
+        }
+        if !execution.signature_share_records.is_empty() {
+            cache_committed_signature_shares(
+                &self.localstore,
+                operation_id,
+                execution.signature_share_records,
+            );
+        }
+        execution.notifications.publish(&self.pubsub_manager);
+
+        Ok(())
     }
 
     pub(in crate::mint) async fn verify_federation_inputs_with_context(

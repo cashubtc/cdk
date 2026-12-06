@@ -4519,3 +4519,264 @@ async fn mixed_external_and_internal_settlement_on_reusable_custom_quote_mints_f
     persist_and_apply_entry(&mint, &full_mint_2).await;
     assert_mint_quote_issued(&localstore, &q2, 2).await;
 }
+
+#[tokio::test]
+async fn apply_federation_melt_crash_between_setup_and_internal_settlement_does_not_fork() {
+    let runtime_config = runtime_config();
+    let (mint_clean, db_clean) = federated_test_mint(runtime_config.clone()).await;
+    let (mint_crashed, db_crashed) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Create a Bolt11 mint quote + matching melt quote for internal settlement.
+    let mint_quote_id = QuoteId::new();
+    let invoice_req = fake_melt_quote_request(1_000, MeltQuoteState::Pending);
+    let invoice_str = match &invoice_req {
+        MeltQuoteRequest::Bolt11(req) => req.request.to_string(),
+        _ => unreachable!(),
+    };
+    let mint_quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(
+            mint_quote_id.clone(),
+            MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+                amount: Amount::from(1),
+                unit: CurrencyUnit::Sat,
+                description: None,
+                pubkey: None,
+            }),
+            MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+                quote: mint_quote_id.to_string(),
+                request: invoice_str.clone(),
+                amount: Some(Amount::from(1)),
+                unit: Some(CurrencyUnit::Sat),
+                method: PaymentMethod::Known(KnownMethod::Bolt11),
+                amount_paid: Amount::ZERO,
+                amount_issued: Amount::ZERO,
+                updated_at: 0,
+                state: MintQuoteState::Unpaid,
+                expiry: Some(4_000_000_000),
+                pubkey: None,
+            }),
+        ),
+    );
+    let melt_quote_id = QuoteId::new();
+    let melt_quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(&runtime_config, melt_quote_id.clone(), invoice_req),
+    );
+
+    let p1 = proof_for_runtime(&runtime_config, "p2-02 internal melt input 1");
+    let p2 = proof_for_runtime(&runtime_config, "p2-02 internal melt input 2");
+    let change_out = output_for_runtime(&runtime_config, b"p2-02 internal melt change");
+    let melt_request =
+        MeltRequest::new(melt_quote_id.clone(), vec![p1, p2], Some(vec![change_out]));
+    let melt_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .melt_operation(melt_request.clone())
+            .expect("melt op"),
+    );
+
+    for entry in [&mint_quote_entry, &melt_quote_entry] {
+        persist_and_apply_entry(&mint_clean, entry).await;
+        persist_and_apply_entry(&mint_crashed, entry).await;
+    }
+    persist_journal_entry(&db_clean, &melt_entry).await;
+    persist_journal_entry(&db_crashed, &melt_entry).await;
+
+    // Peer A (clean) applies normally.
+    mint_clean
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await
+        .expect("clean peer applies internal melt");
+
+    // Peer B simulates a crash right after TX1 (setup_melt committed while journal is still Accepted).
+    let verification = mint_crashed
+        .verify_federation_inputs_with_context(
+            melt_entry.operation_id,
+            melt_request.inputs(),
+            crate::mint::federation::FederationProofVerificationContext::MeltApply,
+        )
+        .await
+        .expect("verify inputs");
+    let _setup_saga = crate::mint::melt::melt_saga::MeltSaga::new(
+        Arc::new(mint_crashed.clone()),
+        db_crashed.clone(),
+        Arc::clone(&mint_crashed.pubsub_manager),
+    )
+    .with_federation_operation_id(melt_entry.operation_id)
+    .setup_melt(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .expect("simulate TX1 commit before crash");
+    // Drop setup_saga without finalizing (process crashed) and replay the accepted journal entry.
+    mint_crashed
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await
+        .expect("crashed peer replays internal melt");
+
+    // Both peers MUST agree on melt quote state, mint quote state, and materialized state!
+    let clean_melt = db_clean
+        .get_melt_quote(&melt_quote_id)
+        .await
+        .expect("clean melt")
+        .expect("clean melt quote");
+    let crashed_melt = db_crashed
+        .get_melt_quote(&melt_quote_id)
+        .await
+        .expect("crashed melt")
+        .expect("crashed melt quote");
+    assert_eq!(
+        crashed_melt.state, clean_melt.state,
+        "crashed peer forked from clean peer on melt quote state!"
+    );
+    assert_eq!(crashed_melt.state, MeltQuoteState::Paid);
+
+    let clean_mint = db_clean
+        .get_mint_quote(&mint_quote_id)
+        .await
+        .expect("clean mint")
+        .expect("clean mint quote");
+    let crashed_mint = db_crashed
+        .get_mint_quote(&mint_quote_id)
+        .await
+        .expect("crashed mint")
+        .expect("crashed mint quote");
+    assert_eq!(
+        crashed_mint.state(),
+        clean_mint.state(),
+        "crashed peer forked from clean peer on mint quote state!"
+    );
+    assert_eq!(crashed_mint.state(), MintQuoteState::Paid);
+
+    // Also test single-tx atomicity via FEDERATION_MELT_APPLY_BEFORE_COMMIT:
+    // 1. Valid internal melt crashes before commit -> rolls back completely (quote Unpaid, proofs absent) -> replay converges.
+    let (mint_atomic, db_atomic) = federated_test_mint(runtime_config.clone()).await;
+    for entry in [&mint_quote_entry, &melt_quote_entry] {
+        persist_and_apply_entry(&mint_atomic, entry).await;
+    }
+    persist_journal_entry(&db_atomic, &melt_entry).await;
+    let input_ys = melt_request.inputs().ys().expect("input ys");
+
+    crate::test_helpers::mint::set_fail_for("FEDERATION_MELT_APPLY_BEFORE_COMMIT");
+    let failed = mint_atomic
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await;
+    crate::test_helpers::mint::clear_fail_for("FEDERATION_MELT_APPLY_BEFORE_COMMIT");
+    assert!(matches!(failed, Err(Error::Internal)));
+
+    assert_eq!(
+        db_atomic
+            .get_melt_quote(&melt_quote_id)
+            .await
+            .expect("atomic melt quote")
+            .expect("atomic melt quote")
+            .state,
+        MeltQuoteState::Unpaid,
+        "pre-commit crash must leave zero partial melt state"
+    );
+    assert_eq!(
+        db_atomic
+            .get_mint_quote(&mint_quote_id)
+            .await
+            .expect("atomic mint quote")
+            .expect("atomic mint quote")
+            .state(),
+        MintQuoteState::Unpaid,
+        "pre-commit crash must leave zero partial mint payment"
+    );
+    assert_eq!(
+        db_atomic
+            .get_proofs_states(&input_ys)
+            .await
+            .expect("proof states"),
+        vec![None, None],
+        "pre-commit crash must not persist proofs"
+    );
+
+    mint_atomic
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await
+        .expect("replay after atomic rollback succeeds");
+    assert_eq!(
+        db_atomic
+            .get_melt_quote(&melt_quote_id)
+            .await
+            .expect("replayed melt quote")
+            .expect("replayed melt quote")
+            .state,
+        MeltQuoteState::Paid
+    );
+    assert_eq!(
+        db_atomic
+            .get_mint_quote(&mint_quote_id)
+            .await
+            .expect("replayed mint quote")
+            .expect("replayed mint quote")
+            .state(),
+        MintQuoteState::Paid
+    );
+    assert_eq!(
+        db_atomic
+            .get_proofs_states(&input_ys)
+            .await
+            .expect("replayed proof states"),
+        vec![Some(State::Spent), Some(State::Spent)]
+    );
+
+    // 2. Second internal melt targeting the already-paid Bolt11 mint quote must atomically reject
+    // with RequestAlreadyPaid, leaving the second melt quote Unpaid and its proofs absent.
+    let second_melt_quote_id = QuoteId::new();
+    let second_melt_quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(
+            &runtime_config,
+            second_melt_quote_id.clone(),
+            MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+                request: invoice_str.parse().expect("bolt11 invoice"),
+                unit: CurrencyUnit::Sat,
+                options: None,
+            }),
+        ),
+    );
+    let p3 = proof_for_runtime(&runtime_config, "p2-02 already-paid input 1");
+    let p4 = proof_for_runtime(&runtime_config, "p2-02 already-paid input 2");
+    let second_input_ys = vec![p3.y().expect("p3 y"), p4.y().expect("p4 y")];
+    let second_melt_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .melt_operation(MeltRequest::new(
+                second_melt_quote_id.clone(),
+                vec![p3, p4],
+                None,
+            ))
+            .expect("second melt op"),
+    );
+    persist_and_apply_entry(&mint_atomic, &second_melt_quote_entry).await;
+    persist_journal_entry(&db_atomic, &second_melt_entry).await;
+    let outcomes = mint_atomic
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&second_melt_entry), true)
+        .await
+        .expect("batch apply already-paid internal melt");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].2.status(), FederationOperationStatus::Rejected);
+    assert_eq!(
+        db_atomic
+            .get_melt_quote(&second_melt_quote_id)
+            .await
+            .expect("second melt quote")
+            .expect("second melt quote")
+            .state,
+        MeltQuoteState::Unpaid
+    );
+    assert_eq!(
+        db_atomic
+            .get_proofs_states(&second_input_ys)
+            .await
+            .expect("second proof states"),
+        vec![None, None]
+    );
+}
