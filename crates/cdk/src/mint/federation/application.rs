@@ -3902,7 +3902,7 @@ impl Mint {
         .await
     }
 
-    async fn apply_mint_payment_observations_to_quote_with_history_start(
+    pub(super) async fn apply_mint_payment_observations_to_quote_with_history_start(
         &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &mut database::mint::Acquired<MintQuote>,

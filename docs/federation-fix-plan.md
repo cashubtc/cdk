@@ -64,8 +64,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | `a0abd9c38` |
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | `376831a2f` |
 | **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [x] | [x] | [x] | `c889b840c` |
-| **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [x] | [x] | [x] | committed below |
-| **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [ ] | [ ] | [ ] | — |
+| **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [x] | [x] | [x] | `820cd539a` |
+| **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [x] | [x] | [x] | committed below |
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [ ] | [ ] | [ ] | — |
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [ ] | [ ] | [ ] | — |
 | **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [ ] | [ ] | [ ] | — |
@@ -312,7 +312,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-04 (Review #11): State Transfer Consensus Fork on Internal Melt-to-Mint Settlements
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/state_transfer.rs:521-546`
   - `crates/cdk/src/mint/federation/state_install.rs:273-310, 664-715`

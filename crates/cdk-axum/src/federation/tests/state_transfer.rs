@@ -668,3 +668,202 @@ async fn scheduled_capture_keeps_the_latest_two_snapshots() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn state_transfer_preserves_internal_melt_settlement_for_post_checkpoint_mint() {
+    let (mut public_config, first_private, second_private, third_private) =
+        transport_config_three();
+    public_config.checkpoint_policy =
+        FederationCheckpointPolicy::new(3, 3).expect("checkpoint policy");
+    let first =
+        federation_route_state_for_private(public_config.clone(), first_private.clone()).await;
+    let second =
+        federation_route_state_for_private(public_config.clone(), second_private.clone()).await;
+    let config = first
+        .mint
+        .federation_config()
+        .expect("federation config")
+        .clone();
+
+    // 3 operations before the scheduled checkpoint:
+    // 0: MintQuote(Q), 1: MeltQuote(M) paying Q's invoice, 2: Melt(M) settling Q internally.
+    let quote_id = QuoteId::new();
+    let description = FakeInvoiceDescription {
+        pay_invoice_state: MeltQuoteState::Pending,
+        check_payment_state: MeltQuoteState::Pending,
+        pay_err: false,
+        check_err: false,
+    };
+    let invoice = create_fake_invoice(
+        1_000,
+        serde_json::to_string(&description).expect("fake invoice description"),
+    );
+    let invoice_str = invoice.to_string();
+
+    let mint_quote_env = config.mint_quote_operation(
+        quote_id.clone(),
+        cdk::mint::MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(1),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        cdk::mint::MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: quote_id.to_string(),
+            request: invoice_str.clone(),
+            amount: Some(Amount::from(1)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+
+    let melt_quote_id = QuoteId::new();
+    let melt_quote_env = config.melt_quote_operation(
+        melt_quote_id.clone(),
+        cdk::MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+            request: invoice,
+            unit: CurrencyUnit::Sat,
+            options: None,
+        }),
+        cdk::MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+            quote: melt_quote_id.clone(),
+            amount: Amount::from(1),
+            fee_reserve: Amount::from(1),
+            state: MeltQuoteState::Unpaid,
+            expiry: 4_000_000_000,
+            payment_preimage: None,
+            change: None,
+            request: Some(invoice_str),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+        }),
+        cdk::federation::FederationMeltQuoteMetadata::default(),
+    );
+
+    let melt_env = config
+        .melt_operation(cdk::nuts::MeltRequest::new(
+            melt_quote_id,
+            vec![
+                proof_for_amount(&first, 1, "p2-04-internal-melt-a"),
+                proof_for_amount(&first, 1, "p2-04-internal-melt-b"),
+            ],
+            None,
+        ))
+        .expect("internal melt op");
+
+    for envelope in [mint_quote_env, melt_quote_env, melt_env] {
+        apply_to_both(&first, &second, envelope).await;
+    }
+
+    let scheduled = first
+        .mint
+        .localstore()
+        .get_federation_checkpoint(FederationCheckpointSelector::Latest(
+            FederationCheckpointKind::Scheduled,
+        ))
+        .await
+        .expect("scheduled checkpoint lookup")
+        .expect("scheduled checkpoint");
+    assert_eq!(scheduled.journal_next_index, 3);
+    let scheduled_id = scheduled.id().expect("scheduled checkpoint id");
+    let mut signatures = Vec::new();
+    for state in [&first, &second] {
+        signatures.extend(
+            state
+                .mint
+                .localstore()
+                .get_federation_checkpoint_signatures(scheduled_id)
+                .await
+                .expect("scheduled checkpoint signatures"),
+        );
+    }
+    let scheduled_quorum = FederationCheckpointQuorum::new(scheduled.clone(), signatures);
+    scheduled_quorum
+        .verify(&public_config)
+        .expect("scheduled checkpoint quorum");
+
+    // Post-checkpoint operation: Mint(Q) on the internally settled mint quote!
+    let (mint_env, _mint_out) =
+        mint_operation_envelope(&first, &quote_id, b"p2-04-post-checkpoint-mint");
+    let mint_op_id = mint_env.operation_id().expect("mint op id");
+    apply_to_both(&first, &second, mint_env).await;
+    let (recovery, recovery_quorum) = recovery_checkpoint_quorum_for_state(
+        &first,
+        &public_config,
+        Some(&scheduled),
+        &[&first_private, &second_private],
+    )
+    .await;
+    assert_eq!(recovery.journal_next_index, 4);
+    let mut tx = first
+        .mint
+        .localstore()
+        .begin_transaction()
+        .await
+        .expect("store recovery quorum");
+    tx.add_federation_checkpoint_quorum(&recovery_quorum)
+        .await
+        .expect("store recovery quorum");
+    tx.commit().await.expect("commit recovery quorum");
+
+    // Wiped member 3 installs state transfer at checkpoint 3, restarts, and catches up to recovery checkpoint 4.
+    let mut third =
+        federation_route_state_for_private(public_config.clone(), third_private.clone()).await;
+    let first_member = public_config
+        .member(first_private.member_id)
+        .expect("first member");
+    let client = FederationRestPeerClient::new_with_config(
+        RouterFederationTransport::new(
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(first.clone()),
+        ),
+        &public_config,
+        third_private.clone(),
+        FederationPeerSyncConfig::default(),
+    )
+    .expect("transfer client");
+
+    client
+        .transfer_state_from_member(&third.mint, first_member, &scheduled_quorum)
+        .await
+        .expect("install state transfer");
+    let (consensus, sequences) = crate::create_federation_runtime_state(&third.mint)
+        .await
+        .expect("rebuild third consensus after state transfer");
+    third.federation.member_mut_for_test().consensus = consensus.expect("third consensus");
+    third.federation.member_mut_for_test().sequences = sequences.expect("third sequences");
+    activate_local_test_finality(&mut third);
+
+    client
+        .catch_up_state_to_checkpoint_from_member(&third, first_member, &recovery_quorum)
+        .await
+        .expect("state-transferred member must catch up cleanly across post-checkpoint Mint(Q)");
+
+    let third_entry = third
+        .mint
+        .localstore()
+        .get_federation_journal_entry(
+            cdk_common::database::mint::FederationJournalEntryKey::Operation(mint_op_id),
+            None,
+        )
+        .await
+        .expect("third mint entry")
+        .expect("third mint entry");
+    assert_eq!(
+        third_entry.status(),
+        FederationOperationStatus::Applied,
+        "state-transferred member forked from genesis peers on internally settled mint quote!"
+    );
+    assert_eq!(live_digest(&third).await, live_digest(&first).await);
+    assert_eq!(
+        live_digest(&third).await,
+        recovery.materialized_state_digest
+    );
+}

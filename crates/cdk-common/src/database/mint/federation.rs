@@ -62,6 +62,8 @@ pub struct FederationMintQuoteState {
     pub request_lookup_id: crate::payment::PaymentIdentifier,
     /// NUT-20 public key locking the quote, when the request carried one.
     pub pubkey: Option<PublicKey>,
+    /// Recorded payment `(payment_id, amount)` entries in canonical order.
+    pub payments: Vec<(String, u64)>,
 }
 
 /// One stored proof named by the materialized-state key registry.
@@ -333,6 +335,13 @@ impl From<MintMintQuote> for FederationMintQuoteState {
         let amount_paid = quote.amount_paid();
         let amount_issued = quote.amount_issued();
         let state = quote.state();
+        let mut payments = quote
+            .payments
+            .iter()
+            .map(|payment| (payment.payment_id.clone(), payment.amount.value()))
+            .collect::<Vec<_>>();
+        payments.sort();
+        payments.dedup();
         Self {
             id: quote.id,
             amount: quote.amount,
@@ -345,6 +354,7 @@ impl From<MintMintQuote> for FederationMintQuoteState {
             payment_method: quote.payment_method,
             request_lookup_id: quote.request_lookup_id,
             pubkey: quote.pubkey,
+            payments,
         }
     }
 }

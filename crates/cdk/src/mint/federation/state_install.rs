@@ -62,6 +62,7 @@ struct MintQuoteInstall {
     quote: MintQuote,
     amount_paid: Amount<CurrencyUnit>,
     amount_issued: Amount<CurrencyUnit>,
+    internal_settlements: Vec<(String, u64)>,
 }
 
 struct ProofInstall {
@@ -299,12 +300,18 @@ fn mint_quote(
     );
     let amount_paid = Amount::new(parsed(row, "amount_paid")?, unit.clone());
     let amount_issued = Amount::new(parsed(row, "amount_issued")?, unit);
+    let internal_settlements = match row.fields.get("internal_settlements") {
+        Some(raw) => serde_json::from_str::<Vec<(String, u64)>>(raw)
+            .map_err(|_| transfer_invalid("snapshot row internal_settlements does not decode"))?,
+        None => Vec::new(),
+    };
     Ok((
         row.key.clone(),
         Some(MintQuoteInstall {
             quote,
             amount_paid,
             amount_issued,
+            internal_settlements,
         }),
     ))
 }
@@ -496,6 +503,7 @@ impl Mint {
                     &mut tx,
                     &plan,
                     &effective,
+                    checkpoint.journal_next_index,
                     base_operation_index,
                     base_operation_id,
                 )
@@ -577,11 +585,13 @@ impl Mint {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_install_plan(
         &self,
         tx: &mut DynMintTransaction,
         plan: &InstallPlan,
         effective: &FederationRuntimeConfig,
+        checkpoint_journal_next_index: u64,
         base_operation_index: u64,
         base_operation_id: FederationOperationId,
     ) -> Result<Vec<FederationMaterializedStateKeyRecord>, Error> {
@@ -661,15 +671,38 @@ impl Mint {
                 .await?;
         }
 
+        // Install melt quotes before mint quotes so internal melt-to-mint
+        // settlements recorded on mint quotes resolve against their paid melt
+        // quotes while rebuilding external payment observations.
+        for (quote, install) in &plan.melt_quotes {
+            if let Some(install) = install {
+                tx.add_melt_quote(install.clone()).await?;
+            }
+            state_keys.push(base_key(FederationMaterializedStateKey::MeltQuote {
+                quote: quote.clone(),
+            }));
+        }
+
         for (quote, install) in &plan.mint_quotes {
             if let Some(install) = install {
                 let mut stored = Acquired::from(install.quote.clone());
                 tx.add_mint_quote(install.quote.clone()).await?;
-                // Payments are rebuilt from the installed observations with
-                // the quorum rule the apply path uses. A terminal quote's
+                if !install.internal_settlements.is_empty() {
+                    for (payment_id, amount) in &install.internal_settlements {
+                        stored.add_payment(
+                            Amount::new(*amount, install.quote.unit.clone()),
+                            payment_id.clone(),
+                            Some(0),
+                        )?;
+                    }
+                    tx.update_mint_quote(&mut stored).await?;
+                }
+                // External payments are rebuilt from the installed observations
+                // with the quorum rule the apply path uses, adding on top of
+                // any installed internal melt settlements. A terminal quote's
                 // observations may be retired below the checkpoint's floor and
                 // left out of the snapshot; the signed paid amount then stands
-                // for the payments they recorded.
+                // for the external payments they recorded.
                 let observations = plan
                     .payment_observations
                     .iter()
@@ -680,8 +713,13 @@ impl Mint {
                     })
                     .map(|stored| stored.record.clone())
                     .collect::<Vec<_>>();
-                self.apply_mint_payment_observations_to_quote(tx, &mut stored, &observations)
-                    .await?;
+                self.apply_mint_payment_observations_to_quote_with_history_start(
+                    tx,
+                    &mut stored,
+                    &observations,
+                    Some(checkpoint_journal_next_index),
+                )
+                .await?;
                 if install.amount_paid > stored.amount_paid() {
                     let unrecorded = install
                         .amount_paid
@@ -701,15 +739,6 @@ impl Mint {
                 }
             }
             state_keys.push(base_key(FederationMaterializedStateKey::MintQuote {
-                quote: quote.clone(),
-            }));
-        }
-
-        for (quote, install) in &plan.melt_quotes {
-            if let Some(install) = install {
-                tx.add_melt_quote(install.clone()).await?;
-            }
-            state_keys.push(base_key(FederationMaterializedStateKey::MeltQuote {
                 quote: quote.clone(),
             }));
         }
