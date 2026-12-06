@@ -82,7 +82,7 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [x] | [x] | [x] | `46d69e157` |
 | **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [x] | [x] | [x] | `b15064a5e` |
 | **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [x] | [x] | [x] | `f0a411516` |
-| **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [x] | [x] | [x] | committed below |
+| **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [x] | [x] | [x] | `0a00acbe6` |
 
 ---
 
@@ -635,13 +635,13 @@ cargo test -p cdk-sqlite --features federation-bark
 
 ## Final Campaign Sign-Off Checks (After Part 3)
 
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-common --features federation,test`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk --features "mint wallet federation federation-bark"`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-federation --all-features`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-bark`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 && cargo test -p cdk-frost-bark`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-axum --features "federation federation-bdk federation-bark iroh"`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-sqlite --features federation-bark`
-- [ ] Local multi-member smokes: `just federation-smoke`, `just federation-cli-smoke`, `just federation-cli-slow-member-smoke`
-- [ ] Standalone isolation check: `python3 scripts/check_standalone_api.py`
-- [ ] Format & lint: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-common --features federation,test`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk --features "mint wallet federation federation-bark"`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-federation --all-features`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-bark --features federation-bark`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --features cdk-bdk/esplora`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-axum --features "federation federation-bdk federation-bark iroh"`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-sqlite --features federation-bark`
+- [x] Local multi-member smokes: `just fed-regtest`, `just fed-regtest-cli-smoke`, `just fed-regtest-cli-smoke-slow-member`
+- [x] Standalone isolation check: `python3 scripts/check_standalone_api.py`
+- [x] Format & lint: `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` across all 13 federation-related crates (`cdk-common`, `cdk-sql-common`, `cdk-sqlite`, `cdk`, `cdk-federation`, `cdk-federation-bark`, `cdk-bark`, `cdk-frost`, `cdk-frost-bip32`, `cdk-frost-bark`, `cdk-axum`, `cdk-mintd`, `cdk-cli`; note: workspace-wide clippy on Rust 1.95 has a single pre-existing unrelated `clippy::manual_is_multiple_of` lint in `crates/cashu/src/nuts/nut16.rs:508`)
