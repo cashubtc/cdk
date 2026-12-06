@@ -385,20 +385,24 @@ pub struct FederationSpentWalletUtxoPayment {
     pub quote: String,
     /// Exact accepted amount and script.
     pub txout: TxOut,
+    /// Journal operation index at which the UTXO reached spendability quorum.
+    #[serde(default)]
+    pub confirmed_operation_index: u64,
 }
 
 impl FederationSpentWalletUtxo {
     /// The tombstone a spent output leaves.
     ///
     /// A spent output never receives evidence again, so its contribution to
-    /// any later payment evaluation is fixed: the one it has at any index.
+    /// any payment evaluation at or after its confirmation index is fixed.
     fn of(utxo: &FederationWalletUtxo) -> Self {
         Self {
             outpoint: utxo.outpoint,
-            quote_payment: utxo_is_spendable_at_or_before(utxo, u64::MAX).then(|| {
+            quote_payment: utxo_confirmed_operation_index(utxo).map(|confirmed_operation_index| {
                 FederationSpentWalletUtxoPayment {
                     quote: utxo.allocation.quote.clone(),
                     txout: utxo.txout.clone(),
+                    confirmed_operation_index,
                 }
             }),
         }
@@ -695,7 +699,10 @@ impl FederationChainObservationState {
                 spent
                     .quote_payment
                     .as_ref()
-                    .filter(|payment| payment.quote == quote)
+                    .filter(|payment| {
+                        payment.quote == quote
+                            && payment.confirmed_operation_index <= max_operation_index
+                    })
                     .map(|payment| (key, (spent.outpoint, &payment.txout)))
             }))
             .collect::<Vec<_>>();
@@ -1306,6 +1313,50 @@ fn confirmation_depth(observation: &FederationDepositObservation) -> u32 {
     observation
         .confirmation
         .map_or(0, |confirmation| confirmation.confirmation_depth)
+}
+
+fn utxo_confirmed_operation_index(utxo: &FederationWalletUtxo) -> Option<u64> {
+    let required = usize::from(utxo.required_observers);
+    if required == 0 || utxo.state == FederationWalletUtxoState::Quarantined {
+        return None;
+    }
+    let current_epoch_reorg_observers = utxo
+        .reorg_observations
+        .values()
+        .filter(|evidence| {
+            matches!(
+                &evidence.observation,
+                FederationChainObservation::Reorg(observation)
+                    if observation.observation_epoch == utxo.observation_epoch
+            )
+        })
+        .count();
+    if current_epoch_reorg_observers >= required {
+        return None;
+    }
+
+    let mut confirming_indices = utxo
+        .observations
+        .values()
+        .filter_map(|evidence| {
+            matches!(
+                &evidence.observation,
+                FederationChainObservation::Deposit(observation)
+                    if observation.observation_epoch == utxo.observation_epoch
+                        && observation.confirmation.is_some_and(|confirmation| {
+                            confirmation.confirmation_depth >= utxo.minimum_confirmations
+                                && utxo.block
+                                    == Some((confirmation.block_hash, confirmation.block_height))
+                        })
+            )
+            .then_some(evidence.operation_index)
+        })
+        .collect::<Vec<_>>();
+    if confirming_indices.len() < required {
+        return None;
+    }
+    confirming_indices.sort_unstable();
+    confirming_indices.get(required - 1).copied()
 }
 
 fn utxo_is_spendable_at_or_before(utxo: &FederationWalletUtxo, max_operation_index: u64) -> bool {
@@ -3578,5 +3629,124 @@ mod tests {
         assert_eq!(utxo.state, FederationWalletUtxoState::Quarantined);
         assert!(utxo.liability_alarm);
         assert_eq!(utxo.txout.value, Amount::from_sat(50_000));
+    }
+
+    #[test]
+    fn spent_second_deposit_tombstone_does_not_inflate_earlier_quote_payment_boundary() {
+        let mut state = FederationChainObservationState::default();
+
+        // Deposit 1 (outpoint 3, 50_000 sat) reaches 2-observer quorum at op index 12.
+        for (observer, op_index) in [(1_u16, 11_u8), (2, 12)] {
+            let obs = observation(
+                observer,
+                Some(block(9, 100, 2)),
+                FederationChainSourceScope::Independent,
+            );
+            apply_with_policy(&mut state, &obs, 2, 2, op_index);
+        }
+        let payment_at_13 = state
+            .quote_payment_at_or_before("quote-1", 13)
+            .expect("payment at 13")
+            .expect("deposit 1 spendable at 13");
+        assert_eq!(payment_at_13.amount_sat, 50_000);
+        assert_eq!(payment_at_13.outpoints, vec![outpoint(3)]);
+
+        // Deposit 2 (outpoint 4, 30_000 sat) on the same quote reaches quorum at op index 22.
+        for (observer, op_index) in [(1_u16, 21_u8), (2, 22)] {
+            let mut obs = observation(
+                observer,
+                Some(block(10, 101, 2)),
+                FederationChainSourceScope::Independent,
+            );
+            obs.outpoint = outpoint(4);
+            obs.txout.value = Amount::from_sat(30_000);
+            apply_with_policy(&mut state, &obs, 2, 2, op_index);
+        }
+        let payment_at_23 = state
+            .quote_payment_at_or_before("quote-1", 23)
+            .expect("payment at 23")
+            .expect("deposits 1+2 spendable at 23");
+        assert_eq!(payment_at_23.amount_sat, 80_000);
+        assert_eq!(payment_at_23.outpoints.len(), 2);
+
+        // Spend Deposit 2 at op index 30.
+        state.reserve_utxos(&[outpoint(4)]).expect("reserve u2");
+        state
+            .spend_reserved_utxos(&[outpoint(4)], 30)
+            .expect("spend u2");
+
+        // Reload via rows (as state transfer does) AND after retention converts spent u2 to a tombstone.
+        let reloaded =
+            FederationChainObservationState::from_rows(&state.to_rows().expect("to rows"))
+                .expect("from rows");
+        let mut pruned_rows = state.to_rows().expect("rows for pruning");
+        let spent_tombstone =
+            FederationSpentWalletUtxo::of(state.utxo(outpoint(4)).expect("spent u2 before prune"));
+        pruned_rows.remove(&outpoint_row_key(UTXO_ROW, &outpoint(4)));
+        pruned_rows.insert(
+            outpoint_row_key(SPENT_ROW, &outpoint(4)),
+            canonical_json_bytes(&spent_tombstone).expect("tombstone json"),
+        );
+        let pruned =
+            FederationChainObservationState::from_rows(&pruned_rows).expect("from pruned rows");
+
+        // Also test decode_loaded_outpoint (which eagerly maps Spent rows to tombstones).
+        let u2_key = outpoint_row_key(UTXO_ROW, &outpoint(4));
+        let u2_bytes = state
+            .to_rows()
+            .expect("rows")
+            .remove(&u2_key)
+            .expect("u2 row");
+        let decoded_spent = match decode_loaded_outpoint(
+            &u2_key,
+            Some(u2_bytes),
+            &outpoint_row_key(SPENT_ROW, &outpoint(4)),
+            None,
+        )
+        .expect("decode spent")
+        {
+            LoadedOutpoint::Spent(spent) => spent,
+            _ => panic!("expected Spent tombstone"),
+        };
+        let mut eager_tombstone_state = FederationChainObservationState::default();
+        eager_tombstone_state.utxos.insert(
+            outpoint(3).to_string(),
+            state.utxo(outpoint(3)).expect("u1").clone(),
+        );
+        eager_tombstone_state
+            .spent
+            .insert(outpoint(4).to_string(), decoded_spent);
+
+        for (label, mut candidate) in [
+            ("reloaded", reloaded),
+            ("pruned", pruned),
+            ("eager-tombstone", eager_tombstone_state),
+        ] {
+            let replayed_at_13 = candidate
+                .quote_payment_at_or_before("quote-1", 13)
+                .expect("replayed payment at 13")
+                .expect("deposit 1 at 13");
+            assert_eq!(
+                replayed_at_13, payment_at_13,
+                "{label}: spent later deposit must not inflate earlier payment boundary at index 13"
+            );
+            candidate
+                .mark_quote_liability_issued_at_or_before(
+                    "quote-1",
+                    13,
+                    payment_at_13.amount_sat,
+                    payment_at_13.payment_id,
+                )
+                .unwrap_or_else(|err| panic!("{label}: mark liability at 13 failed: {err}"));
+
+            let replayed_at_23 = candidate
+                .quote_payment_at_or_before("quote-1", 23)
+                .expect("replayed payment at 23")
+                .expect("deposits 1+2 at 23");
+            assert_eq!(
+                replayed_at_23, payment_at_23,
+                "{label}: spent deposit must still count at or after its confirmation index 22"
+            );
+        }
     }
 }
