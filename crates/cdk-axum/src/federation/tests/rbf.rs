@@ -1627,3 +1627,205 @@ async fn onchain_mint_quote_collapses_address_allocation_and_quote_into_single_u
 
     server.abort();
 }
+
+#[tokio::test]
+async fn rbf_replacement_attributes_fee_contributions_by_intent_id_when_outputs_are_shuffled() {
+    let (federation, base_proposal) = RbfFederation::new().await;
+    let scope = base_proposal.scope;
+    let runtime = federation.states[0]
+        .mint
+        .federation_config()
+        .expect("runtime");
+
+    // Two intents with asymmetric fee caps: intent_a (batch[0]) has a large
+    // cap (2_500 sat) while intent_b (batch[1]) has a tight cap (600 sat).
+    let script_a = ScriptBuf::from_bytes([vec![0, 32], vec![11; 32]].concat());
+    let script_b = ScriptBuf::from_bytes([vec![0, 32], vec![22; 32]].concat());
+    let intent_a = FederationOnchainPaymentIntent::new(
+        "rbf-shuffled-a".to_string(),
+        FederationOperationId::from_bytes([61; 32]),
+        script_a.clone(),
+        10_000,
+        2_500,
+        0,
+        1,
+        1,
+        scope,
+    )
+    .expect("intent a");
+    let intent_b = FederationOnchainPaymentIntent::new(
+        "rbf-shuffled-b".to_string(),
+        FederationOperationId::from_bytes([62; 32]),
+        script_b.clone(),
+        10_000,
+        600,
+        1,
+        1,
+        1,
+        scope,
+    )
+    .expect("intent b");
+    let batch = FederationOnchainPaymentBatch::new(vec![intent_a.clone(), intent_b.clone()], 2)
+        .expect("batch");
+    let intent_a_id = intent_a.intent_id().expect("intent a id");
+    let intent_b_id = intent_b.intent_id().expect("intent b id");
+    assert_eq!(batch.intent_ids, vec![intent_a_id, intent_b_id]);
+
+    // Allocate the deterministic change address for this 2-intent batch (index 1,
+    // since RbfFederation::new allocated index 0 for its single-intent batch).
+    let change_allocation = runtime
+        .address_allocation_operation(
+            cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
+            scope.application_id,
+            1,
+            FederationAddressKeychain::Internal,
+        )
+        .expect("change allocation");
+    for state in &federation.states {
+        state
+            .submit_federation_envelope(change_allocation.clone())
+            .await
+            .expect("submit change allocation")
+            .ensure_accepted()
+            .expect("allocate change");
+    }
+    let change_script = federation.wallets[0]
+        .peek_federated_script(FederatedWalletKeychain::Internal, 1)
+        .await;
+
+    // Seed pending intents (replacing the single fixture intent) on every member.
+    let mut transactions = FederationTransactionState::new();
+    transactions
+        .add_pending_intent(
+            FederationOnchainPaymentIntentRecord::pending(intent_a).expect("intent a record"),
+        )
+        .expect("add intent a");
+    transactions
+        .add_pending_intent(
+            FederationOnchainPaymentIntentRecord::pending(intent_b).expect("intent b record"),
+        )
+        .expect("add intent b");
+    for state in &federation.states {
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("begin tx");
+        cdk_common::federation::write_federation_state(&mut tx, transactions.clone())
+            .await
+            .expect("write two-intent state");
+        tx.commit().await.expect("commit two-intent state");
+    }
+
+    // Build an unsigned transaction whose outputs are reversed relative to
+    // batch.intents: output[0] = intent_b, output[1] = intent_a, output[2] = change.
+    let total_input: u64 = base_proposal
+        .selected_inputs
+        .iter()
+        .map(|input| input.previous_output.value.to_sat())
+        .sum();
+    let initial_fee_sat = 500;
+    let change_sat = total_input - 10_000 - 10_000 - initial_fee_sat;
+    let unsigned_tx = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: base_proposal.unsigned_transaction.input.clone(),
+        output: vec![
+            TxOut {
+                value: BitcoinAmount::from_sat(10_000),
+                script_pubkey: script_b,
+            },
+            TxOut {
+                value: BitcoinAmount::from_sat(10_000),
+                script_pubkey: script_a,
+            },
+            TxOut {
+                value: BitcoinAmount::from_sat(change_sat),
+                script_pubkey: change_script,
+            },
+        ],
+    };
+    let original = FederationTransactionProposal::new(
+        &batch,
+        member_id(1),
+        unsigned_tx.clone(),
+        base_proposal.selected_inputs.clone(),
+        vec![
+            FederationTransactionRecipientOutput {
+                intent_id: intent_b_id,
+                output_index: 0,
+                output: unsigned_tx.output[0].clone(),
+                fee_contribution_sat: 0,
+            },
+            FederationTransactionRecipientOutput {
+                intent_id: intent_a_id,
+                output_index: 1,
+                output: unsigned_tx.output[1].clone(),
+                fee_contribution_sat: initial_fee_sat,
+            },
+        ],
+        Some(FederationTransactionChangeOutput {
+            derivation_index: 1,
+            output_index: 2,
+            output: unsigned_tx.output[2].clone(),
+        }),
+        initial_fee_sat,
+        None,
+    )
+    .expect("shuffled two-intent proposal");
+    // Proposal normalizes recipient_outputs by output_index, putting intent_b first.
+    assert_eq!(original.recipient_outputs[0].intent_id, intent_b_id);
+    assert_eq!(original.recipient_outputs[1].intent_id, intent_a_id);
+
+    let original_id = original.proposal_id().expect("original id");
+    federation.states[0]
+        .submit_federation_envelope(
+            runtime
+                .transaction_proposal_operation(original.clone())
+                .expect("proposal operation"),
+        )
+        .await
+        .expect("submit original")
+        .ensure_accepted()
+        .expect("accept original");
+    federation.replicate(0).await;
+    federation.sign(&original).await;
+    assert_eq!(federation.broadcast(0, original_id).await, 2);
+
+    // Raise the fee rate so replacement fee (~1_800 sat) exceeds intent_b's
+    // 600 sat cap while fitting comfortably inside intent_a's 2_500 sat cap.
+    federation.backend.fee_rate.store(8, Ordering::SeqCst);
+    federation.propose_replacement().await;
+
+    let tx_state = federation.states[0]
+        .mint
+        .federation_transaction_state()
+        .await
+        .expect("tx state");
+    let replacement = tx_state
+        .accepted_transactions()
+        .values()
+        .find(|accepted| accepted.proposal.replacement_of == Some(original_id))
+        .expect("RBF replacement must succeed when recipient_outputs are shuffled")
+        .proposal
+        .clone();
+    let b_out = replacement
+        .recipient_outputs
+        .iter()
+        .find(|out| out.intent_id == intent_b_id)
+        .expect("intent b output");
+    let a_out = replacement
+        .recipient_outputs
+        .iter()
+        .find(|out| out.intent_id == intent_a_id)
+        .expect("intent a output");
+    assert_eq!(
+        a_out.fee_contribution_sat, replacement.fee_sat,
+        "intent_a (first in batch, cap 2500) must absorb the replacement fee"
+    );
+    assert_eq!(
+        b_out.fee_contribution_sat, 0,
+        "intent_b (cap 600) must not be charged intent_a's contribution"
+    );
+}

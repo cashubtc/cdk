@@ -74,8 +74,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [x] | [x] | [x] | `564a5f58f` |
 | **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [x] | [x] | [x] | `1ac5a1be5` |
 | **P3-02** | Part 3 | High | Recovery checkpoint `federation_materialized_state_floor` divergence & post-state-transfer premature pruning | [x] | [x] | [x] | `2f1db8b4e` |
-| **P3-03** | Part 3 | High | AlephBFT local loopback conflates inbound `Full` backpressure with closed receiver, halting consensus | [x] | [x] | [x] | committed below |
-| **P3-04** | Part 3 | High | RBF replacement mis-zips `fee_contributions` against BDK-shuffled `recipient_outputs` | [ ] | [ ] | [ ] | — |
+| **P3-03** | Part 3 | High | AlephBFT local loopback conflates inbound `Full` backpressure with closed receiver, halting consensus | [x] | [x] | [x] | `0348087ae` |
+| **P3-04** | Part 3 | High | RBF replacement mis-zips `fee_contributions` against BDK-shuffled `recipient_outputs` | [x] | [x] | [x] | committed below |
 | **P3-05** | Part 3 | High | `select_payment_inputs` over-reservation fallback sweeps unsorted UTXOs at uncapped fee rate | [ ] | [ ] | [ ] | — |
 | **P3-06** | Part 3 | High | `submit_federated_bark_melt_with_plan` drops Cashu rejection errors & breaks idempotent retries / VTXO races | [ ] | [ ] | [ ] | — |
 | **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [ ] | [ ] | [ ] | — |
@@ -499,7 +499,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P3-04 (Review #20): RBF Replacement Mis-Zips `fee_contributions` Against BDK-Shuffled `recipient_outputs`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/wallet_liveness.rs:926-930, 1119-1139`
   - `crates/cdk-common/src/federation/transaction_proposal.rs:957-958`

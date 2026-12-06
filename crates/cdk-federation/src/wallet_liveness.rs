@@ -924,8 +924,23 @@ impl FederationWalletLivenessWorker {
             ));
         }
         let contributions = fee_contributions(&batch, fee_sat)?;
+        let contribution_by_intent = batch
+            .intent_ids
+            .iter()
+            .copied()
+            .zip(contributions)
+            .collect::<BTreeMap<_, _>>();
         let mut recipient_outputs = original.proposal.recipient_outputs.clone();
-        for (recipient, contribution) in recipient_outputs.iter_mut().zip(contributions) {
+        for recipient in &mut recipient_outputs {
+            let contribution = contribution_by_intent
+                .get(&recipient.intent_id)
+                .copied()
+                .ok_or_else(|| {
+                    cdk::Error::Custom(format!(
+                        "replacement fee contribution missing for intent {}",
+                        recipient.intent_id
+                    ))
+                })?;
             recipient.fee_contribution_sat = contribution;
         }
         let mut change_output = original_change.clone();
