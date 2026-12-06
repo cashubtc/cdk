@@ -428,7 +428,7 @@ async fn verify_federation_request<T>(
     state: &MintState,
     request: &FederationSignedRequest<T>,
     expected_kind: FederationRestMessageKind,
-) -> Result<VerifiedFederationRequest, Response>
+) -> Result<(VerifiedFederationRequest, Option<SequenceReservationGuard>), Response>
 where
     T: Serialize,
 {
@@ -443,19 +443,63 @@ where
 
     let runtime_config = federation_runtime_config(state)?;
     let sequences = federation_sequences(state)?;
-    let sequences = sequences.lock().await;
-    sequences
-        .verify_next(
-            request,
-            runtime_config.public_config(),
-            runtime_config.member_id(),
-        )
-        .map_err(federation_error_response)?;
+    let reserved = {
+        let mut guard = sequences.lock().await;
+        guard
+            .verify_and_reserve(
+                request,
+                runtime_config.public_config(),
+                runtime_config.member_id(),
+            )
+            .map_err(federation_error_response)?
+    };
 
-    Ok(VerifiedFederationRequest {
+    let reservation = reserved.then(|| SequenceReservationGuard {
+        sequences,
+        kind: expected_kind,
         sender: request.sender,
         sequence: request.sequence,
-    })
+    });
+
+    Ok((
+        VerifiedFederationRequest {
+            sender: request.sender,
+            sequence: request.sequence,
+        },
+        reservation,
+    ))
+}
+
+#[derive(Debug)]
+pub(super) struct SequenceReservationGuard {
+    sequences: SequenceHandle,
+    kind: FederationRestMessageKind,
+    sender: cdk::federation::MemberId,
+    sequence: u64,
+}
+
+impl Drop for SequenceReservationGuard {
+    fn drop(&mut self) {
+        match self.sequences.try_lock() {
+            Ok(mut guard) => {
+                guard.release_sequence_reservation(self.kind, self.sender, self.sequence);
+            }
+            Err(_) => {
+                let sequences = self.sequences.clone();
+                let kind = self.kind;
+                let sender = self.sender;
+                let sequence = self.sequence;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        sequences
+                            .lock()
+                            .await
+                            .release_sequence_reservation(kind, sender, sequence);
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -74,6 +74,7 @@ fn dkg_finalized_config_not_ready_response() -> Response {
 struct DkgRequestAdmission {
     _rest_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _member_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _sequence_reservation: Option<super::SequenceReservationGuard>,
     verified: super::VerifiedFederationRequest,
 }
 
@@ -86,11 +87,12 @@ where
     T: Serialize,
 {
     let rest_permit = acquire_private_rest_admission(state, kind)?;
-    let verified = verify_federation_request(state, payload, kind).await?;
+    let (verified, sequence_reservation) = verify_federation_request(state, payload, kind).await?;
     let member_permit = acquire_private_dkg_member_admission(state, verified.sender, kind)?;
     Ok(DkgRequestAdmission {
         _rest_permit: rest_permit,
         _member_permit: member_permit,
+        _sequence_reservation: sequence_reservation,
         verified,
     })
 }

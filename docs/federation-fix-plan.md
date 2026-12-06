@@ -81,8 +81,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P3-07** | Part 3 | High | Bark `FederatedBarkRecoveryDriver::reconcile` advances `local_frontier` past unreplayed operations | [x] | [x] | [x] | `3e32181b5` |
 | **P3-08** | Part 3 | High | Bark concurrent receive-quote locator collision bricks NUT-19 retries for 24h | [x] | [x] | [x] | `46d69e157` |
 | **P3-09** | Part 3 | High | Bark outgoing `SendSucceeded` evidence-delivery wake double-shifts fallback collector round | [x] | [x] | [x] | `b15064a5e` |
-| **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [x] | [x] | [x] | committed below |
-| **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [ ] | [ ] | [ ] | — |
+| **P3-10** | Part 3 | Med-High | Non-blocking FROST Round 3 shares non-waiting `outbound_admission` semaphore & races `TransactionSigned` | [x] | [x] | [x] | `f0a411516` |
+| **P3-11** | Part 3 | Med-High | Durable DKG sequence replay protection bypassed post-restart within 600s reorder window | [x] | [x] | [x] | committed below |
 
 ---
 
@@ -617,7 +617,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P3-11 (Review #23e): Durable DKG Sequence Replay Protection Bypassed Post-Restart
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/transport.rs:548-556, 658-699`
   - `crates/cdk-axum/src/federation/private_request.rs:42-56`

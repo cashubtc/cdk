@@ -533,7 +533,9 @@ pub struct FederationRestSequenceTracker {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FederationRestSequenceWindow {
     highest_by_sender: BTreeMap<MemberId, u64>,
+    restored_floor_by_sender: BTreeMap<MemberId, u64>,
     recent_by_sender: BTreeMap<MemberId, BTreeSet<u64>>,
+    in_flight_by_sender: BTreeMap<MemberId, BTreeSet<u64>>,
 }
 
 impl FederationRestSequenceTracker {
@@ -548,8 +550,10 @@ impl FederationRestSequenceTracker {
     pub fn from_dkg_sequences(highest_by_sender: BTreeMap<MemberId, u64>) -> Self {
         Self {
             durable_dkg: FederationRestSequenceWindow {
+                restored_floor_by_sender: highest_by_sender.clone(),
                 highest_by_sender,
                 recent_by_sender: BTreeMap::new(),
+                in_flight_by_sender: BTreeMap::new(),
             },
             volatile_by_kind: BTreeMap::new(),
         }
@@ -590,6 +594,39 @@ impl FederationRestSequenceTracker {
         request.verify(public_config, expected_receiver)?;
 
         self.verify_next_sequence(request.kind, request.sender, request.sequence)
+    }
+
+    /// Verify a request and reserve its sequence while in flight.
+    ///
+    /// Returns `true` if a reservation was created and must be committed with
+    /// [`Self::record_sequence`] or released with [`Self::release_sequence_reservation`].
+    pub fn verify_and_reserve<T>(
+        &mut self,
+        request: &FederationSignedRequest<T>,
+        public_config: &FederationConfig,
+        expected_receiver: MemberId,
+    ) -> Result<bool>
+    where
+        T: Serialize,
+    {
+        self.verify_next(request, public_config, expected_receiver)?;
+        let Some(window) = self.window_mut(request.kind) else {
+            return Ok(false);
+        };
+        window.reserve_sequence(request.sender, request.sequence);
+        Ok(true)
+    }
+
+    /// Release an in-flight sequence reservation when request handling aborts before commit.
+    pub fn release_sequence_reservation(
+        &mut self,
+        kind: FederationRestMessageKind,
+        sender: MemberId,
+        sequence: u64,
+    ) {
+        if let Some(window) = self.window_mut(kind) {
+            window.release_reservation(sender, sequence);
+        }
     }
 
     /// Record an already-verified sender sequence when its kind uses replay state.
@@ -641,7 +678,24 @@ impl FederationRestSequenceTracker {
 }
 
 impl FederationRestSequenceWindow {
+    fn reserve_sequence(&mut self, sender: MemberId, sequence: u64) {
+        self.in_flight_by_sender
+            .entry(sender)
+            .or_default()
+            .insert(sequence);
+    }
+
+    fn release_reservation(&mut self, sender: MemberId, sequence: u64) {
+        if let Some(in_flight) = self.in_flight_by_sender.get_mut(&sender) {
+            in_flight.remove(&sequence);
+            if in_flight.is_empty() {
+                self.in_flight_by_sender.remove(&sender);
+            }
+        }
+    }
+
     fn record_sequence(&mut self, sender: MemberId, sequence: u64) {
+        self.release_reservation(sender, sequence);
         match self.highest_by_sender.get(&sender) {
             Some(last) if *last >= sequence => {}
             _ => {
@@ -656,6 +710,38 @@ impl FederationRestSequenceWindow {
     }
 
     fn ensure_sequence_advances(&self, sender: MemberId, sequence: u64) -> Result<()> {
+        if self
+            .in_flight_by_sender
+            .get(&sender)
+            .is_some_and(|sequences| sequences.contains(&sequence))
+        {
+            let last = self
+                .highest_by_sender
+                .get(&sender)
+                .copied()
+                .unwrap_or(sequence);
+            return Err(FederationError::RestStaleSequence {
+                member_id: sender,
+                last,
+                found: sequence,
+            });
+        }
+
+        if let Some(floor) = self.restored_floor_by_sender.get(&sender).copied() {
+            if sequence <= floor {
+                let last = self
+                    .highest_by_sender
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or(floor);
+                return Err(FederationError::RestStaleSequence {
+                    member_id: sender,
+                    last,
+                    found: sequence,
+                });
+            }
+        }
+
         let Some(last) = self.highest_by_sender.get(&sender).copied() else {
             return Ok(());
         };
@@ -6646,6 +6732,135 @@ mod tests {
             Some(&last_sequence),
             "volatile traffic must not alter the durable DKG watermark"
         );
+    }
+
+    #[test]
+    fn sequence_tracker_rejects_pre_restart_dkg_replay_after_newer_sequence() {
+        let member = roster_member_id(1);
+        let restored_watermark = 1_000_000_000_000;
+        let persisted = BTreeMap::from([(member, restored_watermark)]);
+        let mut tracker = FederationRestSequenceTracker::from_dkg_sequences(persisted);
+
+        // One post-restart DKG message advances the tracker above the restored watermark.
+        tracker
+            .verify_next_sequence(
+                FederationRestMessageKind::DkgCommitment,
+                member,
+                restored_watermark + 2,
+            )
+            .expect("first post-restart DKG message above restored watermark must succeed");
+        tracker.record_sequence(
+            FederationRestMessageKind::DkgCommitment,
+            member,
+            restored_watermark + 2,
+        );
+
+        // Replaying the exact restored watermark or an earlier pre-restart sequence within
+        // the 600s reorder window MUST still be rejected.
+        for replayed in [restored_watermark, restored_watermark - 1] {
+            assert!(
+                matches!(
+                    tracker.verify_next_sequence(
+                        FederationRestMessageKind::DkgReveal,
+                        member,
+                        replayed,
+                    ),
+                    Err(FederationError::RestStaleSequence {
+                        member_id,
+                        last,
+                        found,
+                    }) if member_id == member
+                        && last == restored_watermark + 2
+                        && found == replayed
+                ),
+                "pre-restart DKG sequence {replayed} <= restored watermark {restored_watermark} must be rejected"
+            );
+        }
+
+        // Legitimate out-of-order post-restart messages strictly above the restored watermark
+        // must still be accepted once, then rejected on replay.
+        tracker
+            .verify_next_sequence(
+                FederationRestMessageKind::DkgReveal,
+                member,
+                restored_watermark + 1,
+            )
+            .expect("out-of-order post-restart sequence above restored watermark must succeed");
+        tracker.record_sequence(
+            FederationRestMessageKind::DkgReveal,
+            member,
+            restored_watermark + 1,
+        );
+        assert!(matches!(
+            tracker.verify_next_sequence(
+                FederationRestMessageKind::DkgReveal,
+                member,
+                restored_watermark + 1,
+            ),
+            Err(FederationError::RestStaleSequence {
+                member_id,
+                last,
+                found,
+            }) if member_id == member
+                && last == restored_watermark + 2
+                && found == restored_watermark + 1
+        ));
+    }
+
+    #[test]
+    fn sequence_tracker_reservation_blocks_concurrent_duplicate_and_releases_on_abort() {
+        let (config, first_private, _) = transport_config();
+        let receiver = roster_member_id(2);
+        let request = FederationSignedRequest::new_signed(
+            config.federation_id,
+            receiver,
+            42,
+            FederationRestMessageKind::Status,
+            FederationPeerStatusRequest::default(),
+            &first_private,
+        )
+        .expect("signed status request");
+
+        let mut tracker = FederationRestSequenceTracker::new();
+        assert!(
+            tracker
+                .verify_and_reserve(&request, &config, receiver)
+                .expect("first reservation must succeed"),
+            "status request uses replay state and must create a reservation"
+        );
+        assert!(matches!(
+            tracker.verify_and_reserve(&request, &config, receiver),
+            Err(FederationError::RestStaleSequence {
+                member_id,
+                last: 42,
+                found: 42,
+            }) if member_id == first_private.member_id
+        ));
+
+        // Aborting releases the reservation so a retry can proceed.
+        tracker.release_sequence_reservation(
+            FederationRestMessageKind::Status,
+            first_private.member_id,
+            42,
+        );
+        assert!(tracker
+            .verify_and_reserve(&request, &config, receiver)
+            .expect("retry after release must succeed"));
+
+        // Committing transitions the reservation into durable/recent replay state.
+        tracker.record_sequence(
+            FederationRestMessageKind::Status,
+            first_private.member_id,
+            42,
+        );
+        assert!(matches!(
+            tracker.verify_and_reserve(&request, &config, receiver),
+            Err(FederationError::RestStaleSequence {
+                member_id,
+                last: 42,
+                found: 42,
+            }) if member_id == first_private.member_id
+        ));
     }
 
     #[test]

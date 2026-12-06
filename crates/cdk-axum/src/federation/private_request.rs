@@ -11,14 +11,18 @@ use serde::Serialize;
 
 use crate::MintState;
 
-use super::{acquire_private_rest_admission, verify_federation_request, VerifiedFederationRequest};
+use super::{
+    acquire_private_rest_admission, verify_federation_request, SequenceReservationGuard,
+    VerifiedFederationRequest,
+};
 
 /// Verified private request that retains its global admission permit.
 #[derive(Debug)]
 pub(crate) struct AdmittedFederationRequest {
-    /// Signed sender and sequence, verified without consuming the sequence.
+    /// Signed sender and sequence, verified with an in-flight sequence reservation.
     pub(crate) verified: VerifiedFederationRequest,
     _admission: Option<tokio::sync::OwnedSemaphorePermit>,
+    _sequence_reservation: Option<SequenceReservationGuard>,
 }
 
 impl AdmittedFederationRequest {
@@ -35,10 +39,9 @@ impl AdmittedFederationRequest {
 
 /// Acquire global private-request admission and verify the signed envelope.
 ///
-/// This deliberately does not validate the route payload or consume a
-/// sequence. Those operations remain at the owning route or persistence
-/// boundary, where their message-class-specific acceptance semantics are
-/// visible.
+/// Reserves the sequence while the request is in flight (preventing concurrent
+/// duplicate acceptance) and releases it automatically if the handler exits
+/// without committing the sequence.
 pub(crate) async fn admit_private_request<T>(
     state: &MintState,
     request: &FederationSignedRequest<T>,
@@ -48,9 +51,10 @@ where
     T: Serialize,
 {
     let admission = acquire_private_rest_admission(state, kind)?;
-    let verified = verify_federation_request(state, request, kind).await?;
+    let (verified, sequence_reservation) = verify_federation_request(state, request, kind).await?;
     Ok(AdmittedFederationRequest {
         verified,
         _admission: admission,
+        _sequence_reservation: sequence_reservation,
     })
 }
