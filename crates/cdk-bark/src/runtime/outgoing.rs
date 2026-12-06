@@ -761,13 +761,14 @@ impl FederatedBarkRuntime {
             return Err(Error::SendExecutionFailed);
         }
         let bark_send = self.validate_lightning_send_plan(quote, projection, &send)?;
-        let bark_revocation = self.bark_revocation_plan(&bark_send, &revocation)?;
+        let mut bark_revocation = self.bark_revocation_plan(&bark_send, &revocation)?;
         let operation = FederationBarkOperation::ActionPlan(revocation.clone());
         let commitment = operation
             .commitment()
             .map_err(|_| Error::SendExecutionFailed)?;
         let custody_attempt =
             accepted_custody_attempt(revocation_plan_entry, accepted_authorization)?;
+        bark_revocation.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
             .activate_revocation(
@@ -815,16 +816,15 @@ impl FederatedBarkRuntime {
             accepted_completed,
             FederationBarkSemanticPhase::RevocationCompleted,
         )?;
-        if completed.plan_operation_id != revocation_plan_entry.operation_id
-            || completed.action_id != revocation.action_id
-            || completed.quote != revocation.quote
-            || completed.payment_hash != revocation.payment_hash
-            || completed.predecessor_operation_id != revocation_plan_entry.operation_id
-        {
-            return Err(Error::SendReconciliationFailed);
-        }
+        validate_failed_send_revocation_completed_transition(
+            projection,
+            revocation_plan_entry,
+            &revocation,
+            &completed,
+        )?;
         let bark_send = self.validate_lightning_send_plan(quote, projection, &send)?;
-        let bark_revocation = self.bark_revocation_plan(&bark_send, &revocation)?;
+        let mut bark_revocation = self.bark_revocation_plan(&bark_send, &revocation)?;
+        bark_revocation.custody_attempt = completed.attempt;
         let evidence = revocation_evidence_from_transition(&revocation, &completed)?;
         self.wallet
             .apply_lightning_send_revocation(&bark_send, &bark_revocation, &evidence)
@@ -910,5 +910,216 @@ impl FederatedBarkRuntime {
             custody_attempt: plan.attempt,
             expires_at: u32::try_from(plan.expires_at).map_err(|_| Error::SendPlanInvalid)?,
         })
+    }
+}
+
+fn validate_failed_send_revocation_completed_transition(
+    projection: &FederationBarkProjectionSnapshot,
+    revocation_plan_entry: &FederationJournalEntry,
+    revocation: &FederationBarkActionPlan,
+    completed: &FederationBarkActionTransition,
+) -> Result<(), Error> {
+    if completed.plan_operation_id != revocation_plan_entry.operation_id
+        || completed.action_id != revocation.action_id
+        || completed.quote != revocation.quote
+        || completed.payment_hash != revocation.payment_hash
+    {
+        return Err(Error::SendReconciliationFailed);
+    }
+    let valid_predecessor = (completed.predecessor_operation_id
+        == revocation_plan_entry.operation_id
+        && completed.attempt == revocation.attempt
+        && completed.signer_set == revocation.signer_set)
+        || projection.transitions.iter().any(|record| {
+            record.operation_id == completed.predecessor_operation_id
+                && record.action_id == revocation.action_id
+                && matches!(
+                    &record.operation,
+                    FederationBarkOperation::ActionTransition(retry)
+                        if retry.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
+                            && retry.plan_operation_id == revocation_plan_entry.operation_id
+                            && retry.attempt == completed.attempt
+                            && retry.signer_set == completed.signer_set
+                )
+        });
+    if !valid_predecessor {
+        return Err(Error::SendReconciliationFailed);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cdk_common::federation::{
+        FederationApplicationState, FederationId, FederationJournalDigest, FederationJournalEntry,
+        FederationOperation, FederationOperationEnvelope, FederationOperationId, MemberId,
+    };
+    use cdk_federation_bark::{
+        FederationBarkActionId, FederationBarkActionKind, FederationBarkActionPlan,
+        FederationBarkActionTransition, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkSemanticPhase,
+        FederationBarkTransitionRecord, FederationBarkVtxoId, FederationBarkVtxoInput,
+        FederationBarkVtxoLocator, FederationBarkVtxoOutput, FEDERATION_BARK_OPERATION_VERSION,
+    };
+
+    use super::validate_failed_send_revocation_completed_transition;
+    use crate::Error;
+
+    fn member(id: u16) -> MemberId {
+        MemberId::new(id).expect("member id")
+    }
+
+    fn journal_entry(index: u64, marker: u8) -> FederationJournalEntry {
+        FederationJournalEntry {
+            index,
+            operation_id: FederationOperationId::from_bytes([marker; 32]),
+            conflict_keys: Vec::new(),
+            envelope: FederationOperationEnvelope::new(
+                FederationId::from_bytes([1; 32]),
+                FederationOperation::Mint(cdk_common::federation::FederationMintOperation {
+                    request: cdk_common::federation::FederationMintRequest::Single(
+                        cdk_common::MintRequest {
+                            quote: format!("revocation-retry-{marker}"),
+                            outputs: Vec::new(),
+                            signature: None,
+                        },
+                    ),
+                }),
+            ),
+            previous_order_digest: FederationJournalDigest::genesis(),
+            order_digest: FederationJournalDigest::from_bytes([marker; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        }
+    }
+
+    #[test]
+    fn failed_send_revocation_validation_accepts_signing_attempt_advanced_predecessor() {
+        let action_id = FederationBarkActionId::from_bytes([7; 32]).expect("action id");
+        let payment_hash = FederationBarkDigest::from_bytes([8; 32]).expect("payment hash");
+        let request_hash = FederationBarkDigest::from_bytes([9; 32]).expect("request hash");
+        let result_hash = FederationBarkDigest::from_bytes([10; 32]).expect("result hash");
+        let send_failed_id = FederationOperationId::from_bytes([2; 32]);
+        let revocation_plan_entry = journal_entry(3, 3);
+        let retry_entry = journal_entry(4, 4);
+
+        let revocation = FederationBarkActionPlan {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: Some("melt-quote-p2-10".to_string()),
+            kind: FederationBarkActionKind::FailedSendRevocation,
+            actor: member(1),
+            predecessor_operation_id: send_failed_id,
+            payment_hash: Some(payment_hash),
+            inputs: vec![FederationBarkVtxoInput {
+                vtxo_id: FederationBarkVtxoId::from_bytes([11; 36]).expect("vtxo id"),
+                locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                amount: cdk_common::Amount::from(1_000),
+            }],
+            outputs: vec![FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(2),
+                amount: cdk_common::Amount::from(1_000),
+                artifact_hash: request_hash,
+            }],
+            revocation_locator: None,
+            external_amount: cdk_common::Amount::ZERO,
+            fee_amount: cdk_common::Amount::ZERO,
+            fee_bound: cdk_common::Amount::ZERO,
+            certified_receive_htlcs: None,
+            artifacts: Vec::new(),
+            external_id: FederationBarkExternalId::derive_failed_send_revocation(
+                action_id,
+                send_failed_id,
+                1,
+            )
+            .expect("external id"),
+            signer_set: vec![member(1), member(2)],
+            attempt: 1,
+            expires_at: 500_000,
+        };
+
+        // Attempt 1 failed with CustodySignerUnavailable -> SigningAttemptAdvanced bumped to attempt 2 with [1, 3].
+        let retry_transition = FederationBarkActionTransition {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: revocation.quote.clone(),
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            actor: member(1),
+            plan_operation_id: revocation_plan_entry.operation_id,
+            predecessor_operation_id: revocation_plan_entry.operation_id,
+            payment_hash: revocation.payment_hash,
+            attempt: 2,
+            signer_set: vec![member(1), member(3)],
+            request_hash,
+            result_hash,
+            evidence_certificate: None,
+            external_id: revocation.external_id,
+            artifacts: Vec::new(),
+            vtxo_transitions: Vec::new(),
+        };
+        let mut projection = FederationBarkProjectionSnapshot::default();
+        projection.transitions.push(FederationBarkTransitionRecord {
+            operation_id: retry_entry.operation_id,
+            operation_index: retry_entry.index,
+            action_id,
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            predecessor_operation_id: Some(revocation_plan_entry.operation_id),
+            attempt: 2,
+            operation: FederationBarkOperation::ActionTransition(retry_transition),
+        });
+
+        // Attempt 2 succeeded: revocation_completed_transition sets predecessor_operation_id = retry_entry.operation_id.
+        let completed = FederationBarkActionTransition {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: revocation.quote.clone(),
+            phase: FederationBarkSemanticPhase::RevocationCompleted,
+            actor: member(1),
+            plan_operation_id: revocation_plan_entry.operation_id,
+            predecessor_operation_id: retry_entry.operation_id,
+            payment_hash: revocation.payment_hash,
+            attempt: 2,
+            signer_set: vec![member(1), member(3)],
+            request_hash,
+            result_hash,
+            evidence_certificate: None,
+            external_id: revocation.external_id,
+            artifacts: Vec::new(),
+            vtxo_transitions: Vec::new(),
+        };
+
+        validate_failed_send_revocation_completed_transition(
+            &projection,
+            &revocation_plan_entry,
+            &revocation,
+            &completed,
+        )
+        .expect("RevocationCompleted after SigningAttemptAdvanced must be accepted");
+
+        // An unknown predecessor must still be rejected.
+        let mut forged = completed.clone();
+        forged.predecessor_operation_id = FederationOperationId::from_bytes([99; 32]);
+        assert!(matches!(
+            validate_failed_send_revocation_completed_transition(
+                &projection,
+                &revocation_plan_entry,
+                &revocation,
+                &forged,
+            ),
+            Err(Error::SendReconciliationFailed)
+        ));
+
+        // Direct attempt 1 without retry must also still succeed.
+        let mut attempt1 = completed;
+        attempt1.predecessor_operation_id = revocation_plan_entry.operation_id;
+        attempt1.attempt = 1;
+        attempt1.signer_set = vec![member(1), member(2)];
+        validate_failed_send_revocation_completed_transition(
+            &projection,
+            &revocation_plan_entry,
+            &revocation,
+            &attempt1,
+        )
+        .expect("attempt 1 RevocationCompleted must still be accepted");
     }
 }

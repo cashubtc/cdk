@@ -70,8 +70,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [x] | [x] | [x] | `34fa679c8` |
 | **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | `cdda46494` |
 | **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [x] | [x] | [x] | `89cd5c78e` |
-| **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [x] | [x] | [x] | committed below |
-| **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [ ] | [ ] | [ ] | — |
+| **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [x] | [x] | [x] | `a3e4db12f` |
+| **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [x] | [x] | [x] | committed below |
 | **P3-01** | Part 3 | High | Single Byzantine member breaks wallet `post_restore`, `post_check_state`, `post_batch_check_mint_quote_status`, `get_melt_quote_status` | [ ] | [ ] | [ ] | — |
 | **P3-02** | Part 3 | High | Recovery checkpoint `federation_materialized_state_floor` divergence & post-state-transfer premature pruning | [ ] | [ ] | [ ] | — |
 | **P3-03** | Part 3 | High | AlephBFT local loopback conflates inbound `Full` backpressure with closed receiver, halting consensus | [ ] | [ ] | [ ] | — |
@@ -419,7 +419,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-10 (Review #16): Bark `apply_failed_send_revocation` Permanently Fails After Any Signing Retry
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/runtime/outgoing.rs:800-825` (line 822)
   - `crates/cdk-bark/src/runtime.rs:1666-1683`
