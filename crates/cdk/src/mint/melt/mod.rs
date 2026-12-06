@@ -113,9 +113,12 @@ pub(super) fn ensure_melt_quote_matches_request(
     if matches {
         Ok(())
     } else {
-        Err(Error::Custom(
-            "federation melt quote replay found mismatched local quote".to_string(),
-        ))
+        Err(
+            cdk_common::federation::FederationError::OperationStateInvalid {
+                reason: "federation melt quote replay found mismatched local quote",
+            }
+            .into(),
+        )
     }
 }
 

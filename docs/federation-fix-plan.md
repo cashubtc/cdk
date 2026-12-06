@@ -63,8 +63,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P1-06** | Part 1 | Critical | `Mint` apply accepts reused blinded outputs on `Paid` quotes (accounting corruption / fund loss) | [x] | [x] | [x] | `5fdd7fddf` |
 | **P1-07** | Part 1 | High | Mixed external + internal melt settlement on BOLT12/Custom freezes internally-settled funds | [x] | [x] | [x] | `a0abd9c38` |
 | **P2-01** | Part 2 | Critical | Unauthenticated permanent federation-wide consensus halt via public `/v1/swap` or `/v1/mint` | [x] | [x] | [x] | `376831a2f` |
-| **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [x] | [x] | [x] | committed below |
-| **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [ ] | [ ] | [ ] | — |
+| **P2-02** | Part 2 | Critical | Multi-tx crash boundary in `apply_federation_melt` forks members on internal settlement | [x] | [x] | [x] | `c889b840c` |
+| **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [x] | [x] | [x] | committed below |
 | **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [ ] | [ ] | [ ] | — |
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [ ] | [ ] | [ ] | — |
 | **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [ ] | [ ] | [ ] | — |
@@ -295,7 +295,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-03 (Review #10): Deterministic Consensus Fork & Permanent Quote Bricking After 16 Sessions (`MAX(operation_index)` Conflict-Key Shadowing)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/application.rs:3177-3216, 3225-3281, 3402-3448`
   - `crates/cdk-sql-common/src/mint/federation/journal.rs:1930-1946, 3057-3068`

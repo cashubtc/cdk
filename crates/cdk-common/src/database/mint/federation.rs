@@ -387,6 +387,15 @@ pub trait FederationJournalTransaction {
         before: Option<u64>,
     ) -> Result<Option<FederationJournalEntry>, Self::Err>;
 
+    /// Get the highest `operation_index` of an `Applied` journal entry that
+    /// reserved `conflict_key` inside this transaction, ordered strictly before
+    /// `before` when given.
+    async fn get_federation_applied_conflict_key_index(
+        &mut self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err>;
+
     /// Persist one legal post-consensus application state of the latest entry with an operation ID.
     async fn set_federation_operation_application_state(
         &mut self,
@@ -865,6 +874,14 @@ pub trait FederationJournalDatabase {
         key: FederationJournalEntryKey<'_>,
         before: Option<u64>,
     ) -> Result<Option<FederationJournalEntry>, Self::Err>;
+
+    /// Get the highest `operation_index` of an `Applied` journal entry that
+    /// reserved `conflict_key`, ordered strictly before `before` when given.
+    async fn get_federation_applied_conflict_key_index(
+        &self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err>;
 
     /// Get the deduplicated set of latest accepted journal entries matching any
     /// of `operation_ids` or `conflict_keys`, ordered before `before` when it

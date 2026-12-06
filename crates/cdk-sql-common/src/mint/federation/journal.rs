@@ -2164,6 +2164,14 @@ where
         federation_journal_entry(&self.inner, key, before).await
     }
 
+    async fn get_federation_applied_conflict_key_index(
+        &mut self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err> {
+        federation_applied_conflict_key_index(&self.inner, conflict_key, before).await
+    }
+
     async fn add_federation_journal_entry(
         &mut self,
         entry: &FederationJournalEntry,
@@ -3084,6 +3092,63 @@ where
     row.map(sql_row_to_federation_journal_entry).transpose()
 }
 
+/// Highest `operation_index` of an `Applied` journal entry that reserved
+/// `conflict_key`, optionally restricted to indices strictly below `before`.
+async fn federation_applied_conflict_key_index<C>(
+    connection: &C,
+    conflict_key: &FederationOperationConflictKey,
+    before: Option<u64>,
+) -> Result<Option<u64>, Error>
+where
+    C: DatabaseExecutor,
+{
+    let conflict_key_json = serde_json::to_string(conflict_key)?;
+    let status_applied = status_to_str(FederationOperationStatus::Applied);
+    let column = match before {
+        None => {
+            query(
+                r#"
+                SELECT k.operation_index
+                FROM federation_journal_conflict_keys AS k
+                INNER JOIN federation_journal_entries AS e
+                    ON e.operation_index = k.operation_index
+                WHERE k.conflict_key_json = :conflict_key_json
+                  AND e.status = :status
+                ORDER BY k.operation_index DESC
+                LIMIT 1
+                "#,
+            )?
+            .bind("conflict_key_json", conflict_key_json)
+            .bind("status", status_applied)
+            .pluck(connection)
+            .await?
+        }
+        Some(next_index) => {
+            query(
+                r#"
+                SELECT k.operation_index
+                FROM federation_journal_conflict_keys AS k
+                INNER JOIN federation_journal_entries AS e
+                    ON e.operation_index = k.operation_index
+                WHERE k.conflict_key_json = :conflict_key_json
+                  AND k.operation_index < :next_index
+                  AND e.status = :status
+                ORDER BY k.operation_index DESC
+                LIMIT 1
+                "#,
+            )?
+            .bind("conflict_key_json", conflict_key_json)
+            .bind("next_index", i64::try_from(next_index).unwrap_or(i64::MAX))
+            .bind("status", status_applied)
+            .pluck(connection)
+            .await?
+        }
+    };
+    column
+        .map(|col| Ok::<u64, Error>(column_as_number!(col)))
+        .transpose()
+}
+
 /// The stored checkpoint `selector` names.
 async fn federation_checkpoint<C>(
     connection: &C,
@@ -3398,6 +3463,19 @@ where
             .await
             .map_err(|e| Error::Database(Box::new(e)))?;
         federation_journal_entry(&*conn, key, before).await
+    }
+
+    async fn get_federation_applied_conflict_key_index(
+        &self,
+        conflict_key: &FederationOperationConflictKey,
+        before: Option<u64>,
+    ) -> Result<Option<u64>, Self::Err> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        federation_applied_conflict_key_index(&*conn, conflict_key, before).await
     }
 
     async fn get_federation_journal_entries_by_keys(

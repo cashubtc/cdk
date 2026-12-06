@@ -3231,12 +3231,9 @@ impl Mint {
         history_start: Option<u64>,
     ) -> Result<(), Error> {
         let applied_before = tx
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&quote_key), None)
+            .get_federation_applied_conflict_key_index(&quote_key, Some(max_operation_index))
             .await?
-            .is_some_and(|entry| {
-                entry.index < max_operation_index
-                    && entry.status() == FederationOperationStatus::Applied
-            });
+            .is_some();
 
         if applied_before {
             return Ok(());
@@ -3279,12 +3276,9 @@ impl Mint {
     ) -> Result<(), Error> {
         let applied_before = self
             .localstore
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&quote_key), None)
+            .get_federation_applied_conflict_key_index(&quote_key, Some(max_operation_index))
             .await?
-            .is_some_and(|entry| {
-                entry.index < max_operation_index
-                    && entry.status() == FederationOperationStatus::Applied
-            });
+            .is_some();
 
         if applied_before {
             return Ok(());
@@ -3459,32 +3453,23 @@ impl Mint {
         let key = FederationOperationConflictKey::Melt {
             quote: melt_quote.to_string(),
         };
-        let mut before = before_operation_index;
-        // A conflicting melt on the same quote is ordered but rejected; look
-        // past it for the applied one.
-        while let Some(entry) = tx
-            .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), before)
+        if tx
+            .get_federation_applied_conflict_key_index(&key, before_operation_index)
             .await?
+            .is_some()
         {
-            if entry.status() == FederationOperationStatus::Applied
-                && matches!(entry.envelope.operation, FederationOperation::Melt(_))
-            {
-                return Ok(true);
-            }
-            if before.is_some_and(|bound| entry.index >= bound) {
-                return Err(Error::Internal);
-            }
-            before = Some(entry.index);
+            return Ok(true);
         }
-        // No retained melt is ordered before the operation. A melt applied
-        // later does not count. Otherwise the melt left the retained history
-        // (a state transfer base or the retention floor), which lies at or
-        // before the operation being checked.
+        // No retained applied melt is ordered before the operation. An applied
+        // melt at or after the bound does not count, even if a later rejected
+        // melt also recorded the same conflict key. Otherwise the melt left the
+        // retained history (a state transfer base or the retention floor),
+        // which lies at or before the operation being checked.
         if before_operation_index.is_some()
             && tx
-                .get_federation_journal_entry(FederationJournalEntryKey::ConflictKey(&key), None)
+                .get_federation_applied_conflict_key_index(&key, None)
                 .await?
-                .is_some_and(|entry| entry.status() == FederationOperationStatus::Applied)
+                .is_some()
         {
             return Ok(false);
         }
