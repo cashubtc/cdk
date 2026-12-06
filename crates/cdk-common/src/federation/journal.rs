@@ -978,9 +978,9 @@ impl InMemoryFederationJournal {
                 });
             }
 
-            for conflict_key in &conflict_keys {
-                let holder = journal.guarding_conflict_key_holder(conflict_key, entry_session);
-                if application_reserves_conflict_keys(&entry.application) {
+            if application_reserves_conflict_keys(&entry.application) {
+                for conflict_key in &conflict_keys {
+                    let holder = journal.guarding_conflict_key_holder(conflict_key, entry_session);
                     if let Some(existing_operation_id) = holder {
                         let finalized_mint_conflict = entry.consensus_evidence.is_some()
                             && matches!(&entry.envelope.operation, FederationOperation::Mint(_));
@@ -992,9 +992,20 @@ impl InMemoryFederationJournal {
                             });
                         }
                     }
-                } else if journal.base_next_index == 0 && holder.is_none() {
+                }
+            } else if journal.base_next_index == 0 {
+                let has_held_conflict_key = conflict_keys.iter().any(|conflict_key| {
+                    journal
+                        .guarding_conflict_key_holder(conflict_key, entry_session)
+                        .is_some()
+                });
+                if !has_held_conflict_key {
+                    let conflict_key = match conflict_keys.first() {
+                        Some(conflict_key) => serde_json::to_string(conflict_key)?,
+                        None => "none".to_string(),
+                    };
                     return Err(FederationError::ConflictingOperation {
-                        conflict_key: serde_json::to_string(conflict_key)?,
+                        conflict_key,
                         existing_operation_id: "none".to_string(),
                         attempted_operation_id: entry.operation_id.to_string(),
                     });
@@ -2107,5 +2118,100 @@ mod tests {
             .expect("append second observer");
 
         assert_eq!(journal.entries().len(), 2);
+    }
+
+    #[test]
+    fn from_base_and_entries_accepts_multi_key_consensus_rejected_at_base_zero_and_rejects_unheld()
+    {
+        use super::super::{
+            FederationApplicationConflictKey, FederationApplicationOperation,
+            FederationFrostApplicationId, FederationOperation,
+        };
+
+        let app_id = FederationFrostApplicationId::from_bytes([7; 32]).expect("app id");
+        let make_app_env = |payload: &str, keys: &[&str]| {
+            FederationOperationEnvelope::new(
+                federation_id(),
+                FederationOperation::Application(
+                    FederationApplicationOperation::new(
+                        app_id,
+                        "multi_key_op",
+                        &payload,
+                        keys.iter()
+                            .map(|key| {
+                                FederationApplicationConflictKey::new("test", *key)
+                                    .expect("conflict key")
+                            })
+                            .collect(),
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                    .expect("application operation"),
+                ),
+            )
+        };
+        let evidence = |item_index: u64| {
+            FederationJournalConsensusEvidence::new(
+                0,
+                item_index,
+                0,
+                super::super::MemberId::new(1).expect("member id"),
+                0,
+            )
+        };
+
+        // First op reserves ["shared-key", "unique-1"]; second op shares only "shared-key"
+        // and has unheld "unique-2", so live finalization marks it ConsensusRejected.
+        let op1 = make_app_env("op-1", &["shared-key", "unique-1"]);
+        let op2 = make_app_env("op-2", &["shared-key", "unique-2"]);
+        let mut live = InMemoryFederationJournal::new();
+        live.append_finalized_inner(op1, evidence(0))
+            .expect("finalize op1");
+        live.append_finalized_inner(op2, evidence(1))
+            .expect("finalize op2");
+        assert_eq!(live.entries().len(), 2);
+        assert_eq!(
+            live.entries()[0].status(),
+            FederationOperationStatus::Accepted
+        );
+        assert_eq!(
+            live.entries()[1].application,
+            FederationApplicationState::ConsensusRejected {}
+        );
+
+        // Reloading from base_next_index == 0 MUST succeed!
+        let reloaded = InMemoryFederationJournal::from_base_and_entries(
+            0,
+            FederationJournalDigest::genesis(),
+            live.entries().to_vec(),
+        )
+        .expect("reloading valid multi-key ConsensusRejected from base 0 must succeed");
+        assert_eq!(reloaded.entries().len(), live.entries().len());
+        assert_eq!(reloaded.latest_order_digest(), live.latest_order_digest());
+
+        // A fabricated ConsensusRejected entry with ZERO held conflict keys must still be rejected.
+        let unconflicted = make_app_env("op-3", &["unheld-1", "unheld-2"]);
+        let mut bad_entries = live.entries().to_vec();
+        let unconflicted_id = unconflicted.operation_id().expect("unconflicted op id");
+        let prev_digest = bad_entries.last().expect("prev entry").order_digest;
+        bad_entries.push(FederationJournalEntry {
+            index: 2,
+            operation_id: unconflicted_id,
+            conflict_keys: unconflicted.operation.conflict_keys(),
+            envelope: unconflicted,
+            previous_order_digest: prev_digest,
+            order_digest: prev_digest.append(2, unconflicted_id),
+            consensus_evidence: Some(evidence(2)),
+            application: FederationApplicationState::ConsensusRejected {},
+        });
+        assert!(matches!(
+            InMemoryFederationJournal::from_base_and_entries(
+                0,
+                FederationJournalDigest::genesis(),
+                bad_entries,
+            ),
+            Err(FederationError::ConflictingOperation { .. })
+        ));
     }
 }

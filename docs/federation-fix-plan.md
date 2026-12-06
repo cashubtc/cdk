@@ -67,8 +67,8 @@ cargo test -p cdk-sqlite --features federation-bark
 | **P2-03** | Part 2 | Critical | Deterministic consensus fork & quote bricking after 16 sessions (`MAX(operation_index)` shadowing) | [x] | [x] | [x] | `820cd539a` |
 | **P2-04** | Part 2 | Critical | State transfer consensus fork on internal melt-to-mint settlements (`e4ef165c9` interaction) | [x] | [x] | [x] | `9f66887bd` |
 | **P2-05** | Part 2 | Critical | State transfer permanently bricked by Bark `EvidenceCertificate` rows | [x] | [x] | [x] | `9a7d4482a` |
-| **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [x] | [x] | [x] | committed below |
-| **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [ ] | [ ] | [ ] | — |
+| **P2-06** | Part 2 | Critical | State transfer permanently bricked by multi-deposit spent on-chain UTXO (`28b1c4a20` interaction) | [x] | [x] | [x] | `34fa679c8` |
+| **P2-07** | Part 2 | Critical | `InMemoryFederationJournal::from_base_and_entries` rejects valid multi-key `ConsensusRejected` at base 0 | [x] | [x] | [x] | committed below |
 | **P2-08** | Part 2 | Critical | Repeated `operation_id` across 16-session window skips unapplied entry & stalls `application_next_index` | [ ] | [ ] | [ ] | — |
 | **P2-09** | Part 2 | Critical | Permanent on-chain melt/settlement deadlock when `minimum_confirmations > 1` (and 1-block reorg) | [ ] | [ ] | [ ] | — |
 | **P2-10** | Part 2 | Critical | Bark `apply_failed_send_revocation` permanently fails after any signing retry, halting Bark & locking proofs | [ ] | [ ] | [ ] | — |
@@ -364,7 +364,7 @@ cargo test -p cdk-sqlite --features federation-bark
 ---
 
 ### P2-07 (Review #13): `InMemoryFederationJournal::from_base_and_entries` Rejects Valid Multi-Key `ConsensusRejected` Entries at `base_next_index == 0`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/journal.rs:981-1002` vs `1194-1204`
 - **Root Cause:** Live finalization marks a multi-key operation (`TransactionProposal`, Bark `Application`) `ConsensusRejected` if **any** conflict key is held, whereas `from_base_and_entries` at `base_next_index == 0` fails if **any** conflict key lacks a holder (`existing_operation_id: "none"`).
