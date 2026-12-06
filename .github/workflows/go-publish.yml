@@ -160,10 +160,10 @@ jobs:
 
           # macOS
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_go.dylib
           - target: x86_64-apple-darwin
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_go.dylib
 
           # Windows

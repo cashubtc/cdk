@@ -185,10 +185,10 @@ jobs:
 
           # macOS
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_dart.dylib
           - target: x86_64-apple-darwin
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_dart.dylib
 
           # Windows
@@ -211,13 +211,13 @@ jobs:
           # including iOS, so the device and both simulator slices ship a
           # dylib rather than a static archive.
           - target: aarch64-apple-ios
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_dart.dylib
           - target: aarch64-apple-ios-sim
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_dart.dylib
           - target: x86_64-apple-ios
-            runner: macos-15
+            runner: macos-latest
             artifact: libcdk_ffi_dart.dylib
 
     steps:
