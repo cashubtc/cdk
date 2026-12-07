@@ -4780,3 +4780,143 @@ async fn apply_federation_melt_crash_between_setup_and_internal_settlement_does_
         vec![None, None]
     );
 }
+
+#[tokio::test]
+async fn bolt11_and_bolt12_melt_quote_operations_reject_underquoted_response_amount() {
+    use cdk_common::mint::{MeltPaymentRequest, MeltQuote};
+    use cdk_common::nuts::{
+        MeltQuoteBolt11Response, MeltQuoteBolt12Request, MeltQuoteBolt12Response,
+    };
+    use cdk_common::payment::OutgoingPaymentOptions;
+
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Bolt11: 10,000-sat invoice forged with response.amount = 1 sat.
+    let request = pending_melt_quote_request(10_000_000);
+    let quote_id = QuoteId::new();
+    let MeltQuoteRequest::Bolt11(ref bolt11_req) = request else {
+        panic!("expected bolt11 request");
+    };
+    let forged_response = MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+        quote: quote_id.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(bolt11_req.request.to_string()),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::BOLT11,
+    });
+    let forged_envelope = runtime_config.melt_quote_operation(
+        quote_id.clone(),
+        request.clone(),
+        forged_response,
+        FederationMeltQuoteMetadata::default(),
+    );
+    let forged_entry = appended_entry(&mut journal, forged_envelope);
+    persist_journal_entry(&localstore, &forged_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&forged_entry))
+        .await
+        .expect_err("forged 1-sat Bolt11 melt quote for 10,000-sat invoice must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::IncorrectQuoteAmount | Error::InvalidPaymentRequest
+        ),
+        "unexpected error for underquoted Bolt11 melt quote: {err}"
+    );
+    assert!(localstore
+        .get_melt_quote(&quote_id)
+        .await
+        .expect("lookup forged bolt11 quote")
+        .is_none());
+
+    // 2. Defense-in-depth: OutgoingPaymentOptions::from_melt_quote_with_fee must also reject
+    // an underquoted Bolt11 quote before dispatching payment.
+    let bad_quote = MeltQuote::from_db(
+        QuoteId::new(),
+        CurrencyUnit::Sat,
+        MeltPaymentRequest::Bolt11 {
+            bolt11: bolt11_req.request.clone(),
+        },
+        1,
+        1,
+        MeltQuoteState::Pending,
+        4_000_000_000,
+        None,
+        None,
+        None,
+        0,
+        None,
+        PaymentMethod::BOLT11,
+        None,
+        None,
+        Vec::new(),
+        None,
+    )
+    .expect("construct underquoted bolt11 MeltQuote");
+    assert!(
+        OutgoingPaymentOptions::from_melt_quote_with_fee(bad_quote).is_err(),
+        "OutgoingPaymentOptions must refuse to dispatch underquoted Bolt11 melt"
+    );
+
+    // 3. Bolt12: 50,000-sat offer forged with response.amount = 1 sat.
+    let offer_str = {
+        use cdk_common::bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+        use lightning::offers::offer::OfferBuilder;
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[7_u8; 32]).expect("secret key");
+        let kp = Keypair::from_secret_key(&secp, &sk);
+        OfferBuilder::new(kp.public_key())
+            .amount_msats(50_000_000)
+            .build()
+            .expect("bolt12 offer")
+            .to_string()
+    };
+    let bolt12_quote_id = QuoteId::new();
+    let bolt12_request = MeltQuoteRequest::Bolt12(MeltQuoteBolt12Request {
+        request: offer_str.clone(),
+        unit: CurrencyUnit::Sat,
+        options: None,
+    });
+    let forged_bolt12_response = MeltQuoteCreateResponse::Bolt12(MeltQuoteBolt12Response {
+        quote: bolt12_quote_id.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(offer_str),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::BOLT12,
+    });
+    let forged_bolt12_entry = appended_entry(
+        &mut journal,
+        runtime_config.melt_quote_operation(
+            bolt12_quote_id.clone(),
+            bolt12_request,
+            forged_bolt12_response,
+            FederationMeltQuoteMetadata::default(),
+        ),
+    );
+    persist_journal_entry(&localstore, &forged_bolt12_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&forged_bolt12_entry))
+        .await
+        .expect_err("forged 1-sat Bolt12 melt quote for 50,000-sat offer must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::IncorrectQuoteAmount | Error::InvalidPaymentRequest
+        ),
+        "unexpected error for underquoted Bolt12 melt quote: {err}"
+    );
+}

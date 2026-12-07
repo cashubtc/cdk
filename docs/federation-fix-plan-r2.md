@@ -52,7 +52,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 
 | ID | Part | Severity | Type | Summary | Reproduced | Fixed | Verified | Commit |
 |---|---|---|---|---|---|---|---|---|
-| **R2-1-01** | Part 1 | Critical | Pre-existing | Unvalidated Bolt11/Bolt12 `MeltQuote` amount enables 1-of-N Lightning treasury drain | [ ] | [ ] | [ ] | — |
+| **R2-1-01** | Part 1 | Critical | Pre-existing | Unvalidated Bolt11/Bolt12 `MeltQuote` amount enables 1-of-N Lightning treasury drain | [x] | [x] | [x] | committed below |
 | **R2-1-02** | Part 1 | Critical | Pre-existing | Wallet `create_mint_quote` / `create_melt_quote` returns unverified single-member response & lacks visibility fallback | [ ] | [ ] | [ ] | — |
 | **R2-1-03** | Part 1 | Critical | Incomplete P1-01 | Arbitrary-message BIP-340 Schnorr signing oracle in Bark `validate_emergency_exit` | [ ] | [ ] | [ ] | — |
 | **R2-1-04** | Part 1 | Critical | Pre-existing | Bark `PaymentSucceeded` evidence certificate signatures & threshold unverified during consensus apply | [ ] | [ ] | [ ] | — |
@@ -94,7 +94,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-1-01 (Review #1): Unvalidated Bolt11/Bolt12 `MeltQuote` Amount Enables 1-of-N Lightning Treasury Drain
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/operation.rs:648-696` (`FederationMeltQuoteOperation::into_melt_quote`)
   - `crates/cdk/src/mint/melt/mod.rs:73-123` (`ensure_melt_quote_matches_request`)

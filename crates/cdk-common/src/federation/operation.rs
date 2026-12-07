@@ -672,19 +672,28 @@ impl FederationMeltQuoteOperation {
 
         let (payment_request, fee_reserve, options, fee_options) =
             match (&self.request, &self.response) {
-                (MeltQuoteRequest::Bolt11(request), MeltQuoteCreateResponse::Bolt11(_)) => (
-                    MeltPaymentRequest::Bolt11 {
-                        bolt11: request.request.clone(),
-                    },
-                    response.fee_reserve(),
-                    request.options,
-                    Vec::new(),
-                ),
+                (MeltQuoteRequest::Bolt11(request), MeltQuoteCreateResponse::Bolt11(_)) => {
+                    validate_bolt11_melt_quote_amount(request, response.amount(), &unit)?;
+                    (
+                        MeltPaymentRequest::Bolt11 {
+                            bolt11: request.request.clone(),
+                        },
+                        response.fee_reserve(),
+                        request.options,
+                        Vec::new(),
+                    )
+                }
                 (MeltQuoteRequest::Bolt12(request), MeltQuoteCreateResponse::Bolt12(_)) => {
-                    let offer = request
+                    let offer: lightning::offers::offer::Offer = request
                         .request
                         .parse()
                         .map_err(|_| crate::Error::Bolt12parse)?;
+                    validate_bolt12_melt_quote_amount(
+                        &offer,
+                        request.options,
+                        response.amount(),
+                        &unit,
+                    )?;
                     (
                         MeltPaymentRequest::Bolt12 {
                             offer: Box::new(offer),
@@ -765,6 +774,103 @@ impl FederationMeltQuoteOperation {
             None,
         )
     }
+}
+
+fn validate_bolt11_melt_quote_amount(
+    request: &crate::MeltQuoteBolt11Request,
+    response_amount: Amount,
+    unit: &crate::CurrencyUnit,
+) -> std::result::Result<(), crate::Error> {
+    let expected_msat = request
+        .amount_msat()
+        .map_err(|_| crate::Error::InvalidPaymentRequest)?;
+    if expected_msat == Amount::ZERO || response_amount == Amount::ZERO {
+        return Err(crate::Error::IncorrectQuoteAmount);
+    }
+    if matches!(request.options, Some(crate::MeltOptions::Mpp { .. })) {
+        if let Some(invoice_msat) = request.request.amount_milli_satoshis() {
+            if u64::from(expected_msat) > invoice_msat {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+        }
+    }
+    if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+        let expected = Amount::new(u64::from(expected_msat), crate::CurrencyUnit::Msat)
+            .convert_to_ceil(unit)?;
+        if response_amount != Amount::from(expected.value()) {
+            return Err(crate::Error::IncorrectQuoteAmount);
+        }
+    }
+    Ok(())
+}
+
+fn validate_bolt12_melt_quote_amount(
+    offer: &lightning::offers::offer::Offer,
+    options: Option<crate::MeltOptions>,
+    response_amount: Amount,
+    unit: &crate::CurrencyUnit,
+) -> std::result::Result<(), crate::Error> {
+    if response_amount == Amount::ZERO {
+        return Err(crate::Error::IncorrectQuoteAmount);
+    }
+    if matches!(options, Some(crate::MeltOptions::Mpp { .. })) {
+        return Err(crate::Error::UnsupportedUnit);
+    }
+    match (options, offer.amount()) {
+        (Some(crate::MeltOptions::Amountless { amountless }), offer_amount) => {
+            if amountless.amount_msat == Amount::ZERO {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if let Some(lightning::offers::offer::Amount::Bitcoin { amount_msats }) = offer_amount {
+                if u64::from(amountless.amount_msat) < amount_msats {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+            if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+                let expected =
+                    Amount::new(u64::from(amountless.amount_msat), crate::CurrencyUnit::Msat)
+                        .convert_to_ceil(unit)?;
+                if response_amount != Amount::from(expected.value()) {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+        }
+        (None, Some(lightning::offers::offer::Amount::Bitcoin { amount_msats })) => {
+            if amount_msats == 0 {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+                let expected =
+                    Amount::new(amount_msats, crate::CurrencyUnit::Msat).convert_to_ceil(unit)?;
+                if response_amount != Amount::from(expected.value()) {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+        }
+        (
+            None,
+            Some(lightning::offers::offer::Amount::Currency {
+                iso4217_code,
+                amount,
+            }),
+        ) => {
+            if amount == 0 {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if std::str::from_utf8(iso4217_code.as_bytes())
+                .ok()
+                .and_then(|code| code.parse::<crate::CurrencyUnit>().ok())
+                .as_ref()
+                == Some(unit)
+                && response_amount != Amount::from(amount)
+            {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+        }
+        (None, None) => return Err(crate::Error::AmountUndefined),
+        (Some(crate::MeltOptions::Mpp { .. }), _) => return Err(crate::Error::UnsupportedUnit),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2409,7 +2515,10 @@ mod tests {
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[0xcd; 32]).expect("secret key");
         let pubkey = Secp256k1PublicKey::from_secret_key(&secp, &secret_key);
-        let offer = OfferBuilder::new(pubkey).build().expect("offer");
+        let offer = OfferBuilder::new(pubkey)
+            .amount_msats(2_000)
+            .build()
+            .expect("offer");
         let bolt12_request = MeltQuoteRequest::Bolt12(MeltQuoteBolt12Request {
             request: offer.to_string(),
             unit: CurrencyUnit::Sat,
