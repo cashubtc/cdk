@@ -861,9 +861,11 @@ impl FederationChainObservationState {
                     "recovery deposit must satisfy the confirmation policy",
                 ));
             }
-        } else if utxo.state == FederationWalletUtxoState::Reorged
-            && !utxo.liability_issued
+        } else if !utxo.liability_issued
             && next_epoch == Some(utxo.observation_epoch)
+            && (utxo.state == FederationWalletUtxoState::Reorged
+                || (utxo.state == FederationWalletUtxoState::Quarantined
+                    && utxo.observation_epoch > 0))
             && !observation.confirmation.is_some_and(|confirmation| {
                 confirmation.confirmation_depth >= utxo.minimum_confirmations
             })
@@ -969,9 +971,10 @@ impl FederationChainObservationState {
         // Post-liability quarantines remain sticky.
         let repair_quarantine = utxo.state == FederationWalletUtxoState::Quarantined
             && !utxo.liability_issued
-            && usize::from(utxo.required_observers)
-                <= usize::from(utxo.matching_confirmed_observers())
-            && utxo.conflicting_observers.len() < usize::from(utxo.required_observers);
+            && (utxo.conflicting_observers.is_empty()
+                || (usize::from(utxo.required_observers)
+                    <= usize::from(utxo.matching_confirmed_observers())
+                    && utxo.conflicting_observers.len() < usize::from(utxo.required_observers)));
         if !(matches!(
             utxo.state,
             FederationWalletUtxoState::Quarantined
@@ -1343,6 +1346,8 @@ fn utxo_confirmed_operation_index(utxo: &FederationWalletUtxo) -> Option<u64> {
                 &evidence.observation,
                 FederationChainObservation::Deposit(observation)
                     if observation.observation_epoch == utxo.observation_epoch
+                        && observation.txout == utxo.txout
+                        && observation.allocation == utxo.allocation
                         && observation.confirmation.is_some_and(|confirmation| {
                             confirmation.confirmation_depth >= utxo.minimum_confirmations
                                 && utxo.block
@@ -1386,6 +1391,8 @@ fn utxo_is_spendable_at_or_before(utxo: &FederationWalletUtxo, max_operation_ind
                     &evidence.observation,
                     FederationChainObservation::Deposit(observation)
                         if observation.observation_epoch == utxo.observation_epoch
+                            && observation.txout == utxo.txout
+                            && observation.allocation == utxo.allocation
                             && observation.confirmation.is_some_and(|confirmation| {
                                 confirmation.confirmation_depth >= utxo.minimum_confirmations
                                     && utxo.block
@@ -3748,5 +3755,135 @@ mod tests {
                 "{label}: spent deposit must still count at or after its confirmation index 22"
             );
         }
+    }
+
+    #[test]
+    fn pre_liability_quorum_adoption_below_min_confirmations_clears_quarantine_cleanly() {
+        let mut state = FederationChainObservationState::new();
+        let (alloc, _) = allocation();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let block_a = block(1, 100, 1);
+        let block_b_1 = block(2, 100, 1);
+        let block_b_2 = block(2, 100, 2);
+
+        // M1 observes BlockA at depth 1, M2 observes BlockB at depth 1 -> Quarantined.
+        let m1_a = observation(1, Some(block_a), FederationChainSourceScope::Independent);
+        state
+            .apply_deposit(
+                &m1_a,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([1; 32]),
+                1,
+            )
+            .expect("m1 initial");
+        let m2_b = observation(2, Some(block_b_1), FederationChainSourceScope::Independent);
+        let outcome = state
+            .apply_deposit(
+                &m2_b,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([2; 32]),
+                2,
+            )
+            .expect("m2 conflict quarantines");
+        assert_eq!(outcome, FederationChainObservationOutcome::Quarantined);
+
+        // M1 updates to BlockB at depth 2 (< minimum_confirmations 6).
+        // Quorum-backed field set adopts BlockB and clears conflicting_observers;
+        // state must exit Quarantined cleanly rather than failing validation.
+        let m1_b = observation(1, Some(block_b_2), FederationChainSourceScope::Independent);
+        let outcome = state
+            .apply_deposit(
+                &m1_b,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([3; 32]),
+                3,
+            )
+            .expect("quorum adoption below min_confirmations must not fail validation");
+        assert_eq!(
+            outcome,
+            FederationChainObservationOutcome::Updated(FederationWalletUtxoState::Confirmed)
+        );
+        let utxo = state.utxo(m1_a.outpoint).expect("utxo");
+        assert_eq!(utxo.state, FederationWalletUtxoState::Confirmed);
+        assert_eq!(
+            utxo.block,
+            Some((block_b_2.block_hash, block_b_2.block_height))
+        );
+        assert!(utxo.conflicting_observers.is_empty());
+    }
+
+    #[test]
+    fn confirmation_index_helpers_ignore_mismatched_txout_and_allocation_votes() {
+        let mut state = FederationChainObservationState::new();
+        let (alloc, _) = allocation();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let confirmed = block(1, 100, 6);
+
+        // Byzantine M1 reports fake value 99_999 sat at op index 10.
+        let mut m1_fake = observation(1, Some(confirmed), FederationChainSourceScope::Independent);
+        m1_fake.txout.value = Amount::from_sat(99_999);
+        state
+            .apply_deposit(
+                &m1_fake,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([10; 32]),
+                10,
+            )
+            .expect("m1 fake");
+
+        // Honest M2 and M3 report real value 50_000 sat at op indices 15 and 16.
+        let m2_real = observation(2, Some(confirmed), FederationChainSourceScope::Independent);
+        state
+            .apply_deposit(
+                &m2_real,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([15; 32]),
+                15,
+            )
+            .expect("m2 real");
+        let m3_real = observation(3, Some(confirmed), FederationChainSourceScope::Independent);
+        state
+            .apply_deposit(
+                &m3_real,
+                &alloc,
+                script.as_script(),
+                2,
+                6,
+                FederationOperationId::from_bytes([16; 32]),
+                16,
+            )
+            .expect("m3 real");
+
+        let utxo = state.utxo(m2_real.outpoint).expect("utxo");
+        assert_eq!(utxo.state, FederationWalletUtxoState::Spendable);
+        assert_eq!(utxo.txout.value, Amount::from_sat(50_000));
+        assert_eq!(
+            utxo_confirmed_operation_index(utxo),
+            Some(16),
+            "Byzantine mismatched-txout vote at op 10 must not count toward confirmation index"
+        );
+        assert!(
+            !utxo_is_spendable_at_or_before(utxo, 15),
+            "UTXO must not be spendable at op 15 when only 1 honest vote existed"
+        );
+        assert!(
+            utxo_is_spendable_at_or_before(utxo, 16),
+            "UTXO must be spendable at op 16 once 2 honest votes exist"
+        );
     }
 }

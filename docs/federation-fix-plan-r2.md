@@ -68,8 +68,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [x] | [x] | [x] | `fcb79d146` |
 | **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [x] | [x] | [x] | `cf9b1c72b` |
 | **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [x] | [x] | [x] | `8d516148b` |
-| **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [x] | [x] | [x] | committed below |
-| **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [ ] | [ ] | [ ] | — |
+| **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [x] | [x] | [x] | `70fe4a806` |
+| **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [x] | [x] | [x] | committed below |
 | **R2-3-03** | Part 3 | Critical | Pre-existing | Live payment observer ignores all subsequent deposits/payments on reusable On-chain & BOLT12 mint quotes once `Paid \| Issued` | [ ] | [ ] | [ ] | — |
 | **R2-3-04** | Part 3 | High | Pre-existing | Melt rollback (`Pending -> Unpaid \| Failed`) does not retire `Failed`/`Unpaid` observations (+ non-actor `Failed` suppression) | [ ] | [ ] | [ ] | — |
 | **R2-3-05** | Part 3 | High | Pre-existing | Internal melt settlement permits partial/MPP Bolt11 melts, bricking Bolt11 mint quotes for 1 sat | [ ] | [ ] | [ ] | — |
@@ -415,7 +415,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-3-02 (Review #24): `chain_observation.rs` Pre-Liability Adoption Clears `conflicting_observers` While Keeping `Quarantined`, and Confirmation-Index Helpers Omit `txout`/`allocation` Check (Incomplete P1-02)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/chain_observation.rs:454-485, 864-874, 920-996, 1281-1286` (`quorum_backed_field_set`, `apply_deposit`, `validate_wallet_utxo`)
   - `crates/cdk-common/src/federation/chain_observation.rs:1318-1398` (`utxo_confirmed_operation_index`, `utxo_is_spendable_at_or_before`)
