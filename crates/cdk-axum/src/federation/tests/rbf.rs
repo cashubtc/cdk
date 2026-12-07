@@ -549,7 +549,24 @@ impl RbfFederation {
     }
 
     async fn sign(&self, proposal: &FederationTransactionProposal) -> FederationSignedTransaction {
-        let state = &self.states[0];
+        let base_runtime = self.states[0].mint.federation_config().expect("runtime");
+        let base_config = base_runtime.public_config();
+        let attempt = federation_wallet_signing_attempt_at(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_millis(),
+        );
+        let plan = FederationWalletLivenessSchedule::new(
+            proposal.proposal_id().expect("proposal id").to_bytes(),
+            base_config.members.keys().copied(),
+            2,
+        )
+        .expect("schedule")
+        .signing_plan(attempt)
+        .expect("signing plan");
+        let coord_idx = usize::from(plan.coordinator.get()) - 1;
+        let state = &self.states[coord_idx];
         let runtime = state.mint.federation_config().expect("runtime");
         let config = runtime.public_config();
         let application = config
@@ -568,20 +585,6 @@ impl RbfFederation {
             runtime.private_config().clone(),
         )
         .expect("client");
-        let attempt = federation_wallet_signing_attempt_at(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_millis(),
-        );
-        let plan = FederationWalletLivenessSchedule::new(
-            proposal.proposal_id().expect("proposal id").to_bytes(),
-            config.members.keys().copied(),
-            2,
-        )
-        .expect("schedule")
-        .signing_plan(attempt)
-        .expect("signing plan");
         let signed = FederationFrostSigningCoordinator::new(&client, public)
             .with_local_signer(
                 runtime.member_id(),
@@ -590,7 +593,7 @@ impl RbfFederation {
             )
             .sign_accepted_transaction(
                 state,
-                &self.wallets[0],
+                &self.wallets[coord_idx],
                 proposal.proposal_id().expect("proposal id"),
                 attempt,
                 plan.signer_set
@@ -603,7 +606,7 @@ impl RbfFederation {
             )
             .await
             .expect("threshold sign and finalize through BDK");
-        self.replicate(0).await;
+        self.replicate(coord_idx).await;
         signed
     }
 

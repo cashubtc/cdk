@@ -2499,10 +2499,11 @@ impl FederationFrostSigningRuntime {
         mint: &Mint,
         context: &SigningSessionContext,
         authorization: &AuthorizationRequest,
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
         self.authorizer
-            .validate_onchain(mint, context, authorization, allow_signed)
+            .validate_onchain(mint, context, authorization, caller, allow_signed)
             .await
     }
 
@@ -2510,10 +2511,11 @@ impl FederationFrostSigningRuntime {
         &self,
         mint: &Mint,
         items: &[(u32, &SigningSessionContext, &AuthorizationRequest)],
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<Vec<ValidatedCdkAuthorization>, cdk::Error> {
         self.authorizer
-            .validate_onchain_batch(mint, items, allow_signed)
+            .validate_onchain_batch(mint, items, caller, allow_signed)
             .await
     }
 
@@ -2552,7 +2554,7 @@ impl FederationFrostSigningRuntime {
                     let mut validated = Vec::with_capacity(items.len());
                     for (_, context, authorization) in items {
                         validated.push(
-                            self.validate_bark_recovery(mint, context, authorization)
+                            self.validate_bark_recovery(mint, context, authorization, caller)
                                 .await?,
                         );
                     }
@@ -2568,13 +2570,16 @@ impl FederationFrostSigningRuntime {
                     }
                     Ok(validated)
                 }
-                _ => self.validate_onchain_batch(mint, items, allow_signed).await,
+                _ => {
+                    self.validate_onchain_batch(mint, items, caller, allow_signed)
+                        .await
+                }
             }
         }
         #[cfg(not(feature = "federation-bark"))]
         {
-            let _ = caller;
-            self.validate_onchain_batch(mint, items, allow_signed).await
+            self.validate_onchain_batch(mint, items, caller, allow_signed)
+                .await
         }
     }
 
@@ -2603,7 +2608,7 @@ impl FederationFrostSigningRuntime {
                     if authorization.application_id().to_bytes()
                         == application.application_id().to_bytes() =>
                 {
-                    self.validate_bark_recovery(mint, context, authorization)
+                    self.validate_bark_recovery(mint, context, authorization, caller)
                         .await
                 }
                 (Some(application), _)
@@ -2614,15 +2619,14 @@ impl FederationFrostSigningRuntime {
                         .await
                 }
                 _ => {
-                    self.validate_onchain(mint, context, authorization, allow_signed)
+                    self.validate_onchain(mint, context, authorization, caller, allow_signed)
                         .await
                 }
             }
         }
         #[cfg(not(feature = "federation-bark"))]
         {
-            let _ = caller;
-            self.validate_onchain(mint, context, authorization, allow_signed)
+            self.validate_onchain(mint, context, authorization, caller, allow_signed)
                 .await
         }
     }
@@ -2633,6 +2637,7 @@ impl FederationFrostSigningRuntime {
         mint: &Mint,
         context: &SigningSessionContext,
         authorization: &AuthorizationRequest,
+        caller: Option<cdk::federation::MemberId>,
     ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
         let typed = FederationBarkRecoveryFrostAuthorization::from_bytes(authorization.payload())?;
         let entry = mint
@@ -2651,6 +2656,11 @@ impl FederationFrostSigningRuntime {
         let selected = &accepted.input;
         let package = &accepted.package;
         let action = &accepted.action;
+        if caller != Some(action.actor) {
+            return Err(
+                frost_invalid("Bark recovery caller is not the accepted action actor").into(),
+            );
+        }
         let transition = &accepted.registered;
         let authorization_head = &accepted.authorization_head;
 
@@ -3181,18 +3191,20 @@ trait SigningAuthorizer: Send + Sync {
         mint: &Mint,
         context: &SigningSessionContext,
         authorization: &AuthorizationRequest,
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
-        validate_onchain_authorization(mint, context, authorization, allow_signed).await
+        validate_onchain_authorization(mint, context, authorization, caller, allow_signed).await
     }
 
     async fn validate_onchain_batch(
         &self,
         mint: &Mint,
         items: &[(u32, &SigningSessionContext, &AuthorizationRequest)],
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<Vec<ValidatedCdkAuthorization>, cdk::Error> {
-        validate_onchain_batch_authorization(mint, items, allow_signed).await
+        validate_onchain_batch_authorization(mint, items, caller, allow_signed).await
     }
 
     #[cfg(feature = "federation-bark")]
@@ -3219,15 +3231,16 @@ async fn validate_onchain_authorization(
     mint: &Mint,
     context: &SigningSessionContext,
     authorization: &AuthorizationRequest,
+    caller: Option<cdk::federation::MemberId>,
     allow_signed: bool,
 ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
     #[cfg(feature = "federation-bdk")]
     {
-        validate_cdk_authorization(mint, context, authorization, allow_signed).await
+        validate_cdk_authorization(mint, context, authorization, caller, allow_signed).await
     }
     #[cfg(not(feature = "federation-bdk"))]
     {
-        let _ = (mint, context, authorization, allow_signed);
+        let _ = (mint, context, authorization, caller, allow_signed);
         Err(frost_invalid("CDK on-chain FROST application is disabled").into())
     }
 }
@@ -3238,15 +3251,16 @@ async fn validate_onchain_authorization(
 async fn validate_onchain_batch_authorization(
     mint: &Mint,
     items: &[(u32, &SigningSessionContext, &AuthorizationRequest)],
+    caller: Option<cdk::federation::MemberId>,
     allow_signed: bool,
 ) -> Result<Vec<ValidatedCdkAuthorization>, cdk::Error> {
     #[cfg(feature = "federation-bdk")]
     {
-        validate_cdk_batch_authorization(mint, items, allow_signed).await
+        validate_cdk_batch_authorization(mint, items, caller, allow_signed).await
     }
     #[cfg(not(feature = "federation-bdk"))]
     {
-        let _ = (mint, items, allow_signed);
+        let _ = (mint, items, caller, allow_signed);
         Err(frost_invalid("CDK on-chain FROST application is disabled").into())
     }
 }
@@ -3292,12 +3306,14 @@ impl SigningAuthorizer for FixedSigningAuthorizations {
         mint: &Mint,
         context: &SigningSessionContext,
         authorization: &AuthorizationRequest,
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
         match self.fixed(context, authorization)? {
             Some(validated) => Ok(validated),
             None => {
-                validate_onchain_authorization(mint, context, authorization, allow_signed).await
+                validate_onchain_authorization(mint, context, authorization, caller, allow_signed)
+                    .await
             }
         }
     }
@@ -3306,6 +3322,7 @@ impl SigningAuthorizer for FixedSigningAuthorizations {
         &self,
         mint: &Mint,
         items: &[(u32, &SigningSessionContext, &AuthorizationRequest)],
+        caller: Option<cdk::federation::MemberId>,
         allow_signed: bool,
     ) -> Result<Vec<ValidatedCdkAuthorization>, cdk::Error> {
         let mut fixed_results = Vec::with_capacity(items.len());
@@ -3327,15 +3344,21 @@ impl SigningAuthorizer for FixedSigningAuthorizations {
             return Ok(fixed_results.into_iter().flatten().collect());
         }
         if !any_fixed {
-            return validate_onchain_batch_authorization(mint, items, allow_signed).await;
+            return validate_onchain_batch_authorization(mint, items, caller, allow_signed).await;
         }
         let mut validated = Vec::with_capacity(items.len());
         for ((_, context, authorization), maybe_fixed) in items.iter().zip(fixed_results) {
             match maybe_fixed {
                 Some(fixed) => validated.push(fixed),
                 None => validated.push(
-                    validate_onchain_authorization(mint, context, authorization, allow_signed)
-                        .await?,
+                    validate_onchain_authorization(
+                        mint,
+                        context,
+                        authorization,
+                        caller,
+                        allow_signed,
+                    )
+                    .await?,
                 ),
             }
         }
@@ -3366,6 +3389,7 @@ async fn validate_cdk_authorization(
     mint: &Mint,
     context: &SigningSessionContext,
     request: &AuthorizationRequest,
+    caller: Option<cdk::federation::MemberId>,
     allow_signed: bool,
 ) -> Result<ValidatedCdkAuthorization, cdk::Error> {
     let typed = FederationCdkOnchainFrostAuthorization::from_bytes(request.payload())?;
@@ -3426,6 +3450,7 @@ async fn validate_cdk_authorization(
         application.threshold,
     )?
     .signing_plan(context.attempt())?;
+    validate_onchain_signing_caller(runtime.public_config(), &plan, caller, allow_signed)?;
     let expected_signers = plan
         .signer_set
         .iter()
@@ -3563,6 +3588,7 @@ fn batch_root_epoch(mut epochs: impl Iterator<Item = u64>) -> Result<u64, cdk::E
 async fn validate_cdk_batch_authorization(
     mint: &Mint,
     items: &[(u32, &SigningSessionContext, &AuthorizationRequest)],
+    caller: Option<cdk::federation::MemberId>,
     allow_signed: bool,
 ) -> Result<Vec<ValidatedCdkAuthorization>, cdk::Error> {
     validate_batch_item_shape(items)?;
@@ -3639,6 +3665,7 @@ async fn validate_cdk_batch_authorization(
         application.threshold,
     )?
     .signing_plan(attempt)?;
+    validate_onchain_signing_caller(runtime.public_config(), &plan, caller, allow_signed)?;
     let expected_signers = plan
         .signer_set
         .iter()
@@ -3715,6 +3742,29 @@ async fn validate_cdk_batch_authorization(
         ));
     }
     Ok(validated)
+}
+
+#[cfg(feature = "federation-bdk")]
+fn validate_onchain_signing_caller(
+    public_config: &cdk::federation::FederationConfig,
+    plan: &cdk::federation::FederationWalletSigningPlan,
+    caller: Option<cdk::federation::MemberId>,
+    allow_signed: bool,
+) -> Result<(), cdk::Error> {
+    if allow_signed {
+        if !caller.is_some_and(|member| public_config.members.contains_key(&member)) {
+            return Err(frost_invalid(
+                "FROST aggregate result caller is not an active federation member",
+            )
+            .into());
+        }
+    } else if caller != Some(plan.coordinator) {
+        return Err(frost_invalid(
+            "FROST signing caller is not the deterministic coordinator for this attempt",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn nonce_encryption_key(

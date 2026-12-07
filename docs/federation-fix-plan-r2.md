@@ -79,8 +79,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-4-01** | Part 4 | Critical | Regression P1-01 | Bark `SigningAttemptAdvanced` retries permanently fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` | [x] | [x] | [x] | `4799b37dd` |
 | **R2-4-02** | Part 4 | High | Regression P3-08 | Follower `post_bark_receive_secret` allows overwriting consensus-accepted receive secret -> permanent `ProjectionInvalid` halt | [x] | [x] | [x] | `0762e1f30` |
 | **R2-4-03** | Part 4 | High | Pre-existing | Bark `select_recovery_step`, `reconcile_maintenance`, and actor failover (`intent.actor`/`plan.actor` vs `action.actor`) deadlock recovery & payments | [x] | [x] | [x] | `a121d107b` |
-| **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [x] | [x] | [x] | committed below |
-| **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [ ] | [ ] | [ ] | — |
+| **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [x] | [x] | [x] | `fcfda4878` |
+| **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [x] | [x] | [x] | committed below |
 | **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [ ] | [ ] | [ ] | — |
 | **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [ ] | [ ] | [ ] | — |
 | **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [ ] | [ ] | [ ] | — |
@@ -617,7 +617,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-4-05 (Review #23): Missing Caller Authorization on On-Chain FROST Signing and Bark Recovery Endpoints (1-of-N Nonce-Burn DoS)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/frost_signing.rs:2084-2287, 2631-2723, 3365-3492, 3563-3718`
 - **Root Cause:** Unlike `validate_bark_authorization` (`:2793`), on-chain FROST signing (`validate_cdk_authorization`, `validate_cdk_batch_authorization`) and Bark recovery (`validate_bark_recovery`) ignore `caller`. Any single non-coordinator Byzantine member can call `commit` + `abort` (or send a malformed `sign`) every 30-second lease to burn honest signers' nonces and permanently deadlock all on-chain withdrawals, RBF bumps, and emergency exit CPFP packages.

@@ -31,7 +31,6 @@ const DEFAULT_MELT_COALESCING_WINDOW: Duration = Duration::from_millis(100);
 const PROPOSER_LEASE: Duration = Duration::from_secs(15);
 const SIGNING_ATTEMPT_LEASE: Duration =
     Duration::from_millis(cdk::federation::FEDERATION_WALLET_SIGNING_ATTEMPT_LEASE_MILLIS);
-const SIGNING_AGGREGATOR_GRACE: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
 
@@ -41,7 +40,6 @@ struct FederationWalletLivenessConfig {
     melt_coalescing_window: Duration,
     proposer_lease: Duration,
     signing_attempt_lease: Duration,
-    signing_aggregator_grace: Duration,
     retry_delay: Duration,
     max_retry_delay: Duration,
 }
@@ -53,7 +51,6 @@ impl Default for FederationWalletLivenessConfig {
             melt_coalescing_window: DEFAULT_MELT_COALESCING_WINDOW,
             proposer_lease: PROPOSER_LEASE,
             signing_attempt_lease: SIGNING_ATTEMPT_LEASE,
-            signing_aggregator_grace: SIGNING_AGGREGATOR_GRACE,
             retry_delay: RETRY_DELAY,
             max_retry_delay: MAX_RETRY_DELAY,
         }
@@ -69,7 +66,6 @@ impl FederationWalletLivenessConfig {
             || self.signing_attempt_lease != SIGNING_ATTEMPT_LEASE
             || self.retry_delay.is_zero()
             || self.max_retry_delay < self.retry_delay
-            || self.signing_aggregator_grace >= self.signing_attempt_lease
             || self.max_retry_delay > self.signing_attempt_lease
         {
             return Err(cdk::Error::Custom(
@@ -452,10 +448,7 @@ impl FederationWalletLivenessWorker {
                 application.threshold,
             )?;
             let plan = schedule.signing_plan(attempt)?;
-            let elapsed = lease_elapsed(now_epoch_millis, self.inner.config.signing_attempt_lease);
-            if runtime.member_id() != plan.coordinator
-                && elapsed < self.inner.config.signing_aggregator_grace
-            {
+            if runtime.member_id() != plan.coordinator {
                 continue;
             }
             let work = LivenessWorkId::Signing(proposal_id);
@@ -1241,6 +1234,7 @@ fn lease_attempt(now_epoch_millis: u128, lease: Duration) -> u32 {
     u32::try_from(attempt).unwrap_or(u32::MAX)
 }
 
+#[cfg(test)]
 fn lease_elapsed(now_epoch_millis: u128, lease: Duration) -> Duration {
     let lease_millis = lease.as_millis().max(1);
     let elapsed_millis = now_epoch_millis % lease_millis;
