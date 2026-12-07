@@ -24,7 +24,7 @@ use super::{
     FEDERATION_ROSTER_HASH_VERSION, FEDERATION_WALLET_PROTOCOL_VERSION,
 };
 use crate::nuts::nut01::{
-    aggregate_public_key_shares, verify_blind_signature_share, BlsAggregatePublicKey,
+    verify_blind_signature_share, verify_threshold_public_key_shares, BlsAggregatePublicKey,
     BlsG1PublicKey, BlsPublicKeyShare, BlsSecretKeyShare, BlsSignerId,
 };
 use crate::nuts::nut02::{KeySet, KeySetVersion};
@@ -590,13 +590,14 @@ impl FederatedKeyset {
             }
             #[cfg(feature = "prometheus")]
             let interpolation_started_at = Instant::now();
-            let derived = aggregate_public_key_shares(
+            let verified = verify_threshold_public_key_shares(
                 usize::from(threshold_params.signature_threshold),
                 &shares,
+                aggregate_key,
             );
             #[cfg(feature = "prometheus")]
             {
-                if derived.is_err() {
+                if verified.is_err() {
                     cdk_prometheus::METRICS.record_federation_performance_work(
                         cdk_prometheus::FederationPerformanceWork::AggregateKeyInterpolationFailures,
                         1,
@@ -604,16 +605,19 @@ impl FederatedKeyset {
                 }
                 cdk_prometheus::METRICS.record_federation_performance_operation(
                     cdk_prometheus::FederationPerformanceOperation::AggregateKeyInterpolation,
-                    cdk_prometheus::FederationPerformanceOutcome::from_success(derived.is_ok()),
+                    cdk_prometheus::FederationPerformanceOutcome::from_success(verified.is_ok()),
                     interpolation_started_at.elapsed().as_secs_f64(),
                 );
             }
-            let derived = derived?;
-            if derived != *aggregate_key {
-                return Err(FederationError::AggregateKeyMismatch {
-                    keyset_id: self.id,
-                    amount: *amount,
-                });
+            match verified {
+                Ok(()) => {}
+                Err(crate::nuts::nut01::Error::InvalidPublicKey) => {
+                    return Err(FederationError::AggregateKeyMismatch {
+                        keyset_id: self.id,
+                        amount: *amount,
+                    });
+                }
+                Err(err) => return Err(err.into()),
             }
         }
 
@@ -1584,5 +1588,116 @@ impl FederationConfigSnapshot {
             config_digest,
             config,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    use cashu::nuts::nut01::{
+        aggregate_public_key_shares, trusted_dealer_keygen, BlsSecretKey, BlsSignerId,
+    };
+    use cashu::nuts::CurrencyUnit;
+    use cashu::{Amount, MintUrl, SecretKey};
+
+    use super::*;
+
+    #[test]
+    fn federated_keyset_validate_rejects_degree_exceeding_threshold() {
+        // Construct a 3-of-5 federation whose keyset shares lie on a degree-4 polynomial
+        // (matching the aggregate key only when all 5 shares are interpolated together,
+        // NOT when any 3-of-5 subset is interpolated).
+        let threshold_params = ThresholdParams::new(5, 3, 3).expect("threshold");
+        let members = (1..=5_u16)
+            .map(|id| {
+                let member_id = MemberId::new(id).expect("member id");
+                let secret = SecretKey::from_slice(&[id as u8; 32]).expect("identity");
+                (
+                    member_id,
+                    MemberConfigPublic {
+                        member_id,
+                        public_mint_url: MintUrl::from_str(&format!(
+                            "https://mint{id}.example.com"
+                        ))
+                        .expect("mint url"),
+                        federation_api_url: MintUrl::from_str(&format!(
+                            "https://fed{id}.example.com"
+                        ))
+                        .expect("fed url"),
+                        identity_public_key: secret.public_key(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let signer_ids = (1..=5_u16)
+            .map(|id| BlsSignerId::new(id).expect("signer id"))
+            .collect::<Vec<_>>();
+        // Use a degree-4 (5-coefficient) Shamir polynomial instead of degree-2 (3-coefficient)!
+        let degree4_coeffs = [3_u8, 5, 7, 11, 13]
+            .into_iter()
+            .map(|seed| BlsSecretKey::from_reduced_bytes(&[seed; 32]))
+            .collect::<Vec<_>>();
+        let degree4_keyset =
+            trusted_dealer_keygen(&degree4_coeffs, &signer_ids).expect("degree-4 keyset");
+
+        let mut aggregate_keys = BTreeMap::new();
+        aggregate_keys.insert(Amount::from(1), degree4_keyset.aggregate_public_key());
+        let mut public_shares = BTreeMap::new();
+        for share in degree4_keyset.public_shares() {
+            let member_id = MemberId::new(share.signer_id().get()).expect("member id");
+            let mut per_amount = BTreeMap::new();
+            per_amount.insert(Amount::from(1), *share);
+            public_shares.insert(member_id, per_amount);
+        }
+
+        // First 3 shares do NOT interpolate to aggregate_key.
+        let subset_key = aggregate_public_key_shares(3, &degree4_keyset.public_shares()[..3])
+            .expect("3-of-5 interpolation");
+        assert_ne!(subset_key, degree4_keyset.aggregate_public_key());
+
+        let keyset = FederatedKeyset {
+            id: FederatedKeyset::derive_keyset_id(&CurrencyUnit::Sat, 0, None, &aggregate_keys),
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+            aggregate_keys,
+            public_shares,
+        };
+        assert!(
+            keyset.validate(threshold_params, &members).is_err(),
+            "3-of-5 FederatedKeyset with degree-4 public shares must fail validation"
+        );
+
+        // Contrast: a valid 3-of-5 (degree-2) keyset passes validation.
+        let degree2_coeffs = [3_u8, 5, 7]
+            .into_iter()
+            .map(|seed| BlsSecretKey::from_reduced_bytes(&[seed; 32]))
+            .collect::<Vec<_>>();
+        let degree2_keyset =
+            trusted_dealer_keygen(&degree2_coeffs, &signer_ids).expect("degree-2 keyset");
+        let mut valid_agg = BTreeMap::new();
+        valid_agg.insert(Amount::from(1), degree2_keyset.aggregate_public_key());
+        let mut valid_shares = BTreeMap::new();
+        for share in degree2_keyset.public_shares() {
+            let member_id = MemberId::new(share.signer_id().get()).expect("member id");
+            let mut per_amount = BTreeMap::new();
+            per_amount.insert(Amount::from(1), *share);
+            valid_shares.insert(member_id, per_amount);
+        }
+        let valid_keyset = FederatedKeyset {
+            id: FederatedKeyset::derive_keyset_id(&CurrencyUnit::Sat, 0, None, &valid_agg),
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+            aggregate_keys: valid_agg,
+            public_shares: valid_shares,
+        };
+        valid_keyset
+            .validate(threshold_params, &members)
+            .expect("valid 3-of-5 degree-2 keyset must pass validation");
     }
 }
