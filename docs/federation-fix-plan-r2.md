@@ -62,7 +62,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-1-08** | Part 1 | High | Pre-existing | `FederationRegistry::refresh_with_transport` and `get_mint_info` trust a single member | [x] | [x] | [x] | `b8e70f128` |
 | **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [x] | [x] | [x] | `0a755dfe7` |
 | **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [x] | [x] | [x] | `d4e982e16` |
-| **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [x] | [x] | [x] | `8dd34ef35` |
+| **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [x] | [x] | [x] | `8dd34ef35`, `0ef80e305` |
 | **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [x] | [x] | [x] | `d0a1709fe` |
 | **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [x] | [x] | [x] | `40814a3c1` |
 | **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [x] | [x] | [x] | `fcb79d146` |
@@ -83,7 +83,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [x] | [x] | [x] | `68c2bf976` |
 | **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [x] | [x] | [x] | `ba5c41555` |
 | **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [x] | [x] | [x] | `b39001188` |
-| **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [x] | [x] | [x] | committed below |
+| **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [x] | [x] | [x] | `df7ca367e` |
 
 ---
 
@@ -684,14 +684,14 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 
 ## Final Campaign Sign-Off Checks (After Part 4)
 
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cashu`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-common --features federation,test`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk --features "mint wallet federation federation-bark"`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-federation --all-features`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-bark --features federation-bark`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-frost && RUST_MIN_STACK=16777216 cargo test -p cdk-frost-bip32 -p cdk-frost-bark --features cdk-bdk/esplora`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-axum --features "federation federation-bdk federation-bark iroh"`
-- [ ] `RUST_MIN_STACK=16777216 cargo test -p cdk-sqlite --features federation-bark`
-- [ ] Local 5-member deployment smokes: `just fed-regtest`, `just fed-regtest-cli-smoke`, `just fed-regtest-cli-smoke-slow-member`
-- [ ] Standalone isolation check: `python3 scripts/check_standalone_api.py`
-- [ ] Format & lint: `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` across all federation-related crates
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cashu`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-common --features federation,test`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk --features "mint wallet federation federation-bark"`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-federation --all-features`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-bark --features federation-bark`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-frost && RUST_MIN_STACK=16777216 cargo test -p cdk-frost-bip32 -p cdk-frost-bark --features cdk-bdk/esplora`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-axum --features "federation federation-bdk federation-bark iroh"`
+- [x] `RUST_MIN_STACK=16777216 cargo test -p cdk-sqlite --features federation-bark`
+- [x] Local 5-member deployment smokes: `just fed-regtest`, `just fed-regtest-cli-smoke`, `just fed-regtest-cli-smoke-slow-member`
+- [x] Standalone isolation check: `python3 scripts/check_standalone_api.py`
+- [x] Format & lint: `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` across all federation-related crates
