@@ -189,11 +189,23 @@ async fn all_iroh_private_routes_preserve_dkg_signatures_and_replay_fences() {
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0], secret_share);
 
-    let replay_request = signed_status_request(&public, &private[0], member_id(2), u64::MAX - 1);
+    let out_of_range_request =
+        signed_status_request(&public, &private[0], member_id(2), u64::MAX - 1);
     let status_url = target
         .federation_api_url
         .join_paths(&["federation", "v1", "status"])
         .expect("status URL");
+    let out_of_range: Result<FederationPeerStatus, _> = transport
+        .http_post(status_url.clone(), None, &out_of_range_request)
+        .await
+        .and_then(|response| response.json_or_status_error());
+    assert!(
+        out_of_range.is_err(),
+        "Iroh must reject REST sequences above i64::MAX"
+    );
+
+    let replay_request =
+        signed_status_request(&public, &private[0], member_id(2), i64::MAX as u64 - 1);
     let _: FederationPeerStatus = transport
         .http_post(status_url.clone(), None, &replay_request)
         .await

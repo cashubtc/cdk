@@ -1546,6 +1546,7 @@ struct CdkAlephBftTokioSpawnState {
     spawned_tasks: Mutex<Vec<AbortHandle>>,
     active_tasks: AtomicUsize,
     tasks_finished: Notify,
+    essential_task_panicked: AtomicBool,
 }
 
 struct CdkAlephBftSpawnedTaskGuard {
@@ -1560,6 +1561,11 @@ impl Drop for CdkAlephBftSpawnedTaskGuard {
 }
 
 impl CdkAlephBftTokioSpawnHandle {
+    /// Returns whether any essential AlephBFT subtask terminated via panic.
+    pub fn essential_task_panicked(&self) -> bool {
+        self.inner.essential_task_panicked.load(Ordering::Acquire)
+    }
+
     /// Abort every child task spawned through this handle.
     pub fn abort_all(&self) {
         let Ok(mut tasks) = self.inner.spawned_tasks.lock() else {
@@ -1624,10 +1630,14 @@ impl SpawnHandle for CdkAlephBftTokioSpawnHandle {
             task.await;
         });
         self.track(handle.abort_handle());
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             match handle.await {
                 Ok(()) => Ok(()),
                 Err(err) => {
+                    if err.is_panic() {
+                        inner.essential_task_panicked.store(true, Ordering::Release);
+                    }
                     tracing::error!("AlephBFT essential task failed: {}", err);
                     Err(())
                 }

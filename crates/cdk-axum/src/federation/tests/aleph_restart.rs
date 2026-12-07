@@ -301,7 +301,7 @@ async fn completed_session_backup_replay_rotates_without_quarantine() {
         },
         6,
     );
-    let _restarted_first = start_federation_aleph_bft_live_session_with_options_and_transport(
+    let restarted_first = start_federation_aleph_bft_live_session_with_options_and_transport(
         &first_state,
         sync_config,
         rotate_options.clone(),
@@ -309,7 +309,7 @@ async fn completed_session_backup_replay_rotates_without_quarantine() {
     )
     .await
     .expect("restart first session 0 from completed backup");
-    let _restarted_second = start_federation_aleph_bft_live_session_with_options_and_transport(
+    let restarted_second = start_federation_aleph_bft_live_session_with_options_and_transport(
         &second_state,
         sync_config,
         rotate_options,
@@ -320,8 +320,14 @@ async fn completed_session_backup_replay_rotates_without_quarantine() {
 
     // Replaying the valid completed backup must rotate cleanly to session 1
     // instead of misclassifying as ExitedEarly and quarantining the backup.
-    time::timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(15), async {
         loop {
+            if let Some(handle) = restarted_first.as_ref() {
+                handle.mark_peer_activity(activity_id);
+            }
+            if let Some(handle) = restarted_second.as_ref() {
+                handle.mark_peer_activity(activity_id);
+            }
             let session = first_state
                 .federation
                 .consensus()

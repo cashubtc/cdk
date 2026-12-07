@@ -822,6 +822,7 @@ where
         if let Some(observer) = root_task_activation_observer {
             observer.store(true, Ordering::SeqCst);
         }
+        let completion_spawn_handle = session_spawn_handle.clone();
         let session = async move {
             if panic_session_task {
                 panic!("injected AlephBFT root session task panic");
@@ -837,6 +838,9 @@ where
             .await;
         };
         let completion = match AssertUnwindSafe(session).catch_unwind().await {
+            Ok(()) if completion_spawn_handle.essential_task_panicked() => {
+                AlephBftSessionCompletion::Panicked
+            }
             Ok(()) => classify_aleph_bft_session_completion(
                 session_termination_requested.load(Ordering::Acquire),
                 backup_chunks_at_start,
