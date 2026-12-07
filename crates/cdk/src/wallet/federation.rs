@@ -29,7 +29,7 @@ use crate::nuts::nut01::{
 use crate::nuts::{
     BatchCheckMintQuoteRequest, BatchMintRequest, BlindSignature, BlindedMessage,
     CheckStateRequest, CheckStateResponse, CurrencyUnit, Id, KeySet, KeySetInfo, KeysetResponse,
-    MeltQuoteState, MeltRequest, MintInfo, MintRequest, MintResponse, PaymentMethod,
+    MeltQuoteState, MeltRequest, MintInfo, MintRequest, MintResponse, Nuts, PaymentMethod,
     RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
 use crate::{Amount, Error};
@@ -49,6 +49,98 @@ use self::validation::{
 
 const FEDERATION_CATCH_UP_MAX_RETRIES: u16 = 100;
 const FEDERATION_CATCH_UP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+fn canonical_mint_info_nuts(nuts: &Nuts) -> Nuts {
+    let mut canonical = nuts.clone();
+    canonical
+        .nut04
+        .methods
+        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    canonical
+        .nut05
+        .methods
+        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    canonical
+        .nut15
+        .methods
+        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    for supported in &mut canonical.nut17.supported {
+        supported
+            .commands
+            .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    }
+    canonical
+        .nut17
+        .supported
+        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    canonical
+        .nut19
+        .cached_endpoints
+        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    if let Some(nut21) = &mut canonical.nut21 {
+        nut21
+            .protected_endpoints
+            .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    }
+    if let Some(nut22) = &mut canonical.nut22 {
+        nut22
+            .protected_endpoints
+            .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+    }
+    if let Some(methods) = &mut canonical.nut29.methods {
+        methods.sort();
+    }
+    canonical
+}
+
+fn select_threshold_mint_info<'a, I>(responses: I, threshold: usize) -> Option<MintInfo>
+where
+    I: IntoIterator<Item = (MemberId, &'a MintInfo)>,
+{
+    struct MintInfoGroup<'a> {
+        count: usize,
+        member_id: MemberId,
+        nuts: Nuts,
+        max_array_length: Option<u64>,
+        info: &'a MintInfo,
+    }
+
+    let required = threshold.max(1);
+    let unique: BTreeMap<MemberId, &MintInfo> = responses.into_iter().collect();
+    if unique.len() < required {
+        return None;
+    }
+
+    let mut groups: Vec<MintInfoGroup<'_>> = Vec::new();
+    for (member_id, info) in unique {
+        let nuts = canonical_mint_info_nuts(&info.nuts);
+        let max_array_length = info.max_array_length;
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.nuts == nuts && group.max_array_length == max_array_length)
+        {
+            group.count = group.count.saturating_add(1);
+        } else {
+            groups.push(MintInfoGroup {
+                count: 1,
+                member_id,
+                nuts,
+                max_array_length,
+                info,
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|group| group.count >= required)
+        .max_by(|a, b| {
+            a.count
+                .cmp(&b.count)
+                .then_with(|| b.member_id.cmp(&a.member_id))
+        })
+        .map(|group| group.info.clone())
+}
 
 fn member_websocket_url(mint_url: &crate::mint_url::MintUrl) -> Option<url::Url> {
     let mut url = mint_url.join_paths(&["v1", "ws"]).ok()?;
@@ -980,7 +1072,7 @@ impl FederatedMintConnector {
         member_id: MemberId,
         result: Result<(MintInfo, Vec<KeySet>), Error>,
         valid_member_connectors: &mut BTreeMap<MemberId, Arc<dyn MintConnector + Send + Sync>>,
-        first_valid_mint_info: &mut Option<MintInfo>,
+        valid_mint_infos: &mut BTreeMap<MemberId, MintInfo>,
         failures: &mut Vec<String>,
     ) -> bool {
         match result {
@@ -999,9 +1091,7 @@ impl FederatedMintConnector {
                         if let Some(connector) = self.member_connectors.get(&member_id) {
                             valid_member_connectors.insert(member_id, connector.clone());
                         }
-                        if first_valid_mint_info.is_none() {
-                            *first_valid_mint_info = Some(mint_info);
-                        }
+                        valid_mint_infos.insert(member_id, mint_info);
                         true
                     }
                     Err(err) => {
@@ -1035,7 +1125,7 @@ impl FederatedMintConnector {
 
         let mut valid_member_connectors = BTreeMap::new();
         let mut valid_members = 0usize;
-        let mut first_valid_mint_info = None;
+        let mut valid_mint_infos = BTreeMap::new();
         let mut failures = Vec::new();
         let mut members = self.member_connectors.iter();
         let mut pending = FuturesUnordered::new();
@@ -1081,7 +1171,7 @@ impl FederatedMintConnector {
                 member_id,
                 result,
                 &mut valid_member_connectors,
-                &mut first_valid_mint_info,
+                &mut valid_mint_infos,
                 &mut failures,
             ) {
                 valid_members = valid_members.saturating_add(1);
@@ -1093,13 +1183,19 @@ impl FederatedMintConnector {
                         member_id,
                         result,
                         &mut valid_member_connectors,
-                        &mut first_valid_mint_info,
+                        &mut valid_mint_infos,
                         &mut failures,
                     );
                 }
                 *self.valid_member_connectors_cache.write().await =
                     Some(valid_member_connectors.clone());
-                return Ok((valid_member_connectors, first_valid_mint_info));
+                let agreed_mint_info = select_threshold_mint_info(
+                    valid_mint_infos
+                        .iter()
+                        .map(|(&member_id, info)| (member_id, info)),
+                    threshold,
+                );
+                return Ok((valid_member_connectors, agreed_mint_info));
             }
 
             while pending.len() < concurrency {
@@ -1120,7 +1216,13 @@ impl FederatedMintConnector {
         }
 
         *self.valid_member_connectors_cache.write().await = Some(valid_member_connectors.clone());
-        Ok((valid_member_connectors, first_valid_mint_info))
+        let agreed_mint_info = select_threshold_mint_info(
+            valid_mint_infos
+                .iter()
+                .map(|(&member_id, info)| (member_id, info)),
+            threshold,
+        );
+        Ok((valid_member_connectors, agreed_mint_info))
     }
 
     async fn collect_mint_responses<F, Fut>(
@@ -2631,44 +2733,58 @@ impl MintConnector for FederatedMintConnector {
     }
 
     async fn get_mint_info(&self) -> Result<MintInfo, Error> {
-        let (member_connectors, mint_info) =
-            self.validate_member_active_keysets_with_mint_info().await?;
+        let (_, mint_info) = self.validate_member_active_keysets_with_mint_info().await?;
         if let Some(mint_info) = mint_info {
             return Ok(mint_info);
         }
 
-        let mut failures = Vec::new();
-        for (member_id, connector) in &member_connectors {
-            let result = tokio::time::timeout(
-                self.config.member_fallback_timeout,
-                connector.get_mint_info(),
+        let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
+        let public_config = self.public_config.clone();
+        let config_digest = self.config_digest;
+        let results = self
+            .collect_member_results(
+                move |member_id, connector| {
+                    let public_config = public_config.clone();
+                    async move {
+                        let mint_info = connector.get_mint_info().await?;
+                        self::validation::validate_member_mint_info_with_config_digest(
+                            &public_config,
+                            member_id,
+                            &mint_info,
+                            config_digest,
+                        )?;
+                        Ok(mint_info)
+                    }
+                },
+                Some(self.config.member_fallback_timeout),
+                0,
+                "mint info request",
+                |responses, _failures| {
+                    select_threshold_mint_info(
+                        responses.iter().map(|(member_id, info)| (*member_id, info)),
+                        threshold,
+                    )
+                    .is_some()
+                },
             )
             .await;
-            match result {
-                Err(_) => failures.push(format!(
-                    "member {}: timed out after {}s",
-                    member_id,
-                    self.config.member_fallback_timeout.as_secs()
-                )),
-                Ok(Err(err)) => failures.push(format!("member {}: {}", member_id, err)),
-                Ok(Ok(mint_info)) => {
-                    match self::validation::validate_member_mint_info_with_config_digest(
-                        &self.public_config,
-                        *member_id,
-                        &mint_info,
-                        self.config_digest,
-                    ) {
-                        Ok(()) => return Ok(mint_info),
-                        Err(err) => failures.push(format!("member {}: {}", member_id, err)),
-                    }
-                }
-            }
+
+        if let Some(mint_info) = select_threshold_mint_info(
+            results
+                .responses
+                .iter()
+                .map(|(member_id, info)| (*member_id, info)),
+            threshold,
+        ) {
+            return Ok(mint_info);
         }
 
         *self.valid_member_connectors_cache.write().await = None;
         Err(Error::InvalidMintResponse(format!(
-            "no federation member advertised matching mint info: {}",
-            failures.join("; ")
+            "no threshold of federation members advertised matching mint info: required {}, received {}, failures: {}",
+            threshold,
+            results.responses.len(),
+            results.failure_summary()
         )))
     }
 

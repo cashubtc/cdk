@@ -99,6 +99,89 @@ async fn federated_mint_connector_gets_mint_info_from_first_healthy_member() {
 }
 
 #[tokio::test]
+async fn federated_mint_connector_get_mint_info_requires_threshold_agreement_on_nuts() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let mut connectors = BTreeMap::new();
+
+    // Member 1 serves valid federation metadata & active keysets, but tampers NUT-04 to disabled=true.
+    let mut poisoned_info = federation_mint_info(&bundle, member_id(1));
+    poisoned_info.nuts.nut04.disabled = true;
+    let byzantine_member = MockMintConnector::new();
+    byzantine_member.set_active_keyset(advertised.clone());
+    byzantine_member.set_mint_info_response(Ok(poisoned_info));
+    connectors.insert(
+        member_id(1),
+        Arc::new(byzantine_member) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    // Members 2 and 3 serve honest NUT-04 disabled=false.
+    for id in [member_id(2), member_id(3)] {
+        let mut honest_info = federation_mint_info(&bundle, id);
+        honest_info.nuts.nut04.disabled = false;
+        let connector = MockMintConnector::new();
+        connector.set_active_keyset(advertised.clone());
+        connector.set_mint_info_response(Ok(honest_info));
+        connectors.insert(
+            id,
+            Arc::new(connector) as Arc<dyn MintConnector + Send + Sync>,
+        );
+    }
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors.clone())
+        .expect("federated mint connector");
+
+    // Uncached path: must return the threshold-agreed MintInfo (disabled = false), NOT member 1's poisoned info.
+    let uncached = connector
+        .get_mint_info()
+        .await
+        .expect("mint info from honest quorum");
+    assert!(
+        !uncached.nuts.nut04.disabled,
+        "single Byzantine member must not spoof get_mint_info (uncached path)"
+    );
+
+    // Cached-member-connectors path: must ALSO require threshold agreement on MintInfo.
+    let cached = connector
+        .get_mint_info()
+        .await
+        .expect("mint info from honest quorum with warm member cache");
+    assert!(
+        !cached.nuts.nut04.disabled,
+        "single Byzantine member must not spoof get_mint_info (cached path)"
+    );
+
+    // When no threshold of members agrees on consensus-critical nuts fields, fail closed.
+    let mut divergent_connectors = BTreeMap::new();
+    for (id, nut04_disabled, nut05_disabled) in [
+        (member_id(1), true, false),
+        (member_id(2), false, true),
+        (member_id(3), true, true),
+    ] {
+        let mut info = federation_mint_info(&bundle, id);
+        info.nuts.nut04.disabled = nut04_disabled;
+        info.nuts.nut05.disabled = nut05_disabled;
+        let connector = MockMintConnector::new();
+        connector.set_active_keyset(advertised.clone());
+        connector.set_mint_info_response(Ok(info));
+        divergent_connectors.insert(
+            id,
+            Arc::new(connector) as Arc<dyn MintConnector + Send + Sync>,
+        );
+    }
+    let divergent = FederatedMintConnector::new(bundle.public_config.clone(), divergent_connectors)
+        .expect("divergent connector");
+    let err = divergent
+        .get_mint_info()
+        .await
+        .expect_err("divergent mint info without threshold agreement must fail closed");
+    assert!(
+        err.to_string().contains("matching mint info"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
 async fn federated_mint_connector_fetches_lnurl_pay_request_from_first_healthy_member() {
     let bundle = threshold_bundle();
     let advertised = advertised_keyset(&bundle);

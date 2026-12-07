@@ -22,6 +22,7 @@ use cdk_common::federation::{
     FederationConfig, FederationConfigDigest, FederationError, FederationId, FederationInvite,
     MemberId,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -133,6 +134,28 @@ pub enum FederationRegistryError {
         expected: FederationId,
         /// Federation the member now serves.
         found: FederationId,
+    },
+    /// Fewer than `signature_threshold` distinct roster members agreed on one config digest.
+    #[error(
+        "federation {federation_id} config discovery did not reach threshold agreement (required {required}, highest agreement {found}): {reason}"
+    )]
+    InsufficientConfigQuorum {
+        /// Federation being discovered or refreshed.
+        federation_id: FederationId,
+        /// Required threshold of agreeing members.
+        required: usize,
+        /// Highest number of distinct members agreeing on any single config digest.
+        found: usize,
+        /// Diagnostic summary of member errors or divergence.
+        reason: String,
+    },
+    /// A refreshed or re-imported config would downgrade or mutate previously trusted fields.
+    #[error("refusing non-monotonic config update for federation {federation_id}: {reason}")]
+    ConfigDowngrade {
+        /// Federation being updated.
+        federation_id: FederationId,
+        /// Specific invariant violated.
+        reason: String,
     },
     /// The federation is not registered.
     #[error("federation {0} is not registered")]
@@ -476,8 +499,8 @@ impl FederationRegistry {
         }
     }
 
-    /// Fetch a federation config from a member and check it against that
-    /// member's mint-info advertisement.
+    /// Fetch a federation config from a member and confirm threshold agreement
+    /// across the discovered roster.
     #[instrument(skip_all)]
     pub async fn discover<T>(
         transport: &T,
@@ -486,10 +509,162 @@ impl FederationRegistry {
     where
         T: HttpTransport,
     {
+        let (seed_member_id, seed_config, seed_digest) =
+            Self::discover_single_member(transport, mint_url).await?;
+        let federation_id = seed_config.federation_id;
+        let threshold = usize::from(seed_config.threshold_params.signature_threshold);
+        let remaining_candidates = seed_config
+            .members
+            .values()
+            .map(|member| member.public_mint_url.clone())
+            .filter(|url| url != mint_url)
+            .collect::<Vec<_>>();
+
+        Self::collect_threshold_config(
+            transport,
+            remaining_candidates,
+            federation_id,
+            Some((seed_member_id, seed_config, seed_digest)),
+            threshold,
+        )
+        .await
+    }
+
+    async fn discover_single_member<T>(
+        transport: &T,
+        mint_url: &MintUrl,
+    ) -> Result<(MemberId, FederationConfig, FederationConfigDigest), FederationRegistryError>
+    where
+        T: HttpTransport,
+    {
         let public_config: FederationConfig =
             fetch_json(transport, mint_url, &["federation", "v1", "config"]).await?;
         let mint_info: MintInfo = fetch_json(transport, mint_url, &["v1", "info"]).await?;
-        Self::validate_discovered(mint_url, public_config, &mint_info)
+        let public_config = Self::validate_discovered(mint_url, public_config, &mint_info)?;
+        let member_id = public_config
+            .members
+            .iter()
+            .find(|(_, member)| &member.public_mint_url == mint_url)
+            .map(|(member_id, _)| *member_id)
+            .ok_or_else(|| FederationRegistryError::DiscoveryUrlNotInRoster {
+                mint_url: mint_url.clone(),
+            })?;
+        let config_digest = public_config.config_digest_for_validated_config()?;
+        Ok((member_id, public_config, config_digest))
+    }
+
+    async fn collect_threshold_config<T>(
+        transport: &T,
+        candidates: Vec<MintUrl>,
+        expected_federation_id: FederationId,
+        initial_sample: Option<(MemberId, FederationConfig, FederationConfigDigest)>,
+        threshold: usize,
+    ) -> Result<FederationConfig, FederationRegistryError>
+    where
+        T: HttpTransport,
+    {
+        let required = threshold.max(1);
+        let mut groups: BTreeMap<FederationConfigDigest, (FederationConfig, BTreeSet<MemberId>)> =
+            BTreeMap::new();
+        let mut saw_matching_federation = false;
+        let mut federation_changed_error: Option<FederationRegistryError> = None;
+        let mut last_error: Option<FederationRegistryError> = None;
+        let mut diagnostics: Vec<String> = Vec::new();
+
+        if let Some((member_id, config, digest)) = initial_sample {
+            if config.federation_id == expected_federation_id {
+                saw_matching_federation = true;
+                let mut members = BTreeSet::new();
+                members.insert(member_id);
+                if members.len() >= required {
+                    return Ok(config);
+                }
+                groups.insert(digest, (config, members));
+            }
+        }
+
+        let mut seen_urls = BTreeSet::new();
+        let mut pending = FuturesUnordered::new();
+        for mint_url in candidates {
+            if !seen_urls.insert(mint_url.clone()) {
+                continue;
+            }
+            pending.push(async move {
+                let result = Self::discover_single_member(transport, &mint_url).await;
+                (mint_url, result)
+            });
+        }
+
+        while let Some((mint_url, result)) = pending.next().await {
+            match result {
+                Ok((member_id, public_config, digest))
+                    if public_config.federation_id == expected_federation_id =>
+                {
+                    saw_matching_federation = true;
+                    let entry = groups
+                        .entry(digest)
+                        .or_insert_with(|| (public_config, BTreeSet::new()));
+                    entry.1.insert(member_id);
+                    if entry.1.len() >= required {
+                        return Ok(entry.0.clone());
+                    }
+                }
+                Ok((_, public_config, _)) => {
+                    let error = FederationRegistryError::FederationChanged {
+                        mint_url,
+                        expected: expected_federation_id,
+                        found: public_config.federation_id,
+                    };
+                    diagnostics.push(error.to_string());
+                    if federation_changed_error.is_none() {
+                        federation_changed_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "Federation {} discovery through {} failed: {}",
+                        expected_federation_id,
+                        mint_url,
+                        error
+                    );
+                    diagnostics.push(format!("{mint_url}: {error}"));
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        let highest_agreement = groups
+            .values()
+            .map(|(_, members)| members.len())
+            .max()
+            .unwrap_or(0);
+
+        if !saw_matching_federation {
+            if let Some(changed) = federation_changed_error {
+                return Err(changed);
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            return Err(FederationRegistryError::EmptyRoster {
+                federation_id: expected_federation_id,
+            });
+        }
+
+        let reason = if diagnostics.is_empty() {
+            format!(
+                "{} distinct config digests observed across responding members",
+                groups.len()
+            )
+        } else {
+            diagnostics.join("; ")
+        };
+        Err(FederationRegistryError::InsufficientConfigQuorum {
+            federation_id: expected_federation_id,
+            required,
+            found: highest_agreement,
+            reason,
+        })
     }
 
     /// Validate a config fetched from `mint_url` against the mint info that
@@ -587,10 +762,9 @@ impl FederationRegistry {
         )
     }
 
-    /// Rediscover a registered federation and store the refreshed config.
-    ///
-    /// Members are tried starting with the local mint URL; the first member
-    /// that serves a valid config for the same federation wins.
+    /// Rediscover a registered federation from its roster and store the
+    /// refreshed config once `signature_threshold` distinct members agree on
+    /// the same validated config digest.
     #[instrument(skip_all)]
     pub async fn refresh_with_transport<T>(
         &self,
@@ -605,6 +779,12 @@ impl FederationRegistry {
             .await?
             .ok_or(FederationRegistryError::NotRegistered(federation_id))?;
         let local = registered.local_mint_url().clone();
+        let threshold = usize::from(
+            registered
+                .public_config()
+                .threshold_params
+                .signature_threshold,
+        );
         let candidates = std::iter::once(local.clone())
             .filter(|url| registered.member_id_for_mint_url(url).is_some())
             .chain(
@@ -617,37 +797,12 @@ impl FederationRegistry {
             )
             .collect::<Vec<_>>();
 
-        let mut last_error = FederationRegistryError::EmptyRoster { federation_id };
-        for mint_url in candidates {
-            match Self::discover(transport, &mint_url).await {
-                Ok(public_config) if public_config.federation_id == federation_id => {
-                    return self
-                        .register_validated(
-                            public_config,
-                            Some(mint_url),
-                            FederationImportOptions::default(),
-                        )
-                        .await;
-                }
-                Ok(public_config) => {
-                    last_error = FederationRegistryError::FederationChanged {
-                        mint_url,
-                        expected: federation_id,
-                        found: public_config.federation_id,
-                    };
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "Federation {} rediscovery through {} failed: {}",
-                        federation_id,
-                        mint_url,
-                        error
-                    );
-                    last_error = error;
-                }
-            }
-        }
-        Err(last_error)
+        let public_config =
+            Self::collect_threshold_config(transport, candidates, federation_id, None, threshold)
+                .await?;
+
+        self.register_validated(public_config, None, FederationImportOptions::default())
+            .await
     }
 
     /// Validate wallet requirements and persist a fully validated config.
@@ -665,6 +820,9 @@ impl FederationRegistry {
         };
 
         let existing = entries.get(&federation_id);
+        if let Some(existing) = existing {
+            validate_monotonic_config_upgrade(existing.public_config(), &public_config)?;
+        }
         let local_mint_url = match (existing, options.local_mint_url) {
             (Some(existing), Some(requested)) if requested != existing.local_mint_url => {
                 return Err(FederationRegistryError::LocalMintUrlConflict {
@@ -867,6 +1025,71 @@ where
             Ok((*public_config, None))
         }
     }
+}
+
+/// Enforce monotonic upgrade invariants when updating an already-registered federation config.
+fn validate_monotonic_config_upgrade(
+    existing: &FederationConfig,
+    candidate: &FederationConfig,
+) -> Result<(), FederationRegistryError> {
+    let federation_id = existing.federation_id;
+    if candidate.federation_id != federation_id {
+        return Err(FederationRegistryError::ConfigDowngrade {
+            federation_id,
+            reason: format!(
+                "federation ID changed from {} to {}",
+                federation_id, candidate.federation_id
+            ),
+        });
+    }
+    if candidate.wallet_protocol_version < existing.wallet_protocol_version {
+        return Err(FederationRegistryError::ConfigDowngrade {
+            federation_id,
+            reason: format!(
+                "wallet_protocol_version regressed from {} to {}",
+                existing.wallet_protocol_version, candidate.wallet_protocol_version
+            ),
+        });
+    }
+    if let Some(existing_transcript) = &existing.setup_transcript {
+        if candidate.setup_transcript.as_ref() != Some(existing_transcript) {
+            return Err(FederationRegistryError::ConfigDowngrade {
+                federation_id,
+                reason: "previously verified setup_transcript cannot be stripped or mutated"
+                    .to_string(),
+            });
+        }
+    }
+    if existing.frost_wallet.is_some() && candidate.frost_wallet.is_none() {
+        return Err(FederationRegistryError::ConfigDowngrade {
+            federation_id,
+            reason: "previously configured frost_wallet cannot be stripped".to_string(),
+        });
+    }
+    for old_keyset in &existing.keysets {
+        let Some(new_keyset) = candidate
+            .keysets
+            .iter()
+            .find(|keyset| keyset.id == old_keyset.id)
+        else {
+            return Err(FederationRegistryError::ConfigDowngrade {
+                federation_id,
+                reason: format!("previously trusted keyset {} was removed", old_keyset.id),
+            });
+        };
+        if new_keyset.unit != old_keyset.unit
+            || new_keyset.input_fee_ppk != old_keyset.input_fee_ppk
+            || new_keyset.final_expiry != old_keyset.final_expiry
+            || new_keyset.aggregate_keys != old_keyset.aggregate_keys
+            || new_keyset.public_shares != old_keyset.public_shares
+        {
+            return Err(FederationRegistryError::ConfigDowngrade {
+                federation_id,
+                reason: format!("previously trusted keyset {} was mutated", old_keyset.id),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Default local mint URL: the lowest member ID's public mint URL.
