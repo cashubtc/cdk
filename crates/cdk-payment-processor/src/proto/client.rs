@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 
 use anyhow::{anyhow, Context as AnyhowContext};
 use cdk_common::grpc::{VersionInterceptor, VERSION_HEADER};
+use cdk_common::nuts::nut04::Network;
 use cdk_common::payment::{
     CreateIncomingPaymentResponse, IncomingPaymentOptions as CdkIncomingPaymentOptions,
     MakePaymentResponse as CdkMakePaymentResponse, MintPayment,
@@ -149,6 +150,8 @@ impl MintPayment for PaymentProcessorClient {
 
         Ok(cdk_common::payment::SettingsResponse {
             unit: settings.unit,
+            network: settings.network.map(Network::from),
+            simulated: settings.simulated,
             bolt11: settings
                 .bolt11
                 .map(|b| cdk_common::payment::Bolt11Settings {

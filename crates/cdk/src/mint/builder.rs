@@ -8,7 +8,7 @@ use cdk_common::database::{DynMintAuthDatabase, DynMintDatabase, MintKeysDatabas
 use cdk_common::error::Error;
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nut02::KeySetVersion;
-use cdk_common::nut04::MintMethodOptions;
+use cdk_common::nut04::{MintMethodOptions, Network};
 use cdk_common::nut05::MeltMethodOptions;
 use cdk_common::payment::DynMintPayment;
 use cdk_common::{nut21, nut22};
@@ -70,6 +70,10 @@ pub struct MintBuilder {
     blind_auth_endpoints: Vec<ProtectedEndpoint>,
     blind_auth_configured: bool,
     payment_processors: HashMap<PaymentProcessorKey, DynMintPayment>,
+    /// Network each payment processor reported
+    processor_networks: HashMap<PaymentProcessorKey, Option<Network>>,
+    /// A payment processor is simulated or on a test network
+    processor_demo: bool,
     supported_units: HashMap<CurrencyUnit, (u64, Vec<u64>)>,
     custom_paths: HashMap<CurrencyUnit, DerivationPath>,
     use_keyset_v2: Option<bool>,
@@ -119,6 +123,8 @@ impl MintBuilder {
             blind_auth_endpoints: Vec::new(),
             blind_auth_configured: false,
             payment_processors: HashMap::new(),
+            processor_networks: HashMap::new(),
+            processor_demo: false,
             supported_units: HashMap::new(),
             custom_paths: HashMap::new(),
             use_keyset_v2: None,
@@ -197,6 +203,9 @@ impl MintBuilder {
 
     /// Initialize builder's MintInfo from the database if present.
     /// If not present or parsing fails, keeps the current MintInfo.
+    ///
+    /// The stored `demo` flag and method networks are not restored: they follow
+    /// the payment processors and [`Self::with_demo`] of this builder.
     pub async fn init_from_db_if_present(&mut self) -> Result<(), cdk_database::Error> {
         // Attempt to read existing mint_info from the KV store
         let bytes_opt = self
@@ -209,7 +218,14 @@ impl MintBuilder {
             .await?;
 
         if let Some(bytes) = bytes_opt {
-            if let Ok(info) = serde_json::from_slice::<MintInfo>(&bytes) {
+            if let Ok(mut info) = serde_json::from_slice::<MintInfo>(&bytes) {
+                info.demo = None;
+                for method in info.nuts.nut04.methods.iter_mut() {
+                    method.network = None;
+                }
+                for method in info.nuts.nut05.methods.iter_mut() {
+                    method.network = None;
+                }
                 self.mint_info = info;
             } else {
                 // If parsing fails, leave the current builder state untouched
@@ -273,12 +289,40 @@ impl MintBuilder {
     /// before any attempt to read from the database, which avoids first-run
     /// failures when the DB is empty.
     pub fn current_mint_info(&self) -> MintInfo {
-        self.mint_info.clone()
+        let mut mint_info = self.mint_info.clone();
+
+        // NUT-06: a simulated backend or test network on any method makes this a demo mint.
+        if self.processor_demo {
+            mint_info.demo = Some(true);
+        }
+        for (key, network) in &self.processor_networks {
+            for method in mint_info.nuts.nut04.methods.iter_mut() {
+                if method.unit == key.unit && method.method == key.method {
+                    method.network = network.clone();
+                }
+            }
+            for method in mint_info.nuts.nut05.methods.iter_mut() {
+                if method.unit == key.unit && method.method == key.method {
+                    method.network = network.clone();
+                }
+            }
+        }
+
+        mint_info
     }
 
     /// Set terms of service URL
     pub fn with_tos_url(mut self, tos_url: String) -> Self {
         self.mint_info.tos_url = Some(tos_url);
+        self
+    }
+
+    /// Mark the mint's ecash as not backed by real funds
+    ///
+    /// A payment processor that is simulated or on a test network marks the
+    /// mint as a demo mint whatever is set here.
+    pub fn with_demo(mut self, demo: bool) -> Self {
+        self.mint_info.demo = demo.then_some(true);
         self
     }
 
@@ -456,6 +500,17 @@ impl MintBuilder {
 
         let settings = payment_processor.get_settings().await?;
 
+        if settings.simulated
+            || settings
+                .network
+                .as_ref()
+                .is_some_and(Network::is_test_network)
+        {
+            self.processor_demo = true;
+        }
+        self.processor_networks
+            .insert(key.clone(), settings.network.clone());
+
         match method {
             // Handle bolt11 methods
             PaymentMethod::Known(KnownMethod::Bolt11) => {
@@ -477,6 +532,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt11".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Bolt11 {
@@ -491,6 +547,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt11".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: Some(MeltMethodOptions::Bolt11 {
@@ -509,6 +566,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt12".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Bolt12 {
@@ -523,6 +581,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Bolt12".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None, // No bolt12-specific options in NUT05 yet
@@ -540,6 +599,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: None,
+                        network: settings.network.clone(),
                         min_amount: Some(limits.mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Custom {}),
@@ -552,6 +612,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: None,
+                        network: settings.network.clone(),
                         min_amount: Some(limits.melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None, // No custom-specific options in NUT05 yet
@@ -581,6 +642,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Onchain".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(mint_min),
                         max_amount: Some(limits.mint_max),
                         options: Some(MintMethodOptions::Onchain {
@@ -595,6 +657,7 @@ impl MintBuilder {
                         method: method.clone(),
                         unit: unit.clone(),
                         method_name: Some("Onchain".to_string()),
+                        network: settings.network.clone(),
                         min_amount: Some(melt_min),
                         max_amount: Some(limits.melt_max),
                         options: None,
@@ -726,8 +789,10 @@ impl MintBuilder {
                 .await?;
         }
 
+        let mint_info = self.current_mint_info();
+
         if self.blind_auth_configured
-            && self.mint_info.nuts.nut22.is_some()
+            && mint_info.nuts.nut22.is_some()
             && self.auth_localstore.is_none()
         {
             return Err(Error::Custom(
@@ -751,7 +816,7 @@ impl MintBuilder {
             }
 
             return Mint::new_with_auth(
-                self.mint_info,
+                mint_info,
                 signatory,
                 self.localstore,
                 auth_localstore,
@@ -762,7 +827,7 @@ impl MintBuilder {
             .await;
         }
         Mint::new(
-            self.mint_info,
+            mint_info,
             signatory,
             self.localstore,
             self.payment_processors,
@@ -922,6 +987,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: Some(Bolt11Settings {
                 mpp: false,
                 amountless: false,
@@ -1155,6 +1222,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1215,6 +1284,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: Some(Bolt11Settings {
                 mpp: false,
                 amountless: false,
@@ -1280,6 +1351,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1306,6 +1379,134 @@ mod tests {
         assert_eq!(mint_info.nuts.nut05.methods.len(), 1);
     }
 
+    fn bolt11_processor(network: Option<Network>, simulated: bool) -> DynMintPayment {
+        Arc::new(MockPaymentProcessor {
+            settings: SettingsResponse {
+                unit: "sat".to_string(),
+                network,
+                simulated,
+                bolt11: Some(Bolt11Settings {
+                    mpp: false,
+                    amountless: false,
+                    invoice_description: false,
+                }),
+                bolt12: None,
+                onchain: None,
+                custom: HashMap::new(),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn test_add_payment_processor_advertises_network_and_demo() {
+        for (network, simulated, demo) in [
+            (Some(Network::Bitcoin), false, None),
+            (Some(Network::Regtest), false, Some(true)),
+            (Some(Network::Signet), false, Some(true)),
+            (Some(Network::from("liquid")), false, None),
+            (None, false, None),
+            (None, true, Some(true)),
+            (Some(Network::Bitcoin), true, Some(true)),
+        ] {
+            let localstore = Arc::new(memory::empty().await.unwrap());
+            let mut builder = MintBuilder::new(localstore);
+
+            builder
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    PaymentMethod::Known(KnownMethod::Bolt11),
+                    MintMeltLimits::new(100, 10000),
+                    bolt11_processor(network.clone(), simulated),
+                )
+                .await
+                .unwrap();
+
+            let mint_info = builder.current_mint_info();
+            assert_eq!(mint_info.demo, demo);
+            assert_eq!(mint_info.nuts.nut04.methods[0].network, network);
+            assert_eq!(mint_info.nuts.nut05.methods[0].network, network);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_processor_demo_survives_later_builder_calls() {
+        let localstore = Arc::new(memory::empty().await.unwrap());
+        let mut builder = MintBuilder::new(localstore);
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(100, 10000),
+                bolt11_processor(Some(Network::Regtest), false),
+            )
+            .await
+            .unwrap();
+
+        let builder = builder.with_demo(false);
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+
+        let builder = builder.with_mint_info(MintInfo::default());
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_stored_demo_and_network_follow_current_processors() {
+        let bolt11 = PaymentMethod::Known(KnownMethod::Bolt11);
+        for (stored, current, simulated) in [
+            // A demo mint moved to a real backend.
+            (Some(Network::Regtest), Some(Network::Bitcoin), false),
+            // A mint stored before the fields existed, now on a test network.
+            (None, Some(Network::Signet), false),
+            (Some(Network::Bitcoin), None, true),
+        ] {
+            let localstore = Arc::new(memory::empty().await.unwrap());
+            let mut first = MintBuilder::new(localstore.clone());
+            first
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    bolt11.clone(),
+                    MintMeltLimits::new(100, 10000),
+                    bolt11_processor(stored.clone(), false),
+                )
+                .await
+                .unwrap();
+            let stored_info = first.current_mint_info();
+            let stored_demo = stored_info.demo;
+            let mint = first
+                .build_with_seed(localstore.clone(), &[7; 32])
+                .await
+                .unwrap();
+            mint.set_mint_info(stored_info).await.unwrap();
+
+            let mut builder = MintBuilder::new(localstore);
+            builder.init_from_db_if_present().await.unwrap();
+            builder
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    bolt11.clone(),
+                    MintMeltLimits::new(100, 10000),
+                    bolt11_processor(current.clone(), simulated),
+                )
+                .await
+                .unwrap();
+
+            let mint_info = builder.current_mint_info();
+            let demo = simulated || current.as_ref().is_some_and(Network::is_test_network);
+            assert_ne!(mint_info.demo, stored_demo);
+            assert_eq!(mint_info.demo, demo.then_some(true));
+            for network in mint_info
+                .nuts
+                .nut04
+                .methods
+                .iter()
+                .map(|method| &method.network)
+                .chain(mint_info.nuts.nut05.methods.iter().map(|m| &m.network))
+            {
+                assert_eq!(network, &current);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_add_payment_processor_bolt12() {
         let localstore = Arc::new(memory::empty().await.unwrap());
@@ -1329,6 +1530,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: Some(bolt12_settings),
             onchain: None,
@@ -1394,6 +1597,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1444,6 +1649,8 @@ mod tests {
         let method = PaymentMethod::Custom(method_name.clone());
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1491,6 +1698,8 @@ mod tests {
         // Settings with no custom methods
         let settings = SettingsResponse {
             unit: "usd".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: None,
@@ -1531,6 +1740,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1578,6 +1789,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1614,6 +1827,8 @@ mod tests {
 
         let settings = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: None,
             onchain: Some(OnchainSettings {
@@ -1672,6 +1887,8 @@ mod tests {
         };
         let settings1 = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: Some(bolt11_settings),
             bolt12: None,
             onchain: None,
@@ -1697,6 +1914,8 @@ mod tests {
         };
         let settings2 = SettingsResponse {
             unit: "sat".to_string(),
+            network: None,
+            simulated: false,
             bolt11: None,
             bolt12: Some(bolt12_settings),
             onchain: None,

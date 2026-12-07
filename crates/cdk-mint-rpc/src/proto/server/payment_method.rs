@@ -52,6 +52,9 @@ impl MintRPCServer {
                     .as_ref()
                     .and_then(|s| s.method_name.clone())
             }),
+            network: current_nut04_settings
+                .as_ref()
+                .and_then(|s| s.network.clone()),
             min_amount: min_amount
                 .map(Amount::from)
                 .or_else(|| current_nut04_settings.as_ref().and_then(|s| s.min_amount)),
@@ -157,6 +160,9 @@ impl MintRPCServer {
                     .as_ref()
                     .and_then(|s| s.method_name.clone())
             }),
+            network: current_nut05_settings
+                .as_ref()
+                .and_then(|s| s.network.clone()),
             min_amount: min_amount
                 .map(Amount::from)
                 .or_else(|| current_nut05_settings.as_ref().and_then(|s| s.min_amount)),
@@ -330,6 +336,7 @@ mod tests {
             method: PaymentMethod::Known(KnownMethod::Bolt12),
             unit: CurrencyUnit::Sat,
             method_name: Some("Bolt12".to_string()),
+            network: None,
             min_amount: Some(Amount::from(1)),
             max_amount: Some(Amount::from(1_000)),
             options: Some(cdk::nuts::nut04::MintMethodOptions::Bolt12 { description: true }),

@@ -53,7 +53,7 @@ impl Cln {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     use cdk::cdk_payment::MintPayment;
@@ -64,15 +64,58 @@ mod tests {
     use crate::config::Settings;
     use crate::setup::PaymentBackendSetup;
 
+    /// Answers one `getinfo` on a CLN RPC socket
+    async fn serve_getinfo(listener: tokio::net::UnixListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, _) = listener.accept().await.expect("CLN connection");
+        let mut request = Vec::new();
+        while !request.ends_with(b"\n\n") {
+            let mut chunk = [0; 1024];
+            let read = stream.read(&mut chunk).await.expect("CLN request");
+            assert_ne!(read, 0, "CLN request ended early");
+            request.extend_from_slice(&chunk[..read]);
+        }
+        let request: serde_json::Value = serde_json::from_slice(&request).expect("JSON request");
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {
+                "id": format!("02{}", "01".repeat(32)),
+                "alias": "test",
+                "color": "000000",
+                "num_peers": 0,
+                "num_pending_channels": 0,
+                "num_active_channels": 0,
+                "num_inactive_channels": 0,
+                "version": "test",
+                "lightning-dir": "/tmp",
+                "blockheight": 1,
+                "network": "regtest",
+                "fees_collected_msat": 0,
+                "address": []
+            }
+        });
+        stream
+            .write_all(format!("{response}\n\n").as_bytes())
+            .await
+            .expect("CLN response");
+    }
+
     #[tokio::test]
     async fn bolt12_false_removes_bolt12_from_cln_capabilities() {
+        let rpc_path =
+            std::env::temp_dir().join(format!("cdk-mintd-cln-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&rpc_path);
+        let listener = tokio::net::UnixListener::bind(&rpc_path).expect("CLN socket");
+
         let config = {
             let _guard = crate::test_utils::env_lock();
             let previous_bolt12 = std::env::var_os(ENV_CLN_BOLT12);
             std::env::set_var(ENV_CLN_BOLT12, "false");
 
             let config = Cln {
-                rpc_path: PathBuf::from("/nonexistent/lightning-rpc"),
+                rpc_path: rpc_path.clone(),
                 ..Default::default()
             }
             .from_env();
@@ -87,16 +130,19 @@ mod tests {
         assert!(!config.bolt12, "the environment override must be applied");
 
         let kv_store = Arc::new(memory::empty().await.expect("in-memory database"));
-        let backend = config
-            .setup(
-                &Settings::default(),
+        let settings = Settings::default();
+        let (backend, ()) = tokio::join!(
+            config.setup(
+                &settings,
                 CurrencyUnit::Sat,
                 None,
                 Path::new("."),
                 Some(kv_store),
-            )
-            .await
-            .expect("CLN setup does not connect eagerly");
+            ),
+            serve_getinfo(listener)
+        );
+        let backend = backend.expect("CLN setup");
+        let _ = std::fs::remove_file(&rpc_path);
 
         let capabilities = backend.get_settings().await.expect("CLN capabilities");
         assert!(
