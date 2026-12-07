@@ -78,8 +78,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-3-08** | Part 3 | Med-High | Pre-existing | `cache_post_melt_custom` unconditionally caches non-terminal `Pending` / `Failed` responses | [x] | [x] | [x] | `891fb742b` |
 | **R2-4-01** | Part 4 | Critical | Regression P1-01 | Bark `SigningAttemptAdvanced` retries permanently fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` | [x] | [x] | [x] | `4799b37dd` |
 | **R2-4-02** | Part 4 | High | Regression P3-08 | Follower `post_bark_receive_secret` allows overwriting consensus-accepted receive secret -> permanent `ProjectionInvalid` halt | [x] | [x] | [x] | `0762e1f30` |
-| **R2-4-03** | Part 4 | High | Pre-existing | Bark `select_recovery_step`, `reconcile_maintenance`, and actor failover (`intent.actor`/`plan.actor` vs `action.actor`) deadlock recovery & payments | [x] | [x] | [x] | committed below |
-| **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [ ] | [ ] | [ ] | — |
+| **R2-4-03** | Part 4 | High | Pre-existing | Bark `select_recovery_step`, `reconcile_maintenance`, and actor failover (`intent.actor`/`plan.actor` vs `action.actor`) deadlock recovery & payments | [x] | [x] | [x] | `a121d107b` |
+| **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [x] | [x] | [x] | committed below |
 | **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [ ] | [ ] | [ ] | — |
 | **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [ ] | [ ] | [ ] | — |
 | **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [ ] | [ ] | [ ] | — |
@@ -602,7 +602,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-4-04 (Review #31): `validate_bark_recovery_package_set` Does Not Bind `package.parent` to `plan.artifacts`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/projection.rs:2029-2120` (`validate_bark_recovery_package_set`)
 - **Root Cause:** `validate_bark_recovery_package_set` validates CPFP change allocations and recovery inputs, but never verifies that each `package.parent` matches a P2A exit transaction committed in `plan.artifacts`.

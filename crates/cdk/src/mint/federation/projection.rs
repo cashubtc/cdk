@@ -2060,7 +2060,7 @@ impl Mint {
 }
 
 #[cfg(feature = "federation-bark")]
-async fn validate_bark_recovery_package_set(
+pub(super) async fn validate_bark_recovery_package_set(
     mint: &Mint,
     config: &super::FederationRuntimeConfig,
     plan_operation_id: FederationOperationId,
@@ -2091,6 +2091,7 @@ async fn validate_bark_recovery_package_set(
             "recovery package set differs from the accepted exit plan",
         ));
     }
+    validate_bark_recovery_package_parents(plan, package_set)?;
     let wallet = config
         .public_config()
         .frost_wallet
@@ -2148,6 +2149,54 @@ async fn validate_bark_recovery_package_set(
                     "recovery CPFP input is not an accepted spendable recovery output",
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "federation-bark")]
+fn validate_bark_recovery_package_parents(
+    plan: &FederationBarkActionPlan,
+    package_set: &FederationBarkCpfpPackageSet,
+) -> Result<(), Error> {
+    let mut expected_parents = BTreeSet::new();
+    for artifact in plan
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Transaction)
+    {
+        let transaction: cdk_common::bitcoin::Transaction =
+            cdk_common::bitcoin::consensus::deserialize(&artifact.bytes).map_err(|_| {
+                bark_state_error("accepted exit plan contains an invalid transaction artifact")
+            })?;
+        if cdk_common::bitcoin::consensus::serialize(&transaction) != artifact.bytes {
+            return Err(bark_state_error(
+                "accepted exit plan contains a non-canonical transaction artifact",
+            ));
+        }
+        if transaction
+            .output
+            .iter()
+            .filter(|output| output.script_pubkey == cdk_common::bitcoin::ScriptBuf::new_p2a())
+            .count()
+            == 1
+        {
+            expected_parents.insert(artifact.bytes.as_slice());
+        }
+    }
+    if expected_parents.is_empty() || package_set.packages.len() != expected_parents.len() {
+        return Err(bark_state_error(
+            "recovery package set does not match accepted exit plan parent transactions",
+        ));
+    }
+    let mut seen_parents = BTreeSet::new();
+    for package in &package_set.packages {
+        let parent_bytes = cdk_common::bitcoin::consensus::serialize(&package.parent);
+        if !expected_parents.contains(parent_bytes.as_slice()) || !seen_parents.insert(parent_bytes)
+        {
+            return Err(bark_state_error(
+                "recovery package parent does not match an accepted exit plan transaction",
+            ));
         }
     }
     Ok(())

@@ -2300,3 +2300,311 @@ async fn batch_apply_with_repeated_operation_id_across_window_applies_earlier_en
         "application_next_index must not stall at index 0"
     );
 }
+
+#[cfg(feature = "federation-bark")]
+#[tokio::test]
+async fn validate_bark_recovery_package_set_binds_parents_to_plan_artifacts() {
+    use cdk_common::bitcoin::hashes::Hash;
+    use cdk_common::bitcoin::{
+        absolute, consensus, transaction, Amount as BtcAmount, BlockHash, OutPoint, ScriptBuf,
+        Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use cdk_common::federation::{
+        FederationAddressAllocationScope, FederationAddressKeychain, FederationAllocatedAddressRef,
+        FederationChainObservation, FederationChainSourceDescriptor, FederationChainSourceScope,
+        FederationDepositConfirmation, FederationDepositObservation,
+    };
+    use cdk_federation_bark::{
+        federation_bark_cpfp_allocation_quote, federation_bark_digest,
+        federation_bark_recovery_application, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkActionTransition, FederationBarkArtifact,
+        FederationBarkArtifactKind, FederationBarkCpfpPackage, FederationBarkCpfpPackageSet,
+        FederationBarkDigest, FederationBarkExternalId, FederationBarkRecoveryInput,
+        FederationBarkSemanticPhase, FEDERATION_BARK_OPERATION_VERSION,
+    };
+
+    let runtimes = runtimes_with_bark_application();
+    let runtime = runtimes[0].clone();
+    let (mint, _localstore) = federated_test_mint(runtime.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let public = runtime.public_config();
+    let wallet = public.frost_wallet.as_ref().expect("frost wallet");
+    let recovery = federation_bark_recovery_application(public)
+        .expect("recovery lookup")
+        .expect("recovery app");
+    let scope = FederationAddressAllocationScope {
+        application_id: recovery.application_id(),
+        application_key_epoch: recovery.application_key_epoch(),
+    };
+    let action_id = FederationBarkActionId::from_bytes([41; 32]).expect("action id");
+    let plan_op_id = FederationOperationId::from_bytes([42; 32]);
+    let m1 = MemberId::new(1).expect("m1");
+    let m2 = MemberId::new(2).expect("m2");
+
+    let make_p2a_tx = |seed: u8| Transaction {
+        version: transaction::Version(3),
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: BtcAmount::from_sat(240),
+            script_pubkey: ScriptBuf::new_p2a(),
+        }],
+    };
+    let real_parent = make_p2a_tx(0x11);
+    let fabricated_parent = make_p2a_tx(0x22);
+
+    // 1. Allocate external recovery funding address and fund it with a spendable UTXO.
+    let funding_quote = "bark-recovery-funding".to_string();
+    let alloc_ext = runtime
+        .address_allocation_operation(
+            funding_quote.clone(),
+            scope.application_id,
+            scope.application_key_epoch,
+            FederationAddressKeychain::External,
+        )
+        .expect("external allocation op");
+    let entry_ext = appended_entry(&mut journal, alloc_ext);
+    persist_and_apply_entry(&mint, &entry_ext).await;
+
+    // 2. Allocate CPFP change addresses for both real_parent and fabricated_parent.
+    for parent in [&real_parent, &fabricated_parent] {
+        let change_quote = federation_bark_cpfp_allocation_quote(action_id, parent.compute_txid());
+        let alloc_int = runtime
+            .address_allocation_operation(
+                change_quote,
+                scope.application_id,
+                scope.application_key_epoch,
+                FederationAddressKeychain::Internal,
+            )
+            .expect("internal allocation op");
+        let entry_int = appended_entry(&mut journal, alloc_int);
+        persist_and_apply_entry(&mint, &entry_int).await;
+    }
+
+    let allocations = mint
+        .federation_address_allocation_state()
+        .await
+        .expect("allocations");
+    let ext_alloc = allocations
+        .allocation(scope, &funding_quote)
+        .expect("ext alloc")
+        .clone();
+    let recovery_script = recovery
+        .derive_script(public, &wallet.root, false, ext_alloc.derivation_index)
+        .expect("recovery script");
+    let recovery_outpoint = OutPoint::new(Txid::from_byte_array([0x55; 32]), 0);
+    let recovery_outpoint_2 = OutPoint::new(Txid::from_byte_array([0x56; 32]), 0);
+    let recovery_txout = TxOut {
+        value: BtcAmount::from_sat(20_000),
+        script_pubkey: recovery_script,
+    };
+    let to_alloc_ref = |alloc: &FederationAddressAllocation| FederationAllocatedAddressRef {
+        application_id: scope.application_id,
+        application_key_epoch: scope.application_key_epoch,
+        quote: alloc.quote.clone(),
+        keychain: alloc.keychain,
+        derivation_index: alloc.derivation_index,
+    };
+    let ext_alloc_ref = to_alloc_ref(&ext_alloc);
+    for outpoint in [recovery_outpoint, recovery_outpoint_2] {
+        for observer_runtime in [&runtimes[0], &runtimes[1]] {
+            let deposit_obs = FederationChainObservation::Deposit(FederationDepositObservation {
+                allocation: ext_alloc_ref.clone(),
+                outpoint,
+                txout: recovery_txout.clone(),
+                confirmation: Some(FederationDepositConfirmation {
+                    block_hash: BlockHash::from_byte_array([0x66; 32]),
+                    block_height: 100,
+                    confirmation_depth: 6,
+                }),
+                observation_epoch: 0,
+                observer: observer_runtime.member_id(),
+                source: FederationChainSourceDescriptor::new(
+                    FederationChainSourceScope::Shared,
+                    "shared-regtest-source",
+                )
+                .expect("source"),
+            });
+            let obs_env = observer_runtime
+                .chain_observation_operation(deposit_obs)
+                .expect("deposit obs op");
+            let entry_obs = appended_entry(&mut journal, obs_env);
+            persist_and_apply_entry(&mint, &entry_obs).await;
+        }
+    }
+
+    let build_package = |parent: Transaction, outpoint: OutPoint| -> FederationBarkCpfpPackage {
+        let change_quote = federation_bark_cpfp_allocation_quote(action_id, parent.compute_txid());
+        let change_alloc = allocations
+            .allocation(scope, &change_quote)
+            .expect("change alloc");
+        let change_script = recovery
+            .derive_script(public, &wallet.root, true, change_alloc.derivation_index)
+            .expect("change script");
+        let unsigned_child = Transaction {
+            version: transaction::Version(3),
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(parent.compute_txid(), 0),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                },
+                TxIn {
+                    previous_output: outpoint,
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                },
+            ],
+            output: vec![TxOut {
+                value: BtcAmount::from_sat(19_240),
+                script_pubkey: change_script.clone(),
+            }],
+        };
+        FederationBarkCpfpPackage::new(
+            parent,
+            vec![FederationBarkRecoveryInput {
+                outpoint,
+                previous_output: recovery_txout.clone(),
+                allocation: ext_alloc_ref.clone(),
+            }],
+            to_alloc_ref(change_alloc),
+            change_script.into_bytes(),
+            unsigned_child,
+            1_000,
+            2_000,
+        )
+        .expect("cpfp package")
+    };
+
+    let real_parent_bytes = consensus::serialize(&real_parent);
+    let real_parent_artifact = FederationBarkArtifact {
+        kind: FederationBarkArtifactKind::Transaction,
+        hash: federation_bark_digest(&real_parent_bytes).expect("digest"),
+        bytes: real_parent_bytes,
+    };
+    let plan = FederationBarkActionPlan {
+        version: FEDERATION_BARK_OPERATION_VERSION,
+        action_id,
+        quote: None,
+        kind: FederationBarkActionKind::EmergencyExit,
+        actor: m1,
+        predecessor_operation_id: FederationOperationId::from_bytes([40; 32]),
+        payment_hash: None,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        revocation_locator: None,
+        external_amount: Amount::from(50_000),
+        fee_amount: Amount::from(2_000),
+        fee_bound: Amount::from(2_000),
+        certified_receive_htlcs: None,
+        artifacts: vec![real_parent_artifact],
+        external_id: FederationBarkExternalId::from_bytes([43; 32]).expect("ext id"),
+        signer_set: vec![m1, m2],
+        attempt: 1,
+        expires_at: 500,
+    };
+
+    let make_transition = |packages: Vec<FederationBarkCpfpPackage>| {
+        let package_set =
+            FederationBarkCpfpPackageSet::new(action_id, plan_op_id, m1, 1, vec![m1, m2], packages)
+                .expect("package set");
+        FederationBarkActionTransition {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: None,
+            phase: FederationBarkSemanticPhase::ExitRegistered,
+            actor: m1,
+            plan_operation_id: plan_op_id,
+            predecessor_operation_id: plan_op_id,
+            payment_hash: None,
+            attempt: 1,
+            signer_set: vec![m1, m2],
+            request_hash: FederationBarkDigest::from_bytes([44; 32]).expect("req"),
+            result_hash: FederationBarkDigest::from_bytes([45; 32]).expect("res"),
+            evidence_certificate: None,
+            external_id: plan.external_id,
+            artifacts: vec![package_set.artifact().expect("package artifact")],
+            vtxo_transitions: Vec::new(),
+        }
+    };
+
+    // Legitimate package matching plan.artifacts succeeds.
+    let valid_transition =
+        make_transition(vec![build_package(real_parent.clone(), recovery_outpoint)]);
+    super::super::projection::validate_bark_recovery_package_set(
+        &mint,
+        &runtime,
+        plan_op_id,
+        &plan,
+        &valid_transition,
+    )
+    .await
+    .expect("package bound to plan.artifacts must succeed");
+
+    // Fabricated P2A parent not present in plan.artifacts MUST be rejected.
+    let fabricated_transition = make_transition(vec![build_package(
+        fabricated_parent.clone(),
+        recovery_outpoint,
+    )]);
+    assert!(
+        super::super::projection::validate_bark_recovery_package_set(
+            &mint,
+            &runtime,
+            plan_op_id,
+            &plan,
+            &fabricated_transition,
+        )
+        .await
+        .is_err(),
+        "package with fabricated P2A parent outside plan.artifacts must be rejected"
+    );
+
+    // Extra fabricated P2A parent alongside the real parent MUST also be rejected.
+    let mut extra_packages = vec![
+        build_package(real_parent.clone(), recovery_outpoint),
+        build_package(fabricated_parent.clone(), recovery_outpoint_2),
+    ];
+    extra_packages.sort_by_key(|package| package.parent.compute_txid());
+    let extra_transition = make_transition(extra_packages);
+    assert!(
+        super::super::projection::validate_bark_recovery_package_set(
+            &mint,
+            &runtime,
+            plan_op_id,
+            &plan,
+            &extra_transition,
+        )
+        .await
+        .is_err(),
+        "package set with extra fabricated parent must be rejected"
+    );
+
+    // Missing a planned P2A parent when plan.artifacts contains two P2A exits MUST be rejected.
+    let second_parent_bytes = consensus::serialize(&fabricated_parent);
+    let mut two_parent_plan = plan;
+    two_parent_plan.artifacts.push(FederationBarkArtifact {
+        kind: FederationBarkArtifactKind::Transaction,
+        hash: federation_bark_digest(&second_parent_bytes).expect("digest"),
+        bytes: second_parent_bytes,
+    });
+    assert!(
+        super::super::projection::validate_bark_recovery_package_set(
+            &mint,
+            &runtime,
+            plan_op_id,
+            &two_parent_plan,
+            &valid_transition,
+        )
+        .await
+        .is_err(),
+        "package set omitting a planned P2A parent must be rejected"
+    );
+}
