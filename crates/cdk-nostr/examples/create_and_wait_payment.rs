@@ -130,8 +130,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!("   Quote ID: {}", quote.id);
                                 println!("   Amount: {} {}", quote.amount, quote.unit);
                                 println!(
-                                    "   Timestamp: {}",
-                                    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+                                    "   Received at (unix): {}",
+                                    web_time::SystemTime::now()
+                                        .duration_since(web_time::UNIX_EPOCH)
+                                        .map(|elapsed| elapsed.as_secs())
+                                        .unwrap_or_default()
                                 );
                                 println!();
                             }
