@@ -3,14 +3,13 @@
 #![allow(clippy::use_debug)]
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fmt::{Debug, Formatter};
-use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use async_trait::async_trait;
 use bip39::Mnemonic;

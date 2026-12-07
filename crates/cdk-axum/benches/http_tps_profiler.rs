@@ -3,8 +3,6 @@
 #![allow(clippy::use_debug)]
 
 use std::collections::{HashMap, HashSet};
-use std::env;
-use std::fs;
 use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -12,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use bip39::Mnemonic;
 use cdk::dhke::{blind_message, construct_proofs};
