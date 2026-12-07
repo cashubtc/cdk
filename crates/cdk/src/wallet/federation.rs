@@ -1471,19 +1471,19 @@ impl FederatedMintConnector {
         )))
     }
 
-    async fn verify_quote_visible_to_threshold<F, Fut>(
+    async fn verify_quote_visible_to_threshold<T, F, Fut>(
         &self,
         quote_kind: &'static str,
         mut visibility_check: F,
-    ) -> Result<(), Error>
+    ) -> Result<T, Error>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = Result<(), Error>>,
+        Fut: Future<Output = Result<T, Error>>,
     {
         let mut last_error = None;
         for attempt in 1..=self.config.quote_visibility_attempts {
             match visibility_check().await {
-                Ok(()) => return Ok(()),
+                Ok(verified) => return Ok(verified),
                 Err(err) => {
                     last_error = Some(err);
                     if attempt < self.config.quote_visibility_attempts {
@@ -1505,24 +1505,28 @@ impl FederatedMintConnector {
 
     async fn verify_mint_quote_visible_to_threshold(
         &self,
+        request: &MintQuoteRequest,
         response: &MintQuoteResponse<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<MintQuoteResponse<String>, Error> {
         self.verify_quote_visible_to_threshold("mint", || {
-            self.mint_quote_visibility_check(response)
+            self.mint_quote_visibility_check(request, response)
         })
         .await
     }
 
-    async fn create_quote_with_fallback<R, F, Fut, Validate>(
+    async fn create_quote_with_fallback<R, F, Fut, Validate, Verify, VerifyFut>(
         &self,
         kind: &'static str,
         mut call_member: F,
         validate: Validate,
+        mut verify_visible: Verify,
     ) -> Result<R, Error>
     where
         F: FnMut(Arc<dyn MintConnector + Send + Sync>) -> Fut,
         Fut: Future<Output = Result<R, Error>>,
         Validate: Fn(&R) -> Result<(), Error>,
+        Verify: FnMut(R) -> VerifyFut,
+        VerifyFut: Future<Output = Result<R, Error>>,
     {
         let mut failures = Vec::new();
         for (member_id, connector) in self.ordered_quote_creation_connectors() {
@@ -1533,7 +1537,10 @@ impl FederatedMintConnector {
             .await
             {
                 Ok(Ok(response)) => match validate(&response) {
-                    Ok(()) => return Ok(response),
+                    Ok(()) => match verify_visible(response).await {
+                        Ok(verified_response) => return Ok(verified_response),
+                        Err(error) => failures.push(format!("member {member_id}: {error}")),
+                    },
                     Err(error) => failures.push(format!("member {member_id}: {error}")),
                 },
                 Ok(Err(error)) if error.is_definitive_failure() => {
@@ -1556,45 +1563,51 @@ impl FederatedMintConnector {
         &self,
         request: MintQuoteRequest,
     ) -> Result<MintQuoteResponse<String>, Error> {
-        let response = self
-            .create_quote_with_fallback(
-                "mint",
-                |connector| {
-                    let request = request.clone();
-                    async move { connector.post_mint_quote(request).await }
-                },
-                |response| validate_mint_quote_response(&request, response),
-            )
-            .await?;
-        // A valid created quote must become visible; visibility failure must not create another quote.
-        self.verify_mint_quote_visible_to_threshold(&response)
-            .await?;
-        Ok(response)
+        self.create_quote_with_fallback(
+            "mint",
+            |connector| {
+                let request = request.clone();
+                async move { connector.post_mint_quote(request).await }
+            },
+            |response| validate_mint_quote_response(&request, response),
+            |response| {
+                let request = request.clone();
+                async move {
+                    self.verify_mint_quote_visible_to_threshold(&request, &response)
+                        .await
+                }
+            },
+        )
+        .await
     }
 
     async fn create_melt_quote(
         &self,
         request: MeltQuoteRequest,
     ) -> Result<MeltQuoteCreateResponse<String>, Error> {
-        let response = self
-            .create_quote_with_fallback(
-                "melt",
-                |connector| {
-                    let request = request.clone();
-                    async move { connector.post_melt_quote(request).await }
-                },
-                |response| validate_melt_quote_response(&request, response),
-            )
-            .await?;
-        self.verify_melt_quote_visible_to_threshold(&response)
-            .await?;
-        Ok(response)
+        self.create_quote_with_fallback(
+            "melt",
+            |connector| {
+                let request = request.clone();
+                async move { connector.post_melt_quote(request).await }
+            },
+            |response| validate_melt_quote_response(&request, response),
+            |response| {
+                let request = request.clone();
+                async move {
+                    self.verify_melt_quote_visible_to_threshold(&request, &response)
+                        .await
+                }
+            },
+        )
+        .await
     }
 
     async fn mint_quote_visibility_check(
         &self,
+        request: &MintQuoteRequest,
         response: &MintQuoteResponse<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<MintQuoteResponse<String>, Error> {
         let method = response.method();
         let quote_id = response.quote().to_string();
         let member_responses = self
@@ -1605,31 +1618,32 @@ impl FederatedMintConnector {
             })
             .await?;
         let visible_response = self.aggregate_mint_quote_status_response(&member_responses)?;
-        if visible_response.method() != response.method()
-            || visible_response.quote() != response.quote()
-        {
+        validate_mint_quote_response(request, &visible_response)?;
+        if !mint_quote_creation_matches_visible(response, &visible_response) {
             return Err(Error::InvalidMintResponse(
-                "federation quote visibility returned a different quote".to_string(),
+                "federation quote visibility disagreed with coordinator response".to_string(),
             ));
         }
 
-        Ok(())
+        Ok(visible_response)
     }
 
     async fn verify_melt_quote_visible_to_threshold(
         &self,
+        request: &MeltQuoteRequest,
         response: &MeltQuoteCreateResponse<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<MeltQuoteCreateResponse<String>, Error> {
         self.verify_quote_visible_to_threshold("melt", || {
-            self.melt_quote_visibility_check(response)
+            self.melt_quote_visibility_check(request, response)
         })
         .await
     }
 
     async fn melt_quote_visibility_check(
         &self,
+        request: &MeltQuoteRequest,
         response: &MeltQuoteCreateResponse<String>,
-    ) -> Result<(), Error> {
+    ) -> Result<MeltQuoteCreateResponse<String>, Error> {
         let method = response.method();
         let quote_id = response.quote().ok_or_else(|| {
             Error::InvalidMintResponse(
@@ -1643,13 +1657,15 @@ impl FederatedMintConnector {
                 async move { connector.get_melt_quote_status(method, &quote_id).await }
             })
             .await?;
-        if visible_response.method() != response.method() || visible_response.quote() != quote_id {
+        let visible_create = melt_quote_create_response_from_status(visible_response);
+        validate_melt_quote_response(request, &visible_create)?;
+        if !melt_quote_creation_matches_visible(response, &visible_create) {
             return Err(Error::InvalidMintResponse(
-                "federation melt quote visibility returned a different quote".to_string(),
+                "federation melt quote visibility disagreed with coordinator response".to_string(),
             ));
         }
 
-        Ok(())
+        Ok(visible_create)
     }
 
     fn valid_member_share_set(
@@ -2089,12 +2105,161 @@ fn validate_mint_quote_response(
     request: &MintQuoteRequest,
     response: &MintQuoteResponse<String>,
 ) -> Result<(), Error> {
-    if response.quote().is_empty() || response.method() != request.method() {
+    if response.quote().is_empty()
+        || response.request().is_empty()
+        || response.method() != request.method()
+    {
         return Err(Error::InvalidMintResponse(
             "federation member returned an unusable mint quote or a different method".to_string(),
         ));
     }
+    let matches_request = match (request, response) {
+        (MintQuoteRequest::Bolt11(req), MintQuoteResponse::Bolt11(resp)) => {
+            resp.unit.as_ref().is_none_or(|unit| unit == &req.unit)
+                && resp.amount.is_none_or(|amount| amount == req.amount)
+                && (req.pubkey.is_none() || resp.pubkey == req.pubkey)
+        }
+        (MintQuoteRequest::Bolt12(req), MintQuoteResponse::Bolt12(resp)) => {
+            resp.unit == req.unit
+                && (req.amount.is_none() || resp.amount == req.amount)
+                && resp.pubkey == req.pubkey
+        }
+        (MintQuoteRequest::Onchain(req), MintQuoteResponse::Onchain(resp)) => {
+            resp.unit == req.unit && resp.pubkey == req.pubkey
+        }
+        (
+            MintQuoteRequest::Custom {
+                method,
+                request: req,
+            },
+            MintQuoteResponse::Custom {
+                method: resp_method,
+                response: resp,
+            },
+        ) => {
+            method == resp_method
+                && resp.unit.as_ref().is_none_or(|unit| unit == &req.unit)
+                && (req.amount.is_none() || resp.amount == req.amount)
+                && (req.pubkey.is_none() || resp.pubkey == req.pubkey)
+        }
+        _ => false,
+    };
+    if !matches_request {
+        return Err(Error::InvalidMintResponse(
+            "federation mint quote response does not match requested terms".to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn mint_quote_creation_matches_visible(
+    created: &MintQuoteResponse<String>,
+    visible: &MintQuoteResponse<String>,
+) -> bool {
+    match (created, visible) {
+        (MintQuoteResponse::Bolt11(a), MintQuoteResponse::Bolt11(b)) => {
+            a.quote == b.quote
+                && a.request == b.request
+                && a.amount == b.amount
+                && a.unit == b.unit
+                && a.expiry == b.expiry
+                && a.pubkey == b.pubkey
+        }
+        (MintQuoteResponse::Bolt12(a), MintQuoteResponse::Bolt12(b)) => {
+            a.quote == b.quote
+                && a.request == b.request
+                && a.amount == b.amount
+                && a.unit == b.unit
+                && a.expiry == b.expiry
+                && a.pubkey == b.pubkey
+        }
+        (MintQuoteResponse::Onchain(a), MintQuoteResponse::Onchain(b)) => {
+            a.quote == b.quote
+                && a.request == b.request
+                && a.unit == b.unit
+                && a.expiry == b.expiry
+                && a.pubkey == b.pubkey
+        }
+        (
+            MintQuoteResponse::Custom {
+                method: ma,
+                response: a,
+            },
+            MintQuoteResponse::Custom {
+                method: mb,
+                response: b,
+            },
+        ) => {
+            ma == mb
+                && a.quote == b.quote
+                && a.request == b.request
+                && a.method == b.method
+                && a.amount == b.amount
+                && a.unit == b.unit
+                && a.expiry == b.expiry
+                && a.pubkey == b.pubkey
+                && a.extra == b.extra
+        }
+        _ => false,
+    }
+}
+
+fn melt_quote_create_response_from_status(
+    response: MeltQuoteResponse<String>,
+) -> MeltQuoteCreateResponse<String> {
+    match response {
+        MeltQuoteResponse::Bolt11(r) => MeltQuoteCreateResponse::Bolt11(r),
+        MeltQuoteResponse::Bolt12(r) => MeltQuoteCreateResponse::Bolt12(r),
+        MeltQuoteResponse::Onchain(r) => MeltQuoteCreateResponse::Onchain(r),
+        MeltQuoteResponse::Custom(r) => MeltQuoteCreateResponse::Custom(r),
+    }
+}
+
+fn melt_quote_creation_matches_visible(
+    created: &MeltQuoteCreateResponse<String>,
+    visible: &MeltQuoteCreateResponse<String>,
+) -> bool {
+    match (created, visible) {
+        (MeltQuoteCreateResponse::Bolt11(a), MeltQuoteCreateResponse::Bolt11(b)) => {
+            a.quote == b.quote
+                && a.amount == b.amount
+                && a.fee_reserve == b.fee_reserve
+                && a.expiry == b.expiry
+                && a.request == b.request
+                && a.unit == b.unit
+                && a.method == b.method
+        }
+        (MeltQuoteCreateResponse::Bolt12(a), MeltQuoteCreateResponse::Bolt12(b)) => {
+            a.quote == b.quote
+                && a.amount == b.amount
+                && a.fee_reserve == b.fee_reserve
+                && a.expiry == b.expiry
+                && a.request == b.request
+                && a.unit == b.unit
+                && a.method == b.method
+        }
+        (MeltQuoteCreateResponse::Onchain(a), MeltQuoteCreateResponse::Onchain(b)) => {
+            a.quote == b.quote
+                && a.amount == b.amount
+                && a.unit == b.unit
+                && a.method == b.method
+                && a.expiry == b.expiry
+                && a.request == b.request
+                && a.fee_options == b.fee_options
+        }
+        (MeltQuoteCreateResponse::Custom((ma, a)), MeltQuoteCreateResponse::Custom((mb, b))) => {
+            ma == mb
+                && a.quote == b.quote
+                && a.method == b.method
+                && a.amount == b.amount
+                && a.fee_reserve == b.fee_reserve
+                && a.expiry == b.expiry
+                && a.request == b.request
+                && a.unit == b.unit
+                && a.extra == b.extra
+        }
+        _ => false,
+    }
 }
 
 fn validate_melt_quote_response(
@@ -2104,6 +2269,27 @@ fn validate_melt_quote_response(
     if response.quote().is_none_or(String::is_empty) || response.method() != request.method() {
         return Err(Error::InvalidMintResponse(
             "federation member returned an unusable melt quote or a different method".to_string(),
+        ));
+    }
+    let matches_request = match (request, response) {
+        (MeltQuoteRequest::Bolt11(req), MeltQuoteCreateResponse::Bolt11(resp)) => {
+            resp.unit.as_ref().is_none_or(|unit| unit == &req.unit)
+        }
+        (MeltQuoteRequest::Bolt12(req), MeltQuoteCreateResponse::Bolt12(resp)) => {
+            resp.unit.as_ref().is_none_or(|unit| unit == &req.unit)
+        }
+        (MeltQuoteRequest::Onchain(req), MeltQuoteCreateResponse::Onchain(resp)) => {
+            resp.unit == req.unit && resp.amount == req.amount
+        }
+        (MeltQuoteRequest::Custom(req), MeltQuoteCreateResponse::Custom((resp_method, resp))) => {
+            resp_method.as_str() == req.method.as_str()
+                && resp.unit.as_ref().is_none_or(|unit| unit == &req.unit)
+        }
+        _ => false,
+    };
+    if !matches_request {
+        return Err(Error::InvalidMintResponse(
+            "federation melt quote response does not match requested terms".to_string(),
         ));
     }
 

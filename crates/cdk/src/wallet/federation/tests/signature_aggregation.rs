@@ -558,7 +558,7 @@ async fn local_federated_members_reject_sliding_window_swap_output_attack() {
         3,
         &melt_quote_id,
         &melt_invoice,
-        1000,
+        1,
     )
     .await;
     let views = [
