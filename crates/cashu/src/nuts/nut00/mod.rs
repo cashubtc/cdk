@@ -163,6 +163,16 @@ fn ys<'a, I: Iterator<Item = &'a Proof>>(proofs: I) -> Result<Vec<PublicKey>, Er
     proofs.map(Proof::y).collect::<Result<Vec<PublicKey>, _>>()
 }
 
+/// Strip wallet-only metadata (`dleq` and `p2pk_e`) from owned proofs in one pass
+/// before sending them in a mint request.
+pub(super) fn strip_wallet_metadata(mut proofs: Proofs) -> Proofs {
+    for proof in &mut proofs {
+        proof.dleq = None;
+        proof.p2pk_e = None;
+    }
+    proofs
+}
+
 /// NUT00 Error
 #[derive(Debug, Error)]
 pub enum Error {
@@ -1384,13 +1394,40 @@ impl PartialOrd for PreMintSecrets {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
     use std::str::FromStr;
 
     use super::*;
+
+    /// Shared test fixture carrying a P2PK witness signature plus wallet-only
+    /// metadata (`dleq` and `p2pk_e`).
+    pub(crate) fn proof_with_wallet_metadata() -> Proof {
+        let mut proof: Proof = serde_json::from_str(
+            r#"{
+                "amount": 2,
+                "id": "00bfa73302d12ffd",
+                "secret": "[\"P2PK\",{\"nonce\":\"c7f280eb55c1e8564e03db06973e94bc9b666d9e1ca42ad278408fe625950303\",\"data\":\"030d8acedfe072c9fa449a1efe0817157403fbec460d8e79f957966056e5dd76c1\",\"tags\":[[\"sigflag\",\"SIG_ALL\"]]}]",
+                "C": "02c97ee3d1db41cf0a3ddb601724be8711a032950811bf326f8219c50c4808d3cd",
+                "witness": "{\"signatures\":[\"ce017ca25b1b97df2f72e4b49f69ac26a240ce14b3690a8fe619d41ccc42d3c1282e073f85acd36dc50011638906f35b56615f24e4d03e8effe8257f6a808538\"]}"
+            }"#,
+        )
+        .unwrap();
+        proof.dleq = Some(ProofDleq::new(
+            crate::nuts::nut01::SecretKey::from_slice(&[1; 32]).unwrap(),
+            crate::nuts::nut01::SecretKey::from_slice(&[2; 32]).unwrap(),
+            crate::nuts::nut01::SecretKey::from_slice(&[3; 32]).unwrap(),
+        ));
+        proof.p2pk_e = Some(
+            PublicKey::from_str(
+                "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+            )
+            .unwrap(),
+        );
+        proof
+    }
 
     #[test]
     fn test_proof_serialize() {
