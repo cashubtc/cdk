@@ -1166,10 +1166,15 @@ impl Mint {
             };
             // Internal settlements credit the quote apart from its chain
             // outputs, which are all this observation reports.
+            let history_start = self.federation_history_start().await?;
             let mut tx = self.localstore.begin_transaction().await?;
-            let internally_settled = self
-                .federation_internal_settlement_amount_before(&mut tx, &quote, None)
-                .await;
+            let internally_settled = Self::federation_internal_settlement_amount_before(
+                &mut tx,
+                &quote,
+                None,
+                history_start,
+            )
+            .await;
             tx.rollback().await?;
             let chain_credited = quote
                 .amount_paid()
@@ -1199,10 +1204,15 @@ impl Mint {
                 quote.payment_method.clone(),
             ))
             .ok_or(Error::UnsupportedUnit)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
-        let internally_settled = self
-            .federation_internal_settlement_amount_before(&mut tx, &quote, None)
-            .await;
+        let internally_settled = Self::federation_internal_settlement_amount_before(
+            &mut tx,
+            &quote,
+            None,
+            history_start,
+        )
+        .await;
         tx.rollback().await?;
         let internally_settled = internally_settled?;
         let mut external_paid = quote
@@ -2436,7 +2446,7 @@ impl Mint {
                         .map(|observation| observation.record)
                         .collect::<Vec<_>>();
                     if !self
-                        .federation_mint_payment_evidence_covers_amount_with_history_start(
+                        .federation_mint_payment_evidence_covers_amount(
                             tx,
                             quote,
                             &required_amount,
@@ -2568,7 +2578,7 @@ impl Mint {
                     .map(|observation| observation.record)
                     .collect::<Vec<_>>();
                 let paid_notification = self
-                    .apply_mint_payment_observations_to_quote_with_history_start(
+                    .apply_mint_payment_observations_to_quote(
                         tx,
                         &mut quote,
                         &observations,
@@ -2638,7 +2648,7 @@ impl Mint {
                 let mut notifications = Vec::new();
                 if let Some(mut quote) = quote.take() {
                     if let Some(amount_paid) = self
-                        .apply_mint_payment_observations_to_quote_with_history_start(
+                        .apply_mint_payment_observations_to_quote(
                             tx,
                             &mut quote,
                             &observations,
@@ -2931,6 +2941,14 @@ impl Mint {
             return Ok(());
         }
 
+        let history_start = if matches!(
+            representative.as_ref().map(|record| &record.observation),
+            Some(FederationPaymentObservation::MintQuote(_))
+        ) {
+            self.federation_history_start().await?
+        } else {
+            None
+        };
         let mut transaction = self.localstore.begin_transaction().await?;
         let outcome = async {
             transaction
@@ -2968,6 +2986,7 @@ impl Mint {
                         &mut transaction,
                         &mut quote,
                         &observations,
+                        history_start,
                     )
                     .await?
                 {
@@ -3377,26 +3396,10 @@ impl Mint {
     /// applied before the operation being checked, so each settlement counts
     /// once and every member and replay sees the same amount.
     pub(super) async fn federation_internal_settlement_amount_before(
-        &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
         before_operation_index: Option<u64>,
-    ) -> Result<Amount<CurrencyUnit>, Error> {
-        self.federation_internal_settlement_amount_before_with_history_start(
-            tx,
-            quote,
-            before_operation_index,
-            None,
-        )
-        .await
-    }
-
-    async fn federation_internal_settlement_amount_before_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &MintQuote,
-        before_operation_index: Option<u64>,
-        preloaded_history_start: Option<Option<u64>>,
+        history_start: Option<u64>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         let mut total = Amount::new(0, quote.unit.clone());
         let mut counted = HashSet::new();
@@ -3418,14 +3421,13 @@ impl Mint {
             {
                 continue;
             }
-            if !self
-                .federation_melt_applied_before_with_history_start(
-                    tx,
-                    &melt_quote_id,
-                    before_operation_index,
-                    preloaded_history_start,
-                )
-                .await?
+            if !Self::federation_melt_applied_before(
+                tx,
+                &melt_quote_id,
+                before_operation_index,
+                history_start,
+            )
+            .await?
             {
                 continue;
             }
@@ -3438,12 +3440,11 @@ impl Mint {
 
     /// Whether the accepted melt of `melt_quote` applied before
     /// `before_operation_index` (or at any index when `None`).
-    async fn federation_melt_applied_before_with_history_start(
-        &self,
+    async fn federation_melt_applied_before(
         tx: &mut database::mint::DynMintTransaction,
         melt_quote: &QuoteId,
         before_operation_index: Option<u64>,
-        preloaded_history_start: Option<Option<u64>>,
+        history_start: Option<u64>,
     ) -> Result<bool, Error> {
         let key = FederationOperationConflictKey::Melt {
             quote: melt_quote.to_string(),
@@ -3468,10 +3469,6 @@ impl Mint {
         {
             return Ok(false);
         }
-        let history_start = match preloaded_history_start {
-            Some(history_start) => history_start,
-            None => self.federation_history_start().await?,
-        };
         Ok(history_start.is_some_and(|history_start| {
             before_operation_index.is_none_or(|bound| history_start <= bound)
         }))
@@ -3492,35 +3489,15 @@ impl Mint {
         required_amount: &Amount<CurrencyUnit>,
         observations: &[FederationPaymentObservationRecord],
         before_operation_index: u64,
-    ) -> Result<bool, Error> {
-        self.federation_mint_payment_evidence_covers_amount_with_history_start(
-            tx,
-            quote,
-            required_amount,
-            observations,
-            before_operation_index,
-            None,
-        )
-        .await
-    }
-
-    async fn federation_mint_payment_evidence_covers_amount_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &MintQuote,
-        required_amount: &Amount<CurrencyUnit>,
-        observations: &[FederationPaymentObservationRecord],
-        before_operation_index: u64,
         history_start: Option<u64>,
     ) -> Result<bool, Error> {
-        let internal = self
-            .federation_internal_settlement_amount_before_with_history_start(
-                tx,
-                quote,
-                Some(before_operation_index),
-                Some(history_start),
-            )
-            .await?;
+        let internal = Self::federation_internal_settlement_amount_before(
+            tx,
+            quote,
+            Some(before_operation_index),
+            history_start,
+        )
+        .await?;
         if &internal >= required_amount {
             return Ok(true);
         }
@@ -3576,6 +3553,7 @@ impl Mint {
         self.validate_federation_onchain_mint_quote_allocation(operation)
             .await?;
         let proposed_quote = mint_quote_from_federation_operation(operation)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
             let mut quote = match tx.get_mint_quote(&proposed_quote.id).await? {
@@ -3599,7 +3577,12 @@ impl Mint {
                 .map(|observation| observation.record)
                 .collect::<Vec<_>>();
             let paid_notification = self
-                .apply_mint_payment_observations_to_quote(&mut tx, &mut quote, &observations)
+                .apply_mint_payment_observations_to_quote(
+                    &mut tx,
+                    &mut quote,
+                    &observations,
+                    history_start,
+                )
                 .await?
                 .map(|amount_paid| ((*quote).clone(), amount_paid));
 
@@ -3826,6 +3809,7 @@ impl Mint {
         self.require_prior_applied_mint_quote(&quote_id, entry.index)
             .await?;
         let record = payment_observation_record_from_entry(entry)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
             let mut quote = tx.get_mint_quote(&quote_id).await?;
@@ -3863,7 +3847,12 @@ impl Mint {
             let mut paid_notification = None;
             if let Some(mut quote) = quote.take() {
                 if let Some(amount_paid) = self
-                    .apply_mint_payment_observations_to_quote(&mut tx, &mut quote, &observations)
+                    .apply_mint_payment_observations_to_quote(
+                        &mut tx,
+                        &mut quote,
+                        &observations,
+                        history_start,
+                    )
                     .await?
                 {
                     paid_notification = Some(((*quote).clone(), amount_paid));
@@ -3887,35 +3876,15 @@ impl Mint {
         tx: &mut database::mint::DynMintTransaction,
         quote: &mut database::mint::Acquired<MintQuote>,
         observations: &[FederationPaymentObservationRecord],
-    ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
-        self.apply_mint_payment_observations_to_quote_with_history_start(
-            tx,
-            quote,
-            observations,
-            None,
-        )
-        .await
-    }
-
-    pub(super) async fn apply_mint_payment_observations_to_quote_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &mut database::mint::Acquired<MintQuote>,
-        observations: &[FederationPaymentObservationRecord],
-        preloaded_history_start: Option<u64>,
+        history_start: Option<u64>,
     ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
         let mut paid_notification = None;
         // External payment observations report only external payments observed
         // for the quote; internal melt settlements credit the quote separately
         // and add on top of external observations across all payment methods.
-        let internally_settled = self
-            .federation_internal_settlement_amount_before_with_history_start(
-                tx,
-                quote,
-                None,
-                Some(preloaded_history_start),
-            )
-            .await?;
+        let internally_settled =
+            Self::federation_internal_settlement_amount_before(tx, quote, None, history_start)
+                .await?;
 
         for record in observations {
             let FederationPaymentObservation::MintQuote(observation) = &record.observation else {
@@ -4043,6 +4012,7 @@ impl Mint {
         let quote_ids = input.quote_ids();
         self.require_prior_applied_mint_quotes(&quote_ids, entry.index)
             .await?;
+        let history_start = self.federation_history_start().await?;
 
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
@@ -4126,6 +4096,7 @@ impl Mint {
                         &required_amount,
                         &observations,
                         entry.index,
+                        history_start,
                     )
                     .await?
                 {

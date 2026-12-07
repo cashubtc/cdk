@@ -59,8 +59,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-1-05** | Part 1 | Critical | Pre-existing | `FederationSignedTransaction::validate` strips `script_sig` and omits `self.txid == self.policy_audit.txid` | [x] | [x] | [x] | `4a37cf3d9` |
 | **R2-1-06** | Part 1 | Critical | Pre-existing | `FederatedKeyset::validate_inner` interpolates all `n` shares at degree `n-1` instead of verifying degree `< t` (+ zero-scalar BLS gap) | [x] | [x] | [x] | `92639876d` |
 | **R2-1-07** | Part 1 | High | Incomplete P1-01 | Bark `validate_lightning_send` multi-input HTLC amplification + unchecked `htlc_expiry`; `validate_refresh` unverified `unlock_hash` | [x] | [x] | [x] | `389362e4d` |
-| **R2-1-08** | Part 1 | High | Pre-existing | `FederationRegistry::refresh_with_transport` and `get_mint_info` trust a single member | [x] | [x] | [x] | committed below |
-| **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [ ] | [ ] | [ ] | — |
+| **R2-1-08** | Part 1 | High | Pre-existing | `FederationRegistry::refresh_with_transport` and `get_mint_info` trust a single member | [x] | [x] | [x] | `b8e70f128` |
+| **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [x] | [x] | [x] | committed below |
 | **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [ ] | [ ] | [ ] | — |
 | **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [ ] | [ ] | [ ] | — |
 | **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [ ] | [ ] | [ ] | — |
@@ -246,7 +246,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-2-01 (Review #9): `Some(None)` Wrapping Disables `federation_history_start()` on Single-Op Mint & Payment-Observation Apply Paths (Regression P2-04)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk/src/mint/federation/application.rs:3441-3536, 3885-3919`
   - Callers: `apply_federation_mint` (`:4123`), `apply_federation_mint_quote` (`:3602`), `apply_federation_mint_quote_payment` (`:3866`), `apply_federation_bark` (`:2967`)
