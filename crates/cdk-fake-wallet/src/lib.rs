@@ -74,17 +74,24 @@ struct MempoolPricesResponse {
 #[derive(Debug, Clone)]
 struct ExchangeRateCache {
     rates: Arc<Mutex<Option<(MempoolPricesResponse, Instant)>>>,
+    /// When set, never query the network and always use the built-in rates
+    fixed: bool,
 }
 
 impl ExchangeRateCache {
     fn new() -> Self {
         Self {
             rates: Arc::new(Mutex::new(None)),
+            fixed: false,
         }
     }
 
     /// Get current BTC rate for the specified currency with caching and fallback
     async fn get_btc_rate(&self, currency: &CurrencyUnit) -> Result<f64, Error> {
+        if self.fixed {
+            return Self::fallback_rate(currency);
+        }
+
         // Return cached rate if still valid
         {
             let cached_rates = self.rates.lock().await;
@@ -413,6 +420,16 @@ impl FakeWallet {
             .into_iter()
             .map(|(method, settings)| (method.to_lowercase(), settings))
             .collect();
+        self
+    }
+
+    /// Use the built-in fixed exchange rates for fiat conversions.
+    ///
+    /// By default fiat amounts are converted with live rates fetched over the
+    /// network. Fixed rates keep conversions deterministic and offline, which
+    /// is what automated tests want.
+    pub fn with_fixed_exchange_rates(mut self) -> Self {
+        self.exchange_rate_cache.fixed = true;
         self
     }
 
@@ -1428,5 +1445,26 @@ mod tests {
             .expect("configured custom method should make outgoing payment");
 
         assert_eq!(response.total_spent, Amount::new(31, CurrencyUnit::Sat));
+    }
+
+    #[tokio::test]
+    async fn fixed_exchange_rates_convert_without_network() {
+        let wallet = test_wallet().with_fixed_exchange_rates();
+
+        // $1.10 at the built-in $110k per BTC rate is exactly 1000 sats.
+        let converted = convert_currency_amount(
+            110,
+            &CurrencyUnit::Usd,
+            &CurrencyUnit::Sat,
+            &wallet.exchange_rate_cache,
+        )
+        .await
+        .expect("fixed rate should convert usd to sat");
+
+        assert_eq!(converted, Amount::new(1000, CurrencyUnit::Sat));
+        assert!(
+            wallet.exchange_rate_cache.rates.lock().await.is_none(),
+            "fixed rates must not populate the live rate cache"
+        );
     }
 }

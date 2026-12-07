@@ -903,6 +903,10 @@ pub struct FakeWallet {
     /// Additional keyset rotations to create during mint build
     #[serde(default)]
     pub keyset_rotations: Vec<FakeWalletKeysetRotation>,
+    /// Convert fiat amounts with built-in fixed exchange rates instead of
+    /// fetching live rates over the network
+    #[serde(default)]
+    pub fixed_exchange_rates: bool,
 }
 
 #[cfg(feature = "fakewallet")]
@@ -916,6 +920,7 @@ impl Default for FakeWallet {
             min_delay_time: 1,
             max_delay_time: 3,
             keyset_rotations: Vec::new(),
+            fixed_exchange_rates: false,
         }
     }
 }
