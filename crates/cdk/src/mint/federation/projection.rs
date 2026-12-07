@@ -971,7 +971,7 @@ impl Mint {
                 if send.kind != FederationBarkActionKind::LightningSend
                     || plan.action_id != send.action_id
                     || plan.quote != send.quote
-                    || plan.actor != send.actor
+                    || plan.actor != action.actor
                     || plan.payment_hash != send.payment_hash
                     || plan.signer_set != failed.signer_set
                     || plan.attempt != failed.attempt
@@ -1337,7 +1337,7 @@ impl Mint {
                     || transition.plan_operation_id != plan_entry.operation_id
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.payment_hash != plan.payment_hash
-                    || transition.actor != plan.actor
+                    || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
                     || transition.external_id != plan.external_id
@@ -1604,7 +1604,7 @@ impl Mint {
                     || transition.quote != plan.quote
                     || transition.plan_operation_id != plan_entry.operation_id
                     || transition.payment_hash != plan.payment_hash
-                    || transition.actor != plan.actor
+                    || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
                     || transition.request_hash
@@ -2357,6 +2357,54 @@ mod transition_tests {
         claimed.predecessor_operation_id = disclosure_id;
         validate_receive_claim_transition_header(&initial, plan_id, &plan, &claimed)
             .expect("first-attempt claim still follows the disclosure directly");
+    }
+
+    #[test]
+    fn send_transition_header_accepts_rotated_action_actor() {
+        let plan = send_plan(digest(31));
+        let plan_id = FederationOperationId::from_bytes([30; 32]);
+        let retry_id = FederationOperationId::from_bytes([32; 32]);
+        let rotated_actor = MemberId::new(2).expect("rotated actor");
+        let retry_signers = vec![rotated_actor];
+        let retry = FederationBarkActionTransition::signing_attempt_advanced(
+            plan_id,
+            plan_id,
+            &plan,
+            rotated_actor,
+            2,
+            retry_signers.clone(),
+        )
+        .expect("retry transition");
+        let action = FederationBarkActionRecord {
+            action_id: plan.action_id,
+            quote: plan.quote.clone(),
+            payment_hash: plan.payment_hash,
+            action_kind: Some(plan.kind),
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            signing_retry_phase: Some(FederationBarkSemanticPhase::SendPlanned),
+            actor: rotated_actor,
+            attempt: 2,
+            origin_operation_id: plan.predecessor_operation_id,
+            origin_operation_index: 0,
+            latest_operation_id: retry_id,
+            latest_operation_index: 2,
+            plan_operation_id: Some(plan_id),
+            predecessor_operation_id: Some(plan_id),
+            operation_commitment: digest(33),
+            operation: FederationBarkOperation::ActionTransition(retry.clone()),
+            quote_settled_operation_index: None,
+        };
+        let mut htlcs = retry;
+        htlcs.phase = FederationBarkSemanticPhase::SendHtlcsCosigned;
+        htlcs.predecessor_operation_id = retry_id;
+        htlcs.actor = rotated_actor;
+        validate_send_transition_header(&action, plan_id, &plan, &htlcs)
+            .expect("rotated standby actor must be accepted by validate_send_transition_header");
+
+        // Stale primary plan.actor must be rejected once action.actor rotated away.
+        let mut stale_primary = htlcs;
+        stale_primary.actor = plan.actor;
+        assert!(validate_send_transition_header(&action, plan_id, &plan, &stale_primary).is_err());
     }
 
     #[test]

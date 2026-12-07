@@ -317,7 +317,8 @@ impl FederatedBarkRuntime {
         accepted_authorization: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
         let plan = accepted_send_plan(accepted_plan)?;
-        if plan.actor != self.member_id {
+        let custody_attempt = accepted_custody_attempt(accepted_plan, accepted_authorization)?;
+        if custody_attempt.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
@@ -325,7 +326,6 @@ impl FederatedBarkRuntime {
         let plan_commitment = plan_operation
             .commitment()
             .map_err(|_| Error::SendExecutionFailed)?;
-        let custody_attempt = accepted_custody_attempt(accepted_plan, accepted_authorization)?;
         let custody_guard = self
             .custody
             .activate_send(
@@ -442,7 +442,7 @@ impl FederatedBarkRuntime {
             FederationLightningSendStatus::Missing => Ok(FederatedBarkSendTerminalStatus::Missing),
             FederationLightningSendStatus::Succeeded(preimage) => Ok(
                 FederatedBarkSendTerminalStatus::Succeeded(Box::new(payment_succeeded_transition(
-                    plan.actor,
+                    htlcs.actor,
                     accepted_plan,
                     accepted_htlcs,
                     &plan,
@@ -587,13 +587,13 @@ impl FederatedBarkRuntime {
         accepted_htlcs: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
         let plan = accepted_send_plan(accepted_plan)?;
-        if plan.actor != self.member_id {
-            return Err(Error::SendExecutionFailed);
-        }
         let htlcs = accepted_send_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
         )?;
+        if htlcs.actor != self.member_id {
+            return Err(Error::SendExecutionFailed);
+        }
         validate_send_transition_binding(&self.federation, accepted_plan, &plan, &htlcs)?;
         let artifact = federation_bark_send_failed_result(&plan, htlcs.result_hash)
             .map_err(|_| Error::SendExecutionFailed)?;
@@ -649,11 +649,11 @@ impl FederatedBarkRuntime {
         accepted_failed: &FederationJournalEntry,
     ) -> Result<FederationBarkActionPlan, Error> {
         let send = accepted_send_plan(send_plan_entry)?;
-        if send.actor != self.member_id {
-            return Err(Error::SendExecutionFailed);
-        }
         let failed =
             accepted_send_transition(accepted_failed, FederationBarkSemanticPhase::PaymentFailed)?;
+        if failed.actor != self.member_id {
+            return Err(Error::SendExecutionFailed);
+        }
         validate_send_transition_binding(&self.federation, send_plan_entry, &send, &failed)?;
         validate_federation_bark_send_failed_result(&send, &failed)
             .map_err(|_| Error::SendReconciliationFailed)?;
@@ -714,7 +714,7 @@ impl FederatedBarkRuntime {
             action_id: send.action_id,
             quote: send.quote.clone(),
             kind: FederationBarkActionKind::FailedSendRevocation,
-            actor: send.actor,
+            actor: failed.actor,
             predecessor_operation_id: accepted_failed.operation_id,
             payment_hash: send.payment_hash,
             inputs,
@@ -757,7 +757,9 @@ impl FederatedBarkRuntime {
     ) -> Result<FederationBarkActionTransition, Error> {
         let send = accepted_send_plan(send_plan_entry)?;
         let revocation = accepted_revocation_plan(revocation_plan_entry)?;
-        if revocation.actor != self.member_id {
+        let custody_attempt =
+            accepted_custody_attempt(revocation_plan_entry, accepted_authorization)?;
+        if custody_attempt.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
         let bark_send = self.validate_lightning_send_plan(quote, projection, &send)?;
@@ -766,8 +768,6 @@ impl FederatedBarkRuntime {
         let commitment = operation
             .commitment()
             .map_err(|_| Error::SendExecutionFailed)?;
-        let custody_attempt =
-            accepted_custody_attempt(revocation_plan_entry, accepted_authorization)?;
         bark_revocation.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
