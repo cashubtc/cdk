@@ -1712,12 +1712,14 @@ async fn settle_federation_internal_melt_in_transaction(
 /// external-payment setup (`melt_request` + `Saga`) happen atomically in `tx`
 /// with no intermediate commit boundary.
 #[cfg(feature = "federation")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federation_melt_in_transaction(
     tx: &mut DynMintTransaction,
     config: &FederationRuntimeConfig,
     melt_request: &cdk_common::nuts::MeltRequest<QuoteId>,
     verification: crate::mint::verification::Verification,
     federation_operation_id: FederationOperationId,
+    completed_melt_owned: bool,
     entry: Option<&FederationJournalEntry>,
 ) -> Result<FederationMeltExecutionOutcome, Error> {
     use cdk_common::nut00::ProofsMethods;
@@ -1755,6 +1757,10 @@ pub(crate) async fn execute_federation_melt_in_transaction(
 
             let mut notifications = MeltNotifications::default();
             if let Some(saga) = tx.get_melt_saga_by_quote_id(&quote.id).await? {
+                let op_id_str = federation_operation_id.to_string();
+                if saga.federation_operation_id.as_deref() != Some(op_id_str.as_str()) {
+                    return Err(Error::RequestAlreadyPaid);
+                }
                 notifications.extend(
                     Mint::resume_paid_federation_melt_finalization_in_transaction(
                         tx,
@@ -1765,6 +1771,8 @@ pub(crate) async fn execute_federation_melt_in_transaction(
                     )
                     .await?,
                 );
+            } else if !completed_melt_owned {
+                return Err(Error::RequestAlreadyPaid);
             }
             return Ok(FederationMeltExecutionOutcome {
                 response: quote.inner().into_response(None),

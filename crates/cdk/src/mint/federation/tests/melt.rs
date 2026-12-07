@@ -5290,3 +5290,96 @@ async fn over_reserve_paid_melt_observation_finalizes_with_zero_change() {
         "over-reserve melt must issue zero change signatures"
     );
 }
+
+#[tokio::test]
+async fn duplicate_post_window_melt_with_fresh_operation_id_rejects_cleanly_in_batch() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Create a melt quote and settle Attempt 1 (op_1) to Paid.
+    let quote = QuoteId::new();
+    let quote_request = pending_melt_quote_request(1_000);
+    let quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(&runtime_config, quote.clone(), quote_request),
+    );
+    persist_and_apply_entry(&mint, &quote_entry).await;
+
+    let proofs = vec![
+        proof_for_runtime(&runtime_config, "dup-melt-op-input-1"),
+        proof_for_runtime(&runtime_config, "dup-melt-op-input-2"),
+    ];
+    let melt_request = MeltRequest::new(quote.clone(), proofs, None);
+    let op_1_env = runtime_config
+        .melt_operation(melt_request.clone())
+        .expect("op 1 melt");
+    let op_1_entry = appended_entry(&mut journal, op_1_env);
+    persist_and_apply_entry(&mint, &op_1_entry).await;
+
+    let paid_entry = appended_entry(
+        &mut journal,
+        melt_payment_observation_envelope(
+            &runtime_config,
+            &quote,
+            MeltPaymentObservationFixture {
+                observer: 1,
+                state: MeltQuoteState::Paid,
+                amount: Amount::from(1),
+                fee_reserve: Amount::from(1),
+                payment_id: None,
+                payment_proof: Some("dup-melt-preimage"),
+            },
+        ),
+    );
+    persist_and_apply_entry(&mint, &paid_entry).await;
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote lookup")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Paid
+    );
+
+    // Construct a post-replay-window duplicate Melt(Q) with the exact same
+    // inputs/outputs under a distinct operation_id (op_2 != op_1).
+    let op_2_env =
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
+            request: MeltRequest::new(quote.to_string(), melt_request.inputs().to_vec(), None),
+            evaluation_time: Some(1),
+        }));
+    let op_2_id = op_2_env.operation_id().expect("op 2 id");
+    assert_ne!(op_2_id, op_1_entry.operation_id);
+
+    let mut op_2_entry = accepted_entry_without_journal(journal.next_index(), op_2_env);
+    op_2_entry.previous_order_digest = journal.latest_order_digest();
+    op_2_entry.order_digest = FederationJournalDigest::from_bytes([0xCC; 32]);
+    persist_journal_entry(&localstore, &op_2_entry).await;
+
+    // Batch apply with record_definitive_rejections = true must reject op_2
+    // cleanly without committing Applied or crashing on verify_completed_federation_melt_operation.
+    mint.apply_federation_journal_entries_batch(std::slice::from_ref(&op_2_entry), true)
+        .await
+        .expect("batch apply must record definitive rejection cleanly instead of failing");
+
+    let persisted_op_2 = localstore
+        .get_federation_journal_entry(FederationJournalEntryKey::Operation(op_2_id), None)
+        .await
+        .expect("op 2 journal lookup")
+        .expect("op 2 entry");
+    assert_eq!(
+        persisted_op_2.status(),
+        FederationOperationStatus::Rejected,
+        "duplicate post-window melt under fresh operation_id must be Rejected, not Applied"
+    );
+    assert!(
+        localstore
+            .get_completed_operation(&crate::mint::federation::federation_operation_uuid(op_2_id))
+            .await
+            .expect("completed op lookup")
+            .is_none(),
+        "rejected duplicate melt must not have a CompletedOperation"
+    );
+}

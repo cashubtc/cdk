@@ -4914,6 +4914,9 @@ impl Mint {
         let was_already_paid = self
             .check_terminal_paid_federation_melt_replay(request.quote(), &request)
             .await?;
+        let completed_melt_owned = self
+            .is_completed_federation_melt_operation(operation_id)
+            .await?;
         let history_start = self.federation_history_start().await?;
 
         let mut transaction = self.localstore.begin_transaction().await?;
@@ -4934,6 +4937,7 @@ impl Mint {
                 &request,
                 verification,
                 operation_id,
+                completed_melt_owned,
                 Some(entry),
             )
             .await?;

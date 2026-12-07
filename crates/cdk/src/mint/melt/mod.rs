@@ -1449,18 +1449,28 @@ impl Mint {
     }
 
     #[cfg(feature = "federation")]
+    pub(crate) async fn is_completed_federation_melt_operation(
+        &self,
+        federation_operation_id: FederationOperationId,
+    ) -> Result<bool, Error> {
+        let completed_operation_id =
+            super::federation::federation_operation_uuid(federation_operation_id);
+        Ok(self
+            .localstore
+            .get_completed_operation(&completed_operation_id)
+            .await?
+            .is_some_and(|op| op.kind() == cdk_common::mint::OperationKind::Melt))
+    }
+
+    #[cfg(feature = "federation")]
     pub(crate) async fn verify_completed_federation_melt_operation(
         &self,
         federation_operation_id: FederationOperationId,
     ) -> Result<(), Error> {
-        let completed_operation_id =
-            super::federation::federation_operation_uuid(federation_operation_id);
-        let completed_operation = self
-            .localstore
-            .get_completed_operation(&completed_operation_id)
+        if !self
+            .is_completed_federation_melt_operation(federation_operation_id)
             .await?
-            .ok_or(Error::Internal)?;
-        if completed_operation.kind() != cdk_common::mint::OperationKind::Melt {
+        {
             return Err(Error::Internal);
         }
         Ok(())
@@ -1508,6 +1518,9 @@ impl Mint {
         let was_already_paid = self
             .check_terminal_paid_federation_melt_replay(&quote_id, melt_request)
             .await?;
+        let completed_melt_owned = self
+            .is_completed_federation_melt_operation(federation_operation_id)
+            .await?;
 
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = shared::execute_federation_melt_in_transaction(
@@ -1516,6 +1529,7 @@ impl Mint {
             melt_request,
             verification,
             federation_operation_id,
+            completed_melt_owned,
             None,
         )
         .await;
