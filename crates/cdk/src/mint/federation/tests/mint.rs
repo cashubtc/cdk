@@ -1936,7 +1936,7 @@ async fn deterministic_apply_errors_record_rejected_without_halting_consensus() 
         cdk_common::Error::AmountUndefined,
         cdk_common::Error::Bolt12parse,
         cdk_common::Error::IncorrectQuoteAmount,
-        cdk_common::Error::from(FederationError::ChainObservationStateInvalid {
+        cdk_common::Error::from(FederationError::OperationStateInvalid {
             reason: "on-chain payment observation does not match accepted wallet outputs",
         }),
         cdk_common::Error::from(FederationError::BarkStateInvalid {

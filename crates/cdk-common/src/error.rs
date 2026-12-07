@@ -1008,7 +1008,6 @@ impl Error {
                 | crate::federation::FederationError::RejectedOperation { .. }
                 | crate::federation::FederationError::OperationStateInvalid { .. }
                 | crate::federation::FederationError::ChainObservationInvalid { .. }
-                | crate::federation::FederationError::ChainObservationStateInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationConflict { .. }
                 | crate::federation::FederationError::AddressDerivationExhausted { .. }

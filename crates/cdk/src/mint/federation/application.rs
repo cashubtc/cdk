@@ -4033,7 +4033,7 @@ impl Mint {
         if u64::from(observation.amount_paid) != payment.amount_sat
             || observation.payment_id != Some(PaymentIdentifier::PaymentId(payment.payment_id))
         {
-            return Err(FederationError::ChainObservationStateInvalid {
+            return Err(FederationError::OperationStateInvalid {
                 reason: "on-chain payment observation does not match accepted wallet outputs",
             }
             .into());
