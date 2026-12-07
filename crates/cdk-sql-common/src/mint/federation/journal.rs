@@ -2268,6 +2268,9 @@ where
         member_id: MemberId,
         sequence: u64,
     ) -> Result<(), Self::Err> {
+        let last_sequence = i64::try_from(sequence).map_err(|_| {
+            Error::Internal("Federation DKG member sequence exceeds SQL range".to_string())
+        })?;
         query(
             r#"
             INSERT INTO federation_dkg_member_sequences
@@ -2280,7 +2283,7 @@ where
             "#,
         )?
         .bind("member_id", i64::from(member_id.get()))
-        .bind("last_sequence", sequence as i64)
+        .bind("last_sequence", last_sequence)
         .execute(&self.inner)
         .await?;
 
