@@ -267,6 +267,7 @@ struct AcceptedCustodyAction {
     operation: bark::custody::VtxoSigningOperation,
     authorization_context: Vec<u8>,
     exit_tip_hint: Option<u32>,
+    refresh_leaf: Option<(Vec<u8>, Vec<u8>)>,
     object_ordinals: BarkCustodyObjectOrdinals,
     signer_unavailable: Arc<AtomicBool>,
 }
@@ -605,6 +606,7 @@ impl CdkFrostVtxoCustody {
                 operation,
                 authorization_context,
                 exit_tip_hint: None,
+                refresh_leaf: None,
                 object_ordinals: BTreeMap::new(),
                 signer_unavailable: Arc::clone(&signer_unavailable),
             },
@@ -666,6 +668,58 @@ impl CdkFrostVtxoCustody {
                 request.message,
             )?,
         )
+    }
+
+    fn cache_refresh_leaf_evidence(&self, request: &Musig2CommitmentRequest) -> anyhow::Result<()> {
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+        let mut matches = registry.actions.values_mut().filter(|action| {
+            request
+                .authorization
+                .starts_with(&action.authorization_context)
+        });
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        let plan_commitment = bark_operation(&accepted.plan_entry)?.commitment()?;
+        if let Some(evidence) = crate::signing_validation::extract_round_leaf_evidence(
+            plan_commitment,
+            &request.authorization,
+        ) {
+            accepted.refresh_leaf = Some(evidence);
+        }
+        Ok(())
+    }
+
+    fn take_refresh_leaf_evidence(
+        &self,
+        request: &Musig2CommitmentRequest,
+    ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+        let mut matches = registry.actions.values().filter(|action| {
+            request
+                .authorization
+                .starts_with(&action.authorization_context)
+        });
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        accepted.refresh_leaf.clone().ok_or_else(|| {
+            anyhow::anyhow!("Bark round forfeit requires a prior verified round leaf")
+        })
     }
 
     fn deactivate_action(&self, action_id: FederationBarkActionId) {
@@ -980,13 +1034,25 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: Musig2CommitmentRequest,
     ) -> anyhow::Result<Musig2Commitment> {
+        let request_transcript = match request.operation {
+            bark::custody::VtxoSigningOperation::Round => {
+                self.cache_refresh_leaf_evidence(&request)?;
+                musig_request_transcript(&request)?
+            }
+            bark::custody::VtxoSigningOperation::Forfeit => {
+                let (leaf_vtxo_bytes, funding_tx_bytes) =
+                    self.take_refresh_leaf_evidence(&request)?;
+                musig_forfeit_request_transcript(&request, &leaf_vtxo_bytes, &funding_tx_bytes)?
+            }
+            _ => musig_request_transcript(&request)?,
+        };
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Musig2,
             request.session_id,
             request.locator,
             request.message,
             request.operation,
-            musig_request_transcript(&request)?,
+            request_transcript,
         )?;
         let commitments = self
             .client
@@ -1192,6 +1258,38 @@ fn musig_request_transcript(request: &Musig2CommitmentRequest) -> anyhow::Result
         }
         None => transcript.push(0),
     }
+    Ok(transcript)
+}
+
+fn musig_forfeit_request_transcript(
+    request: &Musig2CommitmentRequest,
+    leaf_vtxo_bytes: &[u8],
+    funding_tx_bytes: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let mut transcript = request.authorization.clone();
+    let trailer_start = transcript.len();
+    append_request_field(
+        &mut transcript,
+        crate::signing_validation::MUSIG2_FORFEIT_REQUEST_TAG,
+    )?;
+    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
+    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
+    append_request_field(&mut transcript, &request.message)?;
+    transcript.push(operation_tag(request.operation));
+    for public_key in &request.public_keys {
+        append_request_field(&mut transcript, &public_key.serialize())?;
+    }
+    match request.xonly_tweak {
+        Some(tweak) => {
+            transcript.push(1);
+            append_request_field(&mut transcript, &tweak)?;
+        }
+        None => transcript.push(0),
+    }
+    append_request_field(&mut transcript, leaf_vtxo_bytes)?;
+    append_request_field(&mut transcript, funding_tx_bytes)?;
+    let trailer_len = u32::try_from(transcript.len() - trailer_start)?;
+    transcript.extend_from_slice(&trailer_len.to_be_bytes());
     Ok(transcript)
 }
 

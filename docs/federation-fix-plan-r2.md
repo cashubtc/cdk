@@ -57,8 +57,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-1-03** | Part 1 | Critical | Incomplete P1-01 | Arbitrary-message BIP-340 Schnorr signing oracle in Bark `validate_emergency_exit` | [x] | [x] | [x] | `b858780c8` |
 | **R2-1-04** | Part 1 | Critical | Pre-existing | Bark `PaymentSucceeded` evidence certificate signatures & threshold unverified during consensus apply | [x] | [x] | [x] | `0aecd043e` |
 | **R2-1-05** | Part 1 | Critical | Pre-existing | `FederationSignedTransaction::validate` strips `script_sig` and omits `self.txid == self.policy_audit.txid` | [x] | [x] | [x] | `4a37cf3d9` |
-| **R2-1-06** | Part 1 | Critical | Pre-existing | `FederatedKeyset::validate_inner` interpolates all `n` shares at degree `n-1` instead of verifying degree `< t` (+ zero-scalar BLS gap) | [x] | [x] | [x] | committed below |
-| **R2-1-07** | Part 1 | High | Incomplete P1-01 | Bark `validate_lightning_send` multi-input HTLC amplification + unchecked `htlc_expiry`; `validate_refresh` unverified `unlock_hash` | [ ] | [ ] | [ ] | — |
+| **R2-1-06** | Part 1 | Critical | Pre-existing | `FederatedKeyset::validate_inner` interpolates all `n` shares at degree `n-1` instead of verifying degree `< t` (+ zero-scalar BLS gap) | [x] | [x] | [x] | `92639876d` |
+| **R2-1-07** | Part 1 | High | Incomplete P1-01 | Bark `validate_lightning_send` multi-input HTLC amplification + unchecked `htlc_expiry`; `validate_refresh` unverified `unlock_hash` | [x] | [x] | [x] | committed below |
 | **R2-1-08** | Part 1 | High | Pre-existing | `FederationRegistry::refresh_with_transport` and `get_mint_info` trust a single member | [ ] | [ ] | [ ] | — |
 | **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [ ] | [ ] | [ ] | — |
 | **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [ ] | [ ] | [ ] | — |
@@ -201,7 +201,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-1-07 (Review #15): Bark `validate_lightning_send` Multi-Input HTLC Amplification + Unchecked `htlc_expiry`; `validate_refresh` Unverified `unlock_hash` (Incomplete P1-01)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/signing_validation.rs:483-547` (`validate_lightning_send`)
   - `crates/cdk-bark/src/signing_validation.rs:869-914` (`validate_refresh` -> `ROUND_FORFEIT_DOMAIN`)
