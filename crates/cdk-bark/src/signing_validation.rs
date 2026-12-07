@@ -16,21 +16,28 @@ use bark::ark::forfeit::HashLockedForfeitBundle;
 use bark::ark::musig;
 use bark::ark::tree::signed::{ExternalLeafVtxoCosignContext, UnlockHash};
 use bark::ark::vtxo::policy::VtxoPolicy;
-use bark::ark::vtxo::{Full, Vtxo};
+use bark::ark::vtxo::{Full, TapScriptClause, Vtxo, VtxoClause};
 use bark::ark::{ProtocolEncoding, SignedVtxoRequest, VtxoRequest};
 use bark::custody::{CustodySessionContext, CustodySessionId, VtxoSigningOperation};
 use bitcoin::consensus::Decodable;
 use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::PublicKey;
-use bitcoin::Transaction;
+use bitcoin::secp256k1::{schnorr, PublicKey};
+use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bitcoin::{
+    absolute, transaction, Amount as BitcoinAmount, FeeRate, ScriptBuf, Sequence, Transaction,
+    TxIn, TxOut, Witness,
+};
 use cdk_common::federation::FederationError;
 use cdk_federation_bark::{
-    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkCustodyProtocol,
-    FederationBarkDigest, FederationBarkFrostAuthorization, FederationBarkVtxoId,
+    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkArtifactKind,
+    FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExitRequest,
+    FederationBarkFrostAuthorization, FederationBarkVtxoId, FederationBarkVtxoInput,
 };
 use cdk_frost_bark::{BarkKeyLocator, FrostBark};
 
 const SCHNORR_REQUEST_TAG: &[u8] = b"cdk/bark/schnorr-request/v1";
+pub(crate) const SCHNORR_EXIT_REQUEST_TAG: &[u8] = b"cdk/bark/schnorr-exit-request/v1";
 const MUSIG2_REQUEST_TAG: &[u8] = b"cdk/bark/musig2-request/v1";
 const LIGHTNING_SEND_DOMAIN: &[u8] = b"bark/lightning-send-authorization/v1";
 const LIGHTNING_REVOCATION_DOMAIN: &[u8] = b"bark/lightning-revocation-authorization/v1";
@@ -39,10 +46,15 @@ const DELEGATED_ROUND_DOMAIN: &[u8] = b"bark/delegated-round-authorization/v1";
 const ROUND_LEAF_DOMAIN: &[u8] = b"bark/round-leaf-authorization/v1";
 const ROUND_FORFEIT_DOMAIN: &[u8] = b"bark/round-forfeit-authorization/v1";
 const UNILATERAL_EXIT_DOMAIN: &[u8] = b"bark/unilateral-exit-authorization/v1";
+/// P2TR dust threshold in satoshis matching `bark::ark::bitcoin_ext::P2TR_DUST`.
+const EMERGENCY_EXIT_P2TR_DUST_SAT: u64 = 330;
 
 /// Fixed byte length of `schnorr_request_transcript`'s structured trailer:
 /// `len(27) + tag(27) + len(32) + session(32) + len(4) + locator(4) + len(32) + msg(32) + op(1)`.
 const SCHNORR_TRAILER_LEN: usize = 4 + 27 + 4 + 32 + 4 + 4 + 4 + 32 + 1;
+/// Fixed byte length of `schnorr_exit_request_transcript`'s structured trailer:
+/// `len(32) + tag(32) + len(32) + session(32) + len(4) + locator(4) + len(32) + msg(32) + op(1) + len(4) + lock_time_height(4) + len(8) + output_value_sat(8)`.
+const SCHNORR_EXIT_TRAILER_LEN: usize = 4 + 32 + 4 + 32 + 4 + 4 + 4 + 32 + 1 + 4 + 4 + 4 + 8;
 /// Fixed byte length of a 2-key `musig_request_transcript` trailer without tweak:
 /// `len(26) + tag(26) + len(32) + session(32) + len(4) + locator(4) + len(32) + msg(32) + op(1) + 2*(len(33)+33) + tweak_flag(1)`.
 const MUSIG2_TRAILER_NO_TWEAK_LEN: usize = 4 + 26 + 4 + 32 + 4 + 4 + 4 + 32 + 1 + 2 * (4 + 33) + 1;
@@ -67,6 +79,15 @@ struct ParsedTrailer {
     operation: VtxoSigningOperation,
     public_keys: Vec<PublicKey>,
     xonly_tweak: Option<[u8; 32]>,
+    exit_drain_params: Option<EmergencyExitDrainParams>,
+}
+
+/// Exact drain-transaction parameters needed to deterministically reconstruct
+/// a Bark unilateral-exit drain sighash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EmergencyExitDrainParams {
+    pub(crate) lock_time_height: u32,
+    pub(crate) output_value_sat: u64,
 }
 
 /// Independently parse `typed.request_transcript`, bind it to `plan`, and
@@ -130,6 +151,12 @@ pub fn validate_bark_signing_transcript(
     let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), attempt)
         .map_err(|_| invalid("Bark custody session context is invalid"))?;
 
+    if trailer.exit_drain_params.is_some() && plan.kind != FederationBarkActionKind::EmergencyExit {
+        return Err(invalid(
+            "Bark non-exit action may not carry emergency exit drain parameters",
+        ));
+    }
+
     match plan.kind {
         FederationBarkActionKind::IncomingClaim => validate_incoming_claim(
             plan,
@@ -178,6 +205,8 @@ pub fn validate_bark_signing_transcript(
         FederationBarkActionKind::EmergencyExit => validate_emergency_exit(
             plan,
             plan_commitment,
+            adapter,
+            server_pubkey,
             derived_key,
             typed,
             inner_auth,
@@ -199,20 +228,51 @@ fn parse_request_transcript(
 ) -> Result<(&[u8], ParsedTrailer), FederationError> {
     match protocol {
         FederationBarkCustodyProtocol::Frost => {
-            if transcript.len() < SCHNORR_TRAILER_LEN {
-                return Err(invalid("Bark Schnorr request transcript is truncated"));
-            }
-            let split = transcript.len() - SCHNORR_TRAILER_LEN;
+            let (split, is_exit) = if transcript.len() >= SCHNORR_EXIT_TRAILER_LEN
+                && starts_with_len_prefixed(
+                    &transcript[transcript.len() - SCHNORR_EXIT_TRAILER_LEN..],
+                    SCHNORR_EXIT_REQUEST_TAG,
+                ) {
+                (transcript.len() - SCHNORR_EXIT_TRAILER_LEN, true)
+            } else if transcript.len() >= SCHNORR_TRAILER_LEN
+                && starts_with_len_prefixed(
+                    &transcript[transcript.len() - SCHNORR_TRAILER_LEN..],
+                    SCHNORR_REQUEST_TAG,
+                )
+            {
+                (transcript.len() - SCHNORR_TRAILER_LEN, false)
+            } else {
+                return Err(invalid(
+                    "Bark Schnorr request transcript trailer is invalid",
+                ));
+            };
             let (inner, tail) = transcript.split_at(split);
             let mut cursor = tail;
             let tag = read_len_prefixed(&mut cursor)?;
-            if tag != SCHNORR_REQUEST_TAG {
+            let expected_tag = if is_exit {
+                SCHNORR_EXIT_REQUEST_TAG
+            } else {
+                SCHNORR_REQUEST_TAG
+            };
+            if tag != expected_tag {
                 return Err(invalid("Bark Schnorr request transcript tag is invalid"));
             }
             let session_bytes = read_len_prefixed_array::<32>(&mut cursor)?;
             let locator_bytes = read_len_prefixed_array::<4>(&mut cursor)?;
             let message = read_len_prefixed_array::<32>(&mut cursor)?;
             let op_byte = read_u8(&mut cursor)?;
+            let exit_drain_params = if is_exit {
+                let lock_time_height =
+                    u32::from_be_bytes(read_len_prefixed_array::<4>(&mut cursor)?);
+                let output_value_sat =
+                    u64::from_be_bytes(read_len_prefixed_array::<8>(&mut cursor)?);
+                Some(EmergencyExitDrainParams {
+                    lock_time_height,
+                    output_value_sat,
+                })
+            } else {
+                None
+            };
             if !cursor.is_empty() {
                 return Err(invalid(
                     "Bark Schnorr request transcript has trailing bytes",
@@ -229,6 +289,7 @@ fn parse_request_transcript(
                     operation: parse_operation_tag(op_byte)?,
                     public_keys: Vec::new(),
                     xonly_tweak: None,
+                    exit_drain_params,
                 },
             ))
         }
@@ -284,6 +345,7 @@ fn parse_request_transcript(
                     operation: parse_operation_tag(op_byte)?,
                     public_keys: vec![pk0, pk1],
                     xonly_tweak,
+                    exit_drain_params: None,
                 },
             ))
         }
@@ -916,9 +978,290 @@ fn validate_refresh(
     Err(invalid("Bark refresh transcript domain is unrecognized"))
 }
 
+struct ResolvedExitInput {
+    input: FederationBarkVtxoInput,
+    vtxo: Vtxo<Full>,
+    clause: VtxoClause,
+}
+
+struct EmergencyExitDrainModel {
+    request: FederationBarkExitRequest,
+    entries: Vec<ResolvedExitInput>,
+    total_input_sat: u64,
+    destination_script: ScriptBuf,
+}
+
+impl EmergencyExitDrainModel {
+    fn from_plan(
+        plan: &FederationBarkActionPlan,
+        adapter: &FrostBark,
+        server_pubkey: PublicKey,
+    ) -> Result<Self, FederationError> {
+        let request = plan
+            .emergency_exit_request()
+            .map_err(|_| invalid("Bark emergency exit request artifact is invalid"))?;
+        let mut vtxos_by_id = Vec::with_capacity(plan.inputs.len());
+        for artifact in &plan.artifacts {
+            if artifact.kind != FederationBarkArtifactKind::Vtxo {
+                continue;
+            }
+            let vtxo = Vtxo::<Full>::deserialize(&artifact.bytes)
+                .map_err(|_| invalid("Bark emergency exit input VTXO artifact is invalid"))?;
+            if vtxo.serialize() != artifact.bytes {
+                return Err(invalid(
+                    "Bark emergency exit input VTXO artifact is not canonical",
+                ));
+            }
+            let vtxo_id = FederationBarkVtxoId::from_bytes(vtxo.id().to_bytes())
+                .map_err(|_| invalid("Bark emergency exit input VTXO id is invalid"))?;
+            vtxos_by_id.push((vtxo_id, vtxo));
+        }
+        if vtxos_by_id.len() != plan.inputs.len() {
+            return Err(invalid(
+                "Bark emergency exit input VTXO artifacts differ from accepted plan",
+            ));
+        }
+
+        let mut entries = Vec::with_capacity(plan.inputs.len());
+        let mut total_input_sat = 0_u64;
+        for input in &plan.inputs {
+            let Some(pos) = vtxos_by_id.iter().position(|(id, _)| *id == input.vtxo_id) else {
+                return Err(invalid(
+                    "Bark emergency exit plan input VTXO artifact is missing",
+                ));
+            };
+            let (_, vtxo) = vtxos_by_id.swap_remove(pos);
+            let input_key = adapter
+                .derive(BarkKeyLocator::vtxo(input.locator.index))
+                .map_err(|_| invalid("Bark emergency exit input key derivation failed"))?
+                .public_key();
+            if vtxo.amount().to_sat() != u64::from(input.amount)
+                || vtxo.user_pubkey() != input_key
+                || vtxo.server_pubkey() != server_pubkey
+            {
+                return Err(invalid(
+                    "Bark emergency exit input VTXO differs from accepted plan",
+                ));
+            }
+            let clause = vtxo
+                .policy()
+                .clauses(
+                    vtxo.exit_delta(),
+                    vtxo.expiry_height(),
+                    vtxo.server_pubkey(),
+                )
+                .into_iter()
+                .find(|clause| {
+                    clause.pubkey() == input_key
+                        && !matches!(clause, VtxoClause::HashSign(_) | VtxoClause::HashSign_v0(_))
+                })
+                .ok_or_else(|| {
+                    invalid("Bark emergency exit input VTXO has no signable user exit clause")
+                })?;
+            total_input_sat = total_input_sat
+                .checked_add(vtxo.amount().to_sat())
+                .ok_or_else(|| invalid("Bark emergency exit input total overflow"))?;
+            entries.push(ResolvedExitInput {
+                input: *input,
+                vtxo,
+                clause,
+            });
+        }
+
+        // Match `bark::federation::FederationBarkWallet::build_exit_drain`: inputs are
+        // sorted strictly by `VtxoId` before passing to `Exit::drain_exits`.
+        entries.sort_by_key(|entry| entry.vtxo.id());
+
+        Ok(Self {
+            destination_script: ScriptBuf::from_bytes(request.destination_script.clone()),
+            request,
+            entries,
+            total_input_sat,
+        })
+    }
+
+    fn expected_pass2_output_sat(
+        &self,
+        lock_time: absolute::LockTime,
+    ) -> Result<u64, FederationError> {
+        let mut pass1_inputs = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            pass1_inputs.push(TxIn {
+                previous_output: entry.vtxo.point(),
+                script_sig: ScriptBuf::new(),
+                sequence: entry.clause.sequence().unwrap_or(Sequence::ZERO),
+                witness: dummy_exit_witness(&entry.clause, &entry.vtxo)?,
+            });
+        }
+        let pass1_signed = Transaction {
+            version: transaction::Version::TWO,
+            lock_time,
+            input: pass1_inputs,
+            output: vec![TxOut {
+                script_pubkey: self.destination_script.clone(),
+                value: BitcoinAmount::from_sat(self.total_input_sat),
+            }],
+        };
+        let fee_rate = FeeRate::from_sat_per_kwu(self.request.fee_rate_sat_per_kwu);
+        let fee_sat = (fee_rate * pass1_signed.weight()).to_sat();
+        if fee_sat > u64::from(self.request.fee_bound) {
+            return Err(invalid(
+                "Bark emergency exit drain fee exceeds accepted fee bound",
+            ));
+        }
+        let recovered = self
+            .total_input_sat
+            .checked_sub(fee_sat)
+            .ok_or_else(|| invalid("Bark emergency exit drain fee exceeds inputs"))?;
+        if recovered < u64::from(self.request.minimum_recovered)
+            || recovered < EMERGENCY_EXIT_P2TR_DUST_SAT
+        {
+            return Err(invalid(
+                "Bark emergency exit drain recovered value is below accepted minimum",
+            ));
+        }
+        Ok(recovered)
+    }
+
+    fn compute_input_sighash(
+        &self,
+        target_index: usize,
+        lock_time: absolute::LockTime,
+        output_value_sat: u64,
+    ) -> Result<[u8; 32], FederationError> {
+        let tx_ins = self
+            .entries
+            .iter()
+            .map(|entry| TxIn {
+                previous_output: entry.vtxo.point(),
+                script_sig: ScriptBuf::new(),
+                sequence: entry.clause.sequence().unwrap_or(Sequence::ZERO),
+                witness: Witness::new(),
+            })
+            .collect::<Vec<_>>();
+        let prevouts = self
+            .entries
+            .iter()
+            .map(|entry| entry.vtxo.txout())
+            .collect::<Vec<_>>();
+        let unsigned_tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time,
+            input: tx_ins,
+            output: vec![TxOut {
+                script_pubkey: self.destination_script.clone(),
+                value: BitcoinAmount::from_sat(output_value_sat),
+            }],
+        };
+        let target = self
+            .entries
+            .get(target_index)
+            .ok_or_else(|| invalid("Bark emergency exit input index is out of range"))?;
+        let leaf_hash =
+            TapLeafHash::from_script(&target.clause.tapscript(), LeafVersion::TapScript);
+        let sighash = SighashCache::new(&unsigned_tx)
+            .taproot_script_spend_signature_hash(
+                target_index,
+                &Prevouts::All(&prevouts),
+                leaf_hash,
+                TapSighashType::Default,
+            )
+            .map_err(|_| invalid("Bark emergency exit sighash computation failed"))?;
+        Ok(sighash.to_byte_array())
+    }
+}
+
+fn dummy_exit_witness(clause: &VtxoClause, vtxo: &Vtxo<Full>) -> Result<Witness, FederationError> {
+    let cb = clause.control_block(vtxo);
+    let dummy_sig = schnorr::Signature::from_slice(&[1u8; 64])
+        .map_err(|_| invalid("Bark emergency exit placeholder signature failed"))?;
+    match clause {
+        VtxoClause::DelayedSign(c) => Ok(c.witness(&dummy_sig, &cb)),
+        VtxoClause::DelayedTimelockSign(c) => Ok(c.witness(&dummy_sig, &cb)),
+        VtxoClause::TimelockSign(c) => Ok(c.witness(&dummy_sig, &cb)),
+        VtxoClause::HashDelaySign(c) => Ok(c.witness(&(dummy_sig, [0u8; 32]), &cb)),
+        VtxoClause::HashDelaySign_v0(c) => Ok(c.witness(&(dummy_sig, [0u8; 32]), &cb)),
+        VtxoClause::HashSign(_) | VtxoClause::HashSign_v0(_) => {
+            Err(invalid("Bark emergency exit clause is not user-signable"))
+        }
+    }
+}
+
+/// Resolve the exact `(lock_time_height, output_value_sat)` of a Bark
+/// `UnilateralExit` signing request so the coordinator can bind it into the
+/// CDK Schnorr trailer for independent signer verification.
+pub(crate) fn resolve_emergency_exit_drain_params(
+    plan: &FederationBarkActionPlan,
+    plan_commitment: FederationBarkDigest,
+    adapter: &FrostBark,
+    server_pubkey: PublicKey,
+    tip_hint: Option<u32>,
+    inner_auth: &[u8],
+    message: [u8; 32],
+) -> Result<EmergencyExitDrainParams, FederationError> {
+    let model = EmergencyExitDrainModel::from_plan(plan, adapter, server_pubkey)?;
+    let mut prefix = plan_commitment.to_bytes().to_vec();
+    prefix.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+    let mut slice = inner_auth
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| invalid("Bark emergency exit transcript differs from accepted prefix"))?;
+    let vtxo_id_bytes = read_fixed::<36>(&mut slice)?;
+    let vtxo_id = FederationBarkVtxoId::from_bytes(vtxo_id_bytes)
+        .map_err(|_| invalid("Bark emergency exit VTXO id is invalid"))?;
+    let target_index = model
+        .entries
+        .iter()
+        .position(|entry| entry.input.vtxo_id == vtxo_id)
+        .ok_or_else(|| invalid("Bark emergency exit VTXO id differs from accepted plan"))?;
+
+    let base_tip = tip_hint
+        .unwrap_or(model.request.trigger_height)
+        .max(model.request.trigger_height);
+    let mut candidate_heights = Vec::with_capacity(38);
+    for delta in 0..=32_u32 {
+        if let Some(height) = base_tip.checked_add(delta) {
+            candidate_heights.push(height);
+        }
+    }
+    for delta in 1..=4_u32 {
+        if let Some(height) = base_tip.checked_sub(delta) {
+            if height >= model.request.trigger_height {
+                candidate_heights.push(height);
+            }
+        }
+    }
+
+    for height in candidate_heights {
+        let Ok(lock_time) = absolute::LockTime::from_height(height) else {
+            continue;
+        };
+        if model.compute_input_sighash(target_index, lock_time, model.total_input_sat)? == message {
+            return Ok(EmergencyExitDrainParams {
+                lock_time_height: height,
+                output_value_sat: model.total_input_sat,
+            });
+        }
+        if let Ok(pass2_value) = model.expected_pass2_output_sat(lock_time) {
+            if model.compute_input_sighash(target_index, lock_time, pass2_value)? == message {
+                return Ok(EmergencyExitDrainParams {
+                    lock_time_height: height,
+                    output_value_sat: pass2_value,
+                });
+            }
+        }
+    }
+
+    Err(invalid(
+        "Bark emergency exit sighash does not match any valid drain transaction for accepted plan",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_emergency_exit(
     plan: &FederationBarkActionPlan,
     plan_commitment: FederationBarkDigest,
+    adapter: &FrostBark,
+    server_pubkey: PublicKey,
     derived_key: PublicKey,
     typed: &FederationBarkFrostAuthorization,
     inner_auth: &[u8],
@@ -932,6 +1275,30 @@ fn validate_emergency_exit(
             "Bark emergency exit only authorizes unilateral-exit FROST signing",
         ));
     }
+    let drain_params = trailer.exit_drain_params.ok_or_else(|| {
+        invalid("Bark emergency exit transcript omits drain transaction parameters")
+    })?;
+    let model = EmergencyExitDrainModel::from_plan(plan, adapter, server_pubkey)?;
+    if drain_params.lock_time_height < model.request.trigger_height {
+        return Err(invalid(
+            "Bark emergency exit drain lock time precedes accepted trigger height",
+        ));
+    }
+    let lock_time = absolute::LockTime::from_height(drain_params.lock_time_height)
+        .map_err(|_| invalid("Bark emergency exit drain lock time is invalid"))?;
+
+    let output_value_allowed = if drain_params.output_value_sat == model.total_input_sat {
+        true
+    } else {
+        let expected_pass2 = model.expected_pass2_output_sat(lock_time)?;
+        drain_params.output_value_sat == expected_pass2
+    };
+    if !output_value_allowed {
+        return Err(invalid(
+            "Bark emergency exit drain output value violates accepted plan",
+        ));
+    }
+
     let mut prefix = plan_commitment.to_bytes().to_vec();
     prefix.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
     let mut slice = inner_auth
@@ -953,21 +1320,37 @@ fn validate_emergency_exit(
 
     let vtxo_id = FederationBarkVtxoId::from_bytes(vtxo_id_bytes)
         .map_err(|_| invalid("Bark emergency exit VTXO id is invalid"))?;
-    let matches_input = plan.inputs.iter().any(|input| {
-        input.vtxo_id == vtxo_id
-            && input.locator == typed.reference.locator
-            && u64::from(input.amount) == amount_sat
-    });
-    if !matches_input
+    let Some((target_index, target_entry)) = model
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.input.vtxo_id == vtxo_id)
+    else {
+        return Err(invalid(
+            "Bark emergency exit VTXO id differs from accepted plan",
+        ));
+    };
+
+    let mut expected_script_and_cb = target_entry.clause.tapscript().into_bytes();
+    expected_script_and_cb.extend_from_slice(
+        &target_entry
+            .clause
+            .control_block(&target_entry.vtxo)
+            .serialize(),
+    );
+    let expected_sighash =
+        model.compute_input_sighash(target_index, lock_time, drain_params.output_value_sat)?;
+
+    if target_entry.input.locator != typed.reference.locator
+        || u64::from(target_entry.input.amount) != amount_sat
         || pubkey != derived_key
-        || sighash != typed.message
-        || script_and_cb.len() < 33
-        || !script_and_cb
-            .windows(32)
-            .any(|window| window == derived_key.x_only_public_key().0.serialize())
+        || target_entry.clause.pubkey() != derived_key
+        || script_and_cb != expected_script_and_cb.as_slice()
+        || sighash != expected_sighash
+        || typed.message != expected_sighash
     {
         return Err(invalid(
-            "Bark emergency exit transcript differs from accepted exit input",
+            "Bark emergency exit transcript differs from reconstructed drain sighash",
         ));
     }
     if session_ctx.derive_session_id(30, 0, 0, inner_auth) != trailer.session_id {
@@ -1061,4 +1444,756 @@ fn parse_operation_tag(tag: u8) -> Result<VtxoSigningOperation, FederationError>
 
 fn invalid(reason: &'static str) -> FederationError {
     FederationError::FrostSigningInvalid { reason }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    use bark::ark::vtxo::{Bare, Full, Vtxo};
+    use bark::ark::ProtocolEncoding;
+    use bark::custody::CustodySessionContext;
+    use bitcoin::hashes::Hash;
+    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use bitcoin::{
+        absolute, transaction, Amount as BtcAmount, Network, OutPoint, ScriptBuf, Transaction, Txid,
+    };
+    use cashu::MintUrl;
+    use cdk_common::federation::{
+        FederationAllocatedAddressRef, FederationConfig, FederationDkgCeremonyId,
+        FederationFrostApplicationConfig, FederationFrostApplicationId, FederationFrostDkgContext,
+        FederationFrostRootPublicConfig, FederationFrostRootRecord, FederationFrostWalletConfig,
+        FederationOnchainConfirmationPolicy, FederationOperationId, MemberConfigPublic, MemberId,
+        ThresholdParams,
+    };
+    use cdk_common::{Amount, SecretKey as CdkSecretKey};
+    use cdk_federation_bark::{
+        federation_bark_frost_applications, FederationBarkActionId, FederationBarkActionKind,
+        FederationBarkActionPlan, FederationBarkArtifact, FederationBarkArtifactKind,
+        FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkFrostApplicationConfig, FederationBarkFrostAuthorization,
+        FederationBarkOperation, FederationBarkPolicyConfig, FederationBarkReceiveAntiDosPolicy,
+        FederationBarkRecoveryApplicationConfig, FederationBarkRecoverySetupConfig,
+        FederationBarkSemanticPhase, FederationBarkVtxoId, FederationBarkVtxoInput,
+        FederationBarkVtxoLocator, FEDERATION_BARK_AUTHORIZATION_VERSION,
+        FEDERATION_BARK_OPERATION_VERSION,
+    };
+    use cdk_frost::rand_core::SeedableRng;
+    use cdk_frost::{advance_dkg, finish_dkg, start_dkg, SecretEncryptionKey};
+    use cdk_frost_bark::{BarkKeyLocator, FrostBark};
+    use rand_chacha::ChaCha20Rng;
+
+    use super::*;
+
+    fn test_adapter_and_config(server_pubkey: PublicKey) -> (FederationConfig, FrostBark) {
+        let members = (1..=3)
+            .map(|id| {
+                let member_id = MemberId::new(id).expect("member");
+                let secret = CdkSecretKey::from_slice(&[id as u8; 32]).expect("identity");
+                (
+                    member_id,
+                    MemberConfigPublic {
+                        member_id,
+                        public_mint_url: MintUrl::from_str(&format!(
+                            "https://mint{id}.example.com"
+                        ))
+                        .expect("mint url"),
+                        federation_api_url: MintUrl::from_str(&format!(
+                            "https://fed{id}.example.com"
+                        ))
+                        .expect("fed url"),
+                        identity_public_key: secret.public_key(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut config = FederationConfig::new(
+            cdk_common::federation::FederationSetupAuthorizationHash::from_bytes([1; 32]),
+            ThresholdParams::new(3, 2, 2).expect("threshold"),
+            members,
+            Vec::new(),
+        )
+        .expect("config");
+
+        let context = FederationFrostDkgContext::new(
+            &config,
+            FederationDkgCeremonyId::from_bytes([41; 32]),
+            1,
+        )
+        .expect("dkg context");
+        let frost_context = context.to_frost_context().expect("frost context");
+        let mut rng = ChaCha20Rng::from_seed([42; 32]);
+        let mut r1_sec = BTreeMap::new();
+        let mut r1_pkg = BTreeMap::new();
+        for id in 1..=3 {
+            let fm = cdk_frost::MemberId::new(id).expect("fm");
+            let (s, p) = start_dkg(frost_context.clone(), fm, &mut rng).expect("r1");
+            r1_sec.insert(id, s);
+            r1_pkg.insert(id, p);
+        }
+        let mut r2_sec = BTreeMap::new();
+        let mut r2_pkg = BTreeMap::new();
+        for id in 1..=3 {
+            let received = r1_pkg
+                .iter()
+                .filter(|(peer, _)| **peer != id)
+                .map(|(_, pkg)| pkg.clone());
+            let (s, out) = advance_dkg(r1_sec.remove(&id).expect("r1s"), received).expect("r2");
+            r2_sec.insert(id, s);
+            r2_pkg.insert(id, out);
+        }
+        let fm1 = cdk_frost::MemberId::new(1).expect("fm1");
+        let root = finish_dkg(
+            r2_sec.remove(&1).expect("r2s"),
+            r1_pkg
+                .iter()
+                .filter(|(peer, _)| **peer != 1)
+                .map(|(_, pkg)| pkg.clone()),
+            r2_pkg
+                .iter()
+                .filter(|(peer, _)| **peer != 1)
+                .map(|(_, out)| out.get(&fm1).expect("r2c").clone()),
+        )
+        .expect("finish dkg");
+        let enc = SecretEncryptionKey::new([91; 32]).expect("enc");
+        let sealed = root.seal(&enc, &mut rng).expect("sealed");
+        let record = FederationFrostRootRecord {
+            context,
+            member_id: MemberId::new(1).expect("m1"),
+            public_package: root.public().encode(),
+            encrypted_root_share: sealed.to_bytes(),
+        };
+        let root_pub =
+            FederationFrostRootPublicConfig::from_dkg_record(&config, &record).expect("root pub");
+        let onchain = FederationFrostApplicationConfig::new_cdk_onchain(
+            &config,
+            &root_pub,
+            1,
+            Network::Regtest,
+            FederationOnchainConfirmationPolicy::new(2).expect("confirmations"),
+            1,
+        )
+        .expect("onchain");
+        let policy = FederationBarkPolicyConfig::new(
+            0,
+            0,
+            10,
+            5_000,
+            18,
+            18,
+            144,
+            18,
+            30,
+            FederationBarkReceiveAntiDosPolicy::NoProof,
+        )
+        .expect("policy");
+        let bark_app = FederationBarkFrostApplicationConfig::new(
+            &config,
+            &root_pub,
+            1,
+            Network::Regtest,
+            server_pubkey,
+            policy,
+        )
+        .expect("bark app");
+        let recovery_app = FederationBarkRecoveryApplicationConfig::new(
+            &config,
+            &root_pub,
+            FederationBarkRecoverySetupConfig {
+                application_key_epoch: 1,
+                network: Network::Regtest,
+                minimum_confirmations: 2,
+                fee_policy_version: 1,
+            },
+        )
+        .expect("rec app");
+        let apps =
+            federation_bark_frost_applications(&config, &root_pub, bark_app.clone(), recovery_app)
+                .expect("apps");
+        config.frost_wallet = Some(
+            FederationFrostWalletConfig::new(&config, root_pub.clone(), Some(onchain), apps)
+                .expect("fw"),
+        );
+        let adapter = FrostBark::new(
+            bark_app
+                .derived_public_package(&config, &root_pub)
+                .expect("derived"),
+        )
+        .expect("adapter");
+        (config, adapter)
+    }
+
+    fn test_vtxo(
+        user_pubkey: PublicKey,
+        server_pubkey: PublicKey,
+        amount_sat: u64,
+        seed: u8,
+    ) -> Vtxo<Full> {
+        let point = OutPoint::new(Txid::from_slice(&[seed; 32]).expect("txid"), 0);
+        let bare = Vtxo::<Bare>::new(
+            point,
+            VtxoPolicy::new_pubkey(user_pubkey),
+            BtcAmount::from_sat(amount_sat),
+            1_000,
+            server_pubkey,
+            12,
+            point,
+        );
+        Vtxo::<Full>::deserialize(&bare.serialize()).expect("vtxo")
+    }
+
+    fn build_exit_plan(
+        vtxos: &[Vtxo<Full>],
+        locators: &[FederationBarkVtxoLocator],
+        destination_script: ScriptBuf,
+    ) -> (FederationBarkActionPlan, FederationBarkDigest) {
+        let m1 = MemberId::new(1).expect("m1");
+        let m2 = MemberId::new(2).expect("m2");
+        let action_id = FederationBarkActionId::from_bytes([0x55; 32]).expect("action");
+        let pred_id = FederationOperationId::from_bytes([0x66; 32]);
+        let mut inputs = vtxos
+            .iter()
+            .zip(locators)
+            .map(|(vtxo, locator)| FederationBarkVtxoInput {
+                vtxo_id: FederationBarkVtxoId::from_bytes(vtxo.id().to_bytes()).expect("id"),
+                locator: *locator,
+                amount: Amount::from(vtxo.amount().to_sat()),
+            })
+            .collect::<Vec<_>>();
+        inputs.sort();
+        let total_input: u64 = vtxos.iter().map(|v| v.amount().to_sat()).sum();
+        let fee_bound = 2_000u64;
+        let minimum_recovered = total_input - fee_bound;
+        let external_id =
+            FederationBarkExternalId::derive_emergency_exit(action_id, pred_id, 1).expect("ext");
+        let mut plan = FederationBarkActionPlan {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            action_id,
+            quote: None,
+            kind: FederationBarkActionKind::EmergencyExit,
+            actor: m1,
+            predecessor_operation_id: pred_id,
+            payment_hash: None,
+            inputs,
+            outputs: Vec::new(),
+            revocation_locator: None,
+            external_amount: Amount::from(minimum_recovered),
+            fee_amount: Amount::from(fee_bound),
+            fee_bound: Amount::from(fee_bound),
+            certified_receive_htlcs: None,
+            artifacts: Vec::new(),
+            external_id,
+            signer_set: vec![m1, m2],
+            attempt: 1,
+            expires_at: 1_000,
+        };
+        let vtxo_artifacts = vtxos
+            .iter()
+            .map(|v| {
+                let bytes = v.serialize();
+                FederationBarkArtifact {
+                    kind: FederationBarkArtifactKind::Vtxo,
+                    hash: FederationBarkDigest::from_bytes(
+                        bitcoin::hashes::sha256::Hash::hash(&bytes).to_byte_array(),
+                    )
+                    .expect("hash"),
+                    bytes,
+                }
+            })
+            .collect::<Vec<_>>();
+        let dummy_tx_bytes = bitcoin::consensus::serialize(&Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: Vec::new(),
+        });
+        let destination = FederationAllocatedAddressRef {
+            application_id: FederationFrostApplicationId::from_bytes([0xaa; 32]).expect("app id"),
+            application_key_epoch: 1,
+            quote: cdk_federation_bark::federation_bark_exit_allocation_quote(action_id),
+            keychain: cdk_common::federation::FederationAddressKeychain::External,
+            derivation_index: 0,
+        };
+        plan.bind_emergency_exit_artifacts(
+            destination,
+            destination_script.to_bytes(),
+            Network::Regtest,
+            250,
+            800,
+            2,
+            vtxo_artifacts,
+            [dummy_tx_bytes],
+        )
+        .expect("bind");
+        let commitment = FederationBarkOperation::ActionPlan(plan.clone())
+            .commitment()
+            .expect("commit");
+        (plan, commitment)
+    }
+
+    fn build_schnorr_transcript(
+        inner_auth: &[u8],
+        session_id: bark::custody::CustodySessionId,
+        locator_index: u32,
+        message: [u8; 32],
+        op_tag: u8,
+    ) -> Vec<u8> {
+        let mut transcript = inner_auth.to_vec();
+        for field in [
+            SCHNORR_REQUEST_TAG,
+            &session_id.to_bytes(),
+            &locator_index.to_be_bytes(),
+            &message,
+        ] {
+            transcript.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            transcript.extend_from_slice(field);
+        }
+        transcript.push(op_tag);
+        transcript
+    }
+
+    fn build_frost_auth(
+        config: &FederationConfig,
+        adapter: &FrostBark,
+        plan: &FederationBarkActionPlan,
+        plan_commitment: FederationBarkDigest,
+        locator: FederationBarkVtxoLocator,
+        message: [u8; 32],
+        request_transcript: Vec<u8>,
+    ) -> FederationBarkFrostAuthorization {
+        let app = cdk_federation_bark::federation_bark_application(config)
+            .expect("app")
+            .expect("some");
+        let derived = adapter
+            .derive(BarkKeyLocator::vtxo(locator.index))
+            .expect("derived");
+        let reference = cdk_federation_bark::FederationBarkAuthorizationReference {
+            version: FEDERATION_BARK_AUTHORIZATION_VERSION,
+            federation_id: config.federation_id,
+            application_id: app.application_id,
+            root_key_epoch: app.root_key_epoch,
+            application_key_epoch: app.application_key_epoch,
+            application_derivation_version: app.derivation_version,
+            accepted_operation_id: FederationOperationId::from_bytes([0x77; 32]),
+            accepted_operation_index: 1,
+            action_id: plan.action_id,
+            phase: FederationBarkSemanticPhase::ExitPlanned,
+            object_ordinal: 0,
+            operation_kind: cdk_federation_bark::FederationBarkOperationKind::ActionPlan,
+            plan_or_result_hash: plan_commitment,
+            locator,
+            protocol: FederationBarkCustodyProtocol::Frost,
+            transcript_hash: cdk_federation_bark::federation_bark_custody_transcript_hash(
+                &request_transcript,
+            )
+            .expect("th"),
+            signer_set: plan.signer_set.clone(),
+            attempt: plan.attempt,
+            network: app.network,
+            ark_server_public_key: app.ark_server_public_key,
+        };
+        FederationBarkFrostAuthorization::new(
+            reference,
+            message,
+            derived.signing_derivation(),
+            request_transcript,
+        )
+        .expect("auth")
+    }
+
+    #[test]
+    fn emergency_exit_rejects_arbitrary_message_signing_oracle() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("sk")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let locator = FederationBarkVtxoLocator::vtxo_custody(0);
+        let derived_key = adapter
+            .derive(BarkKeyLocator::vtxo(locator.index))
+            .expect("derived")
+            .public_key();
+        let vtxo = test_vtxo(derived_key, server_pubkey, 50_000, 0x22);
+        let dest_script =
+            ScriptBuf::new_p2tr_tweaked(bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                derived_key.x_only_public_key().0,
+            ));
+        let (plan, plan_commitment) =
+            build_exit_plan(std::slice::from_ref(&vtxo), &[locator], dest_script);
+
+        // Craft an arbitrary 32-byte message (e.g., sighash paying an attacker)
+        // with a fake script_and_cb containing only `[xonly_derived_key, 0x00]`.
+        let attacker_message = [0xde; 32];
+        let mut inner_auth = plan_commitment.to_bytes().to_vec();
+        inner_auth.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+        inner_auth.extend_from_slice(&vtxo.id().to_bytes());
+        inner_auth.extend_from_slice(&vtxo.amount().to_sat().to_be_bytes());
+        inner_auth.extend_from_slice(&derived_key.serialize());
+        inner_auth.extend_from_slice(&derived_key.x_only_public_key().0.serialize());
+        inner_auth.push(0x00);
+        inner_auth.extend_from_slice(&attacker_message);
+
+        let session_ctx =
+            CustodySessionContext::new(plan.action_id.to_bytes(), plan.attempt).expect("ctx");
+        let session_id = session_ctx.derive_session_id(30, 0, 0, &inner_auth);
+        let transcript =
+            build_schnorr_transcript(&inner_auth, session_id, locator.index, attacker_message, 9);
+        let typed = build_frost_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            locator,
+            attacker_message,
+            transcript,
+        );
+
+        let result = validate_bark_signing_transcript(
+            &plan,
+            plan_commitment,
+            plan.attempt,
+            &adapter,
+            server_pubkey,
+            &typed,
+        );
+        assert!(
+            result.is_err(),
+            "arbitrary message under UNILATERAL_EXIT_DOMAIN must be rejected"
+        );
+    }
+
+    fn build_schnorr_exit_transcript(
+        inner_auth: &[u8],
+        session_id: bark::custody::CustodySessionId,
+        locator_index: u32,
+        message: [u8; 32],
+        op_tag: u8,
+        params: EmergencyExitDrainParams,
+    ) -> Vec<u8> {
+        let mut transcript = inner_auth.to_vec();
+        for field in [
+            SCHNORR_EXIT_REQUEST_TAG,
+            &session_id.to_bytes(),
+            &locator_index.to_be_bytes(),
+            &message,
+        ] {
+            transcript.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            transcript.extend_from_slice(field);
+        }
+        transcript.push(op_tag);
+        transcript.extend_from_slice(&4_u32.to_be_bytes());
+        transcript.extend_from_slice(&params.lock_time_height.to_be_bytes());
+        transcript.extend_from_slice(&8_u32.to_be_bytes());
+        transcript.extend_from_slice(&params.output_value_sat.to_be_bytes());
+        transcript
+    }
+
+    #[test]
+    fn emergency_exit_accepts_valid_pass1_and_pass2_drain_and_rejects_tampering() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("sk")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let loc0 = FederationBarkVtxoLocator::vtxo_custody(0);
+        let loc1 = FederationBarkVtxoLocator::vtxo_custody(1);
+        let key0 = adapter
+            .derive(BarkKeyLocator::vtxo(loc0.index))
+            .expect("k0")
+            .public_key();
+        let key1 = adapter
+            .derive(BarkKeyLocator::vtxo(loc1.index))
+            .expect("k1")
+            .public_key();
+        let vtxo0 = test_vtxo(key0, server_pubkey, 40_000, 0x33);
+        let vtxo1 = test_vtxo(key1, server_pubkey, 60_000, 0x44);
+        let dest_script = ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key0.x_only_public_key().0),
+        );
+        let (plan, plan_commitment) = build_exit_plan(
+            &[vtxo0.clone(), vtxo1.clone()],
+            &[loc0, loc1],
+            dest_script.clone(),
+        );
+        let model =
+            EmergencyExitDrainModel::from_plan(&plan, &adapter, server_pubkey).expect("model");
+        let tip_height = 850_u32;
+        let lock_time = absolute::LockTime::from_height(tip_height).expect("lock time");
+        let pass2_output = model
+            .expected_pass2_output_sat(lock_time)
+            .expect("pass2 output");
+        assert!(pass2_output < model.total_input_sat);
+
+        let session_ctx =
+            CustodySessionContext::new(plan.action_id.to_bytes(), plan.attempt).expect("ctx");
+
+        // 1. Both Pass 1 (weight estimation) and Pass 2 (final drain) succeed for every input.
+        for output_value_sat in [model.total_input_sat, pass2_output] {
+            for (idx, entry) in model.entries.iter().enumerate() {
+                let sighash = model
+                    .compute_input_sighash(idx, lock_time, output_value_sat)
+                    .expect("sighash");
+                let mut inner_auth = plan_commitment.to_bytes().to_vec();
+                inner_auth.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+                inner_auth.extend_from_slice(&entry.vtxo.id().to_bytes());
+                inner_auth.extend_from_slice(&entry.vtxo.amount().to_sat().to_be_bytes());
+                inner_auth.extend_from_slice(&entry.clause.pubkey().serialize());
+                inner_auth.extend_from_slice(entry.clause.tapscript().as_bytes());
+                inner_auth.extend_from_slice(&entry.clause.control_block(&entry.vtxo).serialize());
+                inner_auth.extend_from_slice(&sighash);
+
+                // Coordinator resolution finds the exact drain params.
+                let resolved = resolve_emergency_exit_drain_params(
+                    &plan,
+                    plan_commitment,
+                    &adapter,
+                    server_pubkey,
+                    Some(tip_height.saturating_sub(1)),
+                    &inner_auth,
+                    sighash,
+                )
+                .expect("resolve params");
+                assert_eq!(
+                    resolved,
+                    EmergencyExitDrainParams {
+                        lock_time_height: tip_height,
+                        output_value_sat,
+                    }
+                );
+
+                let session_id = session_ctx.derive_session_id(30, 0, 0, &inner_auth);
+                let transcript = build_schnorr_exit_transcript(
+                    &inner_auth,
+                    session_id,
+                    entry.input.locator.index,
+                    sighash,
+                    9,
+                    resolved,
+                );
+                let typed = build_frost_auth(
+                    &config,
+                    &adapter,
+                    &plan,
+                    plan_commitment,
+                    entry.input.locator,
+                    sighash,
+                    transcript,
+                );
+                let validated = validate_bark_signing_transcript(
+                    &plan,
+                    plan_commitment,
+                    plan.attempt,
+                    &adapter,
+                    server_pubkey,
+                    &typed,
+                )
+                .expect("legitimate exit drain signing must succeed");
+                assert_eq!(validated.message, sighash);
+            }
+        }
+
+        // 2. Drain transaction paying an attacker destination script is rejected.
+        let attacker_key = SecretKey::from_slice(&[0x99; 32])
+            .expect("attacker sk")
+            .public_key(&Secp256k1::new());
+        let attacker_script =
+            ScriptBuf::new_p2tr_tweaked(bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                attacker_key.x_only_public_key().0,
+            ));
+        assert_ne!(attacker_script, dest_script);
+        let target_entry = &model.entries[0];
+        let attacker_tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time,
+            input: model
+                .entries
+                .iter()
+                .map(|entry| TxIn {
+                    previous_output: entry.vtxo.point(),
+                    script_sig: ScriptBuf::new(),
+                    sequence: entry.clause.sequence().unwrap_or(Sequence::ZERO),
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: vec![TxOut {
+                script_pubkey: attacker_script,
+                value: BitcoinAmount::from_sat(pass2_output),
+            }],
+        };
+        let prevouts = model
+            .entries
+            .iter()
+            .map(|entry| entry.vtxo.txout())
+            .collect::<Vec<_>>();
+        let leaf_hash =
+            TapLeafHash::from_script(&target_entry.clause.tapscript(), LeafVersion::TapScript);
+        let attacker_sighash = SighashCache::new(&attacker_tx)
+            .taproot_script_spend_signature_hash(
+                0,
+                &Prevouts::All(&prevouts),
+                leaf_hash,
+                TapSighashType::Default,
+            )
+            .expect("attacker sighash")
+            .to_byte_array();
+        let mut attacker_inner = plan_commitment.to_bytes().to_vec();
+        attacker_inner.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+        attacker_inner.extend_from_slice(&target_entry.vtxo.id().to_bytes());
+        attacker_inner.extend_from_slice(&target_entry.vtxo.amount().to_sat().to_be_bytes());
+        attacker_inner.extend_from_slice(&target_entry.clause.pubkey().serialize());
+        attacker_inner.extend_from_slice(target_entry.clause.tapscript().as_bytes());
+        attacker_inner.extend_from_slice(
+            &target_entry
+                .clause
+                .control_block(&target_entry.vtxo)
+                .serialize(),
+        );
+        attacker_inner.extend_from_slice(&attacker_sighash);
+        let attacker_session = session_ctx.derive_session_id(30, 0, 0, &attacker_inner);
+        let attacker_transcript = build_schnorr_exit_transcript(
+            &attacker_inner,
+            attacker_session,
+            target_entry.input.locator.index,
+            attacker_sighash,
+            9,
+            EmergencyExitDrainParams {
+                lock_time_height: tip_height,
+                output_value_sat: pass2_output,
+            },
+        );
+        let attacker_typed = build_frost_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            target_entry.input.locator,
+            attacker_sighash,
+            attacker_transcript,
+        );
+        assert!(
+            validate_bark_signing_transcript(
+                &plan,
+                plan_commitment,
+                plan.attempt,
+                &adapter,
+                server_pubkey,
+                &attacker_typed,
+            )
+            .is_err(),
+            "drain paying attacker script must be rejected"
+        );
+
+        // 3. Inflated fee (wrong output value) and lock_time < trigger_height are rejected.
+        for bad_params in [
+            EmergencyExitDrainParams {
+                lock_time_height: tip_height,
+                output_value_sat: pass2_output.saturating_sub(1),
+            },
+            EmergencyExitDrainParams {
+                lock_time_height: 799,
+                output_value_sat: pass2_output,
+            },
+        ] {
+            let bad_lock =
+                absolute::LockTime::from_height(bad_params.lock_time_height).expect("lt");
+            let bad_sighash = model
+                .compute_input_sighash(0, bad_lock, bad_params.output_value_sat)
+                .expect("bad sighash");
+            let mut bad_inner = plan_commitment.to_bytes().to_vec();
+            bad_inner.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+            bad_inner.extend_from_slice(&target_entry.vtxo.id().to_bytes());
+            bad_inner.extend_from_slice(&target_entry.vtxo.amount().to_sat().to_be_bytes());
+            bad_inner.extend_from_slice(&target_entry.clause.pubkey().serialize());
+            bad_inner.extend_from_slice(target_entry.clause.tapscript().as_bytes());
+            bad_inner.extend_from_slice(
+                &target_entry
+                    .clause
+                    .control_block(&target_entry.vtxo)
+                    .serialize(),
+            );
+            bad_inner.extend_from_slice(&bad_sighash);
+            let bad_session = session_ctx.derive_session_id(30, 0, 0, &bad_inner);
+            let bad_transcript = build_schnorr_exit_transcript(
+                &bad_inner,
+                bad_session,
+                target_entry.input.locator.index,
+                bad_sighash,
+                9,
+                bad_params,
+            );
+            let bad_typed = build_frost_auth(
+                &config,
+                &adapter,
+                &plan,
+                plan_commitment,
+                target_entry.input.locator,
+                bad_sighash,
+                bad_transcript,
+            );
+            assert!(
+                validate_bark_signing_transcript(
+                    &plan,
+                    plan_commitment,
+                    plan.attempt,
+                    &adapter,
+                    server_pubkey,
+                    &bad_typed,
+                )
+                .is_err(),
+                "tampered drain fee or pre-trigger lock_time must be rejected"
+            );
+        }
+
+        // 4. Forged script_and_cb (`[xonly_key, 0x00]`) is rejected even with a real sighash.
+        let real_sighash = model
+            .compute_input_sighash(0, lock_time, pass2_output)
+            .expect("real sighash");
+        let mut forged_cb_inner = plan_commitment.to_bytes().to_vec();
+        forged_cb_inner.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+        forged_cb_inner.extend_from_slice(&target_entry.vtxo.id().to_bytes());
+        forged_cb_inner.extend_from_slice(&target_entry.vtxo.amount().to_sat().to_be_bytes());
+        forged_cb_inner.extend_from_slice(&target_entry.clause.pubkey().serialize());
+        forged_cb_inner.extend_from_slice(
+            &target_entry
+                .clause
+                .pubkey()
+                .x_only_public_key()
+                .0
+                .serialize(),
+        );
+        forged_cb_inner.push(0x00);
+        forged_cb_inner.extend_from_slice(&real_sighash);
+        let forged_cb_session = session_ctx.derive_session_id(30, 0, 0, &forged_cb_inner);
+        let forged_cb_transcript = build_schnorr_exit_transcript(
+            &forged_cb_inner,
+            forged_cb_session,
+            target_entry.input.locator.index,
+            real_sighash,
+            9,
+            EmergencyExitDrainParams {
+                lock_time_height: tip_height,
+                output_value_sat: pass2_output,
+            },
+        );
+        let forged_cb_typed = build_frost_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            target_entry.input.locator,
+            real_sighash,
+            forged_cb_transcript,
+        );
+        assert!(
+            validate_bark_signing_transcript(
+                &plan,
+                plan_commitment,
+                plan.attempt,
+                &adapter,
+                server_pubkey,
+                &forged_cb_typed,
+            )
+            .is_err(),
+            "forged script_and_cb must be rejected"
+        );
+    }
 }

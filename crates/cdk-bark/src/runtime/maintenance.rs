@@ -774,6 +774,7 @@ impl FederatedBarkRuntime {
                 FederationExitPhase::Claimable
                 | FederationExitPhase::DrainPublished
                 | FederationExitPhase::Confirmed => {
+                    custody_guard.set_exit_tip_hint(evidence.tip_height);
                     let drain = self.wallet.build_exit_drain(&bark_plan).await?;
                     self.wallet.publish_exit_drain(&bark_plan, &drain).await
                 }

@@ -53,8 +53,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | ID | Part | Severity | Type | Summary | Reproduced | Fixed | Verified | Commit |
 |---|---|---|---|---|---|---|---|---|
 | **R2-1-01** | Part 1 | Critical | Pre-existing | Unvalidated Bolt11/Bolt12 `MeltQuote` amount enables 1-of-N Lightning treasury drain | [x] | [x] | [x] | `7ed4ccf50` |
-| **R2-1-02** | Part 1 | Critical | Pre-existing | Wallet `create_mint_quote` / `create_melt_quote` returns unverified single-member response & lacks visibility fallback | [x] | [x] | [x] | committed below |
-| **R2-1-03** | Part 1 | Critical | Incomplete P1-01 | Arbitrary-message BIP-340 Schnorr signing oracle in Bark `validate_emergency_exit` | [ ] | [ ] | [ ] | — |
+| **R2-1-02** | Part 1 | Critical | Pre-existing | Wallet `create_mint_quote` / `create_melt_quote` returns unverified single-member response & lacks visibility fallback | [x] | [x] | [x] | `6161f869e` |
+| **R2-1-03** | Part 1 | Critical | Incomplete P1-01 | Arbitrary-message BIP-340 Schnorr signing oracle in Bark `validate_emergency_exit` | [x] | [x] | [x] | committed below |
 | **R2-1-04** | Part 1 | Critical | Pre-existing | Bark `PaymentSucceeded` evidence certificate signatures & threshold unverified during consensus apply | [ ] | [ ] | [ ] | — |
 | **R2-1-05** | Part 1 | Critical | Pre-existing | `FederationSignedTransaction::validate` strips `script_sig` and omits `self.txid == self.policy_audit.txid` | [ ] | [ ] | [ ] | — |
 | **R2-1-06** | Part 1 | Critical | Pre-existing | `FederatedKeyset::validate_inner` interpolates all `n` shares at degree `n-1` instead of verifying degree `< t` (+ zero-scalar BLS gap) | [ ] | [ ] | [ ] | — |
@@ -129,7 +129,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-1-03 (Review #3): Arbitrary-Message BIP-340 Schnorr Signing Oracle in Bark `validate_emergency_exit` (Incomplete P1-01)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/signing_validation.rs:919-979` (`validate_emergency_exit`)
   - `crates/cdk-federation/src/frost_signing.rs:2919-2926` (`validate_bark_authorization`)

@@ -266,6 +266,7 @@ struct AcceptedCustodyAction {
     reserved_vtxos: Vec<FederationBarkVtxoId>,
     operation: bark::custody::VtxoSigningOperation,
     authorization_context: Vec<u8>,
+    exit_tip_hint: Option<u32>,
     object_ordinals: BarkCustodyObjectOrdinals,
     signer_unavailable: Arc<AtomicBool>,
 }
@@ -313,6 +314,10 @@ pub(crate) struct CustodyActionGuard {
 impl CustodyActionGuard {
     pub(crate) fn take_signer_unavailable(&self) -> bool {
         self.signer_unavailable.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_exit_tip_hint(&self, tip_height: u32) {
+        self.custody.set_exit_tip_hint(self.action_id, tip_height);
     }
 
     pub(crate) fn deactivate(mut self) {
@@ -599,6 +604,7 @@ impl CdkFrostVtxoCustody {
                 reserved_vtxos,
                 operation,
                 authorization_context,
+                exit_tip_hint: None,
                 object_ordinals: BTreeMap::new(),
                 signer_unavailable: Arc::clone(&signer_unavailable),
             },
@@ -611,6 +617,55 @@ impl CdkFrostVtxoCustody {
             signer_unavailable,
             active: true,
         })
+    }
+
+    fn set_exit_tip_hint(&self, action_id: FederationBarkActionId, tip_height: u32) {
+        if let Ok(mut registry) = self.registry.lock() {
+            if let Some(action) = registry.actions.get_mut(&action_id) {
+                action.exit_tip_hint = Some(tip_height);
+            }
+        }
+    }
+
+    fn resolve_exit_drain_params(
+        &self,
+        request: &SchnorrSigningRequest,
+    ) -> anyhow::Result<crate::signing_validation::EmergencyExitDrainParams> {
+        let (plan_entry, tip_hint) = {
+            let registry = self
+                .registry
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+            let mut matches = registry.actions.values().filter(|action| {
+                request
+                    .authorization
+                    .starts_with(&action.authorization_context)
+            });
+            let accepted = matches
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "Bark custody request matches multiple active actions"
+            );
+            (accepted.plan_entry.clone(), accepted.exit_tip_hint)
+        };
+        let plan_op = bark_operation(&plan_entry)?;
+        let plan_commitment = plan_op.commitment()?;
+        let FederationBarkOperation::ActionPlan(plan) = plan_op else {
+            anyhow::bail!("active Bark custody operation is not an action plan");
+        };
+        Ok(
+            crate::signing_validation::resolve_emergency_exit_drain_params(
+                &plan,
+                plan_commitment,
+                &self.config.public_adapter(),
+                self.config.ark_server_public_key(),
+                tip_hint,
+                &request.authorization,
+                request.message,
+            )?,
+        )
     }
 
     fn deactivate_action(&self, action_id: FederationBarkActionId) {
@@ -885,13 +940,20 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: SchnorrSigningRequest,
     ) -> anyhow::Result<schnorr::Signature> {
+        let request_transcript =
+            if request.operation == bark::custody::VtxoSigningOperation::UnilateralExit {
+                let drain_params = self.resolve_exit_drain_params(&request)?;
+                schnorr_exit_request_transcript(&request, drain_params)?
+            } else {
+                schnorr_request_transcript(&request)?
+            };
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Frost,
             request.session_id,
             request.locator,
             request.message,
             request.operation,
-            schnorr_request_transcript(&request)?,
+            request_transcript,
         )?;
         let signature = self
             .client
@@ -1086,6 +1148,30 @@ fn schnorr_request_transcript(request: &SchnorrSigningRequest) -> anyhow::Result
     append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
     append_request_field(&mut transcript, &request.message)?;
     transcript.push(operation_tag(request.operation));
+    Ok(transcript)
+}
+
+fn schnorr_exit_request_transcript(
+    request: &SchnorrSigningRequest,
+    drain_params: crate::signing_validation::EmergencyExitDrainParams,
+) -> anyhow::Result<Vec<u8>> {
+    let mut transcript = request.authorization.clone();
+    append_request_field(
+        &mut transcript,
+        crate::signing_validation::SCHNORR_EXIT_REQUEST_TAG,
+    )?;
+    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
+    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
+    append_request_field(&mut transcript, &request.message)?;
+    transcript.push(operation_tag(request.operation));
+    append_request_field(
+        &mut transcript,
+        &drain_params.lock_time_height.to_be_bytes(),
+    )?;
+    append_request_field(
+        &mut transcript,
+        &drain_params.output_value_sat.to_be_bytes(),
+    )?;
     Ok(transcript)
 }
 
