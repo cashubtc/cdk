@@ -476,6 +476,7 @@ fn validate_incoming_claim(
         inner_auth,
         trailer,
         session_ctx,
+        None,
     )
 }
 
@@ -547,6 +548,7 @@ fn validate_failed_send_revocation(
         inner_auth,
         trailer,
         session_ctx,
+        None,
     )
 }
 
@@ -689,6 +691,12 @@ fn validate_lightning_send(
     let builder = ArkoorPackageBuilder::new_with_checkpoints([input_vtxo.clone()], destinations)
         .map_err(|_| invalid("Bark Lightning send Arkoor reconstruction failed"))?;
 
+    // `bark::FederationWallet::apply_lightning_send` persists `send.custody_session`
+    // at `plan.attempt` and `execute_lightning_send_htlcs` requires `send_matches_plan`
+    // against that persisted session. The FROST signing session, nonces, signer set,
+    // and authorization reference still strictly bind the active `attempt`.
+    let plan_session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), plan.attempt)
+        .map_err(|_| invalid("Bark custody session context is invalid"))?;
     validate_reconstructed_arkoor_part(
         &prefix,
         &input_vtxo,
@@ -699,6 +707,7 @@ fn validate_lightning_send(
         inner_auth,
         trailer,
         session_ctx,
+        Some(plan_session_ctx),
     )
 }
 
@@ -713,6 +722,7 @@ fn validate_reconstructed_arkoor_part(
     inner_auth: &[u8],
     trailer: &ParsedTrailer,
     session_ctx: CustodySessionContext,
+    fallback_session_ctx: Option<CustodySessionContext>,
 ) -> Result<(), FederationError> {
     let part = builder
         .builders
@@ -740,18 +750,17 @@ fn validate_reconstructed_arkoor_part(
     }
 
     let part_matches = |kind: u8, item_index: u32| -> bool {
-        match expected_part_index {
+        let matches_ctx = |ctx: CustodySessionContext| match expected_part_index {
             Some(part_index) => u32::try_from(part_index).is_ok_and(|idx| {
-                session_ctx.derive_session_id(kind, idx, item_index, inner_auth)
-                    == trailer.session_id
+                ctx.derive_session_id(kind, idx, item_index, inner_auth) == trailer.session_id
             }),
             None => (0..part_count).any(|part_index| {
                 u32::try_from(part_index).is_ok_and(|idx| {
-                    session_ctx.derive_session_id(kind, idx, item_index, inner_auth)
-                        == trailer.session_id
+                    ctx.derive_session_id(kind, idx, item_index, inner_auth) == trailer.session_id
                 })
             }),
-        }
+        };
+        matches_ctx(session_ctx) || fallback_session_ctx.is_some_and(matches_ctx)
     };
 
     match typed.reference.protocol {
@@ -2493,7 +2502,11 @@ mod tests {
             action_id: plan.action_id,
             phase,
             object_ordinal: 0,
-            operation_kind: cdk_federation_bark::FederationBarkOperationKind::ActionPlan,
+            operation_kind: if phase == FederationBarkSemanticPhase::SigningAttemptAdvanced {
+                cdk_federation_bark::FederationBarkOperationKind::ActionTransition
+            } else {
+                cdk_federation_bark::FederationBarkOperationKind::ActionPlan
+            },
             plan_or_result_hash: plan_commitment,
             locator,
             protocol,
@@ -3161,5 +3174,284 @@ mod tests {
             .is_err(),
             "ROUND_FORFEIT_DOMAIN with tampered funding_tx must be rejected"
         );
+    }
+
+    #[test]
+    fn lightning_send_retry_attempt_accepts_plan_custody_session_on_attempt_advance() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("sk")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let loc0 = FederationBarkVtxoLocator::vtxo_custody(0);
+        let key0 = adapter
+            .derive(BarkKeyLocator::vtxo(loc0.index))
+            .expect("k0")
+            .public_key();
+        let vtxo0 = test_vtxo(key0, server_pubkey, 10_000, 0x05);
+        let payment_hash = FederationBarkDigest::from_bytes([0x88; 32]).expect("ph");
+        let (plan, plan_commitment) = build_lightning_send_plan(
+            std::slice::from_ref(&vtxo0),
+            &[loc0],
+            8_000,
+            1_000,
+            1_500,
+            payment_hash,
+        );
+        let htlc_key = adapter
+            .derive(BarkKeyLocator::vtxo(plan.outputs[0].locator.index))
+            .expect("hk")
+            .public_key();
+        let bark_ph = bark::ark::lightning::PaymentHash::from(payment_hash.to_bytes());
+        let destinations = vec![
+            ArkoorDestination {
+                total_amount: BtcAmount::from_sat(9_000),
+                policy: VtxoPolicy::new_server_htlc_send(htlc_key, bark_ph, 1_500),
+            },
+            ArkoorDestination {
+                total_amount: BtcAmount::from_sat(1_000),
+                policy: VtxoPolicy::new_pubkey(htlc_key),
+            },
+        ];
+        let builder =
+            ArkoorPackageBuilder::new_with_checkpoints([vtxo0.clone()], destinations).expect("b");
+        let part = &builder.builders[0];
+        let intents = &builder.signing_intents()[0];
+        let mut inner_auth = plan_commitment.to_bytes().to_vec();
+        inner_auth.extend_from_slice(LIGHTNING_SEND_DOMAIN);
+        inner_auth.extend_from_slice(&payment_hash.to_bytes());
+        inner_auth.extend_from_slice(&u64::from(plan.external_amount).to_be_bytes());
+        inner_auth.extend_from_slice(&u64::from(plan.fee_amount).to_be_bytes());
+        for input in &plan.inputs {
+            inner_auth.extend_from_slice(&input.vtxo_id.to_bytes());
+        }
+        inner_auth.extend_from_slice(&vtxo0.serialize());
+        for unsigned in part.build_unsigned_vtxos() {
+            inner_auth.extend_from_slice(&unsigned.serialize());
+        }
+        for intent in intents {
+            inner_auth.extend_from_slice(&intent.sighash);
+            inner_auth.extend_from_slice(&intent.xonly_tweak);
+        }
+
+        // Bark checkpoints `send.custody_session` at `plan.attempt` (1) during
+        // `apply_lightning_send`, and reuses that checkpoint during retry attempt 2.
+        let plan_session_ctx =
+            CustodySessionContext::new(plan.action_id.to_bytes(), plan.attempt).expect("ctx");
+        let retry_attempt = 2_u32;
+
+        // Attestation (FROST) under SigningAttemptAdvanced(attempt = 2).
+        let outputs = part.all_outputs().collect::<Vec<_>>();
+        let attest_msg = ArkoorCosignAttestation::sighash(vtxo0.id(), &outputs);
+        let attest_session = plan_session_ctx.derive_session_id(1, 0, 0, &inner_auth);
+        let attest_transcript =
+            build_schnorr_transcript(&inner_auth, attest_session, loc0.index, attest_msg, 6);
+        let mut attest_typed = build_bark_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            FederationBarkCustodyProtocol::Frost,
+            loc0,
+            attest_msg,
+            attest_transcript,
+        );
+        attest_typed.reference.attempt = retry_attempt;
+        validate_bark_signing_transcript(
+            &plan,
+            plan_commitment,
+            retry_attempt,
+            &adapter,
+            server_pubkey,
+            &attest_typed,
+        )
+        .expect("LightningSend attestation retry at attempt 2 must be accepted");
+
+        // MuSig2 intent under SigningAttemptAdvanced(attempt = 2).
+        let intent = &intents[0];
+        let musig_session = plan_session_ctx.derive_session_id(2, 0, 0, &inner_auth);
+        let musig_transcript = build_musig2_transcript(
+            &inner_auth,
+            musig_session,
+            loc0.index,
+            intent.sighash,
+            6,
+            key0,
+            server_pubkey,
+            Some(intent.xonly_tweak),
+        );
+        let mut musig_typed = build_bark_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            FederationBarkCustodyProtocol::Musig2,
+            loc0,
+            intent.sighash,
+            musig_transcript,
+        );
+        musig_typed.reference.attempt = retry_attempt;
+        validate_bark_signing_transcript(
+            &plan,
+            plan_commitment,
+            retry_attempt,
+            &adapter,
+            server_pubkey,
+            &musig_typed,
+        )
+        .expect("LightningSend MuSig2 retry at attempt 2 must be accepted");
+
+        // Unrelated attempt (e.g. attempt 3 when authorization_attempt is 2) must still fail.
+        let wrong_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), 3).expect("ctx3");
+        let wrong_session = wrong_ctx.derive_session_id(2, 0, 0, &inner_auth);
+        let wrong_transcript = build_musig2_transcript(
+            &inner_auth,
+            wrong_session,
+            loc0.index,
+            intent.sighash,
+            6,
+            key0,
+            server_pubkey,
+            Some(intent.xonly_tweak),
+        );
+        let mut wrong_typed = build_bark_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            FederationBarkCustodyProtocol::Musig2,
+            loc0,
+            intent.sighash,
+            wrong_transcript,
+        );
+        wrong_typed.reference.attempt = retry_attempt;
+        assert!(
+            validate_bark_signing_transcript(
+                &plan,
+                plan_commitment,
+                retry_attempt,
+                &adapter,
+                server_pubkey,
+                &wrong_typed,
+            )
+            .is_err(),
+            "unrelated attempt session ID must still be rejected"
+        );
+    }
+
+    #[test]
+    fn emergency_exit_retry_requires_advanced_custody_attempt() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("sk")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let loc0 = FederationBarkVtxoLocator::vtxo_custody(0);
+        let key0 = adapter
+            .derive(BarkKeyLocator::vtxo(loc0.index))
+            .expect("k0")
+            .public_key();
+        let vtxo0 = test_vtxo(key0, server_pubkey, 50_000, 0x39);
+        let dest_script = ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key0.x_only_public_key().0),
+        );
+        let (plan, plan_commitment) = build_exit_plan(&[vtxo0], &[loc0], dest_script);
+        let model =
+            EmergencyExitDrainModel::from_plan(&plan, &adapter, server_pubkey).expect("model");
+        let tip_height = 850_u32;
+        let lock_time = absolute::LockTime::from_height(tip_height).expect("lock time");
+        let output_value_sat = model
+            .expected_pass2_output_sat(lock_time)
+            .expect("pass2 output");
+        let entry = &model.entries[0];
+        let sighash = model
+            .compute_input_sighash(0, lock_time, output_value_sat)
+            .expect("sighash");
+        let mut inner_auth = plan_commitment.to_bytes().to_vec();
+        inner_auth.extend_from_slice(UNILATERAL_EXIT_DOMAIN);
+        inner_auth.extend_from_slice(&entry.vtxo.id().to_bytes());
+        inner_auth.extend_from_slice(&entry.vtxo.amount().to_sat().to_be_bytes());
+        inner_auth.extend_from_slice(&entry.clause.pubkey().serialize());
+        inner_auth.extend_from_slice(entry.clause.tapscript().as_bytes());
+        inner_auth.extend_from_slice(&entry.clause.control_block(&entry.vtxo).serialize());
+        inner_auth.extend_from_slice(&sighash);
+
+        let drain_params = EmergencyExitDrainParams {
+            lock_time_height: tip_height,
+            output_value_sat,
+        };
+        let retry_attempt = 2_u32;
+
+        // Stale attempt-1 session ID must be rejected when authorization_attempt is 2.
+        let stale_ctx =
+            CustodySessionContext::new(plan.action_id.to_bytes(), plan.attempt).expect("ctx1");
+        let stale_session = stale_ctx.derive_session_id(30, 0, 0, &inner_auth);
+        let stale_transcript = build_schnorr_exit_transcript(
+            &inner_auth,
+            stale_session,
+            entry.input.locator.index,
+            sighash,
+            9,
+            drain_params,
+        );
+        let mut stale_typed = build_bark_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            FederationBarkCustodyProtocol::Frost,
+            entry.input.locator,
+            sighash,
+            stale_transcript,
+        );
+        stale_typed.reference.attempt = retry_attempt;
+        assert!(
+            validate_bark_signing_transcript(
+                &plan,
+                plan_commitment,
+                retry_attempt,
+                &adapter,
+                server_pubkey,
+                &stale_typed,
+            )
+            .is_err(),
+            "stale attempt-1 session ID must be rejected for EmergencyExit retry"
+        );
+
+        // Propagated attempt-2 session ID succeeds cleanly.
+        let retry_ctx =
+            CustodySessionContext::new(plan.action_id.to_bytes(), retry_attempt).expect("ctx2");
+        let retry_session = retry_ctx.derive_session_id(30, 0, 0, &inner_auth);
+        let retry_transcript = build_schnorr_exit_transcript(
+            &inner_auth,
+            retry_session,
+            entry.input.locator.index,
+            sighash,
+            9,
+            drain_params,
+        );
+        let mut retry_typed = build_bark_auth(
+            &config,
+            &adapter,
+            &plan,
+            plan_commitment,
+            FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            FederationBarkCustodyProtocol::Frost,
+            entry.input.locator,
+            sighash,
+            retry_transcript,
+        );
+        retry_typed.reference.attempt = retry_attempt;
+        validate_bark_signing_transcript(
+            &plan,
+            plan_commitment,
+            retry_attempt,
+            &adapter,
+            server_pubkey,
+            &retry_typed,
+        )
+        .expect("propagated attempt-2 session ID must succeed for EmergencyExit retry");
     }
 }

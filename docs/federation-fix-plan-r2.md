@@ -75,8 +75,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-3-05** | Part 3 | High | Pre-existing | Internal melt settlement permits partial/MPP Bolt11 melts, bricking Bolt11 mint quotes for 1 sat | [x] | [x] | [x] | `6534b0700` |
 | **R2-3-06** | Part 3 | High | Pre-existing | Paid external melts with `total_spent > amount + fee_reserve` (or rounded up via `convert_to_ceil`) cannot finalize | [x] | [x] | [x] | `abfb86dbe` |
 | **R2-3-07** | Part 3 | High | Incomplete P2-02 | `apply_federation_melt` commits `Applied` before checking `verify_completed_federation_melt_operation` | [x] | [x] | [x] | `55a926163` |
-| **R2-3-08** | Part 3 | Med-High | Pre-existing | `cache_post_melt_custom` unconditionally caches non-terminal `Pending` / `Failed` responses | [x] | [x] | [x] | committed below |
-| **R2-4-01** | Part 4 | Critical | Regression P1-01 | Bark `SigningAttemptAdvanced` retries permanently fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` | [ ] | [ ] | [ ] | — |
+| **R2-3-08** | Part 3 | Med-High | Pre-existing | `cache_post_melt_custom` unconditionally caches non-terminal `Pending` / `Failed` responses | [x] | [x] | [x] | `891fb742b` |
+| **R2-4-01** | Part 4 | Critical | Regression P1-01 | Bark `SigningAttemptAdvanced` retries permanently fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` | [x] | [x] | [x] | committed below |
 | **R2-4-02** | Part 4 | High | Regression P3-08 | Follower `post_bark_receive_secret` allows overwriting consensus-accepted receive secret -> permanent `ProjectionInvalid` halt | [ ] | [ ] | [ ] | — |
 | **R2-4-03** | Part 4 | High | Pre-existing | Bark `select_recovery_step`, `reconcile_maintenance`, and actor failover (`intent.actor`/`plan.actor` vs `action.actor`) deadlock recovery & payments | [ ] | [ ] | [ ] | — |
 | **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [ ] | [ ] | [ ] | — |
@@ -543,7 +543,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-4-01 (Review #8): Bark `SigningAttemptAdvanced` Retries Permanently Fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` (Regression P1-01)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-bark/src/runtime/incoming.rs:533, 671-703` (`execute_receive_claim`)
   - `crates/cdk-bark/src/runtime/outgoing.rs:248, 312-351` (`execute_lightning_send_htlcs`)

@@ -756,7 +756,8 @@ impl FederatedBarkRuntime {
         )?;
         self.apply_emergency_exit_registered(projection, accepted_plan, registered_entry)
             .await?;
-        let bark_plan = self.bark_exit_plan(projection, &plan)?;
+        let mut bark_plan = self.bark_exit_plan(projection, &plan)?;
+        bark_plan.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
             .activate_exit(
