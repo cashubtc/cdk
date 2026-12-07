@@ -454,6 +454,12 @@ async fn settle_paid_melt_quote(
             cdk_common::MeltQuoteState::Unpaid | cdk_common::MeltQuoteState::Failed
         )
     {
+        tx.retire_federation_payment_observations(
+            FederationPaymentObservationContext::MeltQuote,
+            &quote_id.to_string(),
+            operation_index,
+        )
+        .await?;
         tx.settle_federation_application_quote(&quote_id.to_string(), operation_index)
             .await?;
         return Ok(());
@@ -1381,13 +1387,37 @@ impl Mint {
         };
 
         match payment.status {
-            cdk_common::MeltQuoteState::Paid => {}
-            cdk_common::MeltQuoteState::Failed | cdk_common::MeltQuoteState::Unpaid
-                if is_payment_actor => {}
-            cdk_common::MeltQuoteState::Failed
-            | cdk_common::MeltQuoteState::Unpaid
-            | cdk_common::MeltQuoteState::Pending
-            | cdk_common::MeltQuoteState::Unknown => return Ok(None),
+            cdk_common::MeltQuoteState::Paid | cdk_common::MeltQuoteState::Failed => {}
+            cdk_common::MeltQuoteState::Unpaid if is_payment_actor => {}
+            cdk_common::MeltQuoteState::Unpaid => {
+                let lease_actor_observed_failure = self
+                    .localstore
+                    .get_federation_payment_observations(
+                        FederationPaymentObservationSelection::Live {
+                            context: FederationPaymentObservationContext::MeltQuote,
+                            quote: &quote.id.to_string(),
+                        },
+                    )
+                    .await?
+                    .into_iter()
+                    .any(|entry| match &entry.record.observation {
+                        FederationPaymentObservation::MeltQuote(obs) => {
+                            obs.observer == lease_actor
+                                && matches!(
+                                    obs.state,
+                                    cdk_common::MeltQuoteState::Failed
+                                        | cdk_common::MeltQuoteState::Unpaid
+                                )
+                        }
+                        FederationPaymentObservation::MintQuote(_) => false,
+                    });
+                if !lease_actor_observed_failure {
+                    return Ok(None);
+                }
+            }
+            cdk_common::MeltQuoteState::Pending | cdk_common::MeltQuoteState::Unknown => {
+                return Ok(None);
+            }
         }
 
         Ok(Some(FederationMeltQuotePaymentObservation {
@@ -4910,6 +4940,13 @@ impl Mint {
 
             match execution.response.state() {
                 cdk_common::MeltQuoteState::Pending => {
+                    transaction
+                        .retire_federation_payment_observations(
+                            FederationPaymentObservationContext::MeltQuote,
+                            &request.quote().to_string(),
+                            entry.index,
+                        )
+                        .await?;
                     let quote = transaction
                         .get_melt_quote(request.quote())
                         .await?

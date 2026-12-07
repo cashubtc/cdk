@@ -2811,9 +2811,17 @@ async fn failed_federation_melt_rolls_back_atomically_and_replays() {
         request
     };
     assert!(melt_request_after_replay.is_none());
+    assert!(localstore
+        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+            context: FederationPaymentObservationContext::MeltQuote,
+            quote: &quote.to_string()
+        })
+        .await
+        .expect("live payment observations after rollback replay")
+        .is_empty());
     assert_eq!(
         localstore
-            .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+            .get_federation_payment_observations(FederationPaymentObservationSelection::History {
                 context: FederationPaymentObservationContext::MeltQuote,
                 quote: &quote.to_string()
             })
@@ -3975,7 +3983,7 @@ async fn stale_pending_melt_observation_after_failed_rollback_is_idempotent() {
         vec![None, None]
     );
     let observations = localstore
-        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+        .get_federation_payment_observations(FederationPaymentObservationSelection::History {
             context: FederationPaymentObservationContext::MeltQuote,
             quote: &quote.to_string(),
         })
@@ -4107,7 +4115,7 @@ async fn real_policy_failed_melt_observations_rollback_from_stored_quorum() {
     );
 
     let observations_after_conflict = localstore
-        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+        .get_federation_payment_observations(FederationPaymentObservationSelection::History {
             context: FederationPaymentObservationContext::MeltQuote,
             quote: &quote.to_string(),
         })
@@ -4918,5 +4926,217 @@ async fn bolt11_and_bolt12_melt_quote_operations_reject_underquoted_response_amo
             Error::IncorrectQuoteAmount | Error::InvalidPaymentRequest
         ),
         "unexpected error for underquoted Bolt12 melt quote: {err}"
+    );
+}
+
+#[tokio::test]
+async fn retried_melt_after_failed_rollback_finalizes_paid_without_competing_quorums() {
+    let policy = FederationPaymentObservationPolicy::member_quorum(2);
+    let runtime_config = runtime_config_with_payment_policy(policy);
+    let (mint, localstore) =
+        federated_test_mint_with_backend_agnostic_payment(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let (quote, _input_ys) =
+        setup_pending_federated_melt(&mint, &localstore, &runtime_config, &mut journal).await;
+
+    // Attempt 1 fails with a 2-of-3 Failed quorum, rolling the quote back Pending -> Unpaid.
+    for observer in [1_u16, 2] {
+        let failed = appended_entry(
+            &mut journal,
+            melt_payment_observation_envelope(
+                &runtime_config,
+                &quote,
+                MeltPaymentObservationFixture {
+                    observer,
+                    state: MeltQuoteState::Failed,
+                    amount: Amount::from(1),
+                    fee_reserve: Amount::from(1),
+                    payment_id: None,
+                    payment_proof: None,
+                },
+            ),
+        );
+        persist_and_apply_entry(&mint, &failed).await;
+    }
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote after rollback")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Unpaid
+    );
+
+    // A late Member 3 Failed observation arriving while Unpaid must be retired
+    // before Attempt 2 begins so it cannot interfere with Attempt 2.
+    let mut next_index = journal.next_index();
+    let mut prev_digest = journal.latest_order_digest();
+    let mut next_chained_entry = |envelope: FederationOperationEnvelope| {
+        let mut entry = accepted_entry_without_journal(next_index, envelope);
+        entry.previous_order_digest = prev_digest;
+        entry.order_digest = FederationJournalDigest::from_bytes([(next_index + 50) as u8; 32]);
+        prev_digest = entry.order_digest;
+        next_index += 1;
+        entry
+    };
+    let late_m3_failed = next_chained_entry(melt_payment_observation_envelope(
+        &runtime_config,
+        &quote,
+        MeltPaymentObservationFixture {
+            observer: 3,
+            state: MeltQuoteState::Failed,
+            amount: Amount::from(1),
+            fee_reserve: Amount::from(1),
+            payment_id: None,
+            payment_proof: None,
+        },
+    ));
+    persist_and_apply_entry(&mint, &late_m3_failed).await;
+
+    // Attempt 2 submits a fresh melt for the same quote (Unpaid -> Pending).
+    let attempt_2_inputs = vec![
+        proof_for_runtime(&runtime_config, "retry-melt-input-1"),
+        proof_for_runtime(&runtime_config, "retry-melt-input-2"),
+    ];
+    let attempt_2_ys: Vec<PublicKey> = attempt_2_inputs
+        .iter()
+        .map(|p| p.y().expect("proof y"))
+        .collect();
+    let attempt_2_melt = next_chained_entry(
+        runtime_config
+            .melt_operation(MeltRequest::new(quote.clone(), attempt_2_inputs, None))
+            .expect("attempt 2 melt op"),
+    );
+    persist_and_apply_entry(&mint, &attempt_2_melt).await;
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote after attempt 2")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Pending
+    );
+
+    // Attempt 2 succeeds with a 2-of-3 Paid quorum.
+    for observer in [1_u16, 2] {
+        let paid = next_chained_entry(melt_payment_observation_envelope(
+            &runtime_config,
+            &quote,
+            MeltPaymentObservationFixture {
+                observer,
+                state: MeltQuoteState::Paid,
+                amount: Amount::from(1),
+                fee_reserve: Amount::from(1),
+                payment_id: None,
+                payment_proof: Some("attempt-2-preimage"),
+            },
+        ));
+        persist_and_apply_entry(&mint, &paid).await;
+    }
+
+    let final_quote = localstore
+        .get_melt_quote(&quote)
+        .await
+        .expect("final quote lookup")
+        .expect("final quote");
+    assert_eq!(
+        final_quote.state,
+        MeltQuoteState::Paid,
+        "retried melt must finalize to Paid instead of deadlocking on retired Attempt 1 Failed observations"
+    );
+    assert_eq!(
+        localstore
+            .get_proofs_states(&attempt_2_ys)
+            .await
+            .expect("attempt 2 proof states"),
+        vec![Some(State::Spent), Some(State::Spent)]
+    );
+}
+
+#[tokio::test]
+async fn non_actor_member_submits_failed_melt_observation_promptly_on_idle_federation() {
+    let mut configs = runtime_configs();
+    let author_config = configs.remove(0);
+    let follower_config = configs.remove(0);
+
+    // Author and follower share a payment backend so the follower observes
+    // the Failed outgoing payment status once the author attempts payment.
+    let shared_wallet: DynMintPayment = std::sync::Arc::new(cdk_fake_wallet::FakeWallet::new(
+        cdk_common::common::FeeReserve {
+            min_fee_reserve: Amount::from(1),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        0,
+        CurrencyUnit::Sat,
+    ));
+
+    let (author, _author_store) =
+        federated_test_mint_with_payment_processor(author_config.clone(), shared_wallet.clone())
+            .await;
+    let (follower, _follower_store) =
+        federated_test_mint_with_payment_processor(follower_config.clone(), shared_wallet).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let quote = QuoteId::new();
+    let quote_request = fake_melt_quote_request(1_000, MeltQuoteState::Failed);
+    let MeltQuoteRequest::Bolt11(bolt11_request) = &quote_request else {
+        panic!("bolt11 quote request");
+    };
+    let quote_entry = appended_entry(
+        &mut journal,
+        author_config.melt_quote_operation(
+            quote.clone(),
+            quote_request.clone(),
+            test_melt_quote_response(&quote, &quote_request),
+            cdk_common::federation::FederationMeltQuoteMetadata {
+                created_time: 1_700_000_000,
+                request_lookup_id: Some(cdk_common::payment::PaymentIdentifier::PaymentHash(
+                    *bolt11_request.request.payment_hash().as_ref(),
+                )),
+                extra_json: None,
+                estimated_blocks: None,
+            },
+        ),
+    );
+    persist_and_apply_entry(&author, &quote_entry).await;
+    persist_and_apply_entry(&follower, &quote_entry).await;
+
+    let melt_entry = appended_entry(
+        &mut journal,
+        author_config
+            .melt_operation(MeltRequest::new(
+                quote.clone(),
+                vec![
+                    proof_for_runtime(&author_config, "idle-fail-input-1"),
+                    proof_for_runtime(&author_config, "idle-fail-input-2"),
+                ],
+                None,
+            ))
+            .expect("melt op"),
+    );
+    persist_and_apply_entry(&author, &melt_entry).await;
+    persist_and_apply_entry(&follower, &melt_entry).await;
+
+    // Author attempts payment and gets Failed (writing Failed to shared backend).
+    let author_obs = author
+        .probe_federation_melt_quote_payment(&quote)
+        .await
+        .expect("author probe")
+        .expect("author must observe Failed");
+    assert_eq!(author_obs.state, MeltQuoteState::Failed);
+
+    // Without advancing the journal (idle federation, author still holds lease),
+    // the non-actor follower probes and must ALSO submit Failed so MemberQuorum can roll back.
+    let follower_obs = follower
+        .probe_federation_melt_quote_payment(&quote)
+        .await
+        .expect("follower probe");
+    assert_eq!(
+        follower_obs.as_ref().map(|obs| obs.state),
+        Some(MeltQuoteState::Failed),
+        "non-actor member must emit Failed when backend authoritatively reports Failed"
     );
 }
