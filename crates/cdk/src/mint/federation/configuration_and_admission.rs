@@ -1091,6 +1091,12 @@ impl FederationRuntimeConfig {
     /// wallet requests, but it must not persist state or create signature shares.
     pub fn validate_federated_mint_submission(&self, input: &MintInput) -> Result<(), Error> {
         input.validate()?;
+        if input.outputs().len() > cdk_common::federation::FEDERATION_MAX_OUTPUTS {
+            return Err(Error::MaxOutputsExceeded {
+                actual: input.outputs().len(),
+                max: cdk_common::federation::FEDERATION_MAX_OUTPUTS,
+            });
+        }
         self.validate_output_keysets(input.outputs())
     }
 
@@ -1489,6 +1495,20 @@ impl FederationRuntimeConfig {
         evaluation_time: u64,
     ) -> Result<(), Error> {
         self.validate_melt_change_outputs(request)?;
+        if request.inputs().len() > cdk_common::federation::FEDERATION_MAX_INPUTS {
+            return Err(Error::MaxInputsExceeded {
+                actual: request.inputs().len(),
+                max: cdk_common::federation::FEDERATION_MAX_INPUTS,
+            });
+        }
+        if let Some(outputs) = request.outputs() {
+            if outputs.len() > cdk_common::federation::FEDERATION_MAX_OUTPUTS {
+                return Err(Error::MaxOutputsExceeded {
+                    actual: outputs.len(),
+                    max: cdk_common::federation::FEDERATION_MAX_OUTPUTS,
+                });
+            }
+        }
         Self::validate_proof_content_bounds(request.inputs())?;
         Mint::check_inputs_unique(request.inputs())?;
         self.verify_proofs_with_performance_context(request.inputs(), context)?;
@@ -1618,6 +1638,18 @@ impl FederationRuntimeConfig {
         evaluation_time: u64,
     ) -> Result<(), Error> {
         self.validate_swap_outputs(request)?;
+        if request.inputs().len() > cdk_common::federation::FEDERATION_MAX_INPUTS {
+            return Err(Error::MaxInputsExceeded {
+                actual: request.inputs().len(),
+                max: cdk_common::federation::FEDERATION_MAX_INPUTS,
+            });
+        }
+        if request.outputs().len() > cdk_common::federation::FEDERATION_MAX_OUTPUTS {
+            return Err(Error::MaxOutputsExceeded {
+                actual: request.outputs().len(),
+                max: cdk_common::federation::FEDERATION_MAX_OUTPUTS,
+            });
+        }
         Self::validate_proof_content_bounds(request.inputs())?;
         Mint::check_inputs_unique(request.inputs())?;
         self.verify_proofs_with_performance_context(request.inputs(), context)?;

@@ -1819,7 +1819,7 @@ impl Mint {
                     // Consensus orders completion but does not attest its wall-clock time.
                     let swap_plan = plan_swap(
                         &config.keysets(),
-                        self.max_outputs,
+                        cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                         input_verification,
                         input_proofs,
                         operation.request.outputs(),
@@ -1848,7 +1848,7 @@ impl Mint {
                     input.validate()?;
                     let output_verification = verification::verify_outputs(
                         &config.keysets(),
-                        self.max_outputs,
+                        cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                         input.outputs(),
                     )?;
                     let blinded_secrets = input
@@ -4063,8 +4063,11 @@ impl Mint {
             .ok_or(Error::Internal)?;
         let input = mint_input_from_federation_request(&operation.request)?;
         input.validate()?;
-        let output_verification =
-            verification::verify_outputs(&config.keysets(), self.max_outputs, input.outputs())?;
+        let output_verification = verification::verify_outputs(
+            &config.keysets(),
+            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
+            input.outputs(),
+        )?;
         let outputs_amount = output_verification.amount;
         let blinded_secrets = input
             .outputs()
@@ -4288,7 +4291,7 @@ impl Mint {
             operation: operation_record,
         } = plan_swap(
             &config.keysets(),
-            self.max_outputs,
+            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
             input_verification,
             input_proofs,
             operation.request.outputs(),
@@ -5001,7 +5004,7 @@ impl Mint {
         inputs: &Proofs,
         context: Option<FederationProofVerificationContext>,
     ) -> Result<Verification, Error> {
-        verification::verify_inputs_bounds(self.max_inputs, inputs)?;
+        verification::verify_inputs_bounds(cdk_common::federation::FEDERATION_MAX_INPUTS, inputs)?;
 
         match (operation_id, context) {
             (Some(operation_id), Some(context)) => config

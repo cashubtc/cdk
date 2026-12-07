@@ -1385,15 +1385,15 @@ impl Mint {
         federation_config.validate_melt_change_outputs(melt_request)?;
         if let Some(outputs) = melt_request.outputs() {
             let outputs_count = outputs.len();
-            if outputs_count > self.max_outputs {
+            if outputs_count > cdk_common::federation::FEDERATION_MAX_OUTPUTS {
                 tracing::warn!(
                     "Federation melt request exceeds max outputs limit: {} > {}",
                     outputs_count,
-                    self.max_outputs
+                    cdk_common::federation::FEDERATION_MAX_OUTPUTS
                 );
                 return Err(Error::MaxOutputsExceeded {
                     actual: outputs_count,
-                    max: self.max_outputs,
+                    max: cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                 });
             }
         }
@@ -1410,7 +1410,7 @@ impl Mint {
             if !outputs.is_empty() {
                 let output_verification = crate::mint::verification::verify_outputs(
                     &federation_config.change_keysets(),
-                    self.max_outputs,
+                    cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                     outputs,
                 )?;
                 if verification.amount.unit() != output_verification.amount.unit() {

@@ -47,6 +47,22 @@ const FEDERATION_OPERATION_AUTHORIZATION_VERSION: &[u8] =
 /// the window; older replays are rejected by the window itself.
 pub const FEDERATION_OPERATION_VALIDITY_SESSIONS: u64 = 16;
 
+/// Deterministic consensus bound on input proofs in a federated Swap or Melt
+/// operation.
+///
+/// Ordered federation application must enforce this protocol constant rather
+/// than a node-local `max_inputs` setting so members with differing local
+/// admission limits never diverge on an already-ordered operation.
+pub const FEDERATION_MAX_INPUTS: usize = 1_000;
+
+/// Deterministic consensus bound on blinded outputs in a federated Mint, Swap,
+/// or Melt operation.
+///
+/// Ordered federation application must enforce this protocol constant rather
+/// than a node-local `max_outputs` setting so members with differing local
+/// admission limits never diverge on an already-ordered operation.
+pub const FEDERATION_MAX_OUTPUTS: usize = 1_000;
+
 /// First AlephBFT session whose ordered operations still guard duplicates and
 /// conflicts for a unit finalized in `session`.
 ///

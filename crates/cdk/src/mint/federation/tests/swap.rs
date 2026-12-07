@@ -1359,3 +1359,66 @@ fn entry_input_clone(entry: &FederationJournalEntry) -> Proof {
         _ => panic!("expected Swap operation"),
     }
 }
+
+#[tokio::test]
+async fn apply_federation_swap_ignores_node_local_max_inputs_and_max_outputs_differences() {
+    let runtime_config = runtime_config();
+    let (mut mint_a, store_a) = federated_test_mint(runtime_config.clone()).await;
+    let (mut mint_b, store_b) = federated_test_mint(runtime_config.clone()).await;
+    mint_a.max_inputs = 2;
+    mint_a.max_outputs = 2;
+    mint_b.max_inputs = 10;
+    mint_b.max_outputs = 10;
+
+    let mut journal = InMemoryFederationJournal::new();
+    let inputs = vec![
+        proof_for_runtime(&runtime_config, "r2-2-06-in-1"),
+        proof_for_runtime(&runtime_config, "r2-2-06-in-2"),
+        proof_for_runtime(&runtime_config, "r2-2-06-in-3"),
+        proof_for_runtime(&runtime_config, "r2-2-06-in-4"),
+    ];
+    let outputs = vec![
+        output_for_runtime(&runtime_config, b"r2-2-06-out-1"),
+        output_for_runtime(&runtime_config, b"r2-2-06-out-2"),
+        output_for_runtime(&runtime_config, b"r2-2-06-out-3"),
+        output_for_runtime(&runtime_config, b"r2-2-06-out-4"),
+    ];
+    let entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .swap_operation(SwapRequest::new(inputs, outputs))
+            .expect("4-in 4-out swap operation"),
+    );
+
+    persist_journal_entry(&store_a, &entry).await;
+    persist_journal_entry(&store_b, &entry).await;
+    let outcomes_a = mint_a
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&entry), true)
+        .await
+        .expect("member A apply");
+    let outcomes_b = mint_b
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&entry), true)
+        .await
+        .expect("member B apply");
+
+    assert_eq!(
+        outcomes_a[0].2.status(),
+        FederationOperationStatus::Applied,
+        "node-local max_inputs/max_outputs must not cause member A to reject an ordered Swap"
+    );
+    assert_eq!(outcomes_b[0].2.status(), FederationOperationStatus::Applied);
+    assert_eq!(
+        mint_a
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot a")
+            .digest()
+            .expect("digest a"),
+        mint_b
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot b")
+            .digest()
+            .expect("digest b"),
+    );
+}
