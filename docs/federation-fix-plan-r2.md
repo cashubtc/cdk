@@ -81,8 +81,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-4-03** | Part 4 | High | Pre-existing | Bark `select_recovery_step`, `reconcile_maintenance`, and actor failover (`intent.actor`/`plan.actor` vs `action.actor`) deadlock recovery & payments | [x] | [x] | [x] | `a121d107b` |
 | **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [x] | [x] | [x] | `fcfda4878` |
 | **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [x] | [x] | [x] | `68c2bf976` |
-| **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [x] | [x] | [x] | committed below |
-| **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [ ] | [ ] | [ ] | — |
+| **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [x] | [x] | [x] | `ba5c41555` |
+| **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [x] | [x] | [x] | committed below |
 | **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [ ] | [ ] | [ ] | — |
 
 ---
@@ -651,7 +651,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-4-07 (Review #32): `FederationFrostDkgRound2Request::decode_package` Omits Inner `package.sender() == self.sender` Check
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/frost_dkg.rs:259-281` (`FederationFrostDkgRound2Request::decode_package`)
   - `crates/cdk-axum/src/federation/dkg_routes.rs:298-355`
