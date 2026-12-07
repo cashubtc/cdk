@@ -127,7 +127,7 @@ fn verify_keyset_info(keyset_info: &KeySetInfo, keys: &Keys) -> Result<(), Error
             &keyset_info.unit,
             keyset_info.input_fee_ppk,
             keyset_info.final_expiry,
-        ),
+        )?,
     };
 
     if derived_id != keyset_info.id {
@@ -1187,7 +1187,8 @@ mod tests {
     fn non_expiring_v2_keyset() -> KeySet {
         let mut keyset = active_v2_keyset();
         keyset.final_expiry = None;
-        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None);
+        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None)
+            .expect("valid keyset unit");
         keyset
     }
 
@@ -1286,7 +1287,8 @@ mod tests {
     async fn load_from_db_keeps_verified_keyset_over_stored_row_without_keys() {
         let mut keyset = non_expiring_v2_keyset();
         keyset.unit = CurrencyUnit::Auth;
-        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None);
+        keyset.id = Id::v2_from_data(&keyset.keys, &keyset.unit, keyset.input_fee_ppk, None)
+            .expect("valid keyset unit");
 
         // Verified auth keyset in memory, regular metadata not yet loaded
         let cache = MintMetadataCache::new(test_mint_url());

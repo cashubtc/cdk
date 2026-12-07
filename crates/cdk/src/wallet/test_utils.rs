@@ -396,7 +396,8 @@ pub fn make_inactive_keyset() -> KeySet {
         .map(|(amount, pk)| (Amount::from(amount.to_u64() * 2), *pk))
         .collect();
     ks.keys = Keys::new(shifted_keys);
-    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry)
+        .expect("valid keyset unit");
     ks
 }
 

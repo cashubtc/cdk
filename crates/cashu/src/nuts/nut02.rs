@@ -39,6 +39,9 @@ pub enum Error {
     /// Unknown version
     #[error("NUT02: Unknown Version")]
     UnknownVersion,
+    /// Invalid unit for a version 01 keyset
+    #[error("Version 01 keyset unit must match [a-z0-9_-]+")]
+    InvalidV2Unit,
     /// Keyset id does not match
     #[error("Keyset id incorrect")]
     IncorrectKeysetId,
@@ -54,6 +57,25 @@ pub enum Error {
     /// Slice Error
     #[error(transparent)]
     Slice(#[from] TryFromSliceError),
+}
+
+fn validate_v2_unit(unit: &str) -> Result<(), Error> {
+    ensure_cdk!(
+        !unit.is_empty()
+            && unit
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')),
+        Error::InvalidV2Unit
+    );
+    Ok(())
+}
+
+// Check the wire spelling before CurrencyUnit parsing lowercases and trims it.
+fn parse_keyset_unit(id: Id, unit: &str) -> Result<CurrencyUnit, super::nut00::Error> {
+    if id.get_version() == KeySetVersion::Version01 {
+        validate_v2_unit(unit)?;
+    }
+    unit.parse()
 }
 
 /// Keyset version
@@ -170,25 +192,17 @@ impl Id {
         self.version
     }
 
-    /// *** V2 KEYSET ***
-    /// create [`Id`] v2 from keys, unit and (optionally) expiry
-    /// 1 - sort public keys by their amount in ascending order
-    /// 2 - concatenate all public keys to one byte array
-    /// 3 - concatenate the lowercase unit string to the byte array (e.g. "unit:sat")
-    /// 4 - If a final expiration is specified, convert it into a radix-10 string and concatenate it (e.g "final_expiry:1896187313")
-    /// 5 - HASH_SHA256 the concatenated byte array and take the first 31 bytes
-    /// 6 - prefix it with a keyset ID version byte
+    /// Derive a version 01 ID from the sorted amount and compressed public key
+    /// hex pairs, canonical unit, and any nonzero input fee and expiry.
     ///
-    /// # Panics
-    ///
-    /// This function will not panic under normal circumstances as the hash output
-    /// is always valid hex and the correct length.
+    /// Returns [`Error::InvalidV2Unit`] if the canonical unit is empty or
+    /// contains characters outside `[a-z0-9_-]`.
     pub fn v2_from_data(
         map: &Keys,
         unit: &CurrencyUnit,
         input_fee_ppk: u64,
         expiry: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         Self::v2_from_data_inner(map, unit, input_fee_ppk, expiry, false)
     }
 
@@ -198,7 +212,10 @@ impl Id {
         input_fee_ppk: u64,
         expiry: Option<u64>,
         include_zero_expiry: bool,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        let unit = unit.to_string();
+        validate_v2_unit(&unit)?;
+
         let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
@@ -222,17 +239,10 @@ impl Id {
         }
 
         let hash = Sha256::hash(data.as_bytes());
-        let hex_of_hash = hex::encode(hash.to_byte_array());
-
-        Self {
+        Ok(Self {
             version: KeySetVersion::Version01,
-            id: IdBytes::V2(
-                hex::decode(&hex_of_hash[0..Self::STRLEN_V2])
-                    .expect("Keys hash could not be hex decoded")
-                    .try_into()
-                    .expect("Invalid length of hex id"),
-            ),
-        }
+            id: IdBytes::V2(hash.to_byte_array()),
+        })
     }
 
     /// *** V1 VERSION ***
@@ -500,6 +510,7 @@ pub struct KeysetResponse {
 
 /// Keyset
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "WireKeySet")]
 pub struct KeySet {
     /// Keyset [`Id`]
     pub id: Id,
@@ -511,14 +522,36 @@ pub struct KeySet {
     /// Keyset [`Keys`]
     pub keys: Keys,
     /// Input Fee PPK
-    #[serde(
-        deserialize_with = "deserialize_input_fee_ppk",
-        default = "default_input_fee_ppk"
-    )]
     pub input_fee_ppk: u64,
     /// Expiry
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_expiry: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WireKeySet {
+    id: Id,
+    unit: String,
+    active: Option<bool>,
+    keys: Keys,
+    #[serde(default, deserialize_with = "deserialize_input_fee_ppk")]
+    input_fee_ppk: u64,
+    final_expiry: Option<u64>,
+}
+
+impl TryFrom<WireKeySet> for KeySet {
+    type Error = super::nut00::Error;
+
+    fn try_from(value: WireKeySet) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: value.id,
+            unit: parse_keyset_unit(value.id, &value.unit)?,
+            active: value.active,
+            keys: value.keys,
+            input_fee_ppk: value.input_fee_ppk,
+            final_expiry: value.final_expiry,
+        })
+    }
 }
 
 impl KeySet {
@@ -531,7 +564,7 @@ impl KeySet {
                 &self.unit,
                 self.input_fee_ppk,
                 self.final_expiry,
-            ),
+            )?,
         };
 
         ensure_cdk!(keys_id == self.id, Error::IncorrectKeysetId);
@@ -545,29 +578,22 @@ impl KeySet {
     /// This compatibility check is intended only for historical mint imports.
     #[cfg(feature = "mint")]
     pub fn verify_id_for_legacy_nutshell_migration(&self) -> Result<(), Error> {
-        if self.verify_id().is_ok() {
-            return Ok(());
+        match self.verify_id() {
+            Err(Error::IncorrectKeysetId)
+                if self.id.version == KeySetVersion::Version01
+                    && matches!(self.final_expiry, None | Some(0)) => {}
+            result => return result,
         }
-        let legacy_zero_expiry_id = match (self.id.version, self.final_expiry) {
-            (KeySetVersion::Version01, None | Some(0)) => Some(Id::v2_from_data_inner(
-                &self.keys,
-                &self.unit,
-                self.input_fee_ppk,
-                Some(0),
-                true,
-            )),
-            _ => None,
-        };
-        ensure_cdk!(
-            legacy_zero_expiry_id == Some(self.id),
-            Error::IncorrectKeysetId
-        );
+        let legacy_id =
+            Id::v2_from_data_inner(&self.keys, &self.unit, self.input_fee_ppk, Some(0), true)?;
+        ensure_cdk!(legacy_id == self.id, Error::IncorrectKeysetId);
         Ok(())
     }
 }
 
 /// KeySetInfo
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "WireKeySetInfo")]
 pub struct KeySetInfo {
     /// Keyset [`Id`]
     pub id: Id,
@@ -577,14 +603,34 @@ pub struct KeySetInfo {
     /// Mint will only sign from an active keyset
     pub active: bool,
     /// Input Fee PPK
-    #[serde(
-        deserialize_with = "deserialize_input_fee_ppk",
-        default = "default_input_fee_ppk"
-    )]
     pub input_fee_ppk: u64,
     /// Expiry of the keyset
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_expiry: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WireKeySetInfo {
+    id: Id,
+    unit: String,
+    active: bool,
+    #[serde(default, deserialize_with = "deserialize_input_fee_ppk")]
+    input_fee_ppk: u64,
+    final_expiry: Option<u64>,
+}
+
+impl TryFrom<WireKeySetInfo> for KeySetInfo {
+    type Error = super::nut00::Error;
+
+    fn try_from(value: WireKeySetInfo) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: value.id,
+            unit: parse_keyset_unit(value.id, &value.unit)?,
+            active: value.active,
+            input_fee_ppk: value.input_fee_ppk,
+            final_expiry: value.final_expiry,
+        })
+    }
 }
 
 /// List of [KeySetInfo]
@@ -615,11 +661,7 @@ where
 {
     // This will either give us a u64 or null (which becomes None)
     let opt = Option::<u64>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_else(default_input_fee_ppk))
-}
-
-fn default_input_fee_ppk() -> u64 {
-    0
+    Ok(opt.unwrap_or_default())
 }
 
 #[cfg(feature = "mint")]
@@ -633,6 +675,7 @@ fn default_input_fee_ppk() -> u64 {
 /// assert_serialize::<cashu::nuts::nut02::MintKeySet>();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "WireMintKeySet")]
 pub struct MintKeySet {
     /// Keyset [`Id`]
     pub id: Id,
@@ -641,10 +684,35 @@ pub struct MintKeySet {
     /// Keyset [`MintKeys`]
     pub keys: MintKeys,
     /// Input Fee PPK
-    #[serde(default)]
     pub input_fee_ppk: u64,
     /// Expiry [`Option<u64>`]
     pub final_expiry: Option<u64>,
+}
+
+#[cfg(feature = "mint")]
+#[derive(Deserialize)]
+struct WireMintKeySet {
+    id: Id,
+    unit: String,
+    keys: MintKeys,
+    #[serde(default)]
+    input_fee_ppk: u64,
+    final_expiry: Option<u64>,
+}
+
+#[cfg(feature = "mint")]
+impl TryFrom<WireMintKeySet> for MintKeySet {
+    type Error = super::nut00::Error;
+
+    fn try_from(value: WireMintKeySet) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: value.id,
+            unit: parse_keyset_unit(value.id, &value.unit)?,
+            keys: value.keys,
+            input_fee_ppk: value.input_fee_ppk,
+            final_expiry: value.final_expiry,
+        })
+    }
 }
 
 #[cfg(feature = "mint")]
@@ -663,7 +731,7 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let mut map = BTreeMap::new();
         for (i, amount) in amounts.iter().enumerate() {
             let secret_key = xpriv
@@ -687,16 +755,16 @@ impl MintKeySet {
         let id = match version {
             KeySetVersion::Version00 => Id::v1_from_keys(&keys.clone().into()),
             KeySetVersion::Version01 => {
-                Id::v2_from_data(&keys.clone().into(), &unit, input_fee_ppk, final_expiry)
+                Id::v2_from_data(&keys.clone().into(), &unit, input_fee_ppk, final_expiry)?
             }
         };
-        Self {
+        Ok(Self {
             id,
             unit,
             keys,
             input_fee_ppk,
             final_expiry,
-        }
+        })
     }
 
     /// Generate new [`MintKeySet`] from seed
@@ -715,7 +783,7 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let xpriv = Xpriv::new_master(bitcoin::Network::Bitcoin, seed).expect("RNG busted");
         Self::generate(
             secp,
@@ -746,7 +814,7 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         Self::generate(
             secp,
             xpriv
@@ -762,11 +830,13 @@ impl MintKeySet {
 }
 
 #[cfg(feature = "mint")]
-impl From<MintKeySet> for Id {
-    fn from(keyset: MintKeySet) -> Id {
+impl TryFrom<MintKeySet> for Id {
+    type Error = Error;
+
+    fn try_from(keyset: MintKeySet) -> Result<Self, Error> {
         let keys: Keys = keyset.keys.into();
         match keyset.id.version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&keys),
+            KeySetVersion::Version00 => Ok(Id::v1_from_keys(&keys)),
             KeySetVersion::Version01 => Id::v2_from_data(
                 &keys,
                 &keyset.unit,
@@ -906,17 +976,18 @@ mod test {
         let id_from_str =
             Id::from_str("015ba18a8adcd02e715a58358eb618da4a4b3791151a4bee5e968bb88406ccf76a")
                 .unwrap();
-        let id = Id::v2_from_data(&keys, &unit, input_fee_ppk, Some(expiry));
+        let id =
+            Id::v2_from_data(&keys, &unit, input_fee_ppk, Some(expiry)).expect("valid keyset unit");
         assert_eq!(id, id_from_str);
 
         let keys: Keys = serde_json::from_str(KEYSET).unwrap();
         let id_from_str =
             Id::from_str("01ab6aa4ff30390da34986d84be5274b48ad7a74265d791095bfc39f4098d9764f")
                 .unwrap();
-        let id = Id::v2_from_data(&keys, &unit, 0, Some(expiry));
+        let id = Id::v2_from_data(&keys, &unit, 0, Some(expiry)).expect("valid keyset unit");
         assert_eq!(id, id_from_str);
 
-        let id = Id::v2_from_data(&keys, &unit, 0, None);
+        let id = Id::v2_from_data(&keys, &unit, 0, None).expect("valid keyset unit");
         let id_from_str =
             Id::from_str("012fbb01a4e200c76df911eeba3b8fe1831202914b24664f4bccbd25852a6708f8")
                 .unwrap();
@@ -1144,12 +1215,43 @@ mod test {
     }
 
     #[test]
+    fn version_01_requires_a_canonical_wire_unit() {
+        let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let valid_unit = "token_42-usd";
+        let id = Id::v2_from_data(&keys, &CurrencyUnit::custom(valid_unit), 0, None).unwrap();
+        let mut entry = serde_json::json!({
+            "id": id, "unit": valid_unit, "keys": keys, "active": true,
+        });
+        let valid: KeySet = serde_json::from_value(entry.clone()).unwrap();
+        valid.verify_id().unwrap();
+        for invalid in ["", "SAT", " sat ", "foo.bar", "é", "a|b"] {
+            entry["unit"] = invalid.into();
+            assert!(serde_json::from_value::<KeySet>(entry.clone()).is_err());
+            assert!(serde_json::from_value::<KeySetInfo>(entry.clone()).is_err());
+        }
+        entry["id"] = SHORT_KEYSET_ID.into();
+        assert!(serde_json::from_value::<KeySet>(entry.clone()).is_ok());
+        assert!(serde_json::from_value::<KeySetInfo>(entry).is_ok());
+    }
+
+    #[test]
+    fn version_01_rejects_invalid_units_during_derivation() {
+        let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        for invalid in ["", "foo.bar", "a b", "é", "a|b"] {
+            assert!(matches!(
+                Id::v2_from_data(&keys, &CurrencyUnit::custom(invalid), 0, None),
+                Err(Error::InvalidV2Unit)
+            ));
+        }
+    }
+
+    #[test]
     fn test_v2_from_data_expiry_zero_is_same_as_none() {
         let unit: CurrencyUnit = CurrencyUnit::from_str("sat").unwrap();
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
 
-        let id_with_none = Id::v2_from_data(&keys, &unit, 0, None);
-        let id_with_zero = Id::v2_from_data(&keys, &unit, 0, Some(0));
+        let id_with_none = Id::v2_from_data(&keys, &unit, 0, None).expect("valid keyset unit");
+        let id_with_zero = Id::v2_from_data(&keys, &unit, 0, Some(0)).expect("valid keyset unit");
         assert_eq!(
             id_with_none, id_with_zero,
             "expiry=Some(0) should be treated the same as expiry=None"
@@ -1161,8 +1263,10 @@ mod test {
         let unit: CurrencyUnit = CurrencyUnit::from_str("sat").unwrap();
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
 
-        let id_without_fee = Id::v2_from_data(&keys, &unit, 0, Some(2059210353));
-        let id_with_same_inputs = Id::v2_from_data(&keys, &unit, 0, Some(2059210353));
+        let id_without_fee =
+            Id::v2_from_data(&keys, &unit, 0, Some(2059210353)).expect("valid keyset unit");
+        let id_with_same_inputs =
+            Id::v2_from_data(&keys, &unit, 0, Some(2059210353)).expect("valid keyset unit");
 
         assert_eq!(id_without_fee, id_with_same_inputs);
     }
@@ -1408,7 +1512,8 @@ mod test {
         let unit = CurrencyUnit::Sat;
         let input_fee_ppk = 100u64;
         let expiry = Some(2059210353u64);
-        let id_v2 = Id::v2_from_data(&keys, &unit, input_fee_ppk, expiry);
+        let id_v2 =
+            Id::v2_from_data(&keys, &unit, input_fee_ppk, expiry).expect("valid keyset unit");
         let keyset_v2 = KeySet {
             id: id_v2,
             unit,
@@ -1428,12 +1533,14 @@ mod test {
         use super::KeySet;
 
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).expect("public keys");
-        let canonical = Id::v2_from_data(&keys, &CurrencyUnit::Sat, 100, None);
-        let legacy = Id::v2_from_data_inner(&keys, &CurrencyUnit::Sat, 100, Some(0), true);
+        let canonical =
+            Id::v2_from_data(&keys, &CurrencyUnit::Sat, 100, None).expect("valid keyset unit");
+        let legacy = Id::v2_from_data_inner(&keys, &CurrencyUnit::Sat, 100, Some(0), true)
+            .expect("valid keyset unit");
         assert_ne!(canonical, legacy);
         assert_eq!(
             canonical,
-            Id::v2_from_data(&keys, &CurrencyUnit::Sat, 100, Some(0))
+            Id::v2_from_data(&keys, &CurrencyUnit::Sat, 100, Some(0)).expect("valid keyset unit")
         );
         let mut keyset = KeySet {
             id: legacy,
@@ -1459,9 +1566,13 @@ mod test {
 
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).expect("public keys");
         let unit = CurrencyUnit::Sat;
-        let canonical = Id::v2_from_data(&keys, &unit, 100, None);
-        let legacy = Id::v2_from_data_inner(&keys, &unit, 100, Some(0), true);
-        assert_eq!(canonical, Id::v2_from_data(&keys, &unit, 100, Some(0)));
+        let canonical = Id::v2_from_data(&keys, &unit, 100, None).expect("valid keyset unit");
+        let legacy =
+            Id::v2_from_data_inner(&keys, &unit, 100, Some(0), true).expect("valid keyset unit");
+        assert_eq!(
+            canonical,
+            Id::v2_from_data(&keys, &unit, 100, Some(0)).expect("valid keyset unit")
+        );
         assert_ne!(canonical, legacy);
         let mut keyset = KeySet {
             id: legacy,
@@ -1621,7 +1732,7 @@ mod test {
     fn test_keyset_with_null_input_fee_ppk() {
         // NUT-01 allows `"input_fee_ppk": null`, meaning no fee.
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
-        let id = Id::v2_from_data(&keys, &CurrencyUnit::Sat, 0, None);
+        let id = Id::v2_from_data(&keys, &CurrencyUnit::Sat, 0, None).expect("valid keyset unit");
         let keys_json = serde_json::to_string(&keys).unwrap();
         let keyset_json = format!(
             r#"{{"id":"{id}","unit":"sat","active":true,"keys":{keys_json},"input_fee_ppk":null}}"#
