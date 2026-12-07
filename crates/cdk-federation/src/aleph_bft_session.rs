@@ -201,12 +201,35 @@ enum AlephBftSessionCompletion {
     ExitedEarly,
 }
 
+fn classify_aleph_bft_session_completion(
+    termination_requested: bool,
+    backup_chunks_at_start: usize,
+    persisted_chunks: usize,
+    saw_finalized_unit: bool,
+) -> AlephBftSessionCompletion {
+    if termination_requested
+        || persisted_chunks > backup_chunks_at_start
+        || (backup_chunks_at_start > 0 && saw_finalized_unit)
+    {
+        AlephBftSessionCompletion::Completed
+    } else {
+        AlephBftSessionCompletion::ExitedEarly
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizedUnitApplyLoopExit {
+    Drained,
+    Superseded { expected_session: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AlephBftEssentialTaskEvent {
     Root(AlephBftSessionCompletion),
     FinalizedPayloadApplyFailed(String),
     FinalizedPayloadApplyPanicked,
     FinalizedPayloadApplyStopped,
+    FinalizedPayloadApplySuperseded { expected_session: u64 },
     NetworkPumpPanicked,
     NetworkPumpStopped,
 }
@@ -785,6 +808,7 @@ where
 
     let session_keychain = keychain.clone();
     let session_spawn_handle = spawn_handle.clone();
+    let session_replay_readiness = Arc::clone(&replay_readiness);
     let root_event_sender = essential_event_sender.clone();
     let session_activation = activation_receiver.clone();
     let termination_requested = Arc::new(AtomicBool::new(false));
@@ -813,15 +837,12 @@ where
             .await;
         };
         let completion = match AssertUnwindSafe(session).catch_unwind().await {
-            Ok(()) if session_termination_requested.load(Ordering::Acquire) => {
-                AlephBftSessionCompletion::Completed
-            }
-            Ok(()) if backup_writer.persisted_chunks() > backup_chunks_at_start => {
-                // The session created and saved new units, so it ran: this is
-                // the intended completion at the configured max round.
-                AlephBftSessionCompletion::Completed
-            }
-            Ok(()) => AlephBftSessionCompletion::ExitedEarly,
+            Ok(()) => classify_aleph_bft_session_completion(
+                session_termination_requested.load(Ordering::Acquire),
+                backup_chunks_at_start,
+                backup_writer.persisted_chunks(),
+                session_replay_readiness.saw_finalized_unit(),
+            ),
             Err(_) => AlephBftSessionCompletion::Panicked,
         };
         let _ = root_event_sender
@@ -899,9 +920,19 @@ where
             fail_next_finalized_payload_apply,
         );
         match AssertUnwindSafe(apply_loop).catch_unwind().await {
-            Ok(Ok(())) => {
+            Ok(Ok(FinalizedUnitApplyLoopExit::Drained)) => {
                 let _ = apply_event_sender
                     .send(AlephBftEssentialTaskEvent::FinalizedPayloadApplyStopped)
+                    .await;
+                Ok(())
+            }
+            Ok(Ok(FinalizedUnitApplyLoopExit::Superseded { expected_session })) => {
+                let _ = apply_event_sender
+                    .send(
+                        AlephBftEssentialTaskEvent::FinalizedPayloadApplySuperseded {
+                            expected_session,
+                        },
+                    )
                     .await;
                 Ok(())
             }
@@ -1462,6 +1493,18 @@ where
                 )
                 .await;
             }
+            AlephBftEssentialTaskEvent::FinalizedPayloadApplySuperseded { expected_session } => {
+                let reason = format!(
+                    "stopped stale session {completed_session} after consensus advanced to session {expected_session}"
+                );
+                stop_federation_aleph_bft_generation_for_backup_recovery(
+                    &state,
+                    completed_session,
+                    generation,
+                    &reason,
+                )
+                .await;
+            }
             AlephBftEssentialTaskEvent::NetworkPumpPanicked => {
                 halt_federation_aleph_bft_generation(
                     &state,
@@ -1883,7 +1926,7 @@ async fn run_federation_aleph_bft_finalized_unit_apply_loop(
     state: FederationNode,
     mut finalized_units: tokio::sync::mpsc::Receiver<CdkAlephBftFinalizedUnit>,
     fail_next_finalized_payload_apply: bool,
-) -> Result<(), cdk::Error> {
+) -> Result<FinalizedUnitApplyLoopExit, cdk::Error> {
     while let Some(finalized_unit) = finalized_units.recv().await {
         let creator = finalized_unit.creator();
         let round = finalized_unit.round();
@@ -1918,10 +1961,24 @@ async fn run_federation_aleph_bft_finalized_unit_apply_loop(
                     "Ignoring duplicate finalized AlephBFT unit"
                 );
             }
+            Err(cdk::Error::Federation(FederationError::AlephBft(
+                FederationAlephBftError::UnitSessionMismatch { expected, found },
+            ))) if found < expected => {
+                tracing::info!(
+                    %creator,
+                    round,
+                    expected_session = expected,
+                    found_session = found,
+                    "Stopping stale AlephBFT finalized-unit apply loop after consensus advanced to a newer session"
+                );
+                return Ok(FinalizedUnitApplyLoopExit::Superseded {
+                    expected_session: expected,
+                });
+            }
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Ok(FinalizedUnitApplyLoopExit::Drained)
 }
 
 async fn apply_federation_aleph_bft_finalized_unit_with_retry(
@@ -2572,6 +2629,38 @@ mod tests {
             err.to_string()
                 .contains("simulated non-retryable apply failure"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn session_completion_classifier_distinguishes_completed_backup_replay_from_corrupt_early_exit()
+    {
+        // Explicit termination request always completes cleanly.
+        assert_eq!(
+            classify_aleph_bft_session_completion(true, 0, 0, false),
+            AlephBftSessionCompletion::Completed
+        );
+        // Writing new backup chunks means the session ran to max_round.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 4, 5, false),
+            AlephBftSessionCompletion::Completed
+        );
+        // Replaying a valid already-completed session backup emits finalized
+        // units without writing new chunks and must rotate instead of quarantining.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 11, 11, true),
+            AlephBftSessionCompletion::Completed
+        );
+        // Corrupted backup bytes fail inside backup load before any finalized
+        // unit is delivered and must remain ExitedEarly so quarantine runs.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 1, 1, false),
+            AlephBftSessionCompletion::ExitedEarly
+        );
+        // Zero-chunk degenerate exit remains ExitedEarly.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 0, 0, false),
+            AlephBftSessionCompletion::ExitedEarly
         );
     }
 }

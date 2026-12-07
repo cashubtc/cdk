@@ -1522,6 +1522,10 @@ where
                 );
                 return Ok(peer_status);
             }
+            // Stop any running live AlephBFT session before checkpoint catch-up
+            // can advance `consensus.session`, so the old session's apply loop
+            // cannot race against a newer session and hit UnitSessionMismatch.
+            super::stop_current_federation_aleph_bft_session_for_catch_up(state).await;
             state
                 .mark_federation_lagging(
                     member.member_id,

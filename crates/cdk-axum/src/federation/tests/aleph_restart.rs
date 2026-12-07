@@ -188,3 +188,173 @@ async fn unusable_stored_aleph_bft_backup_does_not_pin_startup_with_valid_peer()
     submit_task.abort();
     let _ = submit_task.await;
 }
+
+#[tokio::test]
+async fn completed_session_backup_replay_rotates_without_quarantine() {
+    let first_url = MintUrl::from_str("http://fed1-r2-2-08.test").expect("first url");
+    let second_url = MintUrl::from_str("http://fed2-r2-2-08.test").expect("second url");
+    let (public_config, first_private, second_private) =
+        transport_config_with_federation_api_urls(first_url.clone(), second_url.clone());
+    let first_db = Arc::new(cdk_sqlite::mint::memory::empty().await.expect("first db"));
+    let second_db = Arc::new(cdk_sqlite::mint::memory::empty().await.expect("second db"));
+    let first_mnemonic = Mnemonic::generate(12).expect("first mnemonic");
+    let second_mnemonic = Mnemonic::generate(12).expect("second mnemonic");
+    let first_state = federation_route_state_for_private_with_db_and_aleph_bft(
+        public_config.clone(),
+        first_private.clone(),
+        first_db.clone(),
+        &first_mnemonic.to_seed_normalized(""),
+    )
+    .await;
+    let second_state = federation_route_state_for_private_with_db_and_aleph_bft(
+        public_config.clone(),
+        second_private.clone(),
+        second_db,
+        &second_mnemonic.to_seed_normalized(""),
+    )
+    .await;
+    let transport = RouterFederationTransportRegistry::default();
+    let sync_config = FederationPeerSyncConfig {
+        peer_sync_interval: Duration::from_millis(10),
+        peer_request_timeout: Duration::from_secs(1),
+        operation_submission_timeout: Duration::from_secs(5),
+        ..FederationPeerSyncConfig::default()
+    };
+    // Run session 0 to max_round = 6 with automatic rotation disabled so the
+    // complete session-0 backup is persisted while active_session stays 0.
+    let no_rotate_options = fast_aleph_bft_live_session_options(
+        CdkAlephBftNetworkPumpConfig {
+            session_id: 0,
+            max_messages_per_tick: 128,
+            max_peer_deliveries_per_message: 128,
+        },
+        6,
+    )
+    .with_automatic_rotation_limit(0);
+
+    let first_handle = start_federation_aleph_bft_live_session_with_options_and_transport(
+        &first_state,
+        sync_config,
+        no_rotate_options.clone(),
+        transport.clone(),
+    )
+    .await
+    .expect("start first session 0")
+    .expect("first session 0 handle");
+    transport.insert(
+        first_url,
+        Router::new()
+            .nest("/federation/v1", create_federation_router())
+            .with_state(first_state.clone()),
+    );
+    let second_handle = start_federation_aleph_bft_live_session_with_options_and_transport(
+        &second_state,
+        sync_config,
+        no_rotate_options,
+        transport.clone(),
+    )
+    .await
+    .expect("start second session 0")
+    .expect("second session 0 handle");
+    transport.insert(
+        second_url,
+        Router::new()
+            .nest("/federation/v1", create_federation_router())
+            .with_state(second_state.clone()),
+    );
+
+    let activity_id = FederationOperationId::from_bytes([0x28; 32]);
+    // Wait for session 0 to complete max_round = 6 on both members.
+    time::timeout(Duration::from_secs(15), async {
+        while first_state.federation_aleph_bft_live_session_active().await
+            || second_state
+                .federation_aleph_bft_live_session_active()
+                .await
+        {
+            first_handle.mark_peer_activity(activity_id);
+            second_handle.mark_peer_activity(activity_id);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session 0 must complete at max_round = 6 on both members");
+
+    let chunks_before = first_db
+        .get_federation_aleph_bft_backup_chunks(0, FederationIndexRange::ALL)
+        .await
+        .expect("session 0 backup chunks")
+        .len();
+    assert!(
+        chunks_before > 0,
+        "completed session 0 must have persisted backup chunks"
+    );
+
+    // Restart both members from their completed session-0 backups with rotation
+    // enabled (simulating a restart after completing max_round before rotating).
+    first_state.mark_federation_healthy().await;
+    second_state.mark_federation_healthy().await;
+    let rotate_options = fast_aleph_bft_live_session_options(
+        CdkAlephBftNetworkPumpConfig {
+            session_id: 0,
+            max_messages_per_tick: 128,
+            max_peer_deliveries_per_message: 128,
+        },
+        6,
+    );
+    let _restarted_first = start_federation_aleph_bft_live_session_with_options_and_transport(
+        &first_state,
+        sync_config,
+        rotate_options.clone(),
+        transport.clone(),
+    )
+    .await
+    .expect("restart first session 0 from completed backup");
+    let _restarted_second = start_federation_aleph_bft_live_session_with_options_and_transport(
+        &second_state,
+        sync_config,
+        rotate_options,
+        transport,
+    )
+    .await
+    .expect("restart second session 0 from completed backup");
+
+    // Replaying the valid completed backup must rotate cleanly to session 1
+    // instead of misclassifying as ExitedEarly and quarantining the backup.
+    time::timeout(Duration::from_secs(10), async {
+        loop {
+            let session = first_state
+                .federation
+                .consensus()
+                .expect("consensus")
+                .lock()
+                .await
+                .status()
+                .session;
+            if session == 1 {
+                break;
+            }
+            let chunks_now = first_db
+                .get_federation_aleph_bft_backup_chunks(0, FederationIndexRange::ALL)
+                .await
+                .expect("backup chunks check")
+                .len();
+            assert!(
+                chunks_now >= chunks_before,
+                "completed session-0 backup must NOT be quarantined as ExitedEarly (before={chunks_before}, now={chunks_now})"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("replaying completed session-0 backup must rotate to session 1");
+
+    let chunks_after = first_db
+        .get_federation_aleph_bft_backup_chunks(0, FederationIndexRange::ALL)
+        .await
+        .expect("backup chunks after rotation")
+        .len();
+    assert!(
+        chunks_after >= chunks_before,
+        "session-0 backup must remain intact after rotating to session 1"
+    );
+}
