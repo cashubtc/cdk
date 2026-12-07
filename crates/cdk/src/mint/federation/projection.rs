@@ -58,6 +58,35 @@ pub(super) fn bark_operation(
 }
 
 #[cfg(feature = "federation-bark")]
+pub(super) fn verify_bark_evidence_certificate(
+    public_config: &cdk_common::federation::FederationConfig,
+    certificate: &cdk_federation_bark::FederationBarkEvidenceCertificate,
+) -> Result<(), Error> {
+    let required = match certificate.binding.phase {
+        FederationBarkEvidencePhase::ReceiveHtlcsReady => {
+            public_config.threshold_params.signature_threshold
+        }
+        FederationBarkEvidencePhase::ReceiveClaimed => {
+            public_config.threshold_params.signature_threshold.max(
+                public_config
+                    .payment_verification_policy(FederationPaymentObservationContext::MintQuote)
+                    .required_matching_observations(),
+            )
+        }
+        FederationBarkEvidencePhase::SendSucceeded => {
+            public_config.threshold_params.signature_threshold.max(
+                public_config
+                    .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
+                    .required_matching_observations(),
+            )
+        }
+    };
+    certificate
+        .verify(public_config, required)
+        .map_err(Error::from)
+}
+
+#[cfg(feature = "federation-bark")]
 impl Mint {
     /// Keyed reads of the accepted Bark projection.
     pub fn federation_bark_store(&self) -> Result<&DynFederationBarkStore, Error> {
@@ -140,6 +169,22 @@ impl Mint {
             .effective_federation_config()
             .await?
             .ok_or(Error::Internal)?;
+        let carried_certificate = match operation {
+            FederationBarkOperation::ActionTransition(transition) => {
+                transition.evidence_certificate.as_deref()
+            }
+            FederationBarkOperation::ActionPlan(plan) => plan
+                .certified_receive_htlcs
+                .as_deref()
+                .map(|certified| &certified.certificate),
+            FederationBarkOperation::EvidenceCertificate(certificate) => Some(certificate),
+            FederationBarkOperation::ReceiveIntent(_)
+            | FederationBarkOperation::ReceivePrepared(_)
+            | FederationBarkOperation::MemberObservation(_) => None,
+        };
+        if let Some(certificate) = carried_certificate {
+            verify_bark_evidence_certificate(config.public_config(), certificate)?;
+        }
         let application =
             federation_bark_application(config.public_config())?.ok_or(Error::Internal)?;
         let store = self.federation_bark_store()?;
@@ -536,19 +581,7 @@ impl Mint {
                 ));
             }
             FederationBarkOperation::EvidenceCertificate(certificate) => {
-                let required = config
-                    .public_config()
-                    .threshold_params
-                    .signature_threshold
-                    .max(
-                        config
-                            .public_config()
-                            .payment_verification_policy(
-                                FederationPaymentObservationContext::MintQuote,
-                            )
-                            .required_matching_observations(),
-                    );
-                certificate.verify(config.public_config(), required)?;
+                verify_bark_evidence_certificate(config.public_config(), certificate)?;
                 let action =
                     action.ok_or_else(|| bark_state_error("evidence certificate has no action"))?;
                 let FederationBarkOperation::ActionTransition(transition) = &action.operation
@@ -662,10 +695,7 @@ impl Mint {
                         ));
                     }
                     let certificate = &certified.certificate;
-                    certificate.verify(
-                        config.public_config(),
-                        config.public_config().threshold_params.signature_threshold,
-                    )?;
+                    verify_bark_evidence_certificate(config.public_config(), certificate)?;
                     let binding = &certificate.binding;
                     if binding.phase != FederationBarkEvidencePhase::ReceiveHtlcsReady
                         || binding.action_id != plan.action_id
@@ -1190,6 +1220,7 @@ impl Mint {
                 let certificate = transition.evidence_certificate.as_deref().ok_or_else(|| {
                     bark_state_error("payment success has no evidence certificate")
                 })?;
+                verify_bark_evidence_certificate(config.public_config(), certificate)?;
                 let binding = &certificate.binding;
                 if binding.phase != FederationBarkEvidencePhase::SendSucceeded
                     || binding.action_id != transition.action_id

@@ -948,28 +948,7 @@ impl FederationRuntimeConfig {
         &self,
         certificate: &FederationBarkEvidenceCertificate,
     ) -> Result<(), Error> {
-        let required = match certificate.binding.phase {
-            cdk_federation_bark::FederationBarkEvidencePhase::ReceiveHtlcsReady => {
-                self.public_config.threshold_params.signature_threshold
-            }
-            cdk_federation_bark::FederationBarkEvidencePhase::ReceiveClaimed => {
-                self.public_config.threshold_params.signature_threshold.max(
-                    self.public_config
-                        .payment_verification_policy(FederationPaymentObservationContext::MintQuote)
-                        .required_matching_observations(),
-                )
-            }
-            cdk_federation_bark::FederationBarkEvidencePhase::SendSucceeded => {
-                self.public_config.threshold_params.signature_threshold.max(
-                    self.public_config
-                        .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
-                        .required_matching_observations(),
-                )
-            }
-        };
-        certificate
-            .verify(&self.public_config, required)
-            .map_err(Error::from)
+        super::projection::verify_bark_evidence_certificate(&self.public_config, certificate)
     }
 
     /// Validate outputs against the active v3/BLS aggregate keysets.

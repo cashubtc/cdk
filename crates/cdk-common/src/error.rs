@@ -1005,7 +1005,9 @@ impl Error {
                 | crate::federation::FederationError::OperationStateInvalid { .. }
                 | crate::federation::FederationError::ChainObservationInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationInvalid { .. }
-                | crate::federation::FederationError::TransactionProposalInvalid { .. },
+                | crate::federation::FederationError::TransactionProposalInvalid { .. }
+                | crate::federation::FederationError::ApplicationOperationInvalid { .. }
+                | crate::federation::FederationError::UnknownMember { .. },
             ) => true,
 
             Self::MintErrorResponse(response) => {
