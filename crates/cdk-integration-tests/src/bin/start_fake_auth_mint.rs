@@ -65,6 +65,8 @@ async fn start_fake_auth_mint(
         min_delay_time: 1,
         max_delay_time: 3,
         keyset_rotations: Vec::new(),
+        // Keep fiat conversions offline and deterministic in tests
+        fixed_exchange_rates: true,
     };
 
     let mut settings = shared::create_fake_wallet_settings(

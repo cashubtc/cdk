@@ -190,6 +190,11 @@ impl PaymentBackendSetup for config::FakeWallet {
         )
         .with_custom_payment_methods(custom_payment_methods);
 
+        let fake_wallet = match self.fixed_exchange_rates {
+            true => fake_wallet.with_fixed_exchange_rates(),
+            false => fake_wallet,
+        };
+
         Ok(fake_wallet)
     }
 }

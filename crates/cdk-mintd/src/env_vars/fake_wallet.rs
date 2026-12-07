@@ -17,6 +17,8 @@ pub const ENV_FAKE_WALLET_MAX_DELAY: &str = "CDK_MINTD_FAKE_WALLET_MAX_DELAY";
 /// JSON array of keyset rotations, e.g.:
 /// `[{"unit":"sat","version":"v1","input_fee_ppk":0,"expired":true}]`
 pub const ENV_FAKE_WALLET_KEYSET_ROTATIONS: &str = "CDK_MINTD_FAKE_WALLET_KEYSET_ROTATIONS";
+/// Use built-in fixed exchange rates instead of live rates (`true` or `false`)
+pub const ENV_FAKE_WALLET_FIXED_EXCHANGE_RATES: &str = "CDK_MINTD_FAKE_WALLET_FIXED_EXCHANGE_RATES";
 
 impl FakeWallet {
     pub fn from_env(mut self) -> Self {
@@ -67,6 +69,12 @@ impl FakeWallet {
                 serde_json::from_str::<Vec<FakeWalletKeysetRotation>>(&rotations_str)
             {
                 self.keyset_rotations = rotations;
+            }
+        }
+
+        if let Ok(fixed_str) = env::var(ENV_FAKE_WALLET_FIXED_EXCHANGE_RATES) {
+            if let Ok(fixed) = fixed_str.parse() {
+                self.fixed_exchange_rates = fixed;
             }
         }
 
