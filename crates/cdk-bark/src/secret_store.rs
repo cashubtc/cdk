@@ -36,6 +36,7 @@ const NONCE_LEN: usize = 12;
 const MAX_CIPHERTEXT_BYTES: usize = 128;
 const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BACKUP_RECORDS: usize = 4096;
+const MAX_PRIOR_UNACCEPTED_BINDINGS: usize = 64;
 const ENCRYPTION_AAD_DOMAIN: &[u8] = b"cdk/bark/receive-secret-encryption/v1";
 const RECORDS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("federated_bark_receive_secrets_v1");
@@ -137,6 +138,8 @@ struct StoredReceiveSecret {
     acknowledgement: Option<FederationBarkReceiveSecretAcknowledgement>,
     accepted: Option<FederatedBarkReceiveSecretAcceptedRef>,
     terminal: Option<FederatedBarkReceiveSecretTerminalRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_bindings: Vec<FederationBarkReceiveSecretBinding>,
 }
 
 impl fmt::Debug for StoredReceiveSecret {
@@ -430,15 +433,16 @@ impl FederatedBarkReceiveSecretStore {
         let record = self
             .load_record(binding.action_id)?
             .ok_or(Error::ReceiveSecretUnavailable)?;
-        if &record.binding != binding
-            || record.record_hash
-                != binding
-                    .record_hash()
-                    .map_err(|_| Error::ReceiveSecretRecordInvalid)?
-        {
-            return Err(Error::ReceiveSecretConflict);
+        let expected_hash = binding
+            .record_hash()
+            .map_err(|_| Error::ReceiveSecretRecordInvalid)?;
+        if &record.binding == binding && record.record_hash == expected_hash {
+            return self.decrypt_record(&record);
         }
-        self.decrypt_record(&record)
+        if record.accepted.is_none() && record.prior_bindings.iter().any(|prior| prior == binding) {
+            return self.decrypt_record(&record);
+        }
+        Err(Error::ReceiveSecretConflict)
     }
 
     /// Find the sole protected receive record for a preallocated quote.
@@ -501,8 +505,42 @@ impl FederatedBarkReceiveSecretStore {
             Some(existing) if existing == accepted => Ok(false),
             Some(_) => Err(Error::ReceiveSecretConflict),
             None => {
+                record.prior_bindings.clear();
                 record.accepted = Some(accepted);
                 Ok(true)
+            }
+        })
+    }
+
+    /// Mark the consensus-accepted receive binding durable, reconciling an
+    /// unaccepted locator rebind when consensus ordered an earlier prepared
+    /// binding for the same action and preimage.
+    pub fn mark_intent_accepted_binding(
+        &self,
+        binding: &FederationBarkReceiveSecretBinding,
+        accepted: FederatedBarkReceiveSecretAcceptedRef,
+    ) -> Result<(), Error> {
+        let binding_hash = binding
+            .record_hash()
+            .map_err(|_| Error::ReceiveSecretRecordInvalid)?;
+        self.update_record(binding.action_id, |record| match record.accepted {
+            Some(existing) if existing == accepted && record.binding == *binding => Ok(false),
+            Some(_) => Err(Error::ReceiveSecretConflict),
+            None => {
+                if record.binding == *binding && record.record_hash == binding_hash {
+                    record.prior_bindings.clear();
+                    record.accepted = Some(accepted);
+                    Ok(true)
+                } else if record.prior_bindings.iter().any(|prior| prior == binding) {
+                    record.binding = binding.clone();
+                    record.record_hash = binding_hash;
+                    record.acknowledgement = None;
+                    record.prior_bindings.clear();
+                    record.accepted = Some(accepted);
+                    Ok(true)
+                } else {
+                    Err(Error::ReceiveSecretConflict)
+                }
             }
         })
     }
@@ -713,8 +751,11 @@ impl FederatedBarkReceiveSecretStore {
                         existing_acknowledgement = record.acknowledgement;
                     } else if record.accepted.is_none()
                         && record.terminal.is_none()
+                        && record.prior_bindings.len() < MAX_PRIOR_UNACCEPTED_BINDINGS
                         && can_rebind_unaccepted_locator(&record.binding, &request.binding)
                     {
+                        let mut prior_bindings = record.prior_bindings;
+                        prior_bindings.push(record.binding);
                         let mut updated = StoredReceiveSecret {
                             version: STORE_SCHEMA_VERSION,
                             binding: request.binding.clone(),
@@ -724,6 +765,7 @@ impl FederatedBarkReceiveSecretStore {
                             acknowledgement: None,
                             accepted: None,
                             terminal: None,
+                            prior_bindings,
                         };
                         updated.ciphertext = seal(
                             &self.encryption_key,
@@ -750,6 +792,7 @@ impl FederatedBarkReceiveSecretStore {
                         acknowledgement: None,
                         accepted: None,
                         terminal: None,
+                        prior_bindings: Vec::new(),
                     };
                     record.ciphertext = seal(
                         &self.encryption_key,
@@ -884,6 +927,26 @@ impl FederatedBarkReceiveSecretStore {
             .binding
             .validate(config)
             .map_err(|_| Error::ReceiveSecretRecordInvalid)?;
+        if record.prior_bindings.len() > MAX_PRIOR_UNACCEPTED_BINDINGS
+            || (record.accepted.is_some() && !record.prior_bindings.is_empty())
+        {
+            return Err(Error::ReceiveSecretRecordInvalid);
+        }
+        let mut previous: Option<&FederationBarkReceiveSecretBinding> = None;
+        for prior in &record.prior_bindings {
+            prior
+                .validate(config)
+                .map_err(|_| Error::ReceiveSecretRecordInvalid)?;
+            if !can_rebind_unaccepted_locator(prior, &record.binding) {
+                return Err(Error::ReceiveSecretRecordInvalid);
+            }
+            if let Some(prev) = previous {
+                if !can_rebind_unaccepted_locator(prev, prior) {
+                    return Err(Error::ReceiveSecretRecordInvalid);
+                }
+            }
+            previous = Some(prior);
+        }
         if let Some(acknowledgement) = record.acknowledgement {
             acknowledgement
                 .verify(config, &record.binding)
@@ -976,6 +1039,12 @@ struct ReceiveSecretEncryptionAad<'a> {
     acknowledgement: Option<FederationBarkReceiveSecretAcknowledgement>,
     accepted: Option<FederatedBarkReceiveSecretAcceptedRef>,
     terminal: Option<FederatedBarkReceiveSecretTerminalRef>,
+    #[serde(default, skip_serializing_if = "slice_is_empty")]
+    prior_bindings: &'a [FederationBarkReceiveSecretBinding],
+}
+
+fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }
 
 fn encryption_aad(record: &StoredReceiveSecret) -> Result<Vec<u8>, Error> {
@@ -989,6 +1058,7 @@ fn encryption_aad(record: &StoredReceiveSecret) -> Result<Vec<u8>, Error> {
         acknowledgement: record.acknowledgement,
         accepted: record.accepted,
         terminal: record.terminal,
+        prior_bindings: &record.prior_bindings,
     })
     .map_err(|_| Error::ReceiveSecretRecordInvalid)?;
     append_bytes(&mut aad, &metadata);

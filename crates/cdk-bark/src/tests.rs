@@ -1849,3 +1849,110 @@ fn concurrent_receive_locator_collision_rebinds_unaccepted_secret_for_retry() {
         Err(Error::ReceiveSecretConflict)
     ));
 }
+
+#[test]
+fn late_accepted_binding_reconciles_after_unaccepted_locator_rebind() {
+    let config = federated_config();
+    let private = private_member(&config, 2);
+    let directory = tempfile::tempdir().expect("temp dir");
+    let key = std::sync::Arc::new(
+        FederatedBarkReceiveSecretEncryptionKey::new([79; 32]).expect("encryption key"),
+    );
+    let store =
+        FederatedBarkReceiveSecretStore::open(directory.path().join("rebind-race.redb"), key)
+            .expect("open secret store");
+
+    let preimage = [89u8; 32];
+    let mut binding_k = receive_binding(&config, 2, &preimage);
+    binding_k.destination = FederationBarkVtxoLocator::vtxo_custody(5);
+    let mailbox_k = public_key(5).serialize();
+    binding_k.mailbox_id = mailbox_k;
+    binding_k.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k).expect("mailbox scope k");
+
+    let req_k =
+        FederationBarkPrepareReceiveSecretRequest::new(binding_k.clone(), member(2), preimage);
+    store
+        .prepare_receive_secret(&req_k, member(1), &config, &private, 1_000)
+        .expect("prepare locator 5");
+
+    // Before reconcile_from observes ReceiveIntent(5), a retry (or Byzantine actor)
+    // rebinds the unaccepted local record to locator 6.
+    let mut binding_k_plus_1 = binding_k.clone();
+    binding_k_plus_1.destination = FederationBarkVtxoLocator::vtxo_custody(6);
+    let mailbox_k_plus_1 = public_key(6).serialize();
+    binding_k_plus_1.mailbox_id = mailbox_k_plus_1;
+    binding_k_plus_1.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k_plus_1)
+            .expect("mailbox scope k+1");
+    let req_k_plus_1 = FederationBarkPrepareReceiveSecretRequest::new(
+        binding_k_plus_1.clone(),
+        member(2),
+        preimage,
+    );
+    store
+        .prepare_receive_secret(&req_k_plus_1, member(1), &config, &private, 1_005)
+        .expect("rebind to locator 6");
+
+    // Consensus actually accepted ReceiveIntent(5). Loading the preimage for binding_k
+    // before reconciliation MUST succeed without ReceiveSecretConflict.
+    let loaded = store
+        .load_secret(&binding_k)
+        .expect("prior unaccepted binding_k must remain loadable before reconciliation");
+    assert_eq!(loaded.as_bytes(), &preimage);
+
+    // An unrelated locator (99) that was never prepared must fail closed.
+    let mut binding_unknown = binding_k.clone();
+    binding_unknown.destination = FederationBarkVtxoLocator::vtxo_custody(99);
+    let mailbox_unknown = public_key(99).serialize();
+    binding_unknown.mailbox_id = mailbox_unknown;
+    binding_unknown.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_unknown)
+            .expect("mailbox scope unknown");
+    assert!(matches!(
+        store.mark_intent_accepted_binding(
+            &binding_unknown,
+            FederatedBarkReceiveSecretAcceptedRef {
+                operation_id: FederationOperationId::from_bytes([77; 32]),
+                operation_index: 20,
+            },
+        ),
+        Err(Error::ReceiveSecretConflict)
+    ));
+
+    // Reconciling acceptance of ReceiveIntent(5) restores binding_k as the sole
+    // accepted binding and clears the unaccepted rebind to locator 6.
+    let accepted = FederatedBarkReceiveSecretAcceptedRef {
+        operation_id: FederationOperationId::from_bytes([78; 32]),
+        operation_index: 21,
+    };
+    store
+        .mark_intent_accepted_binding(&binding_k, accepted)
+        .expect("mark accepted for binding_k");
+    assert_eq!(
+        store
+            .load_secret(&binding_k)
+            .expect("accepted binding_k remains loadable")
+            .as_bytes(),
+        &preimage
+    );
+    assert!(matches!(
+        store.load_secret(&binding_k_plus_1),
+        Err(Error::ReceiveSecretConflict)
+    ));
+
+    // Once accepted, any further rebind (e.g. locator 7) must fail closed.
+    let mut binding_k_plus_2 = binding_k.clone();
+    binding_k_plus_2.destination = FederationBarkVtxoLocator::vtxo_custody(7);
+    let mailbox_k_plus_2 = public_key(7).serialize();
+    binding_k_plus_2.mailbox_id = mailbox_k_plus_2;
+    binding_k_plus_2.mailbox_scope =
+        cdk_federation_bark::federation_bark_mailbox_scope(&mailbox_k_plus_2)
+            .expect("mailbox scope k+2");
+    let req_k_plus_2 =
+        FederationBarkPrepareReceiveSecretRequest::new(binding_k_plus_2, member(2), preimage);
+    assert!(matches!(
+        store.prepare_receive_secret(&req_k_plus_2, member(1), &config, &private, 1_020),
+        Err(Error::ReceiveSecretConflict)
+    ));
+}

@@ -1307,10 +1307,12 @@ async fn prepare_invoice_candidate(
     cdk::Error,
 > {
     let runtime = state.bark_runtime().ok_or_else(bark_unavailable)?;
+    let accepted_binding =
+        FederationBarkReceiveSecretBinding::from_intent(runtime.scope().federation_id(), intent);
     runtime
         .receive_secret_store()
-        .mark_intent_accepted(
-            intent.action_id,
+        .mark_intent_accepted_binding(
+            &accepted_binding,
             crate::FederatedBarkReceiveSecretAcceptedRef {
                 operation_id: intent_operation_id,
                 operation_index: intent_operation_index,

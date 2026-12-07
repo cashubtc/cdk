@@ -12,7 +12,7 @@ use cdk_common::mint::MeltQuote;
 use cdk_federation_bark::{
     validate_federation_bark_operation, FederationBarkActionId, FederationBarkActionKind,
     FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkReceiveIntent,
-    FederationBarkReceivePrepared, FederationBarkSemanticPhase,
+    FederationBarkReceivePrepared, FederationBarkReceiveSecretBinding, FederationBarkSemanticPhase,
 };
 
 use crate::{
@@ -129,8 +129,12 @@ impl FederatedBarkRecoveryDriver {
             match &operation {
                 FederationBarkOperation::ReceiveIntent(intent) => {
                     if secret_store.status(intent.action_id)?.is_some() {
-                        secret_store.mark_intent_accepted(
-                            intent.action_id,
+                        let accepted_binding = FederationBarkReceiveSecretBinding::from_intent(
+                            self.runtime.scope().federation_id(),
+                            intent,
+                        );
+                        secret_store.mark_intent_accepted_binding(
+                            &accepted_binding,
                             FederatedBarkReceiveSecretAcceptedRef {
                                 operation_id: entry.operation_id,
                                 operation_index: entry.index,

@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use cdk::federation::{
     FederationBarkEvidenceAttestationRequest, FederationBarkEvidenceAttestationResponse,
     FederationBarkEvidencePhase, FederationBarkPrepareReceiveSecretRequest,
-    FederationBarkReceiveSecretAcknowledgement, FederationRestMessageKind, FederationSignedRequest,
+    FederationBarkReceiveSecretAcknowledgement, FederationBarkReceiveSecretBinding,
+    FederationRestMessageKind, FederationSignedRequest,
 };
 use cdk::mint::QuoteId;
 use tracing::instrument;
@@ -37,12 +38,48 @@ pub async fn post_bark_receive_secret(
         .bark_receive_secrets()
         .ok_or_else(bark_secret_store_unavailable_response)?;
     let request = payload.payload.clone();
+    let accepted_ref = match state
+        .mint
+        .federation_bark_action(request.binding.action_id)
+        .await
+        .map_err(bark_secret_unavailable_response)?
+    {
+        Some(action) => {
+            let Some(intent) = state
+                .mint
+                .federation_bark_receive_intent(action.origin_operation_id)
+                .await
+                .map_err(bark_secret_unavailable_response)?
+            else {
+                return Err(bark_secret_request_response(
+                    cdk_federation::FederatedBarkError::ReceiveSecretConflict,
+                ));
+            };
+            let accepted_binding =
+                FederationBarkReceiveSecretBinding::from_intent(federation_id, &intent);
+            if accepted_binding != request.binding {
+                return Err(bark_secret_request_response(
+                    cdk_federation::FederatedBarkError::ReceiveSecretConflict,
+                ));
+            }
+            Some(cdk_federation::FederatedBarkReceiveSecretAcceptedRef {
+                operation_id: action.origin_operation_id,
+                operation_index: action.origin_operation_index,
+            })
+        }
+        None => None,
+    };
     let sender = verified.sender();
     let received_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| bark_secret_store_unavailable_response())?
         .as_secs();
     let acknowledgement = tokio::task::spawn_blocking(move || {
+        if let Some(accepted) = accepted_ref {
+            if store.status(request.binding.action_id)?.is_some() {
+                store.mark_intent_accepted_binding(&request.binding, accepted)?;
+            }
+        }
         store.prepare_receive_secret(
             &request,
             sender,
