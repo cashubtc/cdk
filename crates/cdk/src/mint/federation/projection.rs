@@ -47,7 +47,10 @@ use cdk_federation_bark::validation::{
 
 #[cfg(feature = "federation-bark")]
 fn bark_state_error(reason: &str) -> Error {
-    Error::Custom(format!("invalid federated Bark state: {reason}"))
+    cdk_common::federation::FederationError::BarkStateInvalid {
+        reason: reason.to_string(),
+    }
+    .into()
 }
 
 #[cfg(feature = "federation-bark")]

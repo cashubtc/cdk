@@ -1604,7 +1604,12 @@ async fn settle_federation_internal_melt_in_transaction(
     // evidence. Zero records an unknown time without confusing journal order
     // with a Unix timestamp.
     mint_quote.add_payment(total_spent.clone(), locked_quote.id.to_string(), Some(0))?;
-    tx.update_mint_quote(&mut mint_quote).await?;
+    tx.update_mint_quote(&mut mint_quote)
+        .await
+        .map_err(|err| match err {
+            database::Error::Duplicate => Error::DuplicatePaymentId,
+            other => Error::from(other),
+        })?;
 
     tx.update_melt_quote_state(&mut locked_quote, MeltQuoteState::Paid, None)
         .await?;

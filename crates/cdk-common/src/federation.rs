@@ -592,6 +592,12 @@ pub enum FederationError {
         /// Stable validation reason without backend database, endpoint, or secret details.
         reason: &'static str,
     },
+    /// A federated Bark application state transition failed deterministic validation.
+    #[error("invalid federated Bark state: {reason}")]
+    BarkStateInvalid {
+        /// Stable deterministic Bark validation reason.
+        reason: String,
+    },
     /// An application operation is invalid within one named context.
     #[error("Federation application operation is invalid: {context}: {reason}")]
     ApplicationInvalid {

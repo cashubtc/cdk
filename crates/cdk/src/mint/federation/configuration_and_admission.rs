@@ -887,7 +887,7 @@ impl FederationRuntimeConfig {
                 self.validate_federated_melt_operation_submission(operation)
             }
             FederationOperation::Swap(operation) => {
-                self.validate_federated_swap_submission(&operation.request)
+                self.validate_federated_swap_operation_submission(operation)
             }
             FederationOperation::KeysetRotation(operation) => {
                 self.validate_federated_keyset_rotation_submission(operation)

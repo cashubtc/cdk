@@ -2564,7 +2564,16 @@ impl Mint {
                         existing
                     }
                     None => {
-                        tx.add_mint_quote(proposed_quote.clone()).await?;
+                        tx.add_mint_quote(proposed_quote.clone())
+                            .await
+                            .map_err(|err| match err {
+                                database::Error::Duplicate => BatchEntryError::from(Error::from(
+                                    FederationError::OperationStateInvalid {
+                                        reason: "mint quote conflicts with an existing quote request or lookup id",
+                                    },
+                                )),
+                                other => BatchEntryError::from(other),
+                            })?;
                         database::mint::Acquired::from(proposed_quote)
                     }
                 };
@@ -2678,7 +2687,14 @@ impl Mint {
                         return Err(Error::InvalidPaymentRequest.into());
                     }
                 } else {
-                    tx.add_melt_quote(quote).await?;
+                    tx.add_melt_quote(quote).await.map_err(|err| match err {
+                        database::Error::Duplicate => BatchEntryError::from(Error::from(
+                            FederationError::OperationStateInvalid {
+                                reason: "melt quote conflicts with an existing quote request or lookup id",
+                            },
+                        )),
+                        other => BatchEntryError::from(other),
+                    })?;
                 }
                 Ok((Vec::new(), Vec::new()))
             }
@@ -3564,7 +3580,16 @@ impl Mint {
                     existing
                 }
                 None => {
-                    tx.add_mint_quote(proposed_quote.clone()).await?;
+                    tx.add_mint_quote(proposed_quote.clone())
+                        .await
+                        .map_err(|err| match err {
+                            database::Error::Duplicate => {
+                                Error::from(FederationError::OperationStateInvalid {
+                                    reason: "mint quote conflicts with an existing quote request or lookup id",
+                                })
+                            }
+                            other => Error::from(other),
+                        })?;
                     database::mint::Acquired::from(proposed_quote)
                 }
             };
@@ -3791,10 +3816,42 @@ impl Mint {
         entry: &FederationJournalEntry,
         operation: &FederationKeysetRotationOperation,
     ) -> Result<(), Error> {
-        self.effective_federation_config()
+        let effective = self
+            .effective_federation_config()
             .await?
-            .ok_or(Error::Internal)?
-            .apply_keyset_rotation(operation)?;
+            .ok_or(Error::Internal)?;
+        // Deterministically validate that the rotation targets a keyset
+        // provisioned in the federation config before inspecting local secret
+        // shares, so a single Byzantine member cannot halt honest peers with
+        // an unprovisioned or mutated keyset.
+        let existing = effective
+            .public_config()
+            .keysets
+            .iter()
+            .find(|keyset| keyset.id == operation.keyset.id)
+            .ok_or(FederationError::UnknownFederatedKeyset {
+                keyset_id: operation.keyset.id,
+            })?;
+        if existing.unit != operation.keyset.unit
+            || existing.input_fee_ppk != operation.keyset.input_fee_ppk
+            || existing.final_expiry != operation.keyset.final_expiry
+            || existing.aggregate_keys != operation.keyset.aggregate_keys
+            || existing.public_shares != operation.keyset.public_shares
+        {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "keyset rotation payload does not match provisioned federation keyset",
+            }
+            .into());
+        }
+        operation
+            .validate_against_config(effective.public_config())
+            .map_err(|err| match err {
+                FederationError::InactiveFederatedKeyset { .. } => Error::from(err),
+                _ => Error::from(FederationError::OperationStateInvalid {
+                    reason: "keyset rotation payload failed public config validation",
+                }),
+            })?;
+        effective.apply_keyset_rotation(operation)?;
 
         let transaction = self.localstore.begin_transaction().await?;
         finish_federation_apply_transaction(transaction, entry, Ok(())).await?;
@@ -3934,7 +3991,10 @@ impl Mint {
                 // Preserve deterministic replay without storing journal order
                 // in the Unix timestamp field.
                 quote.add_payment(additional_amount, payment_id, Some(0))?;
-                tx.update_mint_quote(quote).await?;
+                tx.update_mint_quote(quote).await.map_err(|err| match err {
+                    database::Error::Duplicate => Error::DuplicatePaymentId,
+                    other => Error::from(other),
+                })?;
                 paid_notification = Some(quote.amount_paid());
             }
         }
@@ -4398,7 +4458,15 @@ impl Mint {
                     return Err(Error::InvalidPaymentRequest);
                 }
             } else {
-                tx.add_melt_quote(quote).await?;
+                tx.add_melt_quote(quote).await.map_err(|err| match err {
+                    database::Error::Duplicate => {
+                        Error::from(FederationError::OperationStateInvalid {
+                            reason:
+                                "melt quote conflicts with an existing quote request or lookup id",
+                        })
+                    }
+                    other => Error::from(other),
+                })?;
             }
             Ok(())
         }
