@@ -5140,3 +5140,99 @@ async fn non_actor_member_submits_failed_melt_observation_promptly_on_idle_feder
         "non-actor member must emit Failed when backend authoritatively reports Failed"
     );
 }
+
+#[tokio::test]
+async fn internal_bolt11_melt_rejects_mpp_and_mismatched_amount() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let invoice = cdk_fake_wallet::create_fake_invoice(2_000, "internal bolt11 quote".to_string());
+
+    // Create a 2-sat Bolt11 mint quote for the invoice.
+    let mint_quote = QuoteId::new();
+    let mint_quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(
+            mint_quote.clone(),
+            bolt11_quote_request(2),
+            MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+                quote: mint_quote.to_string(),
+                request: invoice.to_string(),
+                amount: Some(Amount::from(2)),
+                unit: Some(CurrencyUnit::Sat),
+                method: PaymentMethod::Known(KnownMethod::Bolt11),
+                amount_paid: Amount::ZERO,
+                amount_issued: Amount::ZERO,
+                updated_at: 0,
+                state: MintQuoteState::Unpaid,
+                expiry: None,
+                pubkey: None,
+            }),
+        ),
+    );
+    persist_and_apply_entry(&mint, &mint_quote_entry).await;
+
+    // Create a 1-sat MPP melt quote referencing the same 2-sat invoice.
+    let melt_quote = QuoteId::new();
+    let mpp_request = MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+        request: invoice.clone(),
+        unit: CurrencyUnit::Sat,
+        options: Some(cdk_common::MeltOptions::new_mpp(1_000)),
+    });
+    let mpp_response = MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+        quote: melt_quote.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(invoice.to_string()),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::Known(KnownMethod::Bolt11),
+    });
+    let melt_quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.melt_quote_operation(
+            melt_quote.clone(),
+            mpp_request,
+            mpp_response,
+            FederationMeltQuoteMetadata::default(),
+        ),
+    );
+    persist_and_apply_entry(&mint, &melt_quote_entry).await;
+
+    // Submit a melt with 2 sats of inputs (>= mint_quote.amount) and expect definitive rejection.
+    let proofs = vec![
+        proof_for_runtime(&runtime_config, "internal-mpp-input-1"),
+        proof_for_runtime(&runtime_config, "internal-mpp-input-2"),
+    ];
+    let melt_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .melt_operation(MeltRequest::new(melt_quote.clone(), proofs, None))
+            .expect("melt operation"),
+    );
+    persist_journal_entry(&localstore, &melt_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await
+        .expect_err("MPP internal Bolt11 melt must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::InternalMultiPartMeltQuote | Error::IncorrectQuoteAmount
+        ),
+        "unexpected error: {err}"
+    );
+    assert!(err.is_definitive_failure());
+
+    let stored_mint_quote = localstore
+        .get_mint_quote(&mint_quote)
+        .await
+        .expect("mint quote lookup")
+        .expect("mint quote");
+    assert_eq!(stored_mint_quote.state(), MintQuoteState::Unpaid);
+    assert_eq!(stored_mint_quote.amount_paid().value(), 0);
+}

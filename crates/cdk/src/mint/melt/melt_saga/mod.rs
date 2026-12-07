@@ -695,6 +695,15 @@ impl MeltSaga<SetupComplete> {
             return Err(Error::RequestAlreadyPaid);
         }
 
+        if matches!(
+            melt_quote.options,
+            Some(cdk_common::MeltOptions::Mpp { .. })
+        ) {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(Error::InternalMultiPartMeltQuote);
+        }
+
         let inputs_amount_quote_unit = melt_request
             .inputs_amount()
             .map_err(|_| {
@@ -717,6 +726,16 @@ impl MeltSaga<SetupComplete> {
         }
 
         let amount = self.state_data.quote.amount();
+        if mint_quote.payment_method == crate::mint::PaymentMethod::Known(KnownMethod::Bolt11) {
+            if let Some(ref expected_amount) = mint_quote.amount {
+                let expected_amount = expected_amount.convert_to(amount.unit())?;
+                if amount != expected_amount {
+                    tx.rollback().await?;
+                    self.compensate_all().await?;
+                    return Err(Error::IncorrectQuoteAmount);
+                }
+            }
+        }
 
         tracing::info!(
             "Mint quote {} paid {} from internal payment.",

@@ -1555,6 +1555,13 @@ async fn settle_federation_internal_melt_in_transaction(
         return Err(Error::RequestAlreadyPaid);
     }
 
+    if matches!(
+        locked_quote.options,
+        Some(cdk_common::MeltOptions::Mpp { .. })
+    ) {
+        return Err(Error::InternalMultiPartMeltQuote);
+    }
+
     if let Some(ref amount) = mint_quote.amount {
         if amount > &inputs_amount {
             return Err(Error::InsufficientFunds);
@@ -1567,6 +1574,16 @@ async fn settle_federation_internal_melt_in_transaction(
 
     let net_inputs = inputs_amount.checked_sub(&inputs_fee)?;
     let total_spent = locked_quote.amount().convert_to(net_inputs.unit())?;
+    if mint_quote.payment_method
+        == crate::mint::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11)
+    {
+        if let Some(ref expected_amount) = mint_quote.amount {
+            let expected_amount = expected_amount.convert_to(net_inputs.unit())?;
+            if total_spent != expected_amount {
+                return Err(Error::IncorrectQuoteAmount);
+            }
+        }
+    }
     if net_inputs < total_spent {
         tracing::error!(
             "Over paid internal melt quote {}: net_inputs ({}) < total_spent ({}).",
