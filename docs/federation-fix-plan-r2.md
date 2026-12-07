@@ -65,8 +65,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [x] | [x] | [x] | `8dd34ef35` |
 | **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [x] | [x] | [x] | `d0a1709fe` |
 | **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [x] | [x] | [x] | `40814a3c1` |
-| **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [x] | [x] | [x] | committed below |
-| **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [ ] | [ ] | [ ] | — |
+| **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [x] | [x] | [x] | `fcb79d146` |
+| **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [x] | [x] | [x] | committed below |
 | **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [ ] | [ ] | [ ] | — |
 | **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [ ] | [ ] | [ ] | — |
 | **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [ ] | [ ] | [ ] | — |
@@ -359,7 +359,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-2-07 (Review #21): PostgreSQL `federation_signature_shares.amount` & Core Mint `amount` Columns Are 32-Bit `INTEGER` (`INT4`)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-sql-common/src/mint/migrations/postgres/20260712000000_create_federation_schema.sql:164`
   - `crates/cdk-sql-common/src/mint/migrations/postgres/1_initial.sql` (amount/expiry `INTEGER` columns)

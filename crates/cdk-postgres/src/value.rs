@@ -156,4 +156,20 @@ mod tests {
             .to_sql_checked(&Type::INT2, &mut out)
             .is_err());
     }
+
+    #[test]
+    fn int8_accepts_64_bit_amounts_rejected_by_int4() {
+        let two_to_31 = 1_i64 << 31;
+        let mut int4_out = BytesMut::new();
+        assert!(PgValue::Integer(two_to_31)
+            .to_sql_checked(&Type::INT4, &mut int4_out)
+            .is_err());
+
+        for value in [two_to_31, i64::MAX] {
+            let mut int8_out = BytesMut::new();
+            assert!(PgValue::Integer(value)
+                .to_sql_checked(&Type::INT8, &mut int8_out)
+                .is_ok());
+        }
+    }
 }
