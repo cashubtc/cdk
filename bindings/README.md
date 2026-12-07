@@ -81,10 +81,10 @@ own `uniffi.toml` controlling language-specific code generation.
 
 - **Package name:** `cdk`
 - **Rust crate:** `cdk-ffi-dart`
-- **Binding generator:** [uniffi-dart][uniffi-dart] v0.1.0+v0.30.0
+- **Binding generator:** [uniffi-dart][uniffi-dart] main at `dde1fa0` (v0.2.1+v0.31.2 plus unreleased fixes)
 - Dart sources are generated into `bindings/dart/lib/src/generated/`
-- Post-generation patches are applied by `bindings/dart/rust/uniffi-bindgen.rs`
-  to work around uniffi-dart codegen bugs (see doc-comments in that file)
+- A post-generation patch is applied by `bindings/dart/rust/uniffi-bindgen.rs`
+  to work around a uniffi-dart codegen bug (see doc-comments in that file)
 
 ### Swift
 

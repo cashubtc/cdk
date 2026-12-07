@@ -957,8 +957,8 @@
         uniffiBindgenGoSrc = pkgs.fetchFromGitHub {
           owner = "NordSecurity";
           repo = "uniffi-bindgen-go";
-          rev = "v0.6.0+v0.30.0";
-          hash = "sha256-HxcVUJb8DwbOcAP4LeBQPeKYrqR5jvvYJfcY7/gygkk=";
+          rev = "v0.7.1+v0.31.0";
+          hash = "sha256-ZoGxEWJKriGhe/nMpSbJF6pyyZQZLzdVervUrBzUM5k=";
         };
 
         uniffiBindgenGoPackageSrc = pkgs.runCommand "uniffi-bindgen-go-src" { } ''
@@ -967,14 +967,14 @@
           chmod -R u+w $out
           cp ${./nix/uniffi-bindgen-go.Cargo.lock} $out/Cargo.lock
           substituteInPlace $out/Cargo.toml \
-            --replace-fail 'uniffi_bindgen.workspace = true' 'uniffi_bindgen = "0.30.0"' \
-            --replace-fail 'uniffi_meta.workspace = true' 'uniffi_meta = "0.30.0"' \
-            --replace-fail 'uniffi_udl.workspace = true' 'uniffi_udl = "0.30.0"'
+            --replace-fail 'uniffi_bindgen.workspace = true' 'uniffi_bindgen = "0.31.0"' \
+            --replace-fail 'uniffi_meta.workspace = true' 'uniffi_meta = "0.31.0"' \
+            --replace-fail 'uniffi_udl.workspace = true' 'uniffi_udl = "0.31.0"'
         '';
 
         uniffiBindgenGo = pkgs.rustPlatform.buildRustPackage {
           pname = "uniffi-bindgen-go";
-          version = "0.6.0+v0.30.0";
+          version = "0.7.1+v0.31.0";
 
           src = uniffiBindgenGoPackageSrc;
           cargoLock.lockFile = ./nix/uniffi-bindgen-go.Cargo.lock;

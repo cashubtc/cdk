@@ -210,7 +210,7 @@ jobs:
             cargo build --locked --profile release-ffi -p cdk-ffi-kotlin \
               --target ${{ matrix.target }}
 
-      # uniffi 0.30 reads the component interface statically from the library
+      # uniffi reads the component interface statically from the library
       # (it does not load it), so the arm64 Android .so works as the source on
       # this x86_64 host. This must run before the strip step: llvm-strip
       # --strip-all removes the ELF symbol table that uniffi extracts the

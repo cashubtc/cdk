@@ -19,7 +19,7 @@ path = "uniffi-bindgen.rs"
 [dependencies]
 cdk-ffi = { workspace = true, features = ["npubcash", "nwc", "bip353"] }
 uniffi = { workspace = true, features = ["cli"] }
-uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", rev = "e3ed67f780257a5a7fae23231e13d84f931208e0" }
+uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", rev = "dde1fa08016286c3060fa8315a75b50934c3267c" }
 camino = "1.2"
 
 [lints]

@@ -43,7 +43,7 @@ env:
   CDK_REF: ${{ inputs.cdk_ref || inputs.release_tag }}
   CDK_CHECKOUT_REF: ${{ inputs.nightly && inputs.cdk_ref || format('refs/tags/{0}', inputs.release_tag) }}
   RELEASE_BRANCH: release/${{ inputs.release_tag }}
-  UNIFFI_BINDGEN_GO_TAG: v0.6.0+v0.30.0
+  UNIFFI_BINDGEN_GO_TAG: v0.7.1+v0.31.0
   # One source for the toolchain that builds the check and the directive the
   # module declares, so the cgo link check proves the minimum consumers get.
   GO_VERSION: "1.22"

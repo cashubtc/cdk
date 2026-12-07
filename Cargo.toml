@@ -97,7 +97,7 @@ tokio-stream = "0.1.15"
 tracing = { version = "0.1", default-features = false, features = ["attributes", "log"] }
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 tracing-appender = "0.2"
-uniffi = "0.30"
+uniffi = "0.31.2"
 ur = "0.5.2"
 qrcode = { version = "0.14", default-features = false } 
 crossterm = { version = "0.28", features = ["event-stream"] }
