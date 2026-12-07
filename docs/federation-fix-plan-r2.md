@@ -61,8 +61,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-1-07** | Part 1 | High | Incomplete P1-01 | Bark `validate_lightning_send` multi-input HTLC amplification + unchecked `htlc_expiry`; `validate_refresh` unverified `unlock_hash` | [x] | [x] | [x] | `389362e4d` |
 | **R2-1-08** | Part 1 | High | Pre-existing | `FederationRegistry::refresh_with_transport` and `get_mint_info` trust a single member | [x] | [x] | [x] | `b8e70f128` |
 | **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [x] | [x] | [x] | `0a755dfe7` |
-| **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [x] | [x] | [x] | committed below |
-| **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [ ] | [ ] | [ ] | — |
+| **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [x] | [x] | [x] | `d4e982e16` |
+| **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [x] | [x] | [x] | committed below |
 | **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [ ] | [ ] | [ ] | — |
 | **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [ ] | [ ] | [ ] | — |
 | **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [ ] | [ ] | [ ] | — |
@@ -283,7 +283,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-2-03 (Review #11): Automatic AlephBFT Session Rotation Aborts `apply_task` Before Draining `finalized_units`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/aleph_bft_session.rs:334-342, 752-766, 1305-1328, 1755-1804`
   - `crates/cdk-federation/src/aleph_bft_runtime.rs:879-915`
