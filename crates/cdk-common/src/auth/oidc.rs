@@ -6,8 +6,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet};
-use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
 use serde::Deserialize;
 #[cfg(feature = "wallet")]
 use serde::Serialize;
@@ -15,6 +13,8 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::instrument;
 
+use super::jwt::SplitJwt;
+pub use super::jwt::{Algorithm, Jwk, JwkAlgorithm, JwkSet, JwtError};
 use crate::{HttpClient, HttpError};
 
 fn validate_client_id_claim(
@@ -64,7 +64,7 @@ pub enum Error {
     Http(#[from] crate::HttpError),
     /// From JWT error
     #[error(transparent)]
-    Jwt(#[from] jsonwebtoken::errors::Error),
+    Jwt(#[from] JwtError),
     /// Missing kid header
     #[error("Missing kid header")]
     MissingKidHeader,
@@ -292,9 +292,16 @@ impl OidcClient {
     #[instrument(skip_all)]
     pub async fn verify_cat(&self, cat_jwt: &str) -> Result<(), Error> {
         tracing::debug!("Verifying cat");
-        let header = decode_header(cat_jwt)?;
+        let parsed = SplitJwt::parse(cat_jwt).map_err(|err| match err {
+            JwtError::UnsupportedAlgorithm => Error::UnsupportedSigningAlgo,
+            other => Error::Jwt(other),
+        })?;
 
-        let kid = header.kid.ok_or(Error::MissingKidHeader)?;
+        let kid = parsed
+            .header
+            .kid
+            .as_deref()
+            .ok_or(Error::MissingKidHeader)?;
 
         let oidc_config = {
             let locked = self.oidc_config.read().await;
@@ -318,43 +325,30 @@ impl OidcClient {
             }
         };
 
-        let jwk = match jwks.find(&kid) {
+        let jwk = match jwks.find(kid) {
             Some(jwk) => jwk.clone(),
             None => {
                 let refreshed_jwks = self.get_jwkset(&oidc_config.jwks_uri).await?;
                 refreshed_jwks
-                    .find(&kid)
+                    .find(kid)
                     .ok_or(Error::MissingKidHeader)?
                     .clone()
             }
         };
 
-        let decoding_key = match &jwk.algorithm {
-            AlgorithmParameters::RSA(rsa) => DecodingKey::from_rsa_components(&rsa.n, &rsa.e)?,
-            AlgorithmParameters::EllipticCurve(ecdsa) => {
-                DecodingKey::from_ec_components(&ecdsa.x, &ecdsa.y)?
-            }
-            _ => return Err(Error::UnsupportedSigningAlgo),
-        };
-
-        let validation = {
-            let mut validation = Validation::new(header.alg);
-            validation.validate_exp = true;
-            validation.validate_aud = false;
-            validation.set_issuer(&[oidc_config.issuer]);
-            validation
-        };
-
-        match decode::<HashMap<String, serde_json::Value>>(cat_jwt, &decoding_key, &validation) {
+        match parsed.verify(&jwk, &oidc_config.issuer) {
             Ok(claims) => {
                 tracing::debug!("Successfully verified cat");
                 if let Some(client_id) = &self.client_id {
-                    validate_client_id_claims(&claims.claims, client_id)?;
+                    validate_client_id_claims(&claims, client_id)?;
                 }
             }
             Err(err) => {
                 tracing::debug!("Could not verify cat: {}", err);
-                return Err(err.into());
+                return match err {
+                    JwtError::UnsupportedAlgorithm => Err(Error::UnsupportedSigningAlgo),
+                    other => Err(Error::Jwt(other)),
+                };
             }
         }
 
@@ -483,6 +477,162 @@ mod tests {
 
         assert!(matches!(
             validate_client_id_claims(&claims, "expected-client"),
+            Err(Error::InvalidClientId)
+        ));
+    }
+
+    #[derive(Debug)]
+    struct MockOidcTransport {
+        issuer: String,
+        jwks: serde_json::Value,
+        jwks_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl OidcHttpTransport for MockOidcTransport {
+        async fn get(&self, url: &str) -> Result<OidcHttpResponse, HttpError> {
+            let body = if url.ends_with("/jwks") {
+                self.jwks_fetches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.jwks.clone()
+            } else {
+                json!({
+                    "issuer": self.issuer,
+                    "jwks_uri": "https://example.com/jwks",
+                    "token_endpoint": "https://example.com/token",
+                    "device_authorization_endpoint": "https://example.com/device"
+                })
+            };
+            Ok(OidcHttpResponse::new(200, serde_json::to_vec(&body)?))
+        }
+
+        async fn post_form(
+            &self,
+            _url: &str,
+            _params: Vec<(String, String)>,
+        ) -> Result<OidcHttpResponse, HttpError> {
+            panic!("verify_cat does not POST")
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_cat_end_to_end_with_es256() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bitcoin::base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use bitcoin::base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+
+        let issuer = "https://example.com";
+        let jwks_fetches = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(MockOidcTransport {
+            issuer: issuer.to_string(),
+            jwks: json!({
+                "keys": [
+                    {
+                        "kty": "EC",
+                        "crv": "P-256",
+                        "kid": "ec-key-1",
+                        "use": "sig",
+                        "alg": "ES256",
+                        "x": x,
+                        "y": y
+                    },
+                    {
+                        "kty": "EC",
+                        "crv": "P-256",
+                        "kid": "",
+                        "use": "sig",
+                        "alg": "ES256",
+                        "x": x,
+                        "y": y
+                    }
+                ]
+            }),
+            jwks_fetches: jwks_fetches.clone(),
+        });
+
+        let client = OidcClient::with_transport(
+            "https://example.com/.well-known/openid-configuration".to_string(),
+            Some("my-client".to_string()),
+            transport,
+        );
+
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let sign = |header: serde_json::Value, payload: serde_json::Value| {
+            let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+            let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+            let input = format!("{h}.{p}");
+            let sig = kp.sign(&rng, input.as_bytes()).unwrap();
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+        };
+
+        // Valid token
+        let valid = sign(
+            json!({ "alg": "ES256", "kid": "ec-key-1" }),
+            json!({ "iss": issuer, "client_id": "my-client", "exp": now + 300 }),
+        );
+        assert!(client.verify_cat(&valid).await.is_ok());
+        assert_eq!(jwks_fetches.load(Ordering::SeqCst), 1);
+
+        // Empty-string kid matches JWK with kid: ""
+        let empty_kid = sign(
+            json!({ "alg": "ES256", "kid": "" }),
+            json!({ "iss": issuer, "client_id": "my-client", "exp": now + 300 }),
+        );
+        assert!(client.verify_cat(&empty_kid).await.is_ok());
+
+        // Missing kid header
+        let no_kid = sign(
+            json!({ "alg": "ES256" }),
+            json!({ "iss": issuer, "client_id": "my-client", "exp": now + 300 }),
+        );
+        assert!(matches!(
+            client.verify_cat(&no_kid).await,
+            Err(Error::MissingKidHeader)
+        ));
+
+        // Unknown kid
+        let unknown_kid = sign(
+            json!({ "alg": "ES256", "kid": "unknown" }),
+            json!({ "iss": issuer, "client_id": "my-client", "exp": now + 300 }),
+        );
+        assert!(matches!(
+            client.verify_cat(&unknown_kid).await,
+            Err(Error::MissingKidHeader)
+        ));
+
+        // Unsupported alg
+        let hs256 = sign(
+            json!({ "alg": "HS256", "kid": "ec-key-1" }),
+            json!({ "iss": issuer, "client_id": "my-client", "exp": now + 300 }),
+        );
+        assert!(matches!(
+            client.verify_cat(&hs256).await,
+            Err(Error::UnsupportedSigningAlgo)
+        ));
+
+        // Wrong client_id
+        let wrong_client = sign(
+            json!({ "alg": "ES256", "kid": "ec-key-1" }),
+            json!({ "iss": issuer, "client_id": "other-client", "exp": now + 300 }),
+        );
+        assert!(matches!(
+            client.verify_cat(&wrong_client).await,
             Err(Error::InvalidClientId)
         ));
     }

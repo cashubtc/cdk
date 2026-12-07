@@ -75,7 +75,7 @@ cdk-http-client = { workspace = true, default-features = false, optional = true 
 tokio = { workspace = true, default-features = false, features = ["rt", "macros", "sync", "time"] }
 cdk-signatory = { workspace = true, default-features = false }
 getrandom = { version = "0.4", features = ["wasm_js"] }
-ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"] }
+ring = { workspace = true, features = ["wasm32_unknown_unknown_js"] }
 rustls = { workspace = true, optional = true }
 
 uuid = { workspace = true, features = ["js"] }

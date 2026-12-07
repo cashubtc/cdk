@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 serde_json = "1"
+ring = "0.17.14"
 bitcoin = { version = "0.32.2", default-features = false }
 ciborium = { version = "0.2.2", default-features = false, features = ["std"] }
 ur = { version = "0.5.2", default-features = false, features = ["std"] }
@@ -19,6 +20,11 @@ ur = { version = "0.5.2", default-features = false, features = ["std"] }
 [dependencies.cashu]
 path = "../crates/cashu"
 features = ["nostr"]
+
+[dependencies.cdk-common]
+path = "../crates/cdk-common"
+default-features = false
+features = ["http"]
 
 [lib]
 name = "cdk_fuzz"
@@ -318,6 +324,13 @@ bench = false
 [[bin]]
 name = "fuzz_nut21_settings"
 path = "fuzz_targets/fuzz_nut21_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jwt_verify"
+path = "fuzz_targets/fuzz_jwt_verify.rs"
 test = false
 doc = false
 bench = false
