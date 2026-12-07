@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+## [0.18.6](https://github.com/cashubtc/cdk/releases/tag/v0.18.6)
+
+### Summary
+
+Version 0.18.6 raises the minimum `serde_json` version to 1.0.157.
+
+### Changed
+
+- workspace: Requires `serde_json` 1.0.157 or later and updates the stable, MSRV, and fuzz lockfiles to match ([thesimplekid]).
+
 ## [0.18.5](https://github.com/cashubtc/cdk/releases/tag/v0.18.5)
 
 ### Summary
