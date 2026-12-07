@@ -63,8 +63,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-2-01** | Part 2 | Critical | Regression P2-04 | `Some(None)` wrapping disables `federation_history_start()` on single-op mint & payment-observation apply paths | [x] | [x] | [x] | `0a755dfe7` |
 | **R2-2-02** | Part 2 | Critical | Pre-existing | Consensus fork via local wall-clock `unix_time()` in NUT-11 P2PK / NUT-14 HTLC locktime verification during ordered apply | [x] | [x] | [x] | `d4e982e16` |
 | **R2-2-03** | Part 2 | Critical | Pre-existing | Automatic AlephBFT session rotation aborts `apply_task` before draining `finalized_units` | [x] | [x] | [x] | `8dd34ef35` |
-| **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [x] | [x] | [x] | committed below |
-| **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [ ] | [ ] | [ ] | — |
+| **R2-2-04** | Part 2 | Critical | Incomplete P2-01 | Deterministic apply errors unclassified as definitive rejections (`bark_state_error`, `Database(Duplicate)`, `InvalidPaymentRequest`, `ChainObservationStateInvalid`, `InsufficientFunds`, `KeysetRotation`) | [x] | [x] | [x] | `d0a1709fe` |
+| **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [x] | [x] | [x] | committed below |
 | **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [ ] | [ ] | [ ] | — |
 | **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [ ] | [ ] | [ ] | — |
 | **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [ ] | [ ] | [ ] | — |
@@ -326,7 +326,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-2-05 (Review #16): Non-Checkpoint Startup Recovery (`!used_checkpoint`) Calls `apply_federation_journal_entries` with `record_definitive_rejections = false`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/bootstrap.rs:626-635`
   - `crates/cdk-federation/src/mint_state.rs:897-905` (`accepted_federation_journal_entries`)
