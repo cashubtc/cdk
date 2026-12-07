@@ -69,8 +69,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [x] | [x] | [x] | `cf9b1c72b` |
 | **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [x] | [x] | [x] | `8d516148b` |
 | **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [x] | [x] | [x] | `70fe4a806` |
-| **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [x] | [x] | [x] | committed below |
-| **R2-3-03** | Part 3 | Critical | Pre-existing | Live payment observer ignores all subsequent deposits/payments on reusable On-chain & BOLT12 mint quotes once `Paid \| Issued` | [ ] | [ ] | [ ] | — |
+| **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [x] | [x] | [x] | `d0966d38c` |
+| **R2-3-03** | Part 3 | Critical | Pre-existing | Live payment observer ignores all subsequent deposits/payments on reusable On-chain & BOLT12 mint quotes once `Paid \| Issued` | [x] | [x] | [x] | committed below |
 | **R2-3-04** | Part 3 | High | Pre-existing | Melt rollback (`Pending -> Unpaid \| Failed`) does not retire `Failed`/`Unpaid` observations (+ non-actor `Failed` suppression) | [ ] | [ ] | [ ] | — |
 | **R2-3-05** | Part 3 | High | Pre-existing | Internal melt settlement permits partial/MPP Bolt11 melts, bricking Bolt11 mint quotes for 1 sat | [ ] | [ ] | [ ] | — |
 | **R2-3-06** | Part 3 | High | Pre-existing | Paid external melts with `total_spent > amount + fee_reserve` (or rounded up via `convert_to_ceil`) cannot finalize | [ ] | [ ] | [ ] | — |
@@ -434,7 +434,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-3-03 (Review #7): Live Payment Observer Ignores All Subsequent Deposits/Payments on Reusable On-Chain & BOLT12 Mint Quotes Once `Paid | Issued`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/payment_observation.rs:738-742, 1226-1236, 1652-1654`
   - `crates/cdk/src/mint/federation/application.rs:348-351, 1192-1194` (`mint_quote_payments_are_final`, `probe_federation_mint_quote_payment`)

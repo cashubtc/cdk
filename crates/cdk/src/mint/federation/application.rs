@@ -1194,7 +1194,7 @@ impl Mint {
                 payment_proof: None,
             }));
         }
-        if quote.state() == MintQuoteState::Issued {
+        if mint_quote_payments_are_final(&quote) {
             return Ok(None);
         }
         let processor = self
@@ -1215,10 +1215,11 @@ impl Mint {
         .await;
         tx.rollback().await?;
         let internally_settled = internally_settled?;
-        let mut external_paid = quote
+        let initial_external_paid = quote
             .amount_paid()
             .checked_sub(&internally_settled)
             .map_err(|_| Error::AmountOverflow)?;
+        let mut external_paid = initial_external_paid.clone();
         let payments = processor
             .check_incoming_payment_status(&quote.request_lookup_id)
             .await?;
@@ -1255,7 +1256,10 @@ impl Mint {
                 .map_err(|_| Error::AmountOverflow)?;
         }
 
-        if observed_quote.state() != MintQuoteState::Paid || external_paid.value() == 0 {
+        if observed_quote.state() != MintQuoteState::Paid
+            || external_paid.value() == 0
+            || external_paid <= initial_external_paid
+        {
             return Ok(None);
         }
         if payment_id.is_none() {
@@ -3371,11 +3375,7 @@ impl Mint {
             .filter(|record| record.operation_index <= max_operation_index)
             .cloned()
             .collect::<Vec<_>>();
-        let is_onchain = match candidate {
-            FederationPaymentObservation::MintQuote(observation) => observation.method.is_onchain(),
-            FederationPaymentObservation::MeltQuote(observation) => observation.method.is_onchain(),
-        };
-        if is_onchain {
+        if candidate.uses_latest_per_observer() {
             eligible.sort_by_key(|record| record.operation_index);
             let mut latest_by_observer = HashMap::new();
             for record in eligible {

@@ -441,6 +441,23 @@ pub enum FederationOperationConflictKey {
         /// Commitment to the exact accepted output set.
         payment_id: [u8; 32],
     },
+    /// A cumulative reusable mint quote payment observation (e.g. BOLT12) is
+    /// unique per observer, state, cumulative amounts, and payment identity.
+    MintQuoteReusablePayment {
+        /// Quote ID being observed.
+        quote: String,
+        /// Observed mint quote state.
+        state: MintQuoteState,
+        /// Member that observed the payment state.
+        observer: MemberId,
+        /// Cumulative external amount paid reported by this observation.
+        amount_paid: Amount,
+        /// Cumulative amount issued reported by this observation.
+        amount_issued: Amount,
+        /// Canonical payment identifier for this revision, if present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payment_id: Option<PaymentIdentifier>,
+    },
     /// One melt quote ID may only map to one quote request.
     MeltQuote {
         /// Quote ID assigned by the federation.
@@ -1157,6 +1174,22 @@ impl FederationPaymentObservation {
         }
     }
 
+    /// Return whether newer observations from the same member supersede earlier
+    /// ones during quorum evaluation and reporting.
+    ///
+    /// Reusable mint quotes (BOLT12, on-chain, custom) accumulate multiple
+    /// sequential payments, and on-chain melt quotes can revise their observed
+    /// settlement across reorgs. Collapsing each observer to its latest
+    /// accepted observation allows cumulative amounts to advance cleanly
+    /// without colliding as competing quorums.
+    #[must_use]
+    pub fn uses_latest_per_observer(&self) -> bool {
+        match self {
+            Self::MintQuote(observation) => !observation.method.is_bolt11(),
+            Self::MeltQuote(observation) => observation.method.is_onchain(),
+        }
+    }
+
     /// Count matching and conflicting observations from distinct members.
     #[must_use]
     pub fn quorum<'a, I>(
@@ -1367,17 +1400,10 @@ impl FederationPaymentObservationReport {
                 record.observation.context() == context && record.observation.quote() == quote
             })
             .collect::<Vec<_>>();
-        let is_onchain = matching_records
+        let uses_latest_per_observer = matching_records
             .iter()
-            .any(|record| match &record.observation {
-                FederationPaymentObservation::MintQuote(observation) => {
-                    observation.method.is_onchain()
-                }
-                FederationPaymentObservation::MeltQuote(observation) => {
-                    observation.method.is_onchain()
-                }
-            });
-        if is_onchain {
+            .any(|record| record.observation.uses_latest_per_observer());
+        if uses_latest_per_observer {
             let mut latest_by_observer = BTreeMap::new();
             for record in matching_records {
                 match latest_by_observer.entry(record.observation.observer()) {
@@ -1869,6 +1895,16 @@ impl FederationOperation {
                             quote: observation.quote.clone(),
                             observer: observation.observer,
                             payment_id: *payment_id,
+                        }]
+                    }
+                    (method, payment_id) if !method.is_bolt11() => {
+                        vec![FederationOperationConflictKey::MintQuoteReusablePayment {
+                            quote: observation.quote.clone(),
+                            state: observation.state,
+                            observer: observation.observer,
+                            amount_paid: observation.amount_paid,
+                            amount_issued: observation.amount_issued,
+                            payment_id: payment_id.clone(),
                         }]
                     }
                     _ => vec![FederationOperationConflictKey::MintQuotePayment {
