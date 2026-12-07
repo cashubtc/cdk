@@ -72,8 +72,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [x] | [x] | [x] | `d0966d38c` |
 | **R2-3-03** | Part 3 | Critical | Pre-existing | Live payment observer ignores all subsequent deposits/payments on reusable On-chain & BOLT12 mint quotes once `Paid \| Issued` | [x] | [x] | [x] | `284867c2b` |
 | **R2-3-04** | Part 3 | High | Pre-existing | Melt rollback (`Pending -> Unpaid \| Failed`) does not retire `Failed`/`Unpaid` observations (+ non-actor `Failed` suppression) | [x] | [x] | [x] | `05d2d6bd8` |
-| **R2-3-05** | Part 3 | High | Pre-existing | Internal melt settlement permits partial/MPP Bolt11 melts, bricking Bolt11 mint quotes for 1 sat | [x] | [x] | [x] | committed below |
-| **R2-3-06** | Part 3 | High | Pre-existing | Paid external melts with `total_spent > amount + fee_reserve` (or rounded up via `convert_to_ceil`) cannot finalize | [ ] | [ ] | [ ] | — |
+| **R2-3-05** | Part 3 | High | Pre-existing | Internal melt settlement permits partial/MPP Bolt11 melts, bricking Bolt11 mint quotes for 1 sat | [x] | [x] | [x] | `6534b0700` |
+| **R2-3-06** | Part 3 | High | Pre-existing | Paid external melts with `total_spent > amount + fee_reserve` (or rounded up via `convert_to_ceil`) cannot finalize | [x] | [x] | [x] | committed below |
 | **R2-3-07** | Part 3 | High | Incomplete P2-02 | `apply_federation_melt` commits `Applied` before checking `verify_completed_federation_melt_operation` | [ ] | [ ] | [ ] | — |
 | **R2-3-08** | Part 3 | Med-High | Pre-existing | `cache_post_melt_custom` unconditionally caches non-terminal `Pending` / `Failed` responses | [ ] | [ ] | [ ] | — |
 | **R2-4-01** | Part 4 | Critical | Regression P1-01 | Bark `SigningAttemptAdvanced` retries permanently fail on `IncomingClaim`, `LightningSend`, and `EmergencyExit` | [ ] | [ ] | [ ] | — |
@@ -488,7 +488,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-3-06 (Review #19): Paid External Melts with `total_spent > amount + fee_reserve` (or Rounded Up via `convert_to_ceil`) Cannot Finalize
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-common/src/federation/operation.rs:871-895` (`FederationMeltQuotePaymentObservation::validate_settlement`)
   - `crates/cdk/src/mint/federation/application.rs:1386-1395` (`probe_federation_melt_quote_payment`)

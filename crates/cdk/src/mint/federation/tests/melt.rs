@@ -5236,3 +5236,57 @@ async fn internal_bolt11_melt_rejects_mpp_and_mismatched_amount() {
     assert_eq!(stored_mint_quote.state(), MintQuoteState::Unpaid);
     assert_eq!(stored_mint_quote.amount_paid().value(), 0);
 }
+
+#[tokio::test]
+async fn over_reserve_paid_melt_observation_finalizes_with_zero_change() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let (quote, input_ys) =
+        setup_pending_federated_melt(&mint, &localstore, &runtime_config, &mut journal).await;
+
+    // External payment settled at total_spent = 3 sat (> amount 1 + fee_reserve 1 = 2 sat),
+    // e.g. from msat-to-sat ceiling rounding or an uncapped backend fee.
+    let over_reserve_paid = FederationMeltQuotePaymentObservation {
+        quote: quote.to_string(),
+        observer: MemberId::new(1).expect("member 1"),
+        method: PaymentMethod::Known(KnownMethod::Bolt11),
+        state: MeltQuoteState::Paid,
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        total_spent: Some(Amount::from(3)),
+        payment_id: None,
+        payment_proof: Some("over-reserve-preimage".to_string()),
+    };
+    over_reserve_paid
+        .validate_settlement()
+        .expect("over-reserve paid observation must pass validate_settlement");
+
+    let paid_entry = appended_entry(
+        &mut journal,
+        runtime_config.operation_envelope(FederationOperation::MeltQuotePayment(over_reserve_paid)),
+    );
+    persist_and_apply_entry(&mint, &paid_entry).await;
+
+    let final_quote = localstore
+        .get_melt_quote(&quote)
+        .await
+        .expect("quote lookup")
+        .expect("quote");
+    assert_eq!(final_quote.state, MeltQuoteState::Paid);
+    assert_eq!(
+        localstore
+            .get_proofs_states(&input_ys)
+            .await
+            .expect("proof states"),
+        vec![Some(State::Spent), Some(State::Spent)]
+    );
+    assert!(
+        localstore
+            .get_blind_signatures_for_quote(&quote)
+            .await
+            .expect("change sigs")
+            .is_empty(),
+        "over-reserve melt must issue zero change signatures"
+    );
+}

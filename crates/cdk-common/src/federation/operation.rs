@@ -1004,24 +1004,22 @@ impl FederationMeltQuotePaymentObservation {
 
     /// Validate the exact settlement amount carried by this observation.
     ///
-    /// Paid observations must report a spend between the requested amount and
-    /// the maximum authorized amount (requested amount plus fee reserve).
-    /// Non-paid observations must not claim a settlement amount.
+    /// Paid observations must report a spend of at least the requested quote
+    /// amount; actual backend fees (or ceiling unit conversions) can exceed
+    /// `fee_reserve`, in which case melt finalization safely caps returned
+    /// change at zero. Non-paid observations must not claim a settlement
+    /// amount.
     pub fn validate_settlement(&self) -> Result<()> {
-        let maximum_spent = self.amount.checked_add(self.fee_reserve).ok_or(
+        self.amount.checked_add(self.fee_reserve).ok_or(
             FederationError::BalanceAuditAmountOverflow {
                 operation_kind: FederationOperationKind::MeltQuotePayment,
             },
         )?;
 
         match (self.state, self.total_spent) {
-            (MeltQuoteState::Paid, Some(total_spent))
-                if total_spent >= self.amount && total_spent <= maximum_spent =>
-            {
-                Ok(())
-            }
+            (MeltQuoteState::Paid, Some(total_spent)) if total_spent >= self.amount => Ok(()),
             (MeltQuoteState::Paid, Some(_)) => Err(FederationError::OperationStateInvalid {
-                reason: "paid melt observation total_spent is outside the authorized quote range",
+                reason: "paid melt observation total_spent is below the requested quote amount",
             }),
             (MeltQuoteState::Paid, None) => Err(FederationError::OperationStateInvalid {
                 reason: "paid melt observation is missing exact total_spent",
@@ -3268,7 +3266,14 @@ mod tests {
             .is_err());
         assert!(observation(MeltQuoteState::Paid, Some(Amount::from(16)))
             .validate_settlement()
-            .is_err());
+            .is_ok());
+        assert!(FederationMeltQuotePaymentObservation {
+            amount: Amount::from(u64::MAX),
+            fee_reserve: Amount::from(1),
+            ..observation(MeltQuoteState::Paid, Some(Amount::from(u64::MAX)))
+        }
+        .validate_settlement()
+        .is_err());
         assert!(observation(MeltQuoteState::Failed, Some(Amount::from(10)))
             .validate_settlement()
             .is_err());

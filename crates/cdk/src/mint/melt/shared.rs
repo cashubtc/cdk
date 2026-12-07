@@ -1092,14 +1092,7 @@ pub(crate) async fn finalize_melt_core_in_transaction(
     );
 
     // This can happen with external payment processors that cannot set a maximum fee,
-    // allowing payments to exceed the fee reserve.
-    debug_assert!(
-        net_inputs >= total_spent,
-        "Over paid melt quote {}: net_inputs ({}) < total_spent ({}). Payment already complete, finalizing with no change.",
-        quote.id,
-        net_inputs.display_with_unit(),
-        total_spent.display_with_unit(),
-    );
+    // allowing payments (or ceiling unit conversions) to exceed the fee reserve.
     if net_inputs < total_spent {
         tracing::error!(
             "Over paid melt quote {}: net_inputs ({}) < total_spent ({}). Payment already complete, finalizing with no change.",
