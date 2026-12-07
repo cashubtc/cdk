@@ -82,8 +82,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-4-04** | Part 4 | Medium | Pre-existing | `validate_bark_recovery_package_set` does not bind `package.parent` to `plan.artifacts` | [x] | [x] | [x] | `fcfda4878` |
 | **R2-4-05** | Part 4 | High | Pre-existing | Missing caller authorization on on-chain FROST signing and Bark recovery endpoints (1-of-N nonce-burn DoS) | [x] | [x] | [x] | `68c2bf976` |
 | **R2-4-06** | Part 4 | High | Gap in P3-11 | `sequence as i64` in `set_federation_dkg_member_sequence` bricks member startup & bypasses monotonicity | [x] | [x] | [x] | `ba5c41555` |
-| **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [x] | [x] | [x] | committed below |
-| **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [ ] | [ ] | [ ] | — |
+| **R2-4-07** | Part 4 | Medium | Pre-existing | `FederationFrostDkgRound2Request::decode_package` omits inner `package.sender() == self.sender` check | [x] | [x] | [x] | `b39001188` |
+| **R2-4-08** | Part 4 | High | Pre-existing | Lost-wakeup race in `FederationOperationNotifications::register_waiter` / `wait` | [x] | [x] | [x] | committed below |
 
 ---
 
@@ -667,7 +667,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-4-08 (Review #26): Lost-Wakeup Race in `FederationOperationNotifications::register_waiter` / `wait`
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/state.rs:636-720` (`FederationOperationWaiter::wait`, `notify`, `register_waiter`)
   - `crates/cdk-federation/src/operation_pipeline.rs:733, 829, 860, 894, 1048, 1068, 1138, 1178`

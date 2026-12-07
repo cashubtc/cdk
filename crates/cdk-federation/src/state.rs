@@ -594,11 +594,17 @@ impl FederationOperationNotificationState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FederationOperationNotifier {
-    pub notify: Arc<tokio::sync::Notify>,
-    pub response: Option<FederationSubmitOperationResponse>,
+    pub sender: tokio::sync::watch::Sender<Option<FederationSubmitOperationResponse>>,
     pub waiters: usize,
+}
+
+impl Default for FederationOperationNotifier {
+    fn default() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(None);
+        Self { sender, waiters: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -630,13 +636,15 @@ impl<'a> FederationOperationWaitRegistration<'a> {
 pub struct FederationOperationWaiter<'a> {
     pub notifications: &'a FederationOperationNotifications,
     pub operation_id: FederationOperationId,
-    pub notified: Option<tokio::sync::futures::OwnedNotified>,
+    pub receiver: tokio::sync::watch::Receiver<Option<FederationSubmitOperationResponse>>,
 }
 
 impl<'a> FederationOperationWaiter<'a> {
     pub async fn wait(mut self) -> FederationSubmitOperationResponse {
-        if let Some(notified) = self.notified.take() {
-            notified.await;
+        if let Ok(guard) = self.receiver.wait_for(Option::is_some).await {
+            if let Some(response) = guard.clone() {
+                return response;
+            }
         }
         self.notifications
             .waiter_response(self.operation_id)
@@ -664,9 +672,8 @@ impl FederationOperationNotifications {
             inner.outcome_order.push_back(operation_id);
         }
         inner.outcomes.insert(operation_id, response.clone());
-        if let Some(notifier) = inner.notifiers.get_mut(&operation_id) {
-            notifier.response = Some(response);
-            notifier.notify.notify_waiters();
+        if let Some(notifier) = inner.notifiers.get(&operation_id) {
+            notifier.sender.send_replace(Some(response));
         }
         inner.prune_outcomes(response_cache_limit);
     }
@@ -688,7 +695,7 @@ impl FederationOperationNotifications {
         if let Some(response) = inner
             .notifiers
             .get(&operation_id)
-            .and_then(|notifier| notifier.response.clone())
+            .and_then(|notifier| notifier.sender.borrow().clone())
         {
             return Ok(FederationOperationWaitRegistration::Outcome(Box::new(
                 response,
@@ -702,10 +709,10 @@ impl FederationOperationNotifications {
                 },
             ));
         }
-        let notified = {
+        let receiver = {
             let notifier = inner.notifiers.entry(operation_id).or_default();
             notifier.waiters = notifier.waiters.saturating_add(1);
-            notifier.notify.clone().notified_owned()
+            notifier.sender.subscribe()
         };
         inner.waiter_count = inner.waiter_count.saturating_add(1);
         #[cfg(any(test, feature = "test-utils"))]
@@ -714,7 +721,7 @@ impl FederationOperationNotifications {
             FederationOperationWaiter {
                 notifications: self,
                 operation_id,
-                notified: Some(notified),
+                receiver,
             },
         ))
     }
@@ -744,7 +751,7 @@ impl FederationOperationNotifications {
         inner
             .notifiers
             .get(&operation_id)
-            .and_then(|notifier| notifier.response.clone())
+            .and_then(|notifier| notifier.sender.borrow().clone())
             .or_else(|| inner.outcomes.get(&operation_id).cloned())
     }
 
@@ -758,6 +765,8 @@ impl FederationOperationNotifications {
         let wait = async {
             loop {
                 let changed = self.waiter_count_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 if self.pending_waiter_count() == expected {
                     return;
                 }
@@ -1538,5 +1547,81 @@ mod tests {
         assert!(tracker
             .summaries(now + std::time::Duration::from_secs(5))
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn operation_waiter_does_not_lose_wakeup_when_notified_before_poll() {
+        use cdk::federation::{
+            FederationApplicationState, FederationId, FederationJournalAppendOutcome,
+            FederationJournalDigest, FederationJournalEntry, FederationOperation,
+            FederationOperationEnvelope,
+        };
+
+        let notifications = FederationOperationNotifications::default();
+        let operation_id = FederationOperationId::from_bytes([77; 32]);
+        let entry = FederationJournalEntry {
+            index: 1,
+            operation_id,
+            conflict_keys: Vec::new(),
+            envelope: FederationOperationEnvelope::new(
+                FederationId::from_bytes([1; 32]),
+                FederationOperation::AddressAllocation(
+                    cdk::federation::FederationAddressAllocationOperation {
+                        quote: "waiter-race-quote".to_string(),
+                        application_id: cdk::federation::FederationFrostApplicationId::from_bytes(
+                            [1; 32],
+                        )
+                        .expect("app id"),
+                        application_key_epoch: 1,
+                        keychain: cdk::federation::FederationAddressKeychain::Internal,
+                    },
+                ),
+            ),
+            previous_order_digest: FederationJournalDigest::genesis(),
+            order_digest: FederationJournalDigest::from_bytes([2; 32]),
+            consensus_evidence: None,
+            application: FederationApplicationState::Applied {},
+        };
+        let response = FederationSubmitOperationResponse::from_outcome(
+            FederationJournalAppendOutcome::Appended(entry),
+        );
+
+        let registration_one = notifications
+            .register_waiter(operation_id, 16)
+            .expect("register first waiter");
+        let FederationOperationWaitRegistration::Waiting(waiter_one) = registration_one else {
+            panic!("expected waiting registration before notify");
+        };
+        let registration_two = notifications
+            .register_waiter(operation_id, 16)
+            .expect("register second waiter");
+        let FederationOperationWaitRegistration::Waiting(waiter_two) = registration_two else {
+            panic!("expected second waiting registration before notify");
+        };
+        let registration_cancelled = notifications
+            .register_waiter(operation_id, 16)
+            .expect("register cancelled waiter");
+        let FederationOperationWaitRegistration::Waiting(waiter_cancelled) = registration_cancelled
+        else {
+            panic!("expected cancelled waiting registration before notify");
+        };
+        assert_eq!(notifications.pending_waiter_count(), 3);
+        drop(waiter_cancelled);
+        assert_eq!(notifications.pending_waiter_count(), 2);
+
+        // Notify with response_cache_limit = 0 BEFORE either waiter is polled.
+        notifications.notify(response.clone(), 0);
+        assert_eq!(notifications.response_cache_count(), 0);
+
+        let (resolved_one, resolved_two) =
+            tokio::time::timeout(Duration::from_millis(200), async {
+                (waiter_one.wait().await, waiter_two.wait().await)
+            })
+            .await
+            .expect("waiters must not lose wakeup when notified before poll");
+        assert_eq!(resolved_one.operation_id, response.operation_id);
+        assert_eq!(resolved_two.operation_id, response.operation_id);
+        assert_eq!(notifications.pending_waiter_count(), 0);
+        assert!(notifications.lock_inner().notifiers.is_empty());
     }
 }
