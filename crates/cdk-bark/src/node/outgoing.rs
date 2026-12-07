@@ -1280,9 +1280,11 @@ mod tests {
         let quote_id = QuoteId::new();
         let envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([1; 32]),
-            FederationOperation::Melt(FederationMeltOperation {
-                request: MeltRequest::new(quote_id.to_string(), Vec::new(), None),
-            }),
+            FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+                quote_id.to_string(),
+                Vec::new(),
+                None,
+            ))),
         );
         let melt_op_id = envelope.operation_id().expect("melt op id");
         let make_response = |application: FederationApplicationState| {

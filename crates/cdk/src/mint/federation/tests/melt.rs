@@ -926,13 +926,13 @@ async fn apply_federation_melt_rejects_bad_proof_signature_before_state_changes(
     change_output.amount = Amount::ZERO;
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(
                 quote.to_string(),
                 vec![input],
                 Some(vec![change_output.clone()]),
             ),
-        })),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -980,9 +980,9 @@ async fn apply_federation_melt_rejects_oversized_proof_content_before_state_chan
     let secret_input_y = secret_input.y().expect("oversized secret melt input y");
     let secret_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(secret_quote.to_string(), vec![secret_input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(secret_quote.to_string(), vec![secret_input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &secret_entry).await;
 
@@ -1024,9 +1024,9 @@ async fn apply_federation_melt_rejects_oversized_proof_content_before_state_chan
     let witness_input_y = witness_input.y().expect("oversized witness melt input y");
     let witness_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(witness_quote.to_string(), vec![witness_input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(witness_quote.to_string(), vec![witness_input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &witness_entry).await;
 
@@ -1072,9 +1072,9 @@ async fn apply_federation_melt_rejects_duplicate_inputs_before_state_changes() {
     let input_y = input.y().expect("duplicate melt input y");
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(quote.to_string(), vec![input.clone(), input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(quote.to_string(), vec![input.clone(), input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -1117,9 +1117,9 @@ async fn apply_federation_melt_rejects_p2pk_missing_witness_before_state_changes
     let input_y = input.y().expect("p2pk missing witness melt input y");
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(quote.to_string(), vec![input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(quote.to_string(), vec![input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -1165,13 +1165,13 @@ async fn apply_federation_melt_rejects_non_v3_change_before_state_changes() {
     change_output.amount = Amount::ZERO;
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(
                 quote.to_string(),
                 vec![input],
                 Some(vec![change_output.clone()]),
             ),
-        })),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 

@@ -1372,10 +1372,17 @@ impl FederationRuntimeConfig {
         &self,
         request: MeltRequest<QuoteId>,
     ) -> Result<FederationOperationEnvelope, Error> {
-        self.validate_federated_melt_submission_with_context(
+        let now = crate::util::unix_time();
+        self.validate_federated_melt_submission_with_context_at(
             &request,
             FederationProofVerificationContext::MeltBuilder,
+            now,
         )?;
+        let evaluation_time = if request.verify_spending_conditions_at(0).is_ok() {
+            None
+        } else {
+            Some(now)
+        };
         let mut consensus_request = MeltRequest::new(
             request.quote().to_string(),
             request.inputs().clone(),
@@ -1389,6 +1396,7 @@ impl FederationRuntimeConfig {
         let envelope =
             self.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
                 request: consensus_request,
+                evaluation_time,
             }));
         let operation_id = envelope.operation_id()?;
         if let FederationOperation::Melt(ref melt) = envelope.operation {
@@ -1467,22 +1475,36 @@ impl FederationRuntimeConfig {
         &self,
         request: &MeltRequest<QuoteId>,
     ) -> Result<(), Error> {
-        self.validate_federated_melt_submission_with_context(
+        self.validate_federated_melt_submission_with_context_at(
             request,
             FederationProofVerificationContext::MeltAdmission,
+            crate::util::unix_time(),
         )
     }
 
-    fn validate_federated_melt_submission_with_context(
+    fn validate_federated_melt_submission_with_context_at(
         &self,
         request: &MeltRequest<QuoteId>,
         context: FederationProofVerificationContext,
+        evaluation_time: u64,
     ) -> Result<(), Error> {
         self.validate_melt_change_outputs(request)?;
         Self::validate_proof_content_bounds(request.inputs())?;
         Mint::check_inputs_unique(request.inputs())?;
         self.verify_proofs_with_performance_context(request.inputs(), context)?;
-        request.verify_spending_conditions()?;
+        request.verify_spending_conditions_at(evaluation_time)?;
+        Ok(())
+    }
+
+    fn validate_locktime_evaluation_time(evaluation_time: Option<u64>) -> Result<(), Error> {
+        const MAX_FUTURE_DRIFT_SECS: u64 = 60;
+        if let Some(ts) = evaluation_time {
+            if ts > crate::util::unix_time().saturating_add(MAX_FUTURE_DRIFT_SECS) {
+                return Err(Error::NUT11(
+                    cdk_common::nut11::Error::SpendConditionsNotMet,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1491,8 +1513,13 @@ impl FederationRuntimeConfig {
         &self,
         operation: &FederationMeltOperation,
     ) -> Result<(), Error> {
+        Self::validate_locktime_evaluation_time(operation.evaluation_time)?;
         let request: MeltRequest<QuoteId> = operation.request.clone().try_into()?;
-        self.validate_federated_melt_submission(&request)
+        self.validate_federated_melt_submission_with_context_at(
+            &request,
+            FederationProofVerificationContext::MeltAdmission,
+            operation.evaluation_time(),
+        )
     }
 
     /// Validate a federated melt operation envelope off the async worker threads.
@@ -1509,13 +1536,21 @@ impl FederationRuntimeConfig {
         &self,
         request: SwapRequest,
     ) -> Result<FederationOperationEnvelope, Error> {
-        self.validate_federated_swap_submission_with_context(
+        let now = crate::util::unix_time();
+        self.validate_federated_swap_submission_with_context_at(
             &request,
             FederationProofVerificationContext::SwapBuilder,
+            now,
         )?;
+        let evaluation_time = if request.verify_spending_conditions_at(0).is_ok() {
+            None
+        } else {
+            Some(now)
+        };
         let envelope =
             self.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
                 request,
+                evaluation_time,
             }));
         let operation_id = envelope.operation_id()?;
         if let FederationOperation::Swap(ref swap) = envelope.operation {
@@ -1538,9 +1573,10 @@ impl FederationRuntimeConfig {
     /// This is a pure admission check. It does not inspect or mutate local proof
     /// state; accepted consensus apply is still the authoritative spend gate.
     pub fn validate_federated_swap_submission(&self, request: &SwapRequest) -> Result<(), Error> {
-        self.validate_federated_swap_submission_with_context(
+        self.validate_federated_swap_submission_with_context_at(
             request,
             FederationProofVerificationContext::SwapAdmission,
+            crate::util::unix_time(),
         )
     }
 
@@ -1553,16 +1589,39 @@ impl FederationRuntimeConfig {
         run_blocking(move || config.validate_federated_swap_submission(&request)).await
     }
 
-    fn validate_federated_swap_submission_with_context(
+    /// Validate a federated swap operation envelope before consensus admission.
+    pub fn validate_federated_swap_operation_submission(
+        &self,
+        operation: &FederationSwapOperation,
+    ) -> Result<(), Error> {
+        Self::validate_locktime_evaluation_time(operation.evaluation_time)?;
+        self.validate_federated_swap_submission_with_context_at(
+            &operation.request,
+            FederationProofVerificationContext::SwapAdmission,
+            operation.evaluation_time(),
+        )
+    }
+
+    /// Validate a federated swap operation envelope off the async worker threads.
+    pub async fn validate_federated_swap_operation_submission_async(
+        self: &Arc<Self>,
+        operation: FederationSwapOperation,
+    ) -> Result<(), Error> {
+        let config = Arc::clone(self);
+        run_blocking(move || config.validate_federated_swap_operation_submission(&operation)).await
+    }
+
+    fn validate_federated_swap_submission_with_context_at(
         &self,
         request: &SwapRequest,
         context: FederationProofVerificationContext,
+        evaluation_time: u64,
     ) -> Result<(), Error> {
         self.validate_swap_outputs(request)?;
         Self::validate_proof_content_bounds(request.inputs())?;
         Mint::check_inputs_unique(request.inputs())?;
         self.verify_proofs_with_performance_context(request.inputs(), context)?;
-        request.verify_spending_conditions()?;
+        request.verify_spending_conditions_at(evaluation_time)?;
         Ok(())
     }
 

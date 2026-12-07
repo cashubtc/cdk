@@ -739,9 +739,7 @@ async fn federated_mint_connector_returns_threshold_pending_without_slow_surplus
             let envelope = cdk_common::federation::FederationOperationEnvelope::new(
                 bundle.public_config.federation_id,
                 cdk_common::federation::FederationOperation::Melt(
-                    cdk_common::federation::FederationMeltOperation {
-                        request: request.clone(),
-                    },
+                    cdk_common::federation::FederationMeltOperation::new(request.clone()),
                 ),
             );
             let operation_id = envelope.operation_id().expect("melt operation id");

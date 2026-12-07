@@ -1813,7 +1813,9 @@ impl Mint {
                             input_proofs,
                             FederationProofVerificationContext::SwapApply,
                         )?;
-                    operation.request.verify_spending_conditions()?;
+                    operation
+                        .request
+                        .verify_spending_conditions_at(operation.evaluation_time())?;
                     // Consensus orders completion but does not attest its wall-clock time.
                     let swap_plan = plan_swap(
                         &config.keysets(),
@@ -4217,7 +4219,9 @@ impl Mint {
             input_proofs,
             FederationProofVerificationContext::SwapApply,
         )?;
-        operation.request.verify_spending_conditions()?;
+        operation
+            .request
+            .verify_spending_conditions_at(operation.evaluation_time())?;
         // Consensus orders completion but does not attest its wall-clock time.
         let SwapPlan {
             fee_breakdown,
@@ -4799,7 +4803,12 @@ impl Mint {
             .await?
             .ok_or(Error::Internal)?;
         let verification = self
-            .validate_federation_melt_request(&config, &request, operation_id)
+            .validate_federation_melt_request(
+                &config,
+                &request,
+                operation_id,
+                operation.evaluation_time(),
+            )
             .await?;
         let was_already_paid = self
             .check_terminal_paid_federation_melt_replay(request.quote(), &request)

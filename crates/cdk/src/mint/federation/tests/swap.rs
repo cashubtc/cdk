@@ -98,9 +98,9 @@ async fn apply_federation_swap_rejects_duplicate_inputs_before_state_changes() {
     let output = output_for_runtime(&runtime_config, b"duplicate input swap output");
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![input.clone(), input], vec![output.clone()]),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![input.clone(), input], vec![output.clone()]),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -135,9 +135,9 @@ async fn apply_federation_swap_rejects_duplicate_outputs_before_state_changes() 
     let outputs = vec![output.clone(), output.clone()];
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_input, second_input], outputs.clone()),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_input, second_input], outputs.clone()),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -173,9 +173,9 @@ async fn apply_federation_swap_rejects_oversized_proof_before_state_changes() {
     let output = output_for_runtime(&runtime_config, b"oversized proof swap output");
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![input], vec![output.clone()]),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![input], vec![output.clone()]),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -211,9 +211,9 @@ async fn apply_federation_swap_rejects_bad_proof_signature_before_state_changes(
     let output = output_for_runtime(&runtime_config, b"bad proof signature swap output");
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![input], vec![output.clone()]),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![input], vec![output.clone()]),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -243,9 +243,9 @@ async fn apply_federation_swap_rejects_p2pk_missing_witness_before_state_changes
     let output = output_for_runtime(&runtime_config, b"p2pk missing witness swap output");
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![input], vec![output.clone()]),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![input], vec![output.clone()]),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -279,9 +279,9 @@ async fn apply_federation_swap_rejects_unbalanced_outputs_before_state_changes()
     let output = output_for_runtime(&runtime_config, b"unbalanced swap output");
     let swap_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(inputs, vec![output.clone()]),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(inputs, vec![output.clone()]),
+        ))),
     );
     persist_journal_entry(&localstore, &swap_entry).await;
 
@@ -606,9 +606,9 @@ async fn apply_federation_swap_rejects_sig_all_output_mutation_before_signing() 
 
     let entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: swap,
-        })),
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            swap,
+        ))),
     );
     let mut tx = localstore.begin_transaction().await.expect("begin");
     tx.add_federation_journal_entry(&entry)
@@ -1211,5 +1211,151 @@ async fn apply_federation_swap_and_mint_deterministically_reject_mixed_inputs_an
             crate::mint::federation::is_definitive_federation_apply_rejection(&err),
             "single-op error must be definitive apply rejection, got {err:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn apply_federation_swap_locktime_evaluation_is_deterministic_across_wall_clock_advance() {
+    let runtime_config = runtime_config();
+    let (mint_a, store_a) = federated_test_mint(runtime_config.clone()).await;
+    let (mint_b, store_b) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    let primary_key = SecretKey::generate();
+    let refund_key = SecretKey::generate();
+    let locktime = crate::util::unix_time() + 1;
+    let conditions = cdk_common::Conditions::new(
+        Some(locktime),
+        None,
+        Some(vec![refund_key.public_key()]),
+        None,
+        Some(SigFlag::SigInputs),
+        None,
+    )
+    .expect("p2pk locktime conditions");
+    let spending_conditions =
+        cdk_common::SpendingConditions::new_p2pk(primary_key.public_key(), Some(conditions));
+    let mut input = proof_for_secret(
+        &runtime_config.public_config().keysets[0],
+        2,
+        spending_conditions.try_into().expect("p2pk locked secret"),
+    );
+    input
+        .sign_p2pk(refund_key)
+        .expect("refund witness signature");
+    let output = output_for_runtime(&runtime_config, b"locktime replay swap output");
+    let entry = appended_entry(
+        &mut journal,
+        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![input], vec![output]),
+        ))),
+    );
+
+    persist_journal_entry(&store_a, &entry).await;
+    let outcomes_a = mint_a
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&entry), true)
+        .await
+        .expect("member A apply before locktime");
+    assert_eq!(outcomes_a.len(), 1);
+    assert_eq!(
+        outcomes_a[0].2.status(),
+        FederationOperationStatus::Rejected,
+        "member A rejects refund spend before locktime"
+    );
+
+    while crate::util::unix_time() <= locktime {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    persist_journal_entry(&store_b, &entry).await;
+    let outcomes_b = mint_b
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&entry), true)
+        .await
+        .expect("member B replay after locktime");
+    assert_eq!(outcomes_b.len(), 1);
+    assert_eq!(
+        outcomes_b[0].2.status(),
+        outcomes_a[0].2.status(),
+        "replaying the exact same locktimed Swap after wall-clock advances must not fork!"
+    );
+    assert_eq!(
+        mint_a
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot a")
+            .digest()
+            .expect("digest a"),
+        mint_b
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot b")
+            .digest()
+            .expect("digest b"),
+    );
+
+    // After locktime passes, building via swap_operation captures a
+    // deterministic evaluation_time so both members apply identically, whereas
+    // a future-forged evaluation_time is rejected at peer admission.
+    let future_forged = FederationSwapOperation {
+        request: SwapRequest::new(
+            vec![entry_input_clone(&entry)],
+            vec![output_for_runtime(&runtime_config, b"future-forged-out")],
+        ),
+        evaluation_time: Some(crate::util::unix_time() + 3_600),
+    };
+    assert!(
+        runtime_config
+            .validate_federated_swap_operation_submission(&future_forged)
+            .is_err(),
+        "peer admission must reject evaluation_time far in the future"
+    );
+
+    let after_output = output_for_runtime(&runtime_config, b"locktime-after-out");
+    let after_env = runtime_config
+        .swap_operation(SwapRequest::new(
+            vec![entry_input_clone(&entry)],
+            vec![after_output],
+        ))
+        .expect("refund swap after locktime succeeds at builder");
+    match &after_env.operation {
+        FederationOperation::Swap(op) => assert!(
+            op.evaluation_time.is_some(),
+            "refund-path swap must record deterministic evaluation_time"
+        ),
+        _ => panic!("expected Swap operation"),
+    }
+    let after_entry = appended_entry(&mut journal, after_env);
+    persist_journal_entry(&store_a, &after_entry).await;
+    persist_journal_entry(&store_b, &after_entry).await;
+    let applied_a = mint_a
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&after_entry), true)
+        .await
+        .expect("member A applies post-locktime refund");
+    let applied_b = mint_b
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&after_entry), true)
+        .await
+        .expect("member B applies post-locktime refund");
+    assert_eq!(applied_a[0].2.status(), FederationOperationStatus::Applied);
+    assert_eq!(applied_b[0].2.status(), FederationOperationStatus::Applied);
+    assert_eq!(
+        mint_a
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot a after")
+            .digest()
+            .expect("digest a after"),
+        mint_b
+            .federation_materialized_state_snapshot()
+            .await
+            .expect("snapshot b after")
+            .digest()
+            .expect("digest b after"),
+    );
+}
+
+fn entry_input_clone(entry: &FederationJournalEntry) -> Proof {
+    match &entry.envelope.operation {
+        FederationOperation::Swap(swap) => swap.request.inputs()[0].clone(),
+        _ => panic!("expected Swap operation"),
     }
 }

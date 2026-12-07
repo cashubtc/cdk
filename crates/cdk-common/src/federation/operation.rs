@@ -1598,6 +1598,28 @@ fn competing_terminal_state_observers(
 pub struct FederationMeltOperation {
     /// Original wallet melt request.
     pub request: MeltRequest<String>,
+    /// Deterministic Unix timestamp at which NUT-11 / NUT-14 locktimes are
+    /// evaluated during ordered apply. Omitted when locktime unlock is not
+    /// required (evaluating at `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_time: Option<u64>,
+}
+
+impl FederationMeltOperation {
+    /// Create a melt operation without a locktime evaluation timestamp.
+    #[must_use]
+    pub fn new(request: MeltRequest<String>) -> Self {
+        Self {
+            request,
+            evaluation_time: None,
+        }
+    }
+
+    /// Deterministic Unix timestamp used to evaluate NUT-11 / NUT-14 locktimes.
+    #[must_use]
+    pub fn evaluation_time(&self) -> u64 {
+        self.evaluation_time.unwrap_or(0)
+    }
 }
 
 /// Request to spend proofs and sign replacement outputs.
@@ -1606,6 +1628,28 @@ pub struct FederationMeltOperation {
 pub struct FederationSwapOperation {
     /// Original wallet swap request.
     pub request: SwapRequest,
+    /// Deterministic Unix timestamp at which NUT-11 / NUT-14 locktimes are
+    /// evaluated during ordered apply. Omitted when locktime unlock is not
+    /// required (evaluating at `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_time: Option<u64>,
+}
+
+impl FederationSwapOperation {
+    /// Create a swap operation without a locktime evaluation timestamp.
+    #[must_use]
+    pub fn new(request: SwapRequest) -> Self {
+        Self {
+            request,
+            evaluation_time: None,
+        }
+    }
+
+    /// Deterministic Unix timestamp used to evaluate NUT-11 / NUT-14 locktimes.
+    #[must_use]
+    pub fn evaluation_time(&self) -> u64 {
+        self.evaluation_time.unwrap_or(0)
+    }
 }
 
 /// Request to add a new federated aggregate keyset through consensus.
@@ -3462,12 +3506,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3490,12 +3534,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3518,12 +3562,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3569,12 +3613,12 @@ mod tests {
                 .expect("second sig_all witness")
         );
 
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: first_request,
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: second_request,
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            first_request,
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            second_request,
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -4190,25 +4234,21 @@ mod tests {
         });
         let melt_quote =
             FederationOperation::MeltQuote(test_melt_quote_operation("melt-quote", request));
-        let melt = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(11, "secret-1")],
-                Some(vec![output(
-                    1,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
-        let swap = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(10, "secret-2")],
-                vec![output(
-                    10,
-                    "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
-                )],
-            ),
-        });
+        let melt = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(11, "secret-1")],
+            Some(vec![output(
+                1,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
+        let swap = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(10, "secret-2")],
+            vec![output(
+                10,
+                "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+            )],
+        )));
         let rotation = keyset_rotation_operation(7);
 
         let operations = [
@@ -4262,31 +4302,27 @@ mod tests {
         assert_eq!(audit.liabilities, Amount::from(4));
         assert_eq!(audit.remainder, Amount::from(6));
 
-        let swap = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(8, "swap-input")],
-                vec![output(
-                    5,
-                    "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
-                )],
-            ),
-        });
+        let swap = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(8, "swap-input")],
+            vec![output(
+                5,
+                "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
+            )],
+        )));
         let audit = swap.balance_audit().expect("swap audit");
         assert_eq!(audit.operation_kind, FederationOperationKind::Swap);
         assert_eq!(audit.assets, Amount::from(8));
         assert_eq!(audit.liabilities, Amount::from(5));
         assert_eq!(audit.remainder, Amount::from(3));
 
-        let melt = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(11, "melt-input")],
-                Some(vec![output(
-                    2,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
+        let melt = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(11, "melt-input")],
+            Some(vec![output(
+                2,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
         let audit = melt.balance_audit().expect("melt audit");
         assert_eq!(audit.operation_kind, FederationOperationKind::Melt);
         assert_eq!(audit.assets, Amount::from(11));
@@ -4341,15 +4377,13 @@ mod tests {
     #[test]
     fn journal_append_rejects_negative_swap_balance_audit() {
         let mut journal = InMemoryFederationJournal::new();
-        let operation = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(3, "swap-input")],
-                vec![output(
-                    5,
-                    "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
-                )],
-            ),
-        });
+        let operation = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(3, "swap-input")],
+            vec![output(
+                5,
+                "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
+            )],
+        )));
 
         assert!(matches!(
             journal.append(envelope(operation)),
@@ -4365,16 +4399,14 @@ mod tests {
     #[test]
     fn journal_append_rejects_negative_melt_change_balance_audit() {
         let mut journal = InMemoryFederationJournal::new();
-        let operation = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(3, "melt-input")],
-                Some(vec![output(
-                    4,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
+        let operation = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(3, "melt-input")],
+            Some(vec![output(
+                4,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
 
         assert!(matches!(
             journal.append(envelope(operation)),

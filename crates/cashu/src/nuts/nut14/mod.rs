@@ -125,6 +125,14 @@ impl Proof {
     /// The verification tries to determine which path is being used based on
     /// the witness provided, then validates accordingly.
     pub fn verify_htlc(&self) -> Result<(), Error> {
+        self.verify_htlc_at(unix_time())
+    }
+
+    /// Verify HTLC spending conditions at an explicit Unix timestamp `now`.
+    ///
+    /// Identical to [`Self::verify_htlc`] except locktime comparisons evaluate
+    /// against `now` instead of reading the local system clock.
+    pub fn verify_htlc_at(&self, now: u64) -> Result<(), Error> {
         let secret: Secret = self.secret.clone().try_into()?;
         let spending_conditions: Conditions = secret
             .secret_data()
@@ -143,7 +151,6 @@ impl Proof {
         }
 
         // Get the spending requirements (includes both receiver and refund paths)
-        let now = unix_time();
         let requirements =
             super::nut10::get_pubkeys_and_required_sigs(&secret, now).map_err(|err| match err {
                 super::nut10::Error::NUT14(nut14_err) => nut14_err,
@@ -315,13 +322,19 @@ fn verify_htlc_preimage(witness: &HTLCWitness, secret: &Secret) -> Result<(), Er
 /// Per NUT-14, there are two spending pathways:
 /// 1. Receiver path (preimage + pubkeys): ALWAYS available
 /// 2. Sender/Refund path (refund keys, no preimage): available AFTER locktime
+#[cfg(test)]
 pub(crate) fn verify_sig_all_htlc(first_input: &Proof, msg_to_sign: String) -> Result<(), Error> {
+    verify_sig_all_htlc_at(first_input, msg_to_sign, crate::util::unix_time())
+}
+
+pub(crate) fn verify_sig_all_htlc_at(
+    first_input: &Proof,
+    msg_to_sign: String,
+    current_time: u64,
+) -> Result<(), Error> {
     // Get the first input, as it's the one with the signatures
     let first_secret =
         Secret::try_from(&first_input.secret).map_err(|_| Error::IncorrectSecretKind)?;
-
-    // Record current time for locktime evaluation
-    let current_time = crate::util::unix_time();
 
     // Get the spending requirements (includes both receiver and refund paths)
     let requirements = get_pubkeys_and_required_sigs(&first_secret, current_time)

@@ -1670,15 +1670,15 @@ mod tests {
     }
 
     fn test_melt_operation() -> cdk::federation::FederationOperation {
-        cdk::federation::FederationOperation::Melt(cdk::federation::FederationMeltOperation {
-            request: cdk::nuts::MeltRequest::new("melt-quote-1".to_string(), Vec::new(), None),
-        })
+        cdk::federation::FederationOperation::Melt(cdk::federation::FederationMeltOperation::new(
+            cdk::nuts::MeltRequest::new("melt-quote-1".to_string(), Vec::new(), None),
+        ))
     }
 
     fn test_swap_operation() -> cdk::federation::FederationOperation {
-        cdk::federation::FederationOperation::Swap(cdk::federation::FederationSwapOperation {
-            request: cdk::nuts::SwapRequest::new(Vec::new(), Vec::new()),
-        })
+        cdk::federation::FederationOperation::Swap(cdk::federation::FederationSwapOperation::new(
+            cdk::nuts::SwapRequest::new(Vec::new(), Vec::new()),
+        ))
     }
 
     fn test_chain_observation_operation() -> cdk::federation::FederationOperation {

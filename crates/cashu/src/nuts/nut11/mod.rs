@@ -157,6 +157,14 @@ impl Proof {
     ///
     /// The verification tries both paths - if either succeeds, the proof is valid.
     pub fn verify_p2pk(&self) -> Result<(), Error> {
+        self.verify_p2pk_at(unix_time())
+    }
+
+    /// Verify P2PK spending conditions at an explicit Unix timestamp `now`.
+    ///
+    /// Identical to [`Self::verify_p2pk`] except locktime comparisons evaluate
+    /// against `now` instead of reading the local system clock.
+    pub fn verify_p2pk_at(&self, now: u64) -> Result<(), Error> {
         let secret: Nut10Secret = self.secret.clone().try_into()?;
         let spending_conditions: Conditions = secret
             .secret_data()
@@ -175,7 +183,6 @@ impl Proof {
         }
 
         // Get spending requirements (includes both primary and refund paths)
-        let now = unix_time();
         let requirements =
             super::nut10::get_pubkeys_and_required_sigs(&secret, now).map_err(|err| match err {
                 super::nut10::Error::NUT11(nut11_err) => nut11_err,
@@ -285,13 +292,14 @@ pub(crate) fn extract_signatures_from_witness(
 /// Per NUT-11, there are two spending pathways after locktime:
 /// 1. Primary path (data + pubkeys): ALWAYS available
 /// 2. Refund path (refund keys): available AFTER locktime
-pub(crate) fn verify_sig_all_p2pk(first_input: &Proof, msg_to_sign: String) -> Result<(), Error> {
+pub(crate) fn verify_sig_all_p2pk_at(
+    first_input: &Proof,
+    msg_to_sign: String,
+    current_time: u64,
+) -> Result<(), Error> {
     // Get the first input, as it's the one with the signatures
     let first_secret =
         Nut10Secret::try_from(&first_input.secret).map_err(|_| Error::IncorrectSecretKind)?;
-
-    // Record current time for locktime evaluation
-    let current_time = crate::util::unix_time();
 
     // Get spending requirements (includes both primary and refund paths)
     let requirements = get_pubkeys_and_required_sigs(&first_secret, current_time)

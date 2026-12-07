@@ -1916,9 +1916,10 @@ mod tests {
         let swap_entry = journal
             .append(FederationOperationEnvelope::new(
                 FederationId::from_bytes([9; 32]),
-                FederationOperation::Swap(FederationSwapOperation {
-                    request: SwapRequest::new(Vec::new(), Vec::new()),
-                }),
+                FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                    Vec::new(),
+                    Vec::new(),
+                ))),
             ))
             .expect("append swap")
             .entry()
@@ -1942,9 +1943,10 @@ mod tests {
         for idx in 0..8_u8 {
             let envelope = FederationOperationEnvelope::new(
                 FederationId::from_bytes([idx + 1; 32]),
-                FederationOperation::Swap(FederationSwapOperation {
-                    request: SwapRequest::new(Vec::new(), Vec::new()),
-                }),
+                FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                    Vec::new(),
+                    Vec::new(),
+                ))),
             );
             let operation_id = envelope.operation_id().expect("operation id");
             expected_ids.push(operation_id);

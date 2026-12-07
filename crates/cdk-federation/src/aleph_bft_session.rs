@@ -1962,9 +1962,10 @@ mod tests {
 
         let envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([7; 32]),
-            FederationOperation::Swap(FederationSwapOperation {
-                request: SwapRequest::new(Vec::new(), Vec::new()),
-            }),
+            FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                Vec::new(),
+                Vec::new(),
+            ))),
         );
         let operation_id = envelope.operation_id().expect("pending operation id");
         let pending = FederationAlephBftPendingOperationRecord {
@@ -1975,9 +1976,10 @@ mod tests {
         };
         let other_envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([8; 32]),
-            FederationOperation::Swap(FederationSwapOperation {
-                request: SwapRequest::new(Vec::new(), Vec::new()),
-            }),
+            FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                Vec::new(),
+                Vec::new(),
+            ))),
         );
         let other_session = FederationAlephBftPendingOperationRecord {
             operation_id: other_envelope
