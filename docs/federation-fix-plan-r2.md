@@ -67,8 +67,8 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 | **R2-2-05** | Part 2 | High | Incomplete fix | Non-checkpoint startup recovery (`!used_checkpoint`) calls `apply_federation_journal_entries` with `record_definitive_rejections = false` | [x] | [x] | [x] | `40814a3c1` |
 | **R2-2-06** | Part 2 | High | Pre-existing | Consensus fork via node-local `self.max_inputs` / `self.max_outputs` during ordered apply | [x] | [x] | [x] | `fcb79d146` |
 | **R2-2-07** | Part 2 | High | Pre-existing | PostgreSQL `federation_signature_shares.amount` & core mint `amount` columns are 32-bit `INTEGER` (`INT4`), overflowing on amounts `>= 2^31` | [x] | [x] | [x] | `cf9b1c72b` |
-| **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [x] | [x] | [x] | committed below |
-| **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [ ] | [ ] | [ ] | — |
+| **R2-2-08** | Part 2 | High | Pre-existing | Live AlephBFT session stopped *after* cross-session catch-up (`UnitSessionMismatch` halt) & completed backup replay quarantined as `ExitedEarly` | [x] | [x] | [x] | `8d516148b` |
+| **R2-3-01** | Part 3 | Critical | Incomplete P1-02 | Live on-chain observer skips any deposit whose block differs from `utxo.block` | [x] | [x] | [x] | committed below |
 | **R2-3-02** | Part 3 | High | Incomplete P1-02 | `chain_observation.rs` pre-liability adoption clears `conflicting_observers` while keeping `Quarantined` & confirmation-index helpers omit `txout`/`allocation` check | [ ] | [ ] | [ ] | — |
 | **R2-3-03** | Part 3 | Critical | Pre-existing | Live payment observer ignores all subsequent deposits/payments on reusable On-chain & BOLT12 mint quotes once `Paid \| Issued` | [ ] | [ ] | [ ] | — |
 | **R2-3-04** | Part 3 | High | Pre-existing | Melt rollback (`Pending -> Unpaid \| Failed`) does not retire `Failed`/`Unpaid` observations (+ non-actor `Failed` suppression) | [ ] | [ ] | [ ] | — |
@@ -400,7 +400,7 @@ cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 -p cdk-frost-bark --fea
 ---
 
 ### R2-3-01 (Review #6): Live On-Chain Observer Skips Any Deposit Whose Block Differs from `utxo.block` (Incomplete P1-02)
-- **Status:** `[ ] Reproduced` `[ ] Fixed` `[ ] Verified` `[ ] Committed`
+- **Status:** `[x] Reproduced` `[x] Fixed` `[x] Verified` `[x] Committed`
 - **Locations:**
   - `crates/cdk-federation/src/payment_observation.rs:107-117, 947-969` (`confirmation_matches_known_anchor`, `observe_onchain_wallets_inner`)
 - **Root Cause:** `observe_onchain_wallets_inner` skips any deposit whose confirmed block differs from `utxo.block` (both at `:955` and for `Reorged` at `:960-969`). Because `apply_reorg` keeps the orphaned `utxo.block`, honest observers permanently skip deposits re-mined in a new block after a reorg AND skip deposits where 1 Byzantine member reported a fake block hash first — completely defeating P1-02's `quorum_backed_field_set` in live nodes.

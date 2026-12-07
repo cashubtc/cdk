@@ -42,6 +42,7 @@ struct BitcoinBackend {
     reject: AtomicBool,
     transactions: Mutex<Vec<Transaction>>,
     mempool: Mutex<BTreeSet<Txid>>,
+    blocks: Mutex<serde_json::Value>,
 }
 
 async fn bitcoin_backend() -> (
@@ -60,8 +61,26 @@ async fn bitcoin_backend() -> (
         "nonce": genesis.header.nonce, "bits": genesis.header.bits.to_consensus(),
         "difficulty": 1.0
     }]);
+    *backend.blocks.lock().expect("blocks") = blocks;
     let router = Router::new()
-        .route("/blocks", get(move || async move { axum::Json(blocks) }))
+        .route(
+            "/blocks",
+            get(|State(backend): State<Arc<BitcoinBackend>>| async move {
+                axum::Json(backend.blocks.lock().expect("blocks").clone())
+            }),
+        )
+        .route(
+            "/scripthash/{scripthash}/txs",
+            get(|| async move { axum::Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/tx/{txid}/outspends",
+            get(|| async move { axum::Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/tx/{txid}/status",
+            get(|| async move { axum::Json(serde_json::json!({"confirmed": false})) }),
+        )
         .route(
             "/fee-estimates",
             get(|State(backend): State<Arc<BitcoinBackend>>| async move {
@@ -1827,5 +1846,339 @@ async fn rbf_replacement_attributes_fee_contributions_by_intent_id_when_outputs_
     assert_eq!(
         b_out.fee_contribution_sat, 0,
         "intent_b (cap 600) must not be charged intent_a's contribution"
+    );
+}
+
+#[tokio::test]
+async fn live_onchain_observer_recovers_reorged_and_byzantine_block_anchors() {
+    let (federation, _original) = RbfFederation::new_with_policy(1, 2).await;
+    let runtime = federation.states[0]
+        .mint
+        .federation_config()
+        .expect("runtime");
+    let application = runtime
+        .public_config()
+        .frost_wallet
+        .as_ref()
+        .expect("wallet")
+        .cdk_onchain_application
+        .as_ref()
+        .expect("cdk onchain")
+        .clone();
+    let scope = cdk::federation::FederationAddressAllocationScope {
+        application_id: application.application_id,
+        application_key_epoch: application.application_key_epoch,
+    };
+
+    // Allocate two external addresses through consensus across all 3 members:
+    // quote_reorg (index 0) and quote_byzantine (index 1).
+    let quote_reorg = "r2-3-01-reorg-deposit".to_string();
+    let quote_byzantine = "r2-3-01-byzantine-deposit".to_string();
+    for quote in [&quote_reorg, &quote_byzantine] {
+        let alloc_op = runtime
+            .address_allocation_operation(
+                quote.clone(),
+                application.application_id,
+                application.application_key_epoch,
+                FederationAddressKeychain::External,
+            )
+            .expect("address allocation op");
+        federation.states[0]
+            .submit_federation_envelope(alloc_op)
+            .await
+            .expect("submit allocation")
+            .ensure_accepted()
+            .expect("accept allocation");
+    }
+    federation.replicate(0).await;
+
+    let allocations = federation.states[0]
+        .mint
+        .federation_address_allocation_state()
+        .await
+        .expect("allocations");
+    let wallet_allocs = allocations.wallet(scope).expect("wallet allocations");
+    let reorg_alloc = wallet_allocs
+        .allocations
+        .get(&quote_reorg)
+        .expect("reorg alloc")
+        .clone();
+    let byz_alloc = wallet_allocs
+        .allocations
+        .get(&quote_byzantine)
+        .expect("byz alloc")
+        .clone();
+
+    let reorg_script = runtime
+        .public_config()
+        .frost_wallet
+        .as_ref()
+        .expect("wallet")
+        .derive_cdk_onchain_script(
+            runtime.public_config(),
+            application.application_id,
+            application.application_key_epoch,
+            FederationAddressKeychain::External,
+            reorg_alloc.derivation_index,
+        )
+        .expect("reorg script");
+    let byz_script = runtime
+        .public_config()
+        .frost_wallet
+        .as_ref()
+        .expect("wallet")
+        .derive_cdk_onchain_script(
+            runtime.public_config(),
+            application.application_id,
+            application.application_key_epoch,
+            FederationAddressKeychain::External,
+            byz_alloc.derivation_index,
+        )
+        .expect("byz script");
+
+    let deposit_tx = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([77; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![
+            TxOut {
+                value: BitcoinAmount::from_sat(30_000),
+                script_pubkey: reorg_script.clone(),
+            },
+            TxOut {
+                value: BitcoinAmount::from_sat(40_000),
+                script_pubkey: byz_script.clone(),
+            },
+        ],
+    };
+    let reorg_outpoint = OutPoint::new(deposit_tx.compute_txid(), 0);
+    let byz_outpoint = OutPoint::new(deposit_tx.compute_txid(), 1);
+
+    let genesis = genesis_block(BitcoinNetwork::Regtest);
+    let mut orphan_block_a = Block {
+        header: genesis.header,
+        txdata: vec![deposit_tx.clone()],
+    };
+    orphan_block_a.header.prev_blockhash = genesis.block_hash();
+    orphan_block_a.header.time += 10;
+    orphan_block_a.header.merkle_root = orphan_block_a.compute_merkle_root().expect("merkle A");
+
+    let mut canonical_block_b = Block {
+        header: genesis.header,
+        txdata: vec![deposit_tx.clone()],
+    };
+    canonical_block_b.header.prev_blockhash = genesis.block_hash();
+    canonical_block_b.header.time += 20;
+    canonical_block_b.header.merkle_root =
+        canonical_block_b.compute_merkle_root().expect("merkle B");
+    assert_ne!(orphan_block_a.block_hash(), canonical_block_b.block_hash());
+
+    let fake_block_hash = cdk_common::bitcoin::BlockHash::from_byte_array([0xAA; 32]);
+    assert_ne!(fake_block_hash, canonical_block_b.block_hash());
+
+    // Seed canonical chain observation state on all members:
+    // (a) reorg_outpoint is Reorged (pre-liability) with utxo.block = Some((orphan_block_a, 1))
+    // (b) byz_outpoint is Confirmed (pre-liability) with single Byzantine vote in fake_block_hash
+    let mut chain = federation.states[0]
+        .mint
+        .federation_chain_observation_state()
+        .await
+        .expect("chain state");
+    let reorg_alloc_ref = FederationAllocatedAddressRef {
+        application_id: application.application_id,
+        application_key_epoch: application.application_key_epoch,
+        quote: reorg_alloc.quote.clone(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: reorg_alloc.derivation_index,
+    };
+    for (idx, observer) in [member_id(1), member_id(2)].into_iter().enumerate() {
+        chain
+            .apply_deposit(
+                &FederationDepositObservation {
+                    allocation: reorg_alloc_ref.clone(),
+                    outpoint: reorg_outpoint,
+                    txout: deposit_tx.output[0].clone(),
+                    confirmation: Some(FederationDepositConfirmation {
+                        block_hash: orphan_block_a.block_hash(),
+                        block_height: 1,
+                        confirmation_depth: 1,
+                    }),
+                    observation_epoch: 0,
+                    observer,
+                    source: FederationChainSourceDescriptor::new(
+                        FederationChainSourceScope::Independent,
+                        format!("reorg-src-{observer}"),
+                    )
+                    .expect("source"),
+                },
+                &reorg_alloc,
+                &reorg_script,
+                2,
+                1,
+                FederationOperationId::from_bytes([100 + idx as u8; 32]),
+                200 + idx as u64,
+            )
+            .expect("seed reorg deposit");
+    }
+    for (idx, observer) in [member_id(1), member_id(2)].into_iter().enumerate() {
+        chain
+            .apply_reorg(
+                &cdk::federation::FederationDepositReorgObservation {
+                    outpoint: reorg_outpoint,
+                    disconnected_block_hash: orphan_block_a.block_hash(),
+                    disconnected_block_height: 1,
+                    observation_epoch: 0,
+                    observer,
+                    source: FederationChainSourceDescriptor::new(
+                        FederationChainSourceScope::Independent,
+                        format!("reorg-src-{observer}"),
+                    )
+                    .expect("source"),
+                },
+                FederationOperationId::from_bytes([110 + idx as u8; 32]),
+                210 + idx as u64,
+            )
+            .expect("seed reorg");
+    }
+    assert_eq!(
+        chain.utxo(reorg_outpoint).expect("reorg utxo").state,
+        cdk::federation::FederationWalletUtxoState::Reorged
+    );
+
+    let byz_alloc_ref = FederationAllocatedAddressRef {
+        application_id: application.application_id,
+        application_key_epoch: application.application_key_epoch,
+        quote: byz_alloc.quote.clone(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: byz_alloc.derivation_index,
+    };
+    chain
+        .apply_deposit(
+            &FederationDepositObservation {
+                allocation: byz_alloc_ref,
+                outpoint: byz_outpoint,
+                txout: deposit_tx.output[1].clone(),
+                confirmation: Some(FederationDepositConfirmation {
+                    block_hash: fake_block_hash,
+                    block_height: 1,
+                    confirmation_depth: 1,
+                }),
+                observation_epoch: 0,
+                observer: member_id(3),
+                source: FederationChainSourceDescriptor::new(
+                    FederationChainSourceScope::Independent,
+                    "byz-src-3".to_string(),
+                )
+                .expect("source"),
+            },
+            &byz_alloc,
+            &byz_script,
+            2,
+            1,
+            FederationOperationId::from_bytes([120; 32]),
+            220,
+        )
+        .expect("seed byzantine deposit");
+    assert_eq!(
+        chain.utxo(byz_outpoint).expect("byz utxo").block,
+        Some((fake_block_hash, 1))
+    );
+
+    for state in &federation.states {
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("seed chain tx");
+        cdk_common::federation::write_federation_state(&mut tx, chain.clone())
+            .await
+            .expect("write chain");
+        tx.commit().await.expect("commit chain");
+    }
+
+    // Update mock Esplora tip to height 1 (canonical_block_b) and sync + apply block to honest wallets.
+    *federation.backend.blocks.lock().expect("blocks") = serde_json::json!([
+        {
+            "id": canonical_block_b.block_hash(), "height": 1, "version": 1,
+            "timestamp": canonical_block_b.header.time, "tx_count": 1,
+            "size": 285, "weight": 1140, "merkle_root": canonical_block_b.header.merkle_root,
+            "previousblockhash": genesis.block_hash(), "mediantime": canonical_block_b.header.time,
+            "nonce": canonical_block_b.header.nonce, "bits": canonical_block_b.header.bits.to_consensus(),
+            "difficulty": 1.0
+        },
+        {
+            "id": genesis.block_hash(), "height": 0, "version": 1,
+            "timestamp": genesis.header.time, "tx_count": 1,
+            "size": 285, "weight": 1140, "merkle_root": genesis.header.merkle_root,
+            "previousblockhash": null, "mediantime": genesis.header.time,
+            "nonce": genesis.header.nonce, "bits": genesis.header.bits.to_consensus(),
+            "difficulty": 1.0
+        }
+    ]);
+    for wallet in &federation.wallets[..2] {
+        wallet.sync_once().await.expect("sync to height 1");
+        let mut storage = wallet.engine().wallet_with_db.lock().await;
+        storage
+            .wallet
+            .apply_block(&canonical_block_b, 1)
+            .expect("apply canonical block B");
+        storage.persist().expect("persist canonical block B");
+    }
+
+    let observer = cdk_federation::FederationPaymentObserver::default();
+    let submitted_1 = observer
+        .observe_onchain_wallets(&federation.states[0])
+        .await
+        .expect("member 1 observe");
+    assert!(
+        submitted_1 >= 2,
+        "member 1 must submit observations for both reorged and byzantine-anchored deposits, got {submitted_1}"
+    );
+    federation.replicate(0).await;
+
+    let submitted_2 = observer
+        .observe_onchain_wallets(&federation.states[1])
+        .await
+        .expect("member 2 observe");
+    assert!(
+        submitted_2 >= 2,
+        "member 2 must submit observations for both reorged and byzantine-anchored deposits, got {submitted_2}"
+    );
+    federation.replicate(1).await;
+
+    let final_chain = federation.states[0]
+        .mint
+        .federation_chain_observation_state()
+        .await
+        .expect("final chain state");
+    let final_reorg = final_chain.utxo(reorg_outpoint).expect("final reorg utxo");
+    assert_eq!(
+        final_reorg.state,
+        cdk::federation::FederationWalletUtxoState::Spendable,
+        "reorged UTXO must recover to Spendable when re-mined in BlockB"
+    );
+    assert_eq!(
+        final_reorg.block,
+        Some((canonical_block_b.block_hash(), 1)),
+        "recovered UTXO must adopt BlockB"
+    );
+    assert_eq!(final_reorg.observation_epoch, 1);
+
+    let final_byz = final_chain.utxo(byz_outpoint).expect("final byz utxo");
+    assert_eq!(
+        final_byz.state,
+        cdk::federation::FederationWalletUtxoState::Spendable,
+        "honest quorum must override Byzantine first-liar block anchor"
+    );
+    assert_eq!(
+        final_byz.block,
+        Some((canonical_block_b.block_hash(), 1)),
+        "honest quorum must adopt canonical BlockB over fake_block_hash"
     );
 }

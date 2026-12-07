@@ -117,6 +117,29 @@ fn confirmation_matches_known_anchor(
 }
 
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+fn should_skip_deposit_for_canonical_utxo(
+    utxo: &cdk::federation::FederationWalletUtxo,
+    confirmation: Option<FederationDepositConfirmation>,
+) -> bool {
+    // Once liability is issued, do not submit conflicting deposit evidence
+    // against the accepted block anchor (post-liability reorgs flow through
+    // explicit reorg disconnection evidence). Pre-liability, honest observers
+    // must still report their real block so quorum can recover reorged UTXOs
+    // in a new block or override a minority/Byzantine initial block anchor.
+    if utxo.liability_issued && !confirmation_matches_known_anchor(utxo.block, confirmation) {
+        return true;
+    }
+    if utxo.state == FederationWalletUtxoState::Reorged
+        && !confirmation.is_some_and(|confirmation| {
+            confirmation.confirmation_depth >= utxo.minimum_confirmations
+        })
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
 fn reorg_disconnection_is_proven(
     still_confirmed_in_block: bool,
     membership: cdk_bitcoin_wallet::FederatedBlockMembership,
@@ -952,19 +975,9 @@ impl FederationPaymentObserver {
                     },
                     None => 0,
                 };
-                if canonical_utxo.is_some_and(|utxo| {
-                    !confirmation_matches_known_anchor(utxo.block, confirmation)
-                }) {
-                    continue;
-                }
-                if canonical_utxo.is_some_and(|utxo| {
-                    utxo.state == FederationWalletUtxoState::Reorged
-                        && !confirmation.is_some_and(|confirmation| {
-                            confirmation.confirmation_depth >= utxo.minimum_confirmations
-                                && utxo.block
-                                    == Some((confirmation.block_hash, confirmation.block_height))
-                        })
-                }) {
+                if canonical_utxo
+                    .is_some_and(|utxo| should_skip_deposit_for_canonical_utxo(utxo, confirmation))
+                {
                     continue;
                 }
                 if canonical_utxo.is_some_and(|utxo| {
@@ -2734,6 +2747,76 @@ mod tests {
         assert!(!confirmation_matches_known_anchor(
             Some(original_block),
             Some(different_block)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "federation-bdk")]
+    fn pre_liability_deposit_skip_allows_reorg_and_byzantine_recovery() {
+        let block_a = (BlockHash::from_byte_array([1; 32]), 100);
+        let block_b = (BlockHash::from_byte_array([2; 32]), 100);
+        let confirmation_b_shallow = Some(FederationDepositConfirmation {
+            block_hash: block_b.0,
+            block_height: block_b.1,
+            confirmation_depth: 1,
+        });
+        let confirmation_b_deep = Some(FederationDepositConfirmation {
+            block_hash: block_b.0,
+            block_height: block_b.1,
+            confirmation_depth: 3,
+        });
+        let base_utxo = cdk::federation::FederationWalletUtxo {
+            outpoint: cdk_common::bitcoin::OutPoint::null(),
+            txout: cdk_common::bitcoin::TxOut {
+                value: cdk_common::bitcoin::Amount::from_sat(10_000),
+                script_pubkey: cdk_common::bitcoin::ScriptBuf::new(),
+            },
+            allocation: cdk::federation::FederationAllocatedAddressRef {
+                application_id: cdk::federation::FederationFrostApplicationId::from_bytes([1; 32])
+                    .expect("app id"),
+                application_key_epoch: 1,
+                quote: "q".to_string(),
+                keychain: cdk::federation::FederationAddressKeychain::External,
+                derivation_index: 0,
+            },
+            block: Some(block_a),
+            state: FederationWalletUtxoState::Reorged,
+            required_observers: 2,
+            minimum_confirmations: 3,
+            observation_epoch: 0,
+            observations: BTreeMap::new(),
+            reorg_observations: BTreeMap::new(),
+            conflicting_observers: BTreeSet::new(),
+            liability_issued: false,
+            liability_alarm: false,
+            spent_operation_index: None,
+        };
+
+        // Reorged pre-liability: skip if below minimum_confirmations, allow in new block once deep enough.
+        assert!(should_skip_deposit_for_canonical_utxo(
+            &base_utxo,
+            confirmation_b_shallow
+        ));
+        assert!(!should_skip_deposit_for_canonical_utxo(
+            &base_utxo,
+            confirmation_b_deep
+        ));
+
+        // Confirmed/Quarantined pre-liability with Byzantine block_a: allow honest block_b.
+        let mut byzantine_utxo = base_utxo.clone();
+        byzantine_utxo.state = FederationWalletUtxoState::Confirmed;
+        assert!(!should_skip_deposit_for_canonical_utxo(
+            &byzantine_utxo,
+            confirmation_b_shallow
+        ));
+
+        // Post-liability Spendable: still reject mismatched block anchor.
+        let mut post_liability_utxo = base_utxo;
+        post_liability_utxo.state = FederationWalletUtxoState::Spendable;
+        post_liability_utxo.liability_issued = true;
+        assert!(should_skip_deposit_for_canonical_utxo(
+            &post_liability_utxo,
+            confirmation_b_deep
         ));
     }
 
