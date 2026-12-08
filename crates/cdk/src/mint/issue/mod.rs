@@ -411,18 +411,20 @@ impl Mint {
                 "mint quote created and persisted",
             );
 
-            if payment_method.is_bolt11() {
-                let res: MintQuoteBolt11Response<QuoteId> = quote.clone().into();
-                self.pubsub_manager
-                    .publish(NotificationPayload::MintQuoteBolt11Response(res));
-            } else if payment_method.is_bolt12() {
-                let res: MintQuoteBolt12Response<QuoteId> = quote.clone().try_into()?;
-                self.pubsub_manager
-                    .publish(NotificationPayload::MintQuoteBolt12Response(res));
-            } else if payment_method.is_onchain() {
-                let res: MintQuoteOnchainResponse<QuoteId> = quote.clone().try_into()?;
-                self.pubsub_manager
-                    .publish(NotificationPayload::MintQuoteOnchainResponse(res));
+            if self.pubsub_manager.active_subscribers() > 0 {
+                if payment_method.is_bolt11() {
+                    let res: MintQuoteBolt11Response<QuoteId> = quote.clone().into();
+                    self.pubsub_manager
+                        .publish(NotificationPayload::MintQuoteBolt11Response(res));
+                } else if payment_method.is_bolt12() {
+                    let res: MintQuoteBolt12Response<QuoteId> = quote.clone().try_into()?;
+                    self.pubsub_manager
+                        .publish(NotificationPayload::MintQuoteBolt12Response(res));
+                } else if payment_method.is_onchain() {
+                    let res: MintQuoteOnchainResponse<QuoteId> = quote.clone().try_into()?;
+                    self.pubsub_manager
+                        .publish(NotificationPayload::MintQuoteOnchainResponse(res));
+                }
             }
 
             quote.try_into()

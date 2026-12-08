@@ -91,9 +91,10 @@ where
             topics.remove(&(index, self.id));
         }
 
-        // decrement the number of active subscribers
+        // Decrement while holding the write lock and with SeqCst so publishers
+        // checking active_subscribers() synchronize with index removal.
         self.active_subscribers
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

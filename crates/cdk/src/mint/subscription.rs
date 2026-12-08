@@ -328,26 +328,32 @@ impl PubSubManager {
         })
     }
 
-    /// Deliver an event to its subscribers before returning
-    ///
-    /// Takes the place of [`Pubsub::publish`], which delivers from a task of
-    /// its own. An operation that has ended has then handed its events to the
-    /// subscribers, so a stop that closes the client connections after the
-    /// operations have drained does not overtake them.
-    pub fn publish<E>(&self, event: E)
+    /// Helper function to emit a ProofState status
+    pub fn proof_state<E>(&self, event: E)
     where
-        E: Into<MintEvent<QuoteId>>,
+        E: Into<ProofState>,
     {
-        let _ = self.0.publish_now(event);
+        self.publish(Into::<ProofState>::into(event));
     }
 
-    /// Helper function to emit a ProofState status
-    pub fn proof_state<E: Into<ProofState>>(&self, event: E) {
-        self.publish(event.into());
+    /// Helper function to emit a batch of ProofState statuses
+    ///
+    /// Delivers the whole batch inline and in order under a single index lock.
+    /// Does nothing when there are no active subscribers.
+    pub fn proof_states<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<ProofState>,
+    {
+        self.publish_many(events.into_iter().map(Into::<ProofState>::into));
     }
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_issue(&self, mint_quote: &MintQuote, total_issued: Amount<CurrencyUnit>) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match mint_quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 self.mint_quote_bolt11_status(mint_quote.clone(), MintQuoteState::Issued);
@@ -378,6 +384,10 @@ impl PubSubManager {
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_payment(&self, mint_quote: &MintQuote, total_paid: Amount<CurrencyUnit>) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match mint_quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 self.mint_quote_bolt11_status(mint_quote.clone(), MintQuoteState::Paid);
@@ -412,6 +422,10 @@ impl PubSubManager {
         quote: E,
         new_state: MintQuoteState,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         let mut event = quote.into();
         event.state = new_state;
 
@@ -425,6 +439,10 @@ impl PubSubManager {
         amount_paid: Amount,
         amount_issued: Amount,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         if let Ok(mut event) = quote.try_into() {
             event.amount_paid = amount_paid;
             event.amount_issued = amount_issued;
@@ -443,6 +461,10 @@ impl PubSubManager {
         change: Option<Vec<BlindSignature>>,
         new_state: MeltQuoteState,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 let mut event: MeltQuoteBolt11Response<QuoteId> = quote.clone().into();
@@ -1230,5 +1252,49 @@ mod tests {
         }
         assert_eq!(connections.active(), 0);
         assert_eq!(backend.checks.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn proof_states_delivers_single_topic_batch_in_order() {
+        use cdk_common::nut17::Kind;
+        use cdk_common::nuts::State;
+        use cdk_common::SecretKey;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let manager = PubSubManager::new((db, Arc::new(HashMap::new()), Arc::new(signatory)));
+
+        let y1 = SecretKey::generate().public_key();
+        let y2 = SecretKey::generate().public_key();
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::ProofState,
+                filters: vec![y1.to_string(), y2.to_string()],
+                id: Arc::new(SubId::from("proof-batch")),
+            })
+            .expect("subscribe");
+
+        manager.proof_states([(y1, State::Pending), (y2, State::Pending)]);
+        manager.proof_states([(y1, State::Spent), (y2, State::Spent)]);
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::ProofState(ps) = event.into_inner() else {
+                panic!("expected ProofState notification");
+            };
+            received.push((ps.y, ps.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (y1, State::Pending),
+                (y2, State::Pending),
+                (y1, State::Spent),
+                (y2, State::Spent),
+            ]
+        );
     }
 }

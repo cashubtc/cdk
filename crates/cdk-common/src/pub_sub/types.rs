@@ -98,4 +98,14 @@ pub trait Event: Clone + Send + Sync + Eq + PartialEq + DeserializeOwned + Seria
 
     /// To topics
     fn get_topics(&self) -> Vec<Self::Topic>;
+
+    /// Visit the topics this event matches as a slice, avoiding a `Vec`
+    /// allocation for single-topic events that override this method.
+    fn with_topics<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&[Self::Topic]) -> R,
+    {
+        let topics = self.get_topics();
+        f(&topics)
+    }
 }
