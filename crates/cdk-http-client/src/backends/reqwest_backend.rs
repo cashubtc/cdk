@@ -183,19 +183,43 @@ impl ReqwestRequestBuilder {
     }
 
     /// Set the request body as JSON.
-    pub fn json<T>(self, body: &T) -> Self
+    pub fn json<T>(mut self, body: &T) -> Self
     where
         T: Serialize + ?Sized,
     {
+        if self.error.is_some() {
+            return self;
+        }
+
         match serde_json::to_vec(body) {
             Ok(bytes) => {
-                self.map_inner(|inner| inner.header("Content-Type", "application/json").body(bytes))
+                let Some(inner) = self.inner.take() else {
+                    self.error = Some(HttpError::Other("request builder consumed".to_string()));
+                    return self;
+                };
+
+                let (client, request) = inner.build_split();
+                match request {
+                    Ok(mut request) => {
+                        request
+                            .headers_mut()
+                            .entry(reqwest::header::CONTENT_TYPE)
+                            .or_insert_with(|| {
+                                reqwest::header::HeaderValue::from_static("application/json")
+                            });
+                        *request.body_mut() = Some(bytes.into());
+                        self.inner = Some(reqwest::RequestBuilder::from_parts(client, request));
+                    }
+                    Err(e) => {
+                        self.error = Some(map_reqwest_error(e));
+                    }
+                }
+                self
             }
-            Err(e) => Self {
-                inner: self.inner,
-                error: Some(HttpError::Serialization(e.to_string())),
-                url: self.url,
-            },
+            Err(e) => {
+                self.error = Some(HttpError::Serialization(e.to_string()));
+                self
+            }
         }
     }
 
@@ -237,11 +261,7 @@ impl ReqwestRequestBuilder {
         {
             return Err(HttpError::ResponseTooLarge { limit });
         }
-        let initial_cap = response
-            .content_length()
-            .map(|len| (len as usize).min(limit))
-            .unwrap_or(0);
-        let mut body = Vec::with_capacity(initial_cap);
+        let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
             if chunk.len() > limit - body.len() {
                 return Err(HttpError::ResponseTooLarge { limit });
@@ -364,5 +384,67 @@ mod tests {
 
         assert!(debug.contains("http://proxy.example.com:8080"));
         assert!(!debug.contains(secret));
+    }
+
+    #[test]
+    fn json_sets_content_type_when_absent() {
+        let payload = serde_json::json!({ "key": "value" });
+        let builder = HttpClient::new()
+            .post("https://mint.example.com/api")
+            .json(&payload);
+
+        assert!(builder.error.is_none());
+        let request = builder
+            .inner
+            .expect("request builder present")
+            .build()
+            .expect("valid request");
+
+        let content_types: Vec<&str> = request
+            .headers()
+            .get_all(reqwest::header::CONTENT_TYPE)
+            .iter()
+            .map(|v| v.to_str().expect("valid header value"))
+            .collect();
+        assert_eq!(content_types, vec!["application/json"]);
+    }
+
+    #[test]
+    fn json_does_not_duplicate_existing_content_type() {
+        let payload = serde_json::json!({ "key": "value" });
+
+        let same_header = HttpClient::new()
+            .post("https://mint.example.com/api")
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .inner
+            .expect("request builder present")
+            .build()
+            .expect("valid request");
+
+        let same_content_types: Vec<&str> = same_header
+            .headers()
+            .get_all(reqwest::header::CONTENT_TYPE)
+            .iter()
+            .map(|v| v.to_str().expect("valid header value"))
+            .collect();
+        assert_eq!(same_content_types, vec!["application/json"]);
+
+        let custom_header = HttpClient::new()
+            .post("https://mint.example.com/api")
+            .header("content-type", "application/merge-patch+json")
+            .json(&payload)
+            .inner
+            .expect("request builder present")
+            .build()
+            .expect("valid request");
+
+        let custom_content_types: Vec<&str> = custom_header
+            .headers()
+            .get_all(reqwest::header::CONTENT_TYPE)
+            .iter()
+            .map(|v| v.to_str().expect("valid header value"))
+            .collect();
+        assert_eq!(custom_content_types, vec!["application/merge-patch+json"]);
     }
 }
