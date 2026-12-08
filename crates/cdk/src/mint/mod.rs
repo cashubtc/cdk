@@ -32,6 +32,7 @@ use crate::fees::calculate_fee;
 use crate::nuts::*;
 use crate::{Amount, OidcClient};
 
+mod accounting;
 pub(crate) mod auth;
 mod builder;
 mod check_spendable;
@@ -48,6 +49,7 @@ mod swap;
 mod tasks;
 mod verification;
 
+pub use accounting::KeysetAccountingConfig;
 pub use builder::{KeysetRotation, MintBuilder, MintMeltLimits, UnitConfig};
 pub use cdk_common::mint::{MeltQuote, MintKeySetInfo, MintQuote};
 pub use cdk_common::mint_quote::{MintQuoteRequest, MintQuoteResponse};
@@ -109,6 +111,8 @@ pub struct Mint {
     max_inputs: usize,
     /// Maximum number of outputs allowed per transaction
     max_outputs: usize,
+    /// Background accounting aggregation configuration.
+    keyset_accounting: KeysetAccountingConfig,
 }
 
 impl std::fmt::Debug for Mint {
@@ -154,6 +158,8 @@ struct TaskState {
     keyset_refresh_handle: Option<JoinHandle<()>>,
     /// Handle to the keyset drain task
     keyset_drain_handle: Option<JoinHandle<()>>,
+    /// Handle to the keyset accounting aggregation task
+    accounting_handle: Option<JoinHandle<()>>,
     /// Keyset subscription retained from construction, drained once by the first
     /// `start()`. `None` after it has been taken; a restart re-subscribes.
     keyset_updates: Option<watch::Receiver<SignatoryKeysets>>,
@@ -460,7 +466,18 @@ impl Mint {
             connections,
             max_inputs,
             max_outputs,
+            keyset_accounting: KeysetAccountingConfig::default(),
         })
+    }
+
+    /// Configure keyset accounting aggregation before starting the mint.
+    ///
+    /// Returns an error for a zero interval, zero batch size, or a batch size
+    /// that does not fit in i64.
+    pub fn with_keyset_accounting(mut self, config: KeysetAccountingConfig) -> Result<Self, Error> {
+        config.validate()?;
+        self.keyset_accounting = config;
+        Ok(self)
     }
 
     /// Start the mint's background services and operations
@@ -478,6 +495,7 @@ impl Mint {
     /// Currently manages:
     /// - Payment processor initialization and startup
     /// - Invoice payment monitoring across all configured payment processors
+    /// - Durable keyset accounting aggregation
     pub async fn start(self: &Arc<Self>) -> Result<(), Error> {
         // Hold the task state for the whole startup, so a concurrent `start()`
         // or `stop()` waits for this one to finish.
@@ -630,9 +648,15 @@ impl Mint {
             None
         };
 
-        // Spawn the supervisor task. Nothing may be awaited between here and
-        // recording the handles below: a caller that drops this future would
-        // detach a supervisor that no `stop()` can reach.
+        // Spawn the accounting and supervisor tasks. Nothing may be awaited
+        // between here and recording the handles below: a caller that drops
+        // this future would detach tasks that no `stop()` can reach.
+        let accounting_handle = tokio::spawn(accounting::run(
+            Arc::clone(&self.localstore),
+            self.keyset_accounting,
+            shutdown.clone(),
+        ));
+
         let supervisor_handle = tokio::spawn(async move {
             Self::wait_for_paid_invoices(
                 mint_clone,
@@ -649,6 +673,7 @@ impl Mint {
         task_state.supervisor_handle = Some(supervisor_handle);
         task_state.keyset_refresh_handle = keyset_refresh_handle;
         task_state.keyset_drain_handle = keyset_drain_handle;
+        task_state.accounting_handle = Some(accounting_handle);
 
         // Reopen admission in the same step that marks the mint as running.
         // Nothing may be awaited in between: a caller that drops this future
@@ -721,11 +746,12 @@ impl Mint {
     ///
     /// The whole call is bounded, but it can outlast `timeout`: the aborted
     /// operations, the client connections, the background services, the
-    /// keyset task and each payment processor get up to five seconds each to
-    /// end. A payment processor that takes longer fails the stop, but is not
-    /// cut off: its stop keeps running in the background, so its own shutdown
-    /// still runs to the end. When the call returns `Ok`, none of the mint's
-    /// tasks is using the database, so the caller may close it.
+    /// keyset tasks, the accounting task and each payment processor get up to
+    /// five seconds each to end. A payment processor that takes longer fails
+    /// the stop, but is not cut off: its stop keeps running in the background,
+    /// so its own shutdown still runs to the end. When the call returns `Ok`,
+    /// none of the mint's tasks is using the database, so the caller may close
+    /// it.
     ///
     /// A `start()` issued while this runs waits for it to finish.
     ///
@@ -832,6 +858,7 @@ impl Mint {
         } else if task_state.supervisor_handle.is_none()
             && task_state.keyset_refresh_handle.is_none()
             && task_state.keyset_drain_handle.is_none()
+            && task_state.accounting_handle.is_none()
         {
             tracing::debug!("Stop called but no background services were running");
         }
@@ -907,6 +934,27 @@ impl Mint {
             }
         }
 
+        // Wait for the keyset accounting task to complete
+        if let Some(mut handle) = task_state.accounting_handle.take() {
+            match tokio::time::timeout(STOP_GRACE, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) if join_error.is_cancelled() => {}
+                Ok(Err(join_error)) => {
+                    tracing::error!("Keyset accounting task panicked: {:?}", join_error);
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Keyset accounting task did not stop within {:?}; aborting it",
+                        STOP_GRACE
+                    );
+                    handle.abort();
+                    task_state.accounting_handle = Some(handle);
+                    result = Err(Error::Internal);
+                }
+            }
+        }
+
         // Stopping the supervisor may abort an in-flight payment handler whose
         // dropped melt lease spawns a tracked unlock task. Wait for any such
         // cleanup before letting the caller close the database.
@@ -921,7 +969,6 @@ impl Mint {
             );
             result = Err(Error::Internal);
         }
-
         // Stop all payment processors
         if let Err(err) = Self::stop_payment_processors(
             &mut task_state,
@@ -3496,6 +3543,12 @@ mod tests {
             {
                 old.abort();
             }
+            if let Some(old) = state
+                .accounting_handle
+                .replace(tokio::spawn(std::future::pending()))
+            {
+                old.abort();
+            }
         }
 
         tokio::time::pause();
@@ -3504,6 +3557,7 @@ mod tests {
             let state = mint.task_state.lock().await;
             assert!(state.supervisor_handle.is_some());
             assert!(state.keyset_drain_handle.is_some());
+            assert!(state.accounting_handle.is_some());
         }
         assert!(mint.start().await.is_err());
 
@@ -3512,6 +3566,7 @@ mod tests {
             let state = mint.task_state.lock().await;
             assert!(state.supervisor_handle.is_none());
             assert!(state.keyset_drain_handle.is_none());
+            assert!(state.accounting_handle.is_none());
         }
         tokio::time::resume();
         mint.start().await.unwrap();
