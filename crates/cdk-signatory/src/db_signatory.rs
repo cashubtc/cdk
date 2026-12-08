@@ -356,6 +356,121 @@ impl DbSignatory {
     }
 
     /// Snapshot the current keysets from memory (lock-free).
+    /// Rotate the keyset of `args.unit` unless `keep` accepts its active keyset
+    ///
+    /// `keep` receives the unit's active keyset, or `None` when it has none,
+    /// as committed in the database. It runs under the database lock that
+    /// serializes keyset changes across processes, so mints sharing a
+    /// database that each decide to rotate at the same time rotate once: the
+    /// later ones see the earlier rotation and can keep it.
+    ///
+    /// Returns the new keyset, or `None` when `keep` accepted the current one.
+    pub async fn rotate_keyset_unless<F>(
+        &self,
+        args: RotateKeyArguments,
+        keep: F,
+    ) -> Result<Option<SignatoryKeySet>, Error>
+    where
+        F: FnOnce(Option<&SignatoryKeySet>) -> bool + Send,
+    {
+        // Serialize local rotations. The standalone signatory gRPC server
+        // invokes this directly (no embedded single-runner), so without this two
+        // concurrent local rotations could open nested transactions on a
+        // single-connection backend. Held for the whole method. Cross-process
+        // rotations are serialized by the global keyset lock in the database.
+        let _rotation = self.rotation_lock.lock().await;
+
+        // Persist the rotation. This is the only path that writes to the
+        // database. Opening the transaction takes the global keyset advisory
+        // lock, held to commit, so all keyset transactions serialize across
+        // processes: index allocation is authoritative and two rotations cannot
+        // interleave.
+        let mut tx = self.localstore.begin_transaction().await?;
+        let path_index = tx.next_derivation_index(&args.unit).await?;
+
+        // Reload in-memory keysets from committed state through this
+        // transaction, under the global lock just taken. Both the default
+        // amounts below and the collision check further down then see peers'
+        // committed rotations rather than a possibly-stale in-memory snapshot.
+        self.reload_from_tx(&mut *tx).await?;
+
+        // Decide against the committed keysets, under the lock a peer's
+        // rotation would also hold, so concurrent callers agree on one outcome.
+        let current = self
+            .keysets_snapshot()
+            .keysets
+            .into_iter()
+            .find(|keyset| keyset.active && keyset.unit == args.unit);
+        if keep(current.as_ref()) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        // Default amounts come from the in-memory active keyset and are only
+        // used when the caller does not specify any. The authoritative
+        // derivation index is allocated from the database above, not memory, so
+        // concurrent rotations across instances cannot pick the same index.
+        let default_amounts = {
+            let keysets = self.keysets.load();
+            keysets
+                .active_by_unit
+                .get(&args.unit)
+                .and_then(|id| keysets.by_id.get(id))
+                .map(|(info, _)| info.amounts.clone())
+                .unwrap_or_default()
+        };
+
+        let derivation_path = match self.custom_paths.get(&args.unit) {
+            Some(path) => path.clone(),
+            None => derivation_path_from_unit(args.unit.clone(), path_index)
+                .ok_or(Error::UnsupportedUnit)?,
+        };
+
+        let amounts = if args.amounts.is_empty() {
+            if default_amounts.is_empty() {
+                return Err(Error::Custom("Amounts cannot be empty".to_string()));
+            }
+            default_amounts
+        } else {
+            args.amounts
+        };
+
+        let (keyset, info) = create_new_keyset(
+            &self.secp_ctx,
+            self.xpriv,
+            derivation_path,
+            Some(path_index),
+            args.unit.clone(),
+            &amounts,
+            args.input_fee_ppk,
+            args.final_expiry,
+            args.keyset_id_type,
+        );
+
+        let keysets = self.keysets_snapshot();
+        check_unit_string_collision(keysets.keysets, &info)?;
+
+        let id = info.id;
+
+        tx.add_keyset_info(info.clone()).await?;
+        tx.set_active_keyset(args.unit.clone(), id).await?;
+        tx.commit().await?;
+
+        let mut info = info;
+        info.active = true;
+        let signatory_keyset: SignatoryKeySet = (&(info, keyset)).into();
+
+        // Refresh from the full database state rather than patching memory by
+        // hand. This picks up any concurrent peer rotation too, and records the
+        // keyset epoch we loaded, so the periodic refresh does not reload
+        // again on its next tick. (Recording the epoch from a bare post-commit
+        // read would be unsafe: it could already include a peer change this
+        // instance has not loaded.)
+        self.load_keys_from_db().await?;
+
+        Ok(Some(signatory_keyset))
+    }
+
     fn keysets_snapshot(&self) -> SignatoryKeysets {
         SignatoryKeysets {
             pubkey: self.xpub,
@@ -420,90 +535,9 @@ impl Signatory for DbSignatory {
     /// Generate new keyset
     #[tracing::instrument(skip(self))]
     async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
-        // Serialize local rotations. The standalone signatory gRPC server
-        // invokes this directly (no embedded single-runner), so without this two
-        // concurrent local rotations could open nested transactions on a
-        // single-connection backend. Held for the whole method. Cross-process
-        // rotations are serialized by the global keyset lock in the database.
-        let _rotation = self.rotation_lock.lock().await;
-
-        // Persist the rotation. This is the only path that writes to the
-        // database. Opening the transaction takes the global keyset advisory
-        // lock, held to commit, so all keyset transactions serialize across
-        // processes: index allocation is authoritative and two rotations cannot
-        // interleave.
-        let mut tx = self.localstore.begin_transaction().await?;
-        let path_index = tx.next_derivation_index(&args.unit).await?;
-
-        // Reload in-memory keysets from committed state through this
-        // transaction, under the global lock just taken. Both the default
-        // amounts below and the collision check further down then see peers'
-        // committed rotations rather than a possibly-stale in-memory snapshot.
-        self.reload_from_tx(&mut *tx).await?;
-
-        // Default amounts come from the in-memory active keyset and are only
-        // used when the caller does not specify any. The authoritative
-        // derivation index is allocated from the database above, not memory, so
-        // concurrent rotations across instances cannot pick the same index.
-        let default_amounts = {
-            let keysets = self.keysets.load();
-            keysets
-                .active_by_unit
-                .get(&args.unit)
-                .and_then(|id| keysets.by_id.get(id))
-                .map(|(info, _)| info.amounts.clone())
-                .unwrap_or_default()
-        };
-
-        let derivation_path = match self.custom_paths.get(&args.unit) {
-            Some(path) => path.clone(),
-            None => derivation_path_from_unit(args.unit.clone(), path_index)
-                .ok_or(Error::UnsupportedUnit)?,
-        };
-
-        let amounts = if args.amounts.is_empty() {
-            if default_amounts.is_empty() {
-                return Err(Error::Custom("Amounts cannot be empty".to_string()));
-            }
-            default_amounts
-        } else {
-            args.amounts
-        };
-
-        let (keyset, info) = create_new_keyset(
-            &self.secp_ctx,
-            self.xpriv,
-            derivation_path,
-            Some(path_index),
-            args.unit.clone(),
-            &amounts,
-            args.input_fee_ppk,
-            args.final_expiry,
-            args.keyset_id_type,
-        );
-
-        let keysets = self.keysets_snapshot();
-        check_unit_string_collision(keysets.keysets, &info)?;
-
-        let id = info.id;
-
-        tx.add_keyset_info(info.clone()).await?;
-        tx.set_active_keyset(args.unit.clone(), id).await?;
-        tx.commit().await?;
-
-        let mut info = info;
-        info.active = true;
-        let signatory_keyset: SignatoryKeySet = (&(info, keyset)).into();
-
-        // Refresh from the full database state rather than patching memory by
-        // hand. This picks up any concurrent peer rotation too, and records the
-        // keyset epoch we loaded, so the periodic refresh does not reload
-        // again on its next tick. (Recording the epoch from a bare post-commit
-        // read would be unsafe: it could already include a peer change this
-        // instance has not loaded.)
-        self.load_keys_from_db().await?;
-
-        Ok(signatory_keyset)
+        self.rotate_keyset_unless(args, |_| false)
+            .await?
+            .ok_or_else(|| Error::Custom("keyset rotation was skipped".to_string()))
     }
 
     /// Reconstruction re-signs every entry, so it runs on the work pool. Like
