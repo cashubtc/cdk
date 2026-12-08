@@ -219,6 +219,24 @@ impl Wallet {
             .load(&self.localstore, &self.client)
             .await?;
 
+        match token.proofs(&self.unit_keysets(&metadata)?) {
+            // The token may use a keyset the mint rotated in after this
+            // wallet cached its keysets. Fetch them once before giving up.
+            Err(cdk_common::nut00::Error::NUT02(
+                cdk_common::nut02::Error::UnknownShortKeysetId,
+            )) => {
+                let metadata = self
+                    .metadata_cache
+                    .load_from_mint(&self.localstore, &self.client)
+                    .await?;
+                Ok(token.proofs(&self.unit_keysets(&metadata)?)?)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// Keysets of this wallet's unit in `metadata`
+    fn unit_keysets(&self, metadata: &MintMetadata) -> Result<Vec<KeySetInfo>, Error> {
         let keysets: Vec<KeySetInfo> = metadata
             .keysets
             .values()
@@ -229,8 +247,7 @@ impl Wallet {
         if keysets.is_empty() {
             return Err(Error::UnknownKeySet);
         }
-
-        Ok(token.proofs(&keysets)?)
+        Ok(keysets)
     }
 
     /// Get keyset fees and amounts for all keysets
