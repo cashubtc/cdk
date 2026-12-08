@@ -17,7 +17,7 @@ use cdk_common::{
     Amount, BlindSignature, CurrencyUnit, MeltQuoteBolt11Response, MeltQuoteBolt12Response,
     MeltQuoteOnchainResponse, MeltQuoteResponse, MeltQuoteState, MintQuoteBolt11Response,
     MintQuoteBolt12Response, MintQuoteCustomResponse, MintQuoteOnchainResponse, MintQuoteState,
-    NotificationPayload, ProofState, PublicKey, QuoteId,
+    NotificationPayload, ProofState, PublicKey, QuoteId, State,
 };
 use cdk_signatory::signatory::Signatory;
 
@@ -216,8 +216,12 @@ impl MintPubSubSpec {
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .enumerate()
-                    .filter_map(|(idx, state)| state.map(|state| (public_keys[idx], state).into()))
-                    .map(|state: ProofState| state.into()),
+                    // Use the same default for missing states as `check_state`.
+                    .map(|(idx, state)| {
+                        let state: ProofState =
+                            (public_keys[idx], state.unwrap_or(State::Unspent)).into();
+                        state.into()
+                    }),
             );
         }
 
@@ -256,7 +260,10 @@ impl Spec for MintPubSubSpec {
             .inspect_err(|err| tracing::error!("Error reading events from db {err:?}"))
             .unwrap_or_default()
         {
-            let _ = reply_to.send(event);
+            match &*event {
+                NotificationPayload::ProofState(_) => reply_to.send_snapshot(event),
+                _ => reply_to.send(event),
+            }
         }
     }
 
@@ -794,6 +801,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_events_from_db_reports_unseen_proof_as_unspent() {
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let spec =
+            MintPubSubSpec::new_instance((db, Arc::new(HashMap::new()), Arc::new(signatory)));
+        let first = cdk_common::nuts::SecretKey::generate().public_key();
+        let second = cdk_common::nuts::SecretKey::generate().public_key();
+        let events = spec
+            .get_events_from_db(&[
+                NotificationId::ProofState(first),
+                NotificationId::ProofState(second),
+            ])
+            .await
+            .expect("backfill");
+        let states = events
+            .into_iter()
+            .map(|event| match event.into_inner() {
+                NotificationPayload::ProofState(state) => (state.y, state.state),
+                payload => panic!("unexpected payload: {payload:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            vec![(first, State::Unspent), (second, State::Unspent)]
+        );
+    }
+
+    #[tokio::test]
     async fn get_events_from_db_backfills_custom_mint_quotes() {
         let db: DynMintDatabase =
             Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
@@ -1295,6 +1332,53 @@ mod tests {
                 (y1, State::Spent),
                 (y2, State::Spent),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_proof_state_suppresses_unseen_backfill_snapshot() {
+        use cdk_common::nut17::Kind;
+        use cdk_common::SecretKey;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let spent = SecretKey::generate().public_key();
+        let untouched = SecretKey::generate().public_key();
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::ProofState,
+                filters: vec![spent.to_string(), untouched.to_string()],
+                id: Arc::new(SubId::from("proof-backfill")),
+            })
+            .expect("subscribe");
+
+        // Delivered inline before the spawned backfill task runs; backfill must
+        // skip `spent` instead of following SPENT with UNSPENT, while still
+        // reporting `untouched` as UNSPENT.
+        manager.proof_state((spent, State::Spent));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::ProofState(ps) = event.into_inner() else {
+                panic!("expected ProofState notification");
+            };
+            received.push((ps.y, ps.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![(spent, State::Spent), (untouched, State::Unspent)]
         );
     }
 }
