@@ -95,6 +95,26 @@ pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, St
     ))
 }
 
+/// Reads the `y` primary key of a proof row.
+fn sql_column_to_y(column: Column) -> Result<PublicKey, Error> {
+    Ok(column_as_string!(
+        column,
+        PublicKey::from_hex,
+        PublicKey::from_slice
+    ))
+}
+
+/// Reads a row that holds only the `y` primary key of a proof.
+fn sql_row_to_y(row: Vec<Column>) -> Result<PublicKey, Error> {
+    unpack_into!(
+        let (
+            y
+        ) = row
+    );
+
+    sql_column_to_y(y)
+}
+
 pub(super) fn sql_row_to_hashmap_amount(row: Vec<Column>) -> Result<(Id, Amount), Error> {
     unpack_into!(
         let (
@@ -133,10 +153,13 @@ where
     ) -> Result<Acquired<ProofsWithState>, Self::Err> {
         let current_time = unix_time();
 
-        let mut ordered_proofs = proofs
+        let ys = proofs.ys()?;
+
+        let mut ordered_proofs = ys
             .iter()
-            .map(|proof| Ok((proof.y()?.to_bytes().to_vec(), proof)))
-            .collect::<Result<Vec<_>, Error>>()?;
+            .zip(proofs.iter())
+            .map(|(y, proof)| (y.to_bytes().to_vec(), proof))
+            .collect::<Vec<_>>();
         ordered_proofs.sort_unstable_by(|(left_y, _), (right_y, _)| left_y.cmp(right_y));
 
         // Check any previous proof, this query should return None in order to proceed storing
@@ -183,7 +206,7 @@ where
             .await?;
         }
 
-        Ok(ProofsWithState::new(proofs, State::Unspent).into())
+        Ok(ProofsWithState::new(proofs, ys, State::Unspent)?.into())
     }
 
     /// Updates all proofs to the given state in the database.
@@ -203,7 +226,7 @@ where
         proofs: &mut Acquired<ProofsWithState>,
         new_state: State,
     ) -> Result<(), Self::Err> {
-        let ys = proofs.ys()?;
+        let ys = proofs.ys();
 
         let affected = query(
             r#"UPDATE proof SET state = :new_state WHERE y IN (:ys) AND state = :old_state"#,
@@ -320,11 +343,7 @@ where
         Ok(query(
             r#"
             SELECT
-                amount,
-                keyset_id,
-                secret,
-                c,
-                witness
+                y
             FROM
                 proof
             WHERE
@@ -337,9 +356,8 @@ where
         .fetch_all(&self.inner)
         .await?
         .into_iter()
-        .map(sql_row_to_proof)
-        .collect::<Result<Vec<Proof>, _>>()?
-        .ys()?)
+        .map(sql_row_to_y)
+        .collect::<Result<Vec<_>, _>>()?)
     }
 
     async fn get_proof_ys_by_operation_id(
@@ -360,13 +378,7 @@ where
         .fetch_all(&self.inner)
         .await?
         .into_iter()
-        .map(|row| -> Result<PublicKey, Error> {
-            Ok(column_as_string!(
-                &row[0],
-                PublicKey::from_hex,
-                PublicKey::from_slice
-            ))
-        })
+        .map(sql_row_to_y)
         .collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -382,7 +394,8 @@ where
                  secret,
                  c,
                  witness,
-                 state
+                 state,
+                 y
              FROM
                  proof
              WHERE
@@ -399,15 +412,20 @@ where
             return Err(database::Error::ProofNotFound);
         }
 
-        let results: Vec<(Proof, State)> = rows
+        let results: Vec<(PublicKey, Proof, State)> = rows
             .into_iter()
-            .map(sql_row_to_proof_with_state)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|mut row| {
+                let y = sql_column_to_y(row.pop().ok_or(Error::InvalidDbResponse)?)?;
+                let (proof, state) = sql_row_to_proof_with_state(row)?;
+                Ok((y, proof, state))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
 
         let mut proofs = Vec::with_capacity(results.len());
+        let mut proof_ys = Vec::with_capacity(results.len());
         let mut first_state: Option<State> = None;
 
-        for (proof, state) in results {
+        for (y, proof, state) in results {
             if let Some(first) = first_state {
                 if first != state {
                     return Err(database::Error::Internal(
@@ -419,10 +437,11 @@ where
             }
 
             proofs.push(proof);
+            proof_ys.push(y);
         }
 
         let state = first_state.unwrap_or(State::Unspent);
-        Ok(ProofsWithState::new(proofs, state).into())
+        Ok(ProofsWithState::new(proofs, proof_ys, state)?.into())
     }
 }
 
@@ -456,11 +475,7 @@ where
         .into_iter()
         .map(|mut row| {
             Ok((
-                column_as_string!(
-                    row.pop().ok_or(Error::InvalidDbResponse)?,
-                    PublicKey::from_hex,
-                    PublicKey::from_slice
-                ),
+                sql_column_to_y(row.pop().ok_or(Error::InvalidDbResponse)?)?,
                 sql_row_to_proof(row)?,
             ))
         })
@@ -477,11 +492,7 @@ where
         Ok(query(
             r#"
             SELECT
-                amount,
-                keyset_id,
-                secret,
-                c,
-                witness
+                y
             FROM
                 proof
             WHERE
@@ -492,9 +503,8 @@ where
         .fetch_all(&conn)
         .await?
         .into_iter()
-        .map(sql_row_to_proof)
-        .collect::<Result<Vec<Proof>, _>>()?
-        .ys()?)
+        .map(sql_row_to_y)
+        .collect::<Result<Vec<_>, _>>()?)
     }
 
     async fn get_proofs_states(&self, ys: &[PublicKey]) -> Result<Vec<Option<State>>, Self::Err> {
@@ -575,13 +585,7 @@ where
         .fetch_all(&conn)
         .await?
         .into_iter()
-        .map(|row| -> Result<PublicKey, Error> {
-            Ok(column_as_string!(
-                &row[0],
-                PublicKey::from_hex,
-                PublicKey::from_slice
-            ))
-        })
+        .map(sql_row_to_y)
         .collect::<Result<Vec<_>, _>>()
     }
 }

@@ -115,11 +115,12 @@ fn derive_deterministic_nonce(
     blinded_signature: PublicKey, // C'
     blinded_message: &PublicKey,  // B'
     mint_secret_key: &SecretKey,  // a
+    mint_public_key: &PublicKey,  // A
 ) -> Result<SecretKey, Error> {
     for counter in u8::MIN..=u8::MAX {
         let mut message = Vec::with_capacity(16 + (3 * 65) + 1);
         message.extend_from_slice(b"Cashu_DLEQ_R_v1");
-        message.extend_from_slice(&mint_secret_key.public_key().to_uncompressed_bytes());
+        message.extend_from_slice(&mint_public_key.to_uncompressed_bytes());
         message.extend_from_slice(&blinded_message.to_uncompressed_bytes());
         message.extend_from_slice(&blinded_signature.to_uncompressed_bytes());
         message.push(counter);
@@ -143,8 +144,15 @@ fn calculate_dleq(
     blinded_message: &PublicKey,  // B'
     mint_secret_key: &SecretKey,  // a
 ) -> Result<BlindSignatureDleq, Error> {
-    let r: SecretKey =
-        derive_deterministic_nonce(blinded_signature, blinded_message, mint_secret_key)?;
+    // A = a*G, computed once for both the nonce and the challenge
+    let mint_public_key = mint_secret_key.public_key();
+
+    let r: SecretKey = derive_deterministic_nonce(
+        blinded_signature,
+        blinded_message,
+        mint_secret_key,
+        &mint_public_key,
+    )?;
 
     // R1 = r*G
     let r1 = r.public_key();
@@ -154,7 +162,7 @@ fn calculate_dleq(
     let r2: PublicKey = blinded_message.mul_tweak(&SECP256K1, &r_scal)?.into();
 
     // e = hash(R1,R2,A,C')
-    let e: [u8; 32] = hash_e([r1, r2, mint_secret_key.public_key(), blinded_signature]);
+    let e: [u8; 32] = hash_e([r1, r2, mint_public_key, blinded_signature]);
     let e_sk: SecretKey = SecretKey::from_slice(&e)?;
 
     // s1 = e*a
