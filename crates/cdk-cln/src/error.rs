@@ -14,6 +14,14 @@ pub enum Error {
     /// Unknown invoice
     #[error("Unknown invoice")]
     UnknownInvoice,
+    /// Fetched BOLT12 invoice does not match the requested amount
+    #[error("BOLT12 invoice amount mismatch: requested {requested_msat} msat, invoice {invoice_msat} msat")]
+    Bolt12InvoiceAmountMismatch {
+        /// Amount sent in the invoice request
+        requested_msat: u64,
+        /// Amount the returned invoice asks for
+        invoice_msat: u64,
+    },
     /// Invalid payment hash
     #[error("Invalid hash")]
     InvalidHash,
