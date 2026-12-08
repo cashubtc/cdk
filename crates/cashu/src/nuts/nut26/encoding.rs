@@ -276,9 +276,10 @@ impl PaymentRequest {
                     if single_use.is_some() {
                         return Err(Error::InvalidStructure);
                     }
-                    if !value.is_empty() {
-                        single_use = Some(value[0] != 0);
+                    if value.len() != 1 {
+                        return Err(Error::InvalidLength);
                     }
+                    single_use = Some(value[0] != 0);
                 }
                 0x05 => {
                     // mint: string (repeatable)
@@ -419,6 +420,7 @@ impl PaymentRequest {
         let mut pubkey: Option<Vec<u8>> = None;
         let mut tags: Vec<(String, Vec<String>)> = Vec::new();
         let mut http_target: Option<String> = None;
+        let mut target_seen = false;
 
         while let Some((tag, value)) = reader.read_tlv()? {
             match tag {
@@ -434,6 +436,10 @@ impl PaymentRequest {
                 }
                 0x02 => {
                     // target: bytes (interpretation depends on kind)
+                    if target_seen {
+                        return Err(Error::InvalidStructure);
+                    }
+                    target_seen = true;
                     match kind {
                         Some(0x00) => {
                             // nostr: 32-byte x-only pubkey
@@ -1039,6 +1045,50 @@ mod tests {
             PaymentRequest::decode_transport(&bytes),
             Err(Error::InvalidStructure)
         ));
+    }
+
+    #[test]
+    fn test_transport_rejects_repeated_target() {
+        // kind=http_post, target "a", target "b"
+        let bytes = [
+            0x01, 0x00, 0x01, 0x01, 0x02, 0x00, 0x01, b'a', 0x02, 0x00, 0x01, b'b',
+        ];
+        assert!(matches!(
+            PaymentRequest::decode_transport(&bytes),
+            Err(Error::InvalidStructure)
+        ));
+
+        // A single target still decodes
+        let decoded = PaymentRequest::decode_transport(&bytes[..8]).unwrap();
+        assert_eq!(decoded.target, "a");
+
+        // target, kind=http_post, target: the first target counts as an occurrence
+        let bytes = [
+            0x02, 0x00, 0x01, b'a', 0x01, 0x00, 0x01, 0x01, 0x02, 0x00, 0x01, b'b',
+        ];
+        assert!(matches!(
+            PaymentRequest::decode_transport(&bytes),
+            Err(Error::InvalidStructure)
+        ));
+    }
+
+    #[test]
+    fn test_single_use_rejects_empty_value_and_repeat() {
+        assert!(matches!(
+            PaymentRequest::from_bech32_bytes(&[0x04, 0x00, 0x00]),
+            Err(Error::InvalidLength)
+        ));
+        assert!(matches!(
+            PaymentRequest::from_bech32_bytes(&[0x04, 0x00, 0x00, 0x04, 0x00, 0x01, 0x01]),
+            Err(Error::InvalidLength)
+        ));
+        assert!(matches!(
+            PaymentRequest::from_bech32_bytes(&[0x04, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x01]),
+            Err(Error::InvalidStructure)
+        ));
+
+        let decoded = PaymentRequest::from_bech32_bytes(&[0x04, 0x00, 0x01, 0x01]).unwrap();
+        assert_eq!(decoded.single_use, Some(true));
     }
 
     #[test]
