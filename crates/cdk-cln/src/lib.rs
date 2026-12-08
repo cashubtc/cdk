@@ -514,6 +514,12 @@ impl MintPayment for Cln {
 
                 let decode_response = self.decode_string(cln_response.invoice.clone()).await?;
 
+                verify_bolt12_invoice_amount(
+                    amount_msat,
+                    decode_response.invoice_amount_msat.map(|a| a.msat()),
+                    cln_response.changes.amount_msat.map(|a| a.msat()),
+                )?;
+
                 let payment_hash = Self::parse_payment_hash(
                     decode_response
                         .invoice_payment_hash
@@ -1232,6 +1238,30 @@ impl Cln {
             }
         }
     }
+}
+
+fn verify_bolt12_invoice_amount(
+    requested_msat: u64,
+    invoice_msat: Option<u64>,
+    changed_msat: Option<u64>,
+) -> Result<(), Error> {
+    let invoice_msat = invoice_msat.ok_or(Error::UnknownInvoiceAmount)?;
+
+    for invoice_msat in [Some(invoice_msat), changed_msat].into_iter().flatten() {
+        if invoice_msat != requested_msat {
+            tracing::error!(
+                "Rejecting BOLT12 invoice for {} msat, requested {} msat",
+                invoice_msat,
+                requested_msat
+            );
+            return Err(Error::Bolt12InvoiceAmountMismatch {
+                requested_msat,
+                invoice_msat,
+            });
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
