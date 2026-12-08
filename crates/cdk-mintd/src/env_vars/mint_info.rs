@@ -14,6 +14,7 @@ pub const ENV_MINT_MOTD: &str = "CDK_MINTD_MINT_MOTD";
 pub const ENV_MINT_CONTACT_NOSTR: &str = "CDK_MINTD_MINT_CONTACT_NOSTR";
 pub const ENV_MINT_CONTACT_EMAIL: &str = "CDK_MINTD_MINT_CONTACT_EMAIL";
 pub const ENV_MINT_TOS_URL: &str = "CDK_MINTD_MINT_TOS_URL";
+pub const ENV_MINT_DEMO: &str = "CDK_MINTD_MINT_DEMO";
 
 impl MintInfo {
     pub fn from_env(mut self) -> Self {
@@ -56,6 +57,12 @@ impl MintInfo {
 
         if let Ok(tos_url) = env::var(ENV_MINT_TOS_URL) {
             self.tos_url = Some(tos_url);
+        }
+
+        if let Ok(demo_str) = env::var(ENV_MINT_DEMO) {
+            if let Ok(demo) = demo_str.parse() {
+                self.demo = demo;
+            }
         }
 
         self
