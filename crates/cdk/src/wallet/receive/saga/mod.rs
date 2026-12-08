@@ -57,7 +57,6 @@ use crate::wallet::blind_signature::{
 use crate::wallet::saga::{
     add_compensation, clear_compensations, execute_compensations, new_compensations, Compensations,
 };
-use crate::wallet::swap::ProofReservation;
 use crate::wallet::util::{escape_log_value, p2bk_slot};
 use crate::{Amount, Error, Wallet};
 
@@ -344,20 +343,29 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         )
         .await;
 
-        let mut pre_swap = self
+        let plan = self
             .wallet
-            .create_swap(
-                &operation_id,
+            .plan_swap(
                 self.state_data.active_keyset_id,
                 &fee_and_amounts,
                 None,
                 self.state_data.options.amount_split_target.clone(),
-                proofs,
+                &proofs,
                 None,
                 false,
                 false,
                 &fee_breakdown,
-                ProofReservation::Skip,
+            )
+            .await?;
+
+        let (mut pre_swap, counter_start, counter_end) = self
+            .wallet
+            .create_swap(
+                self.state_data.active_keyset_id,
+                &fee_and_amounts,
+                proofs,
+                plan,
+                &fee_breakdown,
             )
             .await?;
 
@@ -372,14 +380,6 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 }
             }
         }
-
-        // Get counter range for recovery (before the swap request is sent)
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&self.state_data.active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(pre_swap.derived_secret_count);
 
         // Update saga state to SwapRequested BEFORE making the mint call.
         // This is write-ahead logging - if a crash occurs after this, recovery knows

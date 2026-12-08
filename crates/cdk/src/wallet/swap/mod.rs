@@ -9,7 +9,8 @@ use tracing::instrument;
 use crate::amount::SplitTarget;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::{PreMintSecrets, PreSwap, Proofs, PublicKey, SpendingConditions, SwapRequest};
+use crate::nuts::nut01::SecretKey;
+use crate::nuts::{PreMintSecrets, PreSwap, Proofs, SpendingConditions, SwapRequest};
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod saga;
@@ -28,6 +29,16 @@ pub(crate) enum ProofReservation {
     Reserve,
     /// Skip reservation because a parent saga already reserved these proofs.
     Skip,
+}
+
+/// Validated swap outputs, computed without any database writes.
+pub(crate) struct SwapPlan {
+    send_amount: Option<Amount>,
+    change_amount: Amount,
+    amount_split_target: SplitTarget,
+    /// Send outputs with spending conditions (random secrets, no counter).
+    /// `Some` when spending conditions were provided.
+    conditional_send: Option<(PreMintSecrets, Option<Vec<SecretKey>>)>,
 }
 
 impl Wallet {
@@ -152,32 +163,23 @@ impl Wallet {
             .ok_or(Error::AmountOverflow)
     }
 
-    /// Create Swap Payload
+    /// Validate swap inputs and compute the output plan without writing to the
+    /// database or incrementing the keyset counter.
     #[instrument(skip(self, proofs))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn create_swap(
+    pub(crate) async fn plan_swap(
         &self,
-        operation_id: &uuid::Uuid,
         active_keyset_id: Id,
         fee_and_amounts: &FeeAndAmounts,
         amount: Option<Amount>,
         amount_split_target: SplitTarget,
-        proofs: Proofs,
+        proofs: &Proofs,
         spending_conditions: Option<SpendingConditions>,
         include_fees: bool,
         use_p2bk: bool,
         proofs_fee_breakdown: &ProofsFeeBreakdown,
-        proof_reservation: ProofReservation,
-    ) -> Result<PreSwap, Error> {
-        tracing::info!("Creating swap");
-
-        // Desired amount is either amount passed or value of all proof
+    ) -> Result<SwapPlan, Error> {
         let proofs_total = proofs.total_amount()?;
-
-        if proof_reservation == ProofReservation::Reserve {
-            let ys: Vec<PublicKey> = proofs.ys()?;
-            self.localstore.reserve_proofs(ys, operation_id).await?;
-        }
 
         let total_to_subtract = amount
             .unwrap_or(Amount::ZERO)
@@ -199,73 +201,16 @@ impl Wallet {
             .checked_sub(fee_to_redeem)
             .ok_or(Error::InsufficientFunds)?;
 
-        // If a non None split target is passed use that
-        // else use state refill
-        let change_split_target = match amount_split_target {
-            SplitTarget::None => {
-                self.determine_split_target_values(change_amount, fee_and_amounts)
-                    .await?
-            }
-            s => s,
-        };
+        // Validate explicit split targets up front without reading DB state;
+        // SplitTarget::None is resolved in `create_swap`, after callers have
+        // moved the input proofs out of `Unspent`, so state refill does not
+        // count the proofs being swapped out.
+        if !matches!(amount_split_target, SplitTarget::None) {
+            change_amount.split_targeted(&amount_split_target, fee_and_amounts)?;
+        }
 
-        let derived_secret_count;
-
-        // Calculate total secrets needed and atomically reserve counter range
-        let total_secrets_needed = match spending_conditions {
-            Some(_) => {
-                // For spending conditions, we only need to count change secrets
-                change_amount
-                    .split_targeted(&change_split_target, fee_and_amounts)?
-                    .len() as u32
-            }
-            None => {
-                // For no spending conditions, count both send and change secrets
-                let send_count = send_amount
-                    .unwrap_or(Amount::ZERO)
-                    .split_targeted(&SplitTarget::default(), fee_and_amounts)?
-                    .len() as u32;
-                let change_count = change_amount
-                    .split_targeted(&change_split_target, fee_and_amounts)?
-                    .len() as u32;
-                send_count + change_count
-            }
-        };
-
-        // Atomically get the counter range we need
-        let starting_counter = if total_secrets_needed > 0 {
-            tracing::debug!(
-                "Incrementing keyset {} counter by {}",
-                active_keyset_id,
-                total_secrets_needed
-            );
-
-            let new_counter = self
-                .localstore
-                .increment_keyset_counter(&active_keyset_id, total_secrets_needed)
-                .await?;
-
-            new_counter - total_secrets_needed
-        } else {
-            0
-        };
-
-        let mut count = starting_counter;
-
-        let mut p2bk_ephemeral_key = None;
-        let (mut desired_messages, change_messages) = match spending_conditions {
+        let conditional_send = match spending_conditions {
             Some(conditions) => {
-                let change_premint_secrets = PreMintSecrets::from_seed(
-                    active_keyset_id,
-                    count,
-                    &self.seed,
-                    change_amount,
-                    &change_split_target,
-                    fee_and_amounts,
-                )?;
-
-                derived_secret_count = change_premint_secrets.len();
-
                 let (send_secrets, ephemeral_key) = if use_p2bk {
                     if let SpendingConditions::P2PKConditions { data, conditions } = conditions {
                         let is_sig_all = conditions
@@ -275,9 +220,8 @@ impl Wallet {
                             .unwrap_or(Amount::ZERO)
                             .split_targeted(&SplitTarget::default(), fee_and_amounts)?;
                         let keys_count = if is_sig_all { 1 } else { amount_split.len() };
-                        let ephemeral_keys: Vec<_> = (0..keys_count)
-                            .map(|_| crate::nuts::nut01::SecretKey::generate())
-                            .collect();
+                        let ephemeral_keys: Vec<_> =
+                            (0..keys_count).map(|_| SecretKey::generate()).collect();
                         (
                             PreMintSecrets::with_p2bk(
                                 active_keyset_id,
@@ -306,6 +250,103 @@ impl Wallet {
                     )
                 };
 
+                Some((send_secrets, ephemeral_key))
+            }
+            None => {
+                send_amount
+                    .unwrap_or(Amount::ZERO)
+                    .split_targeted(&SplitTarget::default(), fee_and_amounts)?;
+                None
+            }
+        };
+
+        Ok(SwapPlan {
+            send_amount,
+            change_amount,
+            amount_split_target,
+            conditional_send,
+        })
+    }
+
+    /// Create Swap Payload from a validated [`SwapPlan`].
+    ///
+    /// Resolves state-refill split targets against current unspent proofs
+    /// (callers must have moved the input proofs out of `Unspent` first),
+    /// allocates the deterministic counter range, derives secrets, and returns
+    /// the [`PreSwap`] along with the allocated `(counter_start, counter_end)`
+    /// range.
+    #[instrument(skip(self, proofs, plan))]
+    pub(crate) async fn create_swap(
+        &self,
+        active_keyset_id: Id,
+        fee_and_amounts: &FeeAndAmounts,
+        proofs: Proofs,
+        plan: SwapPlan,
+        proofs_fee_breakdown: &ProofsFeeBreakdown,
+    ) -> Result<(PreSwap, u32, u32), Error> {
+        tracing::info!("Creating swap");
+
+        // If a non None split target is passed use that
+        // else use state refill (callers have already moved inputs out of Unspent)
+        let change_split_target = match plan.amount_split_target {
+            SplitTarget::None => {
+                self.determine_split_target_values(plan.change_amount, fee_and_amounts)
+                    .await?
+            }
+            s => s,
+        };
+
+        let change_count = plan
+            .change_amount
+            .split_targeted(&change_split_target, fee_and_amounts)?
+            .len() as u32;
+
+        let total_secrets_needed = match plan.conditional_send {
+            Some(_) => change_count,
+            None => {
+                let send_count = plan
+                    .send_amount
+                    .unwrap_or(Amount::ZERO)
+                    .split_targeted(&SplitTarget::default(), fee_and_amounts)?
+                    .len() as u32;
+                send_count + change_count
+            }
+        };
+
+        // Atomically get the counter range we need
+        let (starting_counter, counter_end) = if total_secrets_needed > 0 {
+            tracing::debug!(
+                "Incrementing keyset {} counter by {}",
+                active_keyset_id,
+                total_secrets_needed
+            );
+
+            let new_counter = self
+                .localstore
+                .increment_keyset_counter(&active_keyset_id, total_secrets_needed)
+                .await?;
+
+            (new_counter - total_secrets_needed, new_counter)
+        } else {
+            (0, 0)
+        };
+
+        let mut count = starting_counter;
+        let derived_secret_count;
+        let mut p2bk_ephemeral_key = None;
+
+        let (mut desired_messages, change_messages) = match plan.conditional_send {
+            Some((send_secrets, ephemeral_key)) => {
+                let change_premint_secrets = PreMintSecrets::from_seed(
+                    active_keyset_id,
+                    count,
+                    &self.seed,
+                    plan.change_amount,
+                    &change_split_target,
+                    fee_and_amounts,
+                )?;
+
+                derived_secret_count = change_premint_secrets.len();
                 p2bk_ephemeral_key = ephemeral_key;
                 (send_secrets, change_premint_secrets)
             }
@@ -314,7 +355,7 @@ impl Wallet {
                     active_keyset_id,
                     count,
                     &self.seed,
-                    send_amount.unwrap_or(Amount::ZERO),
+                    plan.send_amount.unwrap_or(Amount::ZERO),
                     &SplitTarget::default(),
                     fee_and_amounts,
                 )?;
@@ -325,7 +366,7 @@ impl Wallet {
                     active_keyset_id,
                     count,
                     &self.seed,
-                    change_amount,
+                    plan.change_amount,
                     &change_split_target,
                     fee_and_amounts,
                 )?;
@@ -343,13 +384,17 @@ impl Wallet {
 
         let swap_request = SwapRequest::new(proofs, desired_messages.blinded_messages());
 
-        Ok(PreSwap {
-            pre_mint_secrets: desired_messages,
-            swap_request,
-            derived_secret_count: derived_secret_count as u32,
-            fee: proofs_fee_breakdown.total,
-            p2bk_secret_keys: p2bk_ephemeral_key,
-        })
+        Ok((
+            PreSwap {
+                pre_mint_secrets: desired_messages,
+                swap_request,
+                derived_secret_count: derived_secret_count as u32,
+                fee: proofs_fee_breakdown.total,
+                p2bk_secret_keys: p2bk_ephemeral_key,
+            },
+            starting_counter,
+            counter_end,
+        ))
     }
 }
 
@@ -553,5 +598,169 @@ mod tests {
             1,
             "post_swap should be called only once (no retry)"
         );
+    }
+
+    #[tokio::test]
+    async fn swap_insufficient_funds_on_fee_charging_mint_leaves_proofs_unspent() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        // Default test keyset charges 101 ppk (1 sat input fee for 1 proof).
+        // Swapping the full 16 sat balance leaves nothing for the input fee.
+        let proof = test_proof(test_keyset_id(), 16);
+        let proof_info =
+            ProofInfo::new(proof.clone(), mint_url, State::Unspent, CurrencyUnit::Sat).unwrap();
+        let proof_y = proof_info.y;
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let result = wallet
+            .swap(
+                Some(crate::Amount::from(16)),
+                SplitTarget::default(),
+                vec![proof],
+                None,
+                false,
+                false,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::InsufficientFunds)),
+            "expected InsufficientFunds, got: {result:?}"
+        );
+        assert!(mock.captured_swap_requests().is_empty());
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert!(report.is_empty());
+
+        let stored = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Unspent);
+        assert_eq!(stored[0].used_by_operation, None);
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            crate::Amount::from(16)
+        );
+        assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+        assert_eq!(
+            db.increment_keyset_counter(&test_keyset_id(), 0)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_p2bk_without_p2pk_leaves_proofs_unspent() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let proof = test_proof(test_keyset_id(), 16);
+        let proof_info =
+            ProofInfo::new(proof.clone(), mint_url, State::Unspent, CurrencyUnit::Sat).unwrap();
+        let proof_y = proof_info.y;
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        // P2BK with HTLC conditions fails during swap planning before any DB writes.
+        let htlc_conditions =
+            crate::nuts::SpendingConditions::new_htlc("00".repeat(32), None).unwrap();
+
+        let result = wallet
+            .swap(
+                Some(crate::Amount::from(8)),
+                SplitTarget::default(),
+                vec![proof],
+                Some(htlc_conditions),
+                false,
+                true,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::Custom(ref msg)) if msg.contains("P2BK requires P2PK conditions")),
+            "expected P2BK error, got: {result:?}"
+        );
+        assert!(mock.captured_swap_requests().is_empty());
+
+        let stored = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Unspent);
+        assert_eq!(stored[0].used_by_operation, None);
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            crate::Amount::from(16)
+        );
+        assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+        assert_eq!(
+            db.increment_keyset_counter(&test_keyset_id(), 0)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_split_target_none_excludes_swapped_inputs_from_state_refill() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.enable_mint_signing();
+        let mut keyset = test_keyset();
+        keyset.input_fee_ppk = 0;
+        let keyset_id = keyset.id;
+        mock.set_active_keyset(keyset);
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        // Hold exactly target_proof_count (3) proofs of 1 and 2 sat (total 9 sat).
+        let input_proofs: Vec<_> = [1, 1, 1, 2, 2, 2]
+            .into_iter()
+            .map(|amt| test_proof(keyset_id, amt))
+            .collect();
+        let proof_infos: Vec<_> = input_proofs
+            .iter()
+            .map(|p| {
+                ProofInfo::new(
+                    p.clone(),
+                    mint_url.clone(),
+                    State::Unspent,
+                    CurrencyUnit::Sat,
+                )
+                .unwrap()
+            })
+            .collect();
+        db.update_proofs(proof_infos, vec![]).await.unwrap();
+
+        // Swapping all of them with SplitTarget::None must see them as already
+        // reserved and refill 1-sat and 2-sat denominations rather than seeing
+        // 3 unspent of each and collapsing to [1, 8].
+        let result = wallet
+            .swap(None, SplitTarget::None, input_proofs, None, false, false)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        let requests = mock.captured_swap_requests();
+        assert_eq!(requests.len(), 1);
+        let mut output_amounts: Vec<u64> = requests[0]
+            .outputs()
+            .iter()
+            .map(|o| u64::from(o.amount))
+            .collect();
+        output_amounts.sort_unstable();
+        assert_eq!(output_amounts, vec![1, 1, 1, 2, 2, 2]);
     }
 }

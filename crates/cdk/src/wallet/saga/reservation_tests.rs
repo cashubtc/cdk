@@ -37,10 +37,21 @@ struct Gate {
     entered: oneshot::Sender<()>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CounterHook {
+    /// Advance `keyset_counter` by this delta immediately after the first
+    /// `INSERT INTO keyset_counter` completes, simulating a concurrent swap
+    /// allocating outputs before any subsequent counter read.
+    BumpOnce(u32),
+    /// Fail the first `INSERT INTO keyset_counter` with a database error.
+    FailOnce,
+}
+
 #[derive(Debug, Clone)]
 struct Config {
     sqlite: Arc<SqliteConfig>,
     gate: Arc<Mutex<Option<Gate>>>,
+    counter_hook: Arc<Mutex<Option<CounterHook>>>,
 }
 
 impl DatabaseConfig for Config {
@@ -69,6 +80,7 @@ impl DatabasePool for Manager {
         Ok(Connection {
             inner: SqliteConnectionManager::new_resource(&config.sqlite, stale, timeout)?,
             gate: config.gate.clone(),
+            counter_hook: config.counter_hook.clone(),
             writes_proofs: AtomicBool::new(false),
         })
     }
@@ -78,6 +90,7 @@ impl DatabasePool for Manager {
 struct Connection {
     inner: Sqlite,
     gate: Arc<Mutex<Option<Gate>>>,
+    counter_hook: Arc<Mutex<Option<CounterHook>>>,
     writes_proofs: AtomicBool,
 }
 
@@ -163,7 +176,36 @@ impl DatabaseExecutor for Connection {
     }
 
     async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
-        self.inner.pluck(statement).await
+        let mut copy = Statement::default();
+        copy.parts = statement.parts.clone();
+        let sql = copy
+            .to_sql()?
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let hook = if sql.starts_with("INSERT INTO keyset_counter ") {
+            self.counter_hook.lock().unwrap().take()
+        } else {
+            None
+        };
+
+        if matches!(hook, Some(CounterHook::FailOnce)) {
+            return Err(Error::Internal("injected counter failure".to_string()));
+        }
+
+        let result = self.inner.pluck(statement).await?;
+
+        if let Some(CounterHook::BumpOnce(delta)) = hook {
+            let bump = cdk_sql_common::stmt::query(
+                "UPDATE keyset_counter SET counter = counter + :delta",
+            )?
+            .bind("delta", delta);
+            bump.execute(&self.inner).await?;
+        }
+
+        Ok(result)
     }
 
     async fn batch(&self, statement: Statement) -> Result<(), Error> {
@@ -176,6 +218,7 @@ enum Preparation {
     Send,
     Melt,
     MeltWithProofs,
+    Swap,
 }
 
 async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
@@ -189,6 +232,7 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
             SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
                 sqlite: Arc::new(SqliteConfig::from(":memory:")),
                 gate: gate.clone(),
+                counter_hook: Arc::new(Mutex::new(None)),
             })
             .await
             .unwrap(),
@@ -228,6 +272,19 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
                 Preparation::MeltWithProofs => {
                     let _ = wallet
                         .prepare_melt_proofs(&quote_id, vec![proof.proof], HashMap::new())
+                        .await
+                        .unwrap();
+                }
+                Preparation::Swap => {
+                    let _ = wallet
+                        .swap(
+                            None,
+                            crate::amount::SplitTarget::default(),
+                            vec![proof.proof],
+                            None,
+                            false,
+                            false,
+                        )
                         .await
                         .unwrap();
                 }
@@ -303,4 +360,158 @@ async fn cancelled_swap_melt_preparation_is_recoverable() {
 #[tokio::test]
 async fn cancelled_explicit_melt_preparation_is_recoverable() {
     check_cancellation(Preparation::MeltWithProofs, 2).await;
+}
+
+#[tokio::test]
+async fn cancelled_swap_preparation_is_recoverable() {
+    check_cancellation(Preparation::Swap, 2).await;
+}
+
+/// A concurrent allocation that advances `keyset_counter` right after a swap
+/// allocates its own range must not shift the `(counter_start, counter_end)`
+/// persisted on `SwapRequested`.
+#[tokio::test]
+async fn swap_persists_own_counter_range_under_concurrent_counter_bump() {
+    let counter_hook = Arc::new(Mutex::new(Some(CounterHook::BumpOnce(5))));
+    let db = Arc::new(
+        SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
+            sqlite: Arc::new(SqliteConfig::from(":memory:")),
+            gate: Arc::new(Mutex::new(None)),
+            counter_hook,
+        })
+        .await
+        .unwrap(),
+    );
+
+    let proof = test_proof_info(test_keyset_id(), 16, test_mint_url());
+    db.update_proofs(vec![proof.clone()], vec![]).await.unwrap();
+
+    let client = Arc::new(MockMintConnector::new());
+    client.reset_default_mint_state();
+    let mut keyset = test_keyset();
+    keyset.input_fee_ppk = 0;
+    client.set_active_keyset(keyset);
+    // Ambiguous error leaves the SwapRequested saga persisted for inspection.
+    client.set_post_swap_response(Err(crate::Error::BlindedMessageAlreadySigned));
+
+    let wallet = create_test_wallet_with_mock_seed(db.clone(), client, [7; 64]).await;
+    wallet.keysets(KeysetLoadPolicy::default()).await.unwrap();
+
+    let err = wallet
+        .swap(
+            Some(Amount::from(10)),
+            crate::amount::SplitTarget::default(),
+            vec![proof.proof],
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::BlindedMessageAlreadySigned));
+
+    let sagas = db.get_incomplete_sagas().await.unwrap();
+    assert_eq!(sagas.len(), 1);
+    assert_eq!(
+        sagas[0].state,
+        cdk_common::wallet::WalletSagaState::Swap(cdk_common::wallet::SwapSagaState::SwapRequested)
+    );
+    match &sagas[0].data {
+        cdk_common::wallet::OperationData::Swap(data) => {
+            let outputs = data.blinded_messages.as_ref().expect("blinded_messages");
+            let expected_count = outputs.len() as u32;
+            assert_eq!(data.counter_start, Some(0));
+            assert_eq!(data.counter_end, Some(expected_count));
+            assert_eq!(
+                db.increment_keyset_counter(&test_keyset_id(), 0)
+                    .await
+                    .unwrap(),
+                expected_count + 5
+            );
+        }
+        other => panic!("expected Swap operation data, got {other:?}"),
+    }
+}
+
+/// A database failure inside `create_swap` (after `add_saga` and
+/// `reserve_proofs`) must release the proofs and delete the saga row under
+/// `Reserve`, and delete the swap saga row without touching the parent's
+/// reservation under `Skip`.
+#[tokio::test]
+async fn swap_create_swap_failure_compensates_reservation_and_saga() {
+    let counter_hook = Arc::new(Mutex::new(None));
+    let db = Arc::new(
+        SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
+            sqlite: Arc::new(SqliteConfig::from(":memory:")),
+            gate: Arc::new(Mutex::new(None)),
+            counter_hook: counter_hook.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+
+    let client = Arc::new(MockMintConnector::new());
+    client.reset_default_mint_state();
+    let mut keyset = test_keyset();
+    keyset.input_fee_ppk = 0;
+    client.set_active_keyset(keyset);
+
+    let wallet = create_test_wallet_with_mock_seed(db.clone(), client, [7; 64]).await;
+    wallet.keysets(KeysetLoadPolicy::default()).await.unwrap();
+
+    // 1. Standalone swap (ProofReservation::Reserve)
+    let proof_a = test_proof_info(test_keyset_id(), 16, test_mint_url());
+    db.update_proofs(vec![proof_a.clone()], vec![])
+        .await
+        .unwrap();
+    *counter_hook.lock().unwrap() = Some(CounterHook::FailOnce);
+
+    let err = wallet
+        .swap(
+            None,
+            crate::amount::SplitTarget::default(),
+            vec![proof_a.proof],
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Database(_)));
+
+    let stored_a = db.get_proofs_by_ys(vec![proof_a.y]).await.unwrap();
+    assert_eq!(stored_a.len(), 1);
+    assert_eq!(stored_a[0].state, crate::nuts::State::Unspent);
+    assert_eq!(stored_a[0].used_by_operation, None);
+    assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+
+    // 2. Nested swap (ProofReservation::Skip)
+    let proof_b = test_proof_info(test_keyset_id(), 16, test_mint_url());
+    db.update_proofs(vec![proof_b.clone()], vec![])
+        .await
+        .unwrap();
+    let parent_op_id = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![proof_b.y], &parent_op_id)
+        .await
+        .unwrap();
+    *counter_hook.lock().unwrap() = Some(CounterHook::FailOnce);
+
+    let err = wallet
+        .swap_no_reserve(
+            None,
+            crate::amount::SplitTarget::default(),
+            vec![proof_b.proof],
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::Database(_)));
+
+    let stored_b = db.get_proofs_by_ys(vec![proof_b.y]).await.unwrap();
+    assert_eq!(stored_b.len(), 1);
+    assert_eq!(stored_b[0].state, crate::nuts::State::Reserved);
+    assert_eq!(stored_b[0].used_by_operation, Some(parent_op_id));
+    assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
 }
