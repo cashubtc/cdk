@@ -157,11 +157,15 @@ async fn concurrent_replica_config_updates_preserve_both_changes() -> Result<()>
         a.update_mint_info(|info| {
             if !entered.swap(true, Ordering::Relaxed) {
                 arrived_a.send(()).expect("signal first read");
-                await_b
-                    .lock()
-                    .expect("gate")
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("peer read");
+                // Hand this worker's queued tasks to other workers while
+                // blocked: the peer's update may be waiting in its local slot.
+                tokio::task::block_in_place(|| {
+                    await_b
+                        .lock()
+                        .expect("gate")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("peer read")
+                });
             }
             info.name = Some("Replica mint".to_owned());
         })
@@ -172,11 +176,15 @@ async fn concurrent_replica_config_updates_preserve_both_changes() -> Result<()>
         b.update_mint_info(|info| {
             if !entered.swap(true, Ordering::Relaxed) {
                 arrived_b.send(()).expect("signal first read");
-                await_a
-                    .lock()
-                    .expect("gate")
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("peer read");
+                // Hand this worker's queued tasks to other workers while
+                // blocked: the peer's update may be waiting in its local slot.
+                tokio::task::block_in_place(|| {
+                    await_a
+                        .lock()
+                        .expect("gate")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("peer read")
+                });
             }
             info.motd = Some("Concurrent replica update".to_owned());
         })
