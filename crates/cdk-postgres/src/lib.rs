@@ -731,6 +731,42 @@ mod test {
     wallet_db_test!(provide_wallet_db);
 
     #[tokio::test]
+    async fn wallet_update_proofs_duplicate_y() {
+        let test_id = format!(
+            "test_wallet_update_proofs_duplicate_y_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        cdk_common::database::wallet::test::update_proofs_duplicate_y(
+            provide_wallet_db(test_id).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn wallet_filter_proofs_combined() {
+        let test_id = format!(
+            "test_wallet_filter_proofs_combined_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        cdk_common::database::wallet::test::filter_proofs_combined(
+            provide_wallet_db(test_id).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn wallet_filter_proofs_empty_state() {
+        let test_id = format!(
+            "test_wallet_filter_proofs_empty_state_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        cdk_common::database::wallet::test::filter_proofs_empty_state(
+            provide_wallet_db(test_id).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn failed_initial_connect_marks_connection_stale() {
         let stale = Arc::new(AtomicBool::new(false));
         let config = PgConfig::from("host=127.0.0.1 port=1 user=cdk dbname=cdk connect_timeout=1");

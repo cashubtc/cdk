@@ -1685,6 +1685,30 @@ mod test {
     wallet_db_test!(provide_db);
 
     #[tokio::test]
+    async fn update_proofs_duplicate_y() {
+        cdk_common::database::wallet::test::update_proofs_duplicate_y(
+            provide_db(format!("dup-y-{}", uuid::Uuid::new_v4())).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filter_proofs_combined() {
+        cdk_common::database::wallet::test::filter_proofs_combined(
+            provide_db(format!("filter-proofs-{}", uuid::Uuid::new_v4())).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filter_proofs_empty_state() {
+        cdk_common::database::wallet::test::filter_proofs_empty_state(
+            provide_db(format!("empty-state-{}", uuid::Uuid::new_v4())).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn increment_keyset_counter_returns_error_on_overflow() {
         let db = provide_db(format!("counter-overflow-{}", uuid::Uuid::new_v4())).await;
         let keyset_id = Id::from_str("00916bbf7ef91a36").expect("valid keyset id");
