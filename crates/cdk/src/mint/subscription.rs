@@ -260,10 +260,7 @@ impl Spec for MintPubSubSpec {
             .inspect_err(|err| tracing::error!("Error reading events from db {err:?}"))
             .unwrap_or_default()
         {
-            match &*event {
-                NotificationPayload::ProofState(_) => reply_to.send_snapshot(event),
-                _ => reply_to.send(event),
-            }
+            reply_to.send_snapshot(event);
         }
     }
 
@@ -1379,6 +1376,204 @@ mod tests {
         assert_eq!(
             received,
             vec![(spent, State::Spent), (untouched, State::Unspent)]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_mint_quote_update_suppresses_stale_backfill_snapshot() {
+        use cdk_common::nut17::Kind;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let updated = bolt11_quote(QuoteId::new(), 21);
+        let untouched = bolt11_quote(QuoteId::new(), 34);
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(updated.clone())
+            .await
+            .expect("add updated quote");
+        tx.add_mint_quote(untouched.clone())
+            .await
+            .expect("add untouched quote");
+        tx.commit().await.expect("commit");
+        for quote in [&updated, &untouched] {
+            assert!(db
+                .try_update_mint_quote_last_checked(&quote.id, cdk_common::util::unix_time(), 0)
+                .await
+                .expect("record payment check"));
+        }
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt11MintQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("mint-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        // Delivered inline before backfill finishes; backfill must suppress the
+        // stale UNPAID snapshot for `updated` while still sending `untouched`.
+        manager.mint_quote_payment(&updated, Amount::new(21, CurrencyUnit::Sat));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MintQuoteBolt11Response(resp) = event.into_inner() else {
+                panic!("expected MintQuoteBolt11Response notification");
+            };
+            received.push((resp.quote, resp.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id, MintQuoteState::Paid),
+                (untouched.id, MintQuoteState::Unpaid),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_bolt12_mint_quote_update_suppresses_stale_backfill_and_keeps_streaming() {
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::nut17::Kind;
+        use cdk_common::PaymentMethod;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let pubkey = cdk_common::SecretKey::generate().public_key();
+        let mut updated = bolt11_quote(QuoteId::new(), 21);
+        updated.payment_method = PaymentMethod::Known(KnownMethod::Bolt12);
+        updated.pubkey = Some(pubkey);
+        let mut untouched = bolt11_quote(QuoteId::new(), 34);
+        untouched.payment_method = PaymentMethod::Known(KnownMethod::Bolt12);
+        untouched.pubkey = Some(pubkey);
+
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(updated.clone())
+            .await
+            .expect("add updated quote");
+        tx.add_mint_quote(untouched.clone())
+            .await
+            .expect("add untouched quote");
+        tx.commit().await.expect("commit");
+        for quote in [&updated, &untouched] {
+            assert!(db
+                .try_update_mint_quote_last_checked(&quote.id, cdk_common::util::unix_time(), 0)
+                .await
+                .expect("record payment check"));
+        }
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt12MintQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("bolt12-mint-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        manager.mint_quote_payment(&updated, Amount::new(21, CurrencyUnit::Sat));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        // Multi-payment quotes continue delivering later live payments normally.
+        manager.mint_quote_payment(&updated, Amount::new(55, CurrencyUnit::Sat));
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MintQuoteBolt12Response(resp) = event.into_inner() else {
+                panic!("expected MintQuoteBolt12Response notification");
+            };
+            received.push((resp.quote, resp.amount_paid));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id.clone(), Amount::from(21)),
+                (untouched.id, Amount::ZERO),
+                (updated.id, Amount::from(55)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_melt_quote_update_suppresses_stale_backfill_snapshot() {
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::nut17::Kind;
+        use cdk_common::PaymentMethod;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let updated = melt_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltQuoteState::Unpaid,
+        );
+        let untouched = melt_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltQuoteState::Unpaid,
+        );
+        add_melt_quote(&db, updated.clone(), false).await;
+        add_melt_quote(&db, untouched.clone(), false).await;
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt11MeltQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("melt-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        manager.melt_quote_status(
+            &updated,
+            Some("preimage".to_owned()),
+            None,
+            MeltQuoteState::Paid,
+        );
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MeltQuoteBolt11Response(resp) = event.into_inner() else {
+                panic!("expected MeltQuoteBolt11Response notification");
+            };
+            received.push((resp.quote, resp.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id, MeltQuoteState::Paid),
+                (untouched.id, MeltQuoteState::Unpaid),
+            ]
         );
     }
 }
