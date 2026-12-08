@@ -1187,6 +1187,7 @@ dependencies = [
  "nostr",
  "serde",
  "serde_bytes",
+ "serde_ignored",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

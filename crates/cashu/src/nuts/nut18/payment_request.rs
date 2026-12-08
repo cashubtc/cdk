@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use bitcoin::base64::engine::{general_purpose, GeneralPurpose};
 use bitcoin::base64::{alphabet, Engine};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{Error, Nut10SecretRequest, Transport};
 use crate::mint_url::MintUrl;
@@ -128,6 +128,43 @@ impl PaymentRequest {
     pub fn builder() -> PaymentRequestBuilder {
         PaymentRequestBuilder::default()
     }
+
+    /// Decode a CREQ-A or CREQ-B payment request and report any ignored fields.
+    ///
+    /// The flag indicates that re-encoding the decoded request may lose data
+    /// from the original, including unknown fields or trailing CBOR data.
+    pub fn from_encoded_with_ignored_fields(encoded: &str) -> Result<(Self, bool), Error> {
+        if is_bech32_request(encoded) {
+            return Ok(Self::from_bech32_string_with_ignored_fields(encoded)?);
+        }
+
+        let decoded = decode_cbor_request(encoded)?;
+        let mut remaining = decoded.as_slice();
+        let TrackedCborRequest {
+            request,
+            ignored_fields,
+        } = ciborium::from_reader(&mut remaining)?;
+        Ok((request, ignored_fields || !remaining.is_empty()))
+    }
+}
+
+struct TrackedCborRequest {
+    request: PaymentRequest,
+    ignored_fields: bool,
+}
+
+impl<'de> Deserialize<'de> for TrackedCborRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut ignored_fields = false;
+        let request = serde_ignored::deserialize(deserializer, |_| ignored_fields = true)?;
+        Ok(Self {
+            request,
+            ignored_fields,
+        })
+    }
 }
 
 impl AsRef<Option<String>> for PaymentRequest {
@@ -150,34 +187,34 @@ impl FromStr for PaymentRequest {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Check if it's a bech32m format (CREQ-B) - case insensitive
-        if s.to_lowercase().starts_with(CREQ_B_HRP) {
-            // Use the bech32 decoding from NUT-26
+        if is_bech32_request(s) {
             return Self::from_bech32_string(s).map_err(Error::Nut26Error);
         }
 
-        // Otherwise, try the legacy CBOR format (CREQ-A)
-        let s = s
-            .strip_prefix(PAYMENT_REQUEST_PREFIX)
-            .ok_or(Error::InvalidPrefix)?;
-
-        let decode_config = general_purpose::GeneralPurposeConfig::new()
-            .with_decode_padding_mode(bitcoin::base64::engine::DecodePaddingMode::Indifferent);
-        let decoded = match GeneralPurpose::new(&alphabet::URL_SAFE, decode_config).decode(s) {
-            Ok(decoded) => decoded,
-            Err(url_safe_err) => {
-                let decode_config = general_purpose::GeneralPurposeConfig::new()
-                    .with_decode_padding_mode(
-                        bitcoin::base64::engine::DecodePaddingMode::Indifferent,
-                    );
-                GeneralPurpose::new(&alphabet::STANDARD, decode_config)
-                    .decode(s)
-                    .map_err(|_| url_safe_err)?
-            }
-        };
-
+        let decoded = decode_cbor_request(s)?;
         Ok(ciborium::from_reader(&decoded[..])?)
     }
+}
+
+fn is_bech32_request(encoded: &str) -> bool {
+    encoded
+        .get(..CREQ_B_HRP.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CREQ_B_HRP))
+}
+
+fn decode_cbor_request(encoded: &str) -> Result<Vec<u8>, Error> {
+    let encoded = encoded
+        .strip_prefix(PAYMENT_REQUEST_PREFIX)
+        .ok_or(Error::InvalidPrefix)?;
+    let config = general_purpose::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(bitcoin::base64::engine::DecodePaddingMode::Indifferent);
+    Ok(GeneralPurpose::new(&alphabet::URL_SAFE, config)
+        .decode(encoded)
+        .or_else(|url_safe_err| {
+            GeneralPurpose::new(&alphabet::STANDARD, config)
+                .decode(encoded)
+                .map_err(|_| url_safe_err)
+        })?)
 }
 
 /// Builder for PaymentRequest
@@ -334,6 +371,56 @@ mod tests {
     use crate::TransportType;
 
     const PAYMENT_REQUEST: &str = "creqAp2FpaGI3YTkwMTc2YWEKYXVjc2F0YXP2YW2BeCJodHRwczovL25vZmVlcy50ZXN0bnV0LmNhc2h1LnNwYWNlYWT2YXSBo2F0ZW5vc3RyYWF4qW5wcm9maWxlMXFxc2dtNnFmYTNjOGR0ejJmdnpodmZxZWFjbXdtMGU1MHBlM2s1dGZtdnBqam1uMHZqN20ydGdwejNtaHh1ZTY5dWhoeWV0dnY5dWp1ZXJwZDQ2aHh0bmZkdXEzd2Ftbnd2YXo3dG1qdjRreHo3Znc4cWVueHZld3dkY3h6Y205OXVxczZhbW53dmF6N3Rtd2RhZWp1bXIwZHM0bGpoN25hZ4GCYW5iMTc=";
+
+    #[test]
+    fn creq_a_known_fields_are_not_reported_as_ignored() {
+        let expected = PaymentRequest::from_str(PAYMENT_REQUEST).unwrap();
+        assert_eq!(
+            PaymentRequest::from_encoded_with_ignored_fields(PAYMENT_REQUEST).unwrap(),
+            (expected, false)
+        );
+    }
+
+    #[test]
+    fn creq_a_reports_ignored_fields_including_nested_fields() {
+        use serde_json::json;
+
+        let fixtures = [
+            json!({"u": "sat", "extension": ["value"]}),
+            json!({"u": "sat", "sm": [{"mn": "arkoor", "extension": 42}]}),
+            json!({"t": [{"t": "post", "a": "https://example.com/pay", "extension": true}]}),
+            json!({"nut10": {"k": "P2PK", "d": "key", "extension": {"nested": "value"}}}),
+        ];
+
+        for fixture in fixtures {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&fixture, &mut bytes).unwrap();
+            let encoded = format!(
+                "{PAYMENT_REQUEST_PREFIX}{}",
+                general_purpose::URL_SAFE.encode(bytes)
+            );
+            let expected = PaymentRequest::from_str(&encoded).unwrap();
+            assert_eq!(
+                PaymentRequest::from_encoded_with_ignored_fields(&encoded).unwrap(),
+                (expected, true)
+            );
+        }
+    }
+
+    #[test]
+    fn creq_a_reports_trailing_cbor_data() {
+        let mut bytes = decode_cbor_request(PAYMENT_REQUEST).unwrap();
+        ciborium::into_writer(&true, &mut bytes).unwrap();
+        let encoded = format!(
+            "{PAYMENT_REQUEST_PREFIX}{}",
+            general_purpose::URL_SAFE.encode(bytes)
+        );
+        let expected = PaymentRequest::from_str(&encoded).unwrap();
+        assert_eq!(
+            PaymentRequest::from_encoded_with_ignored_fields(&encoded).unwrap(),
+            (expected, true)
+        );
+    }
 
     #[test]
     fn test_decode_payment_req() {
