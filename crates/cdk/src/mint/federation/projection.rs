@@ -47,7 +47,10 @@ use cdk_federation_bark::validation::{
 
 #[cfg(feature = "federation-bark")]
 fn bark_state_error(reason: &str) -> Error {
-    Error::Custom(format!("invalid federated Bark state: {reason}"))
+    cdk_common::federation::FederationError::BarkStateInvalid {
+        reason: reason.to_string(),
+    }
+    .into()
 }
 
 #[cfg(feature = "federation-bark")]
@@ -55,6 +58,35 @@ pub(super) fn bark_operation(
     operation: &FederationOperation,
 ) -> Result<FederationBarkOperation, Error> {
     validate_federation_bark_operation(operation).map_err(Error::from)
+}
+
+#[cfg(feature = "federation-bark")]
+pub(super) fn verify_bark_evidence_certificate(
+    public_config: &cdk_common::federation::FederationConfig,
+    certificate: &cdk_federation_bark::FederationBarkEvidenceCertificate,
+) -> Result<(), Error> {
+    let required = match certificate.binding.phase {
+        FederationBarkEvidencePhase::ReceiveHtlcsReady => {
+            public_config.threshold_params.signature_threshold
+        }
+        FederationBarkEvidencePhase::ReceiveClaimed => {
+            public_config.threshold_params.signature_threshold.max(
+                public_config
+                    .payment_verification_policy(FederationPaymentObservationContext::MintQuote)
+                    .required_matching_observations(),
+            )
+        }
+        FederationBarkEvidencePhase::SendSucceeded => {
+            public_config.threshold_params.signature_threshold.max(
+                public_config
+                    .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
+                    .required_matching_observations(),
+            )
+        }
+    };
+    certificate
+        .verify(public_config, required)
+        .map_err(Error::from)
 }
 
 #[cfg(feature = "federation-bark")]
@@ -140,6 +172,22 @@ impl Mint {
             .effective_federation_config()
             .await?
             .ok_or(Error::Internal)?;
+        let carried_certificate = match operation {
+            FederationBarkOperation::ActionTransition(transition) => {
+                transition.evidence_certificate.as_deref()
+            }
+            FederationBarkOperation::ActionPlan(plan) => plan
+                .certified_receive_htlcs
+                .as_deref()
+                .map(|certified| &certified.certificate),
+            FederationBarkOperation::EvidenceCertificate(certificate) => Some(certificate),
+            FederationBarkOperation::ReceiveIntent(_)
+            | FederationBarkOperation::ReceivePrepared(_)
+            | FederationBarkOperation::MemberObservation(_) => None,
+        };
+        if let Some(certificate) = carried_certificate {
+            verify_bark_evidence_certificate(config.public_config(), certificate)?;
+        }
         let application =
             federation_bark_application(config.public_config())?.ok_or(Error::Internal)?;
         let store = self.federation_bark_store()?;
@@ -536,19 +584,7 @@ impl Mint {
                 ));
             }
             FederationBarkOperation::EvidenceCertificate(certificate) => {
-                let required = config
-                    .public_config()
-                    .threshold_params
-                    .signature_threshold
-                    .max(
-                        config
-                            .public_config()
-                            .payment_verification_policy(
-                                FederationPaymentObservationContext::MintQuote,
-                            )
-                            .required_matching_observations(),
-                    );
-                certificate.verify(config.public_config(), required)?;
+                verify_bark_evidence_certificate(config.public_config(), certificate)?;
                 let action =
                     action.ok_or_else(|| bark_state_error("evidence certificate has no action"))?;
                 let FederationBarkOperation::ActionTransition(transition) = &action.operation
@@ -662,10 +698,7 @@ impl Mint {
                         ));
                     }
                     let certificate = &certified.certificate;
-                    certificate.verify(
-                        config.public_config(),
-                        config.public_config().threshold_params.signature_threshold,
-                    )?;
+                    verify_bark_evidence_certificate(config.public_config(), certificate)?;
                     let binding = &certificate.binding;
                     if binding.phase != FederationBarkEvidencePhase::ReceiveHtlcsReady
                         || binding.action_id != plan.action_id
@@ -938,7 +971,7 @@ impl Mint {
                 if send.kind != FederationBarkActionKind::LightningSend
                     || plan.action_id != send.action_id
                     || plan.quote != send.quote
-                    || plan.actor != send.actor
+                    || plan.actor != action.actor
                     || plan.payment_hash != send.payment_hash
                     || plan.signer_set != failed.signer_set
                     || plan.attempt != failed.attempt
@@ -1190,6 +1223,7 @@ impl Mint {
                 let certificate = transition.evidence_certificate.as_deref().ok_or_else(|| {
                     bark_state_error("payment success has no evidence certificate")
                 })?;
+                verify_bark_evidence_certificate(config.public_config(), certificate)?;
                 let binding = &certificate.binding;
                 if binding.phase != FederationBarkEvidencePhase::SendSucceeded
                     || binding.action_id != transition.action_id
@@ -1303,7 +1337,7 @@ impl Mint {
                     || transition.plan_operation_id != plan_entry.operation_id
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.payment_hash != plan.payment_hash
-                    || transition.actor != plan.actor
+                    || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
                     || transition.external_id != plan.external_id
@@ -1570,7 +1604,7 @@ impl Mint {
                     || transition.quote != plan.quote
                     || transition.plan_operation_id != plan_entry.operation_id
                     || transition.payment_hash != plan.payment_hash
-                    || transition.actor != plan.actor
+                    || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
                     || transition.request_hash
@@ -2026,7 +2060,7 @@ impl Mint {
 }
 
 #[cfg(feature = "federation-bark")]
-async fn validate_bark_recovery_package_set(
+pub(super) async fn validate_bark_recovery_package_set(
     mint: &Mint,
     config: &super::FederationRuntimeConfig,
     plan_operation_id: FederationOperationId,
@@ -2057,6 +2091,7 @@ async fn validate_bark_recovery_package_set(
             "recovery package set differs from the accepted exit plan",
         ));
     }
+    validate_bark_recovery_package_parents(plan, package_set)?;
     let wallet = config
         .public_config()
         .frost_wallet
@@ -2114,6 +2149,54 @@ async fn validate_bark_recovery_package_set(
                     "recovery CPFP input is not an accepted spendable recovery output",
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "federation-bark")]
+fn validate_bark_recovery_package_parents(
+    plan: &FederationBarkActionPlan,
+    package_set: &FederationBarkCpfpPackageSet,
+) -> Result<(), Error> {
+    let mut expected_parents = BTreeSet::new();
+    for artifact in plan
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Transaction)
+    {
+        let transaction: cdk_common::bitcoin::Transaction =
+            cdk_common::bitcoin::consensus::deserialize(&artifact.bytes).map_err(|_| {
+                bark_state_error("accepted exit plan contains an invalid transaction artifact")
+            })?;
+        if cdk_common::bitcoin::consensus::serialize(&transaction) != artifact.bytes {
+            return Err(bark_state_error(
+                "accepted exit plan contains a non-canonical transaction artifact",
+            ));
+        }
+        if transaction
+            .output
+            .iter()
+            .filter(|output| output.script_pubkey == cdk_common::bitcoin::ScriptBuf::new_p2a())
+            .count()
+            == 1
+        {
+            expected_parents.insert(artifact.bytes.as_slice());
+        }
+    }
+    if expected_parents.is_empty() || package_set.packages.len() != expected_parents.len() {
+        return Err(bark_state_error(
+            "recovery package set does not match accepted exit plan parent transactions",
+        ));
+    }
+    let mut seen_parents = BTreeSet::new();
+    for package in &package_set.packages {
+        let parent_bytes = cdk_common::bitcoin::consensus::serialize(&package.parent);
+        if !expected_parents.contains(parent_bytes.as_slice()) || !seen_parents.insert(parent_bytes)
+        {
+            return Err(bark_state_error(
+                "recovery package parent does not match an accepted exit plan transaction",
+            ));
         }
     }
     Ok(())
@@ -2323,6 +2406,54 @@ mod transition_tests {
         claimed.predecessor_operation_id = disclosure_id;
         validate_receive_claim_transition_header(&initial, plan_id, &plan, &claimed)
             .expect("first-attempt claim still follows the disclosure directly");
+    }
+
+    #[test]
+    fn send_transition_header_accepts_rotated_action_actor() {
+        let plan = send_plan(digest(31));
+        let plan_id = FederationOperationId::from_bytes([30; 32]);
+        let retry_id = FederationOperationId::from_bytes([32; 32]);
+        let rotated_actor = MemberId::new(2).expect("rotated actor");
+        let retry_signers = vec![rotated_actor];
+        let retry = FederationBarkActionTransition::signing_attempt_advanced(
+            plan_id,
+            plan_id,
+            &plan,
+            rotated_actor,
+            2,
+            retry_signers.clone(),
+        )
+        .expect("retry transition");
+        let action = FederationBarkActionRecord {
+            action_id: plan.action_id,
+            quote: plan.quote.clone(),
+            payment_hash: plan.payment_hash,
+            action_kind: Some(plan.kind),
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            signing_retry_phase: Some(FederationBarkSemanticPhase::SendPlanned),
+            actor: rotated_actor,
+            attempt: 2,
+            origin_operation_id: plan.predecessor_operation_id,
+            origin_operation_index: 0,
+            latest_operation_id: retry_id,
+            latest_operation_index: 2,
+            plan_operation_id: Some(plan_id),
+            predecessor_operation_id: Some(plan_id),
+            operation_commitment: digest(33),
+            operation: FederationBarkOperation::ActionTransition(retry.clone()),
+            quote_settled_operation_index: None,
+        };
+        let mut htlcs = retry;
+        htlcs.phase = FederationBarkSemanticPhase::SendHtlcsCosigned;
+        htlcs.predecessor_operation_id = retry_id;
+        htlcs.actor = rotated_actor;
+        validate_send_transition_header(&action, plan_id, &plan, &htlcs)
+            .expect("rotated standby actor must be accepted by validate_send_transition_header");
+
+        // Stale primary plan.actor must be rejected once action.actor rotated away.
+        let mut stale_primary = htlcs;
+        stale_primary.actor = plan.actor;
+        assert!(validate_send_transition_header(&action, plan_id, &plan, &stale_primary).is_err());
     }
 
     #[test]

@@ -1545,8 +1545,10 @@ where
                 r#"
                 SELECT id
                 FROM mint_quote
-                WHERE amount_paid = 0
-                  AND amount_issued = 0
+                WHERE (
+                    (amount_paid = 0 AND amount_issued = 0)
+                    OR LOWER(payment_method) != 'bolt11'
+                )
                   AND id > :start_after
                 ORDER BY id
                 LIMIT :limit
@@ -1556,8 +1558,10 @@ where
                 r#"
                 SELECT id
                 FROM mint_quote
-                WHERE amount_paid = 0
-                  AND amount_issued = 0
+                WHERE (
+                    (amount_paid = 0 AND amount_issued = 0)
+                    OR LOWER(payment_method) != 'bolt11'
+                )
                 ORDER BY id
                 LIMIT :limit
                 "#

@@ -567,7 +567,7 @@ impl FederationNode {
                         return Ok(());
                     }
                     config
-                        .validate_federated_swap_submission_async(swap.request.clone())
+                        .validate_federated_swap_operation_submission_async(swap.clone())
                         .await?;
                     config.record_verified_operation_admission(operation_id, swap.request.inputs());
                     return Ok(());

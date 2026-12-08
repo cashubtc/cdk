@@ -872,3 +872,230 @@ async fn state_transfer_preserves_internal_melt_settlement_for_post_checkpoint_m
         recovery.materialized_state_digest
     );
 }
+
+#[tokio::test]
+async fn single_op_apply_preserves_internal_melt_settlement_across_state_transfer() {
+    let (mut public_config, first_private, second_private, third_private) =
+        transport_config_three();
+    public_config.checkpoint_policy =
+        FederationCheckpointPolicy::new(5, 5).expect("checkpoint policy");
+    let first =
+        federation_route_state_for_private(public_config.clone(), first_private.clone()).await;
+    let second =
+        federation_route_state_for_private(public_config.clone(), second_private.clone()).await;
+    let config = first
+        .mint
+        .federation_config()
+        .expect("federation config")
+        .clone();
+
+    let quote_id = QuoteId::new();
+    let description = FakeInvoiceDescription {
+        pay_invoice_state: MeltQuoteState::Pending,
+        check_payment_state: MeltQuoteState::Pending,
+        pay_err: false,
+        check_err: false,
+    };
+    let invoice = create_fake_invoice(
+        1_000,
+        serde_json::to_string(&description).expect("fake invoice description"),
+    );
+    let invoice_str = invoice.to_string();
+
+    let mint_quote_env = config.mint_quote_operation(
+        quote_id.clone(),
+        cdk::mint::MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+            amount: Amount::from(1),
+            unit: CurrencyUnit::Sat,
+            description: None,
+            pubkey: None,
+        }),
+        cdk::mint::MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: quote_id.to_string(),
+            request: invoice_str.clone(),
+            amount: Some(Amount::from(1)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+            state: MintQuoteState::Unpaid,
+            expiry: Some(4_000_000_000),
+            pubkey: None,
+        }),
+    );
+
+    let melt_quote_id = QuoteId::new();
+    let melt_quote_env = config.melt_quote_operation(
+        melt_quote_id.clone(),
+        cdk::MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+            request: invoice,
+            unit: CurrencyUnit::Sat,
+            options: None,
+        }),
+        cdk::MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+            quote: melt_quote_id.clone(),
+            amount: Amount::from(1),
+            fee_reserve: Amount::from(1),
+            state: MeltQuoteState::Unpaid,
+            expiry: 4_000_000_000,
+            payment_preimage: None,
+            change: None,
+            request: Some(invoice_str),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::Known(KnownMethod::Bolt11),
+        }),
+        cdk::federation::FederationMeltQuoteMetadata::default(),
+    );
+
+    let melt_env = config
+        .melt_operation(cdk::nuts::MeltRequest::new(
+            melt_quote_id,
+            vec![
+                proof_for_amount(&first, 1, "r2-2-01-internal-melt-a"),
+                proof_for_amount(&first, 1, "r2-2-01-internal-melt-b"),
+            ],
+            None,
+        ))
+        .expect("internal melt op");
+
+    // Apply MintQuote(Q), MeltQuote(M), Melt(M) in session 0.
+    for envelope in [mint_quote_env, melt_quote_env, melt_env] {
+        apply_to_both(&first, &second, envelope).await;
+    }
+
+    // Advance past the replay validity window twice so the scheduled checkpoint
+    // at index 5 has a state-transfer validity window starting strictly after
+    // Melt(M) at index 2 (pruning Melt(M) from the installed member's conflict
+    // keys).
+    let session_step = cdk::federation::FEDERATION_OPERATION_VALIDITY_SESSIONS + 4;
+    let mut current_session = 0;
+    for _ in 0..2 {
+        current_session += session_step;
+        for state in [&first, &second] {
+            state
+                .federation
+                .consensus()
+                .expect("consensus")
+                .lock()
+                .await
+                .begin_aleph_bft_session(current_session)
+                .expect("advance session past validity window");
+        }
+        apply_to_both(
+            &first,
+            &second,
+            mint_quote_envelope(&first, &QuoteId::new())
+                .for_session(current_session, &first_private)
+                .expect("stamp dummy quote for later session"),
+        )
+        .await;
+    }
+    let later_session = current_session;
+
+    let scheduled = first
+        .mint
+        .localstore()
+        .get_federation_checkpoint(FederationCheckpointSelector::Latest(
+            FederationCheckpointKind::Scheduled,
+        ))
+        .await
+        .expect("scheduled checkpoint lookup")
+        .expect("scheduled checkpoint");
+    assert_eq!(scheduled.journal_next_index, 5);
+    let scheduled_id = scheduled.id().expect("scheduled checkpoint id");
+    let mut signatures = Vec::new();
+    for state in [&first, &second] {
+        signatures.extend(
+            state
+                .mint
+                .localstore()
+                .get_federation_checkpoint_signatures(scheduled_id)
+                .await
+                .expect("scheduled checkpoint signatures"),
+        );
+    }
+    let scheduled_quorum = FederationCheckpointQuorum::new(scheduled.clone(), signatures);
+    scheduled_quorum
+        .verify(&public_config)
+        .expect("scheduled checkpoint quorum");
+
+    // Post-checkpoint operation: Mint(Q) on the internally settled mint quote.
+    let (mint_env, _mint_out) =
+        mint_operation_envelope(&first, &quote_id, b"r2-2-01-post-checkpoint-mint");
+    let mint_env = mint_env
+        .for_session(later_session, &first_private)
+        .expect("stamp mint op for later session");
+    let mint_op_id = mint_env.operation_id().expect("mint op id");
+    apply_to_both(&first, &second, mint_env).await;
+    let first_mint_entry = first
+        .mint
+        .localstore()
+        .get_federation_journal_entry(
+            cdk_common::database::mint::FederationJournalEntryKey::Operation(mint_op_id),
+            None,
+        )
+        .await
+        .expect("first mint entry")
+        .expect("first mint entry");
+    assert_eq!(
+        first_mint_entry.status(),
+        FederationOperationStatus::Applied
+    );
+
+    // Wiped member 3 installs state transfer at checkpoint 4 (window starts at
+    // index 3, so Melt(M) at index 2 is pruned below history_start), then
+    // applies post-checkpoint Mint(Q) via the single-op apply path.
+    let third =
+        federation_route_state_for_private(public_config.clone(), third_private.clone()).await;
+    let first_member = public_config
+        .member(first_private.member_id)
+        .expect("first member");
+    let client = FederationRestPeerClient::new_with_config(
+        RouterFederationTransport::new(
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(first.clone()),
+        ),
+        &public_config,
+        third_private.clone(),
+        FederationPeerSyncConfig::default(),
+    )
+    .expect("transfer client");
+
+    let window = client
+        .download_state_transfer_window_from_member(first_member, &scheduled_quorum)
+        .await
+        .expect("download validity window");
+    assert!(
+        window.bounds.journal_start > 2,
+        "Melt(M) at index 2 must lie below the state-transfer validity window (got journal_start={})",
+        window.bounds.journal_start
+    );
+
+    client
+        .transfer_state_from_member(&third.mint, first_member, &scheduled_quorum)
+        .await
+        .expect("install state transfer");
+
+    let mut accepted_entry = first_mint_entry.clone();
+    accepted_entry.application = cdk::federation::FederationApplicationState::Accepted {};
+    let mut tx = third
+        .mint
+        .localstore()
+        .begin_transaction()
+        .await
+        .expect("begin tx");
+    tx.add_federation_journal_entry(&accepted_entry)
+        .await
+        .expect("persist accepted mint entry");
+    tx.commit().await.expect("commit accepted mint entry");
+
+    let applied = third
+        .mint
+        .apply_accepted_federation_operation(&accepted_entry)
+        .await
+        .expect("single-op apply must honor state-transfer history_start for internal melt");
+    assert!(applied);
+    assert_eq!(live_digest(&third).await, live_digest(&first).await);
+}

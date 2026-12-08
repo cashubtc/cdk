@@ -8566,7 +8566,9 @@ async fn failed_federation_melt_quote_check_records_terminal_failed_observation(
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    // A failed melt quote is not final: its observation stays live.
+    // Rolling back a pending melt retires the failed attempt's observation from
+    // the live set so a later retry does not deadlock on stale Failed evidence,
+    // while keeping it durably auditable in History.
     let observations = state
         .mint
         .localstore()
@@ -8578,7 +8580,7 @@ async fn failed_federation_melt_quote_check_records_terminal_failed_observation(
         .expect("melt payment observations")
         .into_iter()
         .map(|stored| {
-            assert!(stored.terminal_operation_index.is_none());
+            assert!(stored.terminal_operation_index.is_some());
             stored.record
         })
         .collect::<Vec<_>>();
@@ -9388,5 +9390,156 @@ async fn wait_for_federation_mint_quotes_paid_locally_wakes_immediately_on_state
     assert!(
         paid_started.elapsed() < FEDERATION_MINT_PAYMENT_WAIT_FALLBACK_INTERVAL,
         "event-driven notification should resolve faster than the fallback interval"
+    );
+}
+
+#[cfg(feature = "federation")]
+#[tokio::test]
+async fn cache_post_melt_custom_does_not_cache_pending_and_treats_failed_as_terminal() {
+    let state = Box::pin(create_federated_test_state()).await;
+    let pending_desc = serde_json::to_string(&cdk_fake_wallet::FakeInvoiceDescription {
+        pay_invoice_state: cdk::nuts::MeltQuoteState::Pending,
+        check_payment_state: cdk::nuts::MeltQuoteState::Pending,
+        pay_err: false,
+        check_err: false,
+    })
+    .expect("pending description json");
+    let keyset_id = state
+        .mint
+        .federation_config()
+        .expect("federation config")
+        .public_config()
+        .keysets[0]
+        .id;
+    let change_output = BlindedMessage::new(
+        Amount::from(1),
+        keyset_id,
+        cdk::nuts::PublicKey::from(cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(
+            b"cache-pending-melt-change",
+        )),
+    );
+    let request = create_federated_melt_request(
+        &state,
+        1_000,
+        pending_desc,
+        vec![proof_for_amount(&state, 2, "cache-pending-melt")],
+        Some(vec![change_output]),
+    )
+    .await;
+    let quote_id = request.quote().clone();
+    let payload_value = serde_json::to_value(&request).expect("melt payload json");
+
+    // 1. First POST /v1/melt/bolt11 returns Pending (non-terminal).
+    let first_resp = cache_post_melt_custom(
+        AuthHeader::None,
+        PreferHeader {
+            respond_async: false,
+        },
+        State(state.clone()),
+        Path("bolt11".to_string()),
+        Json(payload_value.clone()),
+    )
+    .await
+    .expect("first melt response");
+    let first_body = axum::body::to_bytes(first_resp.into_body(), usize::MAX)
+        .await
+        .expect("first body");
+    let first_json: cdk::nuts::MeltQuoteBolt11Response<QuoteId> =
+        serde_json::from_slice(&first_body).expect("first melt json");
+    assert_eq!(first_json.state, cdk::nuts::MeltQuoteState::Pending);
+    assert!(first_json.change.is_none());
+
+    // 2. Settle the melt quote to Paid (total_spent = 1 sat -> 1 sat change).
+    let config = state
+        .mint
+        .effective_federation_config()
+        .await
+        .expect("config")
+        .expect("federation config");
+    let paid_env =
+        config.operation_envelope(cdk::federation::FederationOperation::MeltQuotePayment(
+            cdk::federation::FederationMeltQuotePaymentObservation {
+                quote: quote_id.to_string(),
+                observer: config.member_id(),
+                method: PaymentMethod::Known(KnownMethod::Bolt11),
+                state: cdk::nuts::MeltQuoteState::Paid,
+                amount: Amount::from(1),
+                fee_reserve: Amount::from(1),
+                total_spent: Some(Amount::from(1)),
+                payment_id: None,
+                payment_proof: Some("settled-preimage".to_string()),
+            },
+        ));
+    state
+        .submit_federation_envelope(paid_env)
+        .await
+        .expect("submit paid obs")
+        .ensure_accepted()
+        .expect("accept paid obs");
+
+    // 3. Retry identical POST /v1/melt/bolt11: must NOT return stale cached Pending!
+    let second_resp = cache_post_melt_custom(
+        AuthHeader::None,
+        PreferHeader {
+            respond_async: false,
+        },
+        State(state.clone()),
+        Path("bolt11".to_string()),
+        Json(payload_value.clone()),
+    )
+    .await
+    .expect("second melt response");
+    let second_body = axum::body::to_bytes(second_resp.into_body(), usize::MAX)
+        .await
+        .expect("second body");
+    let second_json: cdk::nuts::MeltQuoteBolt11Response<QuoteId> =
+        serde_json::from_slice(&second_body).expect("second melt json");
+    assert_eq!(
+        second_json.state,
+        cdk::nuts::MeltQuoteState::Paid,
+        "non-terminal Pending response must not be cached"
+    );
+    assert!(
+        second_json.change.as_ref().is_some_and(|c| !c.is_empty()),
+        "retried melt after settlement must return Paid with change signatures"
+    );
+
+    // 4. Verify terminal Paid response IS cached via NUT-19.
+    let cache_key = state
+        .cache
+        .calculate_key(&("melt", "bolt11", &request))
+        .expect("cache key");
+    let cached = state
+        .cache
+        .get::<MeltQuoteResponse<QuoteId>>(&cache_key)
+        .await
+        .expect("terminal Paid response must be cached");
+    assert_eq!(cached.state(), cdk::nuts::MeltQuoteState::Paid);
+
+    // 5. Verify federation_melt_quote_is_failed_terminal treats Failed + no saga as terminal failure.
+    let failed_quote_id =
+        finalize_federated_melt_quote_with_description(&state, 1_000, "".to_string()).await;
+    {
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("tx");
+        let mut q = tx
+            .get_melt_quote(&failed_quote_id)
+            .await
+            .expect("get quote")
+            .expect("quote");
+        tx.update_melt_quote_state(&mut q, cdk::nuts::MeltQuoteState::Failed, None)
+            .await
+            .expect("set failed");
+        tx.commit().await.expect("commit");
+    }
+    assert!(
+        federation_melt_quote_is_failed_terminal(&state, &failed_quote_id)
+            .await
+            .expect("check failed terminal"),
+        "MeltQuoteState::Failed with no saga must be treated as failed terminal"
     );
 }

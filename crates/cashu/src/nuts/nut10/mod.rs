@@ -373,15 +373,25 @@ pub trait SpendingConditionVerification {
     /// This is the main entry point for spending condition verification.
     /// It checks if any input has SIG_ALL and dispatches to the appropriate verification path.
     fn verify_spending_conditions(&self) -> Result<(), Error> {
+        self.verify_spending_conditions_at(crate::util::unix_time())
+    }
+
+    /// Verify spending conditions for this transaction at an explicit Unix
+    /// timestamp `now`.
+    ///
+    /// Identical to [`Self::verify_spending_conditions`] except locktime
+    /// comparisons evaluate against `now` instead of reading the local system
+    /// clock.
+    fn verify_spending_conditions_at(&self, now: u64) -> Result<(), Error> {
         // Check if any input has SIG_ALL flag
         if self.has_at_least_one_sig_all()? {
             // at least one input has SIG_ALL
-            self.verify_full_sig_all_check()
+            self.verify_full_sig_all_check_at(now)
         } else {
             // none of the inputs are SIG_ALL, so we can simply check
             // each independently and verify any spending conditions
             // that may - or may not - be there.
-            self.verify_inputs_individually()
+            self.verify_inputs_individually_at(now)
         }
     }
 
@@ -389,6 +399,12 @@ pub trait SpendingConditionVerification {
     ///
     /// When SIG_ALL is set, all proofs in the transaction must be signed together.
     fn verify_full_sig_all_check(&self) -> Result<(), Error> {
+        self.verify_full_sig_all_check_at(crate::util::unix_time())
+    }
+
+    /// Verify spending conditions when SIG_ALL is present at an explicit Unix
+    /// timestamp `now`.
+    fn verify_full_sig_all_check_at(&self, now: u64) -> Result<(), Error> {
         debug_assert!(
             self.has_at_least_one_sig_all()?,
             "verify_full_sig_all_check() called on proofs without SIG_ALL. This shouldn't happen"
@@ -405,10 +421,10 @@ pub trait SpendingConditionVerification {
         // Dispatch based on secret kind
         match first_secret.kind() {
             Kind::P2PK => {
-                nut11::verify_sig_all_p2pk(first_input, self.sig_all_msg_to_sign())?;
+                nut11::verify_sig_all_p2pk_at(first_input, self.sig_all_msg_to_sign(), now)?;
             }
             Kind::HTLC => {
-                nut14::verify_sig_all_htlc(first_input, self.sig_all_msg_to_sign())?;
+                nut14::verify_sig_all_htlc_at(first_input, self.sig_all_msg_to_sign(), now)?;
             }
         }
 
@@ -421,6 +437,12 @@ pub trait SpendingConditionVerification {
     /// are verified independently rather than as a group.
     /// This function will NOT be called if any input has SIG_ALL.
     fn verify_inputs_individually(&self) -> Result<(), Error> {
+        self.verify_inputs_individually_at(crate::util::unix_time())
+    }
+
+    /// Verify spending conditions for each input individually at an explicit
+    /// Unix timestamp `now`.
+    fn verify_inputs_individually_at(&self, now: u64) -> Result<(), Error> {
         debug_assert!(
             !(self.has_at_least_one_sig_all()?),
             "verify_inputs_individually() called on SIG_ALL. This shouldn't happen"
@@ -440,10 +462,10 @@ pub trait SpendingConditionVerification {
 
                 match secret.kind() {
                     Kind::P2PK => {
-                        proof.verify_p2pk()?;
+                        proof.verify_p2pk_at(now)?;
                     }
                     Kind::HTLC => {
-                        proof.verify_htlc()?;
+                        proof.verify_htlc_at(now)?;
                     }
                 }
             }

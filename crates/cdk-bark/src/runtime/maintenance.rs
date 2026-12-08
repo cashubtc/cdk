@@ -756,7 +756,8 @@ impl FederatedBarkRuntime {
         )?;
         self.apply_emergency_exit_registered(projection, accepted_plan, registered_entry)
             .await?;
-        let bark_plan = self.bark_exit_plan(projection, &plan)?;
+        let mut bark_plan = self.bark_exit_plan(projection, &plan)?;
+        bark_plan.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
             .activate_exit(
@@ -774,6 +775,7 @@ impl FederatedBarkRuntime {
                 FederationExitPhase::Claimable
                 | FederationExitPhase::DrainPublished
                 | FederationExitPhase::Confirmed => {
+                    custody_guard.set_exit_tip_hint(evidence.tip_height);
                     let drain = self.wallet.build_exit_drain(&bark_plan).await?;
                     self.wallet.publish_exit_drain(&bark_plan, &drain).await
                 }

@@ -926,13 +926,13 @@ async fn apply_federation_melt_rejects_bad_proof_signature_before_state_changes(
     change_output.amount = Amount::ZERO;
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(
                 quote.to_string(),
                 vec![input],
                 Some(vec![change_output.clone()]),
             ),
-        })),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -980,9 +980,9 @@ async fn apply_federation_melt_rejects_oversized_proof_content_before_state_chan
     let secret_input_y = secret_input.y().expect("oversized secret melt input y");
     let secret_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(secret_quote.to_string(), vec![secret_input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(secret_quote.to_string(), vec![secret_input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &secret_entry).await;
 
@@ -1024,9 +1024,9 @@ async fn apply_federation_melt_rejects_oversized_proof_content_before_state_chan
     let witness_input_y = witness_input.y().expect("oversized witness melt input y");
     let witness_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(witness_quote.to_string(), vec![witness_input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(witness_quote.to_string(), vec![witness_input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &witness_entry).await;
 
@@ -1072,9 +1072,9 @@ async fn apply_federation_melt_rejects_duplicate_inputs_before_state_changes() {
     let input_y = input.y().expect("duplicate melt input y");
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(quote.to_string(), vec![input.clone(), input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(quote.to_string(), vec![input.clone(), input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -1117,9 +1117,9 @@ async fn apply_federation_melt_rejects_p2pk_missing_witness_before_state_changes
     let input_y = input.y().expect("p2pk missing witness melt input y");
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(quote.to_string(), vec![input], None),
-        })),
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(quote.to_string(), vec![input], None),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -1165,13 +1165,13 @@ async fn apply_federation_melt_rejects_non_v3_change_before_state_changes() {
     change_output.amount = Amount::ZERO;
     let melt_entry = appended_entry(
         &mut journal,
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation::new(
+            MeltRequest::new(
                 quote.to_string(),
                 vec![input],
                 Some(vec![change_output.clone()]),
             ),
-        })),
+        ))),
     );
     persist_journal_entry(&localstore, &melt_entry).await;
 
@@ -2811,9 +2811,17 @@ async fn failed_federation_melt_rolls_back_atomically_and_replays() {
         request
     };
     assert!(melt_request_after_replay.is_none());
+    assert!(localstore
+        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+            context: FederationPaymentObservationContext::MeltQuote,
+            quote: &quote.to_string()
+        })
+        .await
+        .expect("live payment observations after rollback replay")
+        .is_empty());
     assert_eq!(
         localstore
-            .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+            .get_federation_payment_observations(FederationPaymentObservationSelection::History {
                 context: FederationPaymentObservationContext::MeltQuote,
                 quote: &quote.to_string()
             })
@@ -3975,7 +3983,7 @@ async fn stale_pending_melt_observation_after_failed_rollback_is_idempotent() {
         vec![None, None]
     );
     let observations = localstore
-        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+        .get_federation_payment_observations(FederationPaymentObservationSelection::History {
             context: FederationPaymentObservationContext::MeltQuote,
             quote: &quote.to_string(),
         })
@@ -4107,7 +4115,7 @@ async fn real_policy_failed_melt_observations_rollback_from_stored_quorum() {
     );
 
     let observations_after_conflict = localstore
-        .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+        .get_federation_payment_observations(FederationPaymentObservationSelection::History {
             context: FederationPaymentObservationContext::MeltQuote,
             quote: &quote.to_string(),
         })
@@ -4778,5 +4786,600 @@ async fn apply_federation_melt_crash_between_setup_and_internal_settlement_does_
             .await
             .expect("second proof states"),
         vec![None, None]
+    );
+}
+
+#[tokio::test]
+async fn bolt11_and_bolt12_melt_quote_operations_reject_underquoted_response_amount() {
+    use cdk_common::mint::{MeltPaymentRequest, MeltQuote};
+    use cdk_common::nuts::{
+        MeltQuoteBolt11Response, MeltQuoteBolt12Request, MeltQuoteBolt12Response,
+    };
+    use cdk_common::payment::OutgoingPaymentOptions;
+
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Bolt11: 10,000-sat invoice forged with response.amount = 1 sat.
+    let request = pending_melt_quote_request(10_000_000);
+    let quote_id = QuoteId::new();
+    let MeltQuoteRequest::Bolt11(ref bolt11_req) = request else {
+        panic!("expected bolt11 request");
+    };
+    let forged_response = MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+        quote: quote_id.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(bolt11_req.request.to_string()),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::BOLT11,
+    });
+    let forged_envelope = runtime_config.melt_quote_operation(
+        quote_id.clone(),
+        request.clone(),
+        forged_response,
+        FederationMeltQuoteMetadata::default(),
+    );
+    let forged_entry = appended_entry(&mut journal, forged_envelope);
+    persist_journal_entry(&localstore, &forged_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&forged_entry))
+        .await
+        .expect_err("forged 1-sat Bolt11 melt quote for 10,000-sat invoice must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::IncorrectQuoteAmount | Error::InvalidPaymentRequest
+        ),
+        "unexpected error for underquoted Bolt11 melt quote: {err}"
+    );
+    assert!(localstore
+        .get_melt_quote(&quote_id)
+        .await
+        .expect("lookup forged bolt11 quote")
+        .is_none());
+
+    // 2. Defense-in-depth: OutgoingPaymentOptions::from_melt_quote_with_fee must also reject
+    // an underquoted Bolt11 quote before dispatching payment.
+    let bad_quote = MeltQuote::from_db(
+        QuoteId::new(),
+        CurrencyUnit::Sat,
+        MeltPaymentRequest::Bolt11 {
+            bolt11: bolt11_req.request.clone(),
+        },
+        1,
+        1,
+        MeltQuoteState::Pending,
+        4_000_000_000,
+        None,
+        None,
+        None,
+        0,
+        None,
+        PaymentMethod::BOLT11,
+        None,
+        None,
+        Vec::new(),
+        None,
+    )
+    .expect("construct underquoted bolt11 MeltQuote");
+    assert!(
+        OutgoingPaymentOptions::from_melt_quote_with_fee(bad_quote).is_err(),
+        "OutgoingPaymentOptions must refuse to dispatch underquoted Bolt11 melt"
+    );
+
+    // 3. Bolt12: 50,000-sat offer forged with response.amount = 1 sat.
+    let offer_str = {
+        use cdk_common::bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+        use lightning::offers::offer::OfferBuilder;
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[7_u8; 32]).expect("secret key");
+        let kp = Keypair::from_secret_key(&secp, &sk);
+        OfferBuilder::new(kp.public_key())
+            .amount_msats(50_000_000)
+            .build()
+            .expect("bolt12 offer")
+            .to_string()
+    };
+    let bolt12_quote_id = QuoteId::new();
+    let bolt12_request = MeltQuoteRequest::Bolt12(MeltQuoteBolt12Request {
+        request: offer_str.clone(),
+        unit: CurrencyUnit::Sat,
+        options: None,
+    });
+    let forged_bolt12_response = MeltQuoteCreateResponse::Bolt12(MeltQuoteBolt12Response {
+        quote: bolt12_quote_id.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(offer_str),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::BOLT12,
+    });
+    let forged_bolt12_entry = appended_entry(
+        &mut journal,
+        runtime_config.melt_quote_operation(
+            bolt12_quote_id.clone(),
+            bolt12_request,
+            forged_bolt12_response,
+            FederationMeltQuoteMetadata::default(),
+        ),
+    );
+    persist_journal_entry(&localstore, &forged_bolt12_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&forged_bolt12_entry))
+        .await
+        .expect_err("forged 1-sat Bolt12 melt quote for 50,000-sat offer must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::IncorrectQuoteAmount | Error::InvalidPaymentRequest
+        ),
+        "unexpected error for underquoted Bolt12 melt quote: {err}"
+    );
+}
+
+#[tokio::test]
+async fn retried_melt_after_failed_rollback_finalizes_paid_without_competing_quorums() {
+    let policy = FederationPaymentObservationPolicy::member_quorum(2);
+    let runtime_config = runtime_config_with_payment_policy(policy);
+    let (mint, localstore) =
+        federated_test_mint_with_backend_agnostic_payment(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let (quote, _input_ys) =
+        setup_pending_federated_melt(&mint, &localstore, &runtime_config, &mut journal).await;
+
+    // Attempt 1 fails with a 2-of-3 Failed quorum, rolling the quote back Pending -> Unpaid.
+    for observer in [1_u16, 2] {
+        let failed = appended_entry(
+            &mut journal,
+            melt_payment_observation_envelope(
+                &runtime_config,
+                &quote,
+                MeltPaymentObservationFixture {
+                    observer,
+                    state: MeltQuoteState::Failed,
+                    amount: Amount::from(1),
+                    fee_reserve: Amount::from(1),
+                    payment_id: None,
+                    payment_proof: None,
+                },
+            ),
+        );
+        persist_and_apply_entry(&mint, &failed).await;
+    }
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote after rollback")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Unpaid
+    );
+
+    // A late Member 3 Failed observation arriving while Unpaid must be retired
+    // before Attempt 2 begins so it cannot interfere with Attempt 2.
+    let mut next_index = journal.next_index();
+    let mut prev_digest = journal.latest_order_digest();
+    let mut next_chained_entry = |envelope: FederationOperationEnvelope| {
+        let mut entry = accepted_entry_without_journal(next_index, envelope);
+        entry.previous_order_digest = prev_digest;
+        entry.order_digest = FederationJournalDigest::from_bytes([(next_index + 50) as u8; 32]);
+        prev_digest = entry.order_digest;
+        next_index += 1;
+        entry
+    };
+    let late_m3_failed = next_chained_entry(melt_payment_observation_envelope(
+        &runtime_config,
+        &quote,
+        MeltPaymentObservationFixture {
+            observer: 3,
+            state: MeltQuoteState::Failed,
+            amount: Amount::from(1),
+            fee_reserve: Amount::from(1),
+            payment_id: None,
+            payment_proof: None,
+        },
+    ));
+    persist_and_apply_entry(&mint, &late_m3_failed).await;
+
+    // Attempt 2 submits a fresh melt for the same quote (Unpaid -> Pending).
+    let attempt_2_inputs = vec![
+        proof_for_runtime(&runtime_config, "retry-melt-input-1"),
+        proof_for_runtime(&runtime_config, "retry-melt-input-2"),
+    ];
+    let attempt_2_ys: Vec<PublicKey> = attempt_2_inputs
+        .iter()
+        .map(|p| p.y().expect("proof y"))
+        .collect();
+    let attempt_2_melt = next_chained_entry(
+        runtime_config
+            .melt_operation(MeltRequest::new(quote.clone(), attempt_2_inputs, None))
+            .expect("attempt 2 melt op"),
+    );
+    persist_and_apply_entry(&mint, &attempt_2_melt).await;
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote after attempt 2")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Pending
+    );
+
+    // Attempt 2 succeeds with a 2-of-3 Paid quorum.
+    for observer in [1_u16, 2] {
+        let paid = next_chained_entry(melt_payment_observation_envelope(
+            &runtime_config,
+            &quote,
+            MeltPaymentObservationFixture {
+                observer,
+                state: MeltQuoteState::Paid,
+                amount: Amount::from(1),
+                fee_reserve: Amount::from(1),
+                payment_id: None,
+                payment_proof: Some("attempt-2-preimage"),
+            },
+        ));
+        persist_and_apply_entry(&mint, &paid).await;
+    }
+
+    let final_quote = localstore
+        .get_melt_quote(&quote)
+        .await
+        .expect("final quote lookup")
+        .expect("final quote");
+    assert_eq!(
+        final_quote.state,
+        MeltQuoteState::Paid,
+        "retried melt must finalize to Paid instead of deadlocking on retired Attempt 1 Failed observations"
+    );
+    assert_eq!(
+        localstore
+            .get_proofs_states(&attempt_2_ys)
+            .await
+            .expect("attempt 2 proof states"),
+        vec![Some(State::Spent), Some(State::Spent)]
+    );
+}
+
+#[tokio::test]
+async fn non_actor_member_submits_failed_melt_observation_promptly_on_idle_federation() {
+    let mut configs = runtime_configs();
+    let author_config = configs.remove(0);
+    let follower_config = configs.remove(0);
+
+    // Author and follower share a payment backend so the follower observes
+    // the Failed outgoing payment status once the author attempts payment.
+    let shared_wallet: DynMintPayment = std::sync::Arc::new(cdk_fake_wallet::FakeWallet::new(
+        cdk_common::common::FeeReserve {
+            min_fee_reserve: Amount::from(1),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        0,
+        CurrencyUnit::Sat,
+    ));
+
+    let (author, _author_store) =
+        federated_test_mint_with_payment_processor(author_config.clone(), shared_wallet.clone())
+            .await;
+    let (follower, _follower_store) =
+        federated_test_mint_with_payment_processor(follower_config.clone(), shared_wallet).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let quote = QuoteId::new();
+    let quote_request = fake_melt_quote_request(1_000, MeltQuoteState::Failed);
+    let MeltQuoteRequest::Bolt11(bolt11_request) = &quote_request else {
+        panic!("bolt11 quote request");
+    };
+    let quote_entry = appended_entry(
+        &mut journal,
+        author_config.melt_quote_operation(
+            quote.clone(),
+            quote_request.clone(),
+            test_melt_quote_response(&quote, &quote_request),
+            cdk_common::federation::FederationMeltQuoteMetadata {
+                created_time: 1_700_000_000,
+                request_lookup_id: Some(cdk_common::payment::PaymentIdentifier::PaymentHash(
+                    *bolt11_request.request.payment_hash().as_ref(),
+                )),
+                extra_json: None,
+                estimated_blocks: None,
+            },
+        ),
+    );
+    persist_and_apply_entry(&author, &quote_entry).await;
+    persist_and_apply_entry(&follower, &quote_entry).await;
+
+    let melt_entry = appended_entry(
+        &mut journal,
+        author_config
+            .melt_operation(MeltRequest::new(
+                quote.clone(),
+                vec![
+                    proof_for_runtime(&author_config, "idle-fail-input-1"),
+                    proof_for_runtime(&author_config, "idle-fail-input-2"),
+                ],
+                None,
+            ))
+            .expect("melt op"),
+    );
+    persist_and_apply_entry(&author, &melt_entry).await;
+    persist_and_apply_entry(&follower, &melt_entry).await;
+
+    // Author attempts payment and gets Failed (writing Failed to shared backend).
+    let author_obs = author
+        .probe_federation_melt_quote_payment(&quote)
+        .await
+        .expect("author probe")
+        .expect("author must observe Failed");
+    assert_eq!(author_obs.state, MeltQuoteState::Failed);
+
+    // Without advancing the journal (idle federation, author still holds lease),
+    // the non-actor follower probes and must ALSO submit Failed so MemberQuorum can roll back.
+    let follower_obs = follower
+        .probe_federation_melt_quote_payment(&quote)
+        .await
+        .expect("follower probe");
+    assert_eq!(
+        follower_obs.as_ref().map(|obs| obs.state),
+        Some(MeltQuoteState::Failed),
+        "non-actor member must emit Failed when backend authoritatively reports Failed"
+    );
+}
+
+#[tokio::test]
+async fn internal_bolt11_melt_rejects_mpp_and_mismatched_amount() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let invoice = cdk_fake_wallet::create_fake_invoice(2_000, "internal bolt11 quote".to_string());
+
+    // Create a 2-sat Bolt11 mint quote for the invoice.
+    let mint_quote = QuoteId::new();
+    let mint_quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(
+            mint_quote.clone(),
+            bolt11_quote_request(2),
+            MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+                quote: mint_quote.to_string(),
+                request: invoice.to_string(),
+                amount: Some(Amount::from(2)),
+                unit: Some(CurrencyUnit::Sat),
+                method: PaymentMethod::Known(KnownMethod::Bolt11),
+                amount_paid: Amount::ZERO,
+                amount_issued: Amount::ZERO,
+                updated_at: 0,
+                state: MintQuoteState::Unpaid,
+                expiry: None,
+                pubkey: None,
+            }),
+        ),
+    );
+    persist_and_apply_entry(&mint, &mint_quote_entry).await;
+
+    // Create a 1-sat MPP melt quote referencing the same 2-sat invoice.
+    let melt_quote = QuoteId::new();
+    let mpp_request = MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+        request: invoice.clone(),
+        unit: CurrencyUnit::Sat,
+        options: Some(cdk_common::MeltOptions::new_mpp(1_000)),
+    });
+    let mpp_response = MeltQuoteCreateResponse::Bolt11(MeltQuoteBolt11Response {
+        quote: melt_quote.clone(),
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        state: MeltQuoteState::Unpaid,
+        expiry: 4_000_000_000,
+        payment_preimage: None,
+        change: None,
+        request: Some(invoice.to_string()),
+        unit: Some(CurrencyUnit::Sat),
+        method: PaymentMethod::Known(KnownMethod::Bolt11),
+    });
+    let melt_quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.melt_quote_operation(
+            melt_quote.clone(),
+            mpp_request,
+            mpp_response,
+            FederationMeltQuoteMetadata::default(),
+        ),
+    );
+    persist_and_apply_entry(&mint, &melt_quote_entry).await;
+
+    // Submit a melt with 2 sats of inputs (>= mint_quote.amount) and expect definitive rejection.
+    let proofs = vec![
+        proof_for_runtime(&runtime_config, "internal-mpp-input-1"),
+        proof_for_runtime(&runtime_config, "internal-mpp-input-2"),
+    ];
+    let melt_entry = appended_entry(
+        &mut journal,
+        runtime_config
+            .melt_operation(MeltRequest::new(melt_quote.clone(), proofs, None))
+            .expect("melt operation"),
+    );
+    persist_journal_entry(&localstore, &melt_entry).await;
+
+    let err = mint
+        .apply_federation_journal_entries(std::slice::from_ref(&melt_entry))
+        .await
+        .expect_err("MPP internal Bolt11 melt must be rejected");
+    assert!(
+        matches!(
+            err,
+            Error::InternalMultiPartMeltQuote | Error::IncorrectQuoteAmount
+        ),
+        "unexpected error: {err}"
+    );
+    assert!(err.is_definitive_failure());
+
+    let stored_mint_quote = localstore
+        .get_mint_quote(&mint_quote)
+        .await
+        .expect("mint quote lookup")
+        .expect("mint quote");
+    assert_eq!(stored_mint_quote.state(), MintQuoteState::Unpaid);
+    assert_eq!(stored_mint_quote.amount_paid().value(), 0);
+}
+
+#[tokio::test]
+async fn over_reserve_paid_melt_observation_finalizes_with_zero_change() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let (quote, input_ys) =
+        setup_pending_federated_melt(&mint, &localstore, &runtime_config, &mut journal).await;
+
+    // External payment settled at total_spent = 3 sat (> amount 1 + fee_reserve 1 = 2 sat),
+    // e.g. from msat-to-sat ceiling rounding or an uncapped backend fee.
+    let over_reserve_paid = FederationMeltQuotePaymentObservation {
+        quote: quote.to_string(),
+        observer: MemberId::new(1).expect("member 1"),
+        method: PaymentMethod::Known(KnownMethod::Bolt11),
+        state: MeltQuoteState::Paid,
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        total_spent: Some(Amount::from(3)),
+        payment_id: None,
+        payment_proof: Some("over-reserve-preimage".to_string()),
+    };
+    over_reserve_paid
+        .validate_settlement()
+        .expect("over-reserve paid observation must pass validate_settlement");
+
+    let paid_entry = appended_entry(
+        &mut journal,
+        runtime_config.operation_envelope(FederationOperation::MeltQuotePayment(over_reserve_paid)),
+    );
+    persist_and_apply_entry(&mint, &paid_entry).await;
+
+    let final_quote = localstore
+        .get_melt_quote(&quote)
+        .await
+        .expect("quote lookup")
+        .expect("quote");
+    assert_eq!(final_quote.state, MeltQuoteState::Paid);
+    assert_eq!(
+        localstore
+            .get_proofs_states(&input_ys)
+            .await
+            .expect("proof states"),
+        vec![Some(State::Spent), Some(State::Spent)]
+    );
+    assert!(
+        localstore
+            .get_blind_signatures_for_quote(&quote)
+            .await
+            .expect("change sigs")
+            .is_empty(),
+        "over-reserve melt must issue zero change signatures"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_post_window_melt_with_fresh_operation_id_rejects_cleanly_in_batch() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // Create a melt quote and settle Attempt 1 (op_1) to Paid.
+    let quote = QuoteId::new();
+    let quote_request = pending_melt_quote_request(1_000);
+    let quote_entry = appended_entry(
+        &mut journal,
+        melt_quote_op(&runtime_config, quote.clone(), quote_request),
+    );
+    persist_and_apply_entry(&mint, &quote_entry).await;
+
+    let proofs = vec![
+        proof_for_runtime(&runtime_config, "dup-melt-op-input-1"),
+        proof_for_runtime(&runtime_config, "dup-melt-op-input-2"),
+    ];
+    let melt_request = MeltRequest::new(quote.clone(), proofs, None);
+    let op_1_env = runtime_config
+        .melt_operation(melt_request.clone())
+        .expect("op 1 melt");
+    let op_1_entry = appended_entry(&mut journal, op_1_env);
+    persist_and_apply_entry(&mint, &op_1_entry).await;
+
+    let paid_entry = appended_entry(
+        &mut journal,
+        melt_payment_observation_envelope(
+            &runtime_config,
+            &quote,
+            MeltPaymentObservationFixture {
+                observer: 1,
+                state: MeltQuoteState::Paid,
+                amount: Amount::from(1),
+                fee_reserve: Amount::from(1),
+                payment_id: None,
+                payment_proof: Some("dup-melt-preimage"),
+            },
+        ),
+    );
+    persist_and_apply_entry(&mint, &paid_entry).await;
+    assert_eq!(
+        localstore
+            .get_melt_quote(&quote)
+            .await
+            .expect("quote lookup")
+            .expect("quote")
+            .state,
+        MeltQuoteState::Paid
+    );
+
+    // Construct a post-replay-window duplicate Melt(Q) with the exact same
+    // inputs/outputs under a distinct operation_id (op_2 != op_1).
+    let op_2_env =
+        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
+            request: MeltRequest::new(quote.to_string(), melt_request.inputs().to_vec(), None),
+            evaluation_time: Some(1),
+        }));
+    let op_2_id = op_2_env.operation_id().expect("op 2 id");
+    assert_ne!(op_2_id, op_1_entry.operation_id);
+
+    let mut op_2_entry = accepted_entry_without_journal(journal.next_index(), op_2_env);
+    op_2_entry.previous_order_digest = journal.latest_order_digest();
+    op_2_entry.order_digest = FederationJournalDigest::from_bytes([0xCC; 32]);
+    persist_journal_entry(&localstore, &op_2_entry).await;
+
+    // Batch apply with record_definitive_rejections = true must reject op_2
+    // cleanly without committing Applied or crashing on verify_completed_federation_melt_operation.
+    mint.apply_federation_journal_entries_batch(std::slice::from_ref(&op_2_entry), true)
+        .await
+        .expect("batch apply must record definitive rejection cleanly instead of failing");
+
+    let persisted_op_2 = localstore
+        .get_federation_journal_entry(FederationJournalEntryKey::Operation(op_2_id), None)
+        .await
+        .expect("op 2 journal lookup")
+        .expect("op 2 entry");
+    assert_eq!(
+        persisted_op_2.status(),
+        FederationOperationStatus::Rejected,
+        "duplicate post-window melt under fresh operation_id must be Rejected, not Applied"
+    );
+    assert!(
+        localstore
+            .get_completed_operation(&crate::mint::federation::federation_operation_uuid(op_2_id))
+            .await
+            .expect("completed op lookup")
+            .is_none(),
+        "rejected duplicate melt must not have a CompletedOperation"
     );
 }

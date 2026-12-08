@@ -3127,3 +3127,157 @@ async fn scheduled_checkpoint_lineage_does_not_depend_on_quorum_arrival() {
         .expect("bounded end")
         .is_none());
 }
+
+#[tokio::test]
+async fn pre_checkpoint_startup_records_definitive_rejections_and_retries_failed_entries() {
+    let (state, _, _) = federation_route_state().await;
+    let config = state
+        .mint
+        .federation_config()
+        .expect("federation config")
+        .clone();
+    let db = state.mint.localstore();
+
+    // First finalize and apply a valid swap spending `spent_input`.
+    let spent_input = proof_for_amount(&state, 1, "pre-checkpoint-spent");
+    let first_envelope = config
+        .swap_operation(cdk::nuts::SwapRequest::new(
+            vec![spent_input.clone()],
+            vec![swap_output(&state, "pre-checkpoint-first-out")],
+        ))
+        .expect("first swap envelope");
+    let first_payload = {
+        let consensus = state
+            .federation
+            .consensus()
+            .expect("consensus")
+            .lock()
+            .await;
+        let status = consensus.status();
+        FederationAlephBftUnitPayload::new(
+            status.federation_id,
+            status.local_member,
+            status.session,
+            consensus.next_unit_index(),
+            vec![FederationConsensusItem::operation(first_envelope)],
+        )
+        .expect("first payload")
+    };
+    state
+        .federation
+        .apply_finalized_unit(first_payload)
+        .await
+        .expect("apply first swap");
+
+    // Ensure no checkpoint exists yet so startup exercises the !used_checkpoint branch.
+    assert!(db
+        .get_federation_checkpoint_quorum(FederationCheckpointSelector::Trusted)
+        .await
+        .expect("trusted checkpoint lookup")
+        .is_none());
+
+    // Persist a unit containing an unapplied double-spend Swap followed by a valid Swap
+    // without applying them (simulating a crash between finalization persistence and apply).
+    let conflicting_envelope = config
+        .swap_operation(cdk::nuts::SwapRequest::new(
+            vec![spent_input],
+            vec![swap_output(&state, "pre-checkpoint-double-spend-out")],
+        ))
+        .expect("conflicting swap envelope");
+    let conflicting_op_id = conflicting_envelope
+        .operation_id()
+        .expect("conflicting op id");
+    let later_input = proof_for_amount(&state, 1, "pre-checkpoint-later");
+    let later_envelope = config
+        .swap_operation(cdk::nuts::SwapRequest::new(
+            vec![later_input],
+            vec![swap_output(&state, "pre-checkpoint-later-out")],
+        ))
+        .expect("later swap envelope");
+    let later_op_id = later_envelope.operation_id().expect("later op id");
+
+    let payload = {
+        let consensus = state
+            .federation
+            .consensus()
+            .expect("consensus")
+            .lock()
+            .await;
+        let status = consensus.status();
+        FederationAlephBftUnitPayload::new(
+            status.federation_id,
+            status.local_member,
+            status.session,
+            consensus.next_unit_index(),
+            vec![
+                FederationConsensusItem::operation(conflicting_envelope),
+                FederationConsensusItem::operation(later_envelope),
+            ],
+        )
+        .expect("payload")
+    };
+    let (finalized_items, entries) = {
+        let consensus = state
+            .federation
+            .consensus()
+            .expect("consensus")
+            .lock()
+            .await;
+        let mut next = consensus.clone();
+        let finalized_start = next.finalized_items().len();
+        let responses = next.finalize_unit(payload).expect("finalize unit");
+        let finalized_items = next.finalized_items()[finalized_start..].to_vec();
+        let entries = responses
+            .into_iter()
+            .filter_map(|response| match response.outcome {
+                FederationJournalAppendOutcome::Appended(entry) => Some(entry),
+                FederationJournalAppendOutcome::Duplicate(_) => None,
+            })
+            .collect::<Vec<_>>();
+        (finalized_items, entries)
+    };
+    state
+        .federation
+        .persist_finalization(&finalized_items, &entries)
+        .await
+        .expect("persist unapplied double-spend + valid suffix");
+
+    // Also mark the later entry as Failed to verify pre-checkpoint startup retries Failed entries too.
+    let mut tx = db.begin_transaction().await.expect("begin tx");
+    tx.set_federation_operation_application_state(
+        later_op_id,
+        &cdk::federation::FederationApplicationState::Failed {},
+    )
+    .await
+    .expect("mark later entry Failed");
+    tx.commit().await.expect("commit Failed status");
+
+    // Startup without any checkpoint must record the double-spend as Rejected,
+    // retry and apply the Failed entry, and boot healthy.
+    let (restarted_consensus, _) = crate::create_federation_runtime_state(&state.mint)
+        .await
+        .expect("pre-checkpoint startup must not crash-loop on unapplied definitive rejection");
+    let restarted_consensus = restarted_consensus.expect("consensus");
+    let restarted_guard = restarted_consensus.lock().await;
+    assert_eq!(
+        restarted_guard
+            .journal()
+            .entry_by_operation_id(conflicting_op_id)
+            .expect("conflicting entry in consensus journal")
+            .status(),
+        FederationOperationStatus::Rejected
+    );
+    assert_eq!(
+        restarted_guard
+            .journal()
+            .entry_by_operation_id(later_op_id)
+            .expect("later entry in consensus journal")
+            .status(),
+        FederationOperationStatus::Applied
+    );
+    let frontier = db
+        .get_federation_checkpoint_frontier()
+        .await
+        .expect("frontier");
+    assert_eq!(frontier.application_next_index, frontier.journal_next_index);
+}

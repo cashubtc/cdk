@@ -716,9 +716,9 @@ impl Driver {
         match self.path {
             Path::Standalone => self.mint.process_swap_request(request).await.map(drop),
             Path::Federated { .. } => {
-                self.apply(FederationOperation::Swap(FederationSwapOperation {
+                self.apply(FederationOperation::Swap(FederationSwapOperation::new(
                     request,
-                }))
+                )))
                 .await
             }
         }
@@ -768,13 +768,13 @@ impl Driver {
             }
             Path::Federated { .. } => {
                 let quote = request.quote().clone();
-                self.apply(FederationOperation::Melt(FederationMeltOperation {
-                    request: MeltRequest::new(
+                self.apply(FederationOperation::Melt(FederationMeltOperation::new(
+                    MeltRequest::new(
                         quote.to_string(),
                         request.inputs().clone(),
                         request.outputs().clone(),
                     ),
-                }))
+                )))
                 .await?;
                 let observation = Box::pin(self.mint.probe_federation_melt_quote_payment(&quote))
                     .await

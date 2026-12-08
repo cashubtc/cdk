@@ -713,7 +713,7 @@ impl Mint {
                     })
                     .map(|stored| stored.record.clone())
                     .collect::<Vec<_>>();
-                self.apply_mint_payment_observations_to_quote_with_history_start(
+                self.apply_mint_payment_observations_to_quote(
                     tx,
                     &mut stored,
                     &observations,

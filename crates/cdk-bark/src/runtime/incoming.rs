@@ -668,7 +668,7 @@ impl FederatedBarkRuntime {
         let Some(FederationBarkOperation::ActionPlan(plan)) = bark_operation(&accepted_plan) else {
             return Err(Error::ReceiveClaimPlanInvalid);
         };
-        let claim = self
+        let mut claim = self
             .validate_receive_claim_plan(intent, prepared, &plan)
             .await?;
         let receive = self.receive_plan(intent, prepared)?;
@@ -683,6 +683,7 @@ impl FederatedBarkRuntime {
                 .map_err(|_| Error::ReceiveClaimPlanInvalid)?;
         let authorization_context = plan_commitment.to_bytes().to_vec();
         let custody_attempt = accepted_custody_attempt(&accepted_plan, &accepted_authorization)?;
+        claim.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
             .activate_claim(

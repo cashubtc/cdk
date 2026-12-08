@@ -103,6 +103,17 @@ impl FederationPaymentWorkerFailureBackoff {
     }
 }
 
+/// Whether a mint quote may still receive new external payment observations.
+///
+/// Bolt11 invoices are paid at most once; once paid or issued, no further
+/// payment observation is needed. Non-Bolt11 quotes (on-chain addresses,
+/// BOLT12 offers, custom reusable methods) remain open for subsequent
+/// deposits/payments even after earlier amounts have been paid or issued.
+fn mint_quote_accepts_further_payment_observations(quote: &cdk::mint::MintQuote) -> bool {
+    !quote.payment_method.is_bolt11()
+        || !matches!(quote.state(), MintQuoteState::Paid | MintQuoteState::Issued)
+}
+
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
 fn confirmation_matches_known_anchor(
     block: Option<(cdk_common::bitcoin::BlockHash, u32)>,
@@ -114,6 +125,29 @@ fn confirmation_matches_known_anchor(
         }
         _ => true,
     }
+}
+
+#[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+fn should_skip_deposit_for_canonical_utxo(
+    utxo: &cdk::federation::FederationWalletUtxo,
+    confirmation: Option<FederationDepositConfirmation>,
+) -> bool {
+    // Once liability is issued, do not submit conflicting deposit evidence
+    // against the accepted block anchor (post-liability reorgs flow through
+    // explicit reorg disconnection evidence). Pre-liability, honest observers
+    // must still report their real block so quorum can recover reorged UTXOs
+    // in a new block or override a minority/Byzantine initial block anchor.
+    if utxo.liability_issued && !confirmation_matches_known_anchor(utxo.block, confirmation) {
+        return true;
+    }
+    if utxo.state == FederationWalletUtxoState::Reorged
+        && !confirmation.is_some_and(|confirmation| {
+            confirmation.confirmation_depth >= utxo.minimum_confirmations
+        })
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
@@ -736,7 +770,7 @@ impl FederationPaymentObserver {
                 continue;
             };
             if !quote.payment_method.is_onchain()
-                || matches!(quote.state(), MintQuoteState::Paid | MintQuoteState::Issued)
+                || !mint_quote_accepts_further_payment_observations(&quote)
             {
                 continue;
             }
@@ -952,19 +986,9 @@ impl FederationPaymentObserver {
                     },
                     None => 0,
                 };
-                if canonical_utxo.is_some_and(|utxo| {
-                    !confirmation_matches_known_anchor(utxo.block, confirmation)
-                }) {
-                    continue;
-                }
-                if canonical_utxo.is_some_and(|utxo| {
-                    utxo.state == FederationWalletUtxoState::Reorged
-                        && !confirmation.is_some_and(|confirmation| {
-                            confirmation.confirmation_depth >= utxo.minimum_confirmations
-                                && utxo.block
-                                    == Some((confirmation.block_hash, confirmation.block_height))
-                        })
-                }) {
+                if canonical_utxo
+                    .is_some_and(|utxo| should_skip_deposit_for_canonical_utxo(utxo, confirmation))
+                {
                     continue;
                 }
                 if canonical_utxo.is_some_and(|utxo| {
@@ -1225,10 +1249,7 @@ impl FederationPaymentObserver {
             let active_is_bark = match quote.kind {
                 FederationPaymentQuoteKind::Mint => match db.get_mint_quote(&quote.id).await? {
                     Some(mint_quote)
-                        if !matches!(
-                            mint_quote.state(),
-                            MintQuoteState::Paid | MintQuoteState::Issued
-                        ) =>
+                        if mint_quote_accepts_further_payment_observations(&mint_quote) =>
                     {
                         Some(has_bark && mint_quote.payment_method.is_bolt11())
                     }
@@ -1649,7 +1670,7 @@ impl FederationPaymentObserver {
         let Some(quote) = state.mint.localstore().get_mint_quote(quote_id).await? else {
             return Ok(FederationPaymentAdvancement::Complete);
         };
-        if matches!(quote.state(), MintQuoteState::Paid | MintQuoteState::Issued) {
+        if !mint_quote_accepts_further_payment_observations(&quote) {
             return Ok(FederationPaymentAdvancement::Complete);
         }
 
@@ -2734,6 +2755,76 @@ mod tests {
         assert!(!confirmation_matches_known_anchor(
             Some(original_block),
             Some(different_block)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "federation-bdk")]
+    fn pre_liability_deposit_skip_allows_reorg_and_byzantine_recovery() {
+        let block_a = (BlockHash::from_byte_array([1; 32]), 100);
+        let block_b = (BlockHash::from_byte_array([2; 32]), 100);
+        let confirmation_b_shallow = Some(FederationDepositConfirmation {
+            block_hash: block_b.0,
+            block_height: block_b.1,
+            confirmation_depth: 1,
+        });
+        let confirmation_b_deep = Some(FederationDepositConfirmation {
+            block_hash: block_b.0,
+            block_height: block_b.1,
+            confirmation_depth: 3,
+        });
+        let base_utxo = cdk::federation::FederationWalletUtxo {
+            outpoint: cdk_common::bitcoin::OutPoint::null(),
+            txout: cdk_common::bitcoin::TxOut {
+                value: cdk_common::bitcoin::Amount::from_sat(10_000),
+                script_pubkey: cdk_common::bitcoin::ScriptBuf::new(),
+            },
+            allocation: cdk::federation::FederationAllocatedAddressRef {
+                application_id: cdk::federation::FederationFrostApplicationId::from_bytes([1; 32])
+                    .expect("app id"),
+                application_key_epoch: 1,
+                quote: "q".to_string(),
+                keychain: cdk::federation::FederationAddressKeychain::External,
+                derivation_index: 0,
+            },
+            block: Some(block_a),
+            state: FederationWalletUtxoState::Reorged,
+            required_observers: 2,
+            minimum_confirmations: 3,
+            observation_epoch: 0,
+            observations: BTreeMap::new(),
+            reorg_observations: BTreeMap::new(),
+            conflicting_observers: BTreeSet::new(),
+            liability_issued: false,
+            liability_alarm: false,
+            spent_operation_index: None,
+        };
+
+        // Reorged pre-liability: skip if below minimum_confirmations, allow in new block once deep enough.
+        assert!(should_skip_deposit_for_canonical_utxo(
+            &base_utxo,
+            confirmation_b_shallow
+        ));
+        assert!(!should_skip_deposit_for_canonical_utxo(
+            &base_utxo,
+            confirmation_b_deep
+        ));
+
+        // Confirmed/Quarantined pre-liability with Byzantine block_a: allow honest block_b.
+        let mut byzantine_utxo = base_utxo.clone();
+        byzantine_utxo.state = FederationWalletUtxoState::Confirmed;
+        assert!(!should_skip_deposit_for_canonical_utxo(
+            &byzantine_utxo,
+            confirmation_b_shallow
+        ));
+
+        // Post-liability Spendable: still reject mismatched block anchor.
+        let mut post_liability_utxo = base_utxo;
+        post_liability_utxo.state = FederationWalletUtxoState::Spendable;
+        post_liability_utxo.liability_issued = true;
+        assert!(should_skip_deposit_for_canonical_utxo(
+            &post_liability_utxo,
+            confirmation_b_deep
         ));
     }
 
@@ -4383,5 +4474,124 @@ mod tests {
                 .expect("active interval for unconfirmed utxo"),
             active
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "federation-bdk")]
+    async fn reusable_onchain_mint_quote_observes_second_deposit_after_paid() {
+        let (node, runtime, application_id) = local_onchain_test_node().await;
+        let observer = FederationPaymentObserver::default();
+        let (quote_id, allocation) =
+            allocate_and_create_onchain_mint_quote(&node, &runtime, application_id, 130).await;
+        let confirmation_1 = Some(FederationDepositConfirmation {
+            block_hash: BlockHash::from_byte_array([130; 32]),
+            block_height: 200,
+            confirmation_depth: 2,
+        });
+        let (deposit_1, _) = deposit_envelope_for_allocation(
+            &runtime,
+            application_id,
+            &allocation,
+            131,
+            0,
+            10_000,
+            confirmation_1,
+        );
+        observer
+            .submit_observation_envelope_batch(&node, vec![deposit_1])
+            .await
+            .expect("deposit 1");
+        let quote_set = BTreeSet::from([quote_id.clone()]);
+        assert_eq!(
+            observer
+                .submit_confirmed_mint_quote_payments(&node, &quote_set)
+                .await
+                .expect("settle deposit 1"),
+            1
+        );
+        let quote_after_1 = node
+            .mint
+            .localstore()
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("quote 1 lookup")
+            .expect("quote 1");
+        assert_eq!(quote_after_1.state(), MintQuoteState::Paid);
+        assert_eq!(quote_after_1.amount_paid().value(), 10_000);
+
+        // SQL observation scan must still surface reusable non-Bolt11 quotes after Paid.
+        let observable_ids = node
+            .mint
+            .localstore()
+            .get_federation_mint_quote_ids_for_payment_observation(None, 16)
+            .await
+            .expect("observable mint quote ids");
+        assert!(
+            observable_ids.contains(&quote_id),
+            "reusable on-chain mint quote must remain observable after first deposit"
+        );
+
+        // Confirm a 2nd UTXO to the same address and settle via submit_confirmed_mint_quote_payments.
+        let (deposit_2, _) = deposit_envelope_for_allocation(
+            &runtime,
+            application_id,
+            &allocation,
+            132,
+            1,
+            5_000,
+            confirmation_1,
+        );
+        observer
+            .submit_observation_envelope_batch(&node, vec![deposit_2])
+            .await
+            .expect("deposit 2");
+        assert_eq!(
+            observer
+                .submit_confirmed_mint_quote_payments(&node, &quote_set)
+                .await
+                .expect("settle deposit 2"),
+            1,
+            "second deposit on already-Paid on-chain quote must submit a payment observation"
+        );
+        let quote_after_2 = node
+            .mint
+            .localstore()
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("quote 2 lookup")
+            .expect("quote 2");
+        assert_eq!(quote_after_2.amount_paid().value(), 15_000);
+
+        // Confirm a 3rd UTXO and settle via advance_one_mint_quote (direct quote advancement path).
+        let (deposit_3, _) = deposit_envelope_for_allocation(
+            &runtime,
+            application_id,
+            &allocation,
+            133,
+            2,
+            7_000,
+            confirmation_1,
+        );
+        observer
+            .submit_observation_envelope_batch(&node, vec![deposit_3])
+            .await
+            .expect("deposit 3");
+        let advancement = observer
+            .advance_one_mint_quote(&node, &quote_id, 0, false)
+            .await
+            .expect("advance deposit 3");
+        assert_ne!(
+            advancement,
+            FederationPaymentAdvancement::Complete,
+            "reusable on-chain quote must not short-circuit as Complete"
+        );
+        let quote_after_3 = node
+            .mint
+            .localstore()
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("quote 3 lookup")
+            .expect("quote 3");
+        assert_eq!(quote_after_3.amount_paid().value(), 22_000);
     }
 }

@@ -482,6 +482,14 @@ where
             });
         }
 
+        if self.sequence > i64::MAX as u64 {
+            return Err(FederationError::RestStaleSequence {
+                member_id: self.sender,
+                last: i64::MAX as u64,
+                found: self.sequence,
+            });
+        }
+
         let member = public_config
             .member(self.sender)
             .ok_or(FederationError::UnknownMember {
@@ -710,6 +718,13 @@ impl FederationRestSequenceWindow {
     }
 
     fn ensure_sequence_advances(&self, sender: MemberId, sequence: u64) -> Result<()> {
+        if sequence > i64::MAX as u64 {
+            return Err(FederationError::RestStaleSequence {
+                member_id: sender,
+                last: i64::MAX as u64,
+                found: sequence,
+            });
+        }
         if self
             .in_flight_by_sender
             .get(&sender)
@@ -6948,6 +6963,55 @@ mod tests {
         tracker
             .verify_next_sequence(FederationRestMessageKind::AlephBftActivity, member, first)
             .expect("high-rate network gossip must not advance activity replay state");
+    }
+
+    #[test]
+    fn signed_request_and_tracker_reject_sequence_exceeding_i64_max() {
+        let (public, first, second) = transport_config();
+        for invalid_seq in [(i64::MAX as u64) + 1, u64::MAX] {
+            let request = FederationSignedRequest::new_signed(
+                public.federation_id,
+                second.member_id,
+                invalid_seq,
+                FederationRestMessageKind::DkgCommitment,
+                FederationAlephBftBackupRequest::new(0, 0),
+                &first,
+            )
+            .expect("sign request");
+            assert!(
+                matches!(
+                    request.verify(&public, second.member_id),
+                    Err(FederationError::RestStaleSequence { found, .. }) if found == invalid_seq
+                ),
+                "sequence {invalid_seq} > i64::MAX must fail verify"
+            );
+            let tracker = FederationRestSequenceTracker::new();
+            assert!(
+                matches!(
+                    tracker.verify_next_sequence(
+                        FederationRestMessageKind::DkgCommitment,
+                        first.member_id,
+                        invalid_seq,
+                    ),
+                    Err(FederationError::RestStaleSequence { found, .. }) if found == invalid_seq
+                ),
+                "sequence {invalid_seq} > i64::MAX must fail sequence tracker"
+            );
+        }
+
+        // Exact i64::MAX boundary remains valid.
+        let max_valid = FederationSignedRequest::new_signed(
+            public.federation_id,
+            second.member_id,
+            i64::MAX as u64,
+            FederationRestMessageKind::DkgCommitment,
+            FederationAlephBftBackupRequest::new(0, 0),
+            &first,
+        )
+        .expect("sign max valid");
+        max_valid
+            .verify(&public, second.member_id)
+            .expect("i64::MAX must verify");
     }
 
     #[test]

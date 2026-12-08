@@ -696,3 +696,185 @@ async fn federated_melt_quote_status_waits_past_fast_invalid_change_share() {
         },
     );
 }
+
+#[tokio::test]
+async fn create_mint_quote_rejects_single_member_spoofed_invoice_and_falls_back() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let q1 = QuoteId::new();
+    let q2 = QuoteId::new();
+    let honest_q1 = bolt11_quote_response(&q1, 3);
+    let mut spoofed_q1 = honest_q1.clone();
+    if let MintQuoteResponse::Bolt11(ref mut resp) = spoofed_q1 {
+        resp.request = "lnbc30n1attacker_spoofed_invoice".to_string();
+    }
+    let honest_q2 = bolt11_quote_response(&q2, 3);
+
+    let mut connectors = BTreeMap::new();
+    let m1 = MockMintConnector::new();
+    m1.set_active_keyset(advertised.clone());
+    m1.set_post_mint_quote_response(Ok(spoofed_q1));
+    push_mint_quote_status_from_response(&m1, &honest_q1);
+    push_mint_quote_status_from_response(&m1, &honest_q2);
+    connectors.insert(
+        member_id(1),
+        Arc::new(m1) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m2 = MockMintConnector::new();
+    m2.set_active_keyset(advertised.clone());
+    m2.set_post_mint_quote_response(Ok(honest_q2.clone()));
+    push_mint_quote_status_from_response(&m2, &honest_q1);
+    push_mint_quote_status_from_response(&m2, &honest_q2);
+    connectors.insert(
+        member_id(2),
+        Arc::new(m2) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m3 = MockMintConnector::new();
+    m3.set_active_keyset(advertised);
+    push_mint_quote_status_from_response(&m3, &honest_q1);
+    push_mint_quote_status_from_response(&m3, &honest_q2);
+    connectors.insert(
+        member_id(3),
+        Arc::new(m3) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let connector = FederatedMintConnector::new_with_config(
+        bundle.public_config.clone(),
+        connectors,
+        FederatedMintConnectorConfig {
+            quote_visibility_attempts: 1,
+            ..FederatedMintConnectorConfig::default()
+        },
+    )
+    .expect("federated mint connector");
+
+    let created = connector
+        .post_mint_quote(bolt11_quote_request(3))
+        .await
+        .expect("fallback to honest coordinator must succeed");
+    assert_ne!(
+        created.request(),
+        "lnbc30n1attacker_spoofed_invoice",
+        "wallet must NEVER return a single member's spoofed invoice"
+    );
+    assert_eq!(created.quote(), honest_q2.quote());
+    assert_eq!(created.request(), honest_q2.request());
+}
+
+#[tokio::test]
+async fn create_melt_quote_rejects_single_member_spoofed_terms_and_falls_back() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let honest = melt_quote_create_response();
+    let honest_status = melt_quote_status_from_create_response(&honest);
+    let mut spoofed = honest.clone();
+    if let MeltQuoteCreateResponse::Bolt11(ref mut resp) = spoofed {
+        resp.amount = Amount::from(999_999);
+        resp.fee_reserve = Amount::from(888_888);
+    }
+
+    let mut connectors = BTreeMap::new();
+    let m1 = MockMintConnector::new();
+    m1.set_active_keyset(advertised.clone());
+    m1.set_post_melt_quote_response(Ok(spoofed));
+    m1.push_melt_quote_status_response(Ok(honest_status.clone()));
+    m1.push_melt_quote_status_response(Ok(honest_status.clone()));
+    connectors.insert(
+        member_id(1),
+        Arc::new(m1) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m2 = MockMintConnector::new();
+    m2.set_active_keyset(advertised.clone());
+    m2.set_post_melt_quote_response(Ok(honest.clone()));
+    m2.push_melt_quote_status_response(Ok(honest_status.clone()));
+    m2.push_melt_quote_status_response(Ok(honest_status.clone()));
+    connectors.insert(
+        member_id(2),
+        Arc::new(m2) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m3 = MockMintConnector::new();
+    m3.set_active_keyset(advertised);
+    m3.push_melt_quote_status_response(Ok(honest_status.clone()));
+    m3.push_melt_quote_status_response(Ok(honest_status));
+    connectors.insert(
+        member_id(3),
+        Arc::new(m3) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let connector = FederatedMintConnector::new_with_config(
+        bundle.public_config.clone(),
+        connectors,
+        FederatedMintConnectorConfig {
+            quote_visibility_attempts: 1,
+            ..FederatedMintConnectorConfig::default()
+        },
+    )
+    .expect("federated mint connector");
+
+    let created = connector
+        .post_melt_quote(bolt11_melt_quote_request())
+        .await
+        .expect("fallback to honest coordinator must succeed");
+    assert_melt_quote_matches_expected(&created, &honest);
+}
+
+#[tokio::test]
+async fn create_mint_quote_falls_back_when_coordinator_returns_invisible_fake_quote() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let fake_id = QuoteId::new();
+    let honest_id = QuoteId::new();
+    let fake_quote = bolt11_quote_response(&fake_id, 3);
+    let honest_quote = bolt11_quote_response(&honest_id, 3);
+
+    let mut connectors = BTreeMap::new();
+    let m1 = MockMintConnector::new();
+    m1.set_active_keyset(advertised.clone());
+    m1.set_post_mint_quote_response(Ok(fake_quote.clone()));
+    push_mint_quote_status_from_response(&m1, &fake_quote);
+    push_mint_quote_status_from_response(&m1, &honest_quote);
+    connectors.insert(
+        member_id(1),
+        Arc::new(m1) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m2 = MockMintConnector::new();
+    m2.set_active_keyset(advertised.clone());
+    m2.set_post_mint_quote_response(Ok(honest_quote.clone()));
+    m2.push_mint_quote_status_response(Err(crate::Error::UnknownQuote));
+    push_mint_quote_status_from_response(&m2, &honest_quote);
+    connectors.insert(
+        member_id(2),
+        Arc::new(m2) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let m3 = MockMintConnector::new();
+    m3.set_active_keyset(advertised);
+    m3.push_mint_quote_status_response(Err(crate::Error::UnknownQuote));
+    push_mint_quote_status_from_response(&m3, &honest_quote);
+    connectors.insert(
+        member_id(3),
+        Arc::new(m3) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let connector = FederatedMintConnector::new_with_config(
+        bundle.public_config.clone(),
+        connectors,
+        FederatedMintConnectorConfig {
+            quote_visibility_attempts: 1,
+            ..FederatedMintConnectorConfig::default()
+        },
+    )
+    .expect("federated mint connector");
+
+    let created = connector
+        .post_mint_quote(bolt11_quote_request(3))
+        .await
+        .expect("wallet must fall back to honest member when M1 returns invisible fake quote");
+    assert_eq!(created.quote(), honest_quote.quote());
+    assert_eq!(created.request(), honest_quote.request());
+}

@@ -23,7 +23,6 @@ use cdk_common::database::mint::{
     FederationCheckpointSelector, FederationIndexRange, FederationJournalEntryKey,
 };
 
-use super::mint_state::*;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::{default_federation_transport, FederationConsensusHandle, FederationSequenceHandle};
 use crate::{FederationPeerSyncConfig, FederationTransport};
@@ -625,12 +624,22 @@ pub async fn create_federation_runtime_state_with_wallet(
     }
     let entries = consensus.journal().entries().to_vec();
     if !used_checkpoint {
-        let entries_to_apply = accepted_federation_journal_entries(&entries);
-        let applied = mint
-            .apply_federation_journal_entries(&entries_to_apply)
+        let entries_to_apply = entries
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.status(),
+                    FederationOperationStatus::Accepted | FederationOperationStatus::Failed
+                )
+            })
+            .collect::<Vec<_>>();
+        let outcomes = mint
+            .apply_federation_journal_entries_batch(&entries_to_apply, true)
             .await?;
-        for operation_id in applied {
-            consensus.update_status(operation_id, FederationOperationStatus::Applied)?;
+        for (entry, (operation_id, _newly_applied, application)) in
+            entries_to_apply.iter().zip(outcomes)
+        {
+            consensus.update_application_state_at_index(entry.index, operation_id, application)?;
         }
     }
     #[cfg(feature = "federation-bdk")]

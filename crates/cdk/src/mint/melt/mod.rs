@@ -1380,19 +1380,20 @@ impl Mint {
         federation_config: &super::federation::FederationRuntimeConfig,
         melt_request: &MeltRequest<QuoteId>,
         federation_operation_id: FederationOperationId,
+        evaluation_time: u64,
     ) -> Result<super::verification::Verification, Error> {
         federation_config.validate_melt_change_outputs(melt_request)?;
         if let Some(outputs) = melt_request.outputs() {
             let outputs_count = outputs.len();
-            if outputs_count > self.max_outputs {
+            if outputs_count > cdk_common::federation::FEDERATION_MAX_OUTPUTS {
                 tracing::warn!(
                     "Federation melt request exceeds max outputs limit: {} > {}",
                     outputs_count,
-                    self.max_outputs
+                    cdk_common::federation::FEDERATION_MAX_OUTPUTS
                 );
                 return Err(Error::MaxOutputsExceeded {
                     actual: outputs_count,
-                    max: self.max_outputs,
+                    max: cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                 });
             }
         }
@@ -1409,7 +1410,7 @@ impl Mint {
             if !outputs.is_empty() {
                 let output_verification = crate::mint::verification::verify_outputs(
                     &federation_config.change_keysets(),
-                    self.max_outputs,
+                    cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                     outputs,
                 )?;
                 if verification.amount.unit() != output_verification.amount.unit() {
@@ -1418,7 +1419,10 @@ impl Mint {
             }
         }
 
-        cdk_common::SpendingConditionVerification::verify_spending_conditions(melt_request)?;
+        cdk_common::SpendingConditionVerification::verify_spending_conditions_at(
+            melt_request,
+            evaluation_time,
+        )?;
 
         Ok(verification)
     }
@@ -1445,18 +1449,28 @@ impl Mint {
     }
 
     #[cfg(feature = "federation")]
+    pub(crate) async fn is_completed_federation_melt_operation(
+        &self,
+        federation_operation_id: FederationOperationId,
+    ) -> Result<bool, Error> {
+        let completed_operation_id =
+            super::federation::federation_operation_uuid(federation_operation_id);
+        Ok(self
+            .localstore
+            .get_completed_operation(&completed_operation_id)
+            .await?
+            .is_some_and(|op| op.kind() == cdk_common::mint::OperationKind::Melt))
+    }
+
+    #[cfg(feature = "federation")]
     pub(crate) async fn verify_completed_federation_melt_operation(
         &self,
         federation_operation_id: FederationOperationId,
     ) -> Result<(), Error> {
-        let completed_operation_id =
-            super::federation::federation_operation_uuid(federation_operation_id);
-        let completed_operation = self
-            .localstore
-            .get_completed_operation(&completed_operation_id)
+        if !self
+            .is_completed_federation_melt_operation(federation_operation_id)
             .await?
-            .ok_or(Error::Internal)?;
-        if completed_operation.kind() != cdk_common::mint::OperationKind::Melt {
+        {
             return Err(Error::Internal);
         }
         Ok(())
@@ -1474,16 +1488,38 @@ impl Mint {
             .effective_federation_config()
             .await?
             .ok_or(Error::Internal)?;
+        let evaluation_time = match self
+            .localstore
+            .get_federation_journal_entry(
+                cdk_common::database::mint::FederationJournalEntryKey::Operation(
+                    federation_operation_id,
+                ),
+                None,
+            )
+            .await?
+        {
+            Some(entry) => match &entry.envelope.operation {
+                cdk_common::federation::FederationOperation::Melt(operation) => {
+                    operation.evaluation_time()
+                }
+                _ => 0,
+            },
+            None => 0,
+        };
         let verification = self
             .validate_federation_melt_request(
                 &federation_config,
                 melt_request,
                 federation_operation_id,
+                evaluation_time,
             )
             .await?;
         let quote_id = melt_request.quote().clone();
         let was_already_paid = self
             .check_terminal_paid_federation_melt_replay(&quote_id, melt_request)
+            .await?;
+        let completed_melt_owned = self
+            .is_completed_federation_melt_operation(federation_operation_id)
             .await?;
 
         let mut tx = self.localstore.begin_transaction().await?;
@@ -1493,6 +1529,7 @@ impl Mint {
             melt_request,
             verification,
             federation_operation_id,
+            completed_melt_owned,
             None,
         )
         .await;

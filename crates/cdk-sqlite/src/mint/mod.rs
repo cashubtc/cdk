@@ -835,6 +835,43 @@ mod test {
 
     #[cfg(feature = "federation")]
     #[tokio::test]
+    async fn dkg_member_sequence_rejects_values_exceeding_i64_max() {
+        use cdk_common::database::mint::{Database, FederationJournalDatabase};
+
+        let db = super::memory::empty().await.expect("in-memory sqlite");
+        let member = cdk_common::federation::MemberId::new(1).expect("member");
+
+        let mut tx = Database::begin_transaction(&db)
+            .await
+            .expect("begin transaction");
+        assert!(
+            tx.set_federation_dkg_member_sequence(member, u64::MAX)
+                .await
+                .is_err(),
+            "sequence exceeding i64::MAX must be rejected before writing negative SQL value"
+        );
+        assert!(
+            tx.set_federation_dkg_member_sequence(member, (i64::MAX as u64) + 1)
+                .await
+                .is_err(),
+            "i64::MAX + 1 must be rejected"
+        );
+        tx.set_federation_dkg_member_sequence(member, i64::MAX as u64)
+            .await
+            .expect("i64::MAX must persist cleanly");
+        tx.commit().await.expect("commit");
+
+        assert_eq!(
+            db.get_federation_dkg_member_sequences()
+                .await
+                .expect("reload sequences")
+                .get(&member),
+            Some(&(i64::MAX as u64))
+        );
+    }
+
+    #[cfg(feature = "federation")]
+    #[tokio::test]
     async fn federation_journal_concurrent_writes() {
         let path = std::env::temp_dir().to_path_buf().join(format!(
             "cdk-test-federation-concurrent-{}.sqlite",

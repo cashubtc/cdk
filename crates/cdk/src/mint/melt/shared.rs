@@ -1092,14 +1092,7 @@ pub(crate) async fn finalize_melt_core_in_transaction(
     );
 
     // This can happen with external payment processors that cannot set a maximum fee,
-    // allowing payments to exceed the fee reserve.
-    debug_assert!(
-        net_inputs >= total_spent,
-        "Over paid melt quote {}: net_inputs ({}) < total_spent ({}). Payment already complete, finalizing with no change.",
-        quote.id,
-        net_inputs.display_with_unit(),
-        total_spent.display_with_unit(),
-    );
+    // allowing payments (or ceiling unit conversions) to exceed the fee reserve.
     if net_inputs < total_spent {
         tracing::error!(
             "Over paid melt quote {}: net_inputs ({}) < total_spent ({}). Payment already complete, finalizing with no change.",
@@ -1555,6 +1548,13 @@ async fn settle_federation_internal_melt_in_transaction(
         return Err(Error::RequestAlreadyPaid);
     }
 
+    if matches!(
+        locked_quote.options,
+        Some(cdk_common::MeltOptions::Mpp { .. })
+    ) {
+        return Err(Error::InternalMultiPartMeltQuote);
+    }
+
     if let Some(ref amount) = mint_quote.amount {
         if amount > &inputs_amount {
             return Err(Error::InsufficientFunds);
@@ -1567,6 +1567,16 @@ async fn settle_federation_internal_melt_in_transaction(
 
     let net_inputs = inputs_amount.checked_sub(&inputs_fee)?;
     let total_spent = locked_quote.amount().convert_to(net_inputs.unit())?;
+    if mint_quote.payment_method
+        == crate::mint::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11)
+    {
+        if let Some(ref expected_amount) = mint_quote.amount {
+            let expected_amount = expected_amount.convert_to(net_inputs.unit())?;
+            if total_spent != expected_amount {
+                return Err(Error::IncorrectQuoteAmount);
+            }
+        }
+    }
     if net_inputs < total_spent {
         tracing::error!(
             "Over paid internal melt quote {}: net_inputs ({}) < total_spent ({}).",
@@ -1604,7 +1614,12 @@ async fn settle_federation_internal_melt_in_transaction(
     // evidence. Zero records an unknown time without confusing journal order
     // with a Unix timestamp.
     mint_quote.add_payment(total_spent.clone(), locked_quote.id.to_string(), Some(0))?;
-    tx.update_mint_quote(&mut mint_quote).await?;
+    tx.update_mint_quote(&mut mint_quote)
+        .await
+        .map_err(|err| match err {
+            database::Error::Duplicate => Error::DuplicatePaymentId,
+            other => Error::from(other),
+        })?;
 
     tx.update_melt_quote_state(&mut locked_quote, MeltQuoteState::Paid, None)
         .await?;
@@ -1697,12 +1712,14 @@ async fn settle_federation_internal_melt_in_transaction(
 /// external-payment setup (`melt_request` + `Saga`) happen atomically in `tx`
 /// with no intermediate commit boundary.
 #[cfg(feature = "federation")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federation_melt_in_transaction(
     tx: &mut DynMintTransaction,
     config: &FederationRuntimeConfig,
     melt_request: &cdk_common::nuts::MeltRequest<QuoteId>,
     verification: crate::mint::verification::Verification,
     federation_operation_id: FederationOperationId,
+    completed_melt_owned: bool,
     entry: Option<&FederationJournalEntry>,
 ) -> Result<FederationMeltExecutionOutcome, Error> {
     use cdk_common::nut00::ProofsMethods;
@@ -1740,6 +1757,10 @@ pub(crate) async fn execute_federation_melt_in_transaction(
 
             let mut notifications = MeltNotifications::default();
             if let Some(saga) = tx.get_melt_saga_by_quote_id(&quote.id).await? {
+                let op_id_str = federation_operation_id.to_string();
+                if saga.federation_operation_id.as_deref() != Some(op_id_str.as_str()) {
+                    return Err(Error::RequestAlreadyPaid);
+                }
                 notifications.extend(
                     Mint::resume_paid_federation_melt_finalization_in_transaction(
                         tx,
@@ -1750,6 +1771,8 @@ pub(crate) async fn execute_federation_melt_in_transaction(
                     )
                     .await?,
                 );
+            } else if !completed_melt_owned {
+                return Err(Error::RequestAlreadyPaid);
             }
             return Ok(FederationMeltExecutionOutcome {
                 response: quote.inner().into_response(None),

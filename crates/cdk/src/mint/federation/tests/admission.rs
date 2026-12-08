@@ -307,18 +307,16 @@ fn runtime_config_operation_submission_admission_rejects_invalid_wallet_operatio
                 signature: None,
             }),
         }));
-    let swap =
-        runtime_config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(Vec::new(), vec![non_v3_output.clone()]),
-        }));
-    let melt =
-        runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                QuoteId::new().to_string(),
-                Vec::new(),
-                Some(vec![non_v3_output.clone()]),
-            ),
-        }));
+    let swap = runtime_config.operation_envelope(FederationOperation::Swap(
+        FederationSwapOperation::new(SwapRequest::new(Vec::new(), vec![non_v3_output.clone()])),
+    ));
+    let melt = runtime_config.operation_envelope(FederationOperation::Melt(
+        FederationMeltOperation::new(MeltRequest::new(
+            QuoteId::new().to_string(),
+            Vec::new(),
+            Some(vec![non_v3_output.clone()]),
+        )),
+    ));
     let mut inactive_keyset = runtime_config.public_config().keysets[0].clone();
     inactive_keyset.active = false;
     let rotation = runtime_config.operation_envelope(FederationOperation::KeysetRotation(
@@ -869,21 +867,21 @@ async fn preverify_journal_entries_batches_valid_ops_and_isolates_invalid_ops() 
     // Construct directly via operation_envelope (simulating remote peer ops not yet verified).
     let entry_a = accepted_entry_without_journal(
         0,
-        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: valid_swap_a.clone(),
-        })),
+        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            valid_swap_a.clone(),
+        ))),
     );
     let entry_bad = accepted_entry_without_journal(
         1,
-        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: invalid_swap.clone(),
-        })),
+        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            invalid_swap.clone(),
+        ))),
     );
     let entry_b = accepted_entry_without_journal(
         2,
-        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: valid_swap_b.clone(),
-        })),
+        config.operation_envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            valid_swap_b.clone(),
+        ))),
     );
 
     // Mixed unit: valid ops must be cached, invalid op must stay uncached and fail on verify.

@@ -238,7 +238,9 @@ async fn federated_mint_connector_requires_threshold_quote_visibility_after_crea
     let quote_coordinator = MockMintConnector::new();
     quote_coordinator.set_active_keyset(advertised.clone());
     quote_coordinator.set_post_mint_quote_response(Ok(expected.clone()));
-    set_mint_quote_status_from_response(&quote_coordinator, &expected);
+    for _ in 0..3 {
+        push_mint_quote_status_from_response(&quote_coordinator, &expected);
+    }
     connectors.insert(
         member_id(1),
         Arc::new(quote_coordinator) as Arc<dyn MintConnector + Send + Sync>,
@@ -247,7 +249,10 @@ async fn federated_mint_connector_requires_threshold_quote_visibility_after_crea
     for member_id in [member_id(2), member_id(3)] {
         let connector = MockMintConnector::new();
         connector.set_active_keyset(advertised.clone());
-        connector.set_mint_quote_status_response(Err(crate::Error::UnknownQuote));
+        connector.set_post_mint_quote_response(Ok(expected.clone()));
+        for _ in 0..3 {
+            connector.push_mint_quote_status_response(Err(crate::Error::UnknownQuote));
+        }
         connectors.insert(
             member_id,
             Arc::new(connector) as Arc<dyn MintConnector + Send + Sync>,

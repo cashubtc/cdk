@@ -1343,13 +1343,26 @@ impl FederationSignedTransaction {
             return Err(invalid("signed transaction audit shape is invalid"));
         }
         validate_policy_audit(proposal, &self.policy_audit)?;
+        if self.txid != self.policy_audit.txid {
+            return Err(invalid(
+                "signed transaction txid differs from accepted policy audit",
+            ));
+        }
         let transaction = self.transaction()?;
         if transaction.compute_txid() != self.txid {
             return Err(invalid("signed transaction txid mismatch"));
         }
+        if transaction
+            .input
+            .iter()
+            .any(|input| !input.script_sig.is_empty())
+        {
+            return Err(invalid(
+                "signed Taproot transaction must have empty script_sig",
+            ));
+        }
         let mut unsigned = transaction.clone();
         for input in &mut unsigned.input {
-            input.script_sig = ScriptBuf::new();
             input.witness.clear();
         }
         if unsigned != proposal.unsigned_transaction {
@@ -5225,6 +5238,36 @@ mod tests {
         signed
             .verify_signatures(&proposal)
             .expect("every exact signature verifies");
+
+        let mut malleated = signed.clone();
+        let mut malleated_tx = malleated.transaction().expect("signed transaction");
+        malleated_tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x01]);
+        assert!(
+            FederationSignedTransaction::new(
+                &accepted,
+                &malleated_tx,
+                signed.input_signatures.clone(),
+            )
+            .is_err(),
+            "constructing signed transaction with non-empty script_sig must be rejected"
+        );
+        malleated.txid = malleated_tx.compute_txid();
+        malleated.transaction_bytes = serialize(&malleated_tx);
+        assert_ne!(
+            malleated.txid, malleated.policy_audit.txid,
+            "non-empty script_sig changes txid"
+        );
+        assert!(
+            malleated.verify_signatures(&proposal).is_err(),
+            "signed transaction with non-empty script_sig and mismatched txid must be rejected"
+        );
+
+        let mut txid_mismatch = signed.clone();
+        txid_mismatch.txid = malleated.txid;
+        assert!(
+            txid_mismatch.verify_signatures(&proposal).is_err(),
+            "signed transaction with mismatched txid must be rejected"
+        );
 
         let mut invalid = signed;
         invalid.input_signatures[1].signature[0] ^= 1;

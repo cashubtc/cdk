@@ -639,4 +639,49 @@ mod quote_lock_tests {
 
         assert_eq!(quote_lock_keys(&[second.clone(), first, second]), expected);
     }
+
+    #[test]
+    fn postgres_migrations_widen_amount_and_timestamp_columns_to_bigint() {
+        let combined = MIGRATIONS
+            .iter()
+            .filter(|(backend, _, _)| *backend == "postgres")
+            .map(|(_, _, sql)| *sql)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_uppercase();
+
+        for (table, column) in [
+            ("FEDERATION_SIGNATURE_SHARES", "AMOUNT"),
+            ("PROOF", "AMOUNT"),
+            ("PROOF", "CREATED_TIME"),
+            ("BLIND_SIGNATURE", "AMOUNT"),
+            ("BLIND_SIGNATURE", "CREATED_TIME"),
+            ("BLIND_SIGNATURE", "SIGNED_TIME"),
+            ("MINT_QUOTE", "AMOUNT"),
+            ("MINT_QUOTE", "AMOUNT_PAID"),
+            ("MINT_QUOTE", "AMOUNT_ISSUED"),
+            ("MINT_QUOTE", "EXPIRY"),
+            ("MINT_QUOTE", "CREATED_TIME"),
+            ("MINT_QUOTE_PAYMENTS", "AMOUNT"),
+            ("MINT_QUOTE_PAYMENTS", "TIMESTAMP"),
+            ("MINT_QUOTE_ISSUED", "AMOUNT"),
+            ("MINT_QUOTE_ISSUED", "TIMESTAMP"),
+            ("MELT_QUOTE", "AMOUNT"),
+            ("MELT_QUOTE", "FEE_RESERVE"),
+            ("MELT_QUOTE", "EXPIRY"),
+            ("MELT_QUOTE", "CREATED_TIME"),
+            ("MELT_QUOTE", "PAID_TIME"),
+            ("MELT_REQUEST", "INPUTS_AMOUNT"),
+            ("MELT_REQUEST", "INPUTS_FEE"),
+            ("KEYSET", "VALID_FROM"),
+            ("KEYSET", "VALID_TO"),
+            ("KEYSET", "INPUT_FEE_PPK"),
+        ] {
+            let expected = format!("ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT");
+            assert!(
+                combined.contains(&expected),
+                "postgres migrations must widen {table}.{column} to BIGINT ({expected})"
+            );
+        }
+    }
 }

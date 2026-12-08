@@ -935,8 +935,12 @@ impl Error {
             | Self::DuplicatePaymentId
             | Self::PubkeyRequired
             | Self::InvalidPaymentMethod
+            | Self::InvalidPaymentRequest
             | Self::UnsupportedPaymentMethod
             | Self::InvalidInvoice
+            | Self::AmountUndefined
+            | Self::Bolt12parse
+            | Self::InsufficientFunds
             | Self::MintingDisabled
             | Self::UnknownQuote
             | Self::ExpiredQuote(_, _)
@@ -1005,7 +1009,15 @@ impl Error {
                 | crate::federation::FederationError::OperationStateInvalid { .. }
                 | crate::federation::FederationError::ChainObservationInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationInvalid { .. }
-                | crate::federation::FederationError::TransactionProposalInvalid { .. },
+                | crate::federation::FederationError::AddressAllocationConflict { .. }
+                | crate::federation::FederationError::AddressDerivationExhausted { .. }
+                | crate::federation::FederationError::TransactionProposalInvalid { .. }
+                | crate::federation::FederationError::ApplicationOperationInvalid { .. }
+                | crate::federation::FederationError::BarkStateInvalid { .. }
+                | crate::federation::FederationError::ApplicationInvalid { .. }
+                | crate::federation::FederationError::ApplicationFieldInvalid { .. }
+                | crate::federation::FederationError::ApplicationLabelInvalid { .. }
+                | crate::federation::FederationError::UnknownMember { .. },
             ) => true,
 
             Self::MintErrorResponse(response) => {

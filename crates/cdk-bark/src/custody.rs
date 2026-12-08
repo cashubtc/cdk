@@ -266,6 +266,8 @@ struct AcceptedCustodyAction {
     reserved_vtxos: Vec<FederationBarkVtxoId>,
     operation: bark::custody::VtxoSigningOperation,
     authorization_context: Vec<u8>,
+    exit_tip_hint: Option<u32>,
+    refresh_leaf: Option<(Vec<u8>, Vec<u8>)>,
     object_ordinals: BarkCustodyObjectOrdinals,
     signer_unavailable: Arc<AtomicBool>,
 }
@@ -313,6 +315,10 @@ pub(crate) struct CustodyActionGuard {
 impl CustodyActionGuard {
     pub(crate) fn take_signer_unavailable(&self) -> bool {
         self.signer_unavailable.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_exit_tip_hint(&self, tip_height: u32) {
+        self.custody.set_exit_tip_hint(self.action_id, tip_height);
     }
 
     pub(crate) fn deactivate(mut self) {
@@ -599,6 +605,8 @@ impl CdkFrostVtxoCustody {
                 reserved_vtxos,
                 operation,
                 authorization_context,
+                exit_tip_hint: None,
+                refresh_leaf: None,
                 object_ordinals: BTreeMap::new(),
                 signer_unavailable: Arc::clone(&signer_unavailable),
             },
@@ -610,6 +618,107 @@ impl CdkFrostVtxoCustody {
             action_id,
             signer_unavailable,
             active: true,
+        })
+    }
+
+    fn set_exit_tip_hint(&self, action_id: FederationBarkActionId, tip_height: u32) {
+        if let Ok(mut registry) = self.registry.lock() {
+            if let Some(action) = registry.actions.get_mut(&action_id) {
+                action.exit_tip_hint = Some(tip_height);
+            }
+        }
+    }
+
+    fn resolve_exit_drain_params(
+        &self,
+        request: &SchnorrSigningRequest,
+    ) -> anyhow::Result<crate::signing_validation::EmergencyExitDrainParams> {
+        let (plan_entry, tip_hint) = {
+            let registry = self
+                .registry
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+            let mut matches = registry.actions.values().filter(|action| {
+                request
+                    .authorization
+                    .starts_with(&action.authorization_context)
+            });
+            let accepted = matches
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "Bark custody request matches multiple active actions"
+            );
+            (accepted.plan_entry.clone(), accepted.exit_tip_hint)
+        };
+        let plan_op = bark_operation(&plan_entry)?;
+        let plan_commitment = plan_op.commitment()?;
+        let FederationBarkOperation::ActionPlan(plan) = plan_op else {
+            anyhow::bail!("active Bark custody operation is not an action plan");
+        };
+        Ok(
+            crate::signing_validation::resolve_emergency_exit_drain_params(
+                &plan,
+                plan_commitment,
+                &self.config.public_adapter(),
+                self.config.ark_server_public_key(),
+                tip_hint,
+                &request.authorization,
+                request.message,
+            )?,
+        )
+    }
+
+    fn cache_refresh_leaf_evidence(&self, request: &Musig2CommitmentRequest) -> anyhow::Result<()> {
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+        let mut matches = registry.actions.values_mut().filter(|action| {
+            request
+                .authorization
+                .starts_with(&action.authorization_context)
+        });
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        let plan_commitment = bark_operation(&accepted.plan_entry)?.commitment()?;
+        if let Some(evidence) = crate::signing_validation::extract_round_leaf_evidence(
+            plan_commitment,
+            &request.authorization,
+        ) {
+            accepted.refresh_leaf = Some(evidence);
+        }
+        Ok(())
+    }
+
+    fn take_refresh_leaf_evidence(
+        &self,
+        request: &Musig2CommitmentRequest,
+    ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
+        let mut matches = registry.actions.values().filter(|action| {
+            request
+                .authorization
+                .starts_with(&action.authorization_context)
+        });
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        accepted.refresh_leaf.clone().ok_or_else(|| {
+            anyhow::anyhow!("Bark round forfeit requires a prior verified round leaf")
         })
     }
 
@@ -885,13 +994,20 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: SchnorrSigningRequest,
     ) -> anyhow::Result<schnorr::Signature> {
+        let request_transcript =
+            if request.operation == bark::custody::VtxoSigningOperation::UnilateralExit {
+                let drain_params = self.resolve_exit_drain_params(&request)?;
+                schnorr_exit_request_transcript(&request, drain_params)?
+            } else {
+                schnorr_request_transcript(&request)?
+            };
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Frost,
             request.session_id,
             request.locator,
             request.message,
             request.operation,
-            schnorr_request_transcript(&request)?,
+            request_transcript,
         )?;
         let signature = self
             .client
@@ -918,13 +1034,25 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: Musig2CommitmentRequest,
     ) -> anyhow::Result<Musig2Commitment> {
+        let request_transcript = match request.operation {
+            bark::custody::VtxoSigningOperation::Round => {
+                self.cache_refresh_leaf_evidence(&request)?;
+                musig_request_transcript(&request)?
+            }
+            bark::custody::VtxoSigningOperation::Forfeit => {
+                let (leaf_vtxo_bytes, funding_tx_bytes) =
+                    self.take_refresh_leaf_evidence(&request)?;
+                musig_forfeit_request_transcript(&request, &leaf_vtxo_bytes, &funding_tx_bytes)?
+            }
+            _ => musig_request_transcript(&request)?,
+        };
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Musig2,
             request.session_id,
             request.locator,
             request.message,
             request.operation,
-            musig_request_transcript(&request)?,
+            request_transcript,
         )?;
         let commitments = self
             .client
@@ -1089,6 +1217,30 @@ fn schnorr_request_transcript(request: &SchnorrSigningRequest) -> anyhow::Result
     Ok(transcript)
 }
 
+fn schnorr_exit_request_transcript(
+    request: &SchnorrSigningRequest,
+    drain_params: crate::signing_validation::EmergencyExitDrainParams,
+) -> anyhow::Result<Vec<u8>> {
+    let mut transcript = request.authorization.clone();
+    append_request_field(
+        &mut transcript,
+        crate::signing_validation::SCHNORR_EXIT_REQUEST_TAG,
+    )?;
+    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
+    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
+    append_request_field(&mut transcript, &request.message)?;
+    transcript.push(operation_tag(request.operation));
+    append_request_field(
+        &mut transcript,
+        &drain_params.lock_time_height.to_be_bytes(),
+    )?;
+    append_request_field(
+        &mut transcript,
+        &drain_params.output_value_sat.to_be_bytes(),
+    )?;
+    Ok(transcript)
+}
+
 fn musig_request_transcript(request: &Musig2CommitmentRequest) -> anyhow::Result<Vec<u8>> {
     let mut transcript = request.authorization.clone();
     append_request_field(&mut transcript, b"cdk/bark/musig2-request/v1")?;
@@ -1106,6 +1258,38 @@ fn musig_request_transcript(request: &Musig2CommitmentRequest) -> anyhow::Result
         }
         None => transcript.push(0),
     }
+    Ok(transcript)
+}
+
+fn musig_forfeit_request_transcript(
+    request: &Musig2CommitmentRequest,
+    leaf_vtxo_bytes: &[u8],
+    funding_tx_bytes: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let mut transcript = request.authorization.clone();
+    let trailer_start = transcript.len();
+    append_request_field(
+        &mut transcript,
+        crate::signing_validation::MUSIG2_FORFEIT_REQUEST_TAG,
+    )?;
+    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
+    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
+    append_request_field(&mut transcript, &request.message)?;
+    transcript.push(operation_tag(request.operation));
+    for public_key in &request.public_keys {
+        append_request_field(&mut transcript, &public_key.serialize())?;
+    }
+    match request.xonly_tweak {
+        Some(tweak) => {
+            transcript.push(1);
+            append_request_field(&mut transcript, &tweak)?;
+        }
+        None => transcript.push(0),
+    }
+    append_request_field(&mut transcript, leaf_vtxo_bytes)?;
+    append_request_field(&mut transcript, funding_tx_bytes)?;
+    let trailer_len = u32::try_from(transcript.len() - trailer_start)?;
+    transcript.extend_from_slice(&trailer_len.to_be_bytes());
     Ok(transcript)
 }
 

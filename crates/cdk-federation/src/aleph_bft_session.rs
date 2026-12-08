@@ -201,12 +201,35 @@ enum AlephBftSessionCompletion {
     ExitedEarly,
 }
 
+fn classify_aleph_bft_session_completion(
+    termination_requested: bool,
+    backup_chunks_at_start: usize,
+    persisted_chunks: usize,
+    saw_finalized_unit: bool,
+) -> AlephBftSessionCompletion {
+    if termination_requested
+        || persisted_chunks > backup_chunks_at_start
+        || (backup_chunks_at_start > 0 && saw_finalized_unit)
+    {
+        AlephBftSessionCompletion::Completed
+    } else {
+        AlephBftSessionCompletion::ExitedEarly
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizedUnitApplyLoopExit {
+    Drained,
+    Superseded { expected_session: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AlephBftEssentialTaskEvent {
     Root(AlephBftSessionCompletion),
     FinalizedPayloadApplyFailed(String),
     FinalizedPayloadApplyPanicked,
     FinalizedPayloadApplyStopped,
+    FinalizedPayloadApplySuperseded { expected_session: u64 },
     NetworkPumpPanicked,
     NetworkPumpStopped,
 }
@@ -326,7 +349,7 @@ struct AlephBftSessionTasks {
     session: JoinHandle<()>,
     activity_broadcast_task: JoinHandle<()>,
     network_pump_task: JoinHandle<()>,
-    apply_task: JoinHandle<()>,
+    apply_task: JoinHandle<Result<(), String>>,
     completion_watcher_task: JoinHandle<()>,
 }
 
@@ -348,6 +371,32 @@ impl AlephBftSessionTasks {
         let _ = self.apply_task.await;
         if join_completion_watcher {
             let _ = self.completion_watcher_task.await;
+        }
+    }
+
+    async fn drain_for_rotation(
+        self,
+        spawn_handle: &CdkAlephBftTokioSpawnHandle,
+    ) -> Result<(), cdk::Error> {
+        // Stop non-apply support tasks first, then wait for the completed
+        // session task and its AlephBFT subtasks to finish so every sender
+        // clone of `finalized_units` is dropped. Never abort `apply_task`:
+        // let it drain every buffered finalized unit emitted by the completed
+        // session before advancing consensus to the next session.
+        self.activity_broadcast_task.abort();
+        self.network_pump_task.abort();
+        let _ = self.session.await;
+        spawn_handle.abort_all_and_wait().await;
+        let _ = self.activity_broadcast_task.await;
+        let _ = self.network_pump_task.await;
+        match self.apply_task.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(cdk::Error::Custom(format!(
+                "AlephBFT finalized-payload apply task failed while draining session for rotation: {reason}"
+            ))),
+            Err(err) => Err(cdk::Error::Custom(format!(
+                "AlephBFT finalized-payload apply task terminated abnormally while draining session for rotation: {err}"
+            ))),
         }
     }
 }
@@ -429,8 +478,45 @@ impl AlephBftSessionSupervisor {
         self.shutdown_inner(true).await;
     }
 
-    async fn shutdown_for_rotation(&self) {
+    async fn shutdown_from_completion_watcher(&self) {
         self.shutdown_inner(false).await;
+    }
+
+    async fn shutdown_for_rotation(&self) -> Result<(), cdk::Error> {
+        let should_stop = match self.state.lock() {
+            Ok(mut state)
+                if matches!(
+                    *state,
+                    AlephBftSessionSupervisorState::Constructing
+                        | AlephBftSessionSupervisorState::Running
+                ) =>
+            {
+                *state = AlephBftSessionSupervisorState::Stopping;
+                true
+            }
+            _ => false,
+        };
+        if !should_stop {
+            return Ok(());
+        }
+        self.termination_requested.store(true, Ordering::Release);
+        if let Ok(mut exit) = self.exit.lock() {
+            if let Some(exit) = exit.take() {
+                let _ = exit.send(());
+            }
+        }
+        let tasks = self.tasks.lock().ok().and_then(|mut tasks| tasks.take());
+        let drain_result = match tasks {
+            Some(tasks) => tasks.drain_for_rotation(&self.spawn_handle).await,
+            None => {
+                self.spawn_handle.abort_all_and_wait().await;
+                Ok(())
+            }
+        };
+        if let Ok(mut state) = self.state.lock() {
+            *state = AlephBftSessionSupervisorState::Stopped;
+        }
+        drain_result
     }
 
     async fn shutdown_inner(&self, stop_completion_watcher: bool) {
@@ -722,6 +808,7 @@ where
 
     let session_keychain = keychain.clone();
     let session_spawn_handle = spawn_handle.clone();
+    let session_replay_readiness = Arc::clone(&replay_readiness);
     let root_event_sender = essential_event_sender.clone();
     let session_activation = activation_receiver.clone();
     let termination_requested = Arc::new(AtomicBool::new(false));
@@ -735,6 +822,7 @@ where
         if let Some(observer) = root_task_activation_observer {
             observer.store(true, Ordering::SeqCst);
         }
+        let completion_spawn_handle = session_spawn_handle.clone();
         let session = async move {
             if panic_session_task {
                 panic!("injected AlephBFT root session task panic");
@@ -750,15 +838,15 @@ where
             .await;
         };
         let completion = match AssertUnwindSafe(session).catch_unwind().await {
-            Ok(()) if session_termination_requested.load(Ordering::Acquire) => {
-                AlephBftSessionCompletion::Completed
+            Ok(()) if completion_spawn_handle.essential_task_panicked() => {
+                AlephBftSessionCompletion::Panicked
             }
-            Ok(()) if backup_writer.persisted_chunks() > backup_chunks_at_start => {
-                // The session created and saved new units, so it ran: this is
-                // the intended completion at the configured max round.
-                AlephBftSessionCompletion::Completed
-            }
-            Ok(()) => AlephBftSessionCompletion::ExitedEarly,
+            Ok(()) => classify_aleph_bft_session_completion(
+                session_termination_requested.load(Ordering::Acquire),
+                backup_chunks_at_start,
+                backup_writer.persisted_chunks(),
+                session_replay_readiness.saw_finalized_unit(),
+            ),
             Err(_) => AlephBftSessionCompletion::Panicked,
         };
         let _ = root_event_sender
@@ -828,7 +916,7 @@ where
     let fail_next_finalized_payload_apply = options.faults.fail_finalized_payload_apply();
     let apply_task = tokio::spawn(async move {
         if !await_aleph_bft_session_activation(apply_activation).await {
-            return;
+            return Ok(());
         }
         let apply_loop = run_federation_aleph_bft_finalized_unit_apply_loop(
             apply_state,
@@ -836,26 +924,40 @@ where
             fail_next_finalized_payload_apply,
         );
         match AssertUnwindSafe(apply_loop).catch_unwind().await {
-            Ok(Ok(())) => {
+            Ok(Ok(FinalizedUnitApplyLoopExit::Drained)) => {
                 let _ = apply_event_sender
                     .send(AlephBftEssentialTaskEvent::FinalizedPayloadApplyStopped)
                     .await;
+                Ok(())
+            }
+            Ok(Ok(FinalizedUnitApplyLoopExit::Superseded { expected_session })) => {
+                let _ = apply_event_sender
+                    .send(
+                        AlephBftEssentialTaskEvent::FinalizedPayloadApplySuperseded {
+                            expected_session,
+                        },
+                    )
+                    .await;
+                Ok(())
             }
             Ok(Err(err)) => {
+                let reason = err.to_string();
                 tracing::error!(
                     "AlephBFT finalized-payload apply task stopped after a non-retryable error: {}",
-                    err
+                    reason
                 );
                 let _ = apply_event_sender
                     .send(AlephBftEssentialTaskEvent::FinalizedPayloadApplyFailed(
-                        err.to_string(),
+                        reason.clone(),
                     ))
                     .await;
+                Err(reason)
             }
             Err(_) => {
                 let _ = apply_event_sender
                     .send(AlephBftEssentialTaskEvent::FinalizedPayloadApplyPanicked)
                     .await;
+                Err("AlephBFT finalized-payload apply task panicked".to_string())
             }
         }
     });
@@ -1395,6 +1497,18 @@ where
                 )
                 .await;
             }
+            AlephBftEssentialTaskEvent::FinalizedPayloadApplySuperseded { expected_session } => {
+                let reason = format!(
+                    "stopped stale session {completed_session} after consensus advanced to session {expected_session}"
+                );
+                stop_federation_aleph_bft_generation_for_backup_recovery(
+                    &state,
+                    completed_session,
+                    generation,
+                    &reason,
+                )
+                .await;
+            }
             AlephBftEssentialTaskEvent::NetworkPumpPanicked => {
                 halt_federation_aleph_bft_generation(
                     &state,
@@ -1498,7 +1612,7 @@ async fn stop_federation_aleph_bft_generation_for_backup_recovery(
     drop(network_inbound);
     drop(live_session);
     if let Some(supervisor) = supervisor {
-        supervisor.shutdown_for_rotation().await;
+        supervisor.shutdown_from_completion_watcher().await;
     }
 }
 
@@ -1545,7 +1659,7 @@ async fn halt_federation_aleph_bft_generation(
     drop(live_session);
     if let Some(supervisor) = supervisor {
         if called_from_completion_watcher {
-            supervisor.shutdown_for_rotation().await;
+            supervisor.shutdown_from_completion_watcher().await;
         } else {
             supervisor.shutdown().await;
         }
@@ -1752,7 +1866,22 @@ where
         ));
     };
 
+    {
+        let consensus = consensus.lock().await;
+        let status = consensus.aleph_bft_status().map_err(cdk::Error::from)?;
+        if status.session != completed_session {
+            return Ok(None);
+        }
+    }
+
+    let previous_handle = state.federation.aleph_bft_live_session.write().await.take();
+    *state.federation.aleph_bft_network_inbound.write().await = None;
+    if let Some(handle) = previous_handle {
+        handle.shutdown_for_rotation().await?;
+    }
+
     let next_session = {
+        let _application = state.federation.components.operation.lock().await;
         let mut consensus = consensus.lock().await;
         let status = consensus.aleph_bft_status().map_err(cdk::Error::from)?;
         if status.session != completed_session {
@@ -1774,12 +1903,6 @@ where
         }
         next_session
     };
-
-    let previous_handle = state.federation.aleph_bft_live_session.write().await.take();
-    if let Some(handle) = previous_handle {
-        handle.shutdown_for_rotation().await;
-    }
-    *state.federation.aleph_bft_network_inbound.write().await = None;
 
     tracing::info!(
         completed_session,
@@ -1807,7 +1930,7 @@ async fn run_federation_aleph_bft_finalized_unit_apply_loop(
     state: FederationNode,
     mut finalized_units: tokio::sync::mpsc::Receiver<CdkAlephBftFinalizedUnit>,
     fail_next_finalized_payload_apply: bool,
-) -> Result<(), cdk::Error> {
+) -> Result<FinalizedUnitApplyLoopExit, cdk::Error> {
     while let Some(finalized_unit) = finalized_units.recv().await {
         let creator = finalized_unit.creator();
         let round = finalized_unit.round();
@@ -1842,10 +1965,24 @@ async fn run_federation_aleph_bft_finalized_unit_apply_loop(
                     "Ignoring duplicate finalized AlephBFT unit"
                 );
             }
+            Err(cdk::Error::Federation(FederationError::AlephBft(
+                FederationAlephBftError::UnitSessionMismatch { expected, found },
+            ))) if found < expected => {
+                tracing::info!(
+                    %creator,
+                    round,
+                    expected_session = expected,
+                    found_session = found,
+                    "Stopping stale AlephBFT finalized-unit apply loop after consensus advanced to a newer session"
+                );
+                return Ok(FinalizedUnitApplyLoopExit::Superseded {
+                    expected_session: expected,
+                });
+            }
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Ok(FinalizedUnitApplyLoopExit::Drained)
 }
 
 async fn apply_federation_aleph_bft_finalized_unit_with_retry(
@@ -1928,7 +2065,15 @@ mod tests {
                 session: task(),
                 activity_broadcast_task: task(),
                 network_pump_task: task(),
-                apply_task: task(),
+                apply_task: {
+                    let started = Arc::clone(&started);
+                    let stopped = Arc::clone(&stopped);
+                    tokio::spawn(async move {
+                        let _drop_counter = TaskDropCounter { stopped };
+                        started.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<Result<(), String>>().await
+                    })
+                },
                 completion_watcher_task: task(),
             })),
             termination_requested: Arc::new(AtomicBool::new(false)),
@@ -1962,9 +2107,10 @@ mod tests {
 
         let envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([7; 32]),
-            FederationOperation::Swap(FederationSwapOperation {
-                request: SwapRequest::new(Vec::new(), Vec::new()),
-            }),
+            FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                Vec::new(),
+                Vec::new(),
+            ))),
         );
         let operation_id = envelope.operation_id().expect("pending operation id");
         let pending = FederationAlephBftPendingOperationRecord {
@@ -1975,9 +2121,10 @@ mod tests {
         };
         let other_envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([8; 32]),
-            FederationOperation::Swap(FederationSwapOperation {
-                request: SwapRequest::new(Vec::new(), Vec::new()),
-            }),
+            FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+                Vec::new(),
+                Vec::new(),
+            ))),
         );
         let other_session = FederationAlephBftPendingOperationRecord {
             operation_id: other_envelope
@@ -2387,5 +2534,137 @@ mod tests {
 
         drop(activity_tx);
         loop_task.await.expect("activity loop exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_rotation_drains_buffered_finalized_units_before_returning() {
+        let (unit_tx, mut unit_rx) = mpsc::channel::<u64>(4);
+        let applied = Arc::new(AtomicBool::new(false));
+        let applied_clone = Arc::clone(&applied);
+        let (exit_tx, _exit_rx) = oneshot::channel();
+        let (activity_tx, _activity_rx) = mpsc::channel(4);
+
+        // Session pushes a trailing finalized unit and completes cleanly (dropping unit_tx).
+        let session = tokio::spawn(async move {
+            unit_tx.send(42).await.expect("enqueue trailing unit");
+        });
+        // Apply task takes a brief delay to persist/apply the trailing unit.
+        let apply_task = tokio::spawn(async move {
+            while let Some(unit) = unit_rx.recv().await {
+                assert_eq!(unit, 42);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                applied_clone.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
+        let activity_broadcast_task = tokio::spawn(std::future::pending());
+        let network_pump_task = tokio::spawn(std::future::pending());
+        let completion_watcher_task = tokio::spawn(async {});
+
+        // Wait until the session task finishes queueing the trailing unit.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let supervisor = AlephBftSessionSupervisor {
+            session_id: 0,
+            generation: 1,
+            state: Mutex::new(AlephBftSessionSupervisorState::Running),
+            exit: Mutex::new(Some(exit_tx)),
+            activity_hint: CdkAlephBftActivityHint::default(),
+            replay_readiness: Arc::new(CdkAlephBftReplayReadiness::ready()),
+            spawn_handle: CdkAlephBftTokioSpawnHandle::default(),
+            activity_sender: activity_tx,
+            tasks: Mutex::new(Some(AlephBftSessionTasks {
+                session,
+                activity_broadcast_task,
+                network_pump_task,
+                apply_task,
+                completion_watcher_task,
+            })),
+            termination_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        supervisor
+            .shutdown_for_rotation()
+            .await
+            .expect("rotation drain must succeed");
+        assert!(
+            applied.load(Ordering::Acquire),
+            "shutdown_for_rotation must drain buffered finalized units in apply_task instead of aborting it"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_rotation_surfaces_apply_task_failure_instead_of_advancing() {
+        let (unit_tx, mut unit_rx) = mpsc::channel::<u64>(4);
+        let (exit_tx, _exit_rx) = oneshot::channel();
+        let (activity_tx, _activity_rx) = mpsc::channel(4);
+
+        let session = tokio::spawn(async move {
+            unit_tx.send(7).await.expect("enqueue trailing unit");
+        });
+        let apply_task = tokio::spawn(async move {
+            let _ = unit_rx.recv().await;
+            Err("simulated non-retryable apply failure".to_string())
+        });
+        let supervisor = AlephBftSessionSupervisor {
+            session_id: 0,
+            generation: 1,
+            state: Mutex::new(AlephBftSessionSupervisorState::Running),
+            exit: Mutex::new(Some(exit_tx)),
+            activity_hint: CdkAlephBftActivityHint::default(),
+            replay_readiness: Arc::new(CdkAlephBftReplayReadiness::ready()),
+            spawn_handle: CdkAlephBftTokioSpawnHandle::default(),
+            activity_sender: activity_tx,
+            tasks: Mutex::new(Some(AlephBftSessionTasks {
+                session,
+                activity_broadcast_task: tokio::spawn(std::future::pending()),
+                network_pump_task: tokio::spawn(std::future::pending()),
+                apply_task,
+                completion_watcher_task: tokio::spawn(async {}),
+            })),
+            termination_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        let err = supervisor
+            .shutdown_for_rotation()
+            .await
+            .expect_err("rotation must fail when draining apply_task reports an error");
+        assert!(
+            err.to_string()
+                .contains("simulated non-retryable apply failure"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn session_completion_classifier_distinguishes_completed_backup_replay_from_corrupt_early_exit()
+    {
+        // Explicit termination request always completes cleanly.
+        assert_eq!(
+            classify_aleph_bft_session_completion(true, 0, 0, false),
+            AlephBftSessionCompletion::Completed
+        );
+        // Writing new backup chunks means the session ran to max_round.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 4, 5, false),
+            AlephBftSessionCompletion::Completed
+        );
+        // Replaying a valid already-completed session backup emits finalized
+        // units without writing new chunks and must rotate instead of quarantining.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 11, 11, true),
+            AlephBftSessionCompletion::Completed
+        );
+        // Corrupted backup bytes fail inside backup load before any finalized
+        // unit is delivered and must remain ExitedEarly so quarantine runs.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 1, 1, false),
+            AlephBftSessionCompletion::ExitedEarly
+        );
+        // Zero-chunk degenerate exit remains ExitedEarly.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, 0, 0, false),
+            AlephBftSessionCompletion::ExitedEarly
+        );
     }
 }

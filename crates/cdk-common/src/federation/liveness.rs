@@ -119,18 +119,15 @@ impl FederationWalletLivenessSchedule {
     pub fn signing_plan(&self, attempt: u32) -> Result<FederationWalletSigningPlan> {
         let attempt_index = checked_attempt(attempt)?;
         let coordinator_offset = domain_offset(COORDINATOR_OFFSET_DOMAIN, self.seed);
-        let coordinator_index = add_mod(
-            coordinator_offset,
-            attempt_index,
-            self.members.len() as u128,
-        );
         let combination_count = binomial(self.members.len(), self.threshold);
         let signer_offset = domain_offset(SIGNER_SET_OFFSET_DOMAIN, self.seed);
         let rank = add_mod(signer_offset, attempt_index, combination_count);
         let signer_set = unrank_combination(self.members.as_slice(), self.threshold, rank)?;
+        let coordinator_index =
+            add_mod(coordinator_offset, attempt_index, signer_set.len() as u128);
         Ok(FederationWalletSigningPlan {
             attempt,
-            coordinator: self.members[coordinator_index as usize],
+            coordinator: signer_set[coordinator_index as usize],
             signer_set,
         })
     }
@@ -285,13 +282,29 @@ mod tests {
                 .all(|member| below_threshold.contains(member))
         }));
         assert!((1..=10).any(|attempt| {
-            schedule
-                .signing_plan(attempt)
-                .expect("signing plan")
-                .signer_set
-                .iter()
-                .all(|member| online.contains(member))
+            let plan = schedule.signing_plan(attempt).expect("signing plan");
+            plan.signer_set.contains(&plan.coordinator)
+                && online.contains(&plan.coordinator)
+                && plan.signer_set.iter().all(|member| online.contains(member))
         }));
+        // Even when gcd(n, C(n, t)) == n (e.g. 2-of-3), every 1-offline subset has an
+        // online coordinator because coordinator is selected from signer_set.
+        let three = members(3);
+        let schedule_three =
+            FederationWalletLivenessSchedule::new([11; 32], three.clone(), 2).expect("2-of-3");
+        for offline in &three {
+            let online_pair = three
+                .iter()
+                .copied()
+                .filter(|m| m != offline)
+                .collect::<BTreeSet<_>>();
+            assert!((1..=3).any(|attempt| {
+                let plan = schedule_three.signing_plan(attempt).expect("plan");
+                plan.signer_set.contains(&plan.coordinator)
+                    && online_pair.contains(&plan.coordinator)
+                    && plan.signer_set.iter().all(|m| online_pair.contains(m))
+            }));
+        }
     }
 
     #[test]

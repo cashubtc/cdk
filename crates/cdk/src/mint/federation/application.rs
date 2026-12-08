@@ -454,6 +454,12 @@ async fn settle_paid_melt_quote(
             cdk_common::MeltQuoteState::Unpaid | cdk_common::MeltQuoteState::Failed
         )
     {
+        tx.retire_federation_payment_observations(
+            FederationPaymentObservationContext::MeltQuote,
+            &quote_id.to_string(),
+            operation_index,
+        )
+        .await?;
         tx.settle_federation_application_quote(&quote_id.to_string(), operation_index)
             .await?;
         return Ok(());
@@ -1166,10 +1172,15 @@ impl Mint {
             };
             // Internal settlements credit the quote apart from its chain
             // outputs, which are all this observation reports.
+            let history_start = self.federation_history_start().await?;
             let mut tx = self.localstore.begin_transaction().await?;
-            let internally_settled = self
-                .federation_internal_settlement_amount_before(&mut tx, &quote, None)
-                .await;
+            let internally_settled = Self::federation_internal_settlement_amount_before(
+                &mut tx,
+                &quote,
+                None,
+                history_start,
+            )
+            .await;
             tx.rollback().await?;
             let chain_credited = quote
                 .amount_paid()
@@ -1189,7 +1200,7 @@ impl Mint {
                 payment_proof: None,
             }));
         }
-        if quote.state() == MintQuoteState::Issued {
+        if mint_quote_payments_are_final(&quote) {
             return Ok(None);
         }
         let processor = self
@@ -1199,16 +1210,22 @@ impl Mint {
                 quote.payment_method.clone(),
             ))
             .ok_or(Error::UnsupportedUnit)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
-        let internally_settled = self
-            .federation_internal_settlement_amount_before(&mut tx, &quote, None)
-            .await;
+        let internally_settled = Self::federation_internal_settlement_amount_before(
+            &mut tx,
+            &quote,
+            None,
+            history_start,
+        )
+        .await;
         tx.rollback().await?;
         let internally_settled = internally_settled?;
-        let mut external_paid = quote
+        let initial_external_paid = quote
             .amount_paid()
             .checked_sub(&internally_settled)
             .map_err(|_| Error::AmountOverflow)?;
+        let mut external_paid = initial_external_paid.clone();
         let payments = processor
             .check_incoming_payment_status(&quote.request_lookup_id)
             .await?;
@@ -1245,7 +1262,10 @@ impl Mint {
                 .map_err(|_| Error::AmountOverflow)?;
         }
 
-        if observed_quote.state() != MintQuoteState::Paid || external_paid.value() == 0 {
+        if observed_quote.state() != MintQuoteState::Paid
+            || external_paid.value() == 0
+            || external_paid <= initial_external_paid
+        {
             return Ok(None);
         }
         if payment_id.is_none() {
@@ -1367,13 +1387,37 @@ impl Mint {
         };
 
         match payment.status {
-            cdk_common::MeltQuoteState::Paid => {}
-            cdk_common::MeltQuoteState::Failed | cdk_common::MeltQuoteState::Unpaid
-                if is_payment_actor => {}
-            cdk_common::MeltQuoteState::Failed
-            | cdk_common::MeltQuoteState::Unpaid
-            | cdk_common::MeltQuoteState::Pending
-            | cdk_common::MeltQuoteState::Unknown => return Ok(None),
+            cdk_common::MeltQuoteState::Paid | cdk_common::MeltQuoteState::Failed => {}
+            cdk_common::MeltQuoteState::Unpaid if is_payment_actor => {}
+            cdk_common::MeltQuoteState::Unpaid => {
+                let lease_actor_observed_failure = self
+                    .localstore
+                    .get_federation_payment_observations(
+                        FederationPaymentObservationSelection::Live {
+                            context: FederationPaymentObservationContext::MeltQuote,
+                            quote: &quote.id.to_string(),
+                        },
+                    )
+                    .await?
+                    .into_iter()
+                    .any(|entry| match &entry.record.observation {
+                        FederationPaymentObservation::MeltQuote(obs) => {
+                            obs.observer == lease_actor
+                                && matches!(
+                                    obs.state,
+                                    cdk_common::MeltQuoteState::Failed
+                                        | cdk_common::MeltQuoteState::Unpaid
+                                )
+                        }
+                        FederationPaymentObservation::MintQuote(_) => false,
+                    });
+                if !lease_actor_observed_failure {
+                    return Ok(None);
+                }
+            }
+            cdk_common::MeltQuoteState::Pending | cdk_common::MeltQuoteState::Unknown => {
+                return Ok(None);
+            }
         }
 
         Ok(Some(FederationMeltQuotePaymentObservation {
@@ -1803,11 +1847,13 @@ impl Mint {
                             input_proofs,
                             FederationProofVerificationContext::SwapApply,
                         )?;
-                    operation.request.verify_spending_conditions()?;
+                    operation
+                        .request
+                        .verify_spending_conditions_at(operation.evaluation_time())?;
                     // Consensus orders completion but does not attest its wall-clock time.
                     let swap_plan = plan_swap(
                         &config.keysets(),
-                        self.max_outputs,
+                        cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                         input_verification,
                         input_proofs,
                         operation.request.outputs(),
@@ -1836,7 +1882,7 @@ impl Mint {
                     input.validate()?;
                     let output_verification = verification::verify_outputs(
                         &config.keysets(),
-                        self.max_outputs,
+                        cdk_common::federation::FEDERATION_MAX_OUTPUTS,
                         input.outputs(),
                     )?;
                     let blinded_secrets = input
@@ -2436,7 +2482,7 @@ impl Mint {
                         .map(|observation| observation.record)
                         .collect::<Vec<_>>();
                     if !self
-                        .federation_mint_payment_evidence_covers_amount_with_history_start(
+                        .federation_mint_payment_evidence_covers_amount(
                             tx,
                             quote,
                             &required_amount,
@@ -2552,7 +2598,16 @@ impl Mint {
                         existing
                     }
                     None => {
-                        tx.add_mint_quote(proposed_quote.clone()).await?;
+                        tx.add_mint_quote(proposed_quote.clone())
+                            .await
+                            .map_err(|err| match err {
+                                database::Error::Duplicate => BatchEntryError::from(Error::from(
+                                    FederationError::OperationStateInvalid {
+                                        reason: "mint quote conflicts with an existing quote request or lookup id",
+                                    },
+                                )),
+                                other => BatchEntryError::from(other),
+                            })?;
                         database::mint::Acquired::from(proposed_quote)
                     }
                 };
@@ -2568,7 +2623,7 @@ impl Mint {
                     .map(|observation| observation.record)
                     .collect::<Vec<_>>();
                 let paid_notification = self
-                    .apply_mint_payment_observations_to_quote_with_history_start(
+                    .apply_mint_payment_observations_to_quote(
                         tx,
                         &mut quote,
                         &observations,
@@ -2638,7 +2693,7 @@ impl Mint {
                 let mut notifications = Vec::new();
                 if let Some(mut quote) = quote.take() {
                     if let Some(amount_paid) = self
-                        .apply_mint_payment_observations_to_quote_with_history_start(
+                        .apply_mint_payment_observations_to_quote(
                             tx,
                             &mut quote,
                             &observations,
@@ -2666,7 +2721,14 @@ impl Mint {
                         return Err(Error::InvalidPaymentRequest.into());
                     }
                 } else {
-                    tx.add_melt_quote(quote).await?;
+                    tx.add_melt_quote(quote).await.map_err(|err| match err {
+                        database::Error::Duplicate => BatchEntryError::from(Error::from(
+                            FederationError::OperationStateInvalid {
+                                reason: "melt quote conflicts with an existing quote request or lookup id",
+                            },
+                        )),
+                        other => BatchEntryError::from(other),
+                    })?;
                 }
                 Ok((Vec::new(), Vec::new()))
             }
@@ -2931,6 +2993,14 @@ impl Mint {
             return Ok(());
         }
 
+        let history_start = if matches!(
+            representative.as_ref().map(|record| &record.observation),
+            Some(FederationPaymentObservation::MintQuote(_))
+        ) {
+            self.federation_history_start().await?
+        } else {
+            None
+        };
         let mut transaction = self.localstore.begin_transaction().await?;
         let outcome = async {
             transaction
@@ -2968,6 +3038,7 @@ impl Mint {
                         &mut transaction,
                         &mut quote,
                         &observations,
+                        history_start,
                     )
                     .await?
                 {
@@ -3334,11 +3405,7 @@ impl Mint {
             .filter(|record| record.operation_index <= max_operation_index)
             .cloned()
             .collect::<Vec<_>>();
-        let is_onchain = match candidate {
-            FederationPaymentObservation::MintQuote(observation) => observation.method.is_onchain(),
-            FederationPaymentObservation::MeltQuote(observation) => observation.method.is_onchain(),
-        };
-        if is_onchain {
+        if candidate.uses_latest_per_observer() {
             eligible.sort_by_key(|record| record.operation_index);
             let mut latest_by_observer = HashMap::new();
             for record in eligible {
@@ -3377,26 +3444,10 @@ impl Mint {
     /// applied before the operation being checked, so each settlement counts
     /// once and every member and replay sees the same amount.
     pub(super) async fn federation_internal_settlement_amount_before(
-        &self,
         tx: &mut database::mint::DynMintTransaction,
         quote: &MintQuote,
         before_operation_index: Option<u64>,
-    ) -> Result<Amount<CurrencyUnit>, Error> {
-        self.federation_internal_settlement_amount_before_with_history_start(
-            tx,
-            quote,
-            before_operation_index,
-            None,
-        )
-        .await
-    }
-
-    async fn federation_internal_settlement_amount_before_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &MintQuote,
-        before_operation_index: Option<u64>,
-        preloaded_history_start: Option<Option<u64>>,
+        history_start: Option<u64>,
     ) -> Result<Amount<CurrencyUnit>, Error> {
         let mut total = Amount::new(0, quote.unit.clone());
         let mut counted = HashSet::new();
@@ -3418,14 +3469,13 @@ impl Mint {
             {
                 continue;
             }
-            if !self
-                .federation_melt_applied_before_with_history_start(
-                    tx,
-                    &melt_quote_id,
-                    before_operation_index,
-                    preloaded_history_start,
-                )
-                .await?
+            if !Self::federation_melt_applied_before(
+                tx,
+                &melt_quote_id,
+                before_operation_index,
+                history_start,
+            )
+            .await?
             {
                 continue;
             }
@@ -3438,12 +3488,11 @@ impl Mint {
 
     /// Whether the accepted melt of `melt_quote` applied before
     /// `before_operation_index` (or at any index when `None`).
-    async fn federation_melt_applied_before_with_history_start(
-        &self,
+    async fn federation_melt_applied_before(
         tx: &mut database::mint::DynMintTransaction,
         melt_quote: &QuoteId,
         before_operation_index: Option<u64>,
-        preloaded_history_start: Option<Option<u64>>,
+        history_start: Option<u64>,
     ) -> Result<bool, Error> {
         let key = FederationOperationConflictKey::Melt {
             quote: melt_quote.to_string(),
@@ -3468,10 +3517,6 @@ impl Mint {
         {
             return Ok(false);
         }
-        let history_start = match preloaded_history_start {
-            Some(history_start) => history_start,
-            None => self.federation_history_start().await?,
-        };
         Ok(history_start.is_some_and(|history_start| {
             before_operation_index.is_none_or(|bound| history_start <= bound)
         }))
@@ -3492,35 +3537,15 @@ impl Mint {
         required_amount: &Amount<CurrencyUnit>,
         observations: &[FederationPaymentObservationRecord],
         before_operation_index: u64,
-    ) -> Result<bool, Error> {
-        self.federation_mint_payment_evidence_covers_amount_with_history_start(
-            tx,
-            quote,
-            required_amount,
-            observations,
-            before_operation_index,
-            None,
-        )
-        .await
-    }
-
-    async fn federation_mint_payment_evidence_covers_amount_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &MintQuote,
-        required_amount: &Amount<CurrencyUnit>,
-        observations: &[FederationPaymentObservationRecord],
-        before_operation_index: u64,
         history_start: Option<u64>,
     ) -> Result<bool, Error> {
-        let internal = self
-            .federation_internal_settlement_amount_before_with_history_start(
-                tx,
-                quote,
-                Some(before_operation_index),
-                Some(history_start),
-            )
-            .await?;
+        let internal = Self::federation_internal_settlement_amount_before(
+            tx,
+            quote,
+            Some(before_operation_index),
+            history_start,
+        )
+        .await?;
         if &internal >= required_amount {
             return Ok(true);
         }
@@ -3576,6 +3601,7 @@ impl Mint {
         self.validate_federation_onchain_mint_quote_allocation(operation)
             .await?;
         let proposed_quote = mint_quote_from_federation_operation(operation)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
             let mut quote = match tx.get_mint_quote(&proposed_quote.id).await? {
@@ -3584,7 +3610,16 @@ impl Mint {
                     existing
                 }
                 None => {
-                    tx.add_mint_quote(proposed_quote.clone()).await?;
+                    tx.add_mint_quote(proposed_quote.clone())
+                        .await
+                        .map_err(|err| match err {
+                            database::Error::Duplicate => {
+                                Error::from(FederationError::OperationStateInvalid {
+                                    reason: "mint quote conflicts with an existing quote request or lookup id",
+                                })
+                            }
+                            other => Error::from(other),
+                        })?;
                     database::mint::Acquired::from(proposed_quote)
                 }
             };
@@ -3599,7 +3634,12 @@ impl Mint {
                 .map(|observation| observation.record)
                 .collect::<Vec<_>>();
             let paid_notification = self
-                .apply_mint_payment_observations_to_quote(&mut tx, &mut quote, &observations)
+                .apply_mint_payment_observations_to_quote(
+                    &mut tx,
+                    &mut quote,
+                    &observations,
+                    history_start,
+                )
                 .await?
                 .map(|amount_paid| ((*quote).clone(), amount_paid));
 
@@ -3806,10 +3846,42 @@ impl Mint {
         entry: &FederationJournalEntry,
         operation: &FederationKeysetRotationOperation,
     ) -> Result<(), Error> {
-        self.effective_federation_config()
+        let effective = self
+            .effective_federation_config()
             .await?
-            .ok_or(Error::Internal)?
-            .apply_keyset_rotation(operation)?;
+            .ok_or(Error::Internal)?;
+        // Deterministically validate that the rotation targets a keyset
+        // provisioned in the federation config before inspecting local secret
+        // shares, so a single Byzantine member cannot halt honest peers with
+        // an unprovisioned or mutated keyset.
+        let existing = effective
+            .public_config()
+            .keysets
+            .iter()
+            .find(|keyset| keyset.id == operation.keyset.id)
+            .ok_or(FederationError::UnknownFederatedKeyset {
+                keyset_id: operation.keyset.id,
+            })?;
+        if existing.unit != operation.keyset.unit
+            || existing.input_fee_ppk != operation.keyset.input_fee_ppk
+            || existing.final_expiry != operation.keyset.final_expiry
+            || existing.aggregate_keys != operation.keyset.aggregate_keys
+            || existing.public_shares != operation.keyset.public_shares
+        {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "keyset rotation payload does not match provisioned federation keyset",
+            }
+            .into());
+        }
+        operation
+            .validate_against_config(effective.public_config())
+            .map_err(|err| match err {
+                FederationError::InactiveFederatedKeyset { .. } => Error::from(err),
+                _ => Error::from(FederationError::OperationStateInvalid {
+                    reason: "keyset rotation payload failed public config validation",
+                }),
+            })?;
+        effective.apply_keyset_rotation(operation)?;
 
         let transaction = self.localstore.begin_transaction().await?;
         finish_federation_apply_transaction(transaction, entry, Ok(())).await?;
@@ -3826,6 +3898,7 @@ impl Mint {
         self.require_prior_applied_mint_quote(&quote_id, entry.index)
             .await?;
         let record = payment_observation_record_from_entry(entry)?;
+        let history_start = self.federation_history_start().await?;
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
             let mut quote = tx.get_mint_quote(&quote_id).await?;
@@ -3863,7 +3936,12 @@ impl Mint {
             let mut paid_notification = None;
             if let Some(mut quote) = quote.take() {
                 if let Some(amount_paid) = self
-                    .apply_mint_payment_observations_to_quote(&mut tx, &mut quote, &observations)
+                    .apply_mint_payment_observations_to_quote(
+                        &mut tx,
+                        &mut quote,
+                        &observations,
+                        history_start,
+                    )
                     .await?
                 {
                     paid_notification = Some(((*quote).clone(), amount_paid));
@@ -3887,35 +3965,15 @@ impl Mint {
         tx: &mut database::mint::DynMintTransaction,
         quote: &mut database::mint::Acquired<MintQuote>,
         observations: &[FederationPaymentObservationRecord],
-    ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
-        self.apply_mint_payment_observations_to_quote_with_history_start(
-            tx,
-            quote,
-            observations,
-            None,
-        )
-        .await
-    }
-
-    pub(super) async fn apply_mint_payment_observations_to_quote_with_history_start(
-        &self,
-        tx: &mut database::mint::DynMintTransaction,
-        quote: &mut database::mint::Acquired<MintQuote>,
-        observations: &[FederationPaymentObservationRecord],
-        preloaded_history_start: Option<u64>,
+        history_start: Option<u64>,
     ) -> Result<Option<Amount<CurrencyUnit>>, Error> {
         let mut paid_notification = None;
         // External payment observations report only external payments observed
         // for the quote; internal melt settlements credit the quote separately
         // and add on top of external observations across all payment methods.
-        let internally_settled = self
-            .federation_internal_settlement_amount_before_with_history_start(
-                tx,
-                quote,
-                None,
-                Some(preloaded_history_start),
-            )
-            .await?;
+        let internally_settled =
+            Self::federation_internal_settlement_amount_before(tx, quote, None, history_start)
+                .await?;
 
         for record in observations {
             let FederationPaymentObservation::MintQuote(observation) = &record.observation else {
@@ -3963,7 +4021,10 @@ impl Mint {
                 // Preserve deterministic replay without storing journal order
                 // in the Unix timestamp field.
                 quote.add_payment(additional_amount, payment_id, Some(0))?;
-                tx.update_mint_quote(quote).await?;
+                tx.update_mint_quote(quote).await.map_err(|err| match err {
+                    database::Error::Duplicate => Error::DuplicatePaymentId,
+                    other => Error::from(other),
+                })?;
                 paid_notification = Some(quote.amount_paid());
             }
         }
@@ -4002,7 +4063,7 @@ impl Mint {
         if u64::from(observation.amount_paid) != payment.amount_sat
             || observation.payment_id != Some(PaymentIdentifier::PaymentId(payment.payment_id))
         {
-            return Err(FederationError::ChainObservationStateInvalid {
+            return Err(FederationError::OperationStateInvalid {
                 reason: "on-chain payment observation does not match accepted wallet outputs",
             }
             .into());
@@ -4032,8 +4093,11 @@ impl Mint {
             .ok_or(Error::Internal)?;
         let input = mint_input_from_federation_request(&operation.request)?;
         input.validate()?;
-        let output_verification =
-            verification::verify_outputs(&config.keysets(), self.max_outputs, input.outputs())?;
+        let output_verification = verification::verify_outputs(
+            &config.keysets(),
+            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
+            input.outputs(),
+        )?;
         let outputs_amount = output_verification.amount;
         let blinded_secrets = input
             .outputs()
@@ -4043,6 +4107,7 @@ impl Mint {
         let quote_ids = input.quote_ids();
         self.require_prior_applied_mint_quotes(&quote_ids, entry.index)
             .await?;
+        let history_start = self.federation_history_start().await?;
 
         let mut tx = self.localstore.begin_transaction().await?;
         let outcome = async {
@@ -4126,6 +4191,7 @@ impl Mint {
                         &required_amount,
                         &observations,
                         entry.index,
+                        history_start,
                     )
                     .await?
                 {
@@ -4246,14 +4312,16 @@ impl Mint {
             input_proofs,
             FederationProofVerificationContext::SwapApply,
         )?;
-        operation.request.verify_spending_conditions()?;
+        operation
+            .request
+            .verify_spending_conditions_at(operation.evaluation_time())?;
         // Consensus orders completion but does not attest its wall-clock time.
         let SwapPlan {
             fee_breakdown,
             operation: operation_record,
         } = plan_swap(
             &config.keysets(),
-            self.max_outputs,
+            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
             input_verification,
             input_proofs,
             operation.request.outputs(),
@@ -4423,7 +4491,15 @@ impl Mint {
                     return Err(Error::InvalidPaymentRequest);
                 }
             } else {
-                tx.add_melt_quote(quote).await?;
+                tx.add_melt_quote(quote).await.map_err(|err| match err {
+                    database::Error::Duplicate => {
+                        Error::from(FederationError::OperationStateInvalid {
+                            reason:
+                                "melt quote conflicts with an existing quote request or lookup id",
+                        })
+                    }
+                    other => Error::from(other),
+                })?;
             }
             Ok(())
         }
@@ -4828,10 +4904,18 @@ impl Mint {
             .await?
             .ok_or(Error::Internal)?;
         let verification = self
-            .validate_federation_melt_request(&config, &request, operation_id)
+            .validate_federation_melt_request(
+                &config,
+                &request,
+                operation_id,
+                operation.evaluation_time(),
+            )
             .await?;
         let was_already_paid = self
             .check_terminal_paid_federation_melt_replay(request.quote(), &request)
+            .await?;
+        let completed_melt_owned = self
+            .is_completed_federation_melt_operation(operation_id)
             .await?;
         let history_start = self.federation_history_start().await?;
 
@@ -4853,12 +4937,20 @@ impl Mint {
                 &request,
                 verification,
                 operation_id,
+                completed_melt_owned,
                 Some(entry),
             )
             .await?;
 
             match execution.response.state() {
                 cdk_common::MeltQuoteState::Pending => {
+                    transaction
+                        .retire_federation_payment_observations(
+                            FederationPaymentObservationContext::MeltQuote,
+                            &request.quote().to_string(),
+                            entry.index,
+                        )
+                        .await?;
                     let quote = transaction
                         .get_melt_quote(request.quote())
                         .await?
@@ -4953,7 +5045,7 @@ impl Mint {
         inputs: &Proofs,
         context: Option<FederationProofVerificationContext>,
     ) -> Result<Verification, Error> {
-        verification::verify_inputs_bounds(self.max_inputs, inputs)?;
+        verification::verify_inputs_bounds(cdk_common::federation::FEDERATION_MAX_INPUTS, inputs)?;
 
         match (operation_id, context) {
             (Some(operation_id), Some(context)) => config

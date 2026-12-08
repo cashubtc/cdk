@@ -171,9 +171,7 @@ impl MintConnector for ScriptedFederationMember {
             .expect("member private config");
         let envelope = FederationOperationEnvelope::new(
             test_bundle().public_config.federation_id,
-            FederationOperation::Swap(FederationSwapOperation {
-                request: request.clone(),
-            }),
+            FederationOperation::Swap(FederationSwapOperation::new(request.clone())),
         );
         let entry = InMemoryFederationJournal::new()
             .append(envelope)

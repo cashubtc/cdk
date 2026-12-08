@@ -686,12 +686,10 @@ async fn admission_validation_uses_effective_config_after_keyset_rotation() {
         PublicKey::from(BlsG1PublicKey::hash_to_curve(b"rotated admission output")),
     );
     let swap = runtime_config.operation_envelope(FederationOperation::Swap(
-        cdk::federation::FederationSwapOperation {
-            request: cdk::nuts::SwapRequest::new(
-                vec![proof_for_amount(&state, 1, "rotated-admission-input")],
-                vec![output],
-            ),
-        },
+        cdk::federation::FederationSwapOperation::new(cdk::nuts::SwapRequest::new(
+            vec![proof_for_amount(&state, 1, "rotated-admission-input")],
+            vec![output],
+        )),
     ));
 
     let static_err = state

@@ -18,6 +18,7 @@ use cdk::federation::{
 #[cfg(feature = "federation-bark")]
 pub use cdk_bark::{
     Error as FederatedBarkError, FederatedBarkDegradedReason, FederatedBarkLocalConfig,
+    FederatedBarkReceiveSecretAcceptedRef,
 };
 /// Member-local configuration of the joint on-chain wallet.
 #[cfg(feature = "federation-bdk")]

@@ -47,6 +47,22 @@ const FEDERATION_OPERATION_AUTHORIZATION_VERSION: &[u8] =
 /// the window; older replays are rejected by the window itself.
 pub const FEDERATION_OPERATION_VALIDITY_SESSIONS: u64 = 16;
 
+/// Deterministic consensus bound on input proofs in a federated Swap or Melt
+/// operation.
+///
+/// Ordered federation application must enforce this protocol constant rather
+/// than a node-local `max_inputs` setting so members with differing local
+/// admission limits never diverge on an already-ordered operation.
+pub const FEDERATION_MAX_INPUTS: usize = 1_000;
+
+/// Deterministic consensus bound on blinded outputs in a federated Mint, Swap,
+/// or Melt operation.
+///
+/// Ordered federation application must enforce this protocol constant rather
+/// than a node-local `max_outputs` setting so members with differing local
+/// admission limits never diverge on an already-ordered operation.
+pub const FEDERATION_MAX_OUTPUTS: usize = 1_000;
+
 /// First AlephBFT session whose ordered operations still guard duplicates and
 /// conflicts for a unit finalized in `session`.
 ///
@@ -425,6 +441,23 @@ pub enum FederationOperationConflictKey {
         /// Commitment to the exact accepted output set.
         payment_id: [u8; 32],
     },
+    /// A cumulative reusable mint quote payment observation (e.g. BOLT12) is
+    /// unique per observer, state, cumulative amounts, and payment identity.
+    MintQuoteReusablePayment {
+        /// Quote ID being observed.
+        quote: String,
+        /// Observed mint quote state.
+        state: MintQuoteState,
+        /// Member that observed the payment state.
+        observer: MemberId,
+        /// Cumulative external amount paid reported by this observation.
+        amount_paid: Amount,
+        /// Cumulative amount issued reported by this observation.
+        amount_issued: Amount,
+        /// Canonical payment identifier for this revision, if present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payment_id: Option<PaymentIdentifier>,
+    },
     /// One melt quote ID may only map to one quote request.
     MeltQuote {
         /// Quote ID assigned by the federation.
@@ -672,19 +705,28 @@ impl FederationMeltQuoteOperation {
 
         let (payment_request, fee_reserve, options, fee_options) =
             match (&self.request, &self.response) {
-                (MeltQuoteRequest::Bolt11(request), MeltQuoteCreateResponse::Bolt11(_)) => (
-                    MeltPaymentRequest::Bolt11 {
-                        bolt11: request.request.clone(),
-                    },
-                    response.fee_reserve(),
-                    request.options,
-                    Vec::new(),
-                ),
+                (MeltQuoteRequest::Bolt11(request), MeltQuoteCreateResponse::Bolt11(_)) => {
+                    validate_bolt11_melt_quote_amount(request, response.amount(), &unit)?;
+                    (
+                        MeltPaymentRequest::Bolt11 {
+                            bolt11: request.request.clone(),
+                        },
+                        response.fee_reserve(),
+                        request.options,
+                        Vec::new(),
+                    )
+                }
                 (MeltQuoteRequest::Bolt12(request), MeltQuoteCreateResponse::Bolt12(_)) => {
-                    let offer = request
+                    let offer: lightning::offers::offer::Offer = request
                         .request
                         .parse()
                         .map_err(|_| crate::Error::Bolt12parse)?;
+                    validate_bolt12_melt_quote_amount(
+                        &offer,
+                        request.options,
+                        response.amount(),
+                        &unit,
+                    )?;
                     (
                         MeltPaymentRequest::Bolt12 {
                             offer: Box::new(offer),
@@ -765,6 +807,103 @@ impl FederationMeltQuoteOperation {
             None,
         )
     }
+}
+
+fn validate_bolt11_melt_quote_amount(
+    request: &crate::MeltQuoteBolt11Request,
+    response_amount: Amount,
+    unit: &crate::CurrencyUnit,
+) -> std::result::Result<(), crate::Error> {
+    let expected_msat = request
+        .amount_msat()
+        .map_err(|_| crate::Error::InvalidPaymentRequest)?;
+    if expected_msat == Amount::ZERO || response_amount == Amount::ZERO {
+        return Err(crate::Error::IncorrectQuoteAmount);
+    }
+    if matches!(request.options, Some(crate::MeltOptions::Mpp { .. })) {
+        if let Some(invoice_msat) = request.request.amount_milli_satoshis() {
+            if u64::from(expected_msat) > invoice_msat {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+        }
+    }
+    if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+        let expected = Amount::new(u64::from(expected_msat), crate::CurrencyUnit::Msat)
+            .convert_to_ceil(unit)?;
+        if response_amount != Amount::from(expected.value()) {
+            return Err(crate::Error::IncorrectQuoteAmount);
+        }
+    }
+    Ok(())
+}
+
+fn validate_bolt12_melt_quote_amount(
+    offer: &lightning::offers::offer::Offer,
+    options: Option<crate::MeltOptions>,
+    response_amount: Amount,
+    unit: &crate::CurrencyUnit,
+) -> std::result::Result<(), crate::Error> {
+    if response_amount == Amount::ZERO {
+        return Err(crate::Error::IncorrectQuoteAmount);
+    }
+    if matches!(options, Some(crate::MeltOptions::Mpp { .. })) {
+        return Err(crate::Error::UnsupportedUnit);
+    }
+    match (options, offer.amount()) {
+        (Some(crate::MeltOptions::Amountless { amountless }), offer_amount) => {
+            if amountless.amount_msat == Amount::ZERO {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if let Some(lightning::offers::offer::Amount::Bitcoin { amount_msats }) = offer_amount {
+                if u64::from(amountless.amount_msat) < amount_msats {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+            if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+                let expected =
+                    Amount::new(u64::from(amountless.amount_msat), crate::CurrencyUnit::Msat)
+                        .convert_to_ceil(unit)?;
+                if response_amount != Amount::from(expected.value()) {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+        }
+        (None, Some(lightning::offers::offer::Amount::Bitcoin { amount_msats })) => {
+            if amount_msats == 0 {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if matches!(unit, crate::CurrencyUnit::Sat | crate::CurrencyUnit::Msat) {
+                let expected =
+                    Amount::new(amount_msats, crate::CurrencyUnit::Msat).convert_to_ceil(unit)?;
+                if response_amount != Amount::from(expected.value()) {
+                    return Err(crate::Error::IncorrectQuoteAmount);
+                }
+            }
+        }
+        (
+            None,
+            Some(lightning::offers::offer::Amount::Currency {
+                iso4217_code,
+                amount,
+            }),
+        ) => {
+            if amount == 0 {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+            if std::str::from_utf8(iso4217_code.as_bytes())
+                .ok()
+                .and_then(|code| code.parse::<crate::CurrencyUnit>().ok())
+                .as_ref()
+                == Some(unit)
+                && response_amount != Amount::from(amount)
+            {
+                return Err(crate::Error::IncorrectQuoteAmount);
+            }
+        }
+        (None, None) => return Err(crate::Error::AmountUndefined),
+        (Some(crate::MeltOptions::Mpp { .. }), _) => return Err(crate::Error::UnsupportedUnit),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -865,24 +1004,22 @@ impl FederationMeltQuotePaymentObservation {
 
     /// Validate the exact settlement amount carried by this observation.
     ///
-    /// Paid observations must report a spend between the requested amount and
-    /// the maximum authorized amount (requested amount plus fee reserve).
-    /// Non-paid observations must not claim a settlement amount.
+    /// Paid observations must report a spend of at least the requested quote
+    /// amount; actual backend fees (or ceiling unit conversions) can exceed
+    /// `fee_reserve`, in which case melt finalization safely caps returned
+    /// change at zero. Non-paid observations must not claim a settlement
+    /// amount.
     pub fn validate_settlement(&self) -> Result<()> {
-        let maximum_spent = self.amount.checked_add(self.fee_reserve).ok_or(
+        self.amount.checked_add(self.fee_reserve).ok_or(
             FederationError::BalanceAuditAmountOverflow {
                 operation_kind: FederationOperationKind::MeltQuotePayment,
             },
         )?;
 
         match (self.state, self.total_spent) {
-            (MeltQuoteState::Paid, Some(total_spent))
-                if total_spent >= self.amount && total_spent <= maximum_spent =>
-            {
-                Ok(())
-            }
+            (MeltQuoteState::Paid, Some(total_spent)) if total_spent >= self.amount => Ok(()),
             (MeltQuoteState::Paid, Some(_)) => Err(FederationError::OperationStateInvalid {
-                reason: "paid melt observation total_spent is outside the authorized quote range",
+                reason: "paid melt observation total_spent is below the requested quote amount",
             }),
             (MeltQuoteState::Paid, None) => Err(FederationError::OperationStateInvalid {
                 reason: "paid melt observation is missing exact total_spent",
@@ -1032,6 +1169,22 @@ impl FederationPaymentObservation {
             (Self::MintQuote(_), Self::MeltQuote(_)) | (Self::MeltQuote(_), Self::MintQuote(_)) => {
                 false
             }
+        }
+    }
+
+    /// Return whether newer observations from the same member supersede earlier
+    /// ones during quorum evaluation and reporting.
+    ///
+    /// Reusable mint quotes (BOLT12, on-chain, custom) accumulate multiple
+    /// sequential payments, and on-chain melt quotes can revise their observed
+    /// settlement across reorgs. Collapsing each observer to its latest
+    /// accepted observation allows cumulative amounts to advance cleanly
+    /// without colliding as competing quorums.
+    #[must_use]
+    pub fn uses_latest_per_observer(&self) -> bool {
+        match self {
+            Self::MintQuote(observation) => !observation.method.is_bolt11(),
+            Self::MeltQuote(observation) => observation.method.is_onchain(),
         }
     }
 
@@ -1245,17 +1398,10 @@ impl FederationPaymentObservationReport {
                 record.observation.context() == context && record.observation.quote() == quote
             })
             .collect::<Vec<_>>();
-        let is_onchain = matching_records
+        let uses_latest_per_observer = matching_records
             .iter()
-            .any(|record| match &record.observation {
-                FederationPaymentObservation::MintQuote(observation) => {
-                    observation.method.is_onchain()
-                }
-                FederationPaymentObservation::MeltQuote(observation) => {
-                    observation.method.is_onchain()
-                }
-            });
-        if is_onchain {
+            .any(|record| record.observation.uses_latest_per_observer());
+        if uses_latest_per_observer {
             let mut latest_by_observer = BTreeMap::new();
             for record in matching_records {
                 match latest_by_observer.entry(record.observation.observer()) {
@@ -1492,6 +1638,28 @@ fn competing_terminal_state_observers(
 pub struct FederationMeltOperation {
     /// Original wallet melt request.
     pub request: MeltRequest<String>,
+    /// Deterministic Unix timestamp at which NUT-11 / NUT-14 locktimes are
+    /// evaluated during ordered apply. Omitted when locktime unlock is not
+    /// required (evaluating at `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_time: Option<u64>,
+}
+
+impl FederationMeltOperation {
+    /// Create a melt operation without a locktime evaluation timestamp.
+    #[must_use]
+    pub fn new(request: MeltRequest<String>) -> Self {
+        Self {
+            request,
+            evaluation_time: None,
+        }
+    }
+
+    /// Deterministic Unix timestamp used to evaluate NUT-11 / NUT-14 locktimes.
+    #[must_use]
+    pub fn evaluation_time(&self) -> u64 {
+        self.evaluation_time.unwrap_or(0)
+    }
 }
 
 /// Request to spend proofs and sign replacement outputs.
@@ -1500,6 +1668,28 @@ pub struct FederationMeltOperation {
 pub struct FederationSwapOperation {
     /// Original wallet swap request.
     pub request: SwapRequest,
+    /// Deterministic Unix timestamp at which NUT-11 / NUT-14 locktimes are
+    /// evaluated during ordered apply. Omitted when locktime unlock is not
+    /// required (evaluating at `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_time: Option<u64>,
+}
+
+impl FederationSwapOperation {
+    /// Create a swap operation without a locktime evaluation timestamp.
+    #[must_use]
+    pub fn new(request: SwapRequest) -> Self {
+        Self {
+            request,
+            evaluation_time: None,
+        }
+    }
+
+    /// Deterministic Unix timestamp used to evaluate NUT-11 / NUT-14 locktimes.
+    #[must_use]
+    pub fn evaluation_time(&self) -> u64 {
+        self.evaluation_time.unwrap_or(0)
+    }
 }
 
 /// Request to add a new federated aggregate keyset through consensus.
@@ -1703,6 +1893,16 @@ impl FederationOperation {
                             quote: observation.quote.clone(),
                             observer: observation.observer,
                             payment_id: *payment_id,
+                        }]
+                    }
+                    (method, payment_id) if !method.is_bolt11() => {
+                        vec![FederationOperationConflictKey::MintQuoteReusablePayment {
+                            quote: observation.quote.clone(),
+                            state: observation.state,
+                            observer: observation.observer,
+                            amount_paid: observation.amount_paid,
+                            amount_issued: observation.amount_issued,
+                            payment_id: payment_id.clone(),
                         }]
                     }
                     _ => vec![FederationOperationConflictKey::MintQuotePayment {
@@ -2409,7 +2609,10 @@ mod tests {
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[0xcd; 32]).expect("secret key");
         let pubkey = Secp256k1PublicKey::from_secret_key(&secp, &secret_key);
-        let offer = OfferBuilder::new(pubkey).build().expect("offer");
+        let offer = OfferBuilder::new(pubkey)
+            .amount_msats(2_000)
+            .build()
+            .expect("offer");
         let bolt12_request = MeltQuoteRequest::Bolt12(MeltQuoteBolt12Request {
             request: offer.to_string(),
             unit: CurrencyUnit::Sat,
@@ -3063,7 +3266,14 @@ mod tests {
             .is_err());
         assert!(observation(MeltQuoteState::Paid, Some(Amount::from(16)))
             .validate_settlement()
-            .is_err());
+            .is_ok());
+        assert!(FederationMeltQuotePaymentObservation {
+            amount: Amount::from(u64::MAX),
+            fee_reserve: Amount::from(1),
+            ..observation(MeltQuoteState::Paid, Some(Amount::from(u64::MAX)))
+        }
+        .validate_settlement()
+        .is_err());
         assert!(observation(MeltQuoteState::Failed, Some(Amount::from(10)))
             .validate_settlement()
             .is_err());
@@ -3353,12 +3563,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3381,12 +3591,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3409,12 +3619,12 @@ mod tests {
             10,
             "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
         )];
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![first_proof], outputs.clone()),
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(vec![second_proof], outputs),
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![first_proof], outputs.clone()),
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            SwapRequest::new(vec![second_proof], outputs),
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -3460,12 +3670,12 @@ mod tests {
                 .expect("second sig_all witness")
         );
 
-        let first = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: first_request,
-        }));
-        let second = envelope(FederationOperation::Swap(FederationSwapOperation {
-            request: second_request,
-        }));
+        let first = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            first_request,
+        )));
+        let second = envelope(FederationOperation::Swap(FederationSwapOperation::new(
+            second_request,
+        )));
 
         assert_ne!(
             first.canonical_bytes().expect("canonical bytes"),
@@ -4081,25 +4291,21 @@ mod tests {
         });
         let melt_quote =
             FederationOperation::MeltQuote(test_melt_quote_operation("melt-quote", request));
-        let melt = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(11, "secret-1")],
-                Some(vec![output(
-                    1,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
-        let swap = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(10, "secret-2")],
-                vec![output(
-                    10,
-                    "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
-                )],
-            ),
-        });
+        let melt = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(11, "secret-1")],
+            Some(vec![output(
+                1,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
+        let swap = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(10, "secret-2")],
+            vec![output(
+                10,
+                "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+            )],
+        )));
         let rotation = keyset_rotation_operation(7);
 
         let operations = [
@@ -4153,31 +4359,27 @@ mod tests {
         assert_eq!(audit.liabilities, Amount::from(4));
         assert_eq!(audit.remainder, Amount::from(6));
 
-        let swap = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(8, "swap-input")],
-                vec![output(
-                    5,
-                    "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
-                )],
-            ),
-        });
+        let swap = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(8, "swap-input")],
+            vec![output(
+                5,
+                "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
+            )],
+        )));
         let audit = swap.balance_audit().expect("swap audit");
         assert_eq!(audit.operation_kind, FederationOperationKind::Swap);
         assert_eq!(audit.assets, Amount::from(8));
         assert_eq!(audit.liabilities, Amount::from(5));
         assert_eq!(audit.remainder, Amount::from(3));
 
-        let melt = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(11, "melt-input")],
-                Some(vec![output(
-                    2,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
+        let melt = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(11, "melt-input")],
+            Some(vec![output(
+                2,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
         let audit = melt.balance_audit().expect("melt audit");
         assert_eq!(audit.operation_kind, FederationOperationKind::Melt);
         assert_eq!(audit.assets, Amount::from(11));
@@ -4232,15 +4434,13 @@ mod tests {
     #[test]
     fn journal_append_rejects_negative_swap_balance_audit() {
         let mut journal = InMemoryFederationJournal::new();
-        let operation = FederationOperation::Swap(FederationSwapOperation {
-            request: SwapRequest::new(
-                vec![proof(3, "swap-input")],
-                vec![output(
-                    5,
-                    "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
-                )],
-            ),
-        });
+        let operation = FederationOperation::Swap(FederationSwapOperation::new(SwapRequest::new(
+            vec![proof(3, "swap-input")],
+            vec![output(
+                5,
+                "0204bbffa045f28ec836117a29ea0a00d77f1d692e38cf94f72a5145bfda6d8f41",
+            )],
+        )));
 
         assert!(matches!(
             journal.append(envelope(operation)),
@@ -4256,16 +4456,14 @@ mod tests {
     #[test]
     fn journal_append_rejects_negative_melt_change_balance_audit() {
         let mut journal = InMemoryFederationJournal::new();
-        let operation = FederationOperation::Melt(FederationMeltOperation {
-            request: MeltRequest::new(
-                "melt-quote".to_string(),
-                vec![proof(3, "melt-input")],
-                Some(vec![output(
-                    4,
-                    "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
-                )]),
-            ),
-        });
+        let operation = FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+            "melt-quote".to_string(),
+            vec![proof(3, "melt-input")],
+            Some(vec![output(
+                4,
+                "025f0615ccba96f810582a6885ffdb04bd57c96dbc590f5aa560447b31258988d7",
+            )]),
+        )));
 
         assert!(matches!(
             journal.append(envelope(operation)),

@@ -154,7 +154,9 @@ async fn registry_discovers_a_federation_through_a_member_url() {
         entry.config_digest().expect("digest"),
         public_config.config_digest().expect("digest")
     );
-    assert_eq!(transport.requests.load(Ordering::SeqCst), 2);
+    // Threshold discovery fetches /federation/v1/config and /v1/info from at least
+    // `signature_threshold` (2) distinct roster members.
+    assert!(transport.requests.load(Ordering::SeqCst) >= 4);
     assert_eq!(registry.list().await.expect("list"), vec![entry.clone()]);
     entry.connector().expect("connector from registry entry");
 }
@@ -761,4 +763,137 @@ fn bundle_with_member_urls_of(config: &FederationConfig) -> FederationConfig {
     .public_config;
     assert_ne!(other.federation_id, config.federation_id);
     other
+}
+
+#[tokio::test]
+async fn refresh_rejects_single_member_poisoned_config_and_uses_threshold_quorum() {
+    let bundle = threshold_rotation_bundle();
+    let original = bundle.public_config.clone();
+    let honest_rotated = rotated_public_config(&bundle);
+
+    // Construct a fabricated config with the SAME federation_id/roster/threshold_params,
+    // but a rogue keyset injected by Byzantine member 1.
+    let rogue_bundle = generate_trusted_dealer_configs(
+        original.threshold_params,
+        vec![
+            member(member_id(1)),
+            member(member_id(2)),
+            member(member_id(3)),
+        ],
+        vec![TrustedDealerKeysetSpec::new(
+            CurrencyUnit::Sat,
+            true,
+            999,
+            None,
+            BTreeMap::from([(
+                Amount::from(1),
+                vec![
+                    BlsSecretKey::from_reduced_bytes(&[91; 32]),
+                    BlsSecretKey::from_reduced_bytes(&[92; 32]),
+                ],
+            )]),
+        )],
+    )
+    .expect("rogue bundle");
+    let mut poisoned = original.clone();
+    poisoned.setup_transcript = None;
+    poisoned.keysets = rogue_bundle.public_config.keysets.clone();
+    poisoned
+        .validate()
+        .expect("syntactically valid poisoned config");
+    assert_eq!(poisoned.federation_id, original.federation_id);
+
+    let store = memory_store().await;
+    let registry = FederationRegistry::new(store);
+    let local = member_url(&original, 1);
+    registry
+        .import(
+            FederationSource::PublicConfig(Box::new(original.clone())),
+            FederationImportOptions {
+                local_mint_url: Some(local.clone()),
+                ..FederationImportOptions::default()
+            },
+        )
+        .await
+        .expect("import");
+
+    // Member 1 (the local mint URL!) serves the poisoned config, while honest
+    // members 2 and 3 (meeting signature_threshold = 2) serve `honest_rotated`.
+    let transport = StaticTransport::default();
+    transport.serve_federation(&honest_rotated);
+    transport.serve(&local, &["federation", "v1", "config"], &poisoned);
+    let poisoned_info = MintInfo::new().federation(
+        poisoned
+            .mint_info_for_member(member_id(1))
+            .expect("poisoned advertisement"),
+    );
+    transport.serve(&local, &["v1", "info"], &poisoned_info);
+
+    let refreshed = registry
+        .refresh_with_transport(original.federation_id, &transport)
+        .await
+        .expect("refresh must succeed via honest threshold quorum");
+    assert_eq!(
+        refreshed.public_config(),
+        &honest_rotated,
+        "single Byzantine local member must not poison refreshed config"
+    );
+
+    // Discovery via Byzantine member 1 must also refuse to accept a config that
+    // lacks threshold agreement from the roster.
+    let discovered = FederationRegistry::discover(&transport, &local)
+        .await
+        .expect("discover via Byzantine member should resolve honest threshold config");
+    assert_eq!(
+        discovered, honest_rotated,
+        "discover must require threshold agreement across roster members"
+    );
+
+    // If no threshold of members agrees on any config (all 3 disagree), refresh fails closed.
+    let split_transport = StaticTransport::default();
+    let m1 = member_url(&original, 1);
+    let m2 = member_url(&original, 2);
+    let m3 = member_url(&original, 3);
+    split_transport.serve(&m1, &["federation", "v1", "config"], &poisoned);
+    split_transport.serve(
+        &m1,
+        &["v1", "info"],
+        &MintInfo::new().federation(poisoned.mint_info_for_member(member_id(1)).expect("m1")),
+    );
+    split_transport.serve(&m2, &["federation", "v1", "config"], &honest_rotated);
+    split_transport.serve(
+        &m2,
+        &["v1", "info"],
+        &MintInfo::new().federation(
+            honest_rotated
+                .mint_info_for_member(member_id(2))
+                .expect("m2"),
+        ),
+    );
+    split_transport.serve(&m3, &["federation", "v1", "config"], &original);
+    split_transport.serve(
+        &m3,
+        &["v1", "info"],
+        &MintInfo::new().federation(original.mint_info_for_member(member_id(3)).expect("m3")),
+    );
+    assert!(
+        registry
+            .refresh_with_transport(original.federation_id, &split_transport)
+            .await
+            .is_err(),
+        "refresh must fail closed when no threshold of members agrees on one config"
+    );
+
+    // Even if a threshold of members serves a config that strips setup_transcript
+    // or drops previously trusted keysets, monotonic upgrade validation rejects it.
+    let stripped_transport = StaticTransport::default();
+    stripped_transport.serve_federation(&poisoned);
+    let err = registry
+        .refresh_with_transport(original.federation_id, &stripped_transport)
+        .await
+        .expect_err("stripping setup_transcript / keysets must be rejected as downgrade");
+    assert!(
+        matches!(err, FederationRegistryError::ConfigDowngrade { .. }),
+        "expected ConfigDowngrade, got {err}"
+    );
 }

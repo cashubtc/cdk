@@ -271,12 +271,19 @@ impl FederationFrostDkgRound2Request {
             }
             .into());
         }
-        DkgRound2Package::decode(
+        let package = DkgRound2Package::decode(
             &self.context.to_frost_context()?,
             frost_member(expected_receiver)?,
             &self.package,
         )
-        .map_err(frost_error)
+        .map_err(frost_error)?;
+        if package.sender() != frost_member(self.sender)? {
+            return Err(FederationDkgError::Transcript {
+                reason: "FROST round-two sender binding mismatch",
+            }
+            .into());
+        }
+        Ok(package)
     }
 }
 
@@ -395,4 +402,124 @@ fn frost_member(member: MemberId) -> Result<cdk_frost::MemberId> {
 
 fn frost_error(error: cdk_frost::Error) -> FederationError {
     FederationError::Dkg(FederationDkgError::Frost(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use cdk_frost::rand_core::OsRng;
+    use cdk_frost::{advance_dkg, start_dkg};
+
+    use super::*;
+    use crate::federation::{
+        FederationConfig, FederationPaymentObservationPolicy, FederationSetupAuthorizationHash,
+        MemberConfigPublic, ThresholdParams,
+    };
+    use crate::mint_url::MintUrl;
+    use crate::nuts::SecretKey;
+
+    fn test_config_three() -> FederationConfig {
+        let mut members = BTreeMap::new();
+        for id in 1..=3_u16 {
+            let member = MemberId::new(id).expect("member");
+            let sk = SecretKey::from_slice(&[u8::try_from(id).expect("u8"); 32]).expect("sk");
+            let pk = sk.public_key();
+            let url: MintUrl = format!("https://member-{id}.example.com")
+                .parse()
+                .expect("url");
+            members.insert(
+                member,
+                MemberConfigPublic {
+                    member_id: member,
+                    public_mint_url: url.clone(),
+                    federation_api_url: url,
+                    identity_public_key: pk,
+                },
+            );
+        }
+        let threshold_params = ThresholdParams {
+            member_count: 3,
+            consensus_threshold: 3,
+            signature_threshold: 2,
+        };
+        let setup_authorization = FederationSetupAuthorizationHash::from_bytes([8; 32]);
+        let federation_id =
+            FederationConfig::derive_federation_id(setup_authorization, threshold_params, &members)
+                .expect("federation id");
+        FederationConfig {
+            federation_id,
+            setup_authorization,
+            wallet_protocol_version: 1,
+            members,
+            threshold_params,
+            keysets: Vec::new(),
+            setup_transcript: None,
+            frost_wallet: None,
+            payment_observation_policy: FederationPaymentObservationPolicy::member_quorum(3),
+            checkpoint_policy: Default::default(),
+        }
+    }
+
+    #[test]
+    fn round2_decode_package_rejects_mismatched_inner_sender() {
+        let config = test_config_three();
+        let m1 = MemberId::new(1).expect("m1");
+        let m2 = MemberId::new(2).expect("m2");
+        let m3 = MemberId::new(3).expect("m3");
+        let context = FederationFrostDkgContext::new(
+            &config,
+            FederationDkgCeremonyId::from_bytes([9; 32]),
+            1,
+        )
+        .expect("dkg context");
+        let frost_ctx = context.to_frost_context().expect("frost ctx");
+
+        let mut r1_secrets = BTreeMap::new();
+        let mut r1_packages = Vec::new();
+        for id in [m1, m2, m3] {
+            let (secret, pkg) =
+                start_dkg(frost_ctx.clone(), frost_member(id).expect("fm"), &mut OsRng)
+                    .expect("r1");
+            r1_secrets.insert(id, secret);
+            r1_packages.push(pkg);
+        }
+        let m3_frost = frost_member(m3).expect("fm3");
+        let (_, r2_from_m3) = advance_dkg(
+            r1_secrets.remove(&m3).expect("m3 secret"),
+            r1_packages.into_iter().filter(|p| p.sender() != m3_frost),
+        )
+        .expect("r2 m3");
+        let pkg_m3_to_m1 = r2_from_m3
+            .get(&frost_member(m1).expect("fm1"))
+            .expect("pkg m3->m1")
+            .encode();
+
+        // Legitimate envelope from Member 3 to Member 1 succeeds.
+        let valid_req = FederationFrostDkgRound2Request {
+            context: context.clone(),
+            sender: m3,
+            receiver: m1,
+            package: pkg_m3_to_m1.clone(),
+        };
+        let decoded = valid_req
+            .decode_package(&config, m3, m1)
+            .expect("matching inner sender must decode");
+        assert_eq!(decoded.sender(), frost_member(m3).expect("fm3"));
+
+        // Forged envelope where Member 2 wraps Member 3's package MUST fail.
+        let spoofed_req = FederationFrostDkgRound2Request {
+            context,
+            sender: m2,
+            receiver: m1,
+            package: pkg_m3_to_m1,
+        };
+        assert!(
+            matches!(
+                spoofed_req.decode_package(&config, m2, m1),
+                Err(FederationError::Dkg(FederationDkgError::Transcript { .. }))
+            ),
+            "round-2 package whose inner sender differs from self.sender must be rejected"
+        );
+    }
 }

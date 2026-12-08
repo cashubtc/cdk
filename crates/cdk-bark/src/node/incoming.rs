@@ -387,7 +387,7 @@ async fn advance_federated_bark_mint_quote_inner(
             });
             let evidence_collector = bark_evidence_collector(
                 federation.public_config().members.keys().copied(),
-                intent.actor,
+                action.actor,
                 collector_fallback_round,
             )
             .ok_or(cdk::Error::Internal)?;
@@ -408,7 +408,7 @@ async fn advance_federated_bark_mint_quote_inner(
                 })?;
             if !is_selected_bark_receive_observer(
                 federation.public_config().members.keys().copied(),
-                intent.actor,
+                action.actor,
                 receive_actor,
                 federation.member_id(),
                 usize::from(threshold),
@@ -496,7 +496,7 @@ async fn advance_federated_bark_mint_quote_inner(
             let certificate = collect_bark_evidence_certificate(
                 state,
                 intent.action_id,
-                intent.actor,
+                action.actor,
                 FederationBarkEvidencePhase::ReceiveHtlcsReady,
                 prepared_record.operation_id,
                 1,
@@ -507,7 +507,7 @@ async fn advance_federated_bark_mint_quote_inner(
             )
             .await?;
             if let (Some(certificate), Some(transition)) = (certificate, transition.as_mut()) {
-                transition.actor = intent.actor;
+                transition.actor = action.actor;
                 transition.evidence_certificate = Some(Box::new(certificate));
                 let plan = runtime
                     .propose_certified_receive_claim(
@@ -518,7 +518,7 @@ async fn advance_federated_bark_mint_quote_inner(
                             federation.public_config(),
                             runtime,
                             &projection,
-                            intent.actor,
+                            action.actor,
                         )?,
                     )
                     .await
@@ -567,12 +567,12 @@ async fn advance_federated_bark_mint_quote_inner(
                 )
                 .await?
                 .ok_or(cdk::Error::Internal)?;
-            let FederationBarkOperation::ActionPlan(plan) =
+            let FederationBarkOperation::ActionPlan(_plan) =
                 super::bark_operation(&plan_entry.envelope.operation)?
             else {
                 return Err(cdk::Error::Internal);
             };
-            if plan.actor != federation.member_id() {
+            if action.actor != federation.member_id() {
                 return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
             }
             let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
@@ -897,7 +897,7 @@ async fn advance_receive_claimed_evidence(
     let certificate = collect_bark_evidence_certificate(
         state,
         intent.action_id,
-        intent.actor,
+        action.actor,
         FederationBarkEvidencePhase::ReceiveClaimed,
         action.latest_operation_id,
         claimed.attempt,
@@ -1307,10 +1307,12 @@ async fn prepare_invoice_candidate(
     cdk::Error,
 > {
     let runtime = state.bark_runtime().ok_or_else(bark_unavailable)?;
+    let accepted_binding =
+        FederationBarkReceiveSecretBinding::from_intent(runtime.scope().federation_id(), intent);
     runtime
         .receive_secret_store()
-        .mark_intent_accepted(
-            intent.action_id,
+        .mark_intent_accepted_binding(
+            &accepted_binding,
             crate::FederatedBarkReceiveSecretAcceptedRef {
                 operation_id: intent_operation_id,
                 operation_index: intent_operation_index,

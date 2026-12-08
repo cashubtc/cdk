@@ -392,7 +392,7 @@ pub fn validate_send_transition_header(
         || transition.quote != plan.quote
         || transition.plan_operation_id != plan_operation_id
         || transition.payment_hash != plan.payment_hash
-        || transition.actor != plan.actor
+        || transition.actor != action.actor
         || transition.attempt != action.attempt
         || transition.signer_set != expected_signers
         || transition.external_id != plan.external_id

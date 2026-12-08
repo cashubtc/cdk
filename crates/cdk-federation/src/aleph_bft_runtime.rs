@@ -51,6 +51,7 @@ const ALEPH_BFT_BACKUP_LOAD_PAGE_CHUNKS: usize = 1_024;
 pub struct CdkAlephBftReplayReadiness {
     remaining_last_finalized_rounds: Mutex<BTreeMap<MemberId, u64>>,
     ready: AtomicBool,
+    saw_finalized_unit: AtomicBool,
     ready_notify: Notify,
 }
 
@@ -68,6 +69,7 @@ impl CdkAlephBftReplayReadiness {
         Self {
             remaining_last_finalized_rounds: Mutex::new(remaining_last_finalized_rounds),
             ready: AtomicBool::new(ready),
+            saw_finalized_unit: AtomicBool::new(false),
             ready_notify: Notify::new(),
         }
     }
@@ -78,6 +80,7 @@ impl CdkAlephBftReplayReadiness {
     }
 
     fn record_finalized_round(&self, member_id: MemberId, round: u64) {
+        self.saw_finalized_unit.store(true, Ordering::Release);
         if self.is_ready() {
             return;
         }
@@ -99,6 +102,12 @@ impl CdkAlephBftReplayReadiness {
             self.ready.store(true, Ordering::Release);
             self.ready_notify.notify_one();
         }
+    }
+
+    /// Return whether at least one finalized unit was delivered by the session.
+    #[must_use]
+    pub fn saw_finalized_unit(&self) -> bool {
+        self.saw_finalized_unit.load(Ordering::Acquire)
     }
 
     /// Return whether backup replay has reached the complete checkpoint unit
@@ -1537,6 +1546,7 @@ struct CdkAlephBftTokioSpawnState {
     spawned_tasks: Mutex<Vec<AbortHandle>>,
     active_tasks: AtomicUsize,
     tasks_finished: Notify,
+    essential_task_panicked: AtomicBool,
 }
 
 struct CdkAlephBftSpawnedTaskGuard {
@@ -1551,6 +1561,11 @@ impl Drop for CdkAlephBftSpawnedTaskGuard {
 }
 
 impl CdkAlephBftTokioSpawnHandle {
+    /// Returns whether any essential AlephBFT subtask terminated via panic.
+    pub fn essential_task_panicked(&self) -> bool {
+        self.inner.essential_task_panicked.load(Ordering::Acquire)
+    }
+
     /// Abort every child task spawned through this handle.
     pub fn abort_all(&self) {
         let Ok(mut tasks) = self.inner.spawned_tasks.lock() else {
@@ -1615,10 +1630,14 @@ impl SpawnHandle for CdkAlephBftTokioSpawnHandle {
             task.await;
         });
         self.track(handle.abort_handle());
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             match handle.await {
                 Ok(()) => Ok(()),
                 Err(err) => {
+                    if err.is_panic() {
+                        inner.essential_task_panicked.store(true, Ordering::Release);
+                    }
                     tracing::error!("AlephBFT essential task failed: {}", err);
                     Err(())
                 }

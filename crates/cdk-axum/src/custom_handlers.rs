@@ -1534,7 +1534,10 @@ async fn federation_melt_quote_is_failed_terminal(
     let Some(quote) = state.mint.localstore().get_melt_quote(quote_id).await? else {
         return Ok(false);
     };
-    if quote.state != cdk::nuts::MeltQuoteState::Unpaid {
+    if !matches!(
+        quote.state,
+        cdk::nuts::MeltQuoteState::Unpaid | cdk::nuts::MeltQuoteState::Failed
+    ) {
         return Ok(false);
     }
     let saga = state
@@ -1650,7 +1653,9 @@ pub async fn cache_post_melt_custom(
         .await
         .map_err(into_response)?;
 
-    mint_state.cache.set(cache_key, &result).await;
+    if result.state() == cdk::nuts::MeltQuoteState::Paid {
+        mint_state.cache.set(cache_key, &result).await;
+    }
 
     Ok(melt_quote_response_to_json(result))
 }

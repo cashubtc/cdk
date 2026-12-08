@@ -1681,7 +1681,7 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
 
     // Delay round 1 & 2 batch RPCs by 50ms and round 3 aggregate notification by 1.5s.
     for signer in &plan.signer_set {
-        if *signer != member_id(1) {
+        if *signer != plan.coordinator {
             transport.delay_next_posts_before_delivery(
                 "frost/signing/commitments/batch",
                 *signer,
@@ -1700,7 +1700,8 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
         }
     }
 
-    let state = &states[0];
+    let coord_idx = usize::from(plan.coordinator.get()) - 1;
+    let state = &states[coord_idx];
     let runtime = state.mint.federation_config().expect("runtime");
     let app_public = application
         .derived_public_package(
@@ -1730,7 +1731,7 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
             )
             .sign_accepted_transaction(
                 state,
-                &wallets[0],
+                &wallets[coord_idx],
                 proposal.proposal_id().expect("proposal id"),
                 attempt,
                 plan.signer_set
@@ -2659,19 +2660,22 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
     .expect("schedule")
     .signing_plan(attempt)
     .expect("plan");
+    let coord_idx = usize::from(plan.coordinator.get()) - 1;
+    let coord_state = &states[coord_idx];
+    let coord_runtime = coord_state.mint.federation_config().expect("coord runtime");
     let app_public = application
-        .derived_public_package(runtime0.public_config(), &root)
+        .derived_public_package(coord_runtime.public_config(), &root)
         .expect("app public");
     let client = FederationRestPeerClient::new(
         transport,
-        runtime0.public_config(),
-        runtime0.private_config().clone(),
+        coord_runtime.public_config(),
+        coord_runtime.private_config().clone(),
     )
     .expect("client");
 
     // Capture accepted state BEFORE signing so we build the exact Round 3
     // payload the coordinator produces prior to TransactionSigned.
-    let accepted_before_sign = states[0]
+    let accepted_before_sign = coord_state
         .mint
         .federation_transaction_state()
         .await
@@ -2685,16 +2689,16 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
         app_public.clone(),
     )
     .with_local_signer(
-        runtime0.member_id(),
-        states[0].mint.as_ref(),
-        states[0]
+        coord_runtime.member_id(),
+        coord_state.mint.as_ref(),
+        coord_state
             .federation
             .frost_signing()
             .expect("signing runtime"),
     )
     .sign_accepted_transaction(
-        &states[0],
-        &wallets[0],
+        coord_state,
+        &wallets[coord_idx],
         proposal_id,
         attempt,
         plan.signer_set
@@ -2709,8 +2713,11 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
     .expect("sign accepted transaction");
 
     // Replicate TransactionSigned to every member so accepted.state == Signed.
-    let signed_env = runtime0.transaction_signed_operation(signed.clone());
-    for state in &states[1..] {
+    let signed_env = coord_runtime.transaction_signed_operation(signed.clone());
+    for (idx, state) in states.iter().enumerate() {
+        if idx == coord_idx {
+            continue;
+        }
         state
             .submit_federation_envelope(signed_env.clone())
             .await
@@ -2722,7 +2729,7 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
         .signer_set
         .iter()
         .copied()
-        .find(|m| *m != member_id(1))
+        .find(|m| *m != plan.coordinator)
         .expect("remote signer")
         .get() as usize
         - 1;
@@ -2838,6 +2845,567 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
             .contains("aggregate result signature differs from signed transaction"),
         "unexpected error for tampered aggregate signature: {bad_err}"
     );
+
+    server.abort();
+}
+
+#[cfg(feature = "federation-bdk")]
+#[tokio::test]
+async fn non_coordinator_cannot_commit_or_abort_onchain_frost_signing() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use cdk::federation::{
+        federation_wallet_signing_attempt_at, FederationAddressAllocation,
+        FederationAddressKeychain, FederationAllocatedAddressRef,
+        FederationCdkOnchainFrostAuthorization, FederationChainObservationState,
+        FederationChainSourceDescriptor, FederationChainSourceScope, FederationDepositConfirmation,
+        FederationDepositObservation, FederationDkgCeremonyId, FederationFrostApplicationConfig,
+        FederationFrostRootPublicConfig, FederationFrostWalletConfig,
+        FederationOnchainConfirmationPolicy, FederationOnchainPaymentBatch,
+        FederationOnchainPaymentIntent, FederationOnchainPaymentIntentRecord,
+        FederationTransactionChangeOutput, FederationTransactionInput,
+        FederationTransactionProposal, FederationTransactionRecipientOutput,
+        FederationTransactionScope, FederationTransactionState, FederationWalletLivenessSchedule,
+    };
+    use cdk_common::bitcoin::hashes::Hash;
+    use cdk_common::bitcoin::{
+        absolute, blockdata::constants::genesis_block, transaction, Amount as BitcoinAmount,
+        FeeRate, Network as BitcoinNetwork, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxOut, Txid, Witness,
+    };
+    use cdk_federation::test_support::cdk_bitcoin_wallet::{
+        ChainSource, EsploraConfig, FederatedBdkWallet, FederatedWalletConfig,
+        FederatedWalletKeychain, FederatedWalletScope,
+    };
+    use cdk_federation::test_support::cdk_frost::NonceBurnReason;
+    use cdk_federation::test_support::cdk_frost_bip32::{FrostBip32, WalletBranch, WalletIndex};
+
+    let (mut config, first, second, third) = transport_config_three();
+    let roots = frost_roots(config.federation_id.to_bytes(), 3, 2);
+    let public = roots[0].public();
+    let root = FederationFrostRootPublicConfig {
+        version: 2,
+        federation_id: config.federation_id,
+        setup_authorization: config.setup_authorization,
+        ceremony_id: FederationDkgCeremonyId::from_bytes([87; 32]),
+        root_key_epoch: 1,
+        dkg_protocol_version: public.dkg_protocol_version(),
+        ciphersuite_version: 1,
+        threshold: 2,
+        participant_mapping: config
+            .members
+            .keys()
+            .map(|member| (*member, member.get()))
+            .collect(),
+        verification_shares: public
+            .verifying_shares()
+            .iter()
+            .map(|(member, share)| (MemberId::new(member.get()).expect("member"), *share))
+            .collect(),
+        untweaked_group_key: public.group_key(),
+        transcript_binding: public.transcript_binding(),
+        canonical_public_package: public.encode(),
+    };
+    let application = FederationFrostApplicationConfig::new_cdk_onchain(
+        &config,
+        &root,
+        1,
+        BitcoinNetwork::Regtest,
+        FederationOnchainConfirmationPolicy::new(1).expect("confirmations"),
+        1,
+    )
+    .expect("application");
+    config.frost_wallet = Some(
+        FederationFrostWalletConfig::new(
+            &config,
+            root.clone(),
+            Some(application.clone()),
+            Default::default(),
+        )
+        .expect("wallet config"),
+    );
+    let scope = FederationTransactionScope {
+        root_key_epoch: 1,
+        application_id: application.application_id,
+        application_key_epoch: 1,
+        network: BitcoinNetwork::Regtest,
+        policy_version: 1,
+    };
+
+    let genesis = genesis_block(BitcoinNetwork::Regtest);
+    let blocks = serde_json::json!([{
+        "id": genesis.block_hash(), "height": 0, "version": 1,
+        "timestamp": genesis.header.time, "tx_count": 1,
+        "size": 285, "weight": 1140, "merkle_root": genesis.header.merkle_root,
+        "previousblockhash": null, "mediantime": genesis.header.time,
+        "nonce": genesis.header.nonce, "bits": genesis.header.bits.to_consensus(),
+        "difficulty": 1.0
+    }]);
+    let backend_router = Router::new().route(
+        "/blocks",
+        axum::routing::get(move || async move { axum::Json(blocks) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let source = ChainSource::Esplora(EsploraConfig {
+        url: format!("http://{}", listener.local_addr().expect("addr")),
+        parallel_requests: 1,
+        request_timeout_secs: 2,
+        max_retries: 0,
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, backend_router)
+            .await
+            .expect("esplora server");
+    });
+
+    let transport = RouterFederationTransportRegistry::default();
+    let mut states = Vec::new();
+    let mut wallets = Vec::new();
+    let mut directories = Vec::new();
+    for (private, root_pkg) in [first, second, third].into_iter().zip(roots) {
+        let mut state = federation_route_state_for_private(config.clone(), private.clone()).await;
+        let mut manager = ParticipantKeyManager::with_nonce_store(
+            root_pkg,
+            SecretEncryptionKey::new([private.member_id.get() as u8; 32]).expect("key"),
+            MemoryNonceStore::default(),
+        )
+        .expect("FROST manager");
+        manager
+            .register_application(
+                cdk::federation::FederationCdkOnchainFrostAuthorizationAdapter::new(&application)
+                    .expect("adapter"),
+            )
+            .expect("register");
+        let signing = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
+            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+            [],
+        );
+        state.federation.set_frost_signing_for_test(Some(signing));
+        let directory = tempfile::tempdir().expect("dir");
+        let wallet_scope = FederatedWalletScope::new(
+            config.federation_id.to_bytes(),
+            application.application_id.to_bytes(),
+            1,
+            1,
+            application.descriptor_commitment,
+        )
+        .expect("wallet scope");
+        let wallet = FederatedBdkWallet::open(
+            FederatedWalletConfig::new(
+                wallet_scope,
+                &application.external_descriptor,
+                &application.internal_descriptor,
+                BitcoinNetwork::Regtest,
+            )
+            .expect("descriptors"),
+            source.clone(),
+            directory.path(),
+        )
+        .expect("wallet");
+        wallet.sync_once().await.expect("sync");
+        wallet
+            .reconcile_revealed_counters(1, 1)
+            .await
+            .expect("reveal");
+        transport.insert(
+            config
+                .member(private.member_id)
+                .expect("member")
+                .federation_api_url
+                .clone(),
+            Router::new()
+                .nest("/api/federation/v1", create_federation_router())
+                .with_state(state.clone()),
+        );
+        wallets.push(wallet);
+        states.push(state);
+        directories.push(directory);
+    }
+
+    let utxo_out = TxOut {
+        value: BitcoinAmount::from_sat(50_000),
+        script_pubkey: config
+            .frost_wallet
+            .as_ref()
+            .expect("wallet")
+            .derive_cdk_onchain_script(
+                &config,
+                application.application_id,
+                1,
+                FederationAddressKeychain::External,
+                0,
+            )
+            .expect("script"),
+    };
+    let funding = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([89; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![utxo_out.clone()],
+    };
+    let outpoint = OutPoint::new(funding.compute_txid(), 0);
+    let allocation = FederationAddressAllocation {
+        quote: "caller-auth-deposit".to_string(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: 0,
+        operation_id: FederationOperationId::from_bytes([19; 32]),
+        operation_index: 1,
+    };
+    let allocation_ref = FederationAllocatedAddressRef {
+        application_id: application.application_id,
+        application_key_epoch: 1,
+        quote: allocation.quote.clone(),
+        keychain: FederationAddressKeychain::External,
+        derivation_index: 0,
+    };
+    let mut chain = FederationChainObservationState::new();
+    for observer in [member_id(1), member_id(2)] {
+        chain
+            .apply_deposit(
+                &FederationDepositObservation {
+                    allocation: allocation_ref.clone(),
+                    outpoint,
+                    txout: utxo_out.clone(),
+                    confirmation: Some(FederationDepositConfirmation {
+                        block_hash: genesis.block_hash(),
+                        block_height: 0,
+                        confirmation_depth: 1,
+                    }),
+                    observation_epoch: 0,
+                    observer,
+                    source: FederationChainSourceDescriptor::new(
+                        FederationChainSourceScope::Independent,
+                        format!("caller-auth-source-{observer}"),
+                    )
+                    .expect("source"),
+                },
+                &allocation,
+                &utxo_out.script_pubkey,
+                2,
+                1,
+                FederationOperationId::from_bytes([observer.get() as u8 + 40; 32]),
+                10,
+            )
+            .expect("deposit");
+    }
+    for wallet in &wallets {
+        wallet
+            .engine()
+            .apply_accepted_transaction(funding.clone(), 1)
+            .await
+            .expect("apply funding");
+    }
+    let recipient_script = ScriptBuf::from_bytes([vec![0, 32], vec![14; 32]].concat());
+    let intent = FederationOnchainPaymentIntent::new(
+        "caller-auth-melt".to_string(),
+        FederationOperationId::from_bytes([85; 32]),
+        recipient_script.clone(),
+        10_000,
+        5_000,
+        0,
+        1,
+        1,
+        scope,
+    )
+    .expect("intent");
+    let batch = FederationOnchainPaymentBatch::new(vec![intent.clone()], 1).expect("batch");
+    let change_script = wallets[0]
+        .peek_federated_script(FederatedWalletKeychain::Internal, 0)
+        .await;
+    let psbt = wallets[0]
+        .engine()
+        .build_federated_psbt(
+            &[(recipient_script.clone(), 10_000)],
+            FeeRate::from_sat_per_vb(2).expect("fee rate"),
+            change_script.clone(),
+            &[outpoint],
+        )
+        .await
+        .expect("psbt");
+    let fee = psbt.fee().expect("fee").to_sat();
+    let recipient_index = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == recipient_script)
+        .expect("recipient");
+    let change_index = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == change_script)
+        .expect("change");
+    let proposal = FederationTransactionProposal::new(
+        &batch,
+        member_id(1),
+        psbt.unsigned_tx.clone(),
+        vec![FederationTransactionInput {
+            outpoint,
+            previous_output: utxo_out,
+            allocation: allocation_ref,
+        }],
+        vec![FederationTransactionRecipientOutput {
+            intent_id: intent.intent_id().expect("intent id"),
+            output_index: recipient_index as u32,
+            output: psbt.unsigned_tx.output[recipient_index].clone(),
+            fee_contribution_sat: fee,
+        }],
+        Some(FederationTransactionChangeOutput {
+            derivation_index: 0,
+            output_index: change_index as u32,
+            output: psbt.unsigned_tx.output[change_index].clone(),
+        }),
+        fee,
+        None,
+    )
+    .expect("proposal");
+    let proposal_id = proposal.proposal_id().expect("proposal id");
+    let mut tx_state = FederationTransactionState::new();
+    tx_state
+        .add_pending_intent(FederationOnchainPaymentIntentRecord::pending(intent).expect("record"))
+        .expect("pending");
+    let runtime0 = states[0].mint.federation_config().expect("runtime");
+    let change_alloc = runtime0
+        .address_allocation_operation(
+            cdk::federation::federation_onchain_change_allocation_key(batch.batch_id),
+            application.application_id,
+            1,
+            FederationAddressKeychain::Internal,
+        )
+        .expect("change alloc");
+    let proposal_env = runtime0
+        .transaction_proposal_operation(proposal.clone())
+        .expect("proposal env");
+    for state in &states {
+        let mut tx = state
+            .mint
+            .localstore()
+            .begin_transaction()
+            .await
+            .expect("tx");
+        cdk_common::federation::write_federation_state(&mut tx, tx_state.clone())
+            .await
+            .expect("seed tx_state");
+        cdk_common::federation::write_federation_state(&mut tx, chain.clone())
+            .await
+            .expect("seed chain");
+        tx.commit().await.expect("commit");
+        state
+            .submit_federation_envelope(change_alloc.clone())
+            .await
+            .expect("submit change")
+            .ensure_accepted()
+            .expect("accept change");
+        state
+            .submit_federation_envelope(proposal_env.clone())
+            .await
+            .expect("submit proposal")
+            .ensure_accepted()
+            .expect("accept proposal");
+    }
+
+    let attempt = federation_wallet_signing_attempt_at(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    );
+    let plan = FederationWalletLivenessSchedule::new(
+        proposal_id.to_bytes(),
+        config.members.keys().copied(),
+        2,
+    )
+    .expect("schedule")
+    .signing_plan(attempt)
+    .expect("plan");
+
+    let non_coordinator = config
+        .members
+        .keys()
+        .copied()
+        .find(|m| *m != plan.coordinator)
+        .expect("non-coordinator member");
+    let signer_member = plan.signer_set[0];
+    let signer_state = &states[usize::from(signer_member.get()) - 1];
+    let signer_runtime = signer_state
+        .federation
+        .frost_signing()
+        .expect("signer runtime");
+
+    let accepted = signer_state
+        .mint
+        .federation_transaction_signing_authorization(proposal_id)
+        .await
+        .expect("accepted");
+    let app_public = application
+        .derived_public_package(runtime0.public_config(), &root)
+        .expect("app public");
+    let adapter = FrostBip32::new(app_public.clone(), application.network).expect("adapter");
+    let derived = adapter
+        .derive(WalletBranch::External, WalletIndex::new(0).expect("index"))
+        .expect("derived");
+    let typed =
+        FederationCdkOnchainFrostAuthorization::new(&accepted, 0, derived.signing_derivation())
+            .expect("typed");
+    let scope_auth = SigningAuthorizationScope::new(
+        config.federation_id.to_bytes(),
+        RootKeyEpoch::new(1).expect("epoch"),
+        app_public.registration(),
+        derived.signing_derivation().binding(),
+        typed.authorization_reference,
+        typed.message,
+    )
+    .expect("scope auth");
+    let frost_signers: Vec<cdk_federation::test_support::cdk_frost::MemberId> = plan
+        .signer_set
+        .iter()
+        .map(|member| {
+            cdk_federation::test_support::cdk_frost::MemberId::new(member.get()).expect("signer")
+        })
+        .collect();
+    let context = SigningSessionContext::new_for_protocol(
+        scope_auth,
+        attempt,
+        frost_signers.clone(),
+        CustodyProtocol::OrdinaryFrost,
+    )
+    .expect("context");
+    let auth_req = AuthorizationRequest::new(
+        app_public.registration().id(),
+        app_public.registration().key_epoch(),
+        app_public.registration().derivation_version(),
+        context.session_id(),
+        typed.to_bytes().expect("bytes"),
+    )
+    .expect("auth req");
+
+    // A non-coordinator member MUST be rejected on single and batch commit/abort
+    // without creating or burning nonces.
+    assert!(
+        signer_runtime
+            .commit(
+                &signer_state.mint,
+                &context,
+                derived.signing_derivation(),
+                &auth_req,
+                Some(non_coordinator),
+            )
+            .await
+            .is_err(),
+        "non-coordinator commit must be rejected"
+    );
+    assert!(
+        signer_runtime
+            .abort(
+                &signer_state.mint,
+                &context,
+                &auth_req,
+                NonceBurnReason::Aborted,
+                Some(non_coordinator),
+            )
+            .await
+            .is_err(),
+        "non-coordinator abort must be rejected"
+    );
+    let batch_commit_items = vec![cdk::federation::FederationFrostBatchCommitmentItem {
+        input_index: 0,
+        request: cdk::federation::FederationFrostCommitmentRequest {
+            version: 2,
+            context: context.encode(),
+            derivation: derived.signing_derivation().encode(),
+            authorization: auth_req.encode(),
+        },
+    }];
+    let decoded_batch_commit = cdk::federation::FederationFrostBatchCommitmentRequest {
+        version: 2,
+        items: batch_commit_items,
+    }
+    .decode(config.federation_id, signer_member)
+    .expect("decode batch commit");
+    assert!(
+        signer_runtime
+            .commit_batch(
+                &signer_state.mint,
+                &decoded_batch_commit,
+                Some(non_coordinator),
+            )
+            .await
+            .is_err(),
+        "non-coordinator commit_batch must be rejected"
+    );
+    let (abort_reason, decoded_batch_abort_items) =
+        cdk::federation::FederationFrostBatchSigningAbortRequest::new(
+            NonceBurnReason::Aborted,
+            vec![cdk::federation::FederationFrostBatchSigningAbortItem {
+                input_index: 0,
+                context: context.encode(),
+                authorization: auth_req.encode(),
+            }],
+        )
+        .decode(config.federation_id, signer_member)
+        .expect("decode batch abort");
+    assert!(
+        signer_runtime
+            .abort_batch(
+                &signer_state.mint,
+                &decoded_batch_abort_items,
+                abort_reason,
+                Some(non_coordinator),
+            )
+            .await
+            .is_err(),
+        "non-coordinator abort_batch must be rejected"
+    );
+    assert_eq!(
+        signer_runtime
+            .root_epoch_nonterminal_count(1)
+            .await
+            .expect("count"),
+        0,
+        "rejected non-coordinator requests must leave zero nonce state"
+    );
+
+    // The legitimate deterministic coordinator MUST still sign cleanly on the same attempt.
+    let coord_idx = usize::from(plan.coordinator.get()) - 1;
+    let coord_state = &states[coord_idx];
+    let coord_runtime = coord_state.mint.federation_config().expect("coord runtime");
+    let coord_client = FederationRestPeerClient::new(
+        transport,
+        coord_runtime.public_config(),
+        coord_runtime.private_config().clone(),
+    )
+    .expect("coord client");
+    let signed = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+        &coord_client,
+        app_public,
+    )
+    .with_local_signer(
+        coord_runtime.member_id(),
+        coord_state.mint.as_ref(),
+        coord_state
+            .federation
+            .frost_signing()
+            .expect("coord signing"),
+    )
+    .sign_accepted_transaction(
+        coord_state,
+        &wallets[coord_idx],
+        proposal_id,
+        attempt,
+        frost_signers,
+    )
+    .await
+    .expect("legitimate deterministic coordinator must sign cleanly");
+    signed
+        .verify_signatures(&proposal)
+        .expect("signed transaction verifies");
 
     server.abort();
 }

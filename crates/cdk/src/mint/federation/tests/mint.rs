@@ -1861,3 +1861,91 @@ async fn apply_federation_mint_rejects_reused_blinded_outputs_on_paid_quote() {
         cdk_common::Error::BlindedMessageAlreadySigned
     ));
 }
+
+#[tokio::test]
+async fn deterministic_apply_errors_record_rejected_without_halting_consensus() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+
+    // 1. Duplicate mint_quote.request with a fresh quote_id (hits SQL UNIQUE -> Duplicate).
+    let q1 = QuoteId::new();
+    let q1_response = bolt11_quote_response(&q1, 1);
+    let q1_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(
+            q1.clone(),
+            bolt11_quote_request(1),
+            q1_response.clone(),
+        ),
+    );
+    persist_and_apply_entry(&mint, &q1_entry).await;
+
+    let q2 = QuoteId::new();
+    let mut q2_response = q1_response;
+    if let cdk_common::MintQuoteResponse::Bolt11(ref mut bolt11) = q2_response {
+        bolt11.quote = q2.to_string();
+    }
+    let dup_request_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(q2, bolt11_quote_request(1), q2_response),
+    );
+    persist_journal_entry(&localstore, &dup_request_entry).await;
+
+    let dup_outcomes = mint
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&dup_request_entry), true)
+        .await
+        .expect("duplicate mint_quote.request must record Rejected without halting consensus");
+    assert_eq!(
+        dup_outcomes[0].2.status(),
+        FederationOperationStatus::Rejected
+    );
+
+    // 2. Unprovisioned KeysetRotation proposed by a Byzantine member must record Rejected, not halt.
+    let mut forged_keyset = runtime_config.public_config().keysets[0].clone();
+    forged_keyset.input_fee_ppk = forged_keyset.input_fee_ppk.saturating_add(77);
+    forged_keyset.id = cdk_common::federation::FederatedKeyset::derive_keyset_id(
+        &forged_keyset.unit,
+        forged_keyset.input_fee_ppk,
+        forged_keyset.final_expiry,
+        &forged_keyset.aggregate_keys,
+    );
+    let forged_rotation_entry = appended_entry(
+        &mut journal,
+        runtime_config.operation_envelope(FederationOperation::KeysetRotation(
+            FederationKeysetRotationOperation {
+                keyset: forged_keyset,
+            },
+        )),
+    );
+    persist_journal_entry(&localstore, &forged_rotation_entry).await;
+
+    let rot_outcomes = mint
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&forged_rotation_entry), true)
+        .await
+        .expect("unprovisioned KeysetRotation must record Rejected without halting consensus");
+    assert_eq!(
+        rot_outcomes[0].2.status(),
+        FederationOperationStatus::Rejected
+    );
+
+    // 3. Deterministic domain errors must be classified as definitive apply rejections.
+    for err in [
+        cdk_common::Error::InvalidPaymentRequest,
+        cdk_common::Error::InsufficientFunds,
+        cdk_common::Error::AmountUndefined,
+        cdk_common::Error::Bolt12parse,
+        cdk_common::Error::IncorrectQuoteAmount,
+        cdk_common::Error::from(FederationError::OperationStateInvalid {
+            reason: "on-chain payment observation does not match accepted wallet outputs",
+        }),
+        cdk_common::Error::from(FederationError::BarkStateInvalid {
+            reason: "invalid transition".to_string(),
+        }),
+    ] {
+        assert!(
+            crate::mint::is_definitive_federation_apply_rejection(&err),
+            "deterministic apply error must be classified as definitive rejection: {err:?}"
+        );
+    }
+}

@@ -967,3 +967,115 @@ async fn mint_payment_observation_uses_payment_id_and_unknown_payment_time() {
     );
     assert_eq!(stored_quote.payments[0].time, 0);
 }
+
+#[tokio::test]
+async fn reusable_bolt12_mint_quote_accepts_second_payment_without_conflict_or_competing_quorum() {
+    let policy = FederationPaymentObservationPolicy::member_quorum(2);
+    let runtime_config = runtime_config_with_payment_policy(policy);
+    let (mint, localstore) =
+        federated_test_mint_with_backend_agnostic_payment(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let quote = QuoteId::new();
+    let pubkey = cdk_common::SecretKey::generate().public_key();
+
+    let quote_entry = appended_entry(
+        &mut journal,
+        runtime_config.mint_quote_operation(
+            quote.clone(),
+            MintQuoteRequest::Bolt12(cdk_common::MintQuoteBolt12Request {
+                amount: None,
+                unit: CurrencyUnit::Sat,
+                description: None,
+                pubkey,
+            }),
+            MintQuoteResponse::Bolt12(cdk_common::MintQuoteBolt12Response {
+                quote: quote.to_string(),
+                request: format!("lno1reusable{}", quote),
+                amount: None,
+                unit: CurrencyUnit::Sat,
+                method: PaymentMethod::Known(KnownMethod::Bolt12),
+                expiry: Some(1_900_000_000),
+                pubkey,
+                amount_paid: Amount::ZERO,
+                amount_issued: Amount::ZERO,
+                updated_at: 0,
+            }),
+        ),
+    );
+    persist_and_apply_entry(&mint, &quote_entry).await;
+
+    let p1 = PaymentIdentifier::CustomId("bolt12-p1".to_string());
+    let p2 = PaymentIdentifier::CustomId("bolt12-p2".to_string());
+
+    let p1_m1_env = runtime_config.operation_envelope(FederationOperation::MintQuotePayment(
+        FederationMintQuotePaymentObservation {
+            quote: quote.to_string(),
+            observer: MemberId::new(1).expect("member 1"),
+            method: PaymentMethod::Known(KnownMethod::Bolt12),
+            state: MintQuoteState::Paid,
+            amount_paid: Amount::from(100),
+            amount_issued: Amount::ZERO,
+            payment_id: Some(p1.clone()),
+            payment_proof: None,
+        },
+    ));
+    let p1_m2_env = runtime_config.operation_envelope(FederationOperation::MintQuotePayment(
+        FederationMintQuotePaymentObservation {
+            quote: quote.to_string(),
+            observer: MemberId::new(2).expect("member 2"),
+            method: PaymentMethod::Known(KnownMethod::Bolt12),
+            state: MintQuoteState::Paid,
+            amount_paid: Amount::from(100),
+            amount_issued: Amount::ZERO,
+            payment_id: Some(p1),
+            payment_proof: None,
+        },
+    ));
+    let p2_m1_env = runtime_config.operation_envelope(FederationOperation::MintQuotePayment(
+        FederationMintQuotePaymentObservation {
+            quote: quote.to_string(),
+            observer: MemberId::new(1).expect("member 1"),
+            method: PaymentMethod::Known(KnownMethod::Bolt12),
+            state: MintQuoteState::Paid,
+            amount_paid: Amount::from(250),
+            amount_issued: Amount::ZERO,
+            payment_id: Some(p2.clone()),
+            payment_proof: None,
+        },
+    ));
+    let p2_m2_env = runtime_config.operation_envelope(FederationOperation::MintQuotePayment(
+        FederationMintQuotePaymentObservation {
+            quote: quote.to_string(),
+            observer: MemberId::new(2).expect("member 2"),
+            method: PaymentMethod::Known(KnownMethod::Bolt12),
+            state: MintQuoteState::Paid,
+            amount_paid: Amount::from(250),
+            amount_issued: Amount::ZERO,
+            payment_id: Some(p2),
+            payment_proof: None,
+        },
+    ));
+
+    assert_ne!(
+        p1_m1_env.operation.conflict_keys(),
+        p2_m1_env.operation.conflict_keys(),
+        "sequential BOLT12 payments must not collide on conflict_keys"
+    );
+
+    for env in [p1_m1_env, p1_m2_env, p2_m1_env, p2_m2_env] {
+        let entry = appended_entry(&mut journal, env);
+        persist_and_apply_entry(&mint, &entry).await;
+    }
+
+    let stored_quote = localstore
+        .get_mint_quote(&quote)
+        .await
+        .expect("quote lookup")
+        .expect("quote");
+    assert_eq!(stored_quote.state(), MintQuoteState::Paid);
+    assert_eq!(
+        stored_quote.amount_paid().value(),
+        250,
+        "second BOLT12 payment must advance amount_paid to 250 without competing-quorum deadlock"
+    );
+}

@@ -178,7 +178,8 @@ pub use self::operation::{
     FederationSwapOperation, FEDERATION_APPLICATION_OPERATION_ID_STATE_KEY,
     FEDERATION_APPLICATION_OPERATION_VERSION, FEDERATION_MAX_APPLICATION_CONFLICT_KEYS,
     FEDERATION_MAX_APPLICATION_CONFLICT_KEY_BYTES, FEDERATION_MAX_APPLICATION_LABEL_BYTES,
-    FEDERATION_MAX_APPLICATION_OPERATION_PAYLOAD_BYTES, FEDERATION_MAX_OPERATION_ENVELOPE_BYTES,
+    FEDERATION_MAX_APPLICATION_OPERATION_PAYLOAD_BYTES, FEDERATION_MAX_INPUTS,
+    FEDERATION_MAX_OPERATION_ENVELOPE_BYTES, FEDERATION_MAX_OUTPUTS,
     FEDERATION_OPERATION_VALIDITY_SESSIONS, FEDERATION_OPERATION_VERSION,
 };
 pub use self::operator_status::{
@@ -591,6 +592,12 @@ pub enum FederationError {
     ApplicationOperationInvalid {
         /// Stable validation reason without backend database, endpoint, or secret details.
         reason: &'static str,
+    },
+    /// A federated Bark application state transition failed deterministic validation.
+    #[error("invalid federated Bark state: {reason}")]
+    BarkStateInvalid {
+        /// Stable deterministic Bark validation reason.
+        reason: String,
     },
     /// An application operation is invalid within one named context.
     #[error("Federation application operation is invalid: {context}: {reason}")]

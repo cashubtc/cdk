@@ -74,7 +74,9 @@ impl BlsSecretKey {
         let scalar = Option::<Scalar>::from(Scalar::from_bytes(&secret_bytes));
         secret_bytes.zeroize();
         let scalar = scalar.ok_or(Error::InvalidSecretKey)?;
-        Ok(Self { scalar })
+        let secret_key = Self { scalar };
+        reject_zero_secret_key(&secret_key)?;
+        Ok(secret_key)
     }
 
     /// Return canonical scalar bytes in big-endian order.
@@ -615,6 +617,7 @@ pub fn trusted_dealer_keygen(
     signer_ids: &[BlsSignerId],
 ) -> Result<BlsThresholdKeySet, Error> {
     validate_threshold_inputs(coefficients.len(), signer_ids)?;
+    reject_zero_secret_key(&coefficients[0])?;
     let aggregate_public_key = coefficients[0].public_key_g2();
 
     let mut secret_shares = Vec::with_capacity(signer_ids.len());
@@ -622,6 +625,7 @@ pub fn trusted_dealer_keygen(
 
     for signer_id in signer_ids {
         let secret_key = evaluate_polynomial(coefficients, signer_id.scalar());
+        reject_zero_secret_key(&secret_key)?;
         let secret_share = BlsSecretKeyShare::new(*signer_id, secret_key);
         public_shares.push(secret_share.public_key_share());
         secret_shares.push(secret_share);
@@ -813,6 +817,10 @@ fn aggregate_blind_signature_shares_with_coefficients(
 }
 
 /// Aggregate threshold public key shares into the aggregate public key.
+///
+/// Interpolates the first `threshold` shares at `x = 0` and, whenever more than
+/// `threshold` shares are supplied, verifies that every remaining share lies on
+/// the same degree-`(threshold - 1)` polynomial.
 pub fn aggregate_public_key_shares(
     threshold: usize,
     shares: &[BlsPublicKeyShare],
@@ -823,13 +831,43 @@ pub fn aggregate_public_key_shares(
         .collect::<Vec<_>>();
     validate_threshold_shares(threshold, signer_ids.iter().copied())?;
 
-    let coefficients = lagrange_coefficients_at_zero(&signer_ids)?;
+    let basis = &shares[..threshold];
+    let basis_ids = &signer_ids[..threshold];
+    let zero_coefficients = lagrange_coefficients_at_zero(basis_ids)?;
     let mut aggregate = G2Projective::identity();
-    for (share, coefficient) in shares.iter().zip(&coefficients) {
+    for (share, coefficient) in basis.iter().zip(&zero_coefficients) {
         aggregate += G2Projective::from(share.public_key.point()) * coefficient;
     }
+    let derived = g2_from_projective(aggregate)?;
 
-    g2_from_projective(aggregate)
+    for extra in &shares[threshold..] {
+        let eval_coefficients =
+            lagrange_coefficients_at_point(basis_ids, extra.signer_id().scalar())?;
+        let mut expected = G2Projective::identity();
+        for (share, coefficient) in basis.iter().zip(&eval_coefficients) {
+            expected += G2Projective::from(share.public_key.point()) * coefficient;
+        }
+        if expected != G2Projective::from(extra.public_key.point()) {
+            return Err(Error::InvalidPublicKey);
+        }
+    }
+
+    Ok(derived)
+}
+
+/// Verify that all supplied threshold public key shares lie on a single
+/// degree-`(threshold - 1)` polynomial whose evaluation at `x = 0` equals
+/// `expected_aggregate_key`.
+pub fn verify_threshold_public_key_shares(
+    threshold: usize,
+    shares: &[BlsPublicKeyShare],
+    expected_aggregate_key: &BlsAggregatePublicKey,
+) -> Result<(), Error> {
+    let derived = aggregate_public_key_shares(threshold, shares)?;
+    if derived != *expected_aggregate_key {
+        return Err(Error::InvalidPublicKey);
+    }
+    Ok(())
 }
 
 /// Sum public G2 commitments into one aggregate public key.
@@ -959,7 +997,7 @@ fn evaluate_polynomial(coefficients: &[BlsSecretKey], x: Scalar) -> BlsSecretKey
 }
 
 fn reject_zero_secret_key(secret_key: &BlsSecretKey) -> Result<(), Error> {
-    if bool::from(secret_key.public_key_g2().point().is_identity()) {
+    if secret_key.scalar == Scalar::zero() {
         return Err(Error::InvalidSecretKey);
     }
 
@@ -969,6 +1007,15 @@ fn reject_zero_secret_key(secret_key: &BlsSecretKey) -> Result<(), Error> {
 /// Compute all Lagrange interpolation coefficients at `x = 0` for `signer_ids`
 /// using Montgomery's batch inversion (1 scalar inversion instead of `n`).
 fn lagrange_coefficients_at_zero(signer_ids: &[BlsSignerId]) -> Result<Vec<Scalar>, Error> {
+    lagrange_coefficients_at_point(signer_ids, Scalar::zero())
+}
+
+/// Compute all Lagrange interpolation coefficients at `eval_x` for `signer_ids`
+/// using Montgomery's batch inversion (1 scalar inversion instead of `n`).
+fn lagrange_coefficients_at_point(
+    signer_ids: &[BlsSignerId],
+    eval_x: Scalar,
+) -> Result<Vec<Scalar>, Error> {
     let count = signer_ids.len();
     if count == 0 {
         return Ok(Vec::new());
@@ -990,7 +1037,7 @@ fn lagrange_coefficients_at_zero(signer_ids: &[BlsSignerId]) -> Result<Vec<Scala
             if i == j {
                 continue;
             }
-            numerator *= -*x_j;
+            numerator *= eval_x - *x_j;
             denominator *= *x_i - *x_j;
         }
         numerators.push(numerator);
@@ -2079,5 +2126,63 @@ mod tests {
                 found: 2
             })
         ));
+    }
+
+    #[test]
+    fn test_bls_rejects_zero_secret_key_and_secret_share() {
+        assert!(
+            matches!(
+                BlsSecretKey::from_bytes(&[0u8; 32]),
+                Err(Error::InvalidSecretKey)
+            ),
+            "BlsSecretKey::from_bytes must reject the zero scalar"
+        );
+        let mut zero_share = [0u8; 35];
+        zero_share[0] = BLS_THRESHOLD_SHARE_VERSION;
+        zero_share[1..3].copy_from_slice(&1u16.to_be_bytes());
+        assert!(
+            matches!(
+                BlsSecretKeyShare::from_bytes(&zero_share),
+                Err(Error::InvalidSecretKey)
+            ),
+            "BlsSecretKeyShare::from_bytes must reject the zero scalar"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_public_key_shares_rejects_degree_exceeding_threshold() {
+        // Construct a 3-of-5 Shamir keyset whose shares are perturbed onto a degree-4
+        // polynomial that STILL interpolates to the original aggregate key over all 5
+        // shares, while any 3-of-5 subset interpolates to a different key.
+        let coefficients = vec![bls_key(3), bls_key(5), bls_key(7)];
+        let ids = signer_ids(&[1, 2, 3, 4, 5]);
+        let keyset = trusted_dealer_keygen(&coefficients, &ids).expect("keyset");
+        let lambdas = lagrange_coefficients_at_zero(&ids).expect("lambdas");
+        let inv_lambda_0 = Option::<Scalar>::from(lambdas[0].invert()).expect("non-zero lambda");
+        let delta_0 = -(lambdas[4] * inv_lambda_0);
+
+        let mut shares = keyset.public_shares().to_vec();
+        let p0 = g2_from_projective(
+            G2Projective::from(shares[0].public_key().point())
+                + G2Projective::generator() * delta_0,
+        )
+        .expect("perturbed P1");
+        let p4 = g2_from_projective(
+            G2Projective::from(shares[4].public_key().point()) + G2Projective::generator(),
+        )
+        .expect("perturbed P5");
+        shares[0] = BlsPublicKeyShare::new(ids[0], p0);
+        shares[4] = BlsPublicKeyShare::new(ids[4], p4);
+
+        // Sanity check: the first 3 shares no longer match the aggregate key.
+        let subset_agg =
+            aggregate_public_key_shares(3, &shares[..3]).expect("3-share interpolation");
+        assert_ne!(subset_agg, keyset.aggregate_public_key());
+
+        // Passing all 5 degree-4 shares with threshold=3 MUST fail!
+        assert!(
+            aggregate_public_key_shares(3, &shares).is_err(),
+            "degree-4 shares must not pass threshold-3 public key share validation"
+        );
     }
 }

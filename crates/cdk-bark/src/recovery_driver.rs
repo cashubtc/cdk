@@ -12,7 +12,7 @@ use cdk_common::mint::MeltQuote;
 use cdk_federation_bark::{
     validate_federation_bark_operation, FederationBarkActionId, FederationBarkActionKind,
     FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkReceiveIntent,
-    FederationBarkReceivePrepared, FederationBarkSemanticPhase,
+    FederationBarkReceivePrepared, FederationBarkReceiveSecretBinding, FederationBarkSemanticPhase,
 };
 
 use crate::{
@@ -129,8 +129,12 @@ impl FederatedBarkRecoveryDriver {
             match &operation {
                 FederationBarkOperation::ReceiveIntent(intent) => {
                     if secret_store.status(intent.action_id)?.is_some() {
-                        secret_store.mark_intent_accepted(
-                            intent.action_id,
+                        let accepted_binding = FederationBarkReceiveSecretBinding::from_intent(
+                            self.runtime.scope().federation_id(),
+                            intent,
+                        );
+                        secret_store.mark_intent_accepted_binding(
+                            &accepted_binding,
                             FederatedBarkReceiveSecretAcceptedRef {
                                 operation_id: entry.operation_id,
                                 operation_index: entry.index,
@@ -424,7 +428,7 @@ impl FederatedBarkRecoveryDriver {
     {
         let projection = source.replay_projection().await?;
         for action in &projection.actions {
-            match action.phase {
+            match action.effective_phase() {
                 FederationBarkSemanticPhase::RefreshPlanned => {
                     let plan_entry = self
                         .maintenance_plan_entry(source, action, FederationBarkActionKind::Refresh)
@@ -642,12 +646,11 @@ pub fn select_recovery_step(
     let active = projection.actions.iter().find(|action| {
         target_action_id.is_none_or(|target| action.action_id == target)
             && matches!(
-                action.phase,
+                action.effective_phase(),
                 FederationBarkSemanticPhase::RefreshPlanned
                     | FederationBarkSemanticPhase::ExitPlanned
                     | FederationBarkSemanticPhase::ExitRegistered
                     | FederationBarkSemanticPhase::ExitPublished
-                    | FederationBarkSemanticPhase::SigningAttemptAdvanced
             )
     });
     let Some(action) = active else {
@@ -889,6 +892,121 @@ mod tests {
                 .await
                 .expect("gap-bounded frontier"),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn select_recovery_step_ignores_payment_signing_attempt_advanced() {
+        use cdk_federation_bark::{
+            FederationBarkActionKind, FederationBarkActionRecord, FederationBarkActionTransition,
+            FederationBarkExternalId, FederationBarkSemanticPhase,
+        };
+
+        use super::{
+            select_recovery_step, FederatedBarkMaintenanceControls, FederatedBarkRecoveryStep,
+        };
+
+        let m1 = MemberId::new(1).expect("m1");
+        let send_action_id = FederationBarkActionId::from_bytes([10; 32]).expect("send id");
+        let exit_action_id = FederationBarkActionId::from_bytes([20; 32]).expect("exit id");
+        let dummy_op = |seed: u8, action_id: FederationBarkActionId, phase| {
+            FederationBarkOperation::ActionTransition(FederationBarkActionTransition {
+                version: FEDERATION_BARK_OPERATION_VERSION,
+                action_id,
+                quote: None,
+                phase,
+                actor: m1,
+                plan_operation_id: FederationOperationId::from_bytes([seed; 32]),
+                predecessor_operation_id: FederationOperationId::from_bytes([seed + 1; 32]),
+                payment_hash: None,
+                attempt: 2,
+                signer_set: vec![m1],
+                request_hash: FederationBarkDigest::from_bytes([seed; 32]).expect("req"),
+                result_hash: FederationBarkDigest::from_bytes([seed + 2; 32]).expect("res"),
+                evidence_certificate: None,
+                external_id: FederationBarkExternalId::from_bytes([seed; 32]).expect("ext"),
+                artifacts: Vec::new(),
+                vtxo_transitions: Vec::new(),
+            })
+        };
+
+        let send_retry = FederationBarkActionRecord {
+            action_id: send_action_id,
+            quote: Some("melt-1".to_string()),
+            payment_hash: None,
+            action_kind: Some(FederationBarkActionKind::LightningSend),
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            signing_retry_phase: Some(FederationBarkSemanticPhase::SendPlanned),
+            actor: m1,
+            attempt: 2,
+            origin_operation_id: FederationOperationId::from_bytes([1; 32]),
+            origin_operation_index: 1,
+            latest_operation_id: FederationOperationId::from_bytes([2; 32]),
+            latest_operation_index: 2,
+            plan_operation_id: Some(FederationOperationId::from_bytes([1; 32])),
+            predecessor_operation_id: Some(FederationOperationId::from_bytes([1; 32])),
+            operation_commitment: FederationBarkDigest::from_bytes([3; 32]).expect("c"),
+            operation: dummy_op(
+                10,
+                send_action_id,
+                FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            ),
+            quote_settled_operation_index: None,
+        };
+        let exit_planned = FederationBarkActionRecord {
+            action_id: exit_action_id,
+            quote: None,
+            payment_hash: None,
+            action_kind: Some(FederationBarkActionKind::EmergencyExit),
+            phase: FederationBarkSemanticPhase::ExitPlanned,
+            signing_retry_phase: None,
+            actor: m1,
+            attempt: 1,
+            origin_operation_id: FederationOperationId::from_bytes([4; 32]),
+            origin_operation_index: 3,
+            latest_operation_id: FederationOperationId::from_bytes([4; 32]),
+            latest_operation_index: 3,
+            plan_operation_id: Some(FederationOperationId::from_bytes([4; 32])),
+            predecessor_operation_id: None,
+            operation_commitment: FederationBarkDigest::from_bytes([5; 32]).expect("c2"),
+            operation: dummy_op(20, exit_action_id, FederationBarkSemanticPhase::ExitPlanned),
+            quote_settled_operation_index: None,
+        };
+
+        // Payment retry before an ExitPlanned must not block ExitPlanned selection.
+        let projection_with_exit = FederationBarkProjectionSnapshot {
+            actions: vec![send_retry.clone(), exit_planned],
+            ..FederationBarkProjectionSnapshot::default()
+        };
+        assert_eq!(
+            select_recovery_step(
+                &projection_with_exit,
+                FederatedBarkMaintenanceControls {
+                    automatic_refresh: true,
+                    automatic_emergency_exit: true,
+                },
+                None,
+            ),
+            Some(FederatedBarkRecoveryStep::ExitPlanned {
+                action_id: exit_action_id,
+            })
+        );
+
+        // Payment retry alone must not block PlanRefresh when automatic_refresh is enabled.
+        let projection_payment_only = FederationBarkProjectionSnapshot {
+            actions: vec![send_retry],
+            ..FederationBarkProjectionSnapshot::default()
+        };
+        assert_eq!(
+            select_recovery_step(
+                &projection_payment_only,
+                FederatedBarkMaintenanceControls {
+                    automatic_refresh: true,
+                    automatic_emergency_exit: false,
+                },
+                None,
+            ),
+            Some(FederatedBarkRecoveryStep::PlanRefresh)
         );
     }
 }

@@ -381,21 +381,70 @@ impl OutgoingPaymentOptions {
         let fee_reserve = melt_quote.fee_reserve();
         let quote_id = melt_quote.id.clone();
         match &melt_quote.request {
-            MeltPaymentRequest::Bolt11 { bolt11 } => Ok(OutgoingPaymentOptions::Bolt11(Box::new(
-                Bolt11OutgoingPaymentOptions {
-                    max_fee_amount: Some(fee_reserve),
-                    timeout_secs: None,
-                    bolt11: bolt11.clone(),
-                    melt_options: melt_quote.options,
-                    quote_id,
-                },
-            ))),
+            MeltPaymentRequest::Bolt11 { bolt11 } => {
+                if matches!(melt_quote.unit, CurrencyUnit::Sat | CurrencyUnit::Msat) {
+                    let expected_msat = match melt_quote.options {
+                        Some(MeltOptions::Mpp { mpp }) => u64::from(mpp.amount),
+                        Some(MeltOptions::Amountless { amountless }) => {
+                            let amt = u64::from(amountless.amount_msat);
+                            if let Some(inv_msat) = bolt11.amount_milli_satoshis() {
+                                if amt != inv_msat {
+                                    return Err(Error::AmountMismatch);
+                                }
+                            }
+                            amt
+                        }
+                        None => bolt11
+                            .amount_milli_satoshis()
+                            .ok_or(Error::AmountMismatch)?,
+                    };
+                    let quoted_msat = melt_quote
+                        .amount()
+                        .convert_to(&CurrencyUnit::Msat)
+                        .map_err(|_| Error::AmountMismatch)?
+                        .value();
+                    if quoted_msat < expected_msat {
+                        return Err(Error::AmountMismatch);
+                    }
+                }
+                Ok(OutgoingPaymentOptions::Bolt11(Box::new(
+                    Bolt11OutgoingPaymentOptions {
+                        max_fee_amount: Some(fee_reserve),
+                        timeout_secs: None,
+                        bolt11: bolt11.clone(),
+                        melt_options: melt_quote.options,
+                        quote_id,
+                    },
+                )))
+            }
             MeltPaymentRequest::Bolt12 { offer } => {
                 let melt_options = match melt_quote.options {
                     Some(MeltOptions::Mpp { mpp: _ }) => return Err(Error::UnsupportedUnit),
                     Some(options) => Some(options),
                     _ => None,
                 };
+                if matches!(melt_quote.unit, CurrencyUnit::Sat | CurrencyUnit::Msat) {
+                    let expected_msat = match (melt_options, offer.amount()) {
+                        (Some(MeltOptions::Amountless { amountless }), _) => {
+                            Some(u64::from(amountless.amount_msat))
+                        }
+                        (
+                            None,
+                            Some(lightning::offers::offer::Amount::Bitcoin { amount_msats }),
+                        ) => Some(amount_msats),
+                        _ => None,
+                    };
+                    if let Some(expected_msat) = expected_msat {
+                        let quoted_msat = melt_quote
+                            .amount()
+                            .convert_to(&CurrencyUnit::Msat)
+                            .map_err(|_| Error::AmountMismatch)?
+                            .value();
+                        if quoted_msat < expected_msat {
+                            return Err(Error::AmountMismatch);
+                        }
+                    }
+                }
 
                 Ok(OutgoingPaymentOptions::Bolt12(Box::new(
                     Bolt12OutgoingPaymentOptions {

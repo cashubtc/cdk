@@ -268,7 +268,7 @@ async fn advance_federated_bark_melt_quote_inner(
 
         return match effective_phase {
             FederationBarkSemanticPhase::SendPlanned => {
-                if plan.actor != federation.member_id() {
+                if action.actor != federation.member_id() {
                     return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
                 }
                 let authorization_entry =
@@ -357,7 +357,7 @@ async fn advance_federated_bark_melt_quote_inner(
                     None,
                 );
                 if failed_observer_count >= threshold {
-                    if plan.actor != federation.member_id() {
+                    if action.actor != federation.member_id() {
                         return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
                     }
                     let transition = runtime
@@ -393,7 +393,7 @@ async fn advance_federated_bark_melt_quote_inner(
                 }
                 if !is_selected_bark_observer(
                     federation.public_config().members.keys().copied(),
-                    plan.actor,
+                    action.actor,
                     federation.member_id(),
                     success_required,
                     observer_fallback_round,
@@ -404,7 +404,7 @@ async fn advance_federated_bark_melt_quote_inner(
                     next_observation_epoch(&projection, action.action_id, federation.member_id())?;
                 let skip_initial_probe = should_skip_initial_send_probe(
                     observer_fallback_round,
-                    plan.actor,
+                    action.actor,
                     federation.member_id(),
                     next_epoch,
                     runtime.take_send_htlcs_freshly_cosigned(action.action_id),
@@ -519,7 +519,7 @@ async fn advance_federated_bark_melt_quote_inner(
                             FederationPaymentAdvancement::AwaitingBackendNotification
                         } else {
                             bark_outgoing_terminal_pending_wait(
-                                plan.actor,
+                                action.actor,
                                 federation.member_id(),
                                 failed_observer_count,
                                 observer_fallback_round,
@@ -565,7 +565,7 @@ async fn advance_federated_bark_melt_quote_inner(
                         let certificate = collect_bark_evidence_certificate(
                             state,
                             action.action_id,
-                            plan.actor,
+                            action.actor,
                             FederationBarkEvidencePhase::SendSucceeded,
                             htlcs.operation_id,
                             transition.attempt,
@@ -641,7 +641,7 @@ async fn advance_federated_bark_melt_quote_inner(
                 Ok(FederationPaymentAdvancement::Complete)
             }
             FederationBarkSemanticPhase::PaymentFailed => {
-                if plan.actor != federation.member_id() {
+                if action.actor != federation.member_id() {
                     return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
                 }
                 let revocation = runtime
@@ -665,7 +665,7 @@ async fn advance_federated_bark_melt_quote_inner(
                 .await
             }
             FederationBarkSemanticPhase::RevocationPlanned => {
-                if plan.actor != federation.member_id() {
+                if action.actor != federation.member_id() {
                     return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
                 }
                 let revocation_plan_entry =
@@ -774,7 +774,7 @@ async fn advance_federated_bark_melt_quote_inner(
                 }
                 if !is_selected_bark_observer(
                     public_config.members.keys().copied(),
-                    plan.actor,
+                    action.actor,
                     federation.member_id(),
                     required,
                     observer_fallback_round,
@@ -1280,9 +1280,11 @@ mod tests {
         let quote_id = QuoteId::new();
         let envelope = FederationOperationEnvelope::new(
             FederationId::from_bytes([1; 32]),
-            FederationOperation::Melt(FederationMeltOperation {
-                request: MeltRequest::new(quote_id.to_string(), Vec::new(), None),
-            }),
+            FederationOperation::Melt(FederationMeltOperation::new(MeltRequest::new(
+                quote_id.to_string(),
+                Vec::new(),
+                None,
+            ))),
         );
         let melt_op_id = envelope.operation_id().expect("melt op id");
         let make_response = |application: FederationApplicationState| {
