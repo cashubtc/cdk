@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+## [0.18.7](https://github.com/cashubtc/cdk/releases/tag/v0.18.7)
+
+### Summary
+
+Version 0.18.7 validates the amount of BOLT12 invoices fetched by the CLN backend.
+
+### Fixed
+
+- cdk-cln: A BOLT12 invoice returned by `fetchinvoice` must match the requested amount; a melt whose invoice amount differs fails with `Bolt12InvoiceAmountMismatch` ([thesimplekid]).
+
 ## [0.18.6](https://github.com/cashubtc/cdk/releases/tag/v0.18.6)
 
 ### Summary
