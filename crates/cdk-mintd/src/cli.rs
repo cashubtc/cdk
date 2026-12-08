@@ -57,7 +57,7 @@ impl CLIArgs {
                 &config.command,
                 ConfigCommands::Validate(_) | ConfigCommands::Migrate(_)
             ),
-            None => true,
+            Some(Commands::Accounting(_)) | None => true,
         }
     }
 
@@ -78,6 +78,30 @@ impl CLIArgs {
 pub enum Commands {
     /// Manage the database-backed mintd configuration.
     Config(ConfigArgs),
+    /// Manage durable keyset accounting.
+    Accounting(AccountingArgs),
+}
+
+/// Arguments for durable keyset accounting commands.
+#[derive(Debug, Args)]
+pub struct AccountingArgs {
+    #[command(subcommand)]
+    pub command: AccountingCommands,
+}
+
+/// Durable keyset accounting operations.
+#[derive(Debug, Subcommand)]
+pub enum AccountingCommands {
+    /// Drain queued keyset accounting events into materialized totals.
+    Flush(FlushAccountingArgs),
+}
+
+/// Arguments for draining durable keyset accounting events.
+#[derive(Debug, Args)]
+pub struct FlushAccountingArgs {
+    /// Maximum accounting events applied per transaction.
+    #[arg(long, default_value_t = cdk::mint::KeysetAccountingConfig::default().batch_size)]
+    pub batch_size: usize,
 }
 
 /// Arguments for database-backed configuration management.
@@ -371,7 +395,11 @@ mod tests {
     #[cfg(feature = "sqlcipher")]
     #[test]
     fn commands_with_a_database_accept_password() {
-        for command in [&[][..], &["config", "show"][..]] {
+        for command in [
+            &[][..],
+            &["config", "show"][..],
+            &["accounting", "flush"][..],
+        ] {
             let args = CLIArgs::try_parse_from(
                 ["cdk-mintd", "--password", "pass-value"]
                     .into_iter()
@@ -385,6 +413,37 @@ mod tests {
                 Some("pass-value".to_string())
             );
         }
+    }
+
+    #[test]
+    fn parses_accounting_flush_command() {
+        let default_args = CLIArgs::try_parse_from(["cdk-mintd", "accounting", "flush"])
+            .expect("default accounting flush should parse");
+        assert!(default_args.opens_database());
+        assert!(matches!(
+            default_args.command,
+            Some(Commands::Accounting(AccountingArgs {
+                command: AccountingCommands::Flush(FlushAccountingArgs { batch_size: 1000 }),
+            }))
+        ));
+
+        let custom_args = CLIArgs::try_parse_from([
+            "cdk-mintd",
+            "--work-dir",
+            "/tmp/mint",
+            "accounting",
+            "flush",
+            "--batch-size",
+            "250",
+        ])
+        .expect("custom batch size accounting flush should parse");
+        assert_eq!(custom_args.work_dir, Some(PathBuf::from("/tmp/mint")));
+        assert!(matches!(
+            custom_args.command,
+            Some(Commands::Accounting(AccountingArgs {
+                command: AccountingCommands::Flush(FlushAccountingArgs { batch_size: 250 }),
+            }))
+        ));
     }
 
     #[test]

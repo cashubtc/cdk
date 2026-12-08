@@ -66,6 +66,9 @@ mod test {
     use cdk_common::{mint_db_test, wallet_db_test, QuoteId};
     use tokio_postgres::Client;
 
+    #[cfg(feature = "mint")]
+    mod accounting;
+
     use super::*;
 
     async fn provide_mint_db(test_id: String) -> MintPgDatabase {
