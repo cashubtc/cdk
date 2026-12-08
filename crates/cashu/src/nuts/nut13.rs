@@ -409,6 +409,51 @@ mod tests {
             .secrets
             .iter()
             .all(|secret| secret.amount == Amount::ZERO));
+
+        for (i, pre_mint) in pre_mint.secrets.iter().enumerate() {
+            let counter = 5 + i as u32;
+            assert_eq!(
+                pre_mint.secret,
+                Secret::from_seed(&seed, keyset_id, counter).unwrap()
+            );
+            assert_eq!(
+                pre_mint.r,
+                SecretKey::from_seed(&seed, keyset_id, counter).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_batch_deriver_matches_single_key_derivation() {
+        let seed =
+            "half depart obvious quality work element tank gorilla view sugar picture humble";
+        let mnemonic = Mnemonic::from_str(seed).unwrap();
+        let seed: [u8; 64] = mnemonic.to_seed("");
+
+        let keysets = [
+            Id::from_str("009a1f293253e41e").unwrap(),
+            Id::from_str("012e23479a0029432eaad0d2040c09be53bab592d5cbf1d55e0dd26c9495951b30")
+                .unwrap(),
+        ];
+        let counters = [0u32, 1, 2, 5, 42, 1000];
+
+        for keyset_id in keysets {
+            let deriver = BatchDeriver::new(&seed, keyset_id).unwrap();
+            for counter in counters {
+                let (batch_secret, batch_r) = deriver.derive_pair(counter).unwrap();
+                let single_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
+                let single_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
+
+                assert_eq!(
+                    batch_secret, single_secret,
+                    "secret mismatch for keyset {keyset_id} counter {counter}"
+                );
+                assert_eq!(
+                    batch_r, single_r,
+                    "blinding factor mismatch for keyset {keyset_id} counter {counter}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -597,11 +642,13 @@ mod tests {
             PreMintSecrets::from_seed(keyset_id, 0, &seed, amount, &split_target, &fee_and_amounts)
                 .unwrap();
 
-        // Verify all secrets in the pre_mint use the new v2 derivation
+        // Verify all secrets and blinding factors in the pre_mint use the new v2 derivation
         for (i, pre_mint) in pre_mint_secrets.secrets.iter().enumerate() {
-            // Verify the secret was derived correctly
-            let expected_secret = Secret::from_seed(&seed, keyset_id, i as u32).unwrap();
+            let counter = i as u32;
+            let expected_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
+            let expected_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
             assert_eq!(pre_mint.secret, expected_secret);
+            assert_eq!(pre_mint.r, expected_r);
 
             // Verify keyset ID version
             assert_eq!(
@@ -634,11 +681,13 @@ mod tests {
             (end_count - start_count) as usize
         );
 
-        // Verify each secret in the batch
+        // Verify each secret and blinding factor in the batch
         for (i, pre_mint) in pre_mint_secrets.secrets.iter().enumerate() {
             let counter = start_count + i as u32;
             let expected_secret = Secret::from_seed(&seed, keyset_id, counter).unwrap();
+            let expected_r = SecretKey::from_seed(&seed, keyset_id, counter).unwrap();
             assert_eq!(pre_mint.secret, expected_secret);
+            assert_eq!(pre_mint.r, expected_r);
         }
     }
 }

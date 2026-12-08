@@ -333,52 +333,14 @@ impl From<Id> for u32 {
     }
 }
 
-const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-
 fn fmt_id(id: &Id, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let payload = id.id.as_slice();
     let mut buf = [0u8; 2 + Id::STRLEN_V2];
-    let v = id.version.to_byte();
-    buf[0] = HEX_CHARS[(v >> 4) as usize];
-    buf[1] = HEX_CHARS[(v & 0x0f) as usize];
-    for (i, &byte) in payload.iter().enumerate() {
-        buf[2 + i * 2] = HEX_CHARS[(byte >> 4) as usize];
-        buf[2 + i * 2 + 1] = HEX_CHARS[(byte & 0x0f) as usize];
-    }
     let len = 2 + payload.len() * 2;
+    hex::encode_to_slice([id.version.to_byte()], &mut buf[..2]).map_err(|_| fmt::Error)?;
+    hex::encode_to_slice(payload, &mut buf[2..len]).map_err(|_| fmt::Error)?;
     let s = core::str::from_utf8(&buf[..len]).map_err(|_| fmt::Error)?;
     f.write_str(s)
-}
-
-#[inline]
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_hex_into(s: &str, out: &mut [u8]) -> Result<(), hex::Error> {
-    let bytes = s.as_bytes();
-    if bytes.len() != out.len() * 2 {
-        return Err(hex::Error::OddLength);
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi_b = bytes[i * 2];
-        let hi = decode_hex_nibble(hi_b).ok_or(hex::Error::InvalidHexCharacter {
-            c: hi_b as char,
-            index: i * 2,
-        })?;
-        let lo_b = bytes[i * 2 + 1];
-        let lo = decode_hex_nibble(lo_b).ok_or(hex::Error::InvalidHexCharacter {
-            c: lo_b as char,
-            index: i * 2 + 1,
-        })?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(())
 }
 
 impl fmt::Display for Id {
@@ -421,19 +383,19 @@ impl FromStr for Id {
         );
 
         let mut ver_byte = [0u8; 1];
-        decode_hex_into(&s[..2], &mut ver_byte)?;
+        hex::decode_to_slice(&s[..2], &mut ver_byte)?;
         let version: KeySetVersion = KeySetVersion::from_byte(&ver_byte[0])?;
         let id = match version {
             KeySetVersion::Version00 => {
                 ensure_cdk!(s.len() == Self::STRLEN_V1 + 2, Error::Length);
                 let mut bytes = [0u8; Self::BYTELEN_V1];
-                decode_hex_into(&s[2..], &mut bytes)?;
+                hex::decode_to_slice(&s[2..], &mut bytes)?;
                 IdBytes::V1(bytes)
             }
             KeySetVersion::Version01 => {
                 ensure_cdk!(s.len() == Self::STRLEN_V2 + 2, Error::Length);
                 let mut bytes = [0u8; Self::BYTELEN_V2];
-                decode_hex_into(&s[2..], &mut bytes)?;
+                hex::decode_to_slice(&s[2..], &mut bytes)?;
                 IdBytes::V2(bytes)
             }
         };

@@ -201,6 +201,11 @@ name = "dhke_benchmarks"
 harness = false
 
 [[bench]]
+name = "cashu_benchmarks"
+harness = false
+required-features = ["wallet"]
+
+[[bench]]
 name = "tps_profiler"
 harness = false
 required-features = ["mint", "wallet"]

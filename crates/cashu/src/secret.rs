@@ -89,8 +89,14 @@ impl Secret {
         self.as_bytes().to_vec()
     }
 
-    /// Fast O(1) check for whether the secret could possibly be a NUT-10 JSON array.
-    /// Plain hex/ASCII secrets never start with `[`, avoiding expensive `serde_json` parses.
+    /// Fast pre-check for whether the secret could possibly be a NUT-10 secret.
+    ///
+    /// A NUT-10 secret is a JSON array and [`crate::nuts::nut10::Secret`] only
+    /// deserializes from a sequence, so anything whose first non-whitespace
+    /// character is not `[` cannot be a NUT-10 secret and can skip JSON
+    /// parsing. Returning `true` does not guarantee validity (for example, a
+    /// plain UTF-8 secret may also begin with `[`); callers must still perform
+    /// a full parse.
     #[inline]
     pub fn looks_like_nut10(&self) -> bool {
         self.0.trim_start().starts_with('[')
@@ -220,6 +226,37 @@ mod tests {
         let bytes_ref: Vec<u8> = (&secret).into();
         assert_eq!(bytes_ref, b"test_secret_value".to_vec());
         assert!(!bytes_ref.is_empty());
+    }
+
+    #[test]
+    fn test_looks_like_nut10() {
+        // Leading whitespace before `[`
+        let padded_p2pk = Secret::new(
+            "  \t\n[\"P2PK\",{\"nonce\":\"5d11913ee0f92fefdc82a6764fd2457a\",\"data\":\"026562efcfadc8e86d44da6a8adf80633d974302e62c850774db1fb36ff4cc7198\"}]",
+        );
+        assert!(padded_p2pk.looks_like_nut10());
+        assert!(padded_p2pk.is_p2pk());
+        assert!(crate::nuts::nut10::Secret::try_from(&padded_p2pk).is_ok());
+
+        // JSON object form `{...}` cannot deserialize as a NUT-10 sequence
+        let json_object = Secret::new(r#"{"kind":"P2PK","data":"abc"}"#);
+        assert!(!json_object.looks_like_nut10());
+        assert!(!json_object.is_p2pk());
+        assert!(crate::nuts::nut10::Secret::try_from(&json_object).is_err());
+
+        let padded_object = Secret::new("  {}");
+        assert!(!padded_object.looks_like_nut10());
+        assert!(crate::nuts::nut10::Secret::try_from(&padded_object).is_err());
+
+        // Plain UTF-8 secret starting with `[` passes the pre-check but fails full parsing
+        let plain_bracket = Secret::new("[plain-secret-starting-with-bracket]");
+        assert!(plain_bracket.looks_like_nut10());
+        assert!(!plain_bracket.is_p2pk());
+        assert!(crate::nuts::nut10::Secret::try_from(&plain_bracket).is_err());
+
+        // Plain hex and empty secrets skip parsing
+        assert!(!Secret::generate().looks_like_nut10());
+        assert!(!Secret::new("").looks_like_nut10());
     }
 
     #[test]

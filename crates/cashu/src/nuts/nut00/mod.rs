@@ -783,30 +783,24 @@ impl FromStr for CurrencyUnit {
 
 impl fmt::Display for CurrencyUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let static_str = match self {
-            CurrencyUnit::Sat => Some("sat"),
-            CurrencyUnit::Msat => Some("msat"),
-            CurrencyUnit::Usd => Some("usd"),
-            CurrencyUnit::Eur => Some("eur"),
-            CurrencyUnit::Auth => Some("auth"),
-            CurrencyUnit::Custom(_) => None,
+        let s = match self {
+            Self::Sat => "sat",
+            Self::Msat => "msat",
+            Self::Usd => "usd",
+            Self::Eur => "eur",
+            Self::Auth => "auth",
+            Self::Custom(unit) => {
+                let normalized = normalize_custom_unit(unit);
+                return match f.width() {
+                    Some(width) => write!(f, "{normalized:width$}"),
+                    None => f.write_str(&normalized),
+                };
+            }
         };
 
-        if let Some(s) = static_str {
-            if let Some(width) = f.width() {
-                write!(f, "{:width$}", s, width = width)
-            } else {
-                f.write_str(s)
-            }
-        } else if let CurrencyUnit::Custom(unit) = self {
-            let normalized = normalize_custom_unit(unit);
-            if let Some(width) = f.width() {
-                write!(f, "{:width$}", normalized, width = width)
-            } else {
-                f.write_str(&normalized)
-            }
-        } else {
-            unreachable!()
+        match f.width() {
+            Some(width) => write!(f, "{s:width$}"),
+            None => f.write_str(s),
         }
     }
 }
@@ -817,12 +811,12 @@ impl Serialize for CurrencyUnit {
         S: serde::Serializer,
     {
         match self {
-            CurrencyUnit::Sat => serializer.serialize_str("sat"),
-            CurrencyUnit::Msat => serializer.serialize_str("msat"),
-            CurrencyUnit::Usd => serializer.serialize_str("usd"),
-            CurrencyUnit::Eur => serializer.serialize_str("eur"),
-            CurrencyUnit::Auth => serializer.serialize_str("auth"),
-            CurrencyUnit::Custom(unit) => serializer.serialize_str(&normalize_custom_unit(unit)),
+            Self::Sat => serializer.serialize_str("sat"),
+            Self::Msat => serializer.serialize_str("msat"),
+            Self::Usd => serializer.serialize_str("usd"),
+            Self::Eur => serializer.serialize_str("eur"),
+            Self::Auth => serializer.serialize_str("auth"),
+            Self::Custom(unit) => serializer.serialize_str(&normalize_custom_unit(unit)),
         }
     }
 }
@@ -2564,6 +2558,29 @@ pub(super) mod tests {
         let proof_v3_3: ProofV3 = proof3.into();
 
         assert_ne!(compute_hash(&proof_v3_1), compute_hash(&proof_v3_3));
+    }
+
+    #[test]
+    fn test_currency_unit_from_str_and_display() {
+        assert_eq!(CurrencyUnit::from_str("sat").unwrap(), CurrencyUnit::Sat);
+        assert_eq!(CurrencyUnit::from_str("SAT").unwrap(), CurrencyUnit::Sat);
+        assert_eq!(CurrencyUnit::from_str("MsAt").unwrap(), CurrencyUnit::Msat);
+        assert_eq!(CurrencyUnit::from_str("uSd").unwrap(), CurrencyUnit::Usd);
+        assert_eq!(CurrencyUnit::from_str("eUr").unwrap(), CurrencyUnit::Eur);
+        assert_eq!(CurrencyUnit::from_str("aUtH").unwrap(), CurrencyUnit::Auth);
+
+        // Non-ASCII case-folding characters (e.g. U+017F long s) are treated as custom units
+        assert_eq!(
+            CurrencyUnit::from_str("ſat").unwrap(),
+            CurrencyUnit::Custom("ſat".into())
+        );
+
+        assert_eq!(CurrencyUnit::Sat.to_string(), "sat");
+        assert_eq!(format!("{:6}", CurrencyUnit::Sat), "sat   ");
+        assert_eq!(
+            format!("{:6}", CurrencyUnit::Custom("  BTC ".into())),
+            "btc   "
+        );
     }
 
     #[test]

@@ -111,15 +111,14 @@ fn verify_dleq(
     Ok(())
 }
 
-fn derive_deterministic_nonce_with_pubkey(
+fn derive_deterministic_nonce(
     blinded_signature: PublicKey, // C'
     blinded_message: &PublicKey,  // B'
     mint_secret_key: &SecretKey,  // a
-    mint_pubkey: &PublicKey,      // A = a*G
 ) -> Result<SecretKey, Error> {
     let mut base_engine = HmacEngine::<sha256::Hash>::new(mint_secret_key.as_secret_bytes());
     base_engine.input(b"Cashu_DLEQ_R_v1");
-    base_engine.input(&mint_pubkey.to_uncompressed_bytes());
+    base_engine.input(&mint_secret_key.public_key().to_uncompressed_bytes());
     base_engine.input(&blinded_message.to_uncompressed_bytes());
     base_engine.input(&blinded_signature.to_uncompressed_bytes());
 
@@ -138,18 +137,13 @@ fn derive_deterministic_nonce_with_pubkey(
     Err(Error::CouldNotDeriveDleqNonce)
 }
 
-fn calculate_dleq_with_pubkey(
+fn calculate_dleq(
     blinded_signature: PublicKey, // C'
     blinded_message: &PublicKey,  // B'
     mint_secret_key: &SecretKey,  // a
-    mint_pubkey: PublicKey,       // A = a*G
 ) -> Result<BlindSignatureDleq, Error> {
-    let r: SecretKey = derive_deterministic_nonce_with_pubkey(
-        blinded_signature,
-        blinded_message,
-        mint_secret_key,
-        &mint_pubkey,
-    )?;
+    let r: SecretKey =
+        derive_deterministic_nonce(blinded_signature, blinded_message, mint_secret_key)?;
 
     // R1 = r*G
     let r1 = r.public_key();
@@ -159,7 +153,7 @@ fn calculate_dleq_with_pubkey(
     let r2: PublicKey = blinded_message.mul_tweak(&SECP256K1, &r_scal)?.into();
 
     // e = hash(R1,R2,A,C')
-    let e: [u8; 32] = hash_e([r1, r2, mint_pubkey, blinded_signature]);
+    let e: [u8; 32] = hash_e([r1, r2, mint_secret_key.public_key(), blinded_signature]);
     let e_sk: SecretKey = SecretKey::from_slice(&e)?;
 
     // s1 = e*a
@@ -169,20 +163,6 @@ fn calculate_dleq_with_pubkey(
     let s: SecretKey = r.add_tweak(&s1.to_scalar())?;
 
     Ok(BlindSignatureDleq { e: e_sk, s })
-}
-
-fn calculate_dleq(
-    blinded_signature: PublicKey, // C'
-    blinded_message: &PublicKey,  // B'
-    mint_secret_key: &SecretKey,  // a
-) -> Result<BlindSignatureDleq, Error> {
-    let mint_pubkey = mint_secret_key.public_key();
-    calculate_dleq_with_pubkey(
-        blinded_signature,
-        blinded_message,
-        mint_secret_key,
-        mint_pubkey,
-    )
 }
 
 impl Proof {
@@ -233,29 +213,6 @@ impl BlindSignature {
         })
     }
 
-    /// New DLEQ using a precomputed mint public key `A = a*G` to avoid redundant EC scalar multiplications
-    #[inline]
-    pub fn new_with_pubkey(
-        amount: Amount,
-        blinded_signature: PublicKey,
-        keyset_id: Id,
-        blinded_message: &PublicKey,
-        mint_secretkey: &SecretKey,
-        mint_pubkey: PublicKey,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            amount,
-            keyset_id,
-            c: blinded_signature,
-            dleq: Some(calculate_dleq_with_pubkey(
-                blinded_signature,
-                blinded_message,
-                mint_secretkey,
-                mint_pubkey,
-            )?),
-        })
-    }
-
     /// Verify dleq on proof
     #[inline]
     pub fn verify_dleq(
@@ -283,19 +240,6 @@ impl BlindSignature {
         mint_secretkey: &SecretKey,
     ) -> Result<(), Error> {
         let dleq: BlindSignatureDleq = calculate_dleq(self.c, blinded_message, mint_secretkey)?;
-        self.dleq = Some(dleq);
-        Ok(())
-    }
-
-    /// Add DLEQ to proof using a precomputed mint public key `A = a*G`
-    pub fn add_dleq_proof_with_pubkey(
-        &mut self,
-        blinded_message: &PublicKey,
-        mint_secretkey: &SecretKey,
-        mint_pubkey: PublicKey,
-    ) -> Result<(), Error> {
-        let dleq: BlindSignatureDleq =
-            calculate_dleq_with_pubkey(self.c, blinded_message, mint_secretkey, mint_pubkey)?;
         self.dleq = Some(dleq);
         Ok(())
     }

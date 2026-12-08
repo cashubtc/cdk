@@ -113,17 +113,6 @@ impl From<MintKeys> for Keys {
     }
 }
 
-impl From<&MintKeys> for Keys {
-    fn from(keys: &MintKeys) -> Self {
-        Self(
-            keys.0
-                .iter()
-                .map(|(&amount, keypair)| (amount, keypair.public_key))
-                .collect(),
-        )
-    }
-}
-
 impl Keys {
     /// Create new [`Keys`]
     #[inline]

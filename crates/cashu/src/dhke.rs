@@ -9,10 +9,10 @@ use crate::nuts::nut01::{PublicKey, SecretKey};
 use crate::nuts::nut12::ProofDleq;
 use crate::nuts::{BlindSignature, Keys, Proof, Proofs};
 use crate::secret::Secret;
+use crate::util::hex;
 use crate::SECP256K1;
 
 const DOMAIN_SEPARATOR: &[u8; 28] = b"Secp256k1_HashToCurve_Cashu_";
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// NUT00 Error
 #[derive(Debug, Error)]
@@ -74,9 +74,8 @@ where
 
     for public_key in public_keys.into_iter() {
         let uncompressed: [u8; 65] = public_key.to_uncompressed_bytes();
-        for (i, &byte) in uncompressed.iter().enumerate() {
-            hex_buf[i * 2] = HEX_DIGITS[(byte >> 4) as usize];
-            hex_buf[i * 2 + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
+        if hex::encode_to_slice(uncompressed, &mut hex_buf).is_err() {
+            unreachable!("65 bytes always encode to 130 hex bytes");
         }
         engine.input(&hex_buf);
     }
@@ -197,7 +196,6 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
-    use crate::util::hex;
 
     #[test]
     fn test_hash_to_curve() {
