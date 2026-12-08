@@ -114,8 +114,10 @@ tti = 60
 
 [database]
 # Database engine (sqlite/postgres) defaults to sqlite
-# Only one active mint process may use a database. PostgreSQL is supported but
-# does not currently make multiple active replicas safe.
+# SQLite allows one active mint process per database. Several replicas may share
+# a PostgreSQL database when every replica runs the same build, enables
+# [info].postgres_state_notifications, shares a Redis [info.http_cache] and uses
+# a payment backend that all replicas reach (not fakewallet or ldk-node).
 engine = "sqlite"
 
 # PostgreSQL configuration (when engine = "postgres")

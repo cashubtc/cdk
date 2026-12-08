@@ -600,6 +600,20 @@ fn validate_database_config(settings: &config::Settings) -> Result<()> {
     {
         bail!("info.postgres_state_notifications requires the PostgreSQL database engine");
     }
+    if settings.info.postgres_state_notifications
+        && matches!(
+            settings.info.http_cache.backend,
+            cdk_axum::cache::Backend::Memory
+        )
+    {
+        // Each replica would keep its own NUT-19 cache, so a retried swap,
+        // mint or melt that reaches another replica is executed again instead
+        // of answered from the cache, and fails as already spent or issued.
+        tracing::warn!(
+            "info.postgres_state_notifications is enabled with the in-memory HTTP cache; \
+             replicas do not share cached NUT-19 responses. Use the Redis cache backend."
+        );
+    }
     if settings.database.engine == DatabaseEngine::Postgres {
         let pg_config = settings.database.postgres.as_ref().ok_or_else(|| {
             anyhow!("PostgreSQL configuration is required when using PostgreSQL engine")
