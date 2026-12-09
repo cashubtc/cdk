@@ -303,6 +303,12 @@ impl Serialize for MeltMethodSettings {
 
 struct MeltMethodSettingsVisitor;
 
+#[derive(Deserialize)]
+struct RawMeltMethodOptions {
+    #[serde(default)]
+    amountless: Option<bool>,
+}
+
 /// Recognized keys checked for duplicates; unknown keys are ignored
 const MELT_METHOD_SETTINGS_FIELDS: &[&str] = &[
     "method",
@@ -363,15 +369,17 @@ impl<'de> Visitor<'de> for MeltMethodSettingsVisitor {
                     max_amount = map.next_value()?;
                 }
                 "amountless" => {
-                    amountless = Some(map.next_value()?);
+                    if let Some(val) = map.next_value::<Option<bool>>()? {
+                        amountless = Some(val);
+                    }
                 }
                 "options" => {
-                    // If there are explicit options, they take precedence, except the amountless
-                    // field which we will handle specially
-                    let options: Option<MeltMethodOptions> = map.next_value()?;
+                    // Parse known option fields while ignoring unknown keys for forward
+                    // compatibility. Top-level amountless takes precedence if present.
+                    let options: Option<RawMeltMethodOptions> = map.next_value()?;
 
-                    if let Some(MeltMethodOptions::Bolt11 {
-                        amountless: amountless_from_options,
+                    if let Some(RawMeltMethodOptions {
+                        amountless: Some(amountless_from_options),
                     }) = options
                     {
                         // If we already found a top-level amountless, use that instead
@@ -897,6 +905,91 @@ mod tests {
 
         let settings: MeltMethodSettings = from_str(json_str).unwrap();
 
+        assert_eq!(
+            settings.options,
+            Some(MeltMethodOptions::Bolt11 { amountless: true })
+        );
+    }
+
+    #[test]
+    fn test_melt_method_settings_unknown_and_empty_options() {
+        // Unknown option without amountless (e.g. future spec fields like options.network)
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": {
+                    "network": "signet"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.options, None);
+
+        // Empty options object
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": {}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.options, None);
+
+        // Null options
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.options, None);
+
+        // Known + unknown option together
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": {
+                    "amountless": true,
+                    "network": "signet"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.options,
+            Some(MeltMethodOptions::Bolt11 { amountless: true })
+        );
+
+        // Non-bolt11 / custom method with arbitrary options
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "onchain",
+                "unit": "sat",
+                "options": {
+                    "network": "testnet4",
+                    "rbf": true
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.method, PaymentMethod::Known(KnownMethod::Onchain));
+        assert_eq!(settings.options, None);
+
+        // Null top-level legacy amountless does not fail or clobber nested options
+        let settings: MeltMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": { "amountless": true },
+                "amountless": null
+            }"#,
+        )
+        .unwrap();
         assert_eq!(
             settings.options,
             Some(MeltMethodOptions::Bolt11 { amountless: true })
