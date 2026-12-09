@@ -478,21 +478,18 @@ impl PaymentRequest {
             _ => return Err(Error::InvalidStructure),
         };
 
-        // Extract relays from "r" tag tuples for Nostr transport
-        let relays: Vec<String> = tags
-            .iter()
-            .filter(|(k, _)| k == "r")
-            .flat_map(|(_, v)| v.clone())
-            .collect();
-
         // Build the target string based on transport type
         let target = match transport_type {
             TransportType::Nostr => {
-                // Always use nprofile (with empty relay list if no relays)
-                if let Some(pk) = pubkey {
-                    Self::encode_nprofile(&pk, &relays)?
+                let pubkey = pubkey.ok_or(Error::InvalidStructure)?;
+                let mut relay_tags = tags.iter().filter(|(key, _)| key == "r").peekable();
+                if relay_tags.peek().is_none() {
+                    Self::encode_npub(&pubkey)?
                 } else {
-                    return Err(Error::InvalidStructure);
+                    let relays: Vec<String> = relay_tags
+                        .flat_map(|(_, values)| values.iter().cloned())
+                        .collect();
+                    Self::encode_nprofile(&pubkey, &relays)?
                 }
             }
             TransportType::HttpPost => http_target.ok_or(Error::InvalidStructure)?,
@@ -814,6 +811,11 @@ impl PaymentRequest {
         Self::decode_nprofile(target)
     }
 
+    /// Encode a 32-byte Nostr public key as a NIP-19 `npub`.
+    fn encode_npub(pubkey: &[u8]) -> Result<String, Error> {
+        bech32::encode::<Bech32>(NPUB_HRP, pubkey).map_err(|_| Error::InvalidStructure)
+    }
+
     /// Decode nprofile bech32 string to (pubkey, relays)
     /// NIP-19 nprofile TLV format:
     /// - Type 0: 32-byte pubkey (required, only one)
@@ -937,22 +939,15 @@ mod tests {
     }
 
     #[test]
-    fn test_nostr_transport_accepts_npub_target() {
+    fn test_nostr_transport_round_trips_npub_target() {
         let payment_request = nostr_payment_request(npub_from_bytes(&[7u8; 32]));
 
         let encoded = payment_request
             .to_bech32_string()
             .expect("npub targets should encode");
         let decoded = PaymentRequest::from_bech32_string(&encoded).unwrap();
-        let transport = &decoded.transports[0];
-
-        let (pubkey, relays) = PaymentRequest::decode_nprofile(&transport.target).unwrap();
-        assert_eq!(pubkey, vec![7u8; 32]);
-        assert!(relays.is_empty());
-        assert_eq!(
-            transport.tags,
-            vec![vec!["n".to_string(), "17".to_string()]]
-        );
+        assert_eq!(decoded, payment_request);
+        assert_eq!(decoded.to_bech32_string().unwrap(), encoded);
 
         // An npub and the equivalent relay-less nprofile encode identically
         let from_nprofile =
@@ -1092,6 +1087,33 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_nostr_transport_rejects_wrong_pubkey_length() {
+        for pubkey in [&[7u8; 31][..], &[7u8; 33][..]] {
+            let mut writer = TlvWriter::new();
+            writer.write_tlv(0x01, &[0x00]).unwrap();
+            writer.write_tlv(0x02, pubkey).unwrap();
+
+            assert!(matches!(
+                PaymentRequest::decode_transport(&writer.into_bytes()),
+                Err(Error::InvalidLength)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_nostr_transport_with_key_only_relay_tag_decodes_as_nprofile() {
+        let mut request = nostr_payment_request(npub_from_bytes(&[7u8; 32]));
+        request.transports[0].tags.push(vec!["r".to_string()]);
+
+        let encoded = request.to_bech32_string().unwrap();
+        let decoded = PaymentRequest::from_bech32_string(&encoded).unwrap();
+
+        request.transports[0].target = PaymentRequest::encode_nprofile(&[7u8; 32], &[]).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.to_bech32_string().unwrap(), encoded);
+    }
+
+    #[test]
     fn test_tag_tuple_rejects_truncated_key_and_value() {
         assert_eq!(
             PaymentRequest::decode_tag_tuple(&[1, b'a']).unwrap(),
@@ -1109,13 +1131,14 @@ mod tests {
 
     #[test]
     fn test_nostr_transport_tag_encoding_preserves_nips_relays_and_generic_tags() {
-        let target = PaymentRequest::encode_nprofile(&[7u8; 32], &[]).unwrap();
+        let pubkey = [7u8; 32];
+        let relay = "wss://relay.example".to_string();
         let transport = Transport {
             _type: TransportType::Nostr,
-            target,
+            target: npub_from_bytes(&pubkey),
             tags: vec![
                 vec!["n".to_string(), "17".to_string()],
-                vec!["relay".to_string(), "wss://relay.example".to_string()],
+                vec!["relay".to_string(), relay.clone()],
                 vec!["other".to_string(), "value".to_string()],
             ],
         };
@@ -1134,11 +1157,21 @@ mod tests {
 
         let encoded = payment_request.to_bech32_string().unwrap();
         let decoded = PaymentRequest::from_bech32_string(&encoded).unwrap();
-        let tags = &decoded.transports[0].tags;
+        let transport = &decoded.transports[0];
 
-        assert!(tags.contains(&vec!["n".to_string(), "17".to_string()]));
-        assert!(tags.contains(&vec!["r".to_string(), "wss://relay.example".to_string()]));
-        assert!(tags.contains(&vec!["other".to_string(), "value".to_string()]));
+        assert_eq!(
+            PaymentRequest::decode_nprofile(&transport.target).unwrap(),
+            (pubkey.to_vec(), vec![relay.clone()])
+        );
+        assert_eq!(
+            transport.tags,
+            vec![
+                vec!["n".to_string(), "17".to_string()],
+                vec!["other".to_string(), "value".to_string()],
+                vec!["r".to_string(), relay],
+            ]
+        );
+        assert_eq!(decoded.to_bech32_string().unwrap(), encoded);
     }
 
     #[test]
@@ -1658,7 +1691,7 @@ mod tests {
         assert_eq!(decoded.payment_id, payment_request.payment_id);
         assert_eq!(decoded.transports.len(), 1);
         assert_eq!(decoded.transports[0]._type, TransportType::Nostr);
-        assert!(decoded.transports[0].target.starts_with("nprofile"));
+        assert_eq!(decoded.transports[0].target, npub_from_bytes(&pubkey_bytes));
 
         // Check that NIP-17 tag was preserved
         let tags = &decoded.transports[0].tags;
@@ -1866,17 +1899,10 @@ mod tests {
         // Verify transports
         assert_eq!(decoded.transports.len(), 2);
 
-        // Verify first transport (nprofile with no relays)
+        // Verify first transport (no relay tags)
         let transport1_decoded = &decoded.transports[0];
         assert_eq!(transport1_decoded._type, TransportType::Nostr);
-        assert!(transport1_decoded.target.starts_with("nprofile"));
-
-        // Decode the nprofile to verify the pubkey
-        let (decoded_pubkey1, decoded_relays1) =
-            PaymentRequest::decode_nprofile(&transport1_decoded.target)
-                .expect("should decode nprofile");
-        assert_eq!(decoded_pubkey1, pubkey1_bytes);
-        assert!(decoded_relays1.is_empty());
+        assert_eq!(transport1_decoded.target, npub_from_bytes(&pubkey1_bytes));
 
         // Verify NIP-17 tag
         let tags1 = &transport1_decoded.tags;
@@ -2058,7 +2084,10 @@ mod tests {
         assert_eq!(encoded, expected_encoded);
 
         let decoded = PaymentRequest::from_str(&encoded).unwrap();
-        assert_eq!(payment_request, decoded);
+        let mut expected = payment_request;
+        expected.transports[0].target = npub_from_bytes(&[0u8; 32]);
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.to_bech32_string().unwrap(), expected_encoded);
 
         // Test decoding the expected encoded string
         let decoded_from_spec = PaymentRequest::from_bech32_string(expected_encoded).unwrap();
@@ -2514,7 +2543,7 @@ mod tests {
 
         // First transport: Nostr
         assert_eq!(decoded.transports[0]._type, TransportType::Nostr);
-        assert!(decoded.transports[0].target.starts_with("nprofile"));
+        assert!(decoded.transports[0].target.starts_with("npub1"));
 
         // Second transport: HTTP POST
         assert_eq!(decoded.transports[1]._type, TransportType::HttpPost);
@@ -2574,7 +2603,10 @@ mod tests {
 
         assert_eq!(decoded.transports.len(), 1);
         assert_eq!(decoded.transports[0]._type, TransportType::Nostr);
-        assert!(decoded.transports[0].target.starts_with("nprofile"));
+        let pubkey =
+            hex::decode("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+                .unwrap();
+        assert_eq!(decoded.transports[0].target, npub_from_bytes(&pubkey));
 
         // Tags should be None for minimal transport
         assert!(decoded.transports[0].tags.is_empty());

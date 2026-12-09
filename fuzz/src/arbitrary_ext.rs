@@ -667,10 +667,10 @@ impl<'a> Arbitrary<'a> for PaymentRequestArb {
                     false => TransportType::HttpPost,
                 };
                 let target = match transport_type {
-                    // NUT-26 requires a valid NIP-19 nprofile for Nostr
-                    // transports. This vector encodes a 32-byte zero pubkey.
+                    // NUT-26 decodes Nostr targets without relay tags as npub.
+                    // This vector encodes a 32-byte zero pubkey.
                     TransportType::Nostr => {
-                        "nprofile1qqsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8uzqt"
+                        "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzqujme"
                             .to_string()
                     }
                     TransportType::HttpPost => short_string(u, 64)?,
