@@ -177,21 +177,40 @@ impl DbSignatory {
     /// inter-node messaging. The task holds a `Weak`, so it stops on its own once
     /// the signatory is dropped.
     pub fn spawn_keyset_refresh(self: &Arc<Self>, interval: Option<Duration>) {
+        let _ = self.spawn_keyset_refresh_until(interval, std::future::pending());
+    }
+
+    /// Like [`spawn_keyset_refresh`](Self::spawn_keyset_refresh), stopping once
+    /// `shutdown` resolves and returning the task handle so the caller can
+    /// await its completion.
+    pub fn spawn_keyset_refresh_until<S>(
+        self: &Arc<Self>,
+        interval: Option<Duration>,
+        shutdown: S,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        S: std::future::Future<Output = ()> + Send + 'static,
+    {
         let interval_ms = match interval.map(|d| d.as_millis() as u64) {
             Some(ms) if ms > 0 => ms,
-            _ => return,
+            _ => return None,
         };
 
         let weak = Arc::downgrade(self);
 
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
+            tokio::pin!(shutdown);
             loop {
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64;
                 let next = (now_ms / interval_ms + 1) * interval_ms;
-                tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_ms))).await;
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_ms))) => {}
+                }
 
                 let Some(signatory) = weak.upgrade() else {
                     break;
@@ -206,7 +225,12 @@ impl DbSignatory {
                     tracing::warn!("periodic keyset reload from database failed: {err}");
                 }
             }
-        });
+        }))
+    }
+
+    /// Reload keysets from the database if the stored epoch has advanced.
+    pub async fn refresh_keysets(&self) -> Result<(), Error> {
+        self.load_keys_from_db().await
     }
 
     /// Load keysets from the database into memory.

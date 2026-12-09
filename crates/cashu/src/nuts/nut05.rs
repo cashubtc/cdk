@@ -11,8 +11,9 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::nut00::{BlindSignature, BlindedMessage, CurrencyUnit, PaymentMethod, Proofs};
-use super::ProofsMethods;
+use super::nut00::{
+    strip_wallet_metadata, BlindSignature, BlindedMessage, CurrencyUnit, PaymentMethod, Proofs,
+};
 use crate::nut00::KnownMethod;
 #[cfg(feature = "mint")]
 use crate::quote_id::QuoteId;
@@ -142,10 +143,12 @@ where
     Q: Serialize + DeserializeOwned,
 {
     /// Create new [`MeltRequest`]
+    ///
+    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
     pub fn new(quote: Q, inputs: Proofs, outputs: Option<Vec<BlindedMessage>>) -> Self {
         Self {
             quote,
-            inputs: inputs.without_dleqs(),
+            inputs: strip_wallet_metadata(inputs),
             outputs,
             prefer_async: false,
             fee_index: None,
@@ -1188,5 +1191,19 @@ mod tests {
         let decoded: MeltQuoteCustomResponse<String> =
             from_str(&to_string(&response).expect("serializes")).expect("parses");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn test_melt_request_new_strips_dleq_and_p2pk_e() {
+        let proof = crate::nuts::nut00::tests::proof_with_wallet_metadata();
+        let expected_witness = serde_json::to_value(&proof).unwrap()["witness"].clone();
+
+        let melt_request = MeltRequest::new("quote_1".to_string(), vec![proof], None);
+
+        let serialized = serde_json::to_value(&melt_request).unwrap();
+        let input = &serialized["inputs"][0];
+        assert!(input.get("dleq").is_none());
+        assert!(input.get("p2pk_e").is_none());
+        assert_eq!(input.get("witness"), Some(&expected_witness));
     }
 }

@@ -58,6 +58,9 @@ local.properties
 **/build/bin/
 gen/
 out/
+bindings/dart/lib/src/generated/
+bindings/dart/prebuilt/
+bindings/kotlin/cdk-jvm/src/main/kotlin/org/
 bindings/kotlin/cdk-jvm/src/main/kotlin/uniffi/
 bindings/kotlin/cdk-jvm/src/main/resources/*.so
 bindings/kotlin/cdk-jvm/src/main/resources/*.dylib

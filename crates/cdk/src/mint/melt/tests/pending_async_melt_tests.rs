@@ -1275,3 +1275,310 @@ async fn stop_times_out_stalled_processor_and_can_retry() {
     mint.start().await.unwrap();
     mint.stop().await.unwrap();
 }
+
+/// Leaves a melt as a crash after the write-ahead marker would: the payment
+/// was attempted, no executor is alive, and its lease has expired.
+async fn abandon_attempted_melt(mint: &Arc<Mint>) -> MeltQuote {
+    let proofs = mint_test_proofs(mint, Amount::from(10_000)).await.unwrap();
+    let quote = create_test_melt_quote(mint, Amount::from(9_000)).await;
+    let melt_request = create_test_melt_request(&proofs, &quote);
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let saga = crate::mint::melt::melt_saga::MeltSaga::new(
+        Arc::clone(mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    );
+    let setup = saga
+        .setup_melt(
+            &melt_request,
+            verification,
+            PaymentMethod::Known(KnownMethod::Bolt11),
+        )
+        .await
+        .unwrap();
+    drop(setup);
+
+    let operation_id = mint
+        .localstore()
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Melt)
+        .await
+        .unwrap()[0]
+        .operation_id;
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    let mut saga = tx
+        .get_saga_for_update(&operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.update_acquired_saga(
+        &mut saga,
+        cdk_common::mint::SagaStateEnum::Melt(cdk_common::mint::MeltSagaState::PaymentAttempted),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    crate::test_helpers::mint::expire_melt_leases(mint).await;
+    mint.localstore()
+        .get_melt_quote(&quote.id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A status request that claimed the lease is waited for by a stop, and one
+/// that outlasts the drain releases the lease before the stop returns.
+#[tokio::test]
+async fn stop_waits_for_status_check_holding_the_lease() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, None));
+    let mint = create_pending_test_mint(backend.clone()).await.unwrap();
+    let abandoned = abandon_attempted_melt(&mint).await;
+    backend.stall_status_checks.store(true, Ordering::SeqCst);
+
+    let status = tokio::spawn({
+        let mint = Arc::clone(&mint);
+        let quote_id = abandoned.id.clone();
+        async move { mint.check_melt_quote(&quote_id, None).await }
+    });
+    // The request holds the lease once the quote has a new owner.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = mint
+                .localstore()
+                .get_melt_quote(&abandoned.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if current.is_locked() && current.melt_lock != abandoned.melt_lock {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status check claims the lease");
+
+    let mut stop = Box::pin(mint.stop_with_timeout(Duration::from_millis(200)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut stop)
+            .await
+            .is_err(),
+        "stop must wait for the request that holds the lease"
+    );
+    let report = stop.await.unwrap();
+    assert_eq!(report.aborted, 0);
+
+    // Nothing is left to touch the database once the stop has returned.
+    assert_eq!(mint.operations.active(), 0);
+    let current = mint
+        .localstore()
+        .get_melt_quote(&abandoned.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!current.is_locked());
+    assert_eq!(current.state, MeltQuoteState::Pending);
+    assert!(matches!(status.await.unwrap(), Err(Error::ShuttingDown)));
+}
+
+/// A status request parked in its lease claim is ended by a stop that runs
+/// out of drain time, and the lease it had already persisted is unlocked.
+#[tokio::test]
+async fn stop_aborts_status_check_parked_in_the_lease_claim() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, None));
+    let mint = create_pending_test_mint(backend).await.unwrap();
+    let abandoned = abandon_attempted_melt(&mint).await;
+
+    // The claim commits the lease and then never returns.
+    crate::test_helpers::mint::set_fail_for("MELT_LEASE_CLAIM_ACK");
+    let status = tokio::spawn({
+        let mint = Arc::clone(&mint);
+        let quote_id = abandoned.id.clone();
+        async move { mint.check_melt_quote(&quote_id, None).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while crate::test_helpers::mint::should_fail_for("MELT_LEASE_CLAIM_ACK") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status check reaches the lease claim");
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(2),
+        mint.stop_with_timeout(Duration::from_millis(50)),
+    )
+    .await
+    .expect("stop does not wait out a parked claim")
+    .expect("stop succeeds");
+    // A status request is not a swap or a melt of its own.
+    assert_eq!(report.aborted, 0);
+
+    assert!(matches!(status.await.unwrap(), Err(Error::ShuttingDown)));
+    assert_eq!(mint.operations.active(), 0);
+    let current = mint
+        .localstore()
+        .get_melt_quote(&abandoned.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!current.is_locked());
+    assert_eq!(current.state, MeltQuoteState::Pending);
+}
+
+/// A recovery pass requested directly is owned by the mint: a stop that runs
+/// out of drain time aborts it and its lease is unlocked, a stopped mint
+/// rejects it, and the next start still recovers the melt itself.
+#[tokio::test]
+async fn stop_aborts_direct_recovery_and_restart_recovers_the_melt() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, Some(MeltQuoteState::Unpaid)));
+    let mint = create_pending_test_mint(backend.clone()).await.unwrap();
+    let abandoned = abandon_attempted_melt(&mint).await;
+    backend.stall_status_checks.store(true, Ordering::SeqCst);
+
+    let recovery = tokio::spawn({
+        let mint = Arc::clone(&mint);
+        async move { mint.recover_from_incomplete_melt_sagas().await }
+    });
+    // Recovery holds the lease once the quote has a new owner.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = mint
+                .localstore()
+                .get_melt_quote(&abandoned.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if current.is_locked() && current.melt_lock != abandoned.melt_lock {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recovery claims the lease");
+
+    let mut stop = Box::pin(mint.stop_with_timeout(Duration::from_millis(200)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut stop)
+            .await
+            .is_err(),
+        "stop must wait for the recovery pass that holds the lease"
+    );
+    let report = stop.await.expect("stop succeeds");
+    // A recovery pass is not a swap or a melt of its own.
+    assert_eq!(report.aborted, 0);
+    assert!(matches!(recovery.await.unwrap(), Err(Error::ShuttingDown)));
+
+    // Nothing is left to touch the database once the stop has returned.
+    assert_eq!(mint.operations.active(), 0);
+    let current = mint
+        .localstore()
+        .get_melt_quote(&abandoned.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!current.is_locked());
+    assert!(mint
+        .localstore()
+        .get_melt_saga_by_quote_id(&abandoned.id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // A stopped mint leaves the sagas to the next start.
+    backend.stall_status_checks.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        mint.recover_from_incomplete_melt_sagas().await,
+        Err(Error::ShuttingDown)
+    ));
+    assert!(matches!(
+        mint.recover_from_incomplete_sagas().await,
+        Err(Error::ShuttingDown)
+    ));
+    assert!(mint
+        .localstore()
+        .get_melt_saga_by_quote_id(&abandoned.id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Startup recovery runs under the lifecycle lock, before admission
+    // reopens, and must neither be rejected nor wait on itself.
+    tokio::time::timeout(Duration::from_secs(5), mint.start())
+        .await
+        .expect("start does not deadlock on its own recovery")
+        .expect("mint restarts");
+    assert!(
+        mint.localstore()
+            .get_melt_saga_by_quote_id(&abandoned.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "restart must recover the incomplete melt"
+    );
+
+    // A running mint accepts a direct recovery call again.
+    mint.recover_from_incomplete_melt_sagas().await.unwrap();
+    mint.recover_from_incomplete_sagas().await.unwrap();
+    mint.stop().await.expect("mint stops");
+}
+
+/// A status request that arrives while the mint is stopped reports the quote
+/// as it is, without claiming the lease.
+#[tokio::test]
+async fn status_check_leaves_quote_alone_while_stopped() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, Some(MeltQuoteState::Paid)));
+    let mint = create_pending_test_mint(backend).await.unwrap();
+    let abandoned = abandon_attempted_melt(&mint).await;
+    mint.stop().await.unwrap();
+
+    let response = mint.check_melt_quote(&abandoned.id, None).await.unwrap();
+
+    assert_eq!(response.state(), MeltQuoteState::Pending);
+    let current = mint
+        .localstore()
+        .get_melt_quote(&abandoned.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.melt_lock, abandoned.melt_lock);
+    assert_eq!(mint.operations.active(), 0);
+}
+
+/// A status request waiting for the quote's lock holds no lease, so a stop
+/// does not wait for the lock holder on its behalf.
+#[tokio::test]
+async fn stop_releases_status_check_waiting_for_the_quote_lock() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, None));
+    let mint = create_pending_test_mint(backend).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(9_000)).await;
+    let lock = mint.melt_quote_lock(&quote.id).await;
+    let _guard = lock.lock().await;
+
+    let mut status = Box::pin(mint.check_melt_quote(&quote.id, None));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mint.operations.active() == 0 {
+            assert!(futures::poll!(&mut status).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status check waits for the quote lock");
+
+    let stop = tokio::spawn({
+        let mint = Arc::clone(&mint);
+        async move { mint.stop_with_timeout(Duration::from_secs(30)).await }
+    });
+    let response = tokio::time::timeout(Duration::from_secs(5), status)
+        .await
+        .expect("status check leaves the lock wait when the mint stops")
+        .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Unpaid);
+    let report = tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .expect("stop does not wait for the lock holder")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.aborted, 0);
+    assert_eq!(mint.operations.active(), 0);
+}

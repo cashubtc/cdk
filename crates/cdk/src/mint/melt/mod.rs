@@ -1090,9 +1090,7 @@ impl Mint {
                 verification,
                 quote.payment_method.clone(),
                 |quote| {
-                    let mut lease = lease::MeltLease::owned(self.localstore.clone(), quote);
-                    lease.track_cleanup(self.operations.clone());
-                    lease
+                    lease::MeltLease::owned(self.localstore.clone(), quote, self.operations.clone())
                 },
             )
             .await?;

@@ -102,6 +102,8 @@ async fn start_fake_mint(
                 expired: false,
             },
         ],
+        // Keep fiat conversions offline and deterministic in tests
+        fixed_exchange_rates: true,
     });
 
     // Create settings struct for fake mint using shared function

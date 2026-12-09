@@ -58,62 +58,134 @@ where
     /// Total number of active subscribers, it is not the number of active topics being subscribed
     pub fn active_subscribers(&self) -> usize {
         self.active_subscribers
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Publish an event to all listenrs
-    #[inline(always)]
-    fn publish_internal(event: S::Event, listeners_index: &TopicTree<S>) -> Result<(), Error> {
+    /// Deliver an event to every listener in an already locked index
+    fn deliver(
+        event: S::Event,
+        index_storage: &BTreeMap<(S::Topic, usize), Subscriber<S>>,
+        sent: &mut HashSet<usize>,
+    ) {
+        event.with_topics(|topics| {
+            if topics.len() <= 1 {
+                // `(topic, unique_id)` keys are unique in the BTreeMap, so a
+                // single-topic event cannot match the same subscriber twice.
+                let Some(topic) = topics.first() else {
+                    return;
+                };
+                for ((subscription_index, _unique_id), sender) in
+                    index_storage.range((topic.clone(), 0)..)
+                {
+                    if subscription_index.cmp(topic) != Ordering::Equal {
+                        break;
+                    }
+                    sender.send_live(topics, event.clone());
+                }
+                return;
+            }
+
+            sent.clear();
+            for topic in topics {
+                for ((subscription_index, unique_id), sender) in
+                    index_storage.range((topic.clone(), 0)..)
+                {
+                    if subscription_index.cmp(topic) != Ordering::Equal {
+                        break;
+                    }
+                    if !sent.insert(*unique_id) {
+                        continue;
+                    }
+                    sender.send_live(topics, event.clone());
+                }
+            }
+        });
+    }
+
+    /// Publish an event to all listeners
+    fn publish_internal(event: S::Event, listeners_index: &TopicTree<S>) {
         let index_storage = listeners_index.read();
 
-        let mut sent = HashSet::new();
-        for topic in event.get_topics() {
-            for ((subscription_index, unique_id), sender) in
-                index_storage.range((topic.clone(), 0)..)
-            {
-                if subscription_index.cmp(&topic) != Ordering::Equal {
-                    break;
-                }
-                if sent.contains(&unique_id) {
-                    continue;
-                }
-                sent.insert(unique_id);
-                sender.send(event.clone());
-            }
-        }
-
-        Ok(())
+        Self::deliver(event, &index_storage, &mut HashSet::new());
     }
 
-    /// Broadcast an event to all listeners
-    #[inline(always)]
+    /// Broadcast an event to all listeners before returning
+    ///
+    /// Delivery only performs an index lookup and a non-blocking channel send,
+    /// so it never waits on a subscriber. Because delivery completes in place,
+    /// an operation that has finished has already handed its events to its
+    /// subscribers.
+    ///
+    /// # Ordering
+    ///
+    /// Calls made one after the other deliver their events in that order.
+    /// Concurrent publishers are not ordered relative to each other, and the
+    /// initial events of a new subscription are sent by a separate task, so
+    /// they may interleave with events published while it is being set up.
     pub fn publish<E>(&self, event: E)
     where
         E: Into<S::Event>,
     {
-        let topics = self.listeners_topics.clone();
-        let event = event.into();
+        if self.active_subscribers() == 0 {
+            // Nobody is listening, there is nothing to deliver
+            return;
+        }
 
-        spawn(async move {
-            let _ = Self::publish_internal(event, &topics);
-        });
+        Self::publish_internal(event.into(), &self.listeners_topics);
     }
 
-    /// Broadcast an event to all listeners right away, blocking the current thread
+    /// Broadcast a batch of events to all listeners before returning
     ///
-    /// This function takes an Arc to the storage struct, the event_id, the kind
-    /// and the vent to broadcast
-    #[inline(always)]
+    /// The listeners index is locked once for the whole batch: delivery only
+    /// performs index lookups and non-blocking channel sends, so it never waits
+    /// on a subscriber. The iterator is consumed and its items converted before
+    /// the index is locked, and it is not consumed at all when there are no
+    /// active subscribers.
+    ///
+    /// # Ordering
+    ///
+    /// Events within a batch are delivered in iteration order, and batches
+    /// published one after the other are delivered in that order. Concurrent
+    /// publishers may interleave with a batch, see [`Pubsub::publish`].
+    pub fn publish_many<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<S::Event>,
+    {
+        if self.active_subscribers() == 0 {
+            // Nobody is listening, there is nothing to deliver
+            return;
+        }
+
+        // Run the caller's iterator and conversions before taking the lock, so
+        // that code we do not control never runs while the index is locked
+        let events = events
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<S::Event>>();
+
+        if events.is_empty() {
+            return;
+        }
+
+        let index_storage = self.listeners_topics.read();
+        let mut sent = HashSet::new();
+
+        for event in events {
+            Self::deliver(event, &index_storage, &mut sent);
+        }
+    }
+
+    /// Broadcast an event to all listeners before returning
     pub fn publish_now<E>(&self, event: E) -> Result<(), Error>
     where
         E: Into<S::Event>,
     {
-        let event = event.into();
-        Self::publish_internal(event, &self.listeners_topics)
+        self.publish(event);
+        Ok(())
     }
 
     /// Subscribe proving custom sender/receiver mpsc
-    #[inline(always)]
     pub fn subscribe_with<I>(
         &self,
         request: I,
@@ -129,25 +201,30 @@ where
         let subscription_name = request.subscription_name();
         let subscribed_to = request.try_get_topics()?;
         let sender = Subscriber::new(subscription_name.clone(), sender);
+        sender.start_backfill(&subscribed_to);
         let mut index_storage = self.listeners_topics.write();
         let subscription_internal_id = self
             .unique_subscription_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        self.active_subscribers
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         for index in subscribed_to.iter() {
             index_storage.insert((index.clone(), subscription_internal_id), sender.clone());
         }
+
+        // Increment with SeqCst while holding the write lock and before
+        // backfill starts, so a publisher committing before backfill reads the
+        // store cannot observe active_subscribers == 0 and skip delivery.
+        self.active_subscribers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(index_storage);
 
-        let inner = self.inner.clone();
-        let subscribed_to_for_spawn = subscribed_to.clone();
-
+        // The back-fill is not tied to the subscription. It may be the one
+        // that learns of a state change and tells every other subscriber, so
+        // it runs to its end even if this subscription is dropped first.
+        let backfill = self.inner.backfill(subscribed_to.clone(), sender.clone());
         spawn(async move {
-            // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
-            inner.fetch_events(subscribed_to_for_spawn, sender).await;
+            backfill.await;
+            sender.finish_backfill();
         });
 
         Ok(ActiveSubscription::new(

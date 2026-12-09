@@ -440,9 +440,8 @@ impl MeltSaga<Initial> {
         );
 
         // Publish proof state changes
-        for pk in input_ys.iter() {
-            self.pubsub.proof_state((*pk, State::Pending));
-        }
+        self.pubsub
+            .proof_states(input_ys.iter().map(|pk| (*pk, State::Pending)));
 
         // Publish melt quote status change AFTER transaction commits
         self.pubsub

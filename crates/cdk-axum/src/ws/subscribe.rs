@@ -57,11 +57,49 @@ pub(crate) async fn handle(
 
     let publisher = context.publisher.clone();
     let sub_id_for_sender = sub_id.clone();
+    let mut flush = context.flush.subscribe();
     context.subscriptions.insert(
         sub_id.clone(),
         tokio::spawn(async move {
-            while let Some(response) = subscription.recv().await {
-                let _ = publisher.try_send((sub_id_for_sender.clone(), response.into_inner()));
+            // Set once the connection is closing. The forwarder then hands
+            // over what the subscription already holds, so the client is
+            // still told, and ends.
+            let mut flushing = false;
+            loop {
+                let response = match flushing {
+                    false => tokio::select! {
+                        biased;
+                        response = subscription.recv() => response,
+                        _ = async { let _ = flush.wait_for(|flush| *flush).await; } => {
+                            flushing = true;
+                            continue;
+                        }
+                    },
+                    true => subscription.try_recv(),
+                };
+                let Some(response) = response else {
+                    break;
+                };
+                let notification = (sub_id_for_sender.clone(), response.into_inner());
+                // The signal is read again here: a notification taken just
+                // before the forwarder saw it is owed to the client as well.
+                match flushing || *flush.borrow() {
+                    // A client that does not keep up loses notifications
+                    // rather than have them held for it: waiting here would
+                    // keep the subscription's own queue filled for as long
+                    // as the client stays slow.
+                    false => {
+                        let _ = publisher.try_send(notification);
+                    }
+                    // A closing connection keeps taking for a limited time,
+                    // and aborts this task if the client does not keep up,
+                    // so the wait for room is bounded.
+                    true => {
+                        if publisher.send(notification).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }),
     );

@@ -1,7 +1,9 @@
 //! Specific Subscription for the cdk crate
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use cdk_common::common::PaymentProcessorKey;
@@ -15,7 +17,7 @@ use cdk_common::{
     Amount, BlindSignature, CurrencyUnit, MeltQuoteBolt11Response, MeltQuoteBolt12Response,
     MeltQuoteOnchainResponse, MeltQuoteResponse, MeltQuoteState, MintQuoteBolt11Response,
     MintQuoteBolt12Response, MintQuoteCustomResponse, MintQuoteOnchainResponse, MintQuoteState,
-    NotificationPayload, ProofState, PublicKey, QuoteId,
+    NotificationPayload, ProofState, PublicKey, QuoteId, State,
 };
 use cdk_signatory::signatory::Signatory;
 
@@ -31,6 +33,7 @@ pub struct MintPubSubSpec {
     signatory: Arc<dyn Signatory + Send + Sync>,
     // The manager owns this spec; a strong reference back would retain both forever.
     pubsub_manager: Weak<PubSubManager>,
+    connections: super::tasks::Operations,
 }
 
 impl MintPubSubSpec {
@@ -213,8 +216,12 @@ impl MintPubSubSpec {
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .enumerate()
-                    .filter_map(|(idx, state)| state.map(|state| (public_keys[idx], state).into()))
-                    .map(|state: ProofState| state.into()),
+                    // Use the same default for missing states as `check_state`.
+                    .map(|(idx, state)| {
+                        let state: ProofState =
+                            (public_keys[idx], state.unwrap_or(State::Unspent)).into();
+                        state.into()
+                    }),
             );
         }
 
@@ -242,6 +249,7 @@ impl Spec for MintPubSubSpec {
             payment_processors: context.1,
             signatory: context.2,
             pubsub_manager: Weak::new(),
+            connections: super::tasks::Operations::new(),
         })
     }
 
@@ -252,8 +260,38 @@ impl Spec for MintPubSubSpec {
             .inspect_err(|err| tracing::error!("Error reading events from db {err:?}"))
             .unwrap_or_default()
         {
-            let _ = reply_to.send(event);
+            reply_to.send_snapshot(event);
         }
+    }
+
+    /// Ties the backfill to the lifecycle the subscription was made in
+    ///
+    /// A stopped mint has closed its connections, and its caller may have
+    /// closed the database. The backfill is counted from here on, before its
+    /// task first runs, so a stop waits for it and a later start cannot
+    /// overtake it. It ends when the mint closes its connections, and a
+    /// subscription made on a stopped mint gets none.
+    fn backfill(
+        self: &Arc<Self>,
+        topics: Vec<Self::Topic>,
+        reply_to: Subscriber<Self>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let permit = match self.connections.admit() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::debug!("Mint is stopped, skipping subscription backfill");
+                return Box::pin(async {});
+            }
+        };
+        let spec = Arc::clone(self);
+        Box::pin(async move {
+            let closing = permit.closing();
+            tokio::select! {
+                biased;
+                _ = closing.cancelled() => {}
+                _ = spec.fetch_events(topics, reply_to) => {}
+            }
+        })
     }
 }
 
@@ -270,23 +308,56 @@ impl PubSubManager {
             Arc<dyn Signatory + Send + Sync>,
         ),
     ) -> Arc<Self> {
+        Self::with_connections(context, super::tasks::Operations::new())
+    }
+
+    /// Create a new instance whose initial subscription backfills are tracked
+    /// by `connections`.
+    pub(super) fn with_connections(
+        context: (
+            DynMintDatabase,
+            Arc<HashMap<PaymentProcessorKey, DynMintPayment>>,
+            Arc<dyn Signatory + Send + Sync>,
+        ),
+        connections: super::tasks::Operations,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|manager| {
             Self(Pubsub::new(Arc::new(MintPubSubSpec {
                 db: context.0,
                 payment_processors: context.1,
                 signatory: context.2,
                 pubsub_manager: manager.clone(),
+                connections,
             })))
         })
     }
 
     /// Helper function to emit a ProofState status
-    pub fn proof_state<E: Into<ProofState>>(&self, event: E) {
-        self.publish(event.into());
+    pub fn proof_state<E>(&self, event: E)
+    where
+        E: Into<ProofState>,
+    {
+        self.publish(Into::<ProofState>::into(event));
+    }
+
+    /// Helper function to emit a batch of ProofState statuses
+    ///
+    /// Delivers the whole batch inline and in order under a single index lock.
+    /// Does nothing when there are no active subscribers.
+    pub fn proof_states<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<ProofState>,
+    {
+        self.publish_many(events.into_iter().map(Into::<ProofState>::into));
     }
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_issue(&self, mint_quote: &MintQuote, total_issued: Amount<CurrencyUnit>) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match mint_quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 self.mint_quote_bolt11_status(mint_quote.clone(), MintQuoteState::Issued);
@@ -317,6 +388,10 @@ impl PubSubManager {
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_payment(&self, mint_quote: &MintQuote, total_paid: Amount<CurrencyUnit>) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match mint_quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 self.mint_quote_bolt11_status(mint_quote.clone(), MintQuoteState::Paid);
@@ -351,6 +426,10 @@ impl PubSubManager {
         quote: E,
         new_state: MintQuoteState,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         let mut event = quote.into();
         event.state = new_state;
 
@@ -364,6 +443,10 @@ impl PubSubManager {
         amount_paid: Amount,
         amount_issued: Amount,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         if let Ok(mut event) = quote.try_into() {
             event.amount_paid = amount_paid;
             event.amount_issued = amount_issued;
@@ -382,6 +465,10 @@ impl PubSubManager {
         change: Option<Vec<BlindSignature>>,
         new_state: MeltQuoteState,
     ) {
+        if self.active_subscribers() == 0 {
+            return;
+        }
+
         match quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
                 let mut event: MeltQuoteBolt11Response<QuoteId> = quote.clone().into();
@@ -711,6 +798,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_events_from_db_reports_unseen_proof_as_unspent() {
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let spec =
+            MintPubSubSpec::new_instance((db, Arc::new(HashMap::new()), Arc::new(signatory)));
+        let first = cdk_common::nuts::SecretKey::generate().public_key();
+        let second = cdk_common::nuts::SecretKey::generate().public_key();
+        let events = spec
+            .get_events_from_db(&[
+                NotificationId::ProofState(first),
+                NotificationId::ProofState(second),
+            ])
+            .await
+            .expect("backfill");
+        let states = events
+            .into_iter()
+            .map(|event| match event.into_inner() {
+                NotificationPayload::ProofState(state) => (state.y, state.state),
+                payload => panic!("unexpected payload: {payload:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            vec![(first, State::Unspent), (second, State::Unspent)]
+        );
+    }
+
+    #[tokio::test]
     async fn get_events_from_db_backfills_custom_mint_quotes() {
         let db: DynMintDatabase =
             Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
@@ -1028,5 +1145,435 @@ mod tests {
         drop(manager);
         assert!(manager_weak.upgrade().is_none());
         assert!(db_weak.upgrade().is_none());
+    }
+
+    /// The check a backfill has claimed is the only one made for the quote
+    /// until the claim expires, so it has to finish for whoever else is
+    /// watching the quote, including the same wallet reconnecting.
+    #[tokio::test]
+    async fn dropped_subscription_backfill_still_notifies_a_resubscriber() {
+        timeout(Duration::from_secs(5), async {
+            let connections = crate::mint::tasks::Operations::new();
+            let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+            let first = manager.subscribe(params.clone()).expect("subscribe");
+            backend.entered.notified().await;
+            assert_eq!(connections.active(), 1);
+            drop(first);
+
+            let mut second = manager
+                .subscribe(Params {
+                    id: Arc::new(SubId::from("reconnected")),
+                    ..params
+                })
+                .expect("resubscribe");
+            match second.recv().await.expect("unpaid backfill").inner() {
+                NotificationPayload::MintQuoteBolt11Response(r) => {
+                    assert_eq!(r.state, MintQuoteState::Unpaid)
+                }
+                payload => panic!("unexpected payload: {payload:?}"),
+            }
+            assert_eq!(backend.checks.load(Ordering::Relaxed), 1);
+
+            backend.release.notify_one();
+            match second.recv().await.expect("paid notification").inner() {
+                NotificationPayload::MintQuoteBolt11Response(r) => {
+                    assert_eq!(r.state, MintQuoteState::Paid)
+                }
+                payload => panic!("unexpected payload: {payload:?}"),
+            }
+            connections.wait_idle().await;
+            assert_eq!(backend.checks.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .expect("the resubscriber must observe the payment");
+    }
+
+    /// Builds a manager over one unpaid quote whose backfill parks in the
+    /// payment backend.
+    async fn parked_backfill_manager(
+        connections: crate::mint::tasks::Operations,
+    ) -> (Arc<PubSubManager>, Arc<BlockingPaymentBackend>, Params) {
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let quote = bolt11_quote(QuoteId::new(), 21);
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(quote.clone())
+            .await
+            .expect("unpaid quote");
+        tx.commit().await.expect("commit");
+
+        let backend = Arc::new(BlockingPaymentBackend::default());
+        let processors = HashMap::from([(
+            PaymentProcessorKey::new(
+                CurrencyUnit::Sat,
+                cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11),
+            ),
+            backend.clone() as DynMintPayment,
+        )]);
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(processors), Arc::new(signatory)),
+            connections,
+        );
+        let params = Params {
+            kind: cdk_common::nut17::Kind::Bolt11MintQuote,
+            filters: vec![quote.id.to_string()],
+            id: Arc::new(SubId::from("backfill")),
+        };
+        (manager, backend, params)
+    }
+
+    #[tokio::test]
+    async fn closing_connections_ends_a_running_backfill() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        let _subscription = manager.subscribe(params).expect("subscribe");
+        backend.entered.notified().await;
+        assert_eq!(connections.active(), 1);
+
+        // The subscription is still held, as an SDK caller would hold it
+        // across a stop.
+        connections.close();
+        timeout(Duration::from_secs(1), connections.wait_idle())
+            .await
+            .expect("a backfill must end when the connections close");
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_start_once_connections_are_closed() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        // Subscribed while the mint runs, but the stop gets in before the
+        // backfill task has been polled.
+        let _before = manager.subscribe(params.clone()).expect("subscribe");
+        connections.close();
+        // Subscribed on the stopped mint.
+        let _after = manager
+            .subscribe(Params {
+                id: Arc::new(SubId::from("after-stop")),
+                ..params
+            })
+            .expect("subscribe");
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections.active(), 0);
+        assert_eq!(backend.checks.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_start_in_the_next_lifecycle() {
+        let connections = crate::mint::tasks::Operations::new();
+        let (manager, backend, params) = parked_backfill_manager(connections.clone()).await;
+
+        // The subscription is held across a stop and a start, and its
+        // backfill task has not run before the stop.
+        let _subscription = manager.subscribe(params).expect("subscribe");
+        assert_eq!(connections.active(), 1);
+        connections.close();
+        timeout(Duration::from_secs(1), connections.wait_idle())
+            .await
+            .expect("the stop waits for the backfill, which ends unstarted");
+        connections.open();
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections.active(), 0);
+        assert_eq!(backend.checks.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn proof_states_delivers_single_topic_batch_in_order() {
+        use cdk_common::nut17::Kind;
+        use cdk_common::nuts::State;
+        use cdk_common::SecretKey;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let manager = PubSubManager::new((db, Arc::new(HashMap::new()), Arc::new(signatory)));
+
+        let y1 = SecretKey::generate().public_key();
+        let y2 = SecretKey::generate().public_key();
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::ProofState,
+                filters: vec![y1.to_string(), y2.to_string()],
+                id: Arc::new(SubId::from("proof-batch")),
+            })
+            .expect("subscribe");
+
+        manager.proof_states([(y1, State::Pending), (y2, State::Pending)]);
+        manager.proof_states([(y1, State::Spent), (y2, State::Spent)]);
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::ProofState(ps) = event.into_inner() else {
+                panic!("expected ProofState notification");
+            };
+            received.push((ps.y, ps.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (y1, State::Pending),
+                (y2, State::Pending),
+                (y1, State::Spent),
+                (y2, State::Spent),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_proof_state_suppresses_unseen_backfill_snapshot() {
+        use cdk_common::nut17::Kind;
+        use cdk_common::SecretKey;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let spent = SecretKey::generate().public_key();
+        let untouched = SecretKey::generate().public_key();
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::ProofState,
+                filters: vec![spent.to_string(), untouched.to_string()],
+                id: Arc::new(SubId::from("proof-backfill")),
+            })
+            .expect("subscribe");
+
+        // Delivered inline before the spawned backfill task runs; backfill must
+        // skip `spent` instead of following SPENT with UNSPENT, while still
+        // reporting `untouched` as UNSPENT.
+        manager.proof_state((spent, State::Spent));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::ProofState(ps) = event.into_inner() else {
+                panic!("expected ProofState notification");
+            };
+            received.push((ps.y, ps.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![(spent, State::Spent), (untouched, State::Unspent)]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_mint_quote_update_suppresses_stale_backfill_snapshot() {
+        use cdk_common::nut17::Kind;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let updated = bolt11_quote(QuoteId::new(), 21);
+        let untouched = bolt11_quote(QuoteId::new(), 34);
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(updated.clone())
+            .await
+            .expect("add updated quote");
+        tx.add_mint_quote(untouched.clone())
+            .await
+            .expect("add untouched quote");
+        tx.commit().await.expect("commit");
+        for quote in [&updated, &untouched] {
+            assert!(db
+                .try_update_mint_quote_last_checked(&quote.id, cdk_common::util::unix_time(), 0)
+                .await
+                .expect("record payment check"));
+        }
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt11MintQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("mint-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        // Delivered inline before backfill finishes; backfill must suppress the
+        // stale UNPAID snapshot for `updated` while still sending `untouched`.
+        manager.mint_quote_payment(&updated, Amount::new(21, CurrencyUnit::Sat));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MintQuoteBolt11Response(resp) = event.into_inner() else {
+                panic!("expected MintQuoteBolt11Response notification");
+            };
+            received.push((resp.quote, resp.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id, MintQuoteState::Paid),
+                (untouched.id, MintQuoteState::Unpaid),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_bolt12_mint_quote_update_suppresses_stale_backfill_and_keeps_streaming() {
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::nut17::Kind;
+        use cdk_common::PaymentMethod;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let pubkey = cdk_common::SecretKey::generate().public_key();
+        let mut updated = bolt11_quote(QuoteId::new(), 21);
+        updated.payment_method = PaymentMethod::Known(KnownMethod::Bolt12);
+        updated.pubkey = Some(pubkey);
+        let mut untouched = bolt11_quote(QuoteId::new(), 34);
+        untouched.payment_method = PaymentMethod::Known(KnownMethod::Bolt12);
+        untouched.pubkey = Some(pubkey);
+
+        let mut tx = db.begin_transaction().await.expect("transaction");
+        tx.add_mint_quote(updated.clone())
+            .await
+            .expect("add updated quote");
+        tx.add_mint_quote(untouched.clone())
+            .await
+            .expect("add untouched quote");
+        tx.commit().await.expect("commit");
+        for quote in [&updated, &untouched] {
+            assert!(db
+                .try_update_mint_quote_last_checked(&quote.id, cdk_common::util::unix_time(), 0)
+                .await
+                .expect("record payment check"));
+        }
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt12MintQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("bolt12-mint-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        manager.mint_quote_payment(&updated, Amount::new(21, CurrencyUnit::Sat));
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        // Multi-payment quotes continue delivering later live payments normally.
+        manager.mint_quote_payment(&updated, Amount::new(55, CurrencyUnit::Sat));
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MintQuoteBolt12Response(resp) = event.into_inner() else {
+                panic!("expected MintQuoteBolt12Response notification");
+            };
+            received.push((resp.quote, resp.amount_paid));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id.clone(), Amount::from(21)),
+                (untouched.id, Amount::ZERO),
+                (updated.id, Amount::from(55)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_melt_quote_update_suppresses_stale_backfill_snapshot() {
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::nut17::Kind;
+        use cdk_common::PaymentMethod;
+
+        let db: DynMintDatabase =
+            Arc::new(cdk_sqlite::mint::memory::empty().await.expect("database"));
+        let updated = melt_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltQuoteState::Unpaid,
+        );
+        let untouched = melt_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            MeltQuoteState::Unpaid,
+        );
+        add_melt_quote(&db, updated.clone(), false).await;
+        add_melt_quote(&db, untouched.clone(), false).await;
+
+        let snaps = rotated_snapshots(1).await;
+        let signatory = MockSignatory::new(snaps[0].clone());
+        let connections = crate::mint::tasks::Operations::new();
+        let manager = PubSubManager::with_connections(
+            (db, Arc::new(HashMap::new()), Arc::new(signatory)),
+            connections.clone(),
+        );
+
+        let mut sub = manager
+            .subscribe(Params {
+                kind: Kind::Bolt11MeltQuote,
+                filters: vec![updated.id.to_string(), untouched.id.to_string()],
+                id: Arc::new(SubId::from("melt-quote-backfill")),
+            })
+            .expect("subscribe");
+
+        manager.melt_quote_status(
+            &updated,
+            Some("preimage".to_owned()),
+            None,
+            MeltQuoteState::Paid,
+        );
+        timeout(Duration::from_secs(5), connections.wait_idle())
+            .await
+            .expect("backfill finishes");
+
+        let mut received = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            let NotificationPayload::MeltQuoteBolt11Response(resp) = event.into_inner() else {
+                panic!("expected MeltQuoteBolt11Response notification");
+            };
+            received.push((resp.quote, resp.state));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (updated.id, MeltQuoteState::Paid),
+                (untouched.id, MeltQuoteState::Unpaid),
+            ]
+        );
     }
 }

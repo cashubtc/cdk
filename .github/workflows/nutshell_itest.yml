@@ -35,7 +35,6 @@ jobs:
         run: |
           set -o pipefail
           nix build -L \
-            .#deps \
             .#itest-deps-ci \
             .#nutshell-archive \
             --no-link --print-out-paths | tee "$RUNNER_TEMP/cdk-cache-paths.txt"

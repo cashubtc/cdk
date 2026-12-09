@@ -1,12 +1,14 @@
 //! Active subscription
-use std::fmt::Debug;
+use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::pubsub::{SubReceiver, TopicTree};
-use super::{Error, Spec};
+use super::{Error, Event, Spec};
 
 /// Subscription request
 pub trait SubscriptionRequest {
@@ -91,9 +93,10 @@ where
             topics.remove(&(index, self.id));
         }
 
-        // decrement the number of active subscribers
+        // Decrement while holding the write lock and with SeqCst so publishers
+        // checking active_subscribers() synchronize with index removal.
         self.active_subscribers
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -101,14 +104,30 @@ where
 ///
 /// You usually do not construct a `Subscriber` directly — it is provided to you in
 /// the [`Spec::fetch_events`] callback so you can backfill a new subscription.
-#[derive(Debug)]
 pub struct Subscriber<S>
 where
     S: Spec + 'static,
 {
     subscription: Arc<S::SubscriptionId>,
     inner: mpsc::Sender<(Arc<S::SubscriptionId>, S::Event)>,
-    latest: Arc<Mutex<Option<S::Event>>>,
+    delivery: Arc<Mutex<DeliveryState<S>>>,
+}
+
+struct DeliveryState<S: Spec> {
+    latest: Option<S::Event>,
+    snapshot_topics: Option<HashSet<S::Topic>>,
+}
+
+impl<S> fmt::Debug for Subscriber<S>
+where
+    S: Spec + 'static,
+    S::SubscriptionId: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscriber")
+            .field("subscription", &self.subscription)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> Clone for Subscriber<S>
@@ -119,7 +138,7 @@ where
         Self {
             subscription: self.subscription.clone(),
             inner: self.inner.clone(),
-            latest: self.latest.clone(),
+            delivery: self.delivery.clone(),
         }
     }
 }
@@ -136,25 +155,90 @@ where
         Self {
             inner: inner.clone(),
             subscription,
-            latest: Arc::new(Mutex::new(None)),
+            delivery: Arc::new(Mutex::new(DeliveryState {
+                latest: None,
+                snapshot_topics: None,
+            })),
         }
     }
 
     /// Send a message
     pub fn send(&self, event: S::Event) {
-        let mut latest = if let Ok(reader) = self.latest.lock() {
-            reader
-        } else {
-            let _ = self.inner.try_send((self.subscription.to_owned(), event));
-            return;
-        };
+        self.enqueue(&mut self.delivery.lock(), event);
+    }
 
-        if let Some(last_event) = latest.replace(event.clone()) {
-            if last_event == event {
+    /// Queue a backfill snapshot unless it has been superseded.
+    ///
+    /// While the subscription is backfilling, the snapshot is dropped when a live event has
+    /// already been queued for every subscribed topic it covers, so an older snapshot read
+    /// concurrently cannot follow a live update.
+    pub fn send_snapshot(&self, event: S::Event) {
+        let mut delivery = self.delivery.lock();
+        if let Some(pending) = &delivery.snapshot_topics {
+            if !event.with_topics(|topics| topics.iter().any(|topic| pending.contains(topic))) {
                 return;
             }
         }
+        self.enqueue(&mut delivery, event);
+    }
 
-        let _ = self.inner.try_send((self.subscription.to_owned(), event));
+    pub(super) fn start_backfill(&self, topics: &[S::Topic]) {
+        self.delivery.lock().snapshot_topics = Some(topics.iter().cloned().collect());
+    }
+
+    pub(super) fn finish_backfill(&self) {
+        self.delivery.lock().snapshot_topics = None;
+    }
+
+    pub(super) fn send_live(&self, topics: &[S::Topic], event: S::Event) {
+        let mut delivery = self.delivery.lock();
+        if self.enqueue(&mut delivery, event) {
+            if let Some(snapshot_topics) = &mut delivery.snapshot_topics {
+                for topic in topics {
+                    snapshot_topics.remove(topic);
+                }
+            }
+        }
+    }
+
+    fn enqueue(&self, delivery: &mut DeliveryState<S>, event: S::Event) -> bool {
+        if delivery.latest.as_ref() == Some(&event) {
+            return true;
+        }
+        let Ok(permit) = self.inner.try_reserve() else {
+            return false;
+        };
+        delivery.latest = Some(event.clone());
+        permit.send((self.subscription.clone(), event));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::mpsc;
+
+    use super::Subscriber;
+    use crate::pub_sub::test::{CustomPubSub, IndexTest, Message};
+
+    #[test]
+    fn deduplicated_live_event_still_marks_topics_superseded() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sub = Subscriber::<CustomPubSub>::new(Arc::new("sub".to_owned()), &tx);
+        let current = Message { foo: 2, bar: 4 };
+        let stale_bar = Message { foo: 9, bar: 4 };
+
+        sub.start_backfill(&[IndexTest::Foo(2), IndexTest::Bar(4)]);
+        sub.send_snapshot(current.clone());
+        // Live publish of the same event is deduplicated against `latest`,
+        // and must still supersede pending snapshots on all of its topics.
+        sub.send_live(&[IndexTest::Foo(2), IndexTest::Bar(4)], current.clone());
+        sub.send_snapshot(stale_bar);
+        sub.finish_backfill();
+
+        assert_eq!(rx.try_recv().ok().map(|(_, msg)| msg), Some(current));
+        assert!(rx.try_recv().is_err());
     }
 }

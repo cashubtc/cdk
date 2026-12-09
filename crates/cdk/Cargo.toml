@@ -200,5 +200,10 @@ tokio = { workspace = true, features = ["full"] }
 name = "dhke_benchmarks"
 harness = false
 
+[[bench]]
+name = "tps_profiler"
+harness = false
+required-features = ["mint", "wallet"]
+
 [lints]
 workspace = true
