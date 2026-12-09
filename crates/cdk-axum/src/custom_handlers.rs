@@ -271,11 +271,13 @@ pub async fn post_batch_check_mint_quote(
     Path(method): Path<String>,
     Json(payload): Json<BatchCheckMintQuoteRequest<QuoteId>>,
 ) -> Result<Response, Response> {
+    let method = method.to_lowercase();
+
     state
         .mint
         .verify_auth(
             auth.into(),
-            &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method.clone())),
+            &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuoteCheck(method.clone())),
         )
         .await
         .map_err(into_response)?;
@@ -704,8 +706,13 @@ mod tests {
 
     async fn create_test_state() -> MintState {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
-        let mut builder = MintBuilder::new(db.clone())
-            .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]));
+        let mut builder = MintBuilder::new(db.clone()).with_batch_minting(
+            Some(10),
+            Some(vec![
+                KnownMethod::Bolt11.to_string(),
+                KnownMethod::Bolt12.to_string(),
+            ]),
+        );
         let fake = FakeWallet::new(
             FeeReserve {
                 min_fee_reserve: 1.into(),
@@ -1198,5 +1205,90 @@ mod tests {
             paypal_quote_created,
             "mixed-case body method should create a quote under the normalized payment method"
         );
+    }
+
+    #[tokio::test]
+    async fn post_batch_check_mint_quote_uses_mint_quote_check_auth_policy() {
+        use cdk::cdk_database::MintAuthDatabase;
+        use cdk::nuts::AuthRequired;
+
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let auth_db = Arc::new(
+            cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
+                .await
+                .unwrap(),
+        );
+
+        // Protect batch quote check (MintQuoteCheck) with blind auth while
+        // leaving quote creation (POST MintQuote) unprotected.
+        let batch_check_endpoint = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::MintQuoteCheck("bolt11".to_string()),
+        );
+        let mut protected = HashMap::new();
+        protected.insert(batch_check_endpoint.clone(), AuthRequired::Blind);
+        let mut tx = auth_db.begin_transaction().await.unwrap();
+        tx.add_protected_endpoints(protected).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut builder = MintBuilder::new(db.clone())
+            .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]))
+            .with_auth(
+                auth_db,
+                "https://example.com/.well-known/openid-configuration".to_string(),
+                "client".to_string(),
+                vec![],
+            )
+            .with_blind_auth(10, vec![batch_check_endpoint]);
+        let fake = FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 1.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::default(),
+            HashSet::default(),
+            0,
+            CurrencyUnit::Sat,
+        );
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(1, 10_000),
+                Arc::new(fake),
+            )
+            .await
+            .unwrap();
+
+        let mnemonic = Mnemonic::generate(12).unwrap();
+        let mint = builder
+            .build_with_seed(db, &mnemonic.to_seed_normalized(""))
+            .await
+            .unwrap();
+        mint.set_quote_ttl(QuoteTTL::new(10_000, 10_000))
+            .await
+            .unwrap();
+        mint.start().await.unwrap();
+
+        let state = MintState {
+            mint,
+            cache: Arc::new(HttpCache::default()),
+        };
+
+        let result = post_batch_check_mint_quote(
+            AuthHeader::None,
+            State(state),
+            Path("bolt11".to_string()),
+            Json(BatchCheckMintQuoteRequest {
+                quotes: vec![QuoteId::new()],
+            }),
+        )
+        .await;
+
+        assert_error_response(
+            result.expect_err("unauthenticated batch check must be rejected"),
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
     }
 }

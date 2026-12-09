@@ -395,7 +395,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(json).unwrap();
 
         assert_eq!(settings.bat_max_mint, 5);
-        assert_eq!(settings.protected_endpoints.len(), 6); // 4 mint paths + wildcard + 1 swap path
+        assert_eq!(settings.protected_endpoints.len(), 8); // 6 mint paths + wildcard + 1 swap path
 
         let expected_protected: HashSet<ProtectedEndpoint> = HashSet::from_iter(vec![
             ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
@@ -409,7 +409,15 @@ mod tests {
             ),
             ProtectedEndpoint::new(
                 Method::Get,
+                RoutePath::MintQuoteCheck(PaymentMethod::Known(KnownMethod::Bolt11).to_string()),
+            ),
+            ProtectedEndpoint::new(
+                Method::Get,
                 RoutePath::MintQuote(PaymentMethod::Known(KnownMethod::Bolt12).to_string()),
+            ),
+            ProtectedEndpoint::new(
+                Method::Get,
+                RoutePath::MintQuoteCheck(PaymentMethod::Known(KnownMethod::Bolt12).to_string()),
             ),
             ProtectedEndpoint::new(
                 Method::Get,

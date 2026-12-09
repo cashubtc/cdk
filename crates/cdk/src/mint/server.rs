@@ -171,7 +171,7 @@ impl MintServer for Arc<Mint> {
         method: &PaymentMethod,
         request: BatchCheckMintQuoteRequest<QuoteId>,
     ) -> Result<Vec<MintQuoteResponse<QuoteId>>, Error> {
-        self.validate_batch_quote_ids(&request.quotes).await?;
+        self.validate_batch_request(method, &request.quotes).await?;
 
         self.check_mint_quotes(&request.quotes, Some(method)).await
     }
@@ -181,7 +181,7 @@ impl MintServer for Arc<Mint> {
         method: &PaymentMethod,
         request: BatchMintRequest<QuoteId>,
     ) -> Result<MintResponse, Error> {
-        self.validate_batch_quote_ids(&request.quotes).await?;
+        self.validate_batch_request(method, &request.quotes).await?;
         self.ensure_mint_quote_methods(method.clone(), &request.quotes)
             .await?;
 

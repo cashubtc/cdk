@@ -784,7 +784,10 @@ where
             .join_paths(&["v1", "mint", "quote", method_name, "check"])?;
 
         let auth_token = self
-            .get_auth_token(Method::Post, RoutePath::MintQuote(method_name.to_string()))
+            .get_auth_token(
+                Method::Post,
+                RoutePath::MintQuoteCheck(method_name.to_string()),
+            )
             .await?;
 
         match method {

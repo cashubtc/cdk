@@ -13,7 +13,7 @@ pub enum Error {
     #[error("Invalid pattern: {0}")]
     InvalidPattern(String),
     /// Unknown route path
-    #[error("Unknown route path: {0}. Valid paths are: /v1/mint/quote/{{method}}, /v1/mint/{{method}}, /v1/melt/quote/{{method}}, /v1/melt/{{method}}, /v1/swap, /v1/checkstate, /v1/restore, /v1/auth/blind/mint, /v1/ws")]
+    #[error("Unknown route path: {0}. Valid paths are: /v1/mint/quote/{{method}}, /v1/mint/quote/{{method}}/check, /v1/mint/{{method}}, /v1/melt/quote/{{method}}, /v1/melt/{{method}}, /v1/swap, /v1/checkstate, /v1/restore, /v1/auth/blind/mint, /v1/ws")]
     UnknownRoute(String),
 }
 
@@ -148,6 +148,8 @@ pub enum RoutePath {
     Wildcard(String),
     /// Mint Quote for a specific payment method
     MintQuote(String),
+    /// Batch check mint quotes for a specific payment method (NUT-29)
+    MintQuoteCheck(String),
     /// Mint for a specific payment method
     Mint(String),
     /// Melt Quote for a specific payment method
@@ -192,8 +194,13 @@ impl std::str::FromStr for RoutePath {
             "/v1/ws" => Ok(RoutePath::Ws),
             _ => {
                 // Try to parse as a payment method route
-                if let Some(method) = s.strip_prefix("/v1/mint/quote/") {
-                    Ok(RoutePath::MintQuote(normalize_payment_method(method)))
+                if let Some(rest) = s.strip_prefix("/v1/mint/quote/") {
+                    if let Some(method) = rest.strip_suffix("/check") {
+                        if !method.is_empty() && !method.contains('/') {
+                            return Ok(RoutePath::MintQuoteCheck(normalize_payment_method(method)));
+                        }
+                    }
+                    Ok(RoutePath::MintQuote(normalize_payment_method(rest)))
                 } else if let Some(method) = s.strip_prefix("/v1/mint/") {
                     Ok(RoutePath::Mint(normalize_payment_method(method)))
                 } else if let Some(method) = s.strip_prefix("/v1/melt/quote/") {
@@ -254,6 +261,14 @@ impl RoutePath {
                 }
                 _ => None,
             },
+            Self::MintQuoteCheck(method) => match endpoint {
+                Self::MintQuoteCheck(endpoint_method)
+                    if payment_methods_match(method, endpoint_method) =>
+                {
+                    Some(usize::MAX)
+                }
+                _ => None,
+            },
             Self::Mint(method) => match endpoint {
                 Self::Mint(endpoint_method) if payment_methods_match(method, endpoint_method) => {
                     Some(usize::MAX)
@@ -299,6 +314,7 @@ impl RoutePath {
 
         for method in methods {
             paths.push(RoutePath::MintQuote(method.to_string()));
+            paths.push(RoutePath::MintQuoteCheck(method.to_string()));
             paths.push(RoutePath::Mint(method.to_string()));
             paths.push(RoutePath::MeltQuote(method.to_string()));
             paths.push(RoutePath::Melt(method.to_string()));
@@ -357,6 +373,7 @@ impl std::fmt::Display for RoutePath {
         match self {
             RoutePath::Wildcard(prefix) => write!(f, "{}*", prefix),
             RoutePath::MintQuote(method) => write!(f, "/v1/mint/quote/{}", method),
+            RoutePath::MintQuoteCheck(method) => write!(f, "/v1/mint/quote/{}/check", method),
             RoutePath::Mint(method) => write!(f, "/v1/mint/{}", method),
             RoutePath::MeltQuote(method) => write!(f, "/v1/melt/quote/{}", method),
             RoutePath::Melt(method) => write!(f, "/v1/melt/{}", method),
@@ -399,8 +416,8 @@ mod tests {
         // "/v1/mint*" matches "/v1/mint" and "/v1/mint/..."
         let paths = matching_route_paths("/v1/mint*").unwrap();
 
-        // Should match all mint paths + mint quote paths plus the wildcard policy.
-        assert_eq!(paths.len(), 5);
+        // Should match all mint paths + mint quote paths + batch quote check paths plus the wildcard policy.
+        assert_eq!(paths.len(), 7);
         assert!(paths.contains(&RoutePath::Wildcard("/v1/mint".to_string())));
 
         // Should NOT match /v1/melt...
@@ -466,15 +483,21 @@ mod tests {
         let paths = matching_route_paths("/v1/mint/*").unwrap();
 
         // Should match mint paths plus the wildcard policy.
-        assert_eq!(paths.len(), 5);
+        assert_eq!(paths.len(), 7);
         assert!(paths.contains(&RoutePath::Wildcard("/v1/mint/".to_string())));
         assert!(paths.contains(&RoutePath::MintQuote(
+            PaymentMethod::Known(KnownMethod::Bolt11).to_string()
+        )));
+        assert!(paths.contains(&RoutePath::MintQuoteCheck(
             PaymentMethod::Known(KnownMethod::Bolt11).to_string()
         )));
         assert!(paths.contains(&RoutePath::Mint(
             PaymentMethod::Known(KnownMethod::Bolt11).to_string()
         )));
         assert!(paths.contains(&RoutePath::MintQuote(
+            PaymentMethod::Known(KnownMethod::Bolt12).to_string()
+        )));
+        assert!(paths.contains(&RoutePath::MintQuoteCheck(
             PaymentMethod::Known(KnownMethod::Bolt12).to_string()
         )));
         assert!(paths.contains(&RoutePath::Mint(
@@ -502,13 +525,19 @@ mod tests {
         // Regex that matches only quote paths
         let paths = matching_route_paths("/v1/mint/quote/*").unwrap();
 
-        // Should match quote paths plus the wildcard policy.
-        assert_eq!(paths.len(), 3);
+        // Should match quote paths and batch quote check paths plus the wildcard policy.
+        assert_eq!(paths.len(), 5);
         assert!(paths.contains(&RoutePath::Wildcard("/v1/mint/quote/".to_string())));
         assert!(paths.contains(&RoutePath::MintQuote(
             PaymentMethod::Known(KnownMethod::Bolt11).to_string()
         )));
+        assert!(paths.contains(&RoutePath::MintQuoteCheck(
+            PaymentMethod::Known(KnownMethod::Bolt11).to_string()
+        )));
         assert!(paths.contains(&RoutePath::MintQuote(
+            PaymentMethod::Known(KnownMethod::Bolt12).to_string()
+        )));
+        assert!(paths.contains(&RoutePath::MintQuoteCheck(
             PaymentMethod::Known(KnownMethod::Bolt12).to_string()
         )));
 
@@ -793,7 +822,7 @@ mod tests {
             "https://example.com/.well-known/openid-configuration"
         );
         assert_eq!(settings.client_id, "client123");
-        assert_eq!(settings.protected_endpoints.len(), 6); // 4 mint paths + wildcard + 1 swap path
+        assert_eq!(settings.protected_endpoints.len(), 8); // 6 mint paths + wildcard + 1 swap path
 
         let expected_protected: HashSet<ProtectedEndpoint> = HashSet::from_iter(vec![
             ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
@@ -807,7 +836,15 @@ mod tests {
             ),
             ProtectedEndpoint::new(
                 Method::Get,
+                RoutePath::MintQuoteCheck(PaymentMethod::Known(KnownMethod::Bolt11).to_string()),
+            ),
+            ProtectedEndpoint::new(
+                Method::Get,
                 RoutePath::MintQuote(PaymentMethod::Known(KnownMethod::Bolt12).to_string()),
+            ),
+            ProtectedEndpoint::new(
+                Method::Get,
+                RoutePath::MintQuoteCheck(PaymentMethod::Known(KnownMethod::Bolt12).to_string()),
             ),
             ProtectedEndpoint::new(
                 Method::Get,
@@ -1212,8 +1249,8 @@ mod tests {
             vec![RoutePath::Wildcard("/v1/MINT/".to_string())]
         );
 
-        // Lowercase should match 4 mint paths plus the wildcard policy.
-        assert_eq!(paths_lower.len(), 5);
+        // Lowercase should match 6 mint paths plus the wildcard policy.
+        assert_eq!(paths_lower.len(), 7);
     }
 
     #[test]
@@ -1281,10 +1318,42 @@ mod tests {
         )));
 
         // But there is no RoutePath::MintQuote without a payment method
-        // So the list should only contain bolt11/bolt12 and the wildcard policy,
-        // not a bare "/v1/mint/quote".
-        assert_eq!(paths.len(), 3);
+        // So the list should only contain bolt11/bolt12 quote + check paths and
+        // the wildcard policy, not a bare "/v1/mint/quote".
+        assert_eq!(paths.len(), 5);
         assert!(paths.contains(&RoutePath::Wildcard("/v1/mint/quote/".to_string())));
+    }
+
+    #[test]
+    fn test_mint_quote_check_route_path_parsing_and_matching() {
+        let parsed = RoutePath::from_str("/v1/mint/quote/bolt11/check").unwrap();
+        assert_eq!(parsed, RoutePath::MintQuoteCheck("bolt11".to_string()));
+        assert_eq!(parsed.to_string(), "/v1/mint/quote/bolt11/check");
+
+        let parsed_upper = RoutePath::from_str("/v1/mint/quote/PAYPAL/check").unwrap();
+        assert_eq!(
+            parsed_upper,
+            RoutePath::MintQuoteCheck("paypal".to_string())
+        );
+
+        let create =
+            ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote("bolt11".to_string()));
+        let batch_check = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::MintQuoteCheck("bolt11".to_string()),
+        );
+        assert_eq!(create.match_specificity(&batch_check), None);
+        assert_eq!(batch_check.match_specificity(&create), None);
+        assert_eq!(
+            batch_check.match_specificity(&batch_check),
+            Some(usize::MAX)
+        );
+
+        let wildcard = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::Wildcard("/v1/mint/quote/".to_string()),
+        );
+        assert!(wildcard.match_specificity(&batch_check).is_some());
     }
 
     #[test]
