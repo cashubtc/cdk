@@ -32,6 +32,7 @@
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
@@ -49,7 +50,7 @@ use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{Conditions, Id, Keys, Proofs, PublicKey, SecretKey, SigFlag, State};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -143,23 +144,25 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .collect();
 
         // Process each proof: verify DLEQ, handle P2PK/HTLC
+        let mut cached_keyset_keys: Option<(Id, Arc<Keys>)> = None;
         for proof in &mut proofs {
             // Verify that proof DLEQ is valid
             if proof.dleq.is_some() {
-                let keys = self
-                    .wallet
-                    .keyset_with_policy(proof.keyset_id, keyset_policy)
-                    .await?
-                    .keys;
+                let keys = match &cached_keyset_keys {
+                    Some((cached_id, keys)) if *cached_id == proof.keyset_id => keys,
+                    _ => {
+                        let keys = self
+                            .wallet
+                            .keyset_keys_with_policy(proof.keyset_id, keyset_policy)
+                            .await?;
+                        &cached_keyset_keys.insert((proof.keyset_id, keys)).1
+                    }
+                };
                 let key = keys.amount_key(proof.amount).ok_or(Error::AmountKey)?;
                 proof.verify_dleq(key)?;
             }
 
-            if let Ok(secret) =
-                <crate::secret::Secret as TryInto<crate::nuts::nut10::Secret>>::try_into(
-                    proof.secret.clone(),
-                )
-            {
+            if let Ok(secret) = crate::nuts::nut10::Secret::try_from(&proof.secret) {
                 let conditions: Result<Conditions, _> = secret
                     .secret_data()
                     .tags()
@@ -286,12 +289,10 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         let keys = self
             .wallet
-            .keyset(self.state_data.active_keyset_id)
-            .await?
-            .keys;
+            .keyset_keys_with_policy(self.state_data.active_keyset_id, Default::default())
+            .await?;
 
         let proofs = self.state_data.proofs.clone();
-        let proofs_ys = proofs.ys()?;
 
         let fee_breakdown = self.wallet.get_proofs_fee(&proofs).await?;
 
@@ -311,10 +312,11 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 )
             })
             .collect::<Result<Vec<ProofInfo>, _>>()?;
+        let proofs_ys: Vec<PublicKey> = proofs_info.iter().map(|p| p.y).collect();
 
         self.wallet
             .localstore
-            .update_proofs(proofs_info.clone(), vec![])
+            .update_proofs(proofs_info, vec![])
             .await?;
 
         let mut saga = WalletSaga::new(
@@ -338,7 +340,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             &mut self.compensations,
             Box::new(RemovePendingProofs {
                 localstore: self.wallet.localstore.clone(),
-                proof_ys: proofs_info.iter().map(|p| p.y).collect(),
+                proof_ys: proofs_ys.clone(),
                 saga_id: operation_id,
             }),
         )
@@ -492,10 +494,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         self.wallet
             .localstore
-            .update_proofs(
-                recv_proof_infos,
-                proofs_info.into_iter().map(|p| p.y).collect(),
-            )
+            .update_proofs(recv_proof_infos, proofs_ys.clone())
             .await?;
 
         self.wallet

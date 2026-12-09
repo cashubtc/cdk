@@ -1,28 +1,25 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
 use cdk_common::wallet::KeysetLoadPolicy;
 use tracing::instrument;
 
-use crate::nuts::{Id, KeySet, KeySetInfo, Proofs, Token};
+use crate::nuts::{Id, KeySet, KeySetInfo, Keys, Proofs, Token};
+use crate::wallet::mint_metadata_cache::MintMetadata;
 use crate::{Error, Wallet};
 
 impl Wallet {
-    /// Get all keysets for this wallet's unit.
-    ///
-    /// Tries a fresh fetch from the mint. On failure, falls back to any
-    /// cached/persisted data. Only hard-fails when the cache is empty
-    /// (first-ever fetch).
-    #[instrument(skip(self))]
-    pub async fn keysets(&self, policy: KeysetLoadPolicy) -> Result<Vec<KeySet>, Error> {
-        let metadata = match policy {
-            KeysetLoadPolicy::CacheOnly => {
-                self.metadata_cache.load_cached(&self.localstore).await?
-            }
+    async fn load_metadata_with_policy(
+        &self,
+        policy: KeysetLoadPolicy,
+    ) -> Result<Arc<MintMetadata>, Error> {
+        match policy {
+            KeysetLoadPolicy::CacheOnly => self.metadata_cache.load_cached(&self.localstore).await,
             KeysetLoadPolicy::CacheThenNetwork => {
                 self.metadata_cache
                     .load(&self.localstore, &self.client)
-                    .await?
+                    .await
             }
             KeysetLoadPolicy::Refresh => {
                 match self
@@ -30,20 +27,49 @@ impl Wallet {
                     .load_from_mint(&self.localstore, &self.client)
                     .await
                 {
-                    Ok(m) => m,
+                    Ok(m) => Ok(m),
                     Err(e) => match self.metadata_cache.get_cached() {
                         Some(m) => {
                             tracing::warn!(
                                 "Failed to refresh keysets from mint: {}. Using cached data.",
                                 e
                             );
-                            m
+                            Ok(m)
                         }
-                        None => return Err(e),
+                        None => Err(e),
                     },
                 }
             }
-        };
+        }
+    }
+
+    /// Borrow shared `Arc<Keys>` for a single keyset without cloning the `Keys` map.
+    pub(crate) async fn keyset_keys_with_policy(
+        &self,
+        keyset_id: Id,
+        policy: KeysetLoadPolicy,
+    ) -> Result<Arc<Keys>, Error> {
+        let metadata = self.load_metadata_with_policy(policy).await?;
+        let ks = metadata
+            .keysets
+            .get(&keyset_id)
+            .filter(|ks| ks.unit == self.unit)
+            .ok_or(Error::UnknownKeySet)?;
+        metadata
+            .keys
+            .get(&ks.id)
+            .cloned()
+            .ok_or(Error::UnknownKeySet)
+    }
+
+    /// Get all keysets for this wallet's unit.
+    ///
+    /// Tries a fresh fetch from the mint. On failure, falls back to any
+    /// cached/persisted data. Only hard-fails when the cache is empty
+    /// (first-ever fetch).
+    #[instrument(skip(self))]
+    pub async fn keysets(&self, policy: KeysetLoadPolicy) -> Result<Vec<KeySet>, Error> {
+        let metadata = self.load_metadata_with_policy(policy).await?;
 
         let keysets: Vec<_> = metadata
             .keysets
@@ -163,11 +189,21 @@ impl Wallet {
         keyset_id: Id,
         policy: KeysetLoadPolicy,
     ) -> Result<KeySet, Error> {
-        self.keysets(policy)
-            .await?
-            .into_iter()
-            .find(|k| k.id == keyset_id)
-            .ok_or(Error::UnknownKeySet)
+        let metadata = self.load_metadata_with_policy(policy).await?;
+        let ks = metadata
+            .keysets
+            .get(&keyset_id)
+            .filter(|ks| ks.unit == self.unit)
+            .ok_or(Error::UnknownKeySet)?;
+        let keys = metadata.keys.get(&ks.id).ok_or(Error::UnknownKeySet)?;
+        Ok(KeySet {
+            id: ks.id,
+            unit: ks.unit.clone(),
+            active: Some(ks.active),
+            keys: (**keys).clone(),
+            input_fee_ppk: ks.input_fee_ppk,
+            final_expiry: ks.final_expiry,
+        })
     }
 
     /// Decode proofs from a token using all keysets for this mint.
@@ -209,20 +245,28 @@ impl Wallet {
         &self,
         policy: KeysetLoadPolicy,
     ) -> Result<KeysetFeeAndAmounts, Error> {
-        let all = self.keysets(policy).await?;
+        let metadata = self.load_metadata_with_policy(policy).await?;
         let mut fees = HashMap::new();
-        for ks in &all {
+        for ks in metadata.keysets.values() {
+            if ks.unit != self.unit {
+                continue;
+            }
+            let Some(keys) = metadata.keys.get(&ks.id) else {
+                continue;
+            };
             fees.insert(
                 ks.id,
                 (
                     ks.input_fee_ppk,
-                    ks.keys
-                        .iter()
+                    keys.iter()
                         .map(|(amount, _)| amount.to_u64())
                         .collect::<Vec<_>>(),
                 )
                     .into(),
             );
+        }
+        if fees.is_empty() {
+            return Err(Error::UnknownKeySet);
         }
         Ok(fees)
     }
@@ -251,11 +295,20 @@ impl Wallet {
         keyset_id: Id,
         policy: KeysetLoadPolicy,
     ) -> Result<FeeAndAmounts, Error> {
-        self.get_keyset_fees_and_amounts_with_policy(policy)
-            .await?
+        let metadata = self.load_metadata_with_policy(policy).await?;
+        let ks = metadata
+            .keysets
             .get(&keyset_id)
-            .cloned()
-            .ok_or(Error::UnknownKeySet)
+            .filter(|ks| ks.unit == self.unit)
+            .ok_or(Error::UnknownKeySet)?;
+        let keys = metadata.keys.get(&ks.id).ok_or(Error::UnknownKeySet)?;
+        Ok((
+            ks.input_fee_ppk,
+            keys.iter()
+                .map(|(amount, _)| amount.to_u64())
+                .collect::<Vec<_>>(),
+        )
+            .into())
     }
 }
 
