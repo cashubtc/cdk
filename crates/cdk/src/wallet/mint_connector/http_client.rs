@@ -27,9 +27,10 @@ use crate::mint_url::MintUrl;
 use crate::nuts::nut00::{KnownMethod, PaymentMethod};
 use crate::nuts::nut22::MintAuthRequest;
 use crate::nuts::{
-    AuthToken, BatchCheckMintQuoteRequest, BatchMintRequest, CheckStateRequest, CheckStateResponse,
-    Id, KeySet, KeysResponse, KeysetResponse, MeltOnchainRequest, MeltRequest, MintInfo,
-    MintRequest, MintResponse, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+    AuthRequired, AuthToken, BatchCheckMintQuoteRequest, BatchMintRequest, CheckStateRequest,
+    CheckStateResponse, Id, KeySet, KeysResponse, KeysetResponse, MeltOnchainRequest, MeltRequest,
+    MintInfo, MintRequest, MintResponse, RestoreRequest, RestoreResponse, SwapRequest,
+    SwapResponse,
 };
 use crate::wallet::auth::{AuthMintConnector, AuthWallet};
 use crate::OidcClient;
@@ -283,6 +284,45 @@ where
             cache_support: Default::default(),
             tls_verification_disabled: false,
         }
+    }
+
+    async fn post_batch_check<R>(
+        &self,
+        url: Url,
+        method_name: &str,
+        request: &BatchCheckMintQuoteRequest<String>,
+    ) -> Result<R, Error>
+    where
+        R: DeserializeOwned,
+    {
+        let Some(wallet) = self.auth_wallet.read().await.clone() else {
+            return self.transport_http_post(url, None, request).await;
+        };
+
+        let batch_endpoint = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::MintQuoteCheck(method_name.to_string()),
+        );
+        if let Some(auth_token) = wallet.get_auth_for_request(&batch_endpoint).await? {
+            return self
+                .transport_http_post(url, Some(auth_token), request)
+                .await;
+        }
+
+        // Legacy mints advertise only the quote creation policy. Wait for a
+        // matching challenge so public checks never consume a blind token.
+        let (error, required) = match self.transport_http_post(url.clone(), None, request).await {
+            Err(Error::ClearAuthRequired) => (Error::ClearAuthRequired, AuthRequired::Clear),
+            Err(Error::BlindAuthRequired) => (Error::BlindAuthRequired, AuthRequired::Blind),
+            result => return result,
+        };
+        let legacy_endpoint =
+            ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method_name.to_string()));
+        let token = wallet
+            .get_auth_for_request_matching(&legacy_endpoint, Some(required))
+            .await?
+            .ok_or(error)?;
+        self.transport_http_post(url, Some(token), request).await
     }
 
     /// Get auth token for a protected endpoint
@@ -783,14 +823,10 @@ where
             .mint_url
             .join_paths(&["v1", "mint", "quote", method_name, "check"])?;
 
-        let auth_token = self
-            .get_auth_token(Method::Post, RoutePath::MintQuote(method_name.to_string()))
-            .await?;
-
         match method {
             PaymentMethod::Known(KnownMethod::Bolt11) => {
                 let responses: Vec<MintQuoteBolt11Response<String>> =
-                    self.transport_http_post(url, auth_token, &request).await?;
+                    self.post_batch_check(url, method_name, &request).await?;
                 Ok(responses
                     .into_iter()
                     .map(MintQuoteResponse::Bolt11)
@@ -798,7 +834,7 @@ where
             }
             PaymentMethod::Known(KnownMethod::Bolt12) => {
                 let responses: Vec<MintQuoteBolt12Response<String>> =
-                    self.transport_http_post(url, auth_token, &request).await?;
+                    self.post_batch_check(url, method_name, &request).await?;
                 Ok(responses
                     .into_iter()
                     .map(MintQuoteResponse::Bolt12)
@@ -806,7 +842,7 @@ where
             }
             PaymentMethod::Known(KnownMethod::Onchain) => {
                 let responses: Vec<MintQuoteOnchainResponse<String>> =
-                    self.transport_http_post(url, auth_token, &request).await?;
+                    self.post_batch_check(url, method_name, &request).await?;
                 Ok(responses
                     .into_iter()
                     .map(MintQuoteResponse::Onchain)
@@ -814,7 +850,7 @@ where
             }
             PaymentMethod::Custom(method_name) => {
                 let value: serde_json::Value =
-                    self.transport_http_post(url, auth_token, &request).await?;
+                    self.post_batch_check(url, method_name, &request).await?;
                 let responses: Vec<MintQuoteCustomResponse<String>> =
                     deserialize_with_route_method(value, method)?;
                 Ok(responses
@@ -1449,6 +1485,7 @@ mod tests {
         get_urls: Arc<Mutex<Vec<String>>>,
         /// URLs passed to `http_post`.
         post_urls: Arc<Mutex<Vec<String>>>,
+        post_authenticated: Arc<Mutex<Vec<bool>>>,
         /// Errors returned by `http_post` before its canned success response.
         post_errors: Arc<Mutex<VecDeque<HttpError>>>,
         /// Artificial delay applied to each `http_post` call.
@@ -1503,12 +1540,16 @@ mod tests {
         async fn http_post<P>(
             &self,
             url: Url,
-            _auth_token: Option<AuthToken>,
+            auth_token: Option<AuthToken>,
             payload: &P,
         ) -> Result<RawResponse, HttpError>
         where
             P: serde::Serialize + Send + Sync,
         {
+            self.post_authenticated
+                .lock()
+                .expect("lock")
+                .push(auth_token.is_some());
             self.post_urls.lock().expect("lock").push(url.to_string());
             let value = serde_json::to_value(payload)
                 .map_err(|e| HttpError::Serialization(e.to_string()))?;
@@ -1926,14 +1967,8 @@ mod tests {
         .to_string();
 
         let transport = MockTransport {
-            captured_payload: Arc::new(Mutex::new(None)),
             post_response: Arc::new(Mutex::new(Some(canned_json))),
-            get_response: Arc::new(Mutex::new(None)),
-            get_urls: Arc::new(Mutex::new(Vec::new())),
-            post_urls: Arc::new(Mutex::new(Vec::new())),
-            post_errors: Arc::new(Mutex::new(VecDeque::new())),
-            post_delay: None,
-            accept_invalid_certs: Arc::new(Mutex::new(false)),
+            ..Default::default()
         };
         let captured = transport.captured_payload.clone();
 
@@ -2272,6 +2307,73 @@ mod tests {
             }
             _ => panic!("expected custom response"),
         }
+    }
+
+    #[tokio::test]
+    async fn batch_check_uses_legacy_quote_auth_only_after_matching_challenge() {
+        use crate::wallet::mint_metadata_cache::MintMetadataCache;
+
+        let mint_url = MintUrl::from_str("https://mint.example.com").unwrap();
+        let legacy =
+            ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote("bolt11".to_string()));
+        let wallet = AuthWallet::new(
+            mint_url.clone(),
+            Some(AuthToken::ClearAuth("test".to_string())),
+            Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+            Arc::new(MintMetadataCache::new(mint_url.clone())),
+            [(legacy, AuthRequired::Clear)].into(),
+            None,
+        );
+        let transport = MockTransport {
+            post_response: Arc::new(Mutex::new(Some("[]".to_string()))),
+            ..Default::default()
+        };
+        let client = HttpClient::with_transport(mint_url, transport.clone(), Some(wallet.clone()));
+        let method = PaymentMethod::Known(KnownMethod::Bolt11);
+        let check = || {
+            client.post_batch_check_mint_quote_status(
+                &method,
+                BatchCheckMintQuoteRequest {
+                    quotes: vec!["quote".to_string()],
+                },
+            )
+        };
+        let challenge = |code| {
+            transport
+                .post_errors
+                .lock()
+                .unwrap()
+                .push_back(HttpError::Status {
+                    status: 401,
+                    message: serde_json::json!({"code": code}).to_string(),
+                });
+        };
+
+        check().await.unwrap();
+        challenge(31001);
+        assert!(matches!(check().await, Err(Error::BlindAuthRequired)));
+        challenge(30001);
+        check().await.unwrap();
+        assert_eq!(
+            *transport.post_authenticated.lock().unwrap(),
+            [false, false, false, true]
+        );
+
+        let batch = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::MintQuoteCheck("bolt11".to_string()),
+        );
+        wallet
+            .protected_endpoints
+            .write()
+            .await
+            .insert(batch, AuthRequired::Clear);
+        challenge(30001);
+        assert!(matches!(check().await, Err(Error::ClearAuthRequired)));
+        assert_eq!(
+            *transport.post_authenticated.lock().unwrap(),
+            [false, false, false, true, true]
+        );
     }
 
     #[tokio::test]

@@ -127,6 +127,10 @@ impl MintInput {
     }
 }
 
+/// Default upper bound on NUT-29 batch quote lists when `max_batch_size` is
+/// omitted from the mint's NUT-29 settings.
+const DEFAULT_MAX_BATCH_SIZE: usize = 100;
+
 /// NUT-29 batch bounds for a list of quote ids.
 ///
 /// Ordered empty, over-size, duplicate to match the order the HTTP routes have
@@ -137,14 +141,14 @@ fn check_batch_ids(quote_ids: &[QuoteId], max_batch_size: Option<u64>) -> Result
         return Err(Error::UnknownQuote);
     }
 
-    if let Some(max_batch_size) = max_batch_size {
-        let max = usize::try_from(max_batch_size).unwrap_or(usize::MAX);
-        if quote_ids.len() > max {
-            return Err(Error::BatchSizeExceeded {
-                actual: quote_ids.len(),
-                max,
-            });
-        }
+    let max = max_batch_size
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+    if quote_ids.len() > max {
+        return Err(Error::BatchSizeExceeded {
+            actual: quote_ids.len(),
+            max,
+        });
     }
 
     let unique_ids: std::collections::HashSet<_> = quote_ids.iter().collect();
@@ -153,6 +157,35 @@ fn check_batch_ids(quote_ids: &[QuoteId], max_batch_size: Option<u64>) -> Result
     }
 
     Ok(())
+}
+
+fn check_nut29_method(
+    settings: &cdk_common::nut29::Settings,
+    method: &PaymentMethod,
+) -> Result<(), Error> {
+    if let Some(methods) = &settings.methods {
+        if !methods
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(method.as_str()))
+        {
+            return Err(Error::UnsupportedPaymentMethod);
+        }
+    }
+    Ok(())
+}
+
+fn validate_nut29_batch(
+    settings: &cdk_common::nut29::Settings,
+    method: Option<&PaymentMethod>,
+    quote_ids: &[QuoteId],
+) -> Result<(), Error> {
+    if settings.is_empty() {
+        return Err(Error::UnsupportedPaymentMethod);
+    }
+    if let Some(method) = method {
+        check_nut29_method(settings, method)?;
+    }
+    check_batch_ids(quote_ids, settings.max_batch_size)
 }
 
 impl Mint {
@@ -674,7 +707,7 @@ impl Mint {
     ///
     /// Bounds only emptiness and duplicates, deliberately not the NUT-29 size
     /// limit: a caller must bound the list with
-    /// [`Mint::validate_batch_quote_ids`] first. Reading `mint_info()` here
+    /// [`Mint::validate_batch_request`] first. Reading `mint_info()` here
     /// instead would make the HTTP batch route pay that read twice and would
     /// reorder which error an over-size, duplicated batch gets back.
     ///
@@ -742,8 +775,19 @@ impl Mint {
     /// configured limit, and so it can run before any per-quote database work:
     /// the callers that follow it load every quote in the list.
     pub async fn validate_batch_quote_ids(&self, quote_ids: &[QuoteId]) -> Result<(), Error> {
-        let max_batch_size = self.mint_info().await?.nuts.nut29.max_batch_size;
-        check_batch_ids(quote_ids, max_batch_size)
+        let settings = self.mint_info().await?.nuts.nut29;
+        validate_nut29_batch(&settings, None, quote_ids)
+    }
+
+    /// Enforces NUT-29 availability, payment-method allowlist, and batch bounds
+    /// for a batch operation targeting `method`.
+    pub async fn validate_batch_request(
+        &self,
+        method: &PaymentMethod,
+        quote_ids: &[QuoteId],
+    ) -> Result<(), Error> {
+        let settings = self.mint_info().await?.nuts.nut29;
+        validate_nut29_batch(&settings, Some(method), quote_ids)
     }
 
     /// Processes a mint request to issue new tokens
@@ -773,15 +817,8 @@ impl Mint {
             input.validate()?;
 
             let nut29_settings = if let MintInput::Batch(batch) = &input {
-                let mint_info = self.mint_info().await?;
-                let settings = mint_info.nuts.nut29;
-
-                if settings.is_empty() {
-                    return Err(Error::UnsupportedPaymentMethod);
-                }
-
-                check_batch_ids(&batch.quotes, settings.max_batch_size)?;
-
+                let settings = self.mint_info().await?.nuts.nut29;
+                validate_nut29_batch(&settings, None, &batch.quotes)?;
                 Some(settings)
             } else {
                 None
@@ -838,12 +875,7 @@ impl Mint {
             }
 
             if let Some(settings) = &nut29_settings {
-                if let Some(methods) = &settings.methods {
-                    let method = batch_method.to_string();
-                    if !methods.iter().any(|configured| configured == &method) {
-                        return Err(Error::UnsupportedPaymentMethod);
-                    }
-                }
+                check_nut29_method(settings, &batch_method)?;
             }
 
             // Phase 2: Per-quote validation
@@ -2180,6 +2212,17 @@ mod batch_mint_tests {
         ));
         assert!(check_batch_ids(&[one.clone(), two], Some(2)).is_ok());
         assert!(check_batch_ids(&[one], None).is_ok());
+
+        let over_default: Vec<QuoteId> = (0..=super::DEFAULT_MAX_BATCH_SIZE)
+            .map(|_| QuoteId::new())
+            .collect();
+        assert!(matches!(
+            check_batch_ids(&over_default, None),
+            Err(Error::BatchSizeExceeded {
+                actual,
+                max,
+            }) if actual == super::DEFAULT_MAX_BATCH_SIZE + 1 && max == super::DEFAULT_MAX_BATCH_SIZE
+        ));
     }
 
     #[tokio::test]
@@ -2196,6 +2239,44 @@ mod batch_mint_tests {
             .validate_batch_quote_ids(&[QuoteId::new()])
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn validate_batch_request_enforces_nut29_enabled_methods_and_default_cap() {
+        let mint = create_test_mint().await;
+
+        // Empty NUT-29 settings -> reject batch requests.
+        configure_nut29(&mint, None, None).await;
+        assert!(matches!(
+            mint.validate_batch_request(&PaymentMethod::BOLT11, &[QuoteId::new()])
+                .await,
+            Err(Error::UnsupportedPaymentMethod)
+        ));
+
+        // Enable NUT-29 for bolt11 only, with no explicit max_batch_size.
+        configure_nut29(&mint, None, Some(vec!["bolt11".to_string()])).await;
+
+        assert!(mint
+            .validate_batch_request(&PaymentMethod::BOLT11, &[QuoteId::new()])
+            .await
+            .is_ok());
+        assert!(matches!(
+            mint.validate_batch_request(&PaymentMethod::BOLT12, &[QuoteId::new()])
+                .await,
+            Err(Error::UnsupportedPaymentMethod)
+        ));
+
+        let over_default: Vec<QuoteId> = (0..=super::DEFAULT_MAX_BATCH_SIZE)
+            .map(|_| QuoteId::new())
+            .collect();
+        assert!(matches!(
+            mint.validate_batch_request(&PaymentMethod::BOLT11, &over_default)
+                .await,
+            Err(Error::BatchSizeExceeded {
+                actual,
+                max,
+            }) if actual == super::DEFAULT_MAX_BATCH_SIZE + 1 && max == super::DEFAULT_MAX_BATCH_SIZE
+        ));
     }
 
     #[tokio::test]

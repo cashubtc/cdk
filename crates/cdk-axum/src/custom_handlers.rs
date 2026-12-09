@@ -271,11 +271,13 @@ pub async fn post_batch_check_mint_quote(
     Path(method): Path<String>,
     Json(payload): Json<BatchCheckMintQuoteRequest<QuoteId>>,
 ) -> Result<Response, Response> {
+    let method = method.to_lowercase();
+
     state
         .mint
         .verify_auth(
             auth.into(),
-            &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method.clone())),
+            &ProtectedEndpoint::new(Method::Post, RoutePath::MintQuoteCheck(method.clone())),
         )
         .await
         .map_err(into_response)?;
@@ -683,8 +685,13 @@ mod tests {
 
     async fn create_test_state() -> MintState {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
-        let mut builder = MintBuilder::new(db.clone())
-            .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]));
+        let mut builder = MintBuilder::new(db.clone()).with_batch_minting(
+            Some(10),
+            Some(vec![
+                KnownMethod::Bolt11.to_string(),
+                KnownMethod::Bolt12.to_string(),
+            ]),
+        );
         let fake = FakeWallet::new(
             FeeReserve {
                 min_fee_reserve: 1.into(),
@@ -1180,6 +1187,17 @@ mod tests {
     }
 
     async fn create_blind_auth_test_state() -> MintState {
+        create_blind_auth_test_state_with_endpoints(vec![
+            ProtectedEndpoint::new(Method::Post, RoutePath::Mint("bolt11".to_string())),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Melt("bolt11".to_string())),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+        ])
+        .await
+    }
+
+    async fn create_blind_auth_test_state_with_endpoints(
+        blind_endpoints: Vec<ProtectedEndpoint>,
+    ) -> MintState {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
         let auth_db = Arc::new(
             cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
@@ -1207,12 +1225,6 @@ mod tests {
             )
             .await
             .unwrap();
-
-        let blind_endpoints = vec![
-            ProtectedEndpoint::new(Method::Post, RoutePath::Mint("bolt11".to_string())),
-            ProtectedEndpoint::new(Method::Post, RoutePath::Melt("bolt11".to_string())),
-            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
-        ];
 
         let mnemonic = Mnemonic::generate(12).unwrap();
         let mint = builder
@@ -1643,5 +1655,59 @@ mod tests {
             cdk::Error::TokenAlreadySpent,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn post_batch_check_mint_quote_uses_mint_quote_check_auth_policy() {
+        // Protecting MintQuoteCheck requires blind auth for batch check (case-insensitively).
+        let protected_check_state =
+            create_blind_auth_test_state_with_endpoints(vec![ProtectedEndpoint::new(
+                Method::Post,
+                RoutePath::MintQuoteCheck("bolt11".to_string()),
+            )])
+            .await;
+
+        for method in ["bolt11", "BOLT11"] {
+            let result = post_batch_check_mint_quote(
+                AuthHeader::None,
+                State(protected_check_state.clone()),
+                Path(method.to_string()),
+                Json(BatchCheckMintQuoteRequest {
+                    quotes: vec![QuoteId::new()],
+                }),
+            )
+            .await;
+
+            assert_error_response(
+                result.expect_err("unauthenticated batch check must be rejected"),
+                cdk::Error::BlindAuthRequired,
+            )
+            .await;
+        }
+
+        // Protecting quote creation (POST MintQuote) alone must not gate batch check.
+        let protected_create_state =
+            create_blind_auth_test_state_with_endpoints(vec![ProtectedEndpoint::new(
+                Method::Post,
+                RoutePath::MintQuote("bolt11".to_string()),
+            )])
+            .await;
+        let quote_id = create_paid_bolt11_quote(&protected_create_state).await;
+
+        let response = post_batch_check_mint_quote(
+            AuthHeader::None,
+            State(protected_create_state),
+            Path("BOLT11".to_string()),
+            Json(BatchCheckMintQuoteRequest {
+                quotes: vec![quote_id],
+            }),
+        )
+        .await
+        .expect("unprotected batch check must not require quote creation auth");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let quotes: Vec<MintQuoteBolt11Response<QuoteId>> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(quotes.len(), 1);
     }
 }
