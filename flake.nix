@@ -1235,6 +1235,7 @@
             tokei
 
             cargo-outdated
+            cargo-deny
             cargo-mutants
             cargo-fuzz
             cargo-nextest

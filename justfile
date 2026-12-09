@@ -622,6 +622,10 @@ typos:
 typos-fix:
   just typos -w
 
+# check Cargo.lock against the RustSec advisory database (config: deny.toml)
+deny *ARGS="advisories":
+  cargo deny check {{ARGS}}
+
 # run all linting checks (format check, typos, nix format)
 lint:
   #!/usr/bin/env bash
