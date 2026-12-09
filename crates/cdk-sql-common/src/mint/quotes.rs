@@ -17,7 +17,7 @@ use cdk_common::quote_id::QuoteId;
 use cdk_common::state::check_melt_quote_state_transition;
 use cdk_common::util::unix_time;
 use cdk_common::{
-    Amount, BlindedMessage, CurrencyUnit, Id, MeltQuoteState, PaymentMethod, PublicKey,
+    Amount, BlindedMessage, CurrencyUnit, DhkePoint, Id, MeltQuoteState, PaymentMethod, PublicKey,
 };
 #[cfg(feature = "prometheus")]
 use cdk_prometheus::MintMetricGuard;
@@ -25,6 +25,7 @@ use lightning_invoice::Bolt11Invoice;
 use tracing::instrument;
 
 use super::{SQLMintDatabase, SQLTransaction};
+use crate::common::column_as_point;
 use crate::database::{DatabaseExecutor, SqlBackend};
 use crate::stmt::{query, Column};
 use crate::{
@@ -792,7 +793,7 @@ where
 
     async fn delete_blinded_messages(
         &mut self,
-        blinded_secrets: &[PublicKey],
+        blinded_secrets: &[DhkePoint],
     ) -> Result<(), Self::Err> {
         // Acquire all affected row locks in primary-key order before deleting.
         query(
@@ -874,9 +875,8 @@ where
             let blinded_messages: Result<Vec<BlindedMessage>, Error> = blinded_messages_rows
                 .into_iter()
                 .map(|row| -> Result<BlindedMessage, Error> {
-                    let blinded_message_key =
-                        column_as_string!(&row[0], PublicKey::from_hex, PublicKey::from_slice);
                     let keyset_id = column_as_string!(&row[1], Id::from_str, Id::from_bytes);
+                    let blinded_message_key = column_as_point(&row[0], &keyset_id)?;
                     let amount: u64 = column_as_number!(row[2].clone());
 
                     Ok(BlindedMessage {

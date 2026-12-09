@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use cdk_common::database::{self, Error, MintSignatureTransaction, MintSignaturesDatabase};
 use cdk_common::quote_id::QuoteId;
 use cdk_common::util::unix_time;
-use cdk_common::{Amount, BlindSignature, Id, PublicKey};
+use cdk_common::{Amount, BlindSignature, DhkePoint, Id};
 
 use super::proofs::sql_row_to_hashmap_amount;
 use super::{SQLMintDatabase, SQLTransaction};
+use crate::common::column_as_point;
 use crate::database::SqlBackend;
 use crate::stmt::{query, Column};
 use crate::{column_as_number, column_as_string, unpack_into};
@@ -23,18 +24,19 @@ pub(crate) fn sql_row_to_blind_signature(row: Vec<Column>) -> Result<BlindSignat
     );
 
     let amount: u64 = column_as_number!(amount);
+    let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
 
     Ok(BlindSignature {
         amount: Amount::from(amount),
-        keyset_id: column_as_string!(keyset_id, Id::from_str, Id::from_bytes),
-        c: column_as_string!(c, PublicKey::from_hex, PublicKey::from_slice),
+        c: column_as_point(&c, &keyset_id)?,
+        keyset_id,
         dleq: None,
     })
 }
 
 pub(crate) fn sql_row_to_blind_signature_and_secret(
     row: Vec<Column>,
-) -> Result<(BlindSignature, PublicKey), Error> {
+) -> Result<(BlindSignature, DhkePoint), Error> {
     unpack_into!(
         let (
             blinded_message, keyset_id, amount, c
@@ -42,15 +44,17 @@ pub(crate) fn sql_row_to_blind_signature_and_secret(
     );
 
     let amount: u64 = column_as_number!(amount);
+    let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+    let blinded_message = column_as_point(&blinded_message, &keyset_id)?;
 
     Ok((
         BlindSignature {
             amount: Amount::from(amount),
-            keyset_id: column_as_string!(keyset_id, Id::from_str, Id::from_bytes),
-            c: column_as_string!(c, PublicKey::from_hex, PublicKey::from_slice),
+            c: column_as_point(&c, &keyset_id)?,
+            keyset_id,
             dleq: None,
         },
-        column_as_string!(blinded_message, PublicKey::from_hex, PublicKey::from_slice),
+        blinded_message,
     ))
 }
 
@@ -63,7 +67,7 @@ where
 
     async fn add_blind_signatures(
         &mut self,
-        blinded_messages: &[PublicKey],
+        blinded_messages: &[DhkePoint],
         blind_signatures: &[BlindSignature],
         quote_id: Option<QuoteId>,
     ) -> Result<(), Self::Err> {
@@ -78,7 +82,7 @@ where
         // Select all existing rows for the given blinded messages at once
         let mut existing_rows = query(
             r#"
-            SELECT blinded_message, c
+            SELECT blinded_message, keyset_id, c
             FROM blind_signature
             WHERE blinded_message IN (:blinded_messages)
             ORDER BY blinded_message
@@ -95,11 +99,12 @@ where
         .fetch_all(&self.inner)
         .await?
         .into_iter()
-        .map(|mut row| {
-            Ok((
-                column_as_string!(&row.remove(0), PublicKey::from_hex, PublicKey::from_slice),
-                (row[0].clone()),
-            ))
+        .map(|row| {
+            unpack_into!(
+                let (blinded_message, keyset_id, c) = row
+            );
+            let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+            Ok((column_as_point(&blinded_message, &keyset_id)?, c))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;
 
@@ -108,9 +113,7 @@ where
             .zip(blind_signatures)
             .enumerate()
             .collect::<Vec<_>>();
-        ordered_signatures.sort_unstable_by(|(_, (left, _)), (_, (right, _))| {
-            left.to_bytes().cmp(&right.to_bytes())
-        });
+        ordered_signatures.sort_unstable_by(|(_, (left, _)), (_, (right, _))| left.cmp(right));
 
         // Mutate rows in blinded-message order while retaining the request order index.
         for (i, (message, signature)) in ordered_signatures {
@@ -217,7 +220,7 @@ where
 
     async fn get_blind_signatures(
         &mut self,
-        blinded_messages: &[PublicKey],
+        blinded_messages: &[DhkePoint],
     ) -> Result<Vec<Option<BlindSignature>>, Self::Err> {
         if blinded_messages.is_empty() {
             return Ok(Vec::new());
@@ -245,13 +248,11 @@ where
         .await?
         .into_iter()
         .map(|mut row| {
+            let blinded_message = row.pop().ok_or(Error::InvalidDbResponse)?;
+            let signature = sql_row_to_blind_signature(row)?;
             Ok((
-                column_as_string!(
-                    &row.pop().ok_or(Error::InvalidDbResponse)?,
-                    PublicKey::from_hex,
-                    PublicKey::from_slice
-                ),
-                sql_row_to_blind_signature(row)?,
+                column_as_point(&blinded_message, &signature.keyset_id)?,
+                signature,
             ))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;
@@ -271,7 +272,7 @@ where
 
     async fn get_blind_signatures(
         &self,
-        blinded_messages: &[PublicKey],
+        blinded_messages: &[DhkePoint],
     ) -> Result<Vec<Option<BlindSignature>>, Self::Err> {
         if blinded_messages.is_empty() {
             return Ok(Vec::new());
@@ -300,13 +301,11 @@ where
         .await?
         .into_iter()
         .map(|mut row| {
+            let blinded_message = row.pop().ok_or(Error::InvalidDbResponse)?;
+            let signature = sql_row_to_blind_signature(row)?;
             Ok((
-                column_as_string!(
-                    &row.pop().ok_or(Error::InvalidDbResponse)?,
-                    PublicKey::from_hex,
-                    PublicKey::from_slice
-                ),
-                sql_row_to_blind_signature(row)?,
+                column_as_point(&blinded_message, &signature.keyset_id)?,
+                signature,
             ))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;
@@ -373,7 +372,7 @@ where
     async fn get_blind_signatures_and_secret_for_quote(
         &self,
         quote_id: &QuoteId,
-    ) -> Result<Vec<(BlindSignature, PublicKey)>, Self::Err> {
+    ) -> Result<Vec<(BlindSignature, DhkePoint)>, Self::Err> {
         let conn = self.pool.acquire().await?;
         Ok(query(
             r#"
@@ -394,7 +393,7 @@ where
         .await?
         .into_iter()
         .map(sql_row_to_blind_signature_and_secret)
-        .collect::<Result<Vec<(BlindSignature, PublicKey)>, _>>()?)
+        .collect::<Result<Vec<(BlindSignature, DhkePoint)>, _>>()?)
     }
 
     /// Get total proofs redeemed by keyset id
@@ -419,12 +418,13 @@ where
     async fn get_blinded_secrets_by_operation_id(
         &self,
         operation_id: &uuid::Uuid,
-    ) -> Result<Vec<PublicKey>, Self::Err> {
+    ) -> Result<Vec<DhkePoint>, Self::Err> {
         let conn = self.pool.acquire().await?;
         query(
             r#"
             SELECT
-                blinded_message
+                blinded_message,
+                keyset_id
             FROM
                 blind_signature
             WHERE
@@ -435,12 +435,12 @@ where
         .fetch_all(&conn)
         .await?
         .into_iter()
-        .map(|row| -> Result<PublicKey, Error> {
-            Ok(column_as_string!(
-                &row[0],
-                PublicKey::from_hex,
-                PublicKey::from_slice
-            ))
+        .map(|row| -> Result<DhkePoint, Error> {
+            unpack_into!(
+                let (blinded_message, keyset_id) = row
+            );
+            let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+            Ok(column_as_point(&blinded_message, &keyset_id)?)
         })
         .collect::<Result<Vec<_>, _>>()
     }

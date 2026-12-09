@@ -1715,6 +1715,47 @@ impl Mint {
         result
     }
 
+    /// Rebuild the DLEQ proofs of stored signatures, in the order given.
+    ///
+    /// V3 signatures never carry a DLEQ proof, so they are returned as stored
+    /// and only legacy signatures are sent to the signatory.
+    pub(crate) async fn reconstruct_legacy_dleq(
+        signatory: &Arc<dyn Signatory + Send + Sync>,
+        args: Vec<ReconstructDleqArguments>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let mut signatures = Vec::with_capacity(args.len());
+        let mut legacy_args = Vec::new();
+
+        for arg in args {
+            match arg.blind_signature.keyset_id.get_version() {
+                KeySetVersion::Version00 | KeySetVersion::Version01 => {
+                    signatures.push(None);
+                    legacy_args.push(arg);
+                }
+                KeySetVersion::Version02 => signatures.push(Some(arg.blind_signature)),
+            }
+        }
+
+        let legacy_len = legacy_args.len();
+        let reconstructed = if legacy_args.is_empty() {
+            Vec::new()
+        } else {
+            signatory.reconstruct_dleq(legacy_args).await?
+        };
+        if reconstructed.len() != legacy_len {
+            return Err(Error::Internal);
+        }
+
+        let mut reconstructed = reconstructed.into_iter();
+        signatures
+            .into_iter()
+            .map(|signature| match signature {
+                Some(signature) => Ok(signature),
+                None => reconstructed.next().ok_or(Error::Internal),
+            })
+            .collect()
+    }
+
     /// Restore
     ///
     /// Signatures are returned for every known blinded secret, expired keysets
@@ -1753,7 +1794,7 @@ impl Mint {
                 });
             }
 
-            let blinded_secrets: Vec<PublicKey> =
+            let blinded_secrets: Vec<DhkePoint> =
                 blinded_messages.iter().map(|b| b.blinded_secret).collect();
 
             let blinded_signatures = self
@@ -1787,7 +1828,7 @@ impl Mint {
                     .map(|a| a.blind_signature.clone())
                     .collect();
 
-                match self.signatory.reconstruct_dleq(dleq_args).await {
+                match Self::reconstruct_legacy_dleq(&self.signatory, dleq_args).await {
                     Ok(signatures) => signatures,
                     // Restore only reads, so the client retries rather than
                     // get signatures without DLEQ proofs.
@@ -2705,7 +2746,7 @@ mod tests {
             .blind_sign(outputs.clone(), Admission::Unbounded)
             .await
             .unwrap();
-        signatures[1].c = SecretKey::generate().public_key();
+        signatures[1].c = SecretKey::generate().public_key().into();
 
         let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
         let mut tx = mint.localstore.begin_transaction().await.unwrap();
@@ -2742,7 +2783,7 @@ mod tests {
             let signature = BlindSignature {
                 amount: Amount::from(1),
                 keyset_id,
-                c: SecretKey::generate().public_key(),
+                c: SecretKey::generate().public_key().into(),
                 dleq: None,
             };
 
@@ -2773,6 +2814,97 @@ mod tests {
             assert_eq!(response.outputs, vec![output]);
             assert_eq!(response.signatures, vec![signature]);
         }
+    }
+
+    /// A v3 keyset ID and a blinded message and signature on its curve.
+    fn v3_output_and_signature(label: &[u8]) -> (BlindedMessage, BlindSignature) {
+        let mut id_bytes = [1u8; 33];
+        id_bytes[0] = KeySetVersion::Version02.to_byte();
+        let keyset_id = Id::from_bytes(&id_bytes).unwrap();
+        let point = |tag: &[u8]| {
+            DhkePoint::from(cdk_common::nuts::nut01::BlsG1PublicKey::hash_to_curve(
+                &[label, tag].concat(),
+            ))
+        };
+        let output = BlindedMessage::new(Amount::from(1), keyset_id, point(b"output"));
+        let signature = BlindSignature {
+            amount: Amount::from(1),
+            keyset_id,
+            c: point(b"signature"),
+            dleq: None,
+        };
+        (output, signature)
+    }
+
+    /// V3 signatures carry no DLEQ proof, so restoring them must not depend on
+    /// the signatory having capacity.
+    #[tokio::test]
+    async fn restore_v3_signatures_skips_dleq_reconstruction() {
+        let mut mock = MockSignatory::new(SignatoryKeysets {
+            pubkey: SecretKey::generate().public_key(),
+            keysets: Vec::new(),
+        });
+        mock.reconstruct_error = Some(|| Error::Busy);
+        let mint = create_mint_with_signatory(Arc::new(mock)).await;
+
+        let (output, signature) = v3_output_and_signature(b"only");
+        let mut tx = mint.localstore.begin_transaction().await.unwrap();
+        tx.add_blind_signatures(
+            &[output.blinded_secret],
+            std::slice::from_ref(&signature),
+            None,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let response = mint
+            .restore(RestoreRequest {
+                outputs: vec![output.clone()],
+            })
+            .await
+            .expect("a pure v3 restore should not reach the signatory");
+
+        assert_eq!(response.outputs, vec![output]);
+        assert_eq!(response.signatures, vec![signature]);
+    }
+
+    #[tokio::test]
+    async fn reconstruct_legacy_dleq_keeps_order_of_mixed_signatures() {
+        let signatory: Arc<dyn Signatory + Send + Sync> =
+            Arc::new(MockSignatory::new(SignatoryKeysets {
+                pubkey: SecretKey::generate().public_key(),
+                keysets: Vec::new(),
+            }));
+
+        let legacy = |amount: u64| {
+            let blind_secret: DhkePoint = SecretKey::generate().public_key().into();
+            ReconstructDleqArguments {
+                blind_signature: BlindSignature {
+                    amount: Amount::from(amount),
+                    keyset_id: Id::from_str("001711afb1de20cb").unwrap(),
+                    c: SecretKey::generate().public_key().into(),
+                    dleq: None,
+                },
+                blind_secret,
+            }
+        };
+        let v3 = |label: &[u8]| {
+            let (output, signature) = v3_output_and_signature(label);
+            ReconstructDleqArguments {
+                blind_signature: signature,
+                blind_secret: output.blinded_secret,
+            }
+        };
+
+        let args = vec![v3(b"a"), legacy(2), v3(b"b"), legacy(4)];
+        let expected: Vec<BlindSignature> =
+            args.iter().map(|arg| arg.blind_signature.clone()).collect();
+
+        let signatures = Mint::reconstruct_legacy_dleq(&signatory, args)
+            .await
+            .unwrap();
+        assert_eq!(signatures, expected);
     }
 
     #[tokio::test]
@@ -3805,6 +3937,45 @@ mod tests {
             "expected ExpiredKeyset error, got: {:?}",
             result
         );
+    }
+
+    #[tokio::test]
+    async fn verify_outputs_keyset_rejects_output_on_wrong_curve() {
+        use cdk_common::nuts::{nut01, SecretKey};
+
+        let mut supported_units = HashMap::new();
+        let amounts: Vec<u64> = (0..8).map(|i| 2u64.pow(i)).collect();
+        supported_units.insert(CurrencyUnit::default(), (0, amounts));
+
+        let config = MintConfig::<'_> {
+            supported_units,
+            ..Default::default()
+        };
+        let mint = create_mint(config).await;
+
+        let keyset_id = mint.keysets.load()[0].id;
+        assert_ne!(keyset_id.get_version(), KeySetVersion::Version02);
+
+        // A BLS G1 point is a valid blinded message for a v3 keyset, but not
+        // for this secp256k1 keyset.
+        let bls_blinded_secret = DhkePoint::from(
+            cdk_common::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"output"),
+        );
+        let output = BlindedMessage::new(Amount::from(1), keyset_id, bls_blinded_secret);
+
+        let result = mint.verify_outputs_keyset(&[output]);
+        assert!(
+            matches!(result, Err(Error::NUT01(nut01::Error::WrongKeyKind))),
+            "expected WrongKeyKind, got: {:?}",
+            result
+        );
+
+        let secp_output = BlindedMessage::new(
+            Amount::from(1),
+            keyset_id,
+            SecretKey::generate().public_key(),
+        );
+        assert!(mint.verify_outputs_keyset(&[secp_output]).is_ok());
     }
 
     #[tokio::test]
