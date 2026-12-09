@@ -9,6 +9,9 @@
 //! - Tests run concurrently with multi-threaded tokio runtime
 //! - No external dependencies (Lightning nodes, databases) required
 
+#[path = "common/v3_nutroot.rs"]
+mod v3_nutroot;
+
 use std::assert_eq;
 use std::collections::{HashMap, HashSet};
 use std::hash::RandomState;
@@ -1570,7 +1573,7 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
         .receive(
             &token.to_string(),
             ReceiveOptions {
-                p2pk_signing_keys: vec![secret],
+                signing_keys: vec![secret],
                 ..Default::default()
             },
         )
@@ -2302,7 +2305,7 @@ async fn test_p2bk_send_and_receive() {
         .receive(
             &token.to_string(),
             ReceiveOptions {
-                p2pk_signing_keys: vec![secret],
+                signing_keys: vec![secret],
                 ..Default::default()
             },
         )
@@ -2377,7 +2380,7 @@ async fn test_p2bk_multi_key_receive() {
         .receive(
             &token.to_string(),
             ReceiveOptions {
-                p2pk_signing_keys: vec![secret2.clone()],
+                signing_keys: vec![secret2.clone()],
                 ..Default::default()
             },
         )
@@ -3105,7 +3108,7 @@ async fn test_custom_mint_quote_id_and_pubkey_propagate_to_payment_processor() {
 }
 
 /// Test that a wallet holding P2PK-locked proofs can spend them via `prepare_send` / `confirm`
-/// by providing `p2pk_signing_keys` in `SendOptions`.
+/// by providing `signing_keys` in `SendOptions`.
 ///
 /// The wallet signs the input proofs before the swap, so the mint accepts the spend and
 /// returns fresh, unlocked proofs. Bob receives a clean token with no spending conditions.
@@ -3188,13 +3191,13 @@ async fn test_p2pk_send_options_signing_keys() {
         "Alice should have 64 sats of P2PK-locked proofs"
     );
 
-    // Alice sends 10 sats; p2pk_signing_keys signs the input proofs before the swap
+    // Alice sends 10 sats; signing_keys signs the input proofs before the swap
     let send_amount = Amount::from(10);
     let prepared = wallet_alice
         .prepare_send(
             send_amount,
             SendOptions {
-                p2pk_signing_keys: vec![alice_secret],
+                signing_keys: vec![alice_secret],
                 ..Default::default()
             },
         )
@@ -3218,13 +3221,13 @@ async fn test_p2pk_send_options_signing_keys() {
     );
 }
 
-/// Regression test for the exact-denomination short-circuit in `p2pk_signing_keys`.
+/// Regression test for the exact-denomination short-circuit in `signing_keys`.
 ///
 /// When a wallet holds P2PK-locked proofs whose total exactly equals the requested send amount,
 /// `prepare_send` would normally take a short-circuit path: all proofs go directly to
 /// `proofs_to_send` (no swap), so signing is skipped and locked proofs end up in the token.
 ///
-/// Fix: when `p2pk_signing_keys` is non-empty and locked proofs are swapped (the default),
+/// Fix: when `signing_keys` is non-empty and locked proofs are swapped (the default),
 /// force a swap so the token always contains fresh, unconditioned proofs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_p2pk_signing_keys_exact_denomination_short_circuit() {
@@ -3309,7 +3312,7 @@ async fn test_p2pk_signing_keys_exact_denomination_short_circuit() {
         .prepare_send(
             total_amount,
             SendOptions {
-                p2pk_signing_keys: vec![alice_secret],
+                signing_keys: vec![alice_secret],
                 ..Default::default()
             },
         )
@@ -3414,7 +3417,7 @@ async fn test_p2pk_locked_proof_sign_and_send_passthrough() {
         .prepare_send(
             total_amount,
             SendOptions {
-                p2pk_signing_keys: vec![shared_secret.clone()],
+                signing_keys: vec![shared_secret.clone()],
                 p2pk_locked_proof_send_mode: P2PKLockedProofSendMode::SignAndSend,
                 ..Default::default()
             },
@@ -3520,7 +3523,7 @@ async fn test_p2pk_locked_proof_sign_and_send_rejects_sig_all() {
         .prepare_send(
             total_amount,
             SendOptions {
-                p2pk_signing_keys: vec![alice_secret],
+                signing_keys: vec![alice_secret],
                 p2pk_locked_proof_send_mode: P2PKLockedProofSendMode::SignAndSend,
                 ..Default::default()
             },
@@ -3540,7 +3543,7 @@ async fn test_p2pk_locked_proof_sign_and_send_rejects_sig_all() {
 ///
 /// Alice generates a P2PK key via `generate_public_key()`, which stores the key in the wallet
 /// keyring. She then receives P2PK-locked proofs for that key. When she sends without providing
-/// any `p2pk_signing_keys` in `SendOptions`, the send saga must auto-detect the key from the
+/// any `signing_keys` in `SendOptions`, the send saga must auto-detect the key from the
 /// keyring, sign the proofs before the swap, and produce a clean, unlocked token that Bob can
 /// receive without any signing keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -3622,7 +3625,7 @@ async fn test_p2pk_send_keyring_auto_detection() {
         "Alice should have 64 sats of P2PK-locked proofs"
     );
 
-    // Alice sends 10 sats without providing p2pk_signing_keys — keyring auto-detects the key.
+    // Alice sends 10 sats without providing signing_keys — keyring auto-detects the key.
     let send_amount = Amount::from(10);
     let prepared = wallet_alice
         .prepare_send(send_amount, SendOptions::default())
@@ -4094,7 +4097,7 @@ async fn test_p2pk_locked_proof_sign_and_send_rejects_partial_signatures() {
         .prepare_send(
             total_amount,
             SendOptions {
-                p2pk_signing_keys: vec![alice_secret],
+                signing_keys: vec![alice_secret],
                 p2pk_locked_proof_send_mode: P2PKLockedProofSendMode::SignAndSend,
                 ..Default::default()
             },
@@ -4115,7 +4118,7 @@ async fn test_p2pk_locked_proof_sign_and_send_rejects_partial_signatures() {
 }
 
 /// Test that when a wallet holds a mix of P2PK-locked and plain unlocked proofs, sending with
-/// `p2pk_signing_keys` only routes the locked proofs through the swap.
+/// `signing_keys` only routes the locked proofs through the swap.
 ///
 /// The plain proofs are already bearer and go directly to `proofs_to_send` without a swap.
 /// Bob receives a clean token with no spending conditions and needs no signing key to redeem it.
@@ -4214,7 +4217,7 @@ async fn test_p2pk_signing_keys_mixed_locked_and_unlocked_proofs() {
         .prepare_send(
             send_amount,
             SendOptions {
-                p2pk_signing_keys: vec![alice_secret],
+                signing_keys: vec![alice_secret],
                 ..Default::default()
             },
         )
@@ -4283,7 +4286,7 @@ async fn test_receive_expired_htlc_through_refund_path() {
     let balance_after_send = wallet.total_balance().await.unwrap();
 
     let refund_options = ReceiveOptions {
-        p2pk_signing_keys: vec![refund_key],
+        signing_keys: vec![refund_key],
         ..Default::default()
     };
 

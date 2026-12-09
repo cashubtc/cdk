@@ -303,19 +303,10 @@ impl Wallet {
             .checked_add(method_fee)
             .ok_or(Error::AmountOverflow)?;
 
-        // Extract optional NUT-10 spending conditions from the payment request.
-        //
-        // NUT-18 encodes spending conditions in the optional `nut10` field using
-        // `Nut10SecretRequest` (kind + data + tags). To actually create locked
-        // ecash, we need full NUT-10 secrets, so we:
-        //   1. Convert `Nut10SecretRequest` -> `Nut10Secret` (adds nonce, keeps tags)
-        //   2. Convert `Nut10Secret` -> `SpendingConditions` (NUT-11 helper)
-        let conditions = if let Some(nut10_request) = &payment_request.nut10 {
-            let secret: Nut10Secret = nut10_request.clone().into();
-            Some(SpendingConditions::try_from(secret)?)
-        } else {
-            None
-        };
+        // The locking policy is settled before any proofs are reserved.
+        let v3 = self.active_keyset().await?.id.get_version()
+            == crate::nuts::nut02::KeySetVersion::Version02;
+        let (conditions, nutroot) = payment_request_lock(&payment_request, v3)?;
 
         // Prefer Nostr to avoid revealing the payer's IP address, then fall back
         // to HTTP POST when Nostr is unavailable in this build or request.
@@ -332,6 +323,7 @@ impl Wallet {
                 payment_amount,
                 SendOptions {
                     conditions,
+                    nutroot,
                     include_fee: true,
                     ..Default::default()
                 },
@@ -542,6 +534,48 @@ mod tests {
             .build()
             .await
             .expect("repository")
+    }
+
+    /// A nutroot option its payers must refuse is refused at creation.
+    #[tokio::test]
+    async fn create_request_rejects_an_invalid_nutroot_option() {
+        use crate::nuts::nut10::nutroot::internal_key::nums_h;
+        use crate::nuts::nut18::NutrootOption;
+
+        let repository = test_repository().await;
+        let params = |nutroot| CreateRequestParams {
+            transport: "none".to_string(),
+            unit: "sat".to_string(),
+            nutroot: Some(nutroot),
+            ..Default::default()
+        };
+        // Script-only with no leaf to spend.
+        assert!(repository
+            .create_request(params(NutrootOption {
+                k: nums_h(),
+                l: None,
+                b: None,
+            }))
+            .await
+            .is_err());
+        // A blind-me key that is in no leaf.
+        let key = crate::nuts::SecretKey::generate().public_key();
+        assert!(repository
+            .create_request(params(NutrootOption {
+                k: key,
+                l: None,
+                b: Some(vec![key]),
+            }))
+            .await
+            .is_err());
+        repository
+            .create_request(params(NutrootOption {
+                k: key,
+                l: None,
+                b: None,
+            }))
+            .await
+            .expect("a valid nutroot option");
     }
 
     #[tokio::test]
@@ -1308,6 +1342,77 @@ mod tests {
         );
     }
 
+    /// NUT-18: each proof follows the option for its keyset. Every
+    /// combination of `nut10` and `nutroot` on both keyset families.
+    #[test]
+    fn payment_request_lock_follows_the_keyset_family() {
+        use crate::nuts::nut18::NutrootOption;
+        use crate::nuts::{Kind, SecretKey};
+
+        let pubkey = SecretKey::generate().public_key();
+        let nut10 = Nut10SecretRequest::new(Kind::P2PK, pubkey.to_hex(), None::<Vec<Vec<String>>>);
+        let nutroot = NutrootOption {
+            k: SecretKey::generate().public_key(),
+            l: None,
+            b: None,
+        };
+        let request = |nut10: Option<Nut10SecretRequest>, nutroot: Option<NutrootOption>| {
+            let mut request =
+                payment_request(Some(CurrencyUnit::Sat), Some(Amount::from(1)), vec![]);
+            request.nut10 = nut10;
+            request.nutroot = nutroot;
+            request
+        };
+
+        for v3 in [false, true] {
+            // Neither option: bearer proofs from any keyset.
+            let (conditions, lock) = payment_request_lock(&request(None, None), v3).unwrap();
+            assert!(conditions.is_none() && lock.is_none());
+        }
+
+        // Pre-v3 keyset: the nut10 option locks, a nutroot-only request is
+        // refused.
+        let (conditions, lock) =
+            payment_request_lock(&request(Some(nut10.clone()), None), false).unwrap();
+        assert!(
+            matches!(conditions, Some(SpendingConditions::P2PKConditions { data, .. }) if data == pubkey)
+        );
+        assert!(lock.is_none());
+        let (conditions, lock) =
+            payment_request_lock(&request(Some(nut10.clone()), Some(nutroot.clone())), false)
+                .unwrap();
+        assert!(conditions.is_some() && lock.is_none());
+        assert!(matches!(
+            payment_request_lock(&request(None, Some(nutroot.clone())), false),
+            Err(Error::NutrootRequiresV3Keyset)
+        ));
+
+        // v3 keyset: the nutroot option locks, a nut10-only request is
+        // refused.
+        let (conditions, lock) =
+            payment_request_lock(&request(None, Some(nutroot.clone())), true).unwrap();
+        assert!(conditions.is_none());
+        assert_eq!(lock.as_ref(), Some(&nutroot));
+        let (conditions, lock) =
+            payment_request_lock(&request(Some(nut10.clone()), Some(nutroot.clone())), true)
+                .unwrap();
+        assert!(conditions.is_none());
+        assert_eq!(lock.as_ref(), Some(&nutroot));
+        assert!(payment_request_lock(&request(Some(nut10), None), true).is_err());
+
+        // An invalid nutroot option is refused before paying.
+        let invalid = NutrootOption {
+            b: Some(vec![SecretKey::generate().public_key()]),
+            ..nutroot
+        };
+        assert!(matches!(
+            payment_request_lock(&request(None, Some(invalid)), true),
+            Err(Error::NUT18(
+                crate::nuts::nut18::Error::NutrootBlindKeyNotInTree
+            ))
+        ));
+    }
+
     fn payment_request(
         unit: Option<CurrencyUnit>,
         amount: Option<Amount>,
@@ -1324,6 +1429,7 @@ mod tests {
             description: None,
             transports: vec![],
             nut10: None,
+            nutroot: None,
         }
     }
 
@@ -1346,6 +1452,7 @@ mod tests {
                 tags: vec![],
             }],
             nut10: None,
+            nutroot: None,
         }
     }
 
@@ -1419,6 +1526,123 @@ mod tests {
 
         assert_eq!(prepared.mint_url(), &deliverable_mint);
 
+        prepared.cancel().await.expect("cancel prepared payment");
+    }
+
+    /// A locked request is payable only from keysets one of its options
+    /// covers, so the richest mint is skipped when its keysets are not.
+    #[tokio::test]
+    async fn repository_prepare_pay_request_skips_a_mint_the_lock_does_not_cover() {
+        use cdk_common::database::{Error as DatabaseError, WalletDatabase};
+        use cdk_common::nuts::nut02::{KeySet, KeySetVersion, MintKeySet};
+
+        use crate::wallet::test_utils::{
+            test_keyset_id, test_mint_url, test_proof_info, MockMintConnector,
+            PaymentRequestDeliverability,
+        };
+        use crate::wallet::WalletConfig;
+
+        let v3_keyset = MintKeySet::generate_from_seed(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &[7u8; 32],
+            &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048],
+            CurrencyUnit::Sat,
+            "m/0'/0'/0'".parse().expect("derivation path"),
+            0,
+            None,
+            KeySetVersion::Version02,
+        )
+        .expect("v3 keyset");
+        let v3_keyset = KeySet {
+            id: v3_keyset.id,
+            unit: v3_keyset.unit,
+            active: Some(true),
+            keys: v3_keyset.keys.into(),
+            input_fee_ppk: v3_keyset.input_fee_ppk,
+            final_expiry: v3_keyset.final_expiry,
+        };
+        let legacy_mint = MintUrl::from_str("https://legacy-mint.example.com").expect("mint url");
+
+        let localstore: Arc<dyn WalletDatabase<DatabaseError> + Send + Sync> = Arc::new(
+            cdk_sqlite::wallet::memory::empty()
+                .await
+                .expect("in-memory database"),
+        );
+        localstore
+            .update_proofs(
+                vec![
+                    cdk_common::wallet::ProofInfo::new(
+                        crate::nuts::Proof::new(
+                            Amount::from(2048),
+                            v3_keyset.id,
+                            crate::secret::Secret::generate_v3().0,
+                            crate::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"proof"),
+                        ),
+                        test_mint_url(),
+                        crate::nuts::State::Unspent,
+                        CurrencyUnit::Sat,
+                    )
+                    .expect("v3 proof info"),
+                    test_proof_info(test_keyset_id(), 1024, legacy_mint.clone()),
+                ],
+                vec![],
+            )
+            .await
+            .expect("store proofs");
+        let repository = crate::wallet::WalletRepositoryBuilder::new()
+            .localstore(localstore)
+            .seed([0u8; 64])
+            .build()
+            .await
+            .expect("repository");
+
+        let v3 = MockMintConnector::new();
+        v3.set_active_keyset(v3_keyset);
+        v3.set_payment_request_deliverability(PaymentRequestDeliverability::Deliverable);
+        repository
+            .create_wallet(
+                test_mint_url(),
+                CurrencyUnit::Sat,
+                Some(WalletConfig::new().with_mint_connector(Arc::new(v3))),
+            )
+            .await
+            .expect("richer v3 wallet");
+        let legacy = MockMintConnector::new();
+        legacy.set_payment_request_deliverability(PaymentRequestDeliverability::Deliverable);
+        repository
+            .create_wallet(
+                legacy_mint.clone(),
+                CurrencyUnit::Sat,
+                Some(WalletConfig::new().with_mint_connector(Arc::new(legacy))),
+            )
+            .await
+            .expect("poorer pre-v3 wallet");
+
+        // A nut10-only request: the v3 mint cannot pay it.
+        let mut request = payment_request_with_http_transport(Amount::from(100), Amount::from(500));
+        let conditions =
+            SpendingConditions::new_p2pk(crate::nuts::SecretKey::generate().public_key(), None);
+        request.nut10 = Some(Nut10SecretRequest::try_from(conditions).expect("nut10 option"));
+
+        let prepared = repository
+            .prepare_pay_request(request.clone(), None, None)
+            .await
+            .expect("prepare should pick the mint the lock covers");
+        assert_eq!(prepared.mint_url(), &legacy_mint);
+        prepared.cancel().await.expect("cancel prepared payment");
+
+        // A nutroot-only request: now only the v3 mint can pay it.
+        request.nut10 = None;
+        request.nutroot = Some(crate::nuts::nut18::NutrootOption {
+            k: crate::nuts::SecretKey::generate().public_key(),
+            l: None,
+            b: None,
+        });
+        let prepared = repository
+            .prepare_pay_request(request, None, None)
+            .await
+            .expect("prepare should pick the v3 mint");
+        assert_eq!(prepared.mint_url(), &test_mint_url());
         prepared.cancel().await.expect("cancel prepared payment");
     }
 
@@ -1552,6 +1776,42 @@ mod tests {
             max_amount: None,
             options: None,
         }
+    }
+}
+
+/// The lock a payment from the given keyset family must carry
+///
+/// Each proof follows the option for its keyset (NUT-18): proofs from a v3
+/// keyset are locked by the `nutroot` option and proofs from a pre-v3 keyset
+/// by the `nut10` option. A request carrying only one of them cannot be paid
+/// from the other keyset family; one carrying neither accepts bearer proofs
+/// from any keyset.
+fn payment_request_lock(
+    payment_request: &PaymentRequest,
+    v3: bool,
+) -> Result<
+    (
+        Option<SpendingConditions>,
+        Option<crate::nuts::nut18::NutrootOption>,
+    ),
+    Error,
+> {
+    match (v3, &payment_request.nut10, &payment_request.nutroot) {
+        (true, _, Some(nutroot)) => {
+            nutroot.validate()?;
+            Ok((None, Some(nutroot.clone())))
+        }
+        (true, Some(_), None) => Err(Error::Custom(
+            "The payment request has no nutroot option for v3 keysets".to_string(),
+        )),
+        (false, Some(nut10_request), _) => {
+            // NUT-18 encodes spending conditions as a `Nut10SecretRequest`
+            // (kind + data + tags); a full NUT-10 secret adds the nonce.
+            let secret: Nut10Secret = nut10_request.clone().into();
+            Ok((Some(SpendingConditions::try_from(secret)?), None))
+        }
+        (false, None, Some(_)) => Err(Error::NutrootRequiresV3Keyset),
+        (_, None, None) => Ok((None, None)),
     }
 }
 
@@ -1775,6 +2035,9 @@ pub struct CreateRequestParams {
     /// Public Nostr receiving key (hex or npub). None generates ephemeral keys.
     /// Used with nostr_relays; no private key is required or returned for this destination.
     pub nostr_pubkey: Option<String>,
+    /// NUT-18 `nutroot` option, for payments from v3 keysets: the receiver
+    /// key `k` (or the NUMS point), requested leaves and blind-me keys
+    pub nutroot: Option<crate::nuts::nut18::NutrootOption>,
 }
 
 impl fmt::Debug for CreateRequestParams {
@@ -1817,6 +2080,7 @@ impl Default for CreateRequestParams {
             mints: None,
             mint_preferred: None,
             supported_methods: vec![],
+            nutroot: None,
         }
     }
 }
@@ -1839,6 +2103,31 @@ pub struct NostrWaitInfo {
     pub mints: Vec<MintUrl>,
     /// Whether the original request's mint list is preferred instead of strict
     pub mint_preferred: Option<bool>,
+    receive_options: ReceiveOptions,
+}
+
+#[cfg(feature = "nostr")]
+impl NostrWaitInfo {
+    /// Supply signing keys, preimages and receive policy for this request.
+    /// The original request's locking options remain authoritative.
+    pub fn with_receive_options(mut self, mut options: ReceiveOptions) -> Self {
+        options.payment_request_lock = self.receive_options.payment_request_lock.clone();
+        self.receive_options = options;
+        self
+    }
+
+    /// Locking options retained from the original request.
+    pub fn payment_request_lock(&self) -> Option<&crate::nuts::nut18::PaymentRequestLock> {
+        self.receive_options.payment_request_lock.as_ref()
+    }
+
+    /// Nutroot option retained from the original request.
+    pub fn nutroot_option(&self) -> Option<&crate::nuts::nut18::NutrootOption> {
+        self.receive_options
+            .payment_request_lock
+            .as_ref()
+            .and_then(|lock| lock.nutroot.as_ref())
+    }
 }
 
 impl WalletRepository {
@@ -1926,6 +2215,8 @@ impl WalletRepository {
             let mut best_fallback_wallet: Option<Arc<Wallet>> = None;
             let mut best_fallback_balance = Amount::ZERO;
             let mut delivery_refusal: Option<Error> = None;
+            let mut lock_refusal: Option<Error> = None;
+            let locked = payment_request.nut10.is_some() || payment_request.nutroot.is_some();
 
             for (wallet_key, balance) in balances.iter() {
                 // Only consider wallets with matching unit
@@ -1976,6 +2267,33 @@ impl WalletRepository {
                     continue;
                 }
 
+                // A locked request is payable only from keysets one of its
+                // locking options covers (NUT-18).
+                if locked {
+                    let v3 = match wallet.active_keyset().await {
+                        Ok(keyset) => {
+                            keyset.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Skipping mint {} after its active keyset could not be loaded: {}",
+                                wallet_key.mint_url,
+                                err
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(err) = payment_request_lock(&payment_request, v3) {
+                        tracing::warn!(
+                            "Skipping mint {} because the request has no locking option for its keysets: {}",
+                            wallet_key.mint_url,
+                            err
+                        );
+                        lock_refusal = lock_refusal.or(Some(err));
+                        continue;
+                    }
+                }
+
                 if let Err(err) = ensure_wallet_can_deliver(&wallet, &transport) {
                     tracing::warn!(
                         "Skipping mint {} because its connector cannot deliver to the request's transport: {}",
@@ -1999,7 +2317,11 @@ impl WalletRepository {
 
             match best_preferred_wallet.or(best_fallback_wallet) {
                 Some(wallet) => wallet,
-                None => return Err(delivery_refusal.unwrap_or(Error::InsufficientFunds)),
+                None => {
+                    return Err(delivery_refusal
+                        .or(lock_refusal)
+                        .unwrap_or(Error::InsufficientFunds))
+                }
             }
         };
 
@@ -2145,8 +2467,17 @@ impl WalletRepository {
                 "Nostr public key requires Nostr transport".to_string(),
             ));
         }
+        // A request no payer could honour is refused here, not by its payers.
+        if let Some(nutroot) = &params.nutroot {
+            nutroot.validate()?;
+        }
         // Parse the explicitly configured mint policy. No list means any mint.
         let mints = parse_payment_request_mints(params.mints.as_deref())?;
+
+        let nut10 = self
+            .get_pr_spending_conditions(&params)?
+            .map(Nut10SecretRequest::try_from)
+            .transpose()?;
 
         // Transports
         let transport_type = params.transport.to_lowercase();
@@ -2199,6 +2530,13 @@ impl WalletRepository {
                         pubkey: nprofile.public_key,
                         mints: mints.clone(),
                         mint_preferred: params.mint_preferred,
+                        receive_options: ReceiveOptions {
+                            payment_request_lock: Some(crate::nuts::nut18::PaymentRequestLock {
+                                nut10: nut10.clone(),
+                                nutroot: params.nutroot.clone(),
+                            }),
+                            ..Default::default()
+                        },
                     }),
                 )
             }
@@ -2225,11 +2563,6 @@ impl WalletRepository {
             }
         };
 
-        let nut10 = self
-            .get_pr_spending_conditions(&params)?
-            .map(Nut10SecretRequest::try_from)
-            .transpose()?;
-
         let req = PaymentRequest {
             payment_id: params.payment_id,
             amount: params.amount.map(Amount::from),
@@ -2241,6 +2574,7 @@ impl WalletRepository {
             description: params.description,
             transports,
             nut10,
+            nutroot: params.nutroot,
         };
 
         Ok((req, nostr_info))
@@ -2267,6 +2601,10 @@ impl WalletRepository {
             return Err(Error::Custom(
                 "Nostr public key requires Nostr transport".to_string(),
             ));
+        }
+        // A request no payer could honour is refused here, not by its payers.
+        if let Some(nutroot) = &params.nutroot {
+            nutroot.validate()?;
         }
         // Parse the explicitly configured mint policy. No list means any mint.
         let mints = parse_payment_request_mints(params.mints.as_deref())?;
@@ -2318,6 +2656,7 @@ impl WalletRepository {
             description: params.description,
             transports,
             nut10,
+            nutroot: params.nutroot,
         };
 
         Ok(req)
@@ -2325,7 +2664,7 @@ impl WalletRepository {
 
     /// Wait for a Nostr payment for the previously constructed PaymentRequest and receive it into the wallet.
     #[cfg(all(feature = "nostr", not(target_arch = "wasm32")))]
-    pub async fn wait_for_nostr_payment(&self, info: NostrWaitInfo) -> Result<Amount> {
+    pub async fn wait_for_nostr_payment(&self, info: NostrWaitInfo) -> Result<Amount, Error> {
         use crate::wallet::streams::nostr::NostrPaymentEventStream;
 
         let NostrWaitInfo {
@@ -2334,6 +2673,7 @@ impl WalletRepository {
             pubkey,
             mints,
             mint_preferred,
+            receive_options,
         } = info;
 
         let mut stream = NostrPaymentEventStream::new(keys, relays, pubkey);
@@ -2369,9 +2709,7 @@ impl WalletRepository {
 
                     // Receive using the individual wallet
                     let token_str = token.to_string();
-                    let received = wallet
-                        .receive(&token_str, ReceiveOptions::default())
-                        .await?;
+                    let received = wallet.receive(&token_str, receive_options.clone()).await?;
 
                     // Stop after first successful receipt
                     cancel.cancel();
@@ -2392,13 +2730,14 @@ impl WalletRepository {
     ///
     /// wasm32 fallback: Streams are not available; we await the first matching notification and process it.
     #[cfg(all(feature = "nostr", target_arch = "wasm32"))]
-    pub async fn wait_for_nostr_payment(&self, info: NostrWaitInfo) -> Result<Amount> {
+    pub async fn wait_for_nostr_payment(&self, info: NostrWaitInfo) -> Result<Amount, Error> {
         let NostrWaitInfo {
             keys,
             relays,
             pubkey,
             mints,
             mint_preferred,
+            receive_options,
         } = info;
 
         let client = NostrClient::builder()
@@ -2429,7 +2768,7 @@ impl WalletRepository {
                 match UnwrappedGift::from_gift_wrap(&keys, &event) {
                     Ok(unwrapped) => {
                         let rumor = unwrapped.rumor;
-                        match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
+                        match crate::wallet::decode_payment_request_payload(rumor.content).await {
                             Ok(payload) => {
                                 if !payment_request_mint_policy_accepts_mint(
                                     &mints,
@@ -2457,9 +2796,8 @@ impl WalletRepository {
 
                                 // Receive using the individual wallet
                                 let token_str = token.to_string();
-                                let received = wallet
-                                    .receive(&token_str, ReceiveOptions::default())
-                                    .await?;
+                                let received =
+                                    wallet.receive(&token_str, receive_options.clone()).await?;
 
                                 return Ok(received);
                             }

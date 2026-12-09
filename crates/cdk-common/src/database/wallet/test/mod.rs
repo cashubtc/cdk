@@ -163,11 +163,14 @@ fn test_wallet_saga(mint_url: MintUrl) -> WalletSaga {
         mint_url,
         CurrencyUnit::Sat,
         OperationData::Swap(SwapOperationData {
+            parent_operation_id: None,
             input_amount: Amount::from(1000),
             output_amount: Amount::from(990),
             counter_start: Some(0),
             counter_end: Some(10),
             blinded_messages: None,
+            pending_outputs: None,
+            input_ys: vec![],
         }),
     )
 }
@@ -805,6 +808,44 @@ where
     let proofs = db.get_proofs_by_ys(vec![proof_info.y]).await.unwrap();
     assert_eq!(proofs.len(), 1);
     assert_eq!(proofs[0].proof.witness, Some(witness));
+    assert_eq!(proofs[0], proof_info);
+}
+
+/// A v3 proof's stored spend info reads back with its bearer key
+pub async fn v3_proof_spend_info_round_trips<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let keyset_id = Id::from_bytes(
+        &[
+            vec![cashu::nuts::nut02::KeySetVersion::Version02.to_byte()],
+            vec![2; 32],
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let k = SecretKey::generate();
+    let spend_info = cashu::nuts::nut00::SpendInfo::bearer(k.clone());
+    let proof = Proof {
+        amount: Amount::from(8),
+        keyset_id,
+        secret: Secret::from_point(&k.public_key()),
+        c: cashu::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"v3 wallet proof").into(),
+        witness: None,
+        dleq: None,
+        p2pk_e: None,
+        spend_info: Some(spend_info.clone()),
+    };
+    let proof_info =
+        ProofInfo::new(proof, test_mint_url(), State::Unspent, CurrencyUnit::Sat).unwrap();
+
+    db.update_proofs(vec![proof_info.clone()], vec![])
+        .await
+        .unwrap();
+
+    let proofs = db.get_proofs_by_ys(vec![proof_info.y]).await.unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(proofs[0].proof.spend_info, Some(spend_info));
     assert_eq!(proofs[0], proof_info);
 }
 
@@ -2054,6 +2095,7 @@ macro_rules! wallet_db_test {
             add_melt_quote_keeps_payment_proof,
             add_and_get_proofs,
             v3_proof_witness_round_trips,
+            v3_proof_spend_info_round_trips,
             get_proofs_in_transaction,
             update_proofs,
             update_proofs_state,
