@@ -605,11 +605,14 @@ fn validate_database_config(settings: &config::Settings) -> Result<()> {
         }
 
         #[cfg(feature = "postgres")]
-        cdk_postgres::PgConfig::new(&pg_config.url, pg_config.tls_mode.as_deref(), None, None)
-            .validate()
-            .map_err(|err| {
-                anyhow!("Invalid PostgreSQL configuration [database.postgres]: {err}")
-            })?;
+        cdk_postgres::PgConfig::new(
+            &pg_config.url,
+            pg_config.tls_mode.as_deref(),
+            pg_config.max_connections,
+            pg_config.connection_timeout_seconds,
+        )
+        .validate()
+        .map_err(|err| anyhow!("Invalid PostgreSQL configuration [database.postgres]: {err}"))?;
     }
 
     Ok(())
@@ -834,8 +837,8 @@ fn validate_auth_config(settings: &config::Settings) -> Result<()> {
         cdk_postgres::PgConfig::new(
             &auth_pg_config.url,
             auth_pg_config.tls_mode.as_deref(),
-            None,
-            None,
+            auth_pg_config.max_connections,
+            auth_pg_config.connection_timeout_seconds,
         )
         .validate()
         .map_err(|err| {
@@ -4807,6 +4810,38 @@ backend = "fakewallet"
         assert!(err.to_string().contains("PostgreSQL URL is required"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn test_validate_postgres_config_rejects_zero_connection_timeout() {
+        let mut settings = config::Settings::default();
+        settings.database.engine = DatabaseEngine::Postgres;
+        settings.database.postgres = Some(config::PostgresConfig {
+            url: "postgresql://user:password@localhost:5432/cdk_mint".to_owned(),
+            connection_timeout_seconds: Some(0),
+            ..Default::default()
+        });
+        let err = validate_database_config(&settings)
+            .expect_err("zero database connection_timeout_seconds must be rejected");
+        assert!(err.to_string().contains("[database.postgres]"));
+
+        settings.auth = Some(config::Auth {
+            auth_enabled: true,
+            openid_discovery: "https://auth.example/.well-known/openid-configuration".to_owned(),
+            openid_client_id: "cdk-mint".to_owned(),
+            ..Default::default()
+        });
+        settings.auth_database = Some(config::AuthDatabase {
+            postgres: Some(config::PostgresAuthConfig {
+                url: "postgresql://user:password@localhost:5432/cdk_auth".to_owned(),
+                connection_timeout_seconds: Some(0),
+                ..Default::default()
+            }),
+        });
+        let err = validate_auth_config(&settings)
+            .expect_err("zero auth database connection_timeout_seconds must be rejected");
+        assert!(err.to_string().contains("[auth_database.postgres]"));
     }
 
     #[cfg(feature = "fakewallet")]
