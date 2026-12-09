@@ -654,6 +654,7 @@
             '';
             ffi = mkDepsCiLayer "ffi" ''
               cargo build --profile ci -p cdk-ffi --bins --lib
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
               cargo build --profile ci -p cdk-ffi-dart --bins --lib
               cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
               cargo build --profile ci -p cdk-ffi-go --lib
@@ -870,6 +871,49 @@
               python3 crates/cdk-ffi/tests/test_payment_request.py
               mkdir -p $out
             '';
+
+        # Python package bindings: builds cdk-ffi-python cdylib + generates Python module
+        cdkFfiPython = craneLib.mkCargoDerivation (
+          commonCraneArgs
+          // {
+            pname = "cdk-ffi-python";
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
+            buildPhaseCargoCommand = ''
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
+
+              # Build both libcdk_ffi_python and uniffi-bindgen-python in one ci-profile pass
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
+
+              CDK_FFI_LIB="target/ci/libcdk_ffi_python.$LIB_EXT"
+              if [ ! -f "$CDK_FFI_LIB" ]; then
+                echo "ERROR: Could not find $CDK_FFI_LIB"
+                ls -la target/ci/libcdk_ffi* || true
+                exit 1
+              fi
+
+              # Generate Python bindings without recompiling in debug mode
+              ./target/ci/uniffi-bindgen-python generate \
+                --library "$CDK_FFI_LIB" \
+                --language python \
+                --out-dir target/python-package-bindings \
+                --no-format
+
+              if ! grep -q "class Wallet" target/python-package-bindings/cdk_ffi.py; then
+                echo "ERROR: uniffi-bindgen-python produced no usable bindings"
+                exit 1
+              fi
+            '';
+            doCheck = false;
+            installPhaseCommand = ''
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
+              mkdir -p $out
+              cp target/python-package-bindings/cdk_ffi.py $out/
+              cp "target/ci/libcdk_ffi_python.$LIB_EXT" $out/
+            '';
+            doInstallCargoArtifacts = false;
+          }
+        );
 
         # Dart FFI bindings: builds cdk-ffi-dart cdylib + generates Dart source
         dartBindings = craneLib.mkCargoDerivation (
@@ -1826,6 +1870,7 @@
           examples = examplesPackage;
           # Language bindings (cached cdylib + uniffi codegen)
           python-bindings = pythonBindings;
+          cdk-ffi-python = cdkFfiPython;
           dart-bindings = dartBindings;
           kotlin-bindings = kotlinBindings;
           go-bindings = goBindings;

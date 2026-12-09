@@ -746,14 +746,20 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v5
-      - uses: cachix/cachix-action@v17
-        with:
-          name: cashudevkit
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          useDaemon: false
-        continue-on-error: true
+      - name: Build native library and generate bindings
+        run: |
+          set -euo pipefail
+          result=$(nix build -L .#cdk-ffi-python --print-out-paths --no-link | tee "$RUNNER_TEMP/cdk-cache-paths.txt")
+          echo "CDK_PYTHON_BINDINGS_DIR=$result" >> "$GITHUB_ENV"
       - name: Build the wheel and test it
-        run: nix develop --fallback -i -L .#ffi --command just test-python
+        run: nix develop --fallback -i -k CDK_PYTHON_BINDINGS_DIR -L .#ffi --command just test-python
+      - name: Push Python bindings to Attic
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
+        run: nix shell .#attic-client --command misc/attic_push.sh "$RUNNER_TEMP/cdk-cache-paths.txt"
 
   dart-binding-tests:
     name: "Dart binding tests"
