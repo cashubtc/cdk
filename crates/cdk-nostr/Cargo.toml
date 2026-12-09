@@ -44,7 +44,6 @@ url = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
 
 [dev-dependencies]
-chrono = "0.4"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "test-util"] }
 tracing-subscriber = { workspace = true }
 web-time = { workspace = true }
