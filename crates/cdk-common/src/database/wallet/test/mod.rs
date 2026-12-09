@@ -15,7 +15,10 @@ use cashu::{Amount, CurrencyUnit, MeltQuoteState, MintQuoteState, SecretKey};
 
 use super::*;
 use crate::mint_url::MintUrl;
-use crate::nuts::{Id, KeySetInfo, Keys, MintInfo, Proof, State};
+use crate::nuts::{
+    Id, KeySetInfo, Keys, MintInfo, P2PKWitness, Proof, ProofDleq, SpendingConditions, State,
+    Witness,
+};
 use crate::wallet::{
     MeltQuote, MintQuote, OperationData, ProofInfo, SwapOperationData, SwapSagaState, Transaction,
     TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
@@ -898,6 +901,347 @@ where
     assert!(proofs.is_empty());
 }
 
+/// Test upserting a batch larger than SQLWalletDatabase's multi-row insert batch size
+pub async fn update_proofs_large_batch<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let p2pk = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+    let op_created = uuid::Uuid::new_v4();
+    let op_used = uuid::Uuid::new_v4();
+
+    // 130 proofs crosses 3 SQL insert batches (58 + 58 + 14), including a partial final batch.
+    let mut proofs = Vec::with_capacity(130);
+    for idx in 0..130_u32 {
+        let mut proof_info = test_proof_info(keyset_id, u64::from(idx) + 1, mint_url.clone());
+        proof_info.state = match idx % 3 {
+            0 => State::Unspent,
+            1 => State::Pending,
+            _ => State::Spent,
+        };
+        if idx % 2 == 0 {
+            proof_info.derivation_index = Some(idx);
+        }
+        if idx % 5 == 0 {
+            proof_info.spending_condition = Some(p2pk.clone());
+            proof_info.proof.witness = Some(Witness::P2PKWitness(P2PKWitness {
+                signatures: vec![format!("sig-{idx}")],
+            }));
+            proof_info.proof.p2pk_e = Some(SecretKey::generate().public_key());
+        }
+        if idx % 7 == 0 {
+            proof_info.proof.dleq = Some(ProofDleq::new(
+                SecretKey::generate(),
+                SecretKey::generate(),
+                SecretKey::generate(),
+            ));
+            proof_info.created_by_operation = Some(op_created);
+            proof_info.used_by_operation = Some(op_used);
+        }
+        proofs.push(proof_info);
+    }
+
+    db.update_proofs(proofs.clone(), vec![]).await.unwrap();
+
+    let stored = db.get_proofs(None, None, None, None).await.unwrap();
+    assert_eq!(stored.len(), proofs.len());
+
+    let stored_by_y: HashMap<_, _> = stored.into_iter().map(|p| (p.y, p)).collect();
+    for expected in &proofs {
+        let actual = stored_by_y
+            .get(&expected.y)
+            .expect("all proofs in large batch should be stored");
+        assert_eq!(actual.proof.amount, expected.proof.amount);
+        assert_eq!(actual.state, expected.state);
+        assert_eq!(actual.derivation_index, expected.derivation_index);
+        assert_eq!(actual.spending_condition, expected.spending_condition);
+        assert_eq!(actual.proof.witness, expected.proof.witness);
+        assert_eq!(actual.proof.p2pk_e, expected.proof.p2pk_e);
+        assert_eq!(actual.proof.dleq.is_some(), expected.proof.dleq.is_some());
+        assert_eq!(actual.created_by_operation, expected.created_by_operation);
+        assert_eq!(actual.used_by_operation, expected.used_by_operation);
+    }
+
+    // Update a slice spanning across batch boundaries and remove another disjoint slice.
+    let mut updated: Vec<ProofInfo> = proofs[50..70].to_vec();
+    for proof in &mut updated {
+        proof.state = State::Spent;
+        proof.derivation_index = None;
+    }
+    let removed_ys: Vec<_> = proofs[0..10].iter().map(|p| p.y).collect();
+
+    db.update_proofs(updated, removed_ys).await.unwrap();
+
+    let remaining = db.get_proofs(None, None, None, None).await.unwrap();
+    assert_eq!(remaining.len(), 120);
+    let remaining_by_y: HashMap<_, _> = remaining.into_iter().map(|p| (p.y, p)).collect();
+    for removed in &proofs[0..10] {
+        assert!(!remaining_by_y.contains_key(&removed.y));
+    }
+    for original in &proofs[50..70] {
+        let after = remaining_by_y
+            .get(&original.y)
+            .expect("updated proof should remain stored");
+        assert_eq!(after.state, State::Spent);
+        // Upserting `None` must preserve any previously stored `derivation_index`.
+        assert_eq!(after.derivation_index, original.derivation_index);
+    }
+}
+
+/// Test duplicate `y` entries within a single `update_proofs` call, including
+/// `derivation_index` preservation and duplicates spanning across insert batches.
+pub async fn update_proofs_duplicate_y<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+
+    // Case 1: New row with `[Some(5), None]` keeps last state and carries index 5.
+    let mut dup1_first = test_proof_info(keyset_id, 10, mint_url.clone());
+    dup1_first.state = State::Unspent;
+    dup1_first.derivation_index = Some(5);
+    let mut dup1_last = dup1_first.clone();
+    dup1_last.state = State::Pending;
+    dup1_last.derivation_index = None;
+
+    // Case 2: New row with `[Some(1), Some(9), None]` keeps last state and carries index 9.
+    let mut dup2_first = test_proof_info(keyset_id, 20, mint_url.clone());
+    dup2_first.state = State::Unspent;
+    dup2_first.derivation_index = Some(1);
+    let mut dup2_mid = dup2_first.clone();
+    dup2_mid.state = State::Reserved;
+    dup2_mid.derivation_index = Some(9);
+    let mut dup2_last = dup2_first.clone();
+    dup2_last.state = State::Spent;
+    dup2_last.derivation_index = None;
+
+    // Case 3: Existing row with `Some(7)` updated by `[None, None]` preserves index 7.
+    let mut existing = test_proof_info(keyset_id, 30, mint_url.clone());
+    existing.state = State::Unspent;
+    existing.derivation_index = Some(7);
+    db.update_proofs(vec![existing.clone()], vec![])
+        .await
+        .unwrap();
+    let mut existing_upd1 = existing.clone();
+    existing_upd1.state = State::Pending;
+    existing_upd1.derivation_index = None;
+    let mut existing_upd2 = existing.clone();
+    existing_upd2.state = State::Spent;
+    existing_upd2.derivation_index = None;
+
+    // Case 4: Duplicate spanning past `INSERT_BATCH_SIZE` (58).
+    let mut cross_first = test_proof_info(keyset_id, 40, mint_url.clone());
+    cross_first.state = State::Unspent;
+    cross_first.derivation_index = Some(42);
+    let mut cross_last = cross_first.clone();
+    cross_last.state = State::PendingSpent;
+    cross_last.derivation_index = None;
+
+    let mut batch = vec![
+        cross_first.clone(),
+        dup1_first.clone(),
+        dup1_last.clone(),
+        dup2_first.clone(),
+        dup2_mid,
+        dup2_last.clone(),
+        existing_upd1,
+        existing_upd2,
+    ];
+    for idx in 0..65 {
+        batch.push(test_proof_info(keyset_id, idx + 100, mint_url.clone()));
+    }
+    batch.push(cross_last.clone());
+
+    db.update_proofs(batch, vec![]).await.unwrap();
+
+    let fetched = db
+        .get_proofs_by_ys(vec![dup1_first.y, dup2_first.y, existing.y, cross_first.y])
+        .await
+        .unwrap();
+    assert_eq!(fetched.len(), 4);
+    let by_y: HashMap<_, _> = fetched.into_iter().map(|p| (p.y, p)).collect();
+
+    assert_eq!(by_y[&dup1_first.y].state, State::Pending);
+    assert_eq!(by_y[&dup1_first.y].derivation_index, Some(5));
+
+    assert_eq!(by_y[&dup2_first.y].state, State::Spent);
+    assert_eq!(by_y[&dup2_first.y].derivation_index, Some(9));
+
+    assert_eq!(by_y[&existing.y].state, State::Spent);
+    assert_eq!(by_y[&existing.y].derivation_index, Some(7));
+
+    assert_eq!(by_y[&cross_first.y].state, State::PendingSpent);
+    assert_eq!(by_y[&cross_first.y].derivation_index, Some(42));
+}
+
+/// Test combined proof filters across `mint_url`, `unit`, `state`, and `spending_conditions`.
+pub async fn filter_proofs_combined<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint1 = test_mint_url();
+    let mint2 = test_mint_url_2();
+    let keyset_id = test_keyset_id();
+    let cond1 = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+    let cond2 = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+
+    let make =
+        |mint: &MintUrl, unit: CurrencyUnit, state: State, cond: Option<SpendingConditions>| {
+            let mut p =
+                ProofInfo::new(test_proof(keyset_id, 10), mint.clone(), state, unit).unwrap();
+            p.spending_condition = cond;
+            p
+        };
+
+    let p_m1_sat_unspent_none = make(&mint1, CurrencyUnit::Sat, State::Unspent, None);
+    let p_m1_sat_unspent_c1 = make(
+        &mint1,
+        CurrencyUnit::Sat,
+        State::Unspent,
+        Some(cond1.clone()),
+    );
+    let p_m1_sat_pending_c2 = make(
+        &mint1,
+        CurrencyUnit::Sat,
+        State::Pending,
+        Some(cond2.clone()),
+    );
+    let p_m1_sat_spent_none = make(&mint1, CurrencyUnit::Sat, State::Spent, None);
+    let p_m1_msat_unspent_none = make(&mint1, CurrencyUnit::Msat, State::Unspent, None);
+    let p_m2_sat_unspent_c1 = make(
+        &mint2,
+        CurrencyUnit::Sat,
+        State::Unspent,
+        Some(cond1.clone()),
+    );
+
+    db.update_proofs(
+        vec![
+            p_m1_sat_unspent_none.clone(),
+            p_m1_sat_unspent_c1.clone(),
+            p_m1_sat_pending_c2.clone(),
+            p_m1_sat_spent_none.clone(),
+            p_m1_msat_unspent_none.clone(),
+            p_m2_sat_unspent_c1.clone(),
+        ],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // mint1 + Sat + [Unspent, Pending] + None (any spending condition) -> 3 proofs
+    let res = db
+        .get_proofs(
+            Some(mint1.clone()),
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent, State::Pending]),
+            None,
+        )
+        .await
+        .unwrap();
+    let ys: Vec<_> = res.iter().map(|p| p.y).collect();
+    assert_eq!(ys.len(), 3);
+    assert!(ys.contains(&p_m1_sat_unspent_none.y));
+    assert!(ys.contains(&p_m1_sat_unspent_c1.y));
+    assert!(ys.contains(&p_m1_sat_pending_c2.y));
+
+    // mint1 + Sat + [Unspent] + Some(vec![]) (unconditioned only) -> 1 proof
+    let res = db
+        .get_proofs(
+            Some(mint1.clone()),
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent]),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].y, p_m1_sat_unspent_none.y);
+
+    // mint1 + Sat + [Unspent] + Some(vec![cond1]) -> 1 proof
+    let res = db
+        .get_proofs(
+            Some(mint1.clone()),
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent]),
+            Some(vec![cond1.clone()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].y, p_m1_sat_unspent_c1.y);
+
+    // All mints + Sat + [Unspent, Pending] + Some(vec![cond1, cond2]) -> 3 conditioned proofs
+    let res = db
+        .get_proofs(
+            None,
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent, State::Pending]),
+            Some(vec![cond1.clone(), cond2.clone()]),
+        )
+        .await
+        .unwrap();
+    let ys: Vec<_> = res.iter().map(|p| p.y).collect();
+    assert_eq!(ys.len(), 3);
+    assert!(ys.contains(&p_m1_sat_unspent_c1.y));
+    assert!(ys.contains(&p_m1_sat_pending_c2.y));
+    assert!(ys.contains(&p_m2_sat_unspent_c1.y));
+
+    // mint1 + Msat + [Unspent] + Some(vec![]) -> 1 proof
+    let res = db
+        .get_proofs(
+            Some(mint1.clone()),
+            Some(CurrencyUnit::Msat),
+            Some(vec![State::Unspent]),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].y, p_m1_msat_unspent_none.y);
+
+    // Non-matching combination
+    let res = db
+        .get_proofs(
+            Some(mint2),
+            Some(CurrencyUnit::Msat),
+            Some(vec![State::Unspent]),
+            Some(vec![cond2]),
+        )
+        .await
+        .unwrap();
+    assert!(res.is_empty());
+}
+
+/// Test that `get_proofs` returns an empty result when `state` is `Some(vec![])`.
+pub async fn filter_proofs_empty_state<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let proof_info = test_proof_info(keyset_id, 100, mint_url.clone());
+
+    db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+    let empty = db.get_proofs(None, None, Some(vec![]), None).await.unwrap();
+    assert!(empty.is_empty());
+
+    let empty_combined = db
+        .get_proofs(
+            Some(mint_url),
+            Some(CurrencyUnit::Sat),
+            Some(vec![]),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+    assert!(empty_combined.is_empty());
+}
+
 // =============================================================================
 // Balance Tests
 // =============================================================================
@@ -998,6 +1342,18 @@ where
     let counter1 = db.increment_keyset_counter(&keyset_id_1, 0).await.unwrap();
 
     assert_eq!(counter1, 5);
+}
+
+/// Test reading keyset counter with zero increment on missing and existing keysets.
+pub async fn increment_keyset_counter_zero<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let keyset_id = test_keyset_id();
+
+    assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 0);
+    assert_eq!(db.increment_keyset_counter(&keyset_id, 4).await.unwrap(), 4);
+    assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 4);
 }
 
 /// Test incrementing a derivation counter.
@@ -1307,6 +1663,100 @@ where
         .await
         .unwrap();
     assert_eq!(transactions.len(), 1);
+}
+
+/// Test filtering transactions across `mint_url`, `direction`, and `unit` combinations.
+pub async fn filter_transactions_combined<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint1 = test_mint_url();
+    let mint2 = test_mint_url_2();
+
+    let make = |mint: &MintUrl, direction: TransactionDirection, unit: CurrencyUnit| {
+        let mut tx = test_transaction(mint.clone(), direction);
+        tx.unit = unit;
+        tx.ys = vec![
+            SecretKey::generate().public_key(),
+            SecretKey::generate().public_key(),
+        ];
+        tx
+    };
+
+    let tx_m1_in_sat = make(&mint1, TransactionDirection::Incoming, CurrencyUnit::Sat);
+    let tx_m1_out_sat = make(&mint1, TransactionDirection::Outgoing, CurrencyUnit::Sat);
+    let tx_m1_in_msat = make(&mint1, TransactionDirection::Incoming, CurrencyUnit::Msat);
+    let tx_m2_out_msat = make(&mint2, TransactionDirection::Outgoing, CurrencyUnit::Msat);
+
+    for tx in [
+        &tx_m1_in_sat,
+        &tx_m1_out_sat,
+        &tx_m1_in_msat,
+        &tx_m2_out_msat,
+    ] {
+        db.add_transaction(tx.clone()).await.unwrap();
+    }
+
+    // Filter by unit alone
+    let msat = db
+        .list_transactions(None, None, Some(CurrencyUnit::Msat))
+        .await
+        .unwrap();
+    let msat_ids: Vec<_> = msat.iter().map(Transaction::id).collect();
+    assert_eq!(msat_ids.len(), 2);
+    assert!(msat_ids.contains(&tx_m1_in_msat.id()));
+    assert!(msat_ids.contains(&tx_m2_out_msat.id()));
+
+    // Filter by mint + direction
+    let m1_in = db
+        .list_transactions(
+            Some(mint1.clone()),
+            Some(TransactionDirection::Incoming),
+            None,
+        )
+        .await
+        .unwrap();
+    let m1_in_ids: Vec<_> = m1_in.iter().map(Transaction::id).collect();
+    assert_eq!(m1_in_ids.len(), 2);
+    assert!(m1_in_ids.contains(&tx_m1_in_sat.id()));
+    assert!(m1_in_ids.contains(&tx_m1_in_msat.id()));
+
+    // Filter by direction + unit
+    let out_msat = db
+        .list_transactions(
+            None,
+            Some(TransactionDirection::Outgoing),
+            Some(CurrencyUnit::Msat),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_msat.len(), 1);
+    assert_eq!(out_msat[0].id(), tx_m2_out_msat.id());
+    assert_eq!(out_msat[0].ys, tx_m2_out_msat.ys);
+
+    // Filter by all three: mint + direction + unit
+    let exact = db
+        .list_transactions(
+            Some(mint1.clone()),
+            Some(TransactionDirection::Outgoing),
+            Some(CurrencyUnit::Sat),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].id(), tx_m1_out_sat.id());
+    assert_eq!(exact[0].ys, tx_m1_out_sat.ys);
+
+    // Non-matching combination
+    let none = db
+        .list_transactions(
+            Some(mint2),
+            Some(TransactionDirection::Incoming),
+            Some(CurrencyUnit::Sat),
+        )
+        .await
+        .unwrap();
+    assert!(none.is_empty());
 }
 
 /// Test removing transaction
@@ -2023,10 +2473,12 @@ macro_rules! wallet_db_test {
             update_proofs_state,
             filter_proofs_by_unit,
             filter_proofs_by_state,
+            update_proofs_large_batch,
             get_balance,
             get_balance_by_state,
             increment_keyset_counter,
             keyset_counter_isolation,
+            increment_keyset_counter_zero,
             increment_derivation_counter,
             derivation_counters_are_independent,
             derivation_counter_is_atomic,
@@ -2038,6 +2490,7 @@ macro_rules! wallet_db_test {
             same_proofs_in_different_sagas,
             list_transactions,
             filter_transactions_by_mint,
+            filter_transactions_combined,
             remove_transaction,
             kvstore_write_and_read,
             kvstore_list,

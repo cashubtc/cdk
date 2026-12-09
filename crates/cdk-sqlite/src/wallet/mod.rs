@@ -748,4 +748,96 @@ mod tests {
         // Verify that fully paid and issued quote is not returned
         assert!(!quote_ids.contains(&"quote_fully_paid"));
     }
+
+    #[tokio::test]
+    async fn update_proofs_duplicate_y() {
+        cdk_common::database::wallet::test::update_proofs_duplicate_y(
+            provide_db("update_proofs_duplicate_y".to_owned()).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filter_proofs_combined() {
+        cdk_common::database::wallet::test::filter_proofs_combined(
+            provide_db("filter_proofs_combined".to_owned()).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filter_proofs_empty_state() {
+        cdk_common::database::wallet::test::filter_proofs_empty_state(
+            provide_db("filter_proofs_empty_state".to_owned()).await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn get_proofs_empty_spending_conditions_includes_unparsable_column() {
+        use cdk_common::mint_url::MintUrl;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, SecretKey, SpendingConditions};
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::Amount;
+
+        let path = std::env::temp_dir().join(format!(
+            "cdk-unparsable-spending-condition-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let db = WalletSqliteDatabase::new(&path).await.expect("open db");
+        let conn = rusqlite::Connection::open(&path).expect("open raw sqlite");
+
+        let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");
+        let keyset_id = Id::from_str("00deadbeef123456").expect("keyset id");
+        let proof = Proof::new(
+            Amount::from(64),
+            keyset_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let proof_info = ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Sat)
+            .expect("proof info");
+
+        db.update_proofs(vec![proof_info.clone()], vec![])
+            .await
+            .expect("insert proof");
+
+        // Corrupt spending_condition to non-NULL unparsable JSON so row decoding yields `None`.
+        conn.execute(
+            "UPDATE proof SET spending_condition = 'not-valid-json' WHERE y = ?1",
+            [proof_info.y.to_bytes().to_vec()],
+        )
+        .expect("corrupt spending_condition");
+
+        // Empty `Some(vec![])` filter matches rows that decode to `spending_condition: None`.
+        let matched = db
+            .get_proofs(
+                Some(mint_url.clone()),
+                Some(CurrencyUnit::Sat),
+                Some(vec![State::Unspent]),
+                Some(vec![]),
+            )
+            .await
+            .expect("query empty spending conditions");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].y, proof_info.y);
+        assert!(matched[0].spending_condition.is_none());
+
+        // Non-empty spending conditions filter excludes the unparsable row.
+        let cond = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let unmatched = db
+            .get_proofs(
+                Some(mint_url),
+                Some(CurrencyUnit::Sat),
+                Some(vec![State::Unspent]),
+                Some(vec![cond]),
+            )
+            .await
+            .expect("query specific spending condition");
+        assert!(unmatched.is_empty());
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 }
