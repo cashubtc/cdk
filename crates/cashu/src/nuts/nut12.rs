@@ -116,16 +116,15 @@ fn derive_deterministic_nonce(
     blinded_message: &PublicKey,  // B'
     mint_secret_key: &SecretKey,  // a
 ) -> Result<SecretKey, Error> {
-    for counter in u8::MIN..=u8::MAX {
-        let mut message = Vec::with_capacity(16 + (3 * 65) + 1);
-        message.extend_from_slice(b"Cashu_DLEQ_R_v1");
-        message.extend_from_slice(&mint_secret_key.public_key().to_uncompressed_bytes());
-        message.extend_from_slice(&blinded_message.to_uncompressed_bytes());
-        message.extend_from_slice(&blinded_signature.to_uncompressed_bytes());
-        message.push(counter);
+    let mut base_engine = HmacEngine::<sha256::Hash>::new(mint_secret_key.as_secret_bytes());
+    base_engine.input(b"Cashu_DLEQ_R_v1");
+    base_engine.input(&mint_secret_key.public_key().to_uncompressed_bytes());
+    base_engine.input(&blinded_message.to_uncompressed_bytes());
+    base_engine.input(&blinded_signature.to_uncompressed_bytes());
 
-        let mut engine = HmacEngine::<sha256::Hash>::new(mint_secret_key.as_secret_bytes());
-        engine.input(&message);
+    for counter in u8::MIN..=u8::MAX {
+        let mut engine = base_engine.clone();
+        engine.input(&[counter]);
         let hmac_result = hmac::Hmac::<sha256::Hash>::from_engine(engine);
         let result_bytes = hmac_result.to_byte_array();
 

@@ -56,8 +56,9 @@ impl SecretKey {
 
     /// Generate random secp256k1 secret key.
     pub fn generate() -> Self {
-        let (secret_key, _) = SECP256K1.generate_keypair(&mut OsRng);
-        Self { inner: secret_key }
+        Self {
+            inner: secp256k1::SecretKey::new(&mut OsRng),
+        }
     }
 
     /// Borrow the underlying secp256k1 secret key.
@@ -174,7 +175,6 @@ impl<'de> Deserialize<'de> for SecretKey {
 impl Drop for SecretKey {
     fn drop(&mut self) {
         self.inner.non_secure_erase();
-        tracing::trace!("Secret Key dropped.");
     }
 }
 
