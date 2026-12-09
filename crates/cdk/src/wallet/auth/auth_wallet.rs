@@ -15,8 +15,8 @@ use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut22::MintAuthRequest;
 use crate::nuts::{
-    nut12, AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit, KeySetInfo, LegacyDleq,
-    PreMintSecrets, Proofs, ProtectedEndpoint, State,
+    nut12, verify_blind_signatures, AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit,
+    KeySetInfo, LegacyDleq, PreMintSecrets, Proofs, ProtectedEndpoint, State,
 };
 use crate::wallet::mint_connector::AuthHttpClient;
 use crate::wallet::mint_metadata_cache::MintMetadataCache;
@@ -471,6 +471,7 @@ impl AuthWallet {
                     premint_secrets.secrets.len()
                 )));
             }
+            let mut checks = Vec::with_capacity(mint_res.signatures.len());
             for (sig, premint) in mint_res.signatures.iter().zip(&premint_secrets.secrets) {
                 if sig.amount != premint.blinded_message.amount {
                     return Err(Error::InvalidMintResponse(format!(
@@ -488,18 +489,15 @@ impl AuthWallet {
 
                 let keys = self.load_keyset_keys(sig.keyset_id).await?;
                 let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
-                match sig.verify_signature(
-                    key,
-                    premint.blinded_message.blinded_secret,
-                    LegacyDleq::Required,
-                ) {
-                    Ok(()) => (),
-                    Err(nut12::Error::MissingDleqProof) => {
-                        tracing::warn!("Signature for bat returned without dleq proof.");
-                        return Err(Error::DleqProofNotProvided);
-                    }
-                    Err(_) => return Err(Error::CouldNotVerifyDleq),
+                checks.push((sig, key, premint.blinded_message.blinded_secret));
+            }
+            match verify_blind_signatures(checks, LegacyDleq::Required) {
+                Ok(()) => (),
+                Err(nut12::Error::MissingDleqProof) => {
+                    tracing::warn!("Signature for bat returned without dleq proof.");
+                    return Err(Error::DleqProofNotProvided);
                 }
+                Err(_) => return Err(Error::CouldNotVerifyDleq),
             }
         }
 
@@ -599,7 +597,8 @@ mod tests {
             0,
             None,
             KeySetVersion::Version00,
-        );
+        )
+        .unwrap();
 
         KeySet {
             id: mint_keyset.id,

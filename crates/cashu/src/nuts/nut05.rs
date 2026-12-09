@@ -11,6 +11,9 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::nut00::transaction::{
+    blinded_outputs, proof_inputs, Error as TransactionError, Transaction, TransactionOutput,
+};
 use super::nut00::{
     strip_wallet_metadata, BlindSignature, BlindedMessage, CurrencyUnit, PaymentMethod, Proofs,
 };
@@ -140,11 +143,40 @@ impl<Q> MeltRequest<Q> {
 
 impl<Q> MeltRequest<Q>
 where
+    Q: fmt::Display,
+{
+    /// The melt's transaction: proof inputs to the melt quote and any blank
+    /// change outputs
+    ///
+    /// `quote_amount` is the quote's amount plus the fee reserve the request
+    /// selects, read from the mint's quote state.
+    pub fn transaction(&self, quote_amount: Amount) -> Result<Transaction, TransactionError> {
+        self.transaction_with_fee_index(quote_amount, self.fee_index)
+    }
+
+    /// Build the transcript using the fee option selected on the stored quote.
+    pub fn transaction_with_fee_index(
+        &self,
+        quote_amount: Amount,
+        fee_index: Option<u32>,
+    ) -> Result<Transaction, TransactionError> {
+        let mut outputs = vec![TransactionOutput::MeltQuote {
+            amount: quote_amount,
+            quote_id: self.quote.to_string(),
+            fee_index,
+        }];
+        outputs.extend(blinded_outputs(self.outputs.as_deref().unwrap_or_default()));
+        Transaction::new(proof_inputs(&self.inputs)?, outputs)
+    }
+}
+
+impl<Q> MeltRequest<Q>
+where
     Q: Serialize + DeserializeOwned,
 {
     /// Create new [`MeltRequest`]
     ///
-    /// Strips wallet-only proof metadata (`dleq` and `p2pk_e`) from `inputs`.
+    /// Strips wallet-only proof metadata (`dleq`, `p2pk_e`, and `spend_info`) from `inputs`.
     pub fn new(quote: Q, inputs: Proofs, outputs: Option<Vec<BlindedMessage>>) -> Self {
         Self {
             quote,

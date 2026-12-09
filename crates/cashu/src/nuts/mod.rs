@@ -29,7 +29,6 @@ pub mod nut25;
 pub mod nut26;
 #[cfg(all(feature = "wallet", feature = "nostr"))]
 pub mod nut27;
-#[cfg(feature = "wallet")]
 pub mod nut28;
 pub mod nut29;
 pub mod nut30;
@@ -72,7 +71,9 @@ pub use nut10::{
     SpendingConditions,
 };
 pub use nut11::{P2PKWitness, SigFlag};
-pub use nut12::{verify_proof_signatures, BlindSignatureDleq, LegacyDleq, ProofDleq};
+pub use nut12::{
+    verify_blind_signatures, verify_proof_signatures, BlindSignatureDleq, LegacyDleq, ProofDleq,
+};
 pub use nut14::HTLCWitness;
 pub use nut15::{Mpp, MppMethodSettings, Settings as NUT15Settings};
 pub use nut16::{TokenUrDecoder, TokenUrEncoder};
