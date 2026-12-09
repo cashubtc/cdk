@@ -712,6 +712,104 @@ async fn test_request_builder_with_headers() {
 }
 
 #[tokio::test]
+async fn test_request_builder_header_then_json_sends_single_content_type() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let address = listener.local_addr().expect("listener address");
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).expect("read request");
+            assert!(read > 0, "unexpected EOF before headers finished");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            assert!(buffer.len() < 16 * 1024, "request headers too large");
+        };
+
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let content_length: usize = headers
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("valid content-length"))
+            })
+            .unwrap_or(0);
+
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            let read = stream.read(&mut chunk).expect("read request body");
+            assert!(read > 0, "unexpected EOF before body finished");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+
+        let body = buffer[body_start..body_start + content_length].to_vec();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("write response");
+
+        (headers, body)
+    });
+
+    let client = HttpClient::new();
+    let url = format!("http://{address}/api/json");
+    let payload = TestPayload {
+        name: "single-header".to_string(),
+        value: 7,
+    };
+
+    let response = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .expect("request should succeed");
+
+    assert_eq!(response.status(), 200);
+
+    let (headers, body) = server.join().expect("server thread finished");
+    let content_type_values: Vec<&str> = headers
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim())
+        })
+        .collect();
+
+    assert_eq!(
+        content_type_values.len(),
+        1,
+        "expected a single Content-Type header, got {content_type_values:?} in:\n{headers}"
+    );
+    assert!(
+        content_type_values[0]
+            .to_ascii_lowercase()
+            .starts_with("application/json"),
+        "unexpected Content-Type value: {:?}",
+        content_type_values[0]
+    );
+
+    let received: TestPayload = serde_json::from_slice(&body).expect("valid JSON body");
+    assert_eq!(received, payload);
+}
+
+#[tokio::test]
 async fn test_request_builder_post_with_form() {
     let mut server = mockito::Server::new_async().await;
 
