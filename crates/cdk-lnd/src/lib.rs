@@ -34,11 +34,11 @@ use lnrpc::{FeeLimit, Hop, MppRecord};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
-mod client;
+pub mod client;
 pub mod error;
 
 mod proto;
-pub(crate) use proto::{lnrpc, routerrpc};
+pub use proto::{lnrpc, routerrpc};
 
 use crate::lnrpc::invoice::InvoiceState;
 
