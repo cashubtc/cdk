@@ -1,10 +1,31 @@
-#[allow(clippy::all, clippy::pedantic, clippy::restriction, clippy::nursery)]
-#[allow(dead_code)]
-pub(crate) mod lnrpc {
+/// LND `lnrpc` protobuf definitions and gRPC client types.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::restriction,
+    clippy::nursery,
+    missing_docs,
+    rustdoc::bare_urls,
+    rustdoc::broken_intra_doc_links,
+    rustdoc::invalid_html_tags,
+    dead_code
+)]
+pub mod lnrpc {
     tonic::include_proto!("lnrpc");
 }
 
-#[allow(clippy::all, clippy::pedantic, clippy::restriction, clippy::nursery)]
-pub(crate) mod routerrpc {
+/// LND `routerrpc` protobuf definitions and gRPC client types.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::restriction,
+    clippy::nursery,
+    missing_docs,
+    rustdoc::bare_urls,
+    rustdoc::broken_intra_doc_links,
+    rustdoc::invalid_html_tags,
+    dead_code
+)]
+pub mod routerrpc {
     tonic::include_proto!("routerrpc");
 }
