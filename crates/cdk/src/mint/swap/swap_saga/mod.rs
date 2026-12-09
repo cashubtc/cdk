@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -351,25 +352,64 @@ async fn sign_with_recovery_lease(
         return signing.await;
     }
 
+    sign_while_renewing(signing, SWAP_RECOVERY_INTERVAL, || {
+        renew_swap_recovery_lease(db, operation_id)
+    })
+    .await
+}
+
+/// Renews the recovery lease on a swap saga.
+///
+/// Returns `Ok(false)` when the saga no longer exists, which means another
+/// replica has already recovered it.
+async fn renew_swap_recovery_lease(
+    db: &DynMintDatabase,
+    operation_id: &uuid::Uuid,
+) -> Result<bool, Error> {
+    #[cfg(test)]
+    if crate::test_helpers::mint::take_fail_for("SWAP_LEASE_RENEW") {
+        return Err(Error::Internal);
+    }
+    let mut tx = db.begin_transaction().await?;
+    let Some(mut saga) = tx.get_saga_for_update(operation_id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let state = saga.state.clone();
+    tx.update_acquired_saga(&mut saga, state).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Waits for `signing` while renewing the saga's recovery lease every `interval`.
+///
+/// A failed renewal is logged and retried on the next tick: the lease outlives
+/// several intervals, and finalize checks that the saga still exists under its
+/// row lock before committing. Signing is abandoned only once the saga is gone.
+async fn sign_while_renewing<S, R, F>(
+    signing: S,
+    interval: Duration,
+    mut renew: R,
+) -> Result<Vec<cdk_common::BlindSignature>, Error>
+where
+    S: Future<Output = Result<Vec<cdk_common::BlindSignature>, Error>>,
+    R: FnMut() -> F,
+    F: Future<Output = Result<bool, Error>>,
+{
     tokio::pin!(signing);
-    let mut heartbeat = interval_at(
-        Instant::now() + SWAP_RECOVERY_INTERVAL,
-        SWAP_RECOVERY_INTERVAL,
-    );
+    let mut heartbeat = interval_at(Instant::now() + interval, interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             result = &mut signing => return result,
-            _ = heartbeat.tick() => {
-                let mut tx = db.begin_transaction().await?;
-                let Some(mut saga) = tx.get_saga_for_update(operation_id).await? else {
-                    return Err(Error::InvalidOperationState);
-                };
-                let state = saga.state.clone();
-                tx.update_acquired_saga(&mut saga, state).await?;
-                tx.commit().await?;
-            }
+            _ = heartbeat.tick() => match renew().await {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::InvalidOperationState),
+                Err(err) => {
+                    tracing::warn!("Could not renew swap recovery lease: {}", err);
+                }
+            },
         }
     }
 }
