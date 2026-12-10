@@ -14,7 +14,7 @@ use paste::paste;
 use tracing::instrument;
 
 use crate::auth::AuthHeader;
-use crate::ws::main_websocket;
+use crate::ws::{self, main_websocket};
 use crate::MintState;
 
 /// Macro to add cache to endpoint
@@ -138,7 +138,10 @@ pub(crate) async fn ws_handler(
         .await
         .map_err(into_response)?;
 
-    Ok(ws.on_upgrade(|ws| main_websocket(ws, state)))
+    Ok(ws
+        .max_message_size(ws::MAX_WS_MESSAGE_SIZE)
+        .max_frame_size(ws::MAX_WS_FRAME_SIZE)
+        .on_upgrade(|ws| main_websocket(ws, state)))
 }
 
 /// Check whether a proof is spent already or is pending in a transaction
