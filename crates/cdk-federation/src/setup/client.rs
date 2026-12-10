@@ -342,27 +342,7 @@ impl FederationSetupHttpClient {
         nonce: FederationSetupCorrelationNonce,
         max_response_bytes: usize,
     ) -> Result<cdk_http_client::RawResponse, HttpError> {
-        #[cfg(feature = "iroh")]
-        if url.scheme() == "iroh" {
-            let client = self.iroh_client.as_ref().ok_or_else(|| {
-                HttpError::Other("setup Iroh endpoint is not initialized".to_string())
-            })?;
-            return client
-                .request_raw(
-                    http::Method::GET,
-                    url,
-                    &setup_iroh_headers(authorization, nonce, false)?,
-                    bytes::Bytes::new(),
-                    max_response_bytes,
-                )
-                .await
-                .map_err(HttpError::from);
-        }
-        self.client
-            .get(url.as_str())
-            .header("authorization", authorization)
-            .header(FEDERATION_SETUP_CORRELATION_HEADER, nonce.to_string())
-            .send_bounded(max_response_bytes)
+        self.send_once(url, authorization, nonce, None, max_response_bytes)
             .await
     }
 
@@ -374,30 +354,58 @@ impl FederationSetupHttpClient {
         body: Vec<u8>,
         max_response_bytes: usize,
     ) -> Result<cdk_http_client::RawResponse, HttpError> {
+        self.send_once(url, authorization, nonce, Some(body), max_response_bytes)
+            .await
+    }
+
+    async fn send_once(
+        &self,
+        url: Url,
+        authorization: &str,
+        nonce: FederationSetupCorrelationNonce,
+        body: Option<Vec<u8>>,
+        max_response_bytes: usize,
+    ) -> Result<cdk_http_client::RawResponse, HttpError> {
         #[cfg(feature = "iroh")]
         if url.scheme() == "iroh" {
             let client = self.iroh_client.as_ref().ok_or_else(|| {
                 HttpError::Other("setup Iroh endpoint is not initialized".to_string())
             })?;
+            let (method, is_json, payload) = match body {
+                Some(body) => (http::Method::POST, true, bytes::Bytes::from(body)),
+                None => (http::Method::GET, false, bytes::Bytes::new()),
+            };
             return client
                 .request_raw(
-                    http::Method::POST,
+                    method,
                     url,
-                    &setup_iroh_headers(authorization, nonce, true)?,
-                    bytes::Bytes::from(body),
+                    &setup_iroh_headers(authorization, nonce, is_json)?,
+                    payload,
                     max_response_bytes,
                 )
                 .await
                 .map_err(HttpError::from);
         }
-        let payload: serde_json::Value = serde_json::from_slice(&body)?;
-        self.client
-            .post(url.as_str())
-            .header("authorization", authorization)
-            .header(FEDERATION_SETUP_CORRELATION_HEADER, nonce.to_string())
-            .json(&payload)
-            .send_bounded(max_response_bytes)
-            .await
+        match body {
+            Some(body) => {
+                let payload: serde_json::Value = serde_json::from_slice(&body)?;
+                self.client
+                    .post(url.as_str())
+                    .header("authorization", authorization)
+                    .header(FEDERATION_SETUP_CORRELATION_HEADER, nonce.to_string())
+                    .json(&payload)
+                    .send_bounded(max_response_bytes)
+                    .await
+            }
+            None => {
+                self.client
+                    .get(url.as_str())
+                    .header("authorization", authorization)
+                    .header(FEDERATION_SETUP_CORRELATION_HEADER, nonce.to_string())
+                    .send_bounded(max_response_bytes)
+                    .await
+            }
+        }
     }
 
     async fn retry_request<T, F, Fut>(&self, mut request: F) -> Result<T, FederationSetupHttpError>
@@ -472,14 +480,7 @@ fn random_correlation_nonce() -> Result<FederationSetupCorrelationNonce, Federat
 }
 
 fn url_policy_for(invitation: &FederationSetupInvitation) -> FederationSetupUrlPolicy {
-    match invitation
-        .coordinator_url
-        .to_string()
-        .starts_with("http://")
-    {
-        true => FederationSetupUrlPolicy::AllowInsecureLocalhost,
-        false => FederationSetupUrlPolicy::RequireSecureTransport,
-    }
+    super::ceremony::url_policy_for_url(&invitation.coordinator_url)
 }
 
 fn map_transport_error(error: HttpError) -> FederationSetupHttpError {

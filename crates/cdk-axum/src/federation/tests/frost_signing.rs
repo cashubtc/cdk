@@ -206,17 +206,18 @@ async fn run_live_signing_case(
                 derivation: derivation.clone(),
             })
             .expect("register application");
-        let runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            [
-                (context.clone(), authorization.clone(), derivation.clone()),
-                (
-                    retry_context.clone(),
-                    retry_authorization.clone(),
-                    derivation.clone(),
-                ),
-            ],
-        );
+        let runtime =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                [
+                    (context.clone(), authorization.clone(), derivation.clone()),
+                    (
+                        retry_context.clone(),
+                        retry_authorization.clone(),
+                        derivation.clone(),
+                    ),
+                ],
+            );
         let mut state =
             federation_route_state_for_private(public_config.clone(), private.clone()).await;
         state
@@ -258,10 +259,11 @@ async fn run_live_signing_case(
         private_configs[0].clone(),
     )
     .expect("peer client");
-    let coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
-        &client,
-        public.clone(),
-    );
+    let coordinator =
+        cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+            &client,
+            public.clone(),
+        );
     let (local_member_id, local_mint, local_runtime) =
         local_signer.expect("first member local signer");
     let coordinator =
@@ -408,7 +410,7 @@ async fn catching_up_member_refuses_frost_commitments_before_nonce_creation() {
         vec![cdk_federation::test_support::cdk_frost::MemberId::new(1).expect("first signer")],
     );
     let manager = Arc::new(tokio::sync::Mutex::new(manager));
-    let runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
+    let runtime = cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
         BTreeMap::from([(1, Arc::clone(&manager))]),
         [(context, authorization, derivation)],
     );
@@ -553,7 +555,9 @@ async fn frost_coordinator_rejects_threshold_minus_one_before_transport() {
     )
     .expect("peer client");
     let coordinator =
-        super::super::frost_signing::FederationFrostSigningCoordinator::new(&client, public);
+        cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+            &client, public,
+        );
     assert!(coordinator
         .sign(&public_config, &context, &derivation, &authorization)
         .await
@@ -665,10 +669,11 @@ async fn bark_custody_transport_rotates_attempts_and_retries_exact_results() {
                 derivation: derivation.clone(),
             })
             .expect("register Bark test application");
-        let runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            accepted.clone(),
-        );
+        let runtime =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                accepted.clone(),
+            );
         let mut state =
             federation_route_state_for_private(public_config.clone(), private.clone()).await;
         state.federation.set_frost_signing_for_test(Some(runtime));
@@ -695,8 +700,10 @@ async fn bark_custody_transport_rotates_attempts_and_retries_exact_results() {
         },
     )
     .expect("bounded Bark peer client");
-    let coordinator =
-        super::super::bark_custody::FederationBarkCustodyCoordinator::new(&client, public.clone());
+    let coordinator = cdk_federation::custody::bark_custody::FederationBarkCustodyCoordinator::new(
+        &client,
+        public.clone(),
+    );
 
     coordinator
         .collect_virtual_musig_commitments(
@@ -1003,10 +1010,11 @@ async fn run_live_batch_signing_case(
                 entries: entries.clone(),
             })
             .expect("register multi-input adapter");
-        let runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            fixed_authorizations.clone(),
-        );
+        let runtime =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                fixed_authorizations.clone(),
+            );
         let mut state =
             federation_route_state_for_private(public_config.clone(), private.clone()).await;
         state
@@ -1062,11 +1070,12 @@ async fn run_live_batch_signing_case(
     .expect("peer client");
     let (local_member_id, local_mint, local_runtime) =
         local_signer.expect("first member local signer");
-    let coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
-        &client,
-        public.clone(),
-    )
-    .with_local_signer(local_member_id, local_mint.as_ref(), &local_runtime);
+    let coordinator =
+        cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+            &client,
+            public.clone(),
+        )
+        .with_local_signer(local_member_id, local_mint.as_ref(), &local_runtime);
 
     let started = tokio::time::Instant::now();
     let signatures = coordinator
@@ -1394,10 +1403,11 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
                     .expect("authorization adapter"),
             )
             .expect("register onchain application");
-        let signing = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            [],
-        );
+        let signing =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                [],
+            );
         state.federation.set_frost_signing_for_test(Some(signing));
         let wallet_scope = FederatedWalletScope::new(
             config.federation_id.to_bytes(),
@@ -1722,28 +1732,29 @@ async fn multi_input_onchain_bdk_transaction_signs_in_two_batch_fanouts_with_red
     .expect("client");
 
     let started = tokio::time::Instant::now();
-    let signed =
-        super::super::frost_signing::FederationFrostSigningCoordinator::new(&client, app_public)
-            .with_local_signer(
-                runtime.member_id(),
-                state.mint.as_ref(),
-                state.federation.frost_signing().expect("signing runtime"),
-            )
-            .sign_accepted_transaction(
-                state,
-                &wallets[coord_idx],
-                proposal.proposal_id().expect("proposal id"),
-                attempt,
-                plan.signer_set
-                    .iter()
-                    .map(|member| {
-                        cdk_federation::test_support::cdk_frost::MemberId::new(member.get())
-                            .expect("signer")
-                    })
-                    .collect(),
-            )
-            .await
-            .expect("6-input on-chain transaction batch signs and finalizes");
+    let signed = cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+        &client, app_public,
+    )
+    .with_local_signer(
+        runtime.member_id(),
+        state.mint.as_ref(),
+        state.federation.frost_signing().expect("signing runtime"),
+    )
+    .sign_accepted_transaction(
+        state,
+        &wallets[coord_idx],
+        proposal.proposal_id().expect("proposal id"),
+        attempt,
+        plan.signer_set
+            .iter()
+            .map(|member| {
+                cdk_federation::test_support::cdk_frost::MemberId::new(member.get())
+                    .expect("signer")
+            })
+            .collect(),
+    )
+    .await
+    .expect("6-input on-chain transaction batch signs and finalizes");
     let elapsed = started.elapsed();
 
     assert_eq!(signed.input_signatures.len(), input_count);
@@ -1960,10 +1971,11 @@ async fn bark_custody_rejects_arbitrary_message_oracle() {
                 FederationBarkFrostRegistrationAdapter::new(&bark_app).expect("bark adapter"),
             )
             .expect("register bark adapter");
-        let signing_runtime = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            [],
-        );
+        let signing_runtime =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                [],
+            );
         let mut state =
             federation_route_state_for_private(public_config.clone(), private.clone()).await;
         // Seed accepted applied journal entry + reserved VTXO + active action in Bark store.
@@ -2128,10 +2140,11 @@ async fn bark_custody_rejects_arbitrary_message_oracle() {
     .expect("auth request");
 
     // 1) Non-actor Member 3 must be rejected even with a forged transcript.
-    let coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
-        &attacker_client,
-        bark_public.clone(),
-    );
+    let coordinator =
+        cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+            &attacker_client,
+            bark_public.clone(),
+        );
     let result = coordinator
         .sign(
             &public_config,
@@ -2149,10 +2162,11 @@ async fn bark_custody_rejects_arbitrary_message_oracle() {
     let actor_client =
         FederationRestPeerClient::new(transport, &public_config, private_configs[0].clone())
             .expect("actor client");
-    let actor_coordinator = super::super::frost_signing::FederationFrostSigningCoordinator::new(
-        &actor_client,
-        bark_public,
-    );
+    let actor_coordinator =
+        cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
+            &actor_client,
+            bark_public,
+        );
     let actor_result = actor_coordinator
         .sign(
             &public_config,
@@ -2413,10 +2427,11 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
                     .expect("adapter"),
             )
             .expect("register");
-        let signing = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            [],
-        );
+        let signing =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                [],
+            );
         state.federation.set_frost_signing_for_test(Some(signing));
         let directory = tempfile::tempdir().expect("dir");
         let wallet_scope = FederatedWalletScope::new(
@@ -2684,7 +2699,7 @@ async fn round3_aggregate_batch_succeeds_after_transaction_signed_and_rejects_mi
         .expect("accepted")
         .clone();
 
-    let signed = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+    let signed = cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
         &client,
         app_public.clone(),
     )
@@ -2978,10 +2993,11 @@ async fn non_coordinator_cannot_commit_or_abort_onchain_frost_signing() {
                     .expect("adapter"),
             )
             .expect("register");
-        let signing = super::super::frost_signing::FederationFrostSigningRuntime::for_test(
-            BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
-            [],
-        );
+        let signing =
+            cdk_federation::custody::frost_signing::FederationFrostSigningRuntime::for_test(
+                BTreeMap::from([(1, Arc::new(tokio::sync::Mutex::new(manager)))]),
+                [],
+            );
         state.federation.set_frost_signing_for_test(Some(signing));
         let directory = tempfile::tempdir().expect("dir");
         let wallet_scope = FederatedWalletScope::new(
@@ -3382,7 +3398,7 @@ async fn non_coordinator_cannot_commit_or_abort_onchain_frost_signing() {
         coord_runtime.private_config().clone(),
     )
     .expect("coord client");
-    let signed = super::super::frost_signing::FederationFrostSigningCoordinator::new(
+    let signed = cdk_federation::custody::frost_signing::FederationFrostSigningCoordinator::new(
         &coord_client,
         app_public,
     )

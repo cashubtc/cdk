@@ -18,6 +18,9 @@ use cdk::federation::{
     FederationJournalCatchUpResponse, FederationMaterializedStateDigest,
     FEDERATION_REST_API_VERSION,
 };
+use cdk_federation::FederationInvalidOperationSource;
+#[cfg(test)]
+use cdk_federation::FederationInvalidOperationSourceKind;
 use serde::Serialize;
 use tracing::instrument;
 
@@ -26,9 +29,6 @@ use crate::MintState;
 use cdk::federation::{
     FederationConfig, FederationMaterializedStateSnapshot, FederationPeerStatus,
 };
-
-#[allow(unused_imports)]
-pub(crate) use cdk_federation::*;
 
 mod aleph_bft_routes;
 mod backup_routes;
@@ -78,7 +78,7 @@ use self::operator_routes::{
 };
 #[cfg(feature = "federation-bdk")]
 use self::operator_routes::{post_wallet_rebroadcast, post_wallet_transaction_status};
-pub(super) use self::private_request::admit_private_request;
+pub(super) use self::private_request::{admit_private_request, sign_federation_response};
 pub use self::setup::create_federation_setup_router;
 use self::state_transfer_routes::{post_state_transfer, post_state_transfer_window};
 use self::status_routes::{post_local_status, post_status};

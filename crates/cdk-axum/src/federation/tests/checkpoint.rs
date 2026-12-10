@@ -5,12 +5,12 @@ use super::*;
 #[test]
 fn checkpoint_transfer_budget_rejects_oversize_and_overflow() {
     assert_eq!(
-        super::super::sync_loop::checked_checkpoint_transfer_bytes(40, 2, 42)
+        cdk_federation::sync::sync_loop::checked_checkpoint_transfer_bytes(40, 2, 42)
             .expect("transfer exactly at budget"),
         42
     );
     assert!(matches!(
-        super::super::sync_loop::checked_checkpoint_transfer_bytes(40, 3, 42),
+        cdk_federation::sync::sync_loop::checked_checkpoint_transfer_bytes(40, 3, 42),
         Err(FederationError::Checkpoint(
             FederationCheckpointError::CatchUpTooLarge {
                 resource: "transfer batch",
@@ -20,7 +20,7 @@ fn checkpoint_transfer_budget_rejects_oversize_and_overflow() {
         ))
     ));
     assert!(matches!(
-        super::super::sync_loop::checked_checkpoint_transfer_bytes(u64::MAX, 1, u64::MAX),
+        cdk_federation::sync::sync_loop::checked_checkpoint_transfer_bytes(u64::MAX, 1, u64::MAX),
         Err(FederationError::Checkpoint(
             FederationCheckpointError::CatchUpTooLarge {
                 resource: "transfer batch",
@@ -79,7 +79,7 @@ fn checkpoint_page_byte_limit_trims_only_at_complete_verified_units() {
             > cdk::federation::FEDERATION_MAX_CHECKPOINT_CATCH_UP_PAGE_BYTES
     );
 
-    let fitted = super::super::catch_up_routes::fit_checkpoint_page_to_byte_limit(response)
+    let fitted = cdk_federation::sync::catch_up_pages::fit_checkpoint_page_to_byte_limit(response)
         .expect("fit checkpoint page at complete unit");
     fitted
         .ensure_within_checkpoint_page_limit()
@@ -104,17 +104,17 @@ fn checkpoint_page_byte_limit_trims_only_at_complete_verified_units() {
 #[test]
 fn checkpoint_page_cursor_checks_reject_no_progress_and_overflow() {
     assert!(matches!(
-        super::super::sync_loop::checked_checkpoint_page_cursors(7, 9, 0, 0),
+        cdk_federation::sync::sync_loop::checked_checkpoint_page_cursors(7, 9, 0, 0),
         Err(FederationError::CatchUpNoProgress { index: 7 })
     ));
     assert!(matches!(
-        super::super::sync_loop::checked_checkpoint_page_cursors(u64::MAX, 9, 1, 0),
+        cdk_federation::sync::sync_loop::checked_checkpoint_page_cursors(u64::MAX, 9, 1, 0),
         Err(FederationError::Checkpoint(
             FederationCheckpointError::Invalid { .. }
         ))
     ));
     assert!(matches!(
-        super::super::sync_loop::checked_checkpoint_page_cursors(7, u64::MAX, 0, 1),
+        cdk_federation::sync::sync_loop::checked_checkpoint_page_cursors(7, u64::MAX, 0, 1),
         Err(FederationError::Checkpoint(
             FederationCheckpointError::Invalid { .. }
         ))
@@ -448,7 +448,7 @@ async fn checkpoint_catch_up_resumes_after_each_durable_page_restart() {
             .is_none());
 
         let (restarted_consensus, restarted_sequences) =
-            crate::create_federation_runtime_state(&state.mint)
+            cdk_federation::create_federation_runtime_state(&state.mint)
                 .await
                 .expect("restart from durable checkpoint page");
         state.federation.member_mut_for_test().consensus =

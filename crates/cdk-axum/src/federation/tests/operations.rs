@@ -57,7 +57,7 @@ async fn aleph_bft_public_submit_stays_gated_when_sync_is_healthy_without_live_s
     state.mark_federation_healthy().await;
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
     assert!(!state.federation_aleph_bft_live_session_active().await);
     assert!(!state.federation_aleph_bft_network_inbound_active().await);
@@ -109,7 +109,7 @@ async fn aleph_bft_live_session_opens_queueing_but_still_waits_for_finalized_uni
     state.federation.member_mut_for_test().peer_sync_config = sync_config;
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
     assert!(!state.federation_aleph_bft_live_session_active().await);
     assert!(!state.federation_aleph_bft_network_inbound_active().await);
@@ -191,7 +191,7 @@ async fn aleph_bft_startup_does_not_restore_transient_healthy_status() {
     first_state.mark_federation_healthy().await;
     assert!(matches!(
         first_state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
 
     let restored_state = federation_route_state_for_private_with_db_and_aleph_bft(
@@ -203,7 +203,7 @@ async fn aleph_bft_startup_does_not_restore_transient_healthy_status() {
     .await;
     assert!(matches!(
         restored_state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
+        Some(cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
     ));
 
     let quote_id = QuoteId::new();
@@ -245,7 +245,7 @@ async fn aleph_bft_startup_restore_requires_quorum_even_with_manual_live_session
     .await;
     assert!(matches!(
         restored_state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
+        Some(cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
     ));
 
     let sync_config = FederationPeerSyncConfig {
@@ -267,7 +267,7 @@ async fn aleph_bft_startup_restore_requires_quorum_even_with_manual_live_session
     restored_state.restore_federation_startup_readiness().await;
     assert_eq!(
         restored_state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
+        Some(cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
     );
 
     let quote_id = QuoteId::new();
@@ -326,7 +326,7 @@ async fn quorum_reconciliation_marks_new_live_session_healthy() {
 
     assert_eq!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     );
     assert!(state.federation.live_session_active().await);
     halt_current_federation_aleph_bft_session(&state, "test complete").await;
@@ -379,7 +379,7 @@ async fn quorum_reconciliation_replaces_stale_live_session() {
 
     assert_eq!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     );
     assert_eq!(
         local_peer_status(&state)
@@ -989,7 +989,7 @@ async fn onchain_reconciliation_failure_does_not_halt_finalized_application() {
     time::timeout(Duration::from_secs(20), async {
         loop {
             for state in [&session.first_state, &session.second_state] {
-                if let Some(crate::FederationSyncStatus::Halted { reason }) =
+                if let Some(cdk_federation::FederationSyncStatus::Halted { reason }) =
                     state.federation_sync_status().await
                 {
                     halt_reason = Some(reason);
@@ -1034,7 +1034,7 @@ async fn onchain_reconciliation_failure_does_not_halt_finalized_application() {
     for state in [&session.first_state, &session.second_state] {
         assert!(!matches!(
             state.federation_sync_status().await,
-            Some(crate::FederationSyncStatus::Halted { .. })
+            Some(cdk_federation::FederationSyncStatus::Halted { .. })
         ));
         assert!(state.federation_aleph_bft_live_session_active().await);
         assert!(state.federation_aleph_bft_network_inbound_active().await);
@@ -1270,7 +1270,7 @@ async fn permanent_apply_contention_transitions_to_bounded_operator_repairable_s
     let mut first_halt_reason = None;
     time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Some(crate::FederationSyncStatus::Halted { reason }) =
+            if let Some(cdk_federation::FederationSyncStatus::Halted { reason }) =
                 session.first_state.federation_sync_status().await
             {
                 first_halt_reason = Some(reason);
@@ -1580,7 +1580,7 @@ async fn aleph_bft_duplicate_after_lost_waiters_returns_journal_duplicate() {
 
     // Simulate a restart after accepted apply where in-memory waiters/cache are gone.
     state.federation.member_mut_for_test().notifications =
-        Arc::new(crate::FederationOperationNotifications::default());
+        Arc::new(cdk_federation::FederationOperationNotifications::default());
     assert_eq!(state.federation_pending_response_waiter_count(), 0);
     assert_eq!(state.federation_response_cache_entry_count(), 0);
 
@@ -1685,7 +1685,7 @@ async fn aleph_bft_duplicate_after_sqlite_restart_returns_journal_duplicate_afte
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("replay restarted AlephBFT runtime");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -2053,7 +2053,7 @@ async fn startup_replays_accepted_but_unapplied_journal_entry_to_same_state_dige
     );
 
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("runtime state replay");
     restarted_state.federation.member_mut_for_test().consensus =

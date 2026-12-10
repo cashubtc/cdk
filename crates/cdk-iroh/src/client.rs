@@ -92,7 +92,10 @@ impl IrohClient {
         let (mut sender, driver) = hyper::client::conn::http1::Builder::new()
             .handshake(stream)
             .await
-            .map_err(|_| Error::Http)?;
+            .map_err(|error| {
+                tracing::debug!(error = %error, "Iroh HTTP/1.1 client handshake failed");
+                Error::Http
+            })?;
         let driver = AbortOnDropHandle::new(tokio::spawn(driver));
 
         let mut builder = Request::builder()
@@ -102,7 +105,10 @@ impl IrohClient {
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
-        let request = builder.body(Full::new(body)).map_err(|_| Error::Http)?;
+        let request = builder.body(Full::new(body)).map_err(|error| {
+            tracing::debug!(error = %error, "failed to construct Iroh HTTP request");
+            Error::Http
+        })?;
         let response = match tokio::time::timeout(
             self.node.config().timeouts.response_headers,
             sender.send_request(request),
@@ -110,7 +116,8 @@ impl IrohClient {
         .await
         {
             Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
+                tracing::debug!(error = %error, "Iroh HTTP request send failed");
                 driver.abort();
                 return Err(Error::Http);
             }
@@ -180,7 +187,8 @@ impl IrohClient {
             };
             let frame = match frame {
                 Ok(frame) => frame,
-                Err(_) => {
+                Err(error) => {
+                    tracing::debug!(error = %error, "Iroh HTTP response body frame error");
                     driver.abort();
                     return Err(Error::Http);
                 }
@@ -202,7 +210,14 @@ impl IrohClient {
         let mut driver = driver;
         match tokio::time::timeout(self.node.config().timeouts.shutdown, &mut driver).await {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(_))) | Ok(Err(_)) => return Err(Error::Http),
+            Ok(Ok(Err(error))) => {
+                tracing::debug!(error = %error, "Iroh HTTP connection driver exited with error");
+                return Err(Error::Http);
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(error = %error, "Iroh HTTP connection driver task failed");
+                return Err(Error::Http);
+            }
             Err(_) => {
                 self.node
                     .metrics_inner()
@@ -217,12 +232,8 @@ impl IrohClient {
     }
 
     async fn open_stream(&self, endpoint_id: crate::EndpointId) -> Result<IrohStream, Error> {
-        let dial_node = self.node.dial_node(endpoint_id).await?;
-        let connection = self
-            .node
-            .pool()
-            .connect(dial_node.endpoint(), endpoint_id)
-            .await?;
+        let dial_endpoint = self.node.dial_endpoint(endpoint_id).await?;
+        let connection = self.node.pool().connect(dial_endpoint, endpoint_id).await?;
         match tokio::time::timeout(
             self.node.config().timeouts.stream_open,
             connection.open_bi(),
@@ -230,7 +241,12 @@ impl IrohClient {
         .await
         {
             Ok(Ok((send, recv))) => Ok(IrohStream::new(send, recv)),
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    peer = %endpoint_id.fmt_short(),
+                    error = %error,
+                    "failed to open Iroh bidirectional stream"
+                );
                 connection.close(0_u32.into(), b"stream open failed");
                 self.node.pool().evict(endpoint_id).await;
                 Err(Error::Stream)
@@ -260,6 +276,20 @@ impl IrohClient {
         .await
     }
 
+    async fn post_encoded_raw(
+        &self,
+        url: Url,
+        auth: Option<AuthToken>,
+        content_type: &'static str,
+        body: Bytes,
+        max_response_bytes: usize,
+    ) -> Result<RawResponse, Error> {
+        let mut headers = auth_headers(auth)?;
+        headers.push((header::CONTENT_TYPE, HeaderValue::from_static(content_type)));
+        self.request_raw(Method::POST, url, &headers, body, max_response_bytes)
+            .await
+    }
+
     /// Sends a JSON POST and collects a bounded raw response.
     pub async fn post_json_raw<P>(
         &self,
@@ -271,16 +301,14 @@ impl IrohClient {
     where
         P: Serialize + Send + Sync,
     {
-        let body = serde_json::to_vec(payload).map_err(|_| Error::Serialization)?;
-        let mut headers = auth_headers(auth)?;
-        headers.push((
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        ));
-        self.request_raw(
-            Method::POST,
+        let body = serde_json::to_vec(payload).map_err(|error| {
+            tracing::debug!(error = %error, "failed to serialize JSON payload for Iroh POST");
+            Error::Serialization
+        })?;
+        self.post_encoded_raw(
             url,
-            &headers,
+            auth,
+            "application/json",
             Bytes::from(body),
             max_response_bytes,
         )
@@ -297,16 +325,14 @@ impl IrohClient {
     where
         P: Serialize + Send + Sync,
     {
-        let body = serde_urlencoded::to_string(payload).map_err(|_| Error::Serialization)?;
-        let mut headers = auth_headers(auth)?;
-        headers.push((
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        ));
-        self.request_raw(
-            Method::POST,
+        let body = serde_urlencoded::to_string(payload).map_err(|error| {
+            tracing::debug!(error = %error, "failed to serialize form payload for Iroh POST");
+            Error::Serialization
+        })?;
+        self.post_encoded_raw(
             url,
-            &headers,
+            auth,
+            "application/x-www-form-urlencoded",
             Bytes::from(body),
             self.node.config().limits.max_response_body_bytes,
         )

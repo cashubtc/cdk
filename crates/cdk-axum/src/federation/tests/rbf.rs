@@ -31,10 +31,10 @@ use cdk_federation::test_support::cdk_frost::{
     MemoryNonceStore, ParticipantKeyManager, SecretEncryptionKey,
 };
 
-use super::super::frost_signing::{
+use super::*;
+use cdk_federation::custody::frost_signing::{
     FederationFrostSigningCoordinator, FederationFrostSigningRuntime,
 };
-use super::*;
 
 #[derive(Default)]
 struct BitcoinBackend {
@@ -1504,27 +1504,22 @@ async fn onchain_mint_quote_collapses_address_allocation_and_quote_into_single_u
         cache: Arc::new(crate::cache::HttpCache::default()),
         node: cdk_federation::FederationNode {
             mint: Arc::clone(&mint),
-            federation: crate::federation::FederationNodeRuntime {
-                transport: crate::default_federation_transport(),
-                membership: crate::federation::FederationMembership::configured(
-                    crate::federation::FederationMemberContext::new(
+            federation: cdk_federation::FederationNodeRuntime::new(
+                cdk_federation::default_federation_transport(),
+                cdk_federation::FederationMembership::configured(
+                    cdk_federation::FederationMemberContext::new(
                         mint,
                         Arc::new(tokio::sync::Mutex::new(consensus)),
                         Arc::new(tokio::sync::Mutex::new(
                             cdk::federation::FederationRestSequenceTracker::new(),
                         )),
-                        crate::FederationPeerSyncConfig::default(),
+                        cdk_federation::FederationPeerSyncConfig::default(),
                     ),
                 ),
-                tasks: crate::federation::services::FederationTaskGroup::default(),
-                payment_observer: crate::federation::FederationPaymentObserver::default(),
-                transaction_broadcaster:
-                    crate::federation::FederationTransactionBroadcaster::default(),
-                wallet_liveness: crate::federation::FederationWalletLivenessWorker::default(),
-                onchain_sync_interval: None,
-                components: crate::federation::runtime_components::FederationRuntimeComponents::new(
+                None,
+                cdk_federation::node::components::FederationRuntimeComponents::new(
                     Some(Arc::new(tokio::sync::Mutex::new(
-                        crate::FederationSyncState::default(),
+                        cdk_federation::FederationSyncState::default(),
                     ))),
                     None,
                     None,
@@ -1533,11 +1528,8 @@ async fn onchain_mint_quote_collapses_address_allocation_and_quote_into_single_u
                     #[cfg(feature = "federation-bark")]
                     None,
                 ),
-                aleph_bft_network_inbound: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_live_session: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_halt_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                finality: cdk_federation::FederationFinalityMode::Local,
-            },
+            )
+            .with_finality(cdk_federation::FederationFinalityMode::Local),
         },
     };
 

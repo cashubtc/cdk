@@ -291,10 +291,13 @@ async fn private_local_status_route_reports_invalid_operation_alerts() {
         .federation_config()
         .expect("federation config")
         .member_id();
-    for _ in 0..crate::FEDERATION_INVALID_OPERATION_ALERT_THRESHOLD {
+    for _ in 0..cdk_federation::FEDERATION_INVALID_OPERATION_ALERT_THRESHOLD {
         state
             .record_federation_invalid_operation_alert(
-                crate::FederationInvalidOperationSource::auth_token("clear", b"secret-token"),
+                cdk_federation::FederationInvalidOperationSource::auth_token(
+                    "clear",
+                    b"secret-token",
+                ),
             )
             .await;
     }
@@ -490,7 +493,7 @@ async fn private_status_routes_read_persisted_journal_after_runtime_reset() {
 
 #[test]
 fn aleph_bft_inbound_network_queue_rejects_flood_beyond_bounded_budget() {
-    crate::FEDERATION_ALEPH_BFT_CHANNEL_CAPACITY_OVERRIDE.store(
+    cdk_federation::FEDERATION_ALEPH_BFT_CHANNEL_CAPACITY_OVERRIDE.store(
         FEDERATION_ALEPH_BFT_CHANNEL_CAPACITY_TEST,
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -524,7 +527,7 @@ struct AlephBftChannelCapacityOverrideGuard;
 
 impl Drop for AlephBftChannelCapacityOverrideGuard {
     fn drop(&mut self) {
-        crate::FEDERATION_ALEPH_BFT_CHANNEL_CAPACITY_OVERRIDE
+        cdk_federation::FEDERATION_ALEPH_BFT_CHANNEL_CAPACITY_OVERRIDE
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -799,7 +802,7 @@ async fn replay_readiness_does_not_override_a_newer_catching_up_state() {
 
     assert_eq!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::CatchingUp {
+        Some(cdk_federation::FederationSyncStatus::CatchingUp {
             peer: peer_private.member_id,
         })
     );
@@ -814,13 +817,13 @@ async fn catching_up_member_blocks_wallet_observer_and_broadcaster_work() {
         .await;
 
     assert!(
-        super::super::payment_observation::FederationPaymentObserver::default()
+        cdk_federation::payments::observation::FederationPaymentObserver::default()
             .run_round(&state)
             .await
             .is_err()
     );
     assert!(
-        super::super::broadcast::FederationTransactionBroadcaster::default()
+        cdk_federation::custody::broadcast::FederationTransactionBroadcaster::default()
             .run_round(&state)
             .await
             .is_err()
@@ -869,13 +872,13 @@ async fn startup_discards_transient_federation_sync_status() {
     restarted
         .federation
         .set_sync_handle(Some(Arc::new(tokio::sync::Mutex::new(
-            crate::FederationSyncState::for_aleph_bft(),
+            cdk_federation::FederationSyncState::for_aleph_bft(),
         ))));
     restarted.restore_federation_startup_readiness().await;
 
     assert_eq!(
         restarted.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
+        Some(cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
     );
 }
 
@@ -1208,7 +1211,7 @@ async fn finalized_item_catch_up_pages_mixed_suffix_without_count_mismatch() {
         )
         .expect("reconstruct finalized history");
         let recovered_entries = consensus.journal().entries();
-        crate::ensure_catch_up_entries_match_recovered_journal(
+        cdk_federation::ensure_catch_up_entries_match_recovered_journal(
             &recovered_entries[client_entry_count..],
             Some(&response),
         )
@@ -1262,7 +1265,7 @@ async fn finalized_item_catch_up_pages_mixed_suffix_without_count_mismatch() {
         client_items,
     )
     .expect("reconstruct full finalized history");
-    let mismatch = crate::ensure_catch_up_entries_match_recovered_journal(
+    let mismatch = cdk_federation::ensure_catch_up_entries_match_recovered_journal(
         full_consensus.journal().entries(),
         Some(&first_page.expect("first page retained")),
     )
@@ -1531,7 +1534,7 @@ async fn poisoned_melt_quote_cannot_starve_observer_round() {
     // The single sequential observer worker must isolate the poisoned quote
     // and still observe the healthy one; the poisoned quote must remain
     // pending rather than being translated into a terminal failure.
-    let observer = super::super::payment_observation::FederationPaymentObserver::default();
+    let observer = cdk_federation::payments::observation::FederationPaymentObserver::default();
     let submitted = observer
         .run_round(&state)
         .await

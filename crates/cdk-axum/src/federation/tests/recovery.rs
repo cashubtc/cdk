@@ -61,7 +61,7 @@ async fn federation_runtime_startup_at_trusted_checkpoint_loads_no_prefix_rows()
         .ensure_matches_current(&manifest)
         .expect("matching backup generation");
 
-    let (checkpoint_consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (checkpoint_consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("checkpoint startup");
     let checkpoint_consensus = checkpoint_consensus.expect("consensus");
@@ -129,7 +129,7 @@ async fn federation_runtime_startup_at_trusted_checkpoint_loads_no_prefix_rows()
             )
     ));
 
-    let (suffix_consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (suffix_consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("checkpoint suffix startup before duplicate");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -167,7 +167,7 @@ async fn federation_runtime_startup_at_trusted_checkpoint_loads_no_prefix_rows()
         .submit_federation_envelope(mint_quote_envelope(&restarted_state, &QuoteId::new()))
         .await
         .expect("persist post-checkpoint suffix");
-    let (consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("checkpoint suffix startup");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -338,7 +338,7 @@ async fn assert_trusted_checkpoint_partial_tail_restart_recovers(
         checkpoint.journal_next_index + terminal_suffix_prefix as u64
     );
 
-    let (restarted, _) = crate::create_federation_runtime_state(&state.mint)
+    let (restarted, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("trusted-checkpoint startup repairs terminal application");
     let repaired_frontier = db
@@ -387,7 +387,7 @@ async fn assert_trusted_checkpoint_partial_tail_restart_recovers(
     let snapshot_after_repair = materialized_state_snapshot(&state)
         .await
         .expect("materialized state after checkpoint repair");
-    crate::create_federation_runtime_state(&state.mint)
+    cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("second startup uses terminal checkpoint tail");
     assert_eq!(
@@ -519,7 +519,7 @@ async fn assert_trusted_checkpoint_suffix_rejects_corruption(alter_consensus_evi
         .await
         .expect("commit corrupted checkpoint suffix");
 
-    let error = crate::create_federation_runtime_state(&state.mint)
+    let error = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect_err("corrupted trusted-checkpoint suffix must fail closed");
     assert!(error
@@ -629,7 +629,7 @@ async fn trusted_checkpoint_startup_rejects_changed_terminal_result() {
     let verified_quorum = quorum
         .verify(&public_config)
         .expect("verify checkpoint quorum");
-    let verifier = crate::FederationCheckpointStartupVerifier {
+    let verifier = cdk_federation::FederationCheckpointStartupVerifier {
         mint: &state.mint,
         config: &public_config,
         member_id: local_private.member_id,
@@ -756,7 +756,7 @@ async fn trusted_checkpoint_restart_replays_rejection_and_later_operation() {
         .await
         .expect("persist rejection checkpoint suffix before application");
 
-    crate::create_federation_runtime_state(&state.mint)
+    cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("startup replays rejection checkpoint suffix");
     let repaired = db
@@ -787,7 +787,7 @@ async fn trusted_checkpoint_restart_replays_rejection_and_later_operation() {
     assert_eq!(frontier.application_next_index, frontier.journal_next_index);
     let application_digest = frontier.application_digest;
 
-    crate::create_federation_runtime_state(&state.mint)
+    cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("second rejection checkpoint startup");
     let stable_rejection = db
@@ -1120,7 +1120,7 @@ async fn startup_recovers_an_interrupted_eligible_checkpoint_capture_once() {
         &seed,
     )
     .await;
-    let (consensus, sequences) = crate::create_federation_runtime_state(&restarted.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&restarted.mint)
         .await
         .expect("restart federation runtime");
     restarted.federation.member_mut_for_test().consensus =
@@ -1268,7 +1268,7 @@ async fn assert_unchanged_checkpoint_polls_do_not_repeat_signature_verification(
             checkpoint
         }
     };
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("restart idle checkpoint member");
     state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
@@ -1760,7 +1760,7 @@ async fn checkpoint_catch_up_applies_bounded_history_and_promotes_target() {
     assert!(staged_frontier.exactly_matches_checkpoint(&checkpoint));
 
     let (restarted_consensus, restarted_sequences) =
-        crate::create_federation_runtime_state(&target.mint)
+        cdk_federation::create_federation_runtime_state(&target.mint)
             .await
             .expect("restart exact staged checkpoint frontier");
     target.federation.member_mut_for_test().consensus =
@@ -2203,7 +2203,7 @@ async fn runtime_components_complete_concurrent_checkpoint_and_finality_work_wit
         let state = state.clone();
         tokio::spawn(async move {
             start.wait().await;
-            super::super::halt_current_federation_aleph_bft_session(
+            cdk_federation::halt_current_federation_aleph_bft_session(
                 &state,
                 "runtime component concurrency test shutdown",
             )
@@ -2451,7 +2451,7 @@ async fn federation_dkg_setup_runtime_has_no_persisted_application_consensus() {
         .expect("DKG setup private config");
     let state = federation_route_state_for_private(public_config.clone(), local_private).await;
 
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("DKG setup runtime state");
 
@@ -2512,7 +2512,7 @@ async fn federation_runtime_startup_rejects_conflicting_public_config_snapshot()
         &mnemonic.to_seed_normalized(""),
     )
     .await;
-    let err = crate::create_federation_runtime_state(&state.mint)
+    let err = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect_err("conflicting config rejected");
     assert!(
@@ -2538,7 +2538,7 @@ async fn federation_runtime_state_replays_persisted_journal_and_dkg_sequences() 
         .await
         .expect("persist DKG sequence");
 
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("runtime state");
     let consensus = consensus.expect("consensus");
@@ -2597,7 +2597,7 @@ async fn federation_runtime_startup_skips_terminal_rejected_entries() {
 
     persist_finalized_aleph_bft_history(&state, &adapter).await;
 
-    let (consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("terminal rejected entry must not block startup");
     let consensus = consensus.expect("consensus");
@@ -2674,7 +2674,7 @@ async fn federation_runtime_startup_reloads_aleph_bft_finalized_items_fail_close
         .expect("quote lookup before startup replay")
         .is_none());
 
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("AlephBFT runtime state");
     let consensus = consensus.expect("consensus");
@@ -3254,7 +3254,7 @@ async fn pre_checkpoint_startup_records_definitive_rejections_and_retries_failed
 
     // Startup without any checkpoint must record the double-spend as Rejected,
     // retry and apply the Failed entry, and boot healthy.
-    let (restarted_consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (restarted_consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("pre-checkpoint startup must not crash-loop on unapplied definitive rejection");
     let restarted_consensus = restarted_consensus.expect("consensus");

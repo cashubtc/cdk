@@ -243,15 +243,11 @@ async fn create_mint_quote_for_route(
         {
             let federation = state.mint.federation_config().ok_or(cdk::Error::Internal)?;
             let quote_id =
-                crate::federation::federated_bark_quote_id(federation.federation_id(), &request)?;
+                cdk_federation::federated_bark_quote_id(federation.federation_id(), &request)?;
             state.mint.check_mint_request_acceptable(&request).await?;
             let (response, request_lookup_id, receive_prepared) =
-                crate::federation::prepare_federated_bark_mint_quote(
-                    &state.node,
-                    quote_id,
-                    request,
-                )
-                .await?;
+                cdk_federation::prepare_federated_bark_mint_quote(&state.node, quote_id, request)
+                    .await?;
             return Ok((response, Some(request_lookup_id), receive_prepared));
         }
         #[cfg(feature = "federation-bdk")]
@@ -495,12 +491,12 @@ async fn process_federation_mint_input(
         .first()
         .map(ToString::to_string)
         .unwrap_or_else(|| "quote-less-mint".to_string());
-    let timer = crate::federation::latency::FederationLatencyTimer::start(
-        crate::federation::latency::FederationLatencyCorrelation::Quote,
+    let timer = cdk::federation::latency::FederationLatencyTimer::start(
+        cdk::federation::latency::FederationLatencyCorrelation::Quote,
         correlation_id,
-        crate::federation::latency::FederationLatencyBackend::Cashu,
-        crate::federation::latency::FederationLatencyDirection::Incoming,
-        crate::federation::latency::FederationLatencyPhase::CashuMint,
+        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyDirection::Incoming,
+        cdk::federation::latency::FederationLatencyPhase::CashuMint,
     );
     let result = async {
         state.ensure_federation_ready_for_public_submit().await?;
@@ -519,8 +515,7 @@ async fn process_federation_mint_input(
         ))
     }
     .await;
-    timer
-        .finish(crate::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
+    timer.finish(cdk::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
     result
 }
 
@@ -538,15 +533,15 @@ async fn ensure_federation_mint_quotes_paid_for_signing(
         return Ok(());
     }
 
-    let timer = crate::federation::latency::FederationLatencyTimer::start(
-        crate::federation::latency::FederationLatencyCorrelation::Quote,
+    let timer = cdk::federation::latency::FederationLatencyTimer::start(
+        cdk::federation::latency::FederationLatencyCorrelation::Quote,
         quote_ids
             .first()
             .map(ToString::to_string)
             .unwrap_or_else(|| "quote-less-mint".to_string()),
-        crate::federation::latency::FederationLatencyBackend::Cashu,
-        crate::federation::latency::FederationLatencyDirection::Incoming,
-        crate::federation::latency::FederationLatencyPhase::MintPaymentWait,
+        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyDirection::Incoming,
+        cdk::federation::latency::FederationLatencyPhase::MintPaymentWait,
     );
     let result = async {
         Box::pin(
@@ -571,11 +566,11 @@ async fn ensure_federation_mint_quotes_paid_for_signing(
     }
     .await;
     let outcome = match &result {
-        Ok(()) => crate::federation::latency::FederationLatencyOutcome::Success,
+        Ok(()) => cdk::federation::latency::FederationLatencyOutcome::Success,
         Err(cdk::Error::PendingQuote) => {
-            crate::federation::latency::FederationLatencyOutcome::Timeout
+            cdk::federation::latency::FederationLatencyOutcome::Timeout
         }
-        Err(_) => crate::federation::latency::FederationLatencyOutcome::Error,
+        Err(_) => cdk::federation::latency::FederationLatencyOutcome::Error,
     };
     timer.finish(outcome);
     result
@@ -1435,12 +1430,12 @@ async fn process_federation_melt_request(
         return Ok(None);
     };
     let envelope = config.melt_operation_async(payload.clone()).await?;
-    let timer = crate::federation::latency::FederationLatencyTimer::start(
-        crate::federation::latency::FederationLatencyCorrelation::Quote,
+    let timer = cdk::federation::latency::FederationLatencyTimer::start(
+        cdk::federation::latency::FederationLatencyCorrelation::Quote,
         payload.quote().to_string(),
-        crate::federation::latency::FederationLatencyBackend::Cashu,
-        crate::federation::latency::FederationLatencyDirection::Outgoing,
-        crate::federation::latency::FederationLatencyPhase::CashuMelt,
+        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyDirection::Outgoing,
+        cdk::federation::latency::FederationLatencyPhase::CashuMelt,
     );
     let result = async {
         #[cfg(feature = "federation-bark")]
@@ -1457,7 +1452,7 @@ async fn process_federation_melt_request(
                     cdk_common::mint::MeltPaymentRequest::Bolt11 { .. }
                 )
             {
-                crate::federation::submit_federated_bark_melt_with_plan(
+                cdk_federation::submit_federated_bark_melt_with_plan(
                     &state.node,
                     envelope.clone(),
                     payload.quote(),
@@ -1496,8 +1491,7 @@ async fn process_federation_melt_request(
         ))
     }
     .await;
-    timer
-        .finish(crate::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
+    timer.finish(cdk::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
     result
 }
 

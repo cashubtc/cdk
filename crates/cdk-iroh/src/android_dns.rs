@@ -1,7 +1,7 @@
 //! Android DNS integration that does not require unsafe JNI bootstrap code.
 
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
@@ -17,29 +17,40 @@ use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 #[derive(Debug, Clone, Copy, Default)]
 struct AndroidSystemDnsResolver;
 
+fn lookup_ip<T, F>(
+    host: String,
+    extract: F,
+) -> Pin<Box<dyn Future<Output = Result<BoxIter<T>, DnsError>> + Send + 'static>>
+where
+    T: Send + 'static,
+    F: Fn(IpAddr) -> Option<T> + Send + 'static,
+{
+    Box::pin(async move {
+        let addresses = tokio::net::lookup_host((host.as_str(), 0))
+            .await
+            .map_err(|_| DnsError::NoResponse {
+                meta: Default::default(),
+            })?;
+        let addresses = addresses
+            .filter_map(|address| extract(address.ip()))
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Err(DnsError::NoResponse {
+                meta: Default::default(),
+            });
+        }
+        Ok(Box::new(addresses.into_iter()) as BoxIter<T>)
+    })
+}
+
 impl Resolver for AndroidSystemDnsResolver {
     fn lookup_ipv4(
         &self,
         host: String,
     ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send + 'static>> {
-        Box::pin(async move {
-            let addresses = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|_| DnsError::NoResponse {
-                    meta: Default::default(),
-                })?;
-            let addresses = addresses
-                .filter_map(|address| match address.ip() {
-                    std::net::IpAddr::V4(address) => Some(address),
-                    std::net::IpAddr::V6(_) => None,
-                })
-                .collect::<Vec<_>>();
-            if addresses.is_empty() {
-                return Err(DnsError::NoResponse {
-                    meta: Default::default(),
-                });
-            }
-            Ok(Box::new(addresses.into_iter()) as BoxIter<Ipv4Addr>)
+        lookup_ip(host, |ip| match ip {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
         })
     }
 
@@ -47,24 +58,9 @@ impl Resolver for AndroidSystemDnsResolver {
         &self,
         host: String,
     ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send + 'static>> {
-        Box::pin(async move {
-            let addresses = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|_| DnsError::NoResponse {
-                    meta: Default::default(),
-                })?;
-            let addresses = addresses
-                .filter_map(|address| match address.ip() {
-                    std::net::IpAddr::V4(_) => None,
-                    std::net::IpAddr::V6(address) => Some(address),
-                })
-                .collect::<Vec<_>>();
-            if addresses.is_empty() {
-                return Err(DnsError::NoResponse {
-                    meta: Default::default(),
-                });
-            }
-            Ok(Box::new(addresses.into_iter()) as BoxIter<Ipv6Addr>)
+        lookup_ip(host, |ip| match ip {
+            IpAddr::V4(_) => None,
+            IpAddr::V6(address) => Some(address),
         })
     }
 

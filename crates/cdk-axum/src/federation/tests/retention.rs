@@ -13,8 +13,8 @@ use cdk_common::database::mint::{
     FederationPaymentObservationSelection,
 };
 use cdk_common::mint::{MeltSagaState, Saga};
-use cdk_federation::retention::is_peer_history_pruned;
-use cdk_federation::sync_loop::run_federation_peer_sync_round;
+use cdk_federation::sync::retention::is_peer_history_pruned;
+use cdk_federation::sync::sync_loop::run_federation_peer_sync_round;
 
 use super::*;
 

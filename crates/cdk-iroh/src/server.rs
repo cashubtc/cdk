@@ -28,9 +28,31 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 
-use crate::{metrics::MetricsInner, Error, IrohNode, IrohStream};
+use crate::{
+    config::{IrohLimits, IrohTimeouts},
+    metrics::MetricsInner,
+    Error, IrohNode, IrohStream,
+};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
+
+const HOP_BY_HOP_HEADERS: [&str; 6] = [
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+];
+
+struct ServerContext {
+    expected_authority: String,
+    cancellation: CancellationToken,
+    stream_admission: Arc<Semaphore>,
+    timeouts: IrohTimeouts,
+    limits: IrohLimits,
+    metrics: Arc<MetricsInner>,
+}
 
 /// Authenticated peer identity inserted into every bridged request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,9 +157,17 @@ where
     B::Error: Into<BoxError>,
 {
     let limits = node.config().limits;
+    let timeouts = node.config().timeouts;
     let connection_admission = Arc::new(Semaphore::new(limits.max_connections));
-    let stream_admission = Arc::new(Semaphore::new(limits.max_streams));
     let peer_admission = Arc::new(PeerAdmission::new(limits.max_connections_per_peer));
+    let context = Arc::new(ServerContext {
+        expected_authority: node.endpoint_id().to_string(),
+        cancellation: cancellation.clone(),
+        stream_admission: Arc::new(Semaphore::new(limits.max_streams)),
+        timeouts,
+        limits,
+        metrics: node.metrics_inner(),
+    });
     let mut connections = JoinSet::new();
 
     loop {
@@ -153,47 +183,36 @@ where
                     break;
                 };
                 let Ok(connection_permit) = connection_admission.clone().try_acquire_owned() else {
-                    node.metrics_inner().admission_rejections.fetch_add(1, Ordering::Relaxed);
+                    context.metrics.admission_rejections.fetch_add(1, Ordering::Relaxed);
                     drop(incoming);
                     continue;
                 };
-                let metrics = node.metrics_inner();
                 let service = service.clone();
-                let expected_authority = node.endpoint_id().to_string();
-                let cancellation = cancellation.clone();
-                let stream_admission = stream_admission.clone();
-                let peer_admission = peer_admission.clone();
-                let node_timeouts = node.config().timeouts;
-                let handshake_timeout = node_timeouts.connect;
+                let context = Arc::clone(&context);
+                let peer_admission = Arc::clone(&peer_admission);
                 connections.spawn(async move {
-                    let connection = match tokio::time::timeout(handshake_timeout, incoming).await {
+                    let connection = match tokio::time::timeout(context.timeouts.connect, incoming).await {
                         Ok(Ok(connection)) => connection,
-                        Ok(Err(_)) => return,
+                        Ok(Err(error)) => {
+                            tracing::debug!(error = %error, "Iroh incoming connection handshake failed");
+                            return;
+                        }
                         Err(_) => {
-                            metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+                            context.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                     };
                     let remote_endpoint_id = connection.remote_id();
                     let Some(peer_guard) = peer_admission.try_admit(remote_endpoint_id) else {
-                        metrics.admission_rejections.fetch_add(1, Ordering::Relaxed);
+                        context.metrics.admission_rejections.fetch_add(1, Ordering::Relaxed);
                         connection.close(0_u32.into(), b"peer admission limit");
                         return;
                     };
-                    let activity = ConnectionActivity::new(metrics.clone());
+                    let activity = ConnectionActivity::new(Arc::clone(&context.metrics));
                     serve_connection(
                         connection,
                         service,
-                        expected_authority,
-                        cancellation,
-                        stream_admission,
-                        node_timeouts.response_headers,
-                        node_timeouts.body_progress,
-                        node_timeouts.request,
-                        node_timeouts.connection_idle,
-                        limits.max_header_bytes,
-                        limits.max_request_body_bytes,
-                        metrics,
+                        context,
                         activity,
                         connection_permit,
                         peer_guard,
@@ -212,20 +231,10 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_connection<S, B>(
     connection: Connection,
     service: S,
-    expected_authority: String,
-    cancellation: CancellationToken,
-    global_stream_admission: Arc<Semaphore>,
-    header_timeout: Duration,
-    body_progress_timeout: Duration,
-    request_timeout: Duration,
-    connection_idle_timeout: Duration,
-    max_header_bytes: usize,
-    max_request_body_bytes: usize,
-    metrics: Arc<MetricsInner>,
+    context: Arc<ServerContext>,
     _activity: ConnectionActivity,
     _connection_permit: OwnedSemaphorePermit,
     _peer_guard: PeerAdmissionGuard,
@@ -239,11 +248,11 @@ async fn serve_connection<S, B>(
 {
     let remote_endpoint_id = connection.remote_id();
     let mut streams = JoinSet::new();
-    let idle = tokio::time::sleep(connection_idle_timeout);
+    let idle = tokio::time::sleep(context.timeouts.connection_idle);
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            () = cancellation.cancelled() => {
+            () = context.cancellation.cancelled() => {
                 connection.close(0_u32.into(), b"shutdown");
                 break;
             }
@@ -252,7 +261,7 @@ async fn serve_connection<S, B>(
                     tracing::warn!(peer = %remote_endpoint_id.fmt_short(), "Iroh stream task terminated unexpectedly");
                 }
                 if streams.is_empty() {
-                    idle.as_mut().reset(Instant::now() + connection_idle_timeout);
+                    idle.as_mut().reset(Instant::now() + context.timeouts.connection_idle);
                 }
             }
             () = &mut idle, if streams.is_empty() => {
@@ -265,7 +274,7 @@ async fn serve_connection<S, B>(
                     break;
                 };
                 let global_permit = tokio::select! {
-                    permit = global_stream_admission.clone().acquire_owned() => {
+                    permit = context.stream_admission.clone().acquire_owned() => {
                         let Ok(permit) = permit else {
                             drop(send);
                             drop(recv);
@@ -273,7 +282,7 @@ async fn serve_connection<S, B>(
                         };
                         permit
                     }
-                    () = cancellation.cancelled() => {
+                    () = context.cancellation.cancelled() => {
                         drop(send);
                         drop(recv);
                         break;
@@ -283,15 +292,8 @@ async fn serve_connection<S, B>(
                     send,
                     recv,
                     service.clone(),
+                    Arc::clone(&context),
                     IrohConnectionInfo { remote_endpoint_id },
-                    expected_authority.clone(),
-                    cancellation.clone(),
-                    header_timeout,
-                    body_progress_timeout,
-                    request_timeout,
-                    max_header_bytes,
-                    max_request_body_bytes,
-                    metrics.clone(),
                     global_permit,
                 ));
             }
@@ -304,20 +306,12 @@ async fn serve_connection<S, B>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_stream<S, B>(
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     service: S,
+    context: Arc<ServerContext>,
     connection_info: IrohConnectionInfo,
-    expected_authority: String,
-    cancellation: CancellationToken,
-    header_timeout: Duration,
-    body_progress_timeout: Duration,
-    request_timeout: Duration,
-    max_header_bytes: usize,
-    max_request_body_bytes: usize,
-    metrics: Arc<MetricsInner>,
     global_permit: OwnedSemaphorePermit,
 ) where
     S: Service<Request<Body>, Response = Response<B>> + Clone + Send + 'static,
@@ -329,48 +323,48 @@ async fn serve_stream<S, B>(
 {
     let stream = TokioIo::new(AdmittedStream::new(
         IrohStream::new(send, recv),
-        metrics.clone(),
+        Arc::clone(&context.metrics),
         global_permit,
     ));
     let request_started = Arc::new(Notify::new());
     let service = ConnectionInfoService {
         inner: service,
         connection_info,
-        expected_authority,
-        max_request_body_bytes,
-        body_progress_timeout,
-        request_timeout,
-        request_started: request_started.clone(),
-        metrics: metrics.clone(),
+        expected_authority: context.expected_authority.clone(),
+        max_request_body_bytes: context.limits.max_request_body_bytes,
+        body_progress_timeout: context.timeouts.body_progress,
+        request_timeout: context.timeouts.request,
+        request_started: Arc::clone(&request_started),
+        metrics: Arc::clone(&context.metrics),
     };
     let service = TowerToHyperService::new(service);
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.max_buf_size(max_header_bytes);
+    builder.max_buf_size(context.limits.max_header_bytes);
     let connection = builder.serve_connection(stream, service).with_upgrades();
     tokio::pin!(connection);
-    let headers = tokio::time::sleep(header_timeout);
+    let headers = tokio::time::sleep(context.timeouts.response_headers);
     tokio::pin!(headers);
     tokio::select! {
         result = &mut connection => {
-            if result.is_err() {
-                tracing::debug!("Iroh HTTP stream ended with a framing error");
+            if let Err(error) = result {
+                tracing::debug!(error = %error, "Iroh HTTP stream ended with a framing error");
             }
             return;
         }
         () = request_started.notified() => {}
         () = &mut headers => {
-            metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+            context.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        () = cancellation.cancelled() => return,
+        () = context.cancellation.cancelled() => return,
     }
     tokio::select! {
         result = &mut connection => {
-            if result.is_err() {
-                tracing::debug!("Iroh HTTP stream ended with a framing error");
+            if let Err(error) = result {
+                tracing::debug!(error = %error, "Iroh HTTP stream ended with a framing error");
             }
         }
-        () = cancellation.cancelled() => {}
+        () = context.cancellation.cancelled() => {}
     }
 }
 
@@ -564,23 +558,19 @@ fn empty_rejection(status: StatusCode) -> Response<Body> {
     response
 }
 
+fn is_websocket_upgrade(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
 fn prepare_response_headers<B>(response: &mut Response<B>) {
-    for name in [
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-    ] {
+    for name in HOP_BY_HOP_HEADERS {
         response.headers_mut().remove(name);
     }
     let websocket_upgrade = response.status() == StatusCode::SWITCHING_PROTOCOLS
-        && response
-            .headers()
-            .get(header::UPGRADE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+        && is_websocket_upgrade(response.headers());
     if !websocket_upgrade {
         response.headers_mut().remove(header::UPGRADE);
         response.headers_mut().insert(
@@ -591,15 +581,10 @@ fn prepare_response_headers<B>(response: &mut Response<B>) {
 }
 
 fn disallowed_hop_by_hop_headers(headers: &hyper::HeaderMap) -> bool {
-    const FORBIDDEN: [&str; 6] = [
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-    ];
-    if FORBIDDEN.iter().any(|name| headers.contains_key(*name)) {
+    if HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
         return true;
     }
 
@@ -611,10 +596,7 @@ fn disallowed_hop_by_hop_headers(headers: &hyper::HeaderMap) -> bool {
                 .split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
         });
-    let websocket_upgrade = headers
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let websocket_upgrade = is_websocket_upgrade(headers);
     match (
         headers.contains_key(header::CONNECTION),
         headers.contains_key(header::UPGRADE),

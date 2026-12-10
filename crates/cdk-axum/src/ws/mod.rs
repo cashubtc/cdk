@@ -610,7 +610,7 @@ mod tests {
             #[cfg(feature = "federation")]
             node: cdk_federation::FederationNode {
                 mint: Arc::clone(&mint),
-                federation: crate::federation::FederationNodeRuntime::disabled(),
+                federation: cdk_federation::FederationNodeRuntime::disabled(),
             },
             mint,
             cache: Arc::new(HttpCache::default()),

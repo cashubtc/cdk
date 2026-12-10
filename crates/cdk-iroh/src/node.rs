@@ -22,7 +22,7 @@ struct NodeInner {
     role: EndpointRole,
     pool: ConnectionPool,
     metrics: Arc<MetricsInner>,
-    self_dial_node: OnceCell<IrohNode>,
+    self_dial_endpoint: OnceCell<Endpoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,23 +63,7 @@ impl IrohNode {
     ) -> Result<Self, Error> {
         validate_config(&config)?;
         let lookup = static_lookup(&config);
-
-        let builder = match (&config.discovery, role) {
-            (DiscoveryMode::N0, EndpointRole::Server) => Endpoint::builder(presets::N0),
-            (DiscoveryMode::N0, EndpointRole::Client) => Endpoint::builder(presets::Minimal)
-                .relay_mode(iroh::endpoint::default_relay_mode())
-                .clear_address_lookup()
-                .address_lookup(PkarrResolver::n0_dns())
-                .address_lookup(DnsAddressLookup::n0_dns()),
-            (DiscoveryMode::Static, _) => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
-                .clear_address_lookup(),
-            (DiscoveryMode::Custom { relay_urls }, _) => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::custom(relay_urls.clone()))
-                .clear_address_lookup(),
-        };
-        #[cfg(target_os = "android")]
-        let builder = builder.dns_resolver(crate::android_dns::system_dns_resolver());
+        let builder = discovery_builder(&config, role);
         Self::finish_bind(config, secret_key, lookup, builder, role).await
     }
 
@@ -87,28 +71,10 @@ impl IrohNode {
         config: IrohConfig,
         secret_key: Option<SecretKey>,
         lookup: MemoryLookup,
-        mut builder: Builder,
+        builder: Builder,
         role: EndpointRole,
     ) -> Result<Self, Error> {
-        builder = builder.address_lookup(lookup.clone());
-        builder = builder.alpns(vec![crate::protocol::ALPN.to_vec()]);
-        let incoming_streams = match role {
-            EndpointRole::Client => 0,
-            EndpointRole::Server => u32::try_from(config.limits.max_streams_per_connection)
-                .map_err(|_| Error::Endpoint)?,
-        };
-        let transport_config = QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(VarInt::from_u32(incoming_streams))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .build();
-        builder = builder.transport_config(transport_config);
-        if let Some(bind_addr) = config.bind_addr {
-            builder = apply_bind_addr(builder, bind_addr)?;
-        }
-        if let Some(secret_key) = secret_key {
-            builder = builder.secret_key(secret_key);
-        }
-        let endpoint = builder.bind().await.map_err(|_| Error::Endpoint)?;
+        let endpoint = bind_endpoint(&config, secret_key, &lookup, builder, role).await?;
         let metrics = Arc::new(MetricsInner::default());
         metrics.set_online(true);
         let pool = ConnectionPool::new(
@@ -125,7 +91,7 @@ impl IrohNode {
                 role,
                 pool,
                 metrics,
-                self_dial_node: OnceCell::new(),
+                self_dial_endpoint: OnceCell::new(),
             }),
         })
     }
@@ -180,10 +146,11 @@ impl IrohNode {
 
     /// Gracefully closes this endpoint and all of its connections.
     pub async fn close(&self) {
-        if let Some(self_dial_node) = self.inner.self_dial_node.get() {
-            self_dial_node.close_endpoint_only().await;
+        if let Some(self_dial_endpoint) = self.inner.self_dial_endpoint.get() {
+            self_dial_endpoint.close().await;
         }
-        self.close_endpoint_only().await;
+        self.inner.metrics.set_online(false);
+        self.inner.endpoint.close().await;
     }
 
     /// Returns an endpoint capable of dialing `target`.
@@ -193,35 +160,26 @@ impl IrohNode {
     /// including the local member, so that case uses one lazy internal
     /// companion endpoint. The advertised persistent identity and the shared
     /// connection pool remain unchanged for all remote traffic.
-    pub(crate) async fn dial_node(&self, target: EndpointId) -> Result<Self, Error> {
+    pub(crate) async fn dial_endpoint(&self, target: EndpointId) -> Result<&Endpoint, Error> {
         if target != self.endpoint_id() {
-            return Ok(self.clone());
+            return Ok(&self.inner.endpoint);
         }
-        let ticket = self.endpoint_ticket();
-        let mut config = self.inner.config.clone();
-        config.bind_addr = None;
-        if !config
-            .static_tickets
-            .iter()
-            .any(|configured| configured.endpoint_addr().id == target)
-        {
-            config.static_tickets.push(ticket);
-        }
-        let node = self
-            .inner
-            .self_dial_node
-            .get_or_try_init(|| Self::client(config))
-            .await?;
-        Ok(node.clone())
+        self.inner
+            .self_dial_endpoint
+            .get_or_try_init(|| async {
+                let mut config = self.inner.config.clone();
+                config.bind_addr = None;
+                let lookup = static_lookup(&config);
+                lookup.add_endpoint_info(self.endpoint_addr());
+                let builder = discovery_builder(&config, EndpointRole::Client);
+                bind_endpoint(&config, None, &lookup, builder, EndpointRole::Client).await
+            })
+            .await
     }
 
+    #[cfg(any(test, feature = "server"))]
     pub(crate) fn endpoint(&self) -> &Endpoint {
         &self.inner.endpoint
-    }
-
-    async fn close_endpoint_only(&self) {
-        self.inner.metrics.set_online(false);
-        self.inner.endpoint.close().await;
     }
 
     pub(crate) fn config(&self) -> &IrohConfig {
@@ -237,6 +195,61 @@ impl IrohNode {
     }
 }
 
+fn discovery_builder(config: &IrohConfig, role: EndpointRole) -> Builder {
+    let builder = match (&config.discovery, role) {
+        (DiscoveryMode::N0, EndpointRole::Server) => Endpoint::builder(presets::N0),
+        (DiscoveryMode::N0, EndpointRole::Client) => Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::endpoint::default_relay_mode())
+            .clear_address_lookup()
+            .address_lookup(PkarrResolver::n0_dns())
+            .address_lookup(DnsAddressLookup::n0_dns()),
+        (DiscoveryMode::Static, _) => Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup(),
+        (DiscoveryMode::Custom { relay_urls }, _) => Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom(relay_urls.clone()))
+            .clear_address_lookup(),
+    };
+    #[cfg(target_os = "android")]
+    let builder = builder.dns_resolver(crate::android_dns::system_dns_resolver());
+    builder
+}
+
+async fn bind_endpoint(
+    config: &IrohConfig,
+    secret_key: Option<SecretKey>,
+    lookup: &MemoryLookup,
+    mut builder: Builder,
+    role: EndpointRole,
+) -> Result<Endpoint, Error> {
+    builder = builder.address_lookup(lookup.clone());
+    builder = builder.alpns(vec![crate::protocol::ALPN.to_vec()]);
+    let incoming_streams = match role {
+        EndpointRole::Client => 0,
+        EndpointRole::Server => {
+            u32::try_from(config.limits.max_streams_per_connection).map_err(|error| {
+                tracing::debug!(error = %error, "max_streams_per_connection overflows u32");
+                Error::Endpoint
+            })?
+        }
+    };
+    let transport_config = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(incoming_streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .build();
+    builder = builder.transport_config(transport_config);
+    if let Some(bind_addr) = config.bind_addr {
+        builder = apply_bind_addr(builder, bind_addr)?;
+    }
+    if let Some(secret_key) = secret_key {
+        builder = builder.secret_key(secret_key);
+    }
+    builder.bind().await.map_err(|error| {
+        tracing::debug!(error = %error, "failed to bind Iroh endpoint");
+        Error::Endpoint
+    })
+}
+
 fn static_lookup(config: &IrohConfig) -> MemoryLookup {
     let lookup = MemoryLookup::new();
     for ticket in &config.static_tickets {
@@ -246,33 +259,99 @@ fn static_lookup(config: &IrohConfig) -> MemoryLookup {
 }
 
 fn apply_bind_addr(builder: Builder, bind_addr: std::net::SocketAddr) -> Result<Builder, Error> {
-    builder.bind_addr(bind_addr).map_err(|_| Error::Endpoint)
+    builder.bind_addr(bind_addr).map_err(|error| {
+        tracing::debug!(error = %error, "failed to apply Iroh bind_addr");
+        Error::Endpoint
+    })
 }
 
 fn validate_config(config: &IrohConfig) -> Result<(), Error> {
     let limits = config.limits;
-    if limits.max_connections == 0
-        || limits.max_pooled_connections == 0
-        || limits.max_connections_per_peer == 0
-        || limits.max_streams == 0
-        || limits.max_streams_per_connection == 0
-        || limits.max_header_bytes < 8_192
-        || limits.max_request_body_bytes == 0
-        || limits.max_response_body_bytes == 0
-        || config.timeouts.connect.is_zero()
-        || config.timeouts.stream_open.is_zero()
-        || config.timeouts.response_headers.is_zero()
-        || config.timeouts.body_progress.is_zero()
-        || config.timeouts.request.is_zero()
-        || config.timeouts.connection_idle.is_zero()
-        || config.timeouts.shutdown.is_zero()
-    {
-        return Err(Error::Endpoint);
-    }
-    if matches!(
-        &config.discovery,
-        DiscoveryMode::Custom { relay_urls } if relay_urls.is_empty()
-    ) {
+    let timeouts = config.timeouts;
+    let invalid = [
+        (
+            limits.max_connections == 0,
+            "limits.max_connections",
+            "must be non-zero",
+        ),
+        (
+            limits.max_pooled_connections == 0,
+            "limits.max_pooled_connections",
+            "must be non-zero",
+        ),
+        (
+            limits.max_connections_per_peer == 0,
+            "limits.max_connections_per_peer",
+            "must be non-zero",
+        ),
+        (
+            limits.max_streams == 0,
+            "limits.max_streams",
+            "must be non-zero",
+        ),
+        (
+            limits.max_streams_per_connection == 0,
+            "limits.max_streams_per_connection",
+            "must be non-zero",
+        ),
+        (
+            limits.max_header_bytes < 8_192,
+            "limits.max_header_bytes",
+            "must be at least 8192 bytes",
+        ),
+        (
+            limits.max_request_body_bytes == 0,
+            "limits.max_request_body_bytes",
+            "must be non-zero",
+        ),
+        (
+            limits.max_response_body_bytes == 0,
+            "limits.max_response_body_bytes",
+            "must be non-zero",
+        ),
+        (
+            timeouts.connect.is_zero(),
+            "timeouts.connect",
+            "must be non-zero",
+        ),
+        (
+            timeouts.stream_open.is_zero(),
+            "timeouts.stream_open",
+            "must be non-zero",
+        ),
+        (
+            timeouts.response_headers.is_zero(),
+            "timeouts.response_headers",
+            "must be non-zero",
+        ),
+        (
+            timeouts.body_progress.is_zero(),
+            "timeouts.body_progress",
+            "must be non-zero",
+        ),
+        (
+            timeouts.request.is_zero(),
+            "timeouts.request",
+            "must be non-zero",
+        ),
+        (
+            timeouts.connection_idle.is_zero(),
+            "timeouts.connection_idle",
+            "must be non-zero",
+        ),
+        (
+            timeouts.shutdown.is_zero(),
+            "timeouts.shutdown",
+            "must be non-zero",
+        ),
+        (
+            matches!(&config.discovery, DiscoveryMode::Custom { relay_urls } if relay_urls.is_empty()),
+            "discovery.relay_urls",
+            "custom discovery requires at least one relay URL",
+        ),
+    ];
+    if let Some((_, field, reason)) = invalid.into_iter().find(|(failed, _, _)| *failed) {
+        tracing::debug!(field, reason, "invalid Iroh configuration");
         return Err(Error::Endpoint);
     }
     Ok(())

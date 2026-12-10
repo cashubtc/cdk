@@ -535,7 +535,7 @@ async fn failed_mint_apply_preserves_materialized_digest_and_replays_on_restart(
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("restart replay after failed mint apply");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -670,7 +670,7 @@ async fn failed_swap_apply_preserves_materialized_digest_and_replays_on_restart(
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("restart replay after failed swap apply");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -804,7 +804,7 @@ async fn wallet_publisher_timeout_releases_waiter_before_fallback_submission() {
     ));
 
     state.federation.member_mut_for_test().notifications =
-        Arc::new(crate::FederationOperationNotifications::default());
+        Arc::new(cdk_federation::FederationOperationNotifications::default());
     let after_restart = wallet_operation_publisher::wait_for_prior_publisher(
         &state.federation,
         operation_id,
@@ -1654,13 +1654,13 @@ async fn measure_synthetic_checkpoint_startup(
     );
 
     let started = std::time::Instant::now();
-    let (consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("restart from synthetic checkpoint");
     let consensus = consensus.expect("synthetic checkpoint consensus");
     if load_active_session_backup {
         let session = consensus.lock().await.status().session;
-        let keychain = cdk_federation::aleph_bft_runtime::CdkAlephBftKeychain::try_new(
+        let keychain = cdk_federation::consensus::aleph_bft_runtime::CdkAlephBftKeychain::try_new(
             public_config,
             local_private.clone(),
         )
@@ -1673,7 +1673,7 @@ async fn measure_synthetic_checkpoint_startup(
             BTreeMap::new(),
             CdkAlephBftActivityHint::default(),
             keychain,
-            crate::federation_aleph_bft_channel_capacity(),
+            cdk_federation::federation_aleph_bft_channel_capacity(),
         )
         .await
         .expect("load synthetic active-session backup");

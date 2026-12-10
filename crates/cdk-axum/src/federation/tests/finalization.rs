@@ -54,7 +54,7 @@ async fn federation_runtime_startup_rejects_aleph_bft_journal_mismatch() {
         .expect("persist mismatched journal entry");
     tx.commit().await.expect("commit AlephBFT mismatch state");
 
-    let err = crate::create_federation_runtime_state(&state.mint)
+    let err = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect_err("AlephBFT journal mismatch rejected");
     assert!(err
@@ -906,21 +906,21 @@ async fn federation_aleph_bft_finalized_units_serialize_cross_member_value_confl
             .await
             .expect("replay finalized unit");
         assert!(matches!(
-            crate::validate_federation_submit_response(
+            cdk_federation::validate_federation_submit_response(
                 &replay_responses[0],
                 conflicting_mint_operation_id,
             ),
             Err(cdk::Error::IssuedQuote | cdk::Error::UnpaidQuote)
         ));
         assert!(matches!(
-            crate::validate_federation_submit_response(
+            cdk_federation::validate_federation_submit_response(
                 &replay_responses[1],
                 conflicting_swap_operation_id,
             ),
             Err(cdk::Error::TokenAlreadySpent)
         ));
         assert!(matches!(
-            crate::validate_federation_submit_response(
+            cdk_federation::validate_federation_submit_response(
                 &replay_responses[2],
                 conflicting_melt_operation_id,
             ),

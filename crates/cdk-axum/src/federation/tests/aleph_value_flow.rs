@@ -706,7 +706,7 @@ async fn run_aleph_bft_live_one_member_offline_value_window(member_count: u16) {
         } else {
             assert_eq!(
                 stats,
-                crate::FederationSyncTransitionStats::default(),
+                cdk_federation::FederationSyncTransitionStats::default(),
                 "only the intentionally offline member should enter catch-up"
             );
         }
@@ -1471,7 +1471,7 @@ async fn aleph_bft_live_session_replays_pending_operation_when_restart_precedes_
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_first_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_first_state.mint)
             .await
             .expect("replay restarted first AlephBFT runtime");
     restarted_first_state
@@ -1715,7 +1715,7 @@ async fn aleph_bft_live_session_restarts_from_persisted_backup_and_continues_fin
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_first_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_first_state.mint)
             .await
             .expect("replay restarted first AlephBFT runtime");
     restarted_first_state
@@ -1944,7 +1944,7 @@ async fn aleph_bft_live_session_replays_finalized_operation_from_backup_without_
         .is_none());
 
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&recovered_first_state.mint)
+        cdk_federation::create_federation_runtime_state(&recovered_first_state.mint)
             .await
             .expect("replay backup-only AlephBFT runtime");
     recovered_first_state
@@ -2181,7 +2181,7 @@ async fn aleph_bft_live_five_member_sessions_continue_after_post_backup_restart_
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_first_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_first_state.mint)
             .await
             .expect("replay restarted first AlephBFT runtime");
     restarted_first_state

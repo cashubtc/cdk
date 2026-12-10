@@ -2219,7 +2219,7 @@ fn validate_setup_url(url: &MintUrl, policy: FederationSetupUrlPolicy) -> Result
     Ok(())
 }
 
-fn url_policy_for_url(url: &MintUrl) -> FederationSetupUrlPolicy {
+pub(super) fn url_policy_for_url(url: &MintUrl) -> FederationSetupUrlPolicy {
     match url.to_string().starts_with("http://") {
         true => FederationSetupUrlPolicy::AllowInsecureLocalhost,
         false => FederationSetupUrlPolicy::RequireSecureTransport,

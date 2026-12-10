@@ -13,13 +13,15 @@ use axum::Router;
 use cache::HttpCache;
 use cdk::mint::Mint;
 #[cfg(feature = "federation")]
-use cdk_federation::{FederationNode, FederationNodeMode, PreparedFederationNode};
+use cdk_federation::{
+    default_federation_transport, FederationDkgAutoStartConfig, FederationNode,
+    FederationNodeConfig, FederationNodeMode, FederationPeerSyncConfig, FederationServices,
+    FederationTransport, PreparedFederationNode,
+};
 use router_handlers::*;
 
 #[cfg(feature = "federation")]
 use self::federation::federation_invalid_operation_alert_middleware;
-#[cfg(all(test, feature = "federation"))]
-use self::federation::{bootstrap::*, state::*};
 
 mod metrics;
 
@@ -31,22 +33,6 @@ mod custom_router;
 mod federation;
 #[cfg(feature = "federation")]
 pub use self::federation::create_federation_setup_router;
-#[cfg(all(feature = "federation", feature = "iroh"))]
-pub use cdk_federation::federation_transport_with_iroh_node;
-#[cfg(feature = "federation")]
-pub use cdk_federation::services::{FederationServices, RunningFederationServices};
-#[cfg(feature = "federation")]
-pub use cdk_federation::setup::{
-    FederationSetupCoordinatorService, FederationSetupCoordinatorServiceConfig,
-    FederationSetupHttpClient, FederationSetupHttpError, FederationSetupHttpErrorCode,
-};
-#[cfg(feature = "federation")]
-pub use cdk_federation::{
-    default_federation_transport, FederationDkgAutoStartConfig, FederationDkgDriverRunConfig,
-    FederationDkgDriverRunOutcome, FederationDkgDriverTickOutcome,
-    FederationDkgSecretShareTransportPolicy, FederationNodeConfig, FederationPeerSyncConfig,
-    FederationPeerSyncConfigError, FederationTransport,
-};
 mod router_handlers;
 mod ws;
 

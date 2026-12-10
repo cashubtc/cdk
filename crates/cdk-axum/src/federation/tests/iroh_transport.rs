@@ -375,7 +375,7 @@ async fn mixed_http_iroh_roster_operates_restarts_and_catches_up() {
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_first.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_first.mint)
             .await
             .expect("replay first runtime after restart");
     restarted_first.federation.member_mut_for_test().consensus =

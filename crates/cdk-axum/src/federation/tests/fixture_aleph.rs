@@ -739,7 +739,7 @@ pub(super) async fn wait_for_terminal_operation(
 
 pub(super) async fn replay_aleph_bft_runtime_after_test_process_restart(state: &mut MintState) {
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&state.mint)
+        cdk_federation::create_federation_runtime_state(&state.mint)
             .await
             .expect("replay AlephBFT runtime after test process restart");
     state.federation.member_mut_for_test().consensus =
@@ -857,7 +857,7 @@ pub(super) async fn sync_and_certify_partitioned_member(
             && state.federation.live_session_active().await
             && matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::CatchingUp { .. })
+                Some(cdk_federation::FederationSyncStatus::CatchingUp { .. })
             )
         {
             let local_status = local_peer_status(state)

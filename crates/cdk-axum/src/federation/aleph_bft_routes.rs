@@ -47,46 +47,42 @@ pub(super) async fn post_aleph_bft_activity(
     )))
 }
 
+async fn inbound_network_receiver(
+    state: &MintState,
+) -> Result<cdk_federation::FederationAlephBftNetworkInboundHandle, Response> {
+    state
+        .federation
+        .aleph_bft_network_inbound
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AlephBFT network message receiver is not available",
+            )
+                .into_response()
+        })
+}
+
 #[instrument(skip_all)]
 pub(super) async fn post_aleph_bft_network_message(
     State(state): State<MintState>,
     Json(payload): Json<FederationSignedRequest<FederationAlephBftNetworkMessageRequest>>,
 ) -> Result<Json<FederationAlephBftNetworkMessageResponse>, Response> {
-    let verified = admit_private_request(
-        &state,
-        &payload,
-        FederationRestMessageKind::AlephBftNetworkMessage,
-    )
-    .await?;
+    let kind = FederationRestMessageKind::AlephBftNetworkMessage;
+    let verified = admit_private_request(&state, &payload, kind).await?;
     payload
         .payload
         .ensure_admissible_size()
         .map_err(federation_error_response)?;
-    let runtime_config = federation_runtime_config(&state)?;
-    let federation_id = runtime_config.federation_id();
-    let inbound = state
-        .federation
-        .aleph_bft_network_inbound
-        .read()
-        .await
-        .clone();
-    let Some(inbound) = inbound else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AlephBFT network message receiver is not available",
-        )
-            .into_response());
-    };
+    let federation_id = federation_runtime_config(&state)?.federation_id();
+    let inbound = inbound_network_receiver(&state).await?;
     inbound
         .queue_request(&payload.payload)
         .map_err(cdk_error_response)?;
-
     state
-        .record_federation_sequence(
-            FederationRestMessageKind::AlephBftNetworkMessage,
-            verified.sender(),
-            verified.sequence(),
-        )
+        .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
 
     Ok(Json(FederationAlephBftNetworkMessageResponse::new(
@@ -100,41 +96,19 @@ pub(super) async fn post_aleph_bft_network_message_batch(
     State(state): State<MintState>,
     Json(payload): Json<FederationSignedRequest<FederationAlephBftNetworkMessageBatchRequest>>,
 ) -> Result<Json<FederationAlephBftNetworkMessageBatchResponse>, Response> {
-    let verified = admit_private_request(
-        &state,
-        &payload,
-        FederationRestMessageKind::AlephBftNetworkMessageBatch,
-    )
-    .await?;
+    let kind = FederationRestMessageKind::AlephBftNetworkMessageBatch;
+    let verified = admit_private_request(&state, &payload, kind).await?;
     payload
         .payload
         .ensure_admissible_size()
         .map_err(federation_error_response)?;
-    let runtime_config = federation_runtime_config(&state)?;
-    let federation_id = runtime_config.federation_id();
-    let inbound = state
-        .federation
-        .aleph_bft_network_inbound
-        .read()
-        .await
-        .clone();
-    let Some(inbound) = inbound else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AlephBFT network message receiver is not available",
-        )
-            .into_response());
-    };
+    let federation_id = federation_runtime_config(&state)?.federation_id();
+    let inbound = inbound_network_receiver(&state).await?;
     let (accepted_count, _) = inbound
         .queue_batch_request(&payload.payload)
         .map_err(cdk_error_response)?;
-
     state
-        .record_federation_sequence(
-            FederationRestMessageKind::AlephBftNetworkMessageBatch,
-            verified.sender(),
-            verified.sequence(),
-        )
+        .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
 
     Ok(Json(FederationAlephBftNetworkMessageBatchResponse::new(

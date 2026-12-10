@@ -242,12 +242,12 @@ async fn process_federation_swap(
     };
     let envelope = config.swap_operation_async(payload.clone()).await?;
     let operation_id = envelope.operation_id()?;
-    let timer = crate::federation::latency::FederationLatencyTimer::start(
-        crate::federation::latency::FederationLatencyCorrelation::Operation,
+    let timer = cdk::federation::latency::FederationLatencyTimer::start(
+        cdk::federation::latency::FederationLatencyCorrelation::Operation,
         operation_id.to_string(),
-        crate::federation::latency::FederationLatencyBackend::Cashu,
-        crate::federation::latency::FederationLatencyDirection::Internal,
-        crate::federation::latency::FederationLatencyPhase::CashuSwap,
+        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyDirection::Internal,
+        cdk::federation::latency::FederationLatencyPhase::CashuSwap,
     );
     let result = async {
         let response = state.submit_federation_envelope(envelope).await?;
@@ -257,8 +257,7 @@ async fn process_federation_swap(
             .await
     }
     .await;
-    timer
-        .finish(crate::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
+    timer.finish(cdk::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
     result.map(Some)
 }
 

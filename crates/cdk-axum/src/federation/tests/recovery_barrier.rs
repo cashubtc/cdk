@@ -493,7 +493,7 @@ async fn restart_retries_last_ordered_barrier_with_the_same_checkpoint_id() {
         .id()
         .expect("expected recovery checkpoint id");
 
-    let (restarted_consensus, _) = crate::create_federation_runtime_state(&state.mint)
+    let (restarted_consensus, _) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("restart consensus from durable finalized barrier");
     state.federation.member_mut_for_test().consensus =

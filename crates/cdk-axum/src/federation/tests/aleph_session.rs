@@ -100,7 +100,7 @@ async fn aleph_bft_session_supervisor_partial_startup_failure_publishes_no_tasks
     let options =
         FederationAlephBftLiveSessionOptions::new(CdkAlephBftNetworkPumpConfig::default())
             .with_faults(Arc::new(
-                cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+                cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
                     .with_pre_spawn_failure(),
             ));
 
@@ -132,7 +132,7 @@ async fn aleph_bft_session_supervisor_halts_and_cleans_up_after_root_task_panic(
     let options =
         FederationAlephBftLiveSessionOptions::new(CdkAlephBftNetworkPumpConfig::default())
             .with_faults(Arc::new(
-                cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+                cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
                     .with_panicking_session_task(),
             ));
     let supervisor = start_federation_aleph_bft_live_session_with_options_and_transport(
@@ -149,7 +149,7 @@ async fn aleph_bft_session_supervisor_halts_and_cleans_up_after_root_task_panic(
         loop {
             if matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ) && !state.federation_aleph_bft_live_session_active().await
                 && !state.federation_aleph_bft_network_inbound_active().await
             {
@@ -182,7 +182,7 @@ async fn aleph_bft_session_tasks_wait_for_supervisor_publication_before_activati
     let options =
         FederationAlephBftLiveSessionOptions::new(CdkAlephBftNetworkPumpConfig::default())
             .with_faults(Arc::new(
-                cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+                cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
                     .with_panicking_session_task()
                     .with_publication_pause(
                         Arc::clone(&publication_reached),
@@ -237,7 +237,7 @@ async fn aleph_bft_session_tasks_wait_for_supervisor_publication_before_activati
             if root_task_activated.load(Ordering::SeqCst)
                 && matches!(
                     observed_state.federation_sync_status().await,
-                    Some(crate::FederationSyncStatus::Halted { .. })
+                    Some(cdk_federation::FederationSyncStatus::Halted { .. })
                 )
                 && !observed_state
                     .federation_aleph_bft_live_session_active()
@@ -275,7 +275,7 @@ async fn aleph_bft_session_halt_during_construction_aborts_without_publication()
     let options =
         FederationAlephBftLiveSessionOptions::new(CdkAlephBftNetworkPumpConfig::default())
             .with_faults(Arc::new(
-                cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+                cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
                     .with_publication_pause(
                         Arc::clone(&publication_reached),
                         Arc::clone(&publication_release),
@@ -334,7 +334,7 @@ async fn aleph_bft_session_supervisor_halts_after_network_pump_panic() {
     let options =
         FederationAlephBftLiveSessionOptions::new(CdkAlephBftNetworkPumpConfig::default())
             .with_faults(Arc::new(
-                cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+                cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
                     .with_panicking_network_pump_task(),
             ));
     let supervisor = start_federation_aleph_bft_live_session_with_options_and_transport(
@@ -351,7 +351,7 @@ async fn aleph_bft_session_supervisor_halts_after_network_pump_panic() {
         loop {
             if matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ) && !state.federation_aleph_bft_live_session_active().await
                 && !state.federation_aleph_bft_network_inbound_active().await
             {
@@ -377,7 +377,7 @@ async fn aleph_bft_non_retryable_finalized_payload_failure_halts_exact_generatio
         500,
     )
     .with_faults(Arc::new(
-        cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+        cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
             .with_finalized_payload_apply_failure(),
     ));
     let session = start_two_member_aleph_bft_live_session(options)
@@ -398,7 +398,7 @@ async fn aleph_bft_non_retryable_finalized_payload_failure_halts_exact_generatio
             loop {
                 if matches!(
                     state.federation_sync_status().await,
-                    Some(crate::FederationSyncStatus::Halted { .. })
+                    Some(cdk_federation::FederationSyncStatus::Halted { .. })
                 ) && !state.federation_aleph_bft_live_session_active().await
                     && !state.federation_aleph_bft_network_inbound_active().await
                 {
@@ -586,7 +586,7 @@ async fn byzantine_balance_overflow_operation_does_not_halt_finalized_applicatio
     time::timeout(Duration::from_secs(20), async {
         loop {
             for state in &honest_states {
-                if let Some(crate::FederationSyncStatus::Halted { reason }) =
+                if let Some(cdk_federation::FederationSyncStatus::Halted { reason }) =
                     state.federation_sync_status().await
                 {
                     halt_reason = Some(reason);
@@ -651,7 +651,7 @@ async fn byzantine_balance_overflow_operation_does_not_halt_finalized_applicatio
         );
         assert!(!matches!(
             state.federation_sync_status().await,
-            Some(crate::FederationSyncStatus::Halted { .. })
+            Some(cdk_federation::FederationSyncStatus::Halted { .. })
         ));
         assert!(state.federation_aleph_bft_live_session_active().await);
         assert!(state.federation_aleph_bft_network_inbound_active().await);
@@ -919,7 +919,7 @@ async fn byzantine_paid_melt_observation_without_saga_rejects_item_without_halt(
         assert!(
             !matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ),
             "one Byzantine stateful-invalid operation must not halt a member"
         );
@@ -1073,7 +1073,7 @@ async fn duplicate_pending_and_paid_melts_reject_without_halting_later_finality(
         assert!(
             !matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ),
             "concurrent duplicate melt must not halt a member"
         );
@@ -1185,7 +1185,7 @@ async fn duplicate_pending_and_paid_melts_reject_without_halting_later_finality(
         assert!(
             !matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ),
             "a duplicate paid melt must not halt a member"
         );
@@ -1217,7 +1217,7 @@ async fn duplicate_pending_and_paid_melts_reject_without_halting_later_finality(
             .await
             .expect("trailing quote lookup")
             .is_some());
-        let (restarted, _) = crate::create_federation_runtime_state(&state.mint)
+        let (restarted, _) = cdk_federation::create_federation_runtime_state(&state.mint)
             .await
             .expect("restart runtime from rejected melt history");
         let restarted = restarted.expect("restarted consensus");
@@ -1345,7 +1345,7 @@ async fn stateful_invalid_chain_deposit_rejects_item_without_halt() {
     assert!(
         !matches!(
             state.federation_sync_status().await,
-            Some(crate::FederationSyncStatus::Halted { .. })
+            Some(cdk_federation::FederationSyncStatus::Halted { .. })
         ),
         "one stateful-invalid deposit must not halt the member"
     );
@@ -1388,7 +1388,7 @@ async fn aleph_bft_automatic_rotation_failure_halts_without_live_resources() {
     )
     .with_automatic_rotation_limit(1)
     .with_faults(Arc::new(
-        cdk_federation::aleph_bft_session::TestAlephBftSessionFaults::default()
+        cdk_federation::consensus::aleph_bft_session::TestAlephBftSessionFaults::default()
             .with_automatic_rotation_start_failure(),
     ));
     let session = start_two_member_aleph_bft_live_session(options)
@@ -1407,7 +1407,7 @@ async fn aleph_bft_automatic_rotation_failure_halts_without_live_resources() {
             for state in [&session.first_state, &session.second_state] {
                 all_halted_and_stopped &= matches!(
                     state.federation_sync_status().await,
-                    Some(crate::FederationSyncStatus::Halted { .. })
+                    Some(cdk_federation::FederationSyncStatus::Halted { .. })
                 );
                 all_halted_and_stopped &= !state.federation_aleph_bft_live_session_active().await;
                 all_halted_and_stopped &=
@@ -1499,9 +1499,10 @@ async fn aleph_bft_live_session_persists_and_recovers_empty_active_session() {
         &seed,
     )
     .await;
-    let (consensus, sequences) = crate::create_federation_runtime_state(&restarted_state.mint)
-        .await
-        .expect("recover active empty session");
+    let (consensus, sequences) =
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
+            .await
+            .expect("recover active empty session");
     restarted_state.federation.member_mut_for_test().consensus =
         consensus.expect("configured member handle");
     restarted_state.federation.member_mut_for_test().sequences =
@@ -1574,7 +1575,7 @@ async fn aleph_bft_restart_finalizes_atomically_rebound_pending_operations() {
         .expect("atomically advance and rebind pending operations");
     tx.commit().await.expect("commit crash fixture");
 
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recover and rebind pending operations");
     state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
@@ -1907,7 +1908,7 @@ async fn aleph_bft_live_session_uses_recovered_session_for_network_pump_messages
         .expect("persist session one journal entry");
     tx.commit().await.expect("commit session recovery state");
 
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recover session one runtime");
     state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");

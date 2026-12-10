@@ -332,7 +332,7 @@ pub(super) struct ApplyRetryBudgetOverrideGuard;
 
 impl ApplyRetryBudgetOverrideGuard {
     pub(super) fn set(millis: u64) -> Self {
-        crate::FEDERATION_APPLY_RETRY_BUDGET_OVERRIDE_MILLIS
+        cdk_federation::FEDERATION_APPLY_RETRY_BUDGET_OVERRIDE_MILLIS
             .store(millis, std::sync::atomic::Ordering::Relaxed);
         Self
     }
@@ -340,7 +340,7 @@ impl ApplyRetryBudgetOverrideGuard {
 
 impl Drop for ApplyRetryBudgetOverrideGuard {
     fn drop(&mut self) {
-        crate::FEDERATION_APPLY_RETRY_BUDGET_OVERRIDE_MILLIS
+        cdk_federation::FEDERATION_APPLY_RETRY_BUDGET_OVERRIDE_MILLIS
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -168,7 +168,7 @@ async fn create_test_state() -> MintState {
             #[cfg(feature = "federation")]
             node: cdk_federation::FederationNode {
                 mint: Arc::clone(&mint),
-                federation: crate::federation::FederationNodeRuntime::disabled(),
+                federation: cdk_federation::FederationNodeRuntime::disabled(),
             },
             mint,
             cache: Arc::new(HttpCache::default()),
@@ -759,32 +759,25 @@ async fn create_federated_test_state_with_backend_db_seed_and_finality(
         cache: Arc::new(HttpCache::default()),
         node: cdk_federation::FederationNode {
             mint: Arc::clone(&mint),
-            federation: crate::federation::FederationNodeRuntime {
-                transport: crate::default_federation_transport(),
-                membership: crate::federation::FederationMembership::configured(
-                    crate::federation::FederationMemberContext::new(
+            federation: cdk_federation::FederationNodeRuntime::new(
+                cdk_federation::default_federation_transport(),
+                cdk_federation::FederationMembership::configured(
+                    cdk_federation::FederationMemberContext::new(
                         mint,
                         Arc::new(tokio::sync::Mutex::new(consensus)),
                         Arc::new(tokio::sync::Mutex::new(
                             cdk::federation::FederationRestSequenceTracker::new(),
                         )),
-                        crate::FederationPeerSyncConfig::default(),
+                        cdk_federation::FederationPeerSyncConfig::default(),
                     ),
                 ),
-                tasks: crate::federation::services::FederationTaskGroup::default(),
-                payment_observer: crate::federation::FederationPaymentObserver::default(),
                 #[cfg(feature = "federation-bdk")]
-                transaction_broadcaster:
-                    crate::federation::FederationTransactionBroadcaster::default(),
-                #[cfg(feature = "federation-bdk")]
-                wallet_liveness: crate::federation::FederationWalletLivenessWorker::default(),
-                #[cfg(feature = "federation-bdk")]
-                onchain_sync_interval: None,
-                components: crate::federation::runtime_components::FederationRuntimeComponents::new(
+                None,
+                cdk_federation::node::components::FederationRuntimeComponents::new(
                     Some(Arc::new(tokio::sync::Mutex::new(if local_finality_test {
-                        crate::FederationSyncState::default()
+                        cdk_federation::FederationSyncState::default()
                     } else {
-                        crate::FederationSyncState::for_aleph_bft()
+                        cdk_federation::FederationSyncState::for_aleph_bft()
                     }))),
                     None,
                     None,
@@ -794,15 +787,12 @@ async fn create_federated_test_state_with_backend_db_seed_and_finality(
                     #[cfg(feature = "federation-bark")]
                     None,
                 ),
-                aleph_bft_network_inbound: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_live_session: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_halt_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                finality: if local_finality_test {
-                    cdk_federation::FederationFinalityMode::Local
-                } else {
-                    cdk_federation::FederationFinalityMode::Live
-                },
-            },
+            )
+            .with_finality(if local_finality_test {
+                cdk_federation::FederationFinalityMode::Local
+            } else {
+                cdk_federation::FederationFinalityMode::Live
+            }),
         },
     }
 }
@@ -826,7 +816,7 @@ async fn restart_federated_test_state_from_db(db_file: &TempMintDbFile, seed: &[
     );
     let mut state =
         create_federated_test_state_with_backend_db_and_seed(Arc::new(fake), db, seed).await;
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recreate federation runtime state from sqlite");
     state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
@@ -847,7 +837,7 @@ async fn restart_federated_test_state_from_db_with_backend(
     );
     let mut state =
         create_federated_test_state_with_backend_db_and_seed(payment_processor, db, seed).await;
-    let (consensus, sequences) = crate::create_federation_runtime_state(&state.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recreate federation runtime state from sqlite");
     state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
@@ -857,10 +847,11 @@ async fn restart_federated_test_state_from_db_with_backend(
 
 #[cfg(feature = "federation")]
 fn limit_federation_response_cache_to_one(state: &mut MintState) {
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        response_cache_limit: 1,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            response_cache_limit: 1,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
 }
 
 #[cfg(feature = "federation")]
@@ -1010,7 +1001,7 @@ async fn create_test_state_with_custom_methods(methods: &[&str]) -> MintState {
             #[cfg(feature = "federation")]
             node: cdk_federation::FederationNode {
                 mint: Arc::clone(&mint),
-                federation: crate::federation::FederationNodeRuntime::disabled(),
+                federation: cdk_federation::FederationNodeRuntime::disabled(),
             },
             mint,
             cache: Arc::new(HttpCache::default()),
@@ -1599,7 +1590,7 @@ async fn spawn_member_routers(
 #[cfg(feature = "federation")]
 async fn threshold_member_state(mint: Arc<Mint>) -> MintState {
     let (federation_consensus, federation_sequences) =
-        crate::create_federation_runtime_state(&mint)
+        cdk_federation::create_federation_runtime_state(&mint)
             .await
             .expect("federation runtime state");
     let is_federated = federation_consensus.is_some();
@@ -1608,35 +1599,28 @@ async fn threshold_member_state(mint: Arc<Mint>) -> MintState {
         cache: Arc::new(HttpCache::default()),
         node: cdk_federation::FederationNode {
             mint: Arc::clone(&mint),
-            federation: crate::federation::FederationNodeRuntime {
-                transport: crate::default_federation_transport(),
-                membership: match (federation_consensus, federation_sequences) {
+            federation: cdk_federation::FederationNodeRuntime::new(
+                cdk_federation::default_federation_transport(),
+                match (federation_consensus, federation_sequences) {
                     (Some(consensus), Some(sequences)) => {
-                        crate::federation::FederationMembership::configured(
-                            crate::federation::FederationMemberContext::new(
+                        cdk_federation::FederationMembership::configured(
+                            cdk_federation::FederationMemberContext::new(
                                 Arc::clone(&mint),
                                 consensus,
                                 sequences,
-                                crate::FederationPeerSyncConfig::default(),
+                                cdk_federation::FederationPeerSyncConfig::default(),
                             ),
                         )
                     }
-                    (None, None) => crate::federation::FederationMembership::Standalone,
+                    (None, None) => cdk_federation::FederationMembership::Standalone,
                     _ => panic!("incomplete test federation runtime"),
                 },
-                tasks: crate::federation::services::FederationTaskGroup::default(),
-                payment_observer: crate::federation::FederationPaymentObserver::default(),
                 #[cfg(feature = "federation-bdk")]
-                transaction_broadcaster:
-                    crate::federation::FederationTransactionBroadcaster::default(),
-                #[cfg(feature = "federation-bdk")]
-                wallet_liveness: crate::federation::FederationWalletLivenessWorker::default(),
-                #[cfg(feature = "federation-bdk")]
-                onchain_sync_interval: None,
-                components: crate::federation::runtime_components::FederationRuntimeComponents::new(
+                None,
+                cdk_federation::node::components::FederationRuntimeComponents::new(
                     is_federated.then(|| {
                         Arc::new(tokio::sync::Mutex::new(
-                            crate::FederationSyncState::default(),
+                            cdk_federation::FederationSyncState::default(),
                         ))
                     }),
                     None,
@@ -1647,15 +1631,12 @@ async fn threshold_member_state(mint: Arc<Mint>) -> MintState {
                     #[cfg(feature = "federation-bark")]
                     None,
                 ),
-                aleph_bft_network_inbound: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_live_session: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_halt_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                finality: if is_federated {
-                    cdk_federation::FederationFinalityMode::Local
-                } else {
-                    cdk_federation::FederationFinalityMode::Live
-                },
-            },
+            )
+            .with_finality(if is_federated {
+                cdk_federation::FederationFinalityMode::Local
+            } else {
+                cdk_federation::FederationFinalityMode::Live
+            }),
         },
     }
 }
@@ -2756,10 +2737,11 @@ async fn pending_aleph_bft_mint_quote_is_not_persisted_before_consensus() {
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let payload = serde_json::to_value(MintQuoteBolt11Request {
         amount: Amount::from(2u64),
         unit: CurrencyUnit::Sat,
@@ -3508,10 +3490,11 @@ async fn process_federation_mint_input_waits_for_paid_quote_before_queueing() {
         CurrencyUnit::Sat,
     );
     let mut state = create_federated_test_state_with_backend(Arc::new(fake)).await;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let quote: MintQuoteBolt11Response<QuoteId> = state
         .mint
         .get_mint_quote(
@@ -3692,11 +3675,12 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-public-mint-timeout-retry");
     let request = BatchMintRequest {
@@ -3760,11 +3744,12 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
         "pending AlephBFT mint must not issue signature shares"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let retry_state = state.clone();
     let retry_request = request.clone();
     let retry = tokio::spawn(async move {
@@ -3875,11 +3860,12 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-public-single-mint-retry");
     let request = MintRequest {
@@ -3965,11 +3951,12 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
         "pending AlephBFT single mint must not persist blind signatures"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let retry_state = state.clone();
     let retry_request = request.clone();
     let retry = tokio::spawn(async move {
@@ -4101,11 +4088,12 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 4,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 4,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-public-mint-pending-join");
     let request = BatchMintRequest {
@@ -4262,11 +4250,12 @@ async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 4,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 4,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-single-mint-pending-join");
     let request = MintRequest {
@@ -5086,11 +5075,12 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let input = proof_for_amount(&state, 2, "aleph-public-swap-pending-input");
     let input_y = input.y().expect("swap input y");
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-public-swap-pending-output");
@@ -5162,11 +5152,12 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
         "pending AlephBFT swap must not issue signature shares before finality"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let retry_state = state.clone();
     let retry_request = request.clone();
     let retry = tokio::spawn(async move {
@@ -5230,11 +5221,12 @@ async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 4,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 4,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let input = proof_for_amount(&state, 2, "aleph-public-swap-pending-join-input");
     let input_y = input.y().expect("swap input y");
     let outputs = outputs_for_amount_with_label(&state, 2, "aleph-public-swap-pending-join-output");
@@ -5865,11 +5857,12 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
     let mut state = create_aleph_bft_federated_test_state().await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_millis(10),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_millis(10),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let input = proof_for_amount(&state, 4, "aleph-public-melt-pending-input");
     let input_y = input.y().expect("melt input y");
     let mut change_output =
@@ -5974,11 +5967,12 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
         "pending AlephBFT melt must not sign change before finality"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 2,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 2,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let retry_state = state.clone();
     let retry_request = request.clone();
     let retry = tokio::spawn(async move {
@@ -6110,11 +6104,12 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
     .await;
     state.mark_federation_healthy().await;
     state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config = crate::FederationPeerSyncConfig {
-        operation_submission_timeout: Duration::from_secs(5),
-        response_waiter_limit: 4,
-        ..crate::FederationPeerSyncConfig::default()
-    };
+    state.federation.member_mut_for_test().peer_sync_config =
+        cdk_federation::FederationPeerSyncConfig {
+            operation_submission_timeout: Duration::from_secs(5),
+            response_waiter_limit: 4,
+            ..cdk_federation::FederationPeerSyncConfig::default()
+        };
     let input = proof_for_amount(&state, 4, "aleph-public-melt-pending-join-input");
     let input_y = input.y().expect("melt input y");
     let mut change_output =

@@ -13,7 +13,8 @@ use tracing::instrument;
 use crate::MintState;
 
 use super::{
-    admit_private_request, cdk_error_response, federation_error_response, federation_runtime_config,
+    admit_private_request, cdk_error_response, federation_error_response,
+    federation_runtime_config, sign_federation_response,
 };
 
 #[instrument(skip_all)]
@@ -56,17 +57,7 @@ pub(super) async fn post_checkpoint_summary(
         .checkpoint_summary(payload.payload.next_scheduled_quorum_after)
         .await
         .map_err(cdk_error_response)?;
-    let runtime_config = federation_runtime_config(&state)?;
-    let response = FederationSignedRequest::new_signed(
-        runtime_config.federation_id(),
-        verified.sender(),
-        verified.sequence(),
-        kind,
-        response,
-        runtime_config.private_config(),
-    )
-    .map_err(federation_error_response)?;
-    Ok(Json(response))
+    sign_federation_response(&state, &verified, kind, response)
 }
 
 #[instrument(skip_all)]
@@ -120,11 +111,7 @@ pub(super) async fn post_checkpoint_quorum(
 ) -> Result<Json<FederationCheckpointQuorumResponse>, Response> {
     let kind = FederationRestMessageKind::CheckpointQuorum;
     let verified = admit_private_request(&state, &payload, kind).await?;
-    let runtime_config = state.mint.federation_config().ok_or_else(|| {
-        federation_error_response(cdk::federation::FederationError::RuntimeUnavailable {
-            component: "mint configuration",
-        })
-    })?;
+    let runtime_config = federation_runtime_config(&state)?;
     payload
         .payload
         .validate_for_validated_config(runtime_config.public_config())

@@ -372,7 +372,7 @@ async fn dkg_cannot_complete_while_one_configured_member_withholds() {
         federation.ceremony_id,
         federation.keyset_spec.clone(),
     );
-    let readiness_outcome = super::super::dkg_driver::wait_for_federation_dkg_readiness(
+    let readiness_outcome = cdk_federation::dkg::driver::wait_for_federation_dkg_readiness(
         &federation.members[0].client,
         &federation.public_config,
         &readiness,
@@ -458,7 +458,7 @@ async fn dkg_mid_ceremony_member_loss_aborts_others_with_timeout_naming_missing_
     // The bounded driver loop for member 1 aborts after the ceremony
     // timeout, names the missing member, and surfaces the roster remedy
     // instead of retrying forever.
-    let outcome = super::super::dkg_driver::run_federation_dkg_driver_loop_with_client(
+    let outcome = cdk_federation::dkg::driver::run_federation_dkg_driver_loop_with_client(
         &federation.members[0].state,
         &federation.members[0].client,
         &federation.members[0].participant,

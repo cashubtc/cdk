@@ -11,8 +11,11 @@ async fn service_startup_failure_cancels_workers_already_started() {
         catch_up_limit: 0,
         ..Default::default()
     };
-    let services =
-        super::services::FederationServices::new(state.node.clone(), Some(invalid_sync), None);
+    let services = cdk_federation::node::services::FederationServices::new(
+        state.node.clone(),
+        Some(invalid_sync),
+        None,
+    );
     assert!(services.start().await.is_err());
     assert!(stop.is_cancelled());
 }

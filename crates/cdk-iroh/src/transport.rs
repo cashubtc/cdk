@@ -159,13 +159,9 @@ where
     }
 
     async fn http_get(&self, url: Url, auth: Option<AuthToken>) -> Result<RawResponse, HttpError> {
-        match url.scheme() {
-            "iroh" => Ok(self.iroh_client().await?.get_raw(url, auth).await?),
-            "http" | "https" => self.inner.http_get(url, auth).await,
-            scheme => Err(Error::UnsupportedScheme {
-                scheme: scheme.to_owned(),
-            }
-            .into()),
+        match classify_http_scheme(&url)? {
+            HttpScheme::Iroh => Ok(self.iroh_client().await?.get_raw(url, auth).await?),
+            HttpScheme::Http => self.inner.http_get(url, auth).await,
         }
     }
 
@@ -178,19 +174,15 @@ where
     where
         P: Serialize + Send + Sync,
     {
-        match url.scheme() {
-            "iroh" => {
+        match classify_http_scheme(&url)? {
+            HttpScheme::Iroh => {
                 let client = self.iroh_client().await?;
                 let max_response_bytes = client.node().config().limits.max_response_body_bytes;
                 Ok(client
                     .post_json_raw(url, auth_token, payload, max_response_bytes)
                     .await?)
             }
-            "http" | "https" => self.inner.http_post(url, auth_token, payload).await,
-            scheme => Err(Error::UnsupportedScheme {
-                scheme: scheme.to_owned(),
-            }
-            .into()),
+            HttpScheme::Http => self.inner.http_post(url, auth_token, payload).await,
         }
     }
 
@@ -205,22 +197,18 @@ where
         P: Serialize + Send + Sync,
         R: DeserializeOwned + Serialize,
     {
-        match url.scheme() {
-            "iroh" => decode_json(
+        match classify_http_scheme(&url)? {
+            HttpScheme::Iroh => decode_json(
                 self.iroh_client()
                     .await?
                     .post_json_raw(url, auth_token, payload, max_response_bytes)
                     .await?,
             ),
-            "http" | "https" => {
+            HttpScheme::Http => {
                 self.inner
                     .http_post_bounded(url, auth_token, payload, max_response_bytes)
                     .await
             }
-            scheme => Err(Error::UnsupportedScheme {
-                scheme: scheme.to_owned(),
-            }
-            .into()),
         }
     }
 
@@ -233,18 +221,30 @@ where
     where
         P: Serialize + Send + Sync,
     {
-        match url.scheme() {
-            "iroh" => Ok(self
+        match classify_http_scheme(&url)? {
+            HttpScheme::Iroh => Ok(self
                 .iroh_client()
                 .await?
                 .post_form_raw(url, auth_token, payload)
                 .await?),
-            "http" | "https" => self.inner.http_post_form(url, auth_token, payload).await,
-            scheme => Err(Error::UnsupportedScheme {
-                scheme: scheme.to_owned(),
-            }
-            .into()),
+            HttpScheme::Http => self.inner.http_post_form(url, auth_token, payload).await,
         }
+    }
+}
+
+enum HttpScheme {
+    Iroh,
+    Http,
+}
+
+fn classify_http_scheme(url: &Url) -> Result<HttpScheme, HttpError> {
+    match url.scheme() {
+        "iroh" => Ok(HttpScheme::Iroh),
+        "http" | "https" => Ok(HttpScheme::Http),
+        scheme => Err(Error::UnsupportedScheme {
+            scheme: scheme.to_owned(),
+        }
+        .into()),
     }
 }
 

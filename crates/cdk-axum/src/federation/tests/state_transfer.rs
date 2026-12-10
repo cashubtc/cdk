@@ -381,7 +381,7 @@ async fn wiped_member_installs_checkpoint_state_then_catches_up_and_restores() {
     );
 
     // Restart from the installed checkpoint, then catch up the suffix.
-    let (consensus, sequences) = crate::create_federation_runtime_state(&third.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&third.mint)
         .await
         .expect("restart from installed checkpoint");
     third.federation.member_mut_for_test().consensus = consensus.expect("configured member");
@@ -839,7 +839,7 @@ async fn state_transfer_preserves_internal_melt_settlement_for_post_checkpoint_m
         .transfer_state_from_member(&third.mint, first_member, &scheduled_quorum)
         .await
         .expect("install state transfer");
-    let (consensus, sequences) = crate::create_federation_runtime_state(&third.mint)
+    let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&third.mint)
         .await
         .expect("rebuild third consensus after state transfer");
     third.federation.member_mut_for_test().consensus = consensus.expect("third consensus");

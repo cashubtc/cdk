@@ -418,7 +418,7 @@ async fn benchmark_aleph_bft_serial_swaps() {
                 .federation_sync_transition_stats()
                 .await
                 .expect("benchmark sync transition stats"),
-            crate::FederationSyncTransitionStats::default(),
+            cdk_federation::FederationSyncTransitionStats::default(),
             "healthy benchmark member must not enter lagging or catch-up"
         );
     }
@@ -583,7 +583,7 @@ async fn aleph_bft_live_healthy_swaps_do_not_trigger_catch_up() {
             .expect("member sync transition stats");
         assert_eq!(
             transition_stats,
-            crate::FederationSyncTransitionStats::default(),
+            cdk_federation::FederationSyncTransitionStats::default(),
             "healthy load must not enter lagging or catch-up states: member={}, status={sync_status:?}",
             member_index + 1,
         );

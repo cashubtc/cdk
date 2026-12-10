@@ -13,6 +13,19 @@ const MAX_PROTECTED_FEDERATION_FILE_BYTES: u64 = 1024 * 1024;
 #[cfg(unix)]
 static PRIVATE_FILE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Write `value` as pretty JSON; when `private` is true, restricts permissions to owner-only.
+pub fn write_json_file<T>(path: &Path, value: &T, force: bool, private: bool) -> Result<()>
+where
+    T: serde::Serialize + ?Sized,
+{
+    if private {
+        return write_private_json_file(path, value, force);
+    }
+    let json = serde_json::to_string_pretty(value)
+        .with_context(|| format!("failed to serialize {}", path.display()))?;
+    write_file_contents(path, &format!("{json}\n"), !force, false)
+}
+
 /// Write `value` as pretty JSON to a file only the owner can read.
 pub fn write_private_json_file<T>(path: &Path, value: &T, force: bool) -> Result<()>
 where
@@ -124,6 +137,10 @@ fn open_protected_file(path: &Path, label: &str) -> Result<std::fs::File> {
 }
 
 fn write_private_file_contents(path: &Path, contents: &str, create_new: bool) -> Result<()> {
+    write_file_contents(path, contents, create_new, true)
+}
+
+fn write_file_contents(path: &Path, contents: &str, create_new: bool, private: bool) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     match create_new {
@@ -138,22 +155,23 @@ fn write_private_file_contents(path: &Path, contents: &str, create_new: bool) ->
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        options.mode(0o600);
+        options.mode(if private { 0o600 } else { 0o644 });
     }
+    let kind = if private { "private file" } else { "file" };
     let mut file = options
         .open(path)
-        .with_context(|| format!("failed to create private file {}", path.display()))?;
+        .with_context(|| format!("failed to create {kind} {}", path.display()))?;
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::PermissionsExt;
 
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to restrict private file {}", path.display()))?;
     }
     file.write_all(contents.as_bytes())
-        .with_context(|| format!("failed to write private file {}", path.display()))?;
+        .with_context(|| format!("failed to write {kind} {}", path.display()))?;
     file.sync_all()
-        .with_context(|| format!("failed to sync private file {}", path.display()))
+        .with_context(|| format!("failed to sync {kind} {}", path.display()))
 }
 
 /// Read and parse a JSON file.

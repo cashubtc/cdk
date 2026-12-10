@@ -637,32 +637,25 @@ pub(super) async fn federation_route_state_for_private_with_db_payment_and_final
         cache: Arc::new(crate::cache::HttpCache::default()),
         node: cdk_federation::FederationNode {
             mint: Arc::clone(&mint),
-            federation: crate::federation::FederationNodeRuntime {
-                transport: crate::default_federation_transport(),
-                membership: crate::federation::FederationMembership::configured(
-                    crate::federation::FederationMemberContext::new(
+            federation: cdk_federation::FederationNodeRuntime::new(
+                cdk_federation::default_federation_transport(),
+                cdk_federation::FederationMembership::configured(
+                    cdk_federation::FederationMemberContext::new(
                         mint,
                         Arc::new(tokio::sync::Mutex::new(consensus)),
                         Arc::new(tokio::sync::Mutex::new(
                             cdk::federation::FederationRestSequenceTracker::new(),
                         )),
-                        crate::FederationPeerSyncConfig::default(),
+                        cdk_federation::FederationPeerSyncConfig::default(),
                     ),
                 ),
-                tasks: crate::federation::services::FederationTaskGroup::default(),
-                payment_observer: crate::federation::FederationPaymentObserver::default(),
                 #[cfg(feature = "federation-bdk")]
-                transaction_broadcaster:
-                    crate::federation::FederationTransactionBroadcaster::default(),
-                #[cfg(feature = "federation-bdk")]
-                wallet_liveness: crate::federation::FederationWalletLivenessWorker::default(),
-                #[cfg(feature = "federation-bdk")]
-                onchain_sync_interval: None,
-                components: crate::federation::runtime_components::FederationRuntimeComponents::new(
+                None,
+                cdk_federation::node::components::FederationRuntimeComponents::new(
                     Some(Arc::new(tokio::sync::Mutex::new(if local_finality_test {
-                        crate::FederationSyncState::default()
+                        cdk_federation::FederationSyncState::default()
                     } else {
-                        crate::FederationSyncState::for_aleph_bft()
+                        cdk_federation::FederationSyncState::for_aleph_bft()
                     }))),
                     Some(Arc::new(FederationDkgAutoStartConfig {
                         setup_authorization: public_config.setup_authorization,
@@ -678,7 +671,7 @@ pub(super) async fn federation_route_state_for_private_with_db_payment_and_final
                         .expect("test DKG keyset spec"),
                         driver: FederationDkgDriverRunConfig::default(),
                     })),
-                    Some(crate::federation_dkg_member_admission(
+                    Some(cdk_federation::federation_dkg_member_admission(
                         &public_config,
                         FederationDkgDriverRunConfig::default().member_request_burst,
                         FederationDkgDriverRunConfig::default().member_request_refill_interval,
@@ -689,15 +682,12 @@ pub(super) async fn federation_route_state_for_private_with_db_payment_and_final
                     #[cfg(feature = "federation-bark")]
                     None,
                 ),
-                aleph_bft_network_inbound: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_live_session: Arc::new(tokio::sync::RwLock::new(None)),
-                aleph_bft_halt_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                finality: if local_finality_test {
-                    cdk_federation::FederationFinalityMode::Local
-                } else {
-                    cdk_federation::FederationFinalityMode::Live
-                },
-            },
+            )
+            .with_finality(if local_finality_test {
+                cdk_federation::FederationFinalityMode::Local
+            } else {
+                cdk_federation::FederationFinalityMode::Live
+            }),
         },
     }
 }

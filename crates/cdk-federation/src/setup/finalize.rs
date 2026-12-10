@@ -8,8 +8,6 @@
 #[cfg(feature = "federation-bdk")]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -338,37 +336,7 @@ pub fn write_final_config_file<T>(path: &Path, value: &T, force: bool, private: 
 where
     T: serde::Serialize + ?Sized,
 {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options.mode(if private { 0o600 } else { 0o644 });
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    serde_json::to_writer_pretty(&mut file, value)
-        .with_context(|| format!("failed to serialize {}", path.display()))?;
-    file.write_all(b"\n")
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("failed to sync {}", path.display()))?;
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to protect {}", path.display()))?;
-    }
-
-    Ok(())
+    super::files::write_json_file(path, value, force, private)
 }
 
 impl FederationDkgCompletionRecords {

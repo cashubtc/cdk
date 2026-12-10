@@ -119,7 +119,12 @@ impl ConnectionPool {
         .await
         {
             Ok(Ok(connection)) => connection,
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    peer = %endpoint_id.fmt_short(),
+                    error = %error,
+                    "Iroh peer connect failed"
+                );
                 self.metrics
                     .connection_failures
                     .fetch_add(1, Ordering::Relaxed);

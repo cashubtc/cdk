@@ -16,7 +16,10 @@ use tracing::instrument;
 
 use crate::MintState;
 
-use super::{admit_private_request, federation_error_response, federation_runtime_config};
+use super::{
+    admit_private_request, federation_error_response, federation_runtime_config,
+    sign_federation_response,
+};
 
 #[instrument(skip_all)]
 pub async fn post_bark_receive_secret(
@@ -94,17 +97,7 @@ pub async fn post_bark_receive_secret(
     state
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
-    let runtime_config = federation_runtime_config(&state)?;
-    let response = FederationSignedRequest::new_signed(
-        federation_id,
-        verified.sender(),
-        verified.sequence(),
-        kind,
-        acknowledgement,
-        runtime_config.private_config(),
-    )
-    .map_err(federation_error_response)?;
-    Ok(Json(response))
+    sign_federation_response(&state, &verified, kind, acknowledgement)
 }
 
 #[instrument(skip_all)]
@@ -120,7 +113,6 @@ pub async fn post_bark_evidence_attestation(
         .map_err(bark_secret_unavailable_response)?;
     let runtime_config = federation_runtime_config(&state)?;
     let public_config = runtime_config.public_config().clone();
-    let federation_id = runtime_config.federation_id();
     let local_member = runtime_config.private_config().member_id;
     payload
         .payload
@@ -175,16 +167,7 @@ pub async fn post_bark_evidence_attestation(
     state
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
-    let runtime_config = federation_runtime_config(&state)?;
-    let response = FederationSignedRequest::new_signed(
-        federation_id,
-        verified.sender(),
-        verified.sequence(),
-        kind,
-        response_payload,
-        runtime_config.private_config(),
-    )
-    .map_err(federation_error_response)?;
+    let response = sign_federation_response(&state, &verified, kind, response_payload)?;
     let phase = payload.payload.binding.phase;
     let quote = payload.payload.binding.quote.parse::<QuoteId>();
     if let Ok(quote) = quote {
@@ -196,7 +179,7 @@ pub async fn post_bark_evidence_attestation(
                 let result = match phase {
                     FederationBarkEvidencePhase::ReceiveHtlcsReady
                     | FederationBarkEvidencePhase::ReceiveClaimed => {
-                        crate::federation::advance_federated_bark_mint_quote_from_evidence_delivery(
+                        cdk_federation::advance_federated_bark_mint_quote_from_evidence_delivery(
                             &wake_state.node,
                             &quote,
                             collector_fallback_round,
@@ -204,7 +187,7 @@ pub async fn post_bark_evidence_attestation(
                         .await
                     }
                     FederationBarkEvidencePhase::SendSucceeded => {
-                        crate::federation::advance_federated_bark_melt_quote_from_evidence_delivery(
+                        cdk_federation::advance_federated_bark_melt_quote_from_evidence_delivery(
                             &wake_state.node,
                             &quote,
                             collector_fallback_round,
@@ -217,7 +200,7 @@ pub async fn post_bark_evidence_attestation(
                 }
             });
     }
-    Ok(Json(response))
+    Ok(response)
 }
 
 fn bark_secret_request_response(error: cdk_federation::FederatedBarkError) -> Response {
@@ -260,7 +243,10 @@ fn bark_secret_store_unavailable_response() -> Response {
 }
 
 fn bark_secret_unavailable_response(error: cdk::Error) -> Response {
-    let _ = error;
+    tracing::warn!(
+        "Federation Bark receive-secret service unavailable: {}",
+        cdk::federation::redact_federation_operator_message(&error.to_string())
+    );
     (
         StatusCode::SERVICE_UNAVAILABLE,
         "federation Bark receive-secret service is unavailable",

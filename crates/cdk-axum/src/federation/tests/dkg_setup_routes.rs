@@ -342,7 +342,7 @@ async fn sustained_dkg_member_rate_limit_preserves_fairness_and_retry() {
     let (mut state, public_config, local_private, first_peer, second_peer) =
         federation_route_state_three_with_local_private().await;
     state.federation.set_dkg_member_admission_for_test(Some(
-        crate::federation_dkg_member_admission(
+        cdk_federation::federation_dkg_member_admission(
             &public_config,
             1,
             // Long enough that request handling under load never spans a refill.
@@ -548,7 +548,7 @@ async fn completed_secret_share_duplicate_skips_cpu_derivation() {
         .get_federation_dkg_member_keyset_shares()
         .await
         .expect("member keyset shares");
-    let cpu_permit = crate::FEDERATION_DKG_CPU_ADMISSION
+    let cpu_permit = cdk_federation::FEDERATION_DKG_CPU_ADMISSION
         .acquire()
         .await
         .expect("DKG CPU permit");

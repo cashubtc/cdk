@@ -311,19 +311,19 @@ async fn checkpoint_target_ignores_newer_frontier_on_superseded_recovery_lineage
 #[test]
 fn live_healthy_member_does_not_reenter_startup_quorum_reconciliation() {
     assert!(!sync_loop::quorum_reconciliation_is_required(
-        &crate::FederationSyncStatus::Healthy,
+        &cdk_federation::FederationSyncStatus::Healthy,
         true,
     ));
     assert!(sync_loop::quorum_reconciliation_is_required(
-        &crate::FederationSyncStatus::Healthy,
+        &cdk_federation::FederationSyncStatus::Healthy,
         false,
     ));
     assert!(sync_loop::quorum_reconciliation_is_required(
-        &crate::FederationSyncStatus::AwaitingQuorum { operation_count: 7 },
+        &cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 7 },
         true,
     ));
     assert!(!sync_loop::quorum_reconciliation_is_required(
-        &crate::FederationSyncStatus::Halted {
+        &cdk_federation::FederationSyncStatus::Halted {
             reason: "test halt".to_string(),
         },
         false,

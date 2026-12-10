@@ -141,7 +141,7 @@ async fn lagging_member_refuses_public_federation_submit_until_healthy() {
     ));
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Lagging { .. })
+        Some(cdk_federation::FederationSyncStatus::Lagging { .. })
     ));
     let status_request = signed_status_request(&public_config, &peer_private, member_id(1), 1);
     let status = post_local_status(State(state.clone()), Json(status_request))
@@ -161,7 +161,7 @@ async fn lagging_member_refuses_public_federation_submit_until_healthy() {
         .expect("healthy member can submit");
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
 }
 
@@ -350,11 +350,11 @@ async fn equal_height_peer_sync_does_not_enter_catch_up() {
             .federation_sync_transition_stats()
             .await
             .expect("sync transition stats"),
-        crate::FederationSyncTransitionStats::default()
+        cdk_federation::FederationSyncTransitionStats::default()
     );
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
 }
 
@@ -569,7 +569,7 @@ async fn peer_sync_round_does_not_clear_higher_known_lag_with_lower_peer() {
     assert_eq!(synced, 1);
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Lagging {
+        Some(cdk_federation::FederationSyncStatus::Lagging {
             peer_operation_count: 2,
             ..
         })
@@ -620,7 +620,7 @@ async fn single_equal_height_digest_liar_does_not_halt_four_honest_members() {
         assert!(
             !matches!(
                 state.federation_sync_status().await,
-                Some(crate::FederationSyncStatus::Halted { .. })
+                Some(cdk_federation::FederationSyncStatus::Halted { .. })
             ),
             "one liar halted honest member {}",
             honest_private.member_id
@@ -641,7 +641,7 @@ async fn single_equal_height_digest_liar_does_not_halt_four_honest_members() {
             .expect("neighboring quote lookup")
             .is_some());
 
-        super::super::halt_current_federation_aleph_bft_session(&state, "test cleanup").await;
+        cdk_federation::halt_current_federation_aleph_bft_session(&state, "test cleanup").await;
         assert_eq!(supervisor.state(), AlephBftSessionSupervisorState::Stopped);
     }
 }
@@ -880,7 +880,7 @@ async fn rest_peer_client_uses_status_as_cheap_order_status() {
     assert!(sync.is_ok());
     assert!(matches!(
         state.federation_sync_status().await,
-        Some(crate::FederationSyncStatus::Healthy)
+        Some(cdk_federation::FederationSyncStatus::Healthy)
     ));
 }
 
@@ -1884,7 +1884,7 @@ async fn restart_replay_preserves_pending_melt_then_catches_up_paid_observation(
         .is_some());
 
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&state.mint)
+        cdk_federation::create_federation_runtime_state(&state.mint)
             .await
             .expect("recreate federation runtime state");
     state.federation.member_mut_for_test().consensus =
@@ -2045,7 +2045,7 @@ async fn restart_replay_preserves_pending_melt_then_catches_up_failed_observatio
         .is_some());
 
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&state.mint)
+        cdk_federation::create_federation_runtime_state(&state.mint)
             .await
             .expect("recreate federation runtime state");
     state.federation.member_mut_for_test().consensus =
@@ -2238,7 +2238,7 @@ async fn sqlite_restart_replays_pending_melt_then_catches_up_paid_observation() 
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("recreate federation runtime state from sqlite");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -2444,7 +2444,7 @@ async fn sqlite_restart_replays_pending_melt_then_catches_up_failed_observation(
     )
     .await;
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&restarted_state.mint)
+        cdk_federation::create_federation_runtime_state(&restarted_state.mint)
             .await
             .expect("recreate federation runtime state from sqlite");
     restarted_state.federation.member_mut_for_test().consensus =
@@ -2759,7 +2759,7 @@ async fn offline_member_catches_up_multiple_operations_and_converges() {
     );
 
     let (replayed_consensus, replayed_sequences) =
-        crate::create_federation_runtime_state(&state.mint)
+        cdk_federation::create_federation_runtime_state(&state.mint)
             .await
             .expect("restart federation runtime from durable catch-up state");
     state.federation.member_mut_for_test().consensus =
@@ -3048,7 +3048,7 @@ async fn diverged_member_rejects_peer_catch_up_digest_mismatch() {
 async fn federation_runtime_startup_persists_public_config_snapshot() {
     let (state, public_config, _) = federation_route_state().await;
 
-    crate::create_federation_runtime_state(&state.mint)
+    cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("runtime state");
 

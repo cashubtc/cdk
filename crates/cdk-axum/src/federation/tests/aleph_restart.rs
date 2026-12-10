@@ -155,7 +155,7 @@ async fn unusable_stored_aleph_bft_backup_does_not_pin_startup_with_valid_peer()
             if first_state.federation_aleph_bft_live_session_active().await
                 && matches!(
                     first_state.federation_sync_status().await,
-                    Some(crate::FederationSyncStatus::Healthy)
+                    Some(cdk_federation::FederationSyncStatus::Healthy)
                 )
                 && backup_chunks > 0
             {
