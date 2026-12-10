@@ -301,8 +301,8 @@ fn unsafe_threshold_incompatible_version_and_oversized_url_are_rejected() {
     incompatible.bls_dkg += 1;
     assert!(matches!(
         incompatible.validate(),
-        Err(FederationError::SetupVersionMismatch {
-            component: "bls_dkg",
+        Err(FederationError::VersionMismatch {
+            kind: "bls_dkg",
             ..
         })
     ));
@@ -325,8 +325,8 @@ fn unsafe_threshold_incompatible_version_and_oversized_url_are_rejected() {
     );
     assert!(matches!(
         invitation,
-        Err(FederationError::SetupSizeLimitExceeded {
-            artifact: "coordinator",
+        Err(FederationError::TooLarge {
+            kind: "coordinator",
             ..
         })
     ));

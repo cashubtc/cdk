@@ -1,5 +1,101 @@
 use super::*;
 
+/// Persist a monotonically increasing DKG member sequence watermark.
+pub(super) async fn set_federation_dkg_member_sequence_inner<C>(
+    connection: &C,
+    member_id: MemberId,
+    sequence: u64,
+) -> Result<(), Error>
+where
+    C: DatabaseExecutor,
+{
+    let last_sequence = sql_i64("DKG member sequence", sequence)?;
+    query(
+        r#"
+        INSERT INTO federation_dkg_member_sequences
+        (member_id, last_sequence)
+        VALUES
+        (:member_id, :last_sequence)
+        ON CONFLICT (member_id)
+        DO UPDATE SET last_sequence = EXCLUDED.last_sequence
+        WHERE federation_dkg_member_sequences.last_sequence < EXCLUDED.last_sequence
+        "#,
+    )?
+    .bind("member_id", i64::from(member_id.get()))
+    .bind("last_sequence", last_sequence)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Read all persisted DKG member sequence watermarks.
+pub(super) async fn get_federation_dkg_member_sequences_inner<C>(
+    connection: &C,
+) -> Result<std::collections::BTreeMap<MemberId, u64>, Error>
+where
+    C: DatabaseExecutor,
+{
+    let rows = query(
+        r#"
+        SELECT member_id, last_sequence
+        FROM federation_dkg_member_sequences
+        ORDER BY member_id ASC
+        "#,
+    )?
+    .fetch_all(connection)
+    .await?;
+
+    let mut sequences = std::collections::BTreeMap::new();
+    for row in rows {
+        unpack_into!(let (member_id, last_sequence) = row);
+        let member_id = sql_member_id(member_id)?;
+        let last_sequence: u64 = column_as_number!(last_sequence);
+        sequences.insert(member_id, last_sequence);
+    }
+    Ok(sequences)
+}
+
+async fn insert_dkg_setup_message<C, T>(
+    connection: &C,
+    ceremony_id: FederationDkgCeremonyId,
+    phase: &str,
+    member_id: MemberId,
+    payload: &T,
+) -> Result<(), Error>
+where
+    C: DatabaseExecutor,
+    T: Serialize,
+{
+    let rows_affected = query(
+        r#"
+        INSERT INTO federation_dkg_setup_messages
+        (ceremony_id, phase, member_id, payload_json)
+        VALUES
+        (:ceremony_id, :phase, :member_id, :payload_json)
+        ON CONFLICT (ceremony_id, phase, member_id)
+        DO UPDATE SET payload_json = EXCLUDED.payload_json
+        WHERE federation_dkg_setup_messages.payload_json = EXCLUDED.payload_json
+        "#,
+    )?
+    .bind("ceremony_id", ceremony_id.to_string())
+    .bind("phase", phase)
+    .bind("member_id", i64::from(member_id.get()))
+    .bind("payload_json", serde_json::to_string(payload)?)
+    .execute(connection)
+    .await?;
+    if rows_affected == 0 {
+        return Err(Error::Internal(format!(
+            "Conflicting federation DKG {phase} for member {member_id}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_ceremony_id_col(col: Column) -> Result<FederationDkgCeremonyId, Error> {
+    FederationDkgCeremonyId::from_hex(column_as_string!(&col))
+        .map_err(|e| Error::Internal(format!("Invalid federation DKG ceremony ID: {e}")))
+}
+
 async fn insert_frost_record<C, T>(
     connection: &C,
     ceremony_id: FederationDkgCeremonyId,
@@ -104,7 +200,10 @@ where
             // Idempotent retry: the identical record is already stored.
             let existing = locked_federation_dkg_ceremony(self, ceremony.ceremony_id).await?;
             if existing.as_ref() != Some(ceremony) {
-                return Err(federation_dkg_ceremony_conflict_error(ceremony.ceremony_id));
+                return Err(Error::Internal(format!(
+                    "Conflicting federation DKG ceremony lifecycle record for {}",
+                    ceremony.ceremony_id
+                )));
             }
         }
         Ok(())
@@ -134,7 +233,10 @@ where
             return Ok(());
         }
         if current.as_ref() != Some(expected) {
-            return Err(federation_dkg_ceremony_conflict_error(expected.ceremony_id));
+            return Err(Error::Internal(format!(
+                "Conflicting federation DKG ceremony lifecycle record for {}",
+                expected.ceremony_id
+            )));
         }
 
         query(
@@ -204,62 +306,28 @@ where
         &mut self,
         commitment: &FederationDkgParticipantCommitment,
     ) -> Result<(), Error> {
-        let rows_affected = query(
-            r#"
-            INSERT INTO federation_dkg_setup_messages
-            (ceremony_id, phase, member_id, payload_json)
-            VALUES
-            (:ceremony_id, :phase, :member_id, :payload_json)
-            ON CONFLICT (ceremony_id, phase, member_id)
-            DO UPDATE SET payload_json = EXCLUDED.payload_json
-            WHERE federation_dkg_setup_messages.payload_json = EXCLUDED.payload_json
-            "#,
-        )?
-        .bind("ceremony_id", commitment.ceremony_id.to_string())
-        .bind("phase", FEDERATION_DKG_COMMITMENT_PHASE)
-        .bind("member_id", i64::from(commitment.member_id.get()))
-        .bind("payload_json", serde_json::to_string(commitment)?)
-        .execute(&self.inner)
-        .await?;
-        if rows_affected == 0 {
-            return Err(federation_dkg_conflict_error(
-                FEDERATION_DKG_COMMITMENT_PHASE,
-                commitment.member_id,
-            ));
-        }
-
-        Ok(())
+        insert_dkg_setup_message(
+            &self.inner,
+            commitment.ceremony_id,
+            FEDERATION_DKG_COMMITMENT_PHASE,
+            commitment.member_id,
+            commitment,
+        )
+        .await
     }
 
     async fn insert_dkg_reveal(
         &mut self,
         reveal: &FederationDkgParticipantCommitmentReveal,
     ) -> Result<(), Error> {
-        let rows_affected = query(
-            r#"
-            INSERT INTO federation_dkg_setup_messages
-            (ceremony_id, phase, member_id, payload_json)
-            VALUES
-            (:ceremony_id, :phase, :member_id, :payload_json)
-            ON CONFLICT (ceremony_id, phase, member_id)
-            DO UPDATE SET payload_json = EXCLUDED.payload_json
-            WHERE federation_dkg_setup_messages.payload_json = EXCLUDED.payload_json
-            "#,
-        )?
-        .bind("ceremony_id", reveal.ceremony_id.to_string())
-        .bind("phase", FEDERATION_DKG_REVEAL_PHASE)
-        .bind("member_id", i64::from(reveal.member_id.get()))
-        .bind("payload_json", serde_json::to_string(reveal)?)
-        .execute(&self.inner)
-        .await?;
-        if rows_affected == 0 {
-            return Err(federation_dkg_conflict_error(
-                FEDERATION_DKG_REVEAL_PHASE,
-                reveal.member_id,
-            ));
-        }
-
-        Ok(())
+        insert_dkg_setup_message(
+            &self.inner,
+            reveal.ceremony_id,
+            FEDERATION_DKG_REVEAL_PHASE,
+            reveal.member_id,
+            reveal,
+        )
+        .await
     }
 
     async fn insert_dkg_secret_share_contribution(
@@ -284,7 +352,10 @@ where
         .execute(&self.inner)
         .await?;
         if rows_affected == 0 {
-            return Err(federation_dkg_secret_share_conflict_error(contribution));
+            return Err(Error::Internal(format!(
+                "Conflicting federation DKG secret share from member {} to member {}",
+                contribution.sender, contribution.receiver
+            )));
         }
 
         Ok(())
@@ -314,7 +385,11 @@ where
         .execute(&self.inner)
         .await?;
         if rows_affected == 0 {
-            return Err(federation_dkg_participant_state_conflict_error(state));
+            return Err(Error::Internal(format!(
+                "Conflicting local federation DKG participant state for member {} ceremony {}",
+                state.member_id(),
+                state.ceremony_id()
+            )));
         }
 
         Ok(())
@@ -344,7 +419,10 @@ where
         .execute(&self.inner)
         .await?;
         if rows_affected == 0 {
-            return Err(federation_dkg_member_keyset_share_conflict_error(share));
+            return Err(Error::Internal(format!(
+                "Conflicting federation DKG keyset share for member {} keyset {}",
+                share.member_id, share.keyset.id
+            )));
         }
 
         Ok(())
@@ -371,9 +449,10 @@ where
         .execute(&self.inner)
         .await?;
         if rows_affected == 0 {
-            return Err(federation_dkg_transcript_signature_conflict_error(
-                signature,
-            ));
+            return Err(Error::Internal(format!(
+                "Conflicting federation DKG transcript signature for member {} transcript {}",
+                signature.signer, signature.transcript_hash
+            )));
         }
 
         Ok(())
@@ -400,7 +479,10 @@ where
         .execute(&self.inner)
         .await?;
         if rows_affected == 0 {
-            return Err(federation_dkg_activation_conflict_error(activation));
+            return Err(Error::Internal(format!(
+                "Conflicting federation DKG activation for member {} ceremony {}",
+                activation.signer, activation.ceremony_id
+            )));
         }
 
         Ok(())
@@ -500,11 +582,7 @@ where
     async fn get_federation_dkg_ceremonies(
         &self,
     ) -> Result<Vec<FederationDkgCeremonyRecord>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT ceremony_id, payload_json
@@ -515,18 +593,21 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_ceremony)
+        .map(|row| {
+            decode_checked_row_1(
+                row,
+                "DKG ceremony",
+                parse_ceremony_id_col,
+                |c: &FederationDkgCeremonyRecord| c.ceremony_id,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_commitments(
         &self,
     ) -> Result<Vec<FederationDkgParticipantCommitment>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT member_id, payload_json
@@ -539,18 +620,21 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_commitment)
+        .map(|row| {
+            decode_checked_row_1(
+                row,
+                "DKG commitment",
+                sql_member_id,
+                |c: &FederationDkgParticipantCommitment| c.member_id,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_reveals(
         &self,
     ) -> Result<Vec<FederationDkgParticipantCommitmentReveal>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT member_id, payload_json
@@ -563,18 +647,21 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_reveal)
+        .map(|row| {
+            decode_checked_row_1(
+                row,
+                "DKG reveal",
+                sql_member_id,
+                |r: &FederationDkgParticipantCommitmentReveal| r.member_id,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_secret_share_contributions(
         &self,
     ) -> Result<Vec<FederationDkgSecretShareRequest>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT sender_id, receiver_id, payload_json
@@ -585,18 +672,23 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_secret_share)
+        .map(|row| {
+            decode_checked_row_2(
+                row,
+                "DKG secret share",
+                sql_member_id,
+                sql_member_id,
+                |s: &FederationDkgSecretShareRequest| s.sender,
+                |s| s.receiver,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_participant_states(
         &self,
     ) -> Result<Vec<FederationDkgParticipantState>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT ceremony_id, member_id, payload_json
@@ -607,18 +699,23 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_participant_state)
+        .map(|row| {
+            decode_checked_row_2(
+                row,
+                "DKG participant state",
+                parse_ceremony_id_col,
+                sql_member_id,
+                FederationDkgParticipantState::ceremony_id,
+                FederationDkgParticipantState::member_id,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_member_keyset_shares(
         &self,
     ) -> Result<Vec<FederationDkgMemberKeysetShare>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT keyset_id, member_id, payload_json
@@ -629,18 +726,23 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_member_keyset_share)
+        .map(|row| {
+            decode_checked_row_2(
+                row,
+                "DKG keyset share",
+                |col| Ok(column_as_string!(&col)),
+                sql_member_id,
+                |s: &FederationDkgMemberKeysetShare| s.keyset.id.to_string(),
+                |s| s.member_id,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_transcript_signatures(
         &self,
     ) -> Result<Vec<FederationDkgTranscriptSignatureRequest>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT transcript_hash, member_id, payload_json
@@ -651,18 +753,27 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_transcript_signature)
+        .map(|row| {
+            decode_checked_row_2(
+                row,
+                "DKG transcript signature",
+                |col| {
+                    FederationDkgTranscriptHash::from_hex(column_as_string!(&col)).map_err(|e| {
+                        Error::Internal(format!("Invalid federation DKG transcript hash: {e}"))
+                    })
+                },
+                sql_member_id,
+                |s: &FederationDkgTranscriptSignatureRequest| s.transcript_hash,
+                |s| s.signer,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_dkg_activations(
         &self,
     ) -> Result<Vec<FederationDkgActivationRequest>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT ceremony_id, member_id, payload_json
@@ -673,18 +784,23 @@ where
         .fetch_all(&*conn)
         .await?
         .into_iter()
-        .map(sql_row_to_federation_dkg_activation)
+        .map(|row| {
+            decode_checked_row_2(
+                row,
+                "DKG activation",
+                parse_ceremony_id_col,
+                sql_member_id,
+                |a: &FederationDkgActivationRequest| a.ceremony_id,
+                |a| a.signer,
+            )
+        })
         .collect()
     }
 
     async fn get_federation_frost_dkg_records(
         &self,
     ) -> Result<FederationFrostDkgRecords, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         let rows = query(
             r#"
             SELECT record_kind, payload_json

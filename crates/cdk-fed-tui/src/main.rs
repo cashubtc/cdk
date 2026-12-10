@@ -244,20 +244,7 @@ async fn run_tui(data_dir: PathBuf, runtime: Option<Arc<WalletRuntime>>) -> Resu
     let monitor_generation = Arc::new(AtomicU64::new(0));
     let mut app = App::new(data_dir, runtime.clone());
     if let Some(runtime) = runtime {
-        let generation = monitor_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        spawn_member_monitors(
-            runtime.public_config(),
-            runtime.transport(),
-            event_tx.clone(),
-            generation,
-            monitor_generation.clone(),
-        );
-        wallet::spawn_balance_refresh(
-            runtime,
-            event_tx.clone(),
-            generation,
-            monitor_generation.clone(),
-        );
+        start_monitors(&runtime, &event_tx, &monitor_generation);
     }
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -291,41 +278,13 @@ async fn run_tui(data_dir: PathBuf, runtime: Option<Arc<WalletRuntime>>) -> Resu
                     }
                     AppEvent::Joined(result) => {
                         if let Ok(runtime) = &result {
-                            let generation =
-                                monitor_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                            spawn_member_monitors(
-                                runtime.public_config(),
-                                runtime.transport(),
-                                event_tx.clone(),
-                                generation,
-                                monitor_generation.clone(),
-                            );
-                            wallet::spawn_balance_refresh(
-                                runtime.clone(),
-                                event_tx.clone(),
-                                generation,
-                                monitor_generation.clone(),
-                            );
+                            start_monitors(runtime, &event_tx, &monitor_generation);
                         }
                         app.apply_event(AppEvent::Joined(result));
                     }
                     AppEvent::PrimarySwitched(result) => {
                         if let Ok(runtime) = &result {
-                            let generation =
-                                monitor_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                            spawn_member_monitors(
-                                runtime.public_config(),
-                                runtime.transport(),
-                                event_tx.clone(),
-                                generation,
-                                monitor_generation.clone(),
-                            );
-                            wallet::spawn_balance_refresh(
-                                runtime.clone(),
-                                event_tx.clone(),
-                                generation,
-                                monitor_generation.clone(),
-                            );
+                            start_monitors(runtime, &event_tx, &monitor_generation);
                         }
                         app.apply_event(AppEvent::PrimarySwitched(result));
                     }
@@ -338,6 +297,27 @@ async fn run_tui(data_dir: PathBuf, runtime: Option<Arc<WalletRuntime>>) -> Resu
     input_running.store(false, Ordering::Relaxed);
     let _ = input_handle.join();
     result
+}
+
+fn start_monitors(
+    runtime: &Arc<WalletRuntime>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    monitor_generation: &Arc<AtomicU64>,
+) {
+    let generation = monitor_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    spawn_member_monitors(
+        runtime.public_config(),
+        runtime.transport(),
+        event_tx.clone(),
+        generation,
+        monitor_generation.clone(),
+    );
+    wallet::spawn_balance_refresh(
+        runtime.clone(),
+        event_tx.clone(),
+        generation,
+        monitor_generation.clone(),
+    );
 }
 
 fn spawn_terminal_input(

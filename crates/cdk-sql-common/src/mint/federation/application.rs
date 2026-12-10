@@ -31,7 +31,7 @@ where
             "#,
         )?
         .bind("operation_index", operation_index as i64)
-        .bind("context", payment_observation_context_to_str(context))
+        .bind("context", context.as_str())
         .bind("quote", quote)
         .execute(&self.inner)
         .await?;
@@ -126,11 +126,7 @@ where
         &self,
         selection: FederationPaymentObservationSelection<'_>,
     ) -> Result<Vec<FederationStoredPaymentObservation>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         payment_observations(&*conn, selection).await
     }
 
@@ -138,11 +134,7 @@ where
         &self,
         kind: cdk_common::federation::FederationMaterializedStateKind,
     ) -> Result<Vec<FederationMaterializedStateKeyRecord>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT state_kind, state_key, operation_index, operation_id, record_json
@@ -163,22 +155,14 @@ where
         &self,
         quote_ids: &[QuoteId],
     ) -> Result<Vec<cdk_common::mint::MeltQuote>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         get_federation_melt_quotes_inner(&*conn, quote_ids).await
     }
 
     async fn get_federation_materialized_state_source(
         &self,
     ) -> Result<cdk_common::database::mint::FederationMaterializedStateSource, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         super::state_transfer::get_materialized_state_source(&*conn).await
     }
 
@@ -186,11 +170,7 @@ where
         &self,
         key: FederationSignatureShareKey,
     ) -> Result<Vec<FederationSignatureShareRecord>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.conn().await?;
         let rows = match key {
             FederationSignatureShareKey::Output {
                 operation_id,
@@ -264,10 +244,7 @@ where
     )?
     .bind("operation_id", observation.operation_id.to_string())
     .bind("operation_index", observation.operation_index as i64)
-    .bind(
-        "context",
-        payment_observation_context_to_str(observation.observation.context()),
-    )
+    .bind("context", observation.observation.context().as_str())
     .bind("quote", observation.observation.quote())
     .bind(
         "observer_member_id",
@@ -307,7 +284,7 @@ where
                 ORDER BY operation_index ASC, observer_member_id ASC
                 "#,
             )?
-            .bind("context", payment_observation_context_to_str(context))
+            .bind("context", context.as_str())
             .bind("quote", quote)
             .fetch_all(connection)
             .await?
@@ -322,7 +299,7 @@ where
                 ORDER BY operation_index ASC, observer_member_id ASC
                 "#,
             )?
-            .bind("context", payment_observation_context_to_str(context))
+            .bind("context", context.as_str())
             .bind("quote", quote)
             .fetch_all(connection)
             .await?
@@ -382,7 +359,10 @@ where
     .execute(connection)
     .await?;
     if rows_affected == 0 {
-        return Err(federation_signature_share_conflict_error(share));
+        return Err(Error::Internal(format!(
+            "Conflicting federation signature share for operation {} output {} member {}",
+            share.operation_id, share.output_index, share.member_id
+        )));
     }
 
     Ok(())

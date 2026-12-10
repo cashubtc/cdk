@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
+use async_trait::async_trait;
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::OutPoint;
 use serde::de::DeserializeOwned;
@@ -181,6 +182,136 @@ where
     Ok(())
 }
 
+/// Uniform read-only view over either a [`KVStoreDatabase`] or a
+/// [`KVStoreTransaction`], eliminating duplicated `read_*` / `load_*` helpers.
+#[async_trait]
+pub(crate) trait KvRead: Send {
+    /// Read one key from `(primary_namespace, secondary_namespace)`.
+    async fn kv_read(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, database::Error>;
+
+    /// Read all entries from `(primary_namespace, secondary_namespace)`.
+    async fn kv_entries(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, database::Error>;
+
+    /// Ensure the auxiliary index namespace for `S` is usable for reads.
+    ///
+    /// On a transaction this lazily backfills the index in-place and returns
+    /// `Ok(true)`. On a read-only database handle it returns whether the index
+    /// has already been initialized (`Ok(false)` tells callers to fall back to
+    /// scanning the full table).
+    async fn prepare_index<S>(&mut self) -> std::result::Result<bool, Error>
+    where
+        S: FederationStateTable + Send;
+}
+
+/// [`KvRead`] adapter around a read-only [`KVStoreDatabase`].
+pub(crate) struct DbKvReader<'a, D: ?Sized>(&'a D);
+
+/// [`KvRead`] adapter around a [`KVStoreTransaction`].
+pub(crate) struct TxKvReader<'a, T: ?Sized>(&'a mut T);
+
+pub(crate) fn kv_db<D>(db: &D) -> DbKvReader<'_, D>
+where
+    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
+{
+    DbKvReader(db)
+}
+
+pub(crate) fn kv_tx<T>(tx: &mut T) -> TxKvReader<'_, T>
+where
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+{
+    TxKvReader(tx)
+}
+
+#[async_trait]
+impl<D> KvRead for DbKvReader<'_, D>
+where
+    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
+{
+    async fn kv_read(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, database::Error> {
+        self.0
+            .kv_read(primary_namespace, secondary_namespace, key)
+            .await
+    }
+
+    async fn kv_entries(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, database::Error> {
+        self.0
+            .kv_entries(primary_namespace, secondary_namespace)
+            .await
+    }
+
+    async fn prepare_index<S>(&mut self) -> std::result::Result<bool, Error>
+    where
+        S: FederationStateTable + Send,
+    {
+        let Some(index_namespace) = S::INDEX_SECONDARY_NAMESPACE else {
+            return Ok(false);
+        };
+        Ok(self
+            .0
+            .kv_read(
+                FEDERATION_STATE_PRIMARY_NAMESPACE,
+                index_namespace,
+                FEDERATION_STATE_INDEX_INIT_KEY,
+            )
+            .await?
+            .is_some())
+    }
+}
+
+#[async_trait]
+impl<T> KvRead for TxKvReader<'_, T>
+where
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+{
+    async fn kv_read(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, database::Error> {
+        self.0
+            .kv_read(primary_namespace, secondary_namespace, key)
+            .await
+    }
+
+    async fn kv_entries(
+        &mut self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, database::Error> {
+        self.0
+            .kv_entries(primary_namespace, secondary_namespace)
+            .await
+    }
+
+    async fn prepare_index<S>(&mut self) -> std::result::Result<bool, Error>
+    where
+        S: FederationStateTable + Send,
+    {
+        ensure_federation_state_index_initialized_kv::<S, _>(self.0).await?;
+        Ok(true)
+    }
+}
+
 /// Ensure a projection's auxiliary index namespace is initialized inside
 /// `transaction`.
 ///
@@ -209,29 +340,8 @@ where
     {
         return Ok(());
     }
-    let stored = load_federation_state_rows_kv::<S, _>(transaction).await?;
+    let stored = read_federation_state_rows_from::<S, _>(&mut kv_tx(transaction)).await?;
     sync_federation_state_indexes_kv::<S, _>(transaction, &stored).await
-}
-
-/// Return whether a projection's auxiliary index namespace has been initialized.
-pub(crate) async fn is_federation_state_index_initialized_kv<S, D>(
-    db: &D,
-) -> std::result::Result<bool, Error>
-where
-    S: FederationStateTable,
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    let Some(index_namespace) = S::INDEX_SECONDARY_NAMESPACE else {
-        return Ok(false);
-    };
-    Ok(db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            index_namespace,
-            FEDERATION_STATE_INDEX_INIT_KEY,
-        )
-        .await?
-        .is_some())
 }
 
 /// Read and validate a whole projection outside a database transaction, as
@@ -240,15 +350,17 @@ pub async fn read_federation_state<S>(db: &DynMintDatabase) -> std::result::Resu
 where
     S: FederationStateTable,
 {
-    read_federation_state_kv(db.as_ref()).await
+    read_federation_state_from(&mut kv_db(db.as_ref())).await
 }
 
-pub(crate) async fn read_federation_state_kv<S, D>(db: &D) -> std::result::Result<S, Error>
+pub(crate) async fn read_federation_state_from<S, K>(
+    reader: &mut K,
+) -> std::result::Result<S, Error>
 where
     S: FederationStateTable,
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
+    K: KvRead,
 {
-    let rows = read_federation_state_rows_kv::<S, _>(db).await?;
+    let rows = read_federation_state_rows_from::<S, _>(reader).await?;
     Ok(S::from_rows(&S::retire_terminal_rows(rows)?)?)
 }
 
@@ -259,21 +371,7 @@ pub async fn read_federation_state_rows<S>(
 where
     S: FederationStateTable,
 {
-    read_federation_state_rows_kv::<S, _>(db.as_ref()).await
-}
-
-pub(crate) async fn read_federation_state_rows_kv<S, D>(
-    db: &D,
-) -> std::result::Result<FederationStateRows, Error>
-where
-    S: FederationStateTable,
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    Ok(db
-        .kv_entries(FEDERATION_STATE_PRIMARY_NAMESPACE, S::SECONDARY_NAMESPACE)
-        .await?
-        .into_iter()
-        .collect())
+    read_federation_state_rows_from::<S, _>(&mut kv_db(db.as_ref())).await
 }
 
 /// Read every stored row of a projection inside a transaction, terminal
@@ -284,17 +382,17 @@ pub async fn load_federation_state_rows<S>(
 where
     S: FederationStateTable,
 {
-    load_federation_state_rows_kv::<S, _>(&mut **transaction).await
+    read_federation_state_rows_from::<S, _>(&mut kv_tx(&mut **transaction)).await
 }
 
-pub(crate) async fn load_federation_state_rows_kv<S, T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_state_rows_from<S, K>(
+    reader: &mut K,
 ) -> std::result::Result<FederationStateRows, Error>
 where
     S: FederationStateTable,
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
-    Ok(transaction
+    Ok(reader
         .kv_entries(FEDERATION_STATE_PRIMARY_NAMESPACE, S::SECONDARY_NAMESPACE)
         .await?
         .into_iter()
@@ -341,7 +439,7 @@ where
     S: FederationStateTable,
     T: KVStoreTransaction<database::Error> + ?Sized + Send,
 {
-    let stored = load_federation_state_rows_kv::<S, _>(transaction).await?;
+    let stored = read_federation_state_rows_from::<S, _>(&mut kv_tx(transaction)).await?;
     let retired = S::retire_rows_below(stored.clone(), floor, Some(limit))?;
     // The retained rows must still form a valid projection.
     S::from_rows(&retired)?;
@@ -570,7 +668,7 @@ mod tests {
     use crate::database::mint::{validate_kvstore_params, KVStoreDatabase, KVStoreTransaction};
     use crate::database::DbTransactionFinalizer;
     use crate::federation::address_allocation::{
-        apply_federation_address_allocation_kv, read_federation_address_allocation_kv,
+        apply_federation_address_allocation_kv, read_federation_address_allocation_from,
         FederationAddressAllocation, FederationAddressAllocationOperation,
         FederationAddressAllocationOutcome, FederationAddressAllocationScope,
         FederationAddressAllocationState, FederationAddressKeychain,
@@ -578,9 +676,8 @@ mod tests {
     };
     use crate::federation::chain_observation::{
         apply_federation_deposit_observation_kv, apply_federation_reorg_observation_kv,
-        load_federation_quote_payment_at_or_before_kv,
         mark_federation_quote_liability_issued_at_or_before_kv,
-        read_federation_quote_payment_at_or_before_kv, reserve_federation_chain_utxos_kv,
+        read_federation_quote_payment_at_or_before_from, reserve_federation_chain_utxos_kv,
         spend_reserved_federation_chain_utxos_kv, FederationAllocatedAddressRef,
         FederationChainObservationState, FederationChainSourceDescriptor,
         FederationChainSourceScope, FederationDepositConfirmation, FederationDepositObservation,
@@ -588,10 +685,10 @@ mod tests {
     };
     use crate::federation::transaction_proposal::{
         add_pending_federation_onchain_intent_kv, authorize_federation_transaction_broadcast_kv,
-        load_federation_accepted_transaction_kv, load_federation_onchain_intent_kv,
         load_federation_transaction_lineage_for_quote_settlement_kv,
         load_federation_utxo_reservation_kv, mark_federation_transaction_signed_kv,
-        read_federation_accepted_transaction_kv, read_federation_completed_payment_for_quote_kv,
+        read_federation_accepted_transaction_from,
+        read_federation_completed_payment_for_quote_from, read_federation_onchain_intent_from,
         record_federation_transaction_broadcast_observation_kv, FederationFrostInputSignatureAudit,
         FederationOnchainPaymentBatch, FederationOnchainPaymentIntent,
         FederationOnchainPaymentIntentRecord, FederationSignedTransaction,
@@ -1009,7 +1106,7 @@ mod tests {
         let small_dup = store.counts();
 
         store.reset_counts();
-        let found = read_federation_address_allocation_kv(&store, scope, "quote-6")
+        let found = read_federation_address_allocation_from(&mut kv_db(&store), scope, "quote-6")
             .await
             .expect("read allocation");
         assert_eq!(found.as_ref(), reference.allocation(scope, "quote-6"));
@@ -1057,9 +1154,10 @@ mod tests {
         let large_dup = store.counts();
 
         store.reset_counts();
-        let found_large = read_federation_address_allocation_kv(&store, scope, "quote-201")
-            .await
-            .expect("read allocation");
+        let found_large =
+            read_federation_address_allocation_from(&mut kv_db(&store), scope, "quote-201")
+                .await
+                .expect("read allocation");
         assert_eq!(
             found_large.as_ref(),
             reference.allocation(scope, "quote-201")
@@ -1205,11 +1303,14 @@ mod tests {
         let small_deposit = store.counts();
 
         store.reset_counts();
-        let payment_small =
-            read_federation_quote_payment_at_or_before_kv(&store, "chain-quote-6", u64::MAX)
-                .await
-                .expect("quote payment")
-                .expect("some payment");
+        let payment_small = read_federation_quote_payment_at_or_before_from(
+            &mut kv_db(&store),
+            "chain-quote-6",
+            u64::MAX,
+        )
+        .await
+        .expect("quote payment")
+        .expect("some payment");
         let small_quote_read = store.counts();
         assert_eq!(
             Some(payment_small.clone()),
@@ -1300,11 +1401,14 @@ mod tests {
         let large_deposit = store.counts();
 
         store.reset_counts();
-        let payment_large =
-            read_federation_quote_payment_at_or_before_kv(&store, "chain-quote-201", u64::MAX)
-                .await
-                .expect("quote payment")
-                .expect("some payment");
+        let payment_large = read_federation_quote_payment_at_or_before_from(
+            &mut kv_db(&store),
+            "chain-quote-201",
+            u64::MAX,
+        )
+        .await
+        .expect("quote payment")
+        .expect("some payment");
         let large_quote_read = store.counts();
         assert_eq!(
             Some(payment_large.clone()),
@@ -1397,10 +1501,13 @@ mod tests {
         }
 
         // Spent UTXO quote payment remains readable via tombstone both before & after retention
-        let spent_payment =
-            read_federation_quote_payment_at_or_before_kv(&store, "chain-quote-6", u64::MAX)
-                .await
-                .expect("spent quote payment");
+        let spent_payment = read_federation_quote_payment_at_or_before_from(
+            &mut kv_db(&store),
+            "chain-quote-6",
+            u64::MAX,
+        )
+        .await
+        .expect("spent quote payment");
         assert_eq!(spent_payment, Some(payment_small.clone()));
 
         // Byte-for-byte materialized-row parity
@@ -1434,9 +1541,13 @@ mod tests {
         tx.commit().await.expect("commit");
         assert!(pruned > 0);
         assert_eq!(
-            read_federation_quote_payment_at_or_before_kv(&store, "chain-quote-6", u64::MAX)
-                .await
-                .expect("tombstone quote payment"),
+            read_federation_quote_payment_at_or_before_from(
+                &mut kv_db(&store),
+                "chain-quote-6",
+                u64::MAX
+            )
+            .await
+            .expect("tombstone quote payment"),
             Some(payment_small)
         );
     }
@@ -1711,7 +1822,7 @@ mod tests {
                         .await
                         .expect("load lineage");
                 let loaded_intent =
-                    load_federation_onchain_intent_kv(tx.as_mut(), record.intent_id)
+                    read_federation_onchain_intent_from(&mut kv_tx(tx.as_mut()), record.intent_id)
                         .await
                         .expect("load intent")
                         .expect("some intent");
@@ -1788,10 +1899,12 @@ mod tests {
                 let obs_confirm_counts = store.counts();
 
                 store.reset_counts();
-                let actual_receipt =
-                    read_federation_completed_payment_for_quote_kv(&store, &record.intent.quote)
-                        .await
-                        .expect("receipt");
+                let actual_receipt = read_federation_completed_payment_for_quote_from(
+                    &mut kv_db(&store),
+                    &record.intent.quote,
+                )
+                .await
+                .expect("receipt");
                 assert_eq!(actual_receipt, expected_receipt);
                 let completed_read_counts = store.counts();
 
@@ -1846,21 +1959,26 @@ mod tests {
             run_lifecycle(store.clone(), &mut reference, 6, true).await;
 
         // Terminal lineage is invisible to point reads BEFORE history retention deletes it
-        assert!(read_federation_accepted_transaction_kv(&store, retired_pid)
-            .await
-            .expect("read retired tx")
-            .is_none());
         assert!(
-            read_federation_completed_payment_for_quote_kv(&store, &retired_quote)
+            read_federation_accepted_transaction_from(&mut kv_db(&store), retired_pid)
                 .await
-                .expect("read retired quote")
+                .expect("read retired tx")
                 .is_none()
         );
+        assert!(read_federation_completed_payment_for_quote_from(
+            &mut kv_db(&store),
+            &retired_quote
+        )
+        .await
+        .expect("read retired quote")
+        .is_none());
         let mut tx = store.begin_tx();
-        assert!(load_federation_onchain_intent_kv(tx.as_mut(), retired_iid)
-            .await
-            .expect("load retired intent")
-            .is_none());
+        assert!(
+            read_federation_onchain_intent_from(&mut kv_tx(tx.as_mut()), retired_iid)
+                .await
+                .expect("load retired intent")
+                .is_none()
+        );
         assert!(load_federation_utxo_reservation_kv(tx.as_mut(), retired_op)
             .await
             .expect("load retired reservation")
@@ -2023,12 +2141,14 @@ mod tests {
         tx.rollback().await.expect("rollback");
 
         assert_eq!(store.snapshot_all(), before);
-        assert!(
-            read_federation_address_allocation_kv(&store, scope, "aborted-quote")
-                .await
-                .expect("read aborted")
-                .is_none()
-        );
+        assert!(read_federation_address_allocation_from(
+            &mut kv_db(&store),
+            scope,
+            "aborted-quote"
+        )
+        .await
+        .expect("read aborted")
+        .is_none());
 
         // Next committed allocation receives derivation index 1 (counter was NOT leaked)
         let op2 = FederationAddressAllocationOperation::new(
@@ -2140,10 +2260,13 @@ mod tests {
         let res11 = apply_federation_address_allocation_kv(tx.as_mut(), &op11, op_id(11), 11)
             .await
             .expect("apply 11");
-        let quote_pay =
-            load_federation_quote_payment_at_or_before_kv(tx.as_mut(), "legacy-q-1", u64::MAX)
-                .await
-                .expect("load quote pay");
+        let quote_pay = read_federation_quote_payment_at_or_before_from(
+            &mut kv_tx(tx.as_mut()),
+            "legacy-q-1",
+            u64::MAX,
+        )
+        .await
+        .expect("load quote pay");
         tx.commit().await.expect("commit");
         assert_eq!(res11.allocation().derivation_index, 10);
         assert_eq!(quote_pay.expect("some payment").amount_sat, 30_000);
@@ -2161,10 +2284,13 @@ mod tests {
         let res12 = apply_federation_address_allocation_kv(tx.as_mut(), &op12, op_id(12), 12)
             .await
             .expect("apply 12");
-        let quote_pay2 =
-            load_federation_quote_payment_at_or_before_kv(tx.as_mut(), "legacy-q-1", u64::MAX)
-                .await
-                .expect("load quote pay 2");
+        let quote_pay2 = read_federation_quote_payment_at_or_before_from(
+            &mut kv_tx(tx.as_mut()),
+            "legacy-q-1",
+            u64::MAX,
+        )
+        .await
+        .expect("load quote pay 2");
         tx.commit().await.expect("commit");
         assert_eq!(res12.allocation().derivation_index, 11);
         assert_eq!(quote_pay2.expect("some payment").amount_sat, 30_000);
@@ -2187,7 +2313,7 @@ mod tests {
         );
         store.reset_counts();
         let mut tx = store.begin_tx();
-        let loaded = load_federation_accepted_transaction_kv(tx.as_mut(), pid)
+        let loaded = read_federation_accepted_transaction_from(&mut kv_tx(tx.as_mut()), pid)
             .await
             .expect("load accepted");
         tx.rollback().await.expect("rollback");

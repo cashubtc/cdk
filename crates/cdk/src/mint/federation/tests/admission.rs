@@ -250,12 +250,12 @@ fn runtime_config_rejects_unsupported_wallet_protocol_version() {
     assert!(matches!(
         FederationRuntimeConfig::new(public_config, private_config),
         Err(cdk_common::Error::Federation(
-            FederationError::ProtocolVersionMismatch {
-                component: "wallet",
+            FederationError::VersionMismatch {
+                kind: "wallet",
                 expected: actual_expected,
                 found: actual_found,
             }
-        )) if actual_expected == expected && actual_found == found
+        )) if actual_expected == u64::from(expected) && actual_found == u64::from(found)
     ));
 }
 

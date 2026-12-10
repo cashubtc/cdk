@@ -390,8 +390,7 @@ fn is_recoverable_observation_batch_error(error: &cdk::Error) -> bool {
                 | FederationError::OperationStateInvalid { .. }
                 | FederationError::ChainObservationInvalid { .. }
                 | FederationError::ChainObservationStateInvalid { .. }
-                | FederationError::ConsensusItemTooLarge { .. }
-                | FederationError::OperationEnvelopeTooLarge { .. }
+                | FederationError::TooLarge { .. }
                 | FederationError::AlephBft(
                     FederationAlephBftError::OrderedGroupInvalid { .. }
                         | FederationAlephBftError::OrderedGroupTooManyItems { .. }

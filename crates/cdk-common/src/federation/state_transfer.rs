@@ -231,13 +231,14 @@ impl FederationStateTransferResponse {
         request: &FederationStateTransferRequest,
     ) -> Result<()> {
         if self.version != FEDERATION_REST_API_VERSION {
-            return Err(super::FederationError::RestVersionMismatch {
-                expected: FEDERATION_REST_API_VERSION,
-                found: self.version,
-            });
+            return Err(super::FederationError::version_mismatch(
+                "REST",
+                FEDERATION_REST_API_VERSION,
+                self.version,
+            ));
         }
         if self.federation_id != federation_id {
-            return Err(super::FederationError::CatchUpFederationMismatch {
+            return Err(super::FederationError::FederationIdMismatch {
                 expected: federation_id,
                 found: self.federation_id,
             });
@@ -550,13 +551,14 @@ impl FederationStateTransferWindowResponse {
         request: &FederationStateTransferWindowRequest,
     ) -> Result<()> {
         if self.version != FEDERATION_REST_API_VERSION {
-            return Err(super::FederationError::RestVersionMismatch {
-                expected: FEDERATION_REST_API_VERSION,
-                found: self.version,
-            });
+            return Err(super::FederationError::version_mismatch(
+                "REST",
+                FEDERATION_REST_API_VERSION,
+                self.version,
+            ));
         }
         if self.federation_id != federation_id {
-            return Err(super::FederationError::CatchUpFederationMismatch {
+            return Err(super::FederationError::FederationIdMismatch {
                 expected: federation_id,
                 found: self.federation_id,
             });

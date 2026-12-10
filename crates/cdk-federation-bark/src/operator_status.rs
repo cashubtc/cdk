@@ -177,10 +177,11 @@ pub struct FederationBarkRecoveryAddressResponse {
 
 fn validate_rest_version(version: u16) -> Result<()> {
     if version != FEDERATION_REST_API_VERSION {
-        return Err(FederationError::RestVersionMismatch {
-            expected: FEDERATION_REST_API_VERSION,
-            found: version,
-        });
+        return Err(FederationError::version_mismatch(
+            "REST",
+            FEDERATION_REST_API_VERSION,
+            version,
+        ));
     }
     Ok(())
 }

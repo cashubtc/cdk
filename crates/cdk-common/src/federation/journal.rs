@@ -409,7 +409,7 @@ pub enum FederationOperationStatus {
 impl FederationOperationStatus {
     /// Stable lowercase label for operator output and error messages.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
             Self::Applied => "applied",

@@ -728,7 +728,7 @@ async fn rest_peer_client_rejects_oversized_operation_before_broadcast() {
 
     assert!(matches!(
         err.downcast_ref::<FederationError>(),
-        Some(FederationError::OperationEnvelopeTooLarge { .. })
+        Some(FederationError::TooLarge { .. })
     ));
     assert!(transport.submitted_operations().is_empty());
 }

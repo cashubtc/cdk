@@ -70,7 +70,7 @@ mod transaction_signing;
 use crate::mint::{Mint, MintBuilder, MintInput, MintMeltLimits};
 
 #[cfg(feature = "federation-bark")]
-use super::application::{
+use super::bark::{
     federation_bark_matching_result_observers, federation_bark_result_payment_records,
     FederationBarkPaymentObservationTemplate, FederationBarkResultObservationKey,
 };

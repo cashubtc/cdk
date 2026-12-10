@@ -15,8 +15,6 @@ use cdk_common::database::mint::Acquired;
 #[cfg(feature = "federation")]
 use cdk_common::database::mint::FederationSignatureShareKey;
 use cdk_common::database::{self, DynMintAuthDatabase, DynMintDatabase};
-#[cfg(feature = "federation")]
-use cdk_common::federation::FederationSignatureShareRecord;
 use cdk_common::nuts::{BlindSignature, BlindedMessage, CurrencyUnit, Id};
 use cdk_common::payment::{DynMintPayment, WaitPaymentResponse};
 pub use cdk_common::quote_id::QuoteId;
@@ -72,37 +70,6 @@ const CDK_MINT_CONFIG_KV_KEY: &str = "mint_info";
 const CDK_MINT_QUOTE_TTL_KV_KEY: &str = "quote_ttl";
 #[cfg(feature = "federation")]
 const FEDERATION_PAYMENT_EVENT_CHANNEL_CAPACITY: usize = 256;
-
-#[cfg(feature = "federation")]
-fn federation_restore_share_matches_output(
-    share: &FederationSignatureShareRecord,
-    output: &BlindedMessage,
-) -> bool {
-    share.blinded_secret == output.blinded_secret
-        && share.keyset_id == output.keyset_id
-        && (output.amount == Amount::ZERO || share.amount == output.amount)
-}
-
-#[cfg(feature = "federation")]
-fn federation_blind_signature_from_share(
-    amount: Amount,
-    keyset_id: Id,
-    share: &cdk_common::nuts::nut01::BlsBlindSignatureShare,
-) -> BlindSignature {
-    BlindSignature {
-        amount,
-        keyset_id,
-        c: cdk_common::PublicKey::from(share.signature()),
-        dleq: None,
-    }
-}
-
-#[cfg(feature = "federation")]
-fn federation_signature_share_to_blind_signature(
-    share: FederationSignatureShareRecord,
-) -> BlindSignature {
-    federation_blind_signature_from_share(share.amount, share.keyset_id, &share.share)
-}
 
 /// Cashu Mint
 #[derive(Clone)]
@@ -1612,8 +1579,10 @@ impl Mint {
                         )
                         .await?
                         .into_iter()
-                        .find(|share| federation_restore_share_matches_output(share, output))
-                        .map(federation_signature_share_to_blind_signature);
+                        .find(|share| {
+                            federation::federation_restore_share_matches_output(share, output)
+                        })
+                        .map(federation::federation_signature_share_to_blind_signature);
                     blinded_signatures.push(restored_share);
                 }
                 blinded_signatures

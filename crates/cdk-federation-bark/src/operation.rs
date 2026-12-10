@@ -1405,6 +1405,20 @@ impl FederationBarkOperation {
         )
     }
 
+    /// Return any evidence certificate carried by this Bark operation.
+    #[must_use]
+    pub fn evidence_certificate(&self) -> Option<&FederationBarkEvidenceCertificate> {
+        match self {
+            Self::ActionTransition(transition) => transition.evidence_certificate.as_deref(),
+            Self::ActionPlan(plan) => plan
+                .certified_receive_htlcs
+                .as_deref()
+                .map(|certified| &certified.certificate),
+            Self::EvidenceCertificate(certificate) => Some(certificate),
+            Self::ReceiveIntent(_) | Self::ReceivePrepared(_) | Self::MemberObservation(_) => None,
+        }
+    }
+
     /// Return the family-level kind.
     #[must_use]
     pub const fn kind(&self) -> FederationBarkOperationKind {

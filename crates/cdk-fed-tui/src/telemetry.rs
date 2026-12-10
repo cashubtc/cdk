@@ -1,14 +1,14 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cdk::mint_url::MintUrl;
-use cdk::nuts::MintInfo;
+use cdk::nuts::{CurrencyUnit, KeysetResponse, MintInfo, PaymentMethod};
 use cdk::wallet::HttpTransport;
 use cdk_common::federation::{FederationConfig, MemberId};
+use cdk_common::util::unix_time;
 use cdk_http_client::HttpError;
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::app::AppEvent;
@@ -122,38 +122,22 @@ async fn probe_member(
         }
     };
 
-    let info_json = serde_json::from_slice::<Value>(&info.bytes).ok();
     let mint_info = serde_json::from_slice::<MintInfo>(&info.bytes).ok();
-    let keysets_json = serde_json::from_slice::<Value>(&keysets.bytes).ok();
-    let federation = info_json.as_ref().and_then(|value| value.get("federation"));
-    let advertised_member_id = federation
-        .and_then(|value| value.get("member_id"))
-        .and_then(Value::as_u64)
-        .and_then(|value| u16::try_from(value).ok());
-    let advertised_federation_id = federation
-        .and_then(|value| value.get("federation_id"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let advertised_config_digest = federation
-        .and_then(|value| value.get("config_digest"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let keysets_response = serde_json::from_slice::<KeysetResponse>(&keysets.bytes).ok();
+    let federation = mint_info.as_ref().and_then(|info| info.federation.as_ref());
+    let advertised_member_id = federation.map(|fed| fed.member_id);
+    let advertised_federation_id = federation.map(|fed| fed.federation_id.clone());
+    let advertised_config_digest = federation.map(|fed| fed.config_digest.clone());
     let metadata_matches = advertised_member_id == Some(member_id.get())
         && advertised_federation_id.as_deref() == Some(expected_federation_id)
         && advertised_config_digest.as_deref() == Some(expected_digest);
-    let active_keysets = keysets_json
+    let active_keysets = keysets_response
         .as_ref()
-        .and_then(|value| value.get("keysets"))
-        .and_then(Value::as_array)
-        .map(|keysets| {
-            keysets
+        .map(|response| {
+            response
+                .keysets
                 .iter()
-                .filter(|keyset| {
-                    keyset
-                        .get("active")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                })
+                .filter(|keyset| keyset.active)
                 .count()
         })
         .unwrap_or_default();
@@ -178,23 +162,36 @@ async fn probe_member(
         status: info.status,
         latency_ms: info.latency_ms.max(keysets.latency_ms),
         response_bytes: info.bytes.len() + keysets.bytes.len(),
-        mint_name: info_json
+        mint_name: mint_info.as_ref().and_then(|info| info.name.clone()),
+        version: mint_info
             .as_ref()
-            .and_then(|value| value.get("name"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        version: info_json
-            .as_ref()
-            .and_then(|value| value.get("version"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+            .and_then(|info| info.version.as_ref())
+            .map(ToString::to_string),
         mint_methods: mint_info
             .as_ref()
-            .map(advertised_mint_methods)
+            .map(|info| {
+                advertised_methods(
+                    info.nuts.nut04.disabled,
+                    info.nuts
+                        .nut04
+                        .methods
+                        .iter()
+                        .map(|settings| (&settings.method, &settings.unit)),
+                )
+            })
             .unwrap_or_default(),
         melt_methods: mint_info
             .as_ref()
-            .map(advertised_melt_methods)
+            .map(|info| {
+                advertised_methods(
+                    info.nuts.nut05.disabled,
+                    info.nuts
+                        .nut05
+                        .methods
+                        .iter()
+                        .map(|settings| (&settings.method, &settings.unit)),
+                )
+            })
             .unwrap_or_default(),
         advertised_member_id,
         advertised_federation_id,
@@ -205,29 +202,16 @@ async fn probe_member(
     }
 }
 
-fn advertised_mint_methods(info: &MintInfo) -> Vec<String> {
-    if info.nuts.nut04.disabled {
+fn advertised_methods<'a, I>(disabled: bool, methods: I) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a PaymentMethod, &'a CurrencyUnit)>,
+{
+    if disabled {
         return Vec::new();
     }
-    info.nuts
-        .nut04
-        .methods
-        .iter()
-        .map(|settings| format!("{}/{}", settings.method, settings.unit))
-        .collect::<BTreeSet<_>>()
+    methods
         .into_iter()
-        .collect()
-}
-
-fn advertised_melt_methods(info: &MintInfo) -> Vec<String> {
-    if info.nuts.nut05.disabled {
-        return Vec::new();
-    }
-    info.nuts
-        .nut05
-        .methods
-        .iter()
-        .map(|settings| format!("{}/{}", settings.method, settings.unit))
+        .map(|(method, unit)| format!("{method}/{unit}"))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -275,13 +259,6 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,11 +289,25 @@ mod tests {
         .expect("valid mint info");
 
         assert_eq!(
-            advertised_mint_methods(&info),
+            advertised_methods(
+                info.nuts.nut04.disabled,
+                info.nuts
+                    .nut04
+                    .methods
+                    .iter()
+                    .map(|settings| (&settings.method, &settings.unit)),
+            ),
             vec!["bolt11/sat".to_string(), "onchain/sat".to_string()]
         );
         assert_eq!(
-            advertised_melt_methods(&info),
+            advertised_methods(
+                info.nuts.nut05.disabled,
+                info.nuts
+                    .nut05
+                    .methods
+                    .iter()
+                    .map(|settings| (&settings.method, &settings.unit)),
+            ),
             vec!["onchain/sat".to_string()]
         );
     }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use bip39::Mnemonic;
 use cdk::amount::SplitTarget;
 use cdk::cdk_database::{self, WalletDatabase};
@@ -62,13 +62,7 @@ impl JoinSource {
     fn into_federation_source(self) -> Result<FederationSource> {
         match self {
             Self::Federation(source) => Ok(source),
-            Self::ConfigPath(path) => {
-                let encoded = fs::read_to_string(&path)
-                    .with_context(|| format!("could not read {}", path.display()))?;
-                let public_config = serde_json::from_str::<FederationConfig>(&encoded)
-                    .with_context(|| format!("could not parse {}", path.display()))?;
-                Ok(FederationSource::PublicConfig(Box::new(public_config)))
-            }
+            Self::ConfigPath(path) => Ok(FederationSource::from_config_file(path)?),
         }
     }
 }
@@ -152,32 +146,41 @@ where
     T: cdk::wallet::HttpTransport,
 {
     let before = registry.list().await?;
-    let federation = registry
-        .import_with_transport(source, FederationImportOptions::default(), transport)
-        .await?;
-    let federation_id = federation.federation_id();
-    let was_registered = before
-        .iter()
-        .any(|existing| existing.federation_id() == federation_id);
+    let preview = FederationRegistry::inspect_with_transport(
+        source,
+        FederationImportOptions::default(),
+        transport,
+    )
+    .await?;
+    let federation_id = preview.federation_id();
     if let Some(other) = before
         .iter()
         .find(|existing| existing.federation_id() != federation_id)
     {
-        if !was_registered {
-            registry.remove(federation_id).await?;
-        }
         bail!(
             "wallet already belongs to federation {}; refusing to join federation {} over it. Use --data-dir for a separate wallet or `reset` to delete this one",
             other.federation_id(),
             federation_id
         );
     }
-    if was_registered {
-        return Ok(federation);
-    }
-    let coordinator = federation.member_id_for_mint_url(federation.local_mint_url());
+    let was_registered = before
+        .iter()
+        .any(|existing| existing.federation_id() == federation_id);
+    let options = if was_registered {
+        FederationImportOptions::default()
+    } else {
+        let coordinator = preview.member_id_for_mint_url(preview.local_mint_url());
+        FederationImportOptions {
+            local_mint_url: Some(preview.local_mint_url().clone()),
+            connector_policy: Some(dashboard_policy(coordinator)),
+        }
+    };
     Ok(registry
-        .set_connector_policy(federation_id, dashboard_policy(coordinator))
+        .import_with_transport(
+            FederationSource::PublicConfig(Box::new(preview.public_config().clone())),
+            options,
+            transport,
+        )
         .await?)
 }
 
@@ -537,17 +540,7 @@ pub fn spawn_quote_action(
                                     short_id(&quote_id)
                                 );
                             }
-                            let outcome = wallet
-                                .prepare_melt(&quote_id, HashMap::new())
-                                .await?
-                                .confirm()
-                                .await?;
-                            Ok(format!(
-                                "Paid {} sat with {} sat fee ({}) via {member_url}",
-                                outcome.amount(),
-                                outcome.fee_paid(),
-                                outcome.state()
-                            ))
+                            confirm_melt_quote(&wallet, &quote_id, &member_url).await
                         }
                         MeltQuoteState::Paid => Ok(format!(
                             "melt quote {} already paid (preimage {})",
@@ -568,40 +561,50 @@ pub fn spawn_quote_action(
     });
 }
 
-pub fn spawn_onchain_mint(
+struct MintFlowSpec {
+    operation: &'static str,
+    method: PaymentMethod,
+    method_slug: &'static str,
+    payload_title: &'static str,
+    request_label: &'static str,
+    wait_hint: &'static str,
+    poll_timeout: Option<Duration>,
+}
+
+fn spawn_mint(
     runtime: Arc<WalletRuntime>,
     amount: u64,
     tx: mpsc::UnboundedSender<AppEvent>,
+    spec: MintFlowSpec,
 ) {
     tokio::spawn(async move {
         let member_url = runtime.primary_mint_url().to_string();
+        let operation = spec.operation;
         let result = async {
             let wallet = runtime.wallet();
             tx.send(AppEvent::OperationProgress {
-                operation: "mint-onchain",
+                operation,
                 message: format!(
-                    "POST /v1/mint/quote/onchain amount={amount} via {member_url} (quote coordinator; may fall back)"
+                    "POST /v1/mint/quote/{} amount={amount} via {member_url} (quote coordinator; may fall back)",
+                    spec.method_slug
                 ),
                 member_url: Some(member_url.clone()),
             })
             .ok();
             let quote = wallet
-                .mint_quote(
-                    PaymentMethod::Known(KnownMethod::Onchain),
-                    Some(Amount::from(amount)),
-                    None,
-                    None,
-                )
+                .mint_quote(spec.method, Some(Amount::from(amount)), None, None)
                 .await?;
             tx.send(AppEvent::OperationPayload {
-                operation: "mint-onchain",
-                title: "Fund this on-chain address".to_string(),
+                operation,
+                title: spec.payload_title.to_string(),
                 content: quote.request.clone(),
                 message: format!(
-                    "mint_quote ok id={} amount={} request={} via {member_url}; waiting for confirmation then mint",
+                    "mint_quote ok id={} amount={} {}={} via {member_url}; {}",
                     short_id(&quote.id),
                     amount,
-                    short_request(&quote.request)
+                    spec.request_label,
+                    short_request(&quote.request),
+                    spec.wait_hint
                 ),
                 member_url: Some(member_url.clone()),
             })
@@ -609,9 +612,10 @@ pub fn spawn_onchain_mint(
 
             let quote_id = quote.id.clone();
             tx.send(AppEvent::OperationProgress {
-                operation: "mint-onchain",
+                operation,
                 message: format!(
-                    "POST /v1/mint/onchain poll start quote={} via {member_url}",
+                    "POST /v1/mint/{} poll start quote={} via {member_url}",
+                    spec.method_slug,
                     short_id(&quote_id)
                 ),
                 member_url: Some(member_url.clone()),
@@ -620,12 +624,19 @@ pub fn spawn_onchain_mint(
             let mut stream = wallet.proof_stream(quote, SplitTarget::default(), None);
             let mut minted = Amount::ZERO;
             loop {
-                match stream.next().await {
+                let next_item = match spec.poll_timeout {
+                    Some(timeout) => match tokio::time::timeout(timeout, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => bail!("timed out waiting for mint quote payment"),
+                    },
+                    None => stream.next().await,
+                };
+                match next_item {
                     Some(Ok(proofs)) => {
                         let batch = proofs.total_amount()?;
                         minted += batch;
                         tx.send(AppEvent::OperationProgress {
-                            operation: "mint-onchain",
+                            operation,
                             message: format!(
                                 "mint responses aggregated {} sat from quote {} via {member_url}",
                                 batch,
@@ -648,8 +659,29 @@ pub fn spawn_onchain_mint(
             ))
         }
         .await;
-        finish_operation("mint-onchain", result, runtime, tx).await;
+        finish_operation(operation, result, runtime, tx).await;
     });
+}
+
+pub fn spawn_onchain_mint(
+    runtime: Arc<WalletRuntime>,
+    amount: u64,
+    tx: mpsc::UnboundedSender<AppEvent>,
+) {
+    spawn_mint(
+        runtime,
+        amount,
+        tx,
+        MintFlowSpec {
+            operation: "mint-onchain",
+            method: PaymentMethod::Known(KnownMethod::Onchain),
+            method_slug: "onchain",
+            payload_title: "Fund this on-chain address",
+            request_label: "request",
+            wait_hint: "waiting for confirmation then mint",
+            poll_timeout: None,
+        },
+    );
 }
 
 pub fn spawn_bolt11_mint(
@@ -657,84 +689,20 @@ pub fn spawn_bolt11_mint(
     amount: u64,
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
-    tokio::spawn(async move {
-        let member_url = runtime.primary_mint_url().to_string();
-        let result = async {
-            let wallet = runtime.wallet();
-            tx.send(AppEvent::OperationProgress {
-                operation: "mint-bolt11",
-                message: format!(
-                    "POST /v1/mint/quote/bolt11 amount={amount} via {member_url} (quote coordinator; may fall back)"
-                ),
-                member_url: Some(member_url.clone()),
-            })
-            .ok();
-            let quote = wallet
-                .mint_quote(
-                    PaymentMethod::BOLT11,
-                    Some(Amount::from(amount)),
-                    None,
-                    None,
-                )
-                .await?;
-            tx.send(AppEvent::OperationPayload {
-                operation: "mint-bolt11",
-                title: "Pay mint invoice".to_string(),
-                content: quote.request.clone(),
-                message: format!(
-                    "mint_quote ok id={} amount={} invoice={} via {member_url}; waiting for payment then mint",
-                    short_id(&quote.id),
-                    amount,
-                    short_request(&quote.request)
-                ),
-                member_url: Some(member_url.clone()),
-            })
-            .ok();
-
-            let quote_id = quote.id.clone();
-            tx.send(AppEvent::OperationProgress {
-                operation: "mint-bolt11",
-                message: format!(
-                    "POST /v1/mint/bolt11 poll start quote={} via {member_url}",
-                    short_id(&quote_id)
-                ),
-                member_url: Some(member_url.clone()),
-            })
-            .ok();
-            let mut stream = wallet.proof_stream(quote, SplitTarget::default(), None);
-            let mut minted = Amount::ZERO;
-            loop {
-                match tokio::time::timeout(Duration::from_secs(180), stream.next()).await {
-                    Ok(Some(Ok(proofs))) => {
-                        let batch = proofs.total_amount()?;
-                        minted += batch;
-                        tx.send(AppEvent::OperationProgress {
-                            operation: "mint-bolt11",
-                            message: format!(
-                                "mint responses aggregated {} sat from quote {} via {member_url}",
-                                batch,
-                                short_id(&quote_id)
-                            ),
-                            member_url: Some(member_url.clone()),
-                        })
-                        .ok();
-                    }
-                    Ok(Some(Err(err))) => return Err(anyhow!(err)),
-                    Ok(None) => break,
-                    Err(_) => bail!("timed out waiting for mint quote payment"),
-                }
-            }
-            if minted == Amount::ZERO {
-                bail!("mint completed without issuing proofs");
-            }
-            Ok(format!(
-                "mint complete:{minted} sat quote={} via {member_url}",
-                short_id(&quote_id)
-            ))
-        }
-        .await;
-        finish_operation("mint-bolt11", result, runtime, tx).await;
-    });
+    spawn_mint(
+        runtime,
+        amount,
+        tx,
+        MintFlowSpec {
+            operation: "mint-bolt11",
+            method: PaymentMethod::BOLT11,
+            method_slug: "bolt11",
+            payload_title: "Pay mint invoice",
+            request_label: "invoice",
+            wait_hint: "waiting for payment then mint",
+            poll_timeout: Some(Duration::from_secs(180)),
+        },
+    );
 }
 
 pub fn spawn_send(runtime: Arc<WalletRuntime>, amount: u64, tx: mpsc::UnboundedSender<AppEvent>) {
@@ -781,6 +749,20 @@ pub fn spawn_receive(
     });
 }
 
+async fn confirm_melt_quote(wallet: &Wallet, quote_id: &str, member_url: &str) -> Result<String> {
+    let outcome = wallet
+        .prepare_melt(quote_id, HashMap::new())
+        .await?
+        .confirm()
+        .await?;
+    Ok(format!(
+        "Paid {} sat with {} sat fee ({}) via {member_url}",
+        outcome.amount(),
+        outcome.fee_paid(),
+        outcome.state()
+    ))
+}
+
 pub fn spawn_onchain_melt(
     runtime: Arc<WalletRuntime>,
     address: String,
@@ -811,17 +793,7 @@ pub fn spawn_onchain_melt(
                 member_url: Some(member_url.clone()),
             })
             .ok();
-            let outcome = wallet
-                .prepare_melt(&quote.id, HashMap::new())
-                .await?
-                .confirm()
-                .await?;
-            Ok(format!(
-                "Paid {} sat with {} sat fee ({}) via {member_url}",
-                outcome.amount(),
-                outcome.fee_paid(),
-                outcome.state()
-            ))
+            confirm_melt_quote(&wallet, &quote.id, &member_url).await
         }
         .await;
         finish_operation("melt-onchain", result, runtime, tx).await;
@@ -853,17 +825,7 @@ pub fn spawn_bolt11_melt(
                 member_url: Some(member_url.clone()),
             })
             .ok();
-            let outcome = wallet
-                .prepare_melt(&quote.id, HashMap::new())
-                .await?
-                .confirm()
-                .await?;
-            Ok(format!(
-                "Paid {} sat with {} sat fee ({}) via {member_url}",
-                outcome.amount(),
-                outcome.fee_paid(),
-                outcome.state()
-            ))
+            confirm_melt_quote(&wallet, &quote.id, &member_url).await
         }
         .await;
         finish_operation("melt-bolt11", result, runtime, tx).await;
@@ -1132,6 +1094,45 @@ mod tests {
             .await
             .expect_err("different federation rejected");
 
+        assert!(err.to_string().contains("already belongs to federation"));
+        assert_eq!(registry.list().await.expect("list"), vec![joined.clone()]);
+
+        // A different federation that shares a member URL with the existing wallet
+        // must also be rejected before any registry write/alias check occurs.
+        let overlapping_config = generate_trusted_dealer_configs(
+            ThresholdParams::with_bft_consensus(3, 2).expect("threshold params"),
+            vec![
+                member(member_id(1)),
+                TrustedDealerMember::new(
+                    member_id(2),
+                    MintUrl::from_str("https://mint2.overlap.example.com").expect("mint url"),
+                    MintUrl::from_str("https://fed2.overlap.example.com").expect("fed url"),
+                    identity_secret(member_id(2)),
+                ),
+                TrustedDealerMember::new(
+                    member_id(3),
+                    MintUrl::from_str("https://mint3.overlap.example.com").expect("mint url"),
+                    MintUrl::from_str("https://fed3.overlap.example.com").expect("fed url"),
+                    identity_secret(member_id(3)),
+                ),
+            ],
+            vec![TrustedDealerKeysetSpec::new(
+                CurrencyUnit::Sat,
+                true,
+                0,
+                None,
+                BTreeMap::from([
+                    (Amount::from(1), vec![bls_key(11), bls_key(12)]),
+                    (Amount::from(2), vec![bls_key(13), bls_key(14)]),
+                ]),
+            )],
+        )
+        .expect("overlapping trusted dealer config")
+        .public_config;
+        assert_ne!(joined.federation_id(), overlapping_config.federation_id);
+        let err = register_join(&registry, config_source(overlapping_config), &transport)
+            .await
+            .expect_err("overlapping different federation rejected");
         assert!(err.to_string().contains("already belongs to federation"));
         assert_eq!(registry.list().await.expect("list"), vec![joined]);
     }

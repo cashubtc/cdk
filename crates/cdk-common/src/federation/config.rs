@@ -246,11 +246,9 @@ fn validate_protocol_component(component: &'static str, expected: u16, found: u1
         return Ok(());
     }
 
-    Err(FederationError::ProtocolVersionMismatch {
-        component,
-        expected,
-        found,
-    })
+    Err(FederationError::version_mismatch(
+        component, expected, found,
+    ))
 }
 
 /// Payment-observation context with separate mint and melt policies.
@@ -263,12 +261,20 @@ pub enum FederationPaymentObservationContext {
     MeltQuote,
 }
 
+impl FederationPaymentObservationContext {
+    /// Stable lowercase snake_case label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MintQuote => "mint_quote",
+            Self::MeltQuote => "melt_quote",
+        }
+    }
+}
+
 impl fmt::Display for FederationPaymentObservationContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MintQuote => f.write_str("mint_quote"),
-            Self::MeltQuote => f.write_str("melt_quote"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -1547,10 +1553,11 @@ impl FederationInvite {
     /// Validate the invite payload and its public config.
     pub fn validate(&self) -> Result<()> {
         if self.version != FEDERATION_INVITE_VERSION {
-            return Err(FederationError::FederationInviteVersionMismatch {
-                expected: FEDERATION_INVITE_VERSION,
-                found: self.version,
-            });
+            return Err(FederationError::version_mismatch(
+                "invite",
+                FEDERATION_INVITE_VERSION,
+                self.version,
+            ));
         }
         self.config.validate()
     }

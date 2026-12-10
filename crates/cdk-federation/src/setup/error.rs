@@ -153,11 +153,11 @@ impl FederationSetupHttpError {
 
     pub(crate) fn from_federation(error: FederationError) -> Self {
         match error {
-            FederationError::SetupVersionMismatch { .. } => Self::new(
+            FederationError::VersionMismatch { .. } => Self::new(
                 FederationSetupHttpErrorCode::UnsupportedVersion,
                 "unsupported setup protocol version",
             ),
-            FederationError::InvalidSetupSignature { .. }
+            FederationError::InvalidSignature { .. }
             | FederationError::SetupSignatureVerificationFailed { .. } => Self::new(
                 FederationSetupHttpErrorCode::InvalidSignature,
                 "setup signature validation failed",

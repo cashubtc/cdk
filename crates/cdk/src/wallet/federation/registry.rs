@@ -54,6 +54,15 @@ pub enum FederationRegistryError {
     /// A registry entry does not encode or decode.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// Reading a federation public config file from disk failed.
+    #[error("could not read federation config file {path}: {source}")]
+    ReadConfigFile {
+        /// Path that could not be read.
+        path: std::path::PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Building the federated connector failed.
     #[error(transparent)]
     Connector(#[from] crate::Error),
@@ -198,6 +207,22 @@ impl FederationSource {
         }
         MintUrl::from_str(value).ok().map(Self::MemberUrl)
     }
+
+    /// Read and parse a public federation config JSON file from disk.
+    pub fn from_config_file<P>(path: P) -> Result<Self, FederationRegistryError>
+    where
+        P: AsRef<std::path::Path>,
+    {
+        let path = path.as_ref();
+        let encoded = std::fs::read_to_string(path).map_err(|source| {
+            FederationRegistryError::ReadConfigFile {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        let public_config = serde_json::from_str::<FederationConfig>(&encoded)?;
+        Ok(Self::PublicConfig(Box::new(public_config)))
+    }
 }
 
 /// Persisted wallet-side member-call policy for one federation.
@@ -223,6 +248,24 @@ pub struct FederationConnectorPolicy {
     pub quote_visibility_attempts: u16,
     /// Delay in milliseconds between mint quote threshold-visibility attempts.
     pub quote_visibility_retry_delay_ms: u64,
+}
+
+impl From<FederatedMintConnectorConfig> for FederationConnectorPolicy {
+    fn from(config: FederatedMintConnectorConfig) -> Self {
+        Self::from_connector_config(config)
+    }
+}
+
+impl From<&FederationConnectorPolicy> for FederatedMintConnectorConfig {
+    fn from(policy: &FederationConnectorPolicy) -> Self {
+        policy.connector_config()
+    }
+}
+
+impl From<FederationConnectorPolicy> for FederatedMintConnectorConfig {
+    fn from(policy: FederationConnectorPolicy) -> Self {
+        policy.connector_config()
+    }
 }
 
 impl Default for FederationConnectorPolicy {

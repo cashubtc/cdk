@@ -172,20 +172,7 @@ impl Mint {
             .effective_federation_config()
             .await?
             .ok_or(Error::Internal)?;
-        let carried_certificate = match operation {
-            FederationBarkOperation::ActionTransition(transition) => {
-                transition.evidence_certificate.as_deref()
-            }
-            FederationBarkOperation::ActionPlan(plan) => plan
-                .certified_receive_htlcs
-                .as_deref()
-                .map(|certified| &certified.certificate),
-            FederationBarkOperation::EvidenceCertificate(certificate) => Some(certificate),
-            FederationBarkOperation::ReceiveIntent(_)
-            | FederationBarkOperation::ReceivePrepared(_)
-            | FederationBarkOperation::MemberObservation(_) => None,
-        };
-        if let Some(certificate) = carried_certificate {
+        if let Some(certificate) = operation.evidence_certificate() {
             verify_bark_evidence_certificate(config.public_config(), certificate)?;
         }
         let application =
@@ -206,458 +193,513 @@ impl Mint {
 
         if let FederationBarkOperation::ActionTransition(transition) = operation {
             if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced {
-                let action = action
-                    .ok_or_else(|| bark_state_error("signing retry has no accepted action"))?;
-                let retry_phase = action.effective_phase();
-                if !matches!(
-                    retry_phase,
-                    FederationBarkSemanticPhase::ClaimPlanned
-                        | FederationBarkSemanticPhase::ReceivePreimageDisclosed
-                        | FederationBarkSemanticPhase::SendPlanned
-                        | FederationBarkSemanticPhase::RevocationPlanned
-                        | FederationBarkSemanticPhase::RefreshPlanned
-                        | FederationBarkSemanticPhase::ExitPlanned
-                        | FederationBarkSemanticPhase::ExitRegistered
-                        | FederationBarkSemanticPhase::ExitPublished
-                ) {
-                    return Err(bark_state_error(
-                        "signing retry does not follow a custody phase",
-                    ));
-                }
-                let plan_operation_id = action
-                    .plan_operation_id
-                    .ok_or_else(|| bark_state_error("signing retry has no accepted plan"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(plan_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or_else(|| bark_state_error("signing retry plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("signing retry references a non-plan"));
-                };
-                let attempt = action
-                    .attempt
-                    .checked_add(1)
-                    .ok_or_else(|| bark_state_error("signing retry attempt overflow"))?;
-                let signer_set =
-                    federation_bark_signer_set_for_attempt(config.public_config(), attempt)?;
-                let fallback_actor =
-                    federation_bark_next_actor(config.public_config(), action.actor)?;
-                if transition.actor != action.actor && transition.actor != fallback_actor {
-                    return Err(bark_state_error(
-                        "signing retry actor is not the current or next canonical actor",
-                    ));
-                }
-                let expected = FederationBarkActionTransition::signing_attempt_advanced(
-                    plan_operation_id,
-                    action.latest_operation_id,
-                    &plan,
-                    transition.actor,
-                    attempt,
-                    signer_set,
-                )?;
-                if transition != &expected {
-                    return Err(bark_state_error(
-                        "signing retry differs from the deterministic next attempt",
-                    ));
-                }
+                self.validate_bark_signing_retry(&config, action, transition)
+                    .await?;
             }
         }
 
         match operation {
             FederationBarkOperation::MemberObservation(observation) => {
-                let action = action.ok_or_else(|| bark_state_error("observation has no action"))?;
-                if action.quote.as_deref() != observation.quote.as_deref()
-                    || action.payment_hash != observation.payment_hash
-                    || observation.source_scope
-                        != ark_server_commitment(&application.ark_server_public_key)?
-                {
-                    return Err(bark_state_error(
-                        "observation differs from its action or Ark source",
-                    ));
-                }
-                if observation.status == FederationBarkObservationStatus::Succeeded {
-                    let FederationBarkOperation::ActionTransition(transition) = &action.operation
-                    else {
-                        return Err(bark_state_error(
-                            "successful observation does not follow an action result",
-                        ));
-                    };
-                    match action.effective_phase() {
-                        FederationBarkSemanticPhase::ReceiveClaimed => {
-                            let amount = transition
-                                .vtxo_transitions
-                                .iter()
-                                .filter(|mutation| {
-                                    mutation.previous_state.is_none()
-                                        && mutation.new_state == FederationBarkVtxoState::Spendable
-                                })
-                                .try_fold(Amount::ZERO, |sum, mutation| {
-                                    sum.checked_add(mutation.amount).ok_or_else(|| {
-                                        bark_state_error(
-                                            "claimed output observation amount overflow",
-                                        )
-                                    })
-                                })?;
-                            if observation.result_hash != transition.result_hash
-                                || observation.amount != amount
-                                || observation.fee != Amount::ZERO
-                            {
-                                return Err(bark_state_error(
-                                    "successful observation differs from the accepted claim result",
-                                ));
-                            }
-                        }
-                        FederationBarkSemanticPhase::PaymentSucceeded => {
-                            let plan_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        transition.plan_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("send plan is missing"))?;
-                            let FederationBarkOperation::ActionPlan(plan) =
-                                bark_operation(&plan_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "payment success references a non-plan",
-                                ));
-                            };
-                            validate_federation_bark_send_succeeded_result(&plan, transition)?;
-                            if plan.kind != FederationBarkActionKind::LightningSend
-                                || observation.result_hash != transition.result_hash
-                                || observation.amount != plan.external_amount
-                                || observation.fee != plan.fee_amount
-                            {
-                                return Err(bark_state_error(
-                                    "successful observation differs from the accepted payment result",
-                                ));
-                            }
-                        }
-                        FederationBarkSemanticPhase::ExitPublished => {
-                            let plan_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        transition.plan_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("exit plan is missing"))?;
-                            let FederationBarkOperation::ActionPlan(plan) =
-                                bark_operation(&plan_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "exit publication references a non-plan",
-                                ));
-                            };
-                            if plan.kind != FederationBarkActionKind::EmergencyExit
-                                || observation.amount != plan.external_amount
-                                || observation.fee != plan.fee_amount
-                            {
-                                return Err(bark_state_error(
-                                    "exit confirmation observation differs from its accepted plan",
-                                ));
-                            }
-                        }
-                        _ => {
-                            return Err(bark_state_error(
-                                "successful observation follows a non-terminal action phase",
-                            ));
-                        }
-                    }
-                } else if observation.status == FederationBarkObservationStatus::Failed {
-                    let FederationBarkOperation::ActionTransition(transition) = &action.operation
-                    else {
-                        return Err(bark_state_error(
-                            "failed observation does not follow an action result",
-                        ));
-                    };
-                    let (amount, fee, expected_result_hash) = match action.effective_phase() {
-                        FederationBarkSemanticPhase::SendHtlcsCosigned => {
-                            let plan_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        transition.plan_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("send plan is missing"))?;
-                            let FederationBarkOperation::ActionPlan(plan) =
-                                bark_operation(&plan_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "outgoing HTLC result references a non-plan",
-                                ));
-                            };
-                            if plan.kind != FederationBarkActionKind::LightningSend {
-                                return Err(bark_state_error(
-                                    "outgoing HTLC result references a non-send plan",
-                                ));
-                            }
-                            let cosigned_result_hash = if transition.phase
-                                == FederationBarkSemanticPhase::SendHtlcsCosigned
-                            {
-                                transition.result_hash
-                            } else {
-                                store
-                                    .bark_action_transitions(action.action_id)
-                                    .await?
-                                    .into_iter()
-                                    .filter_map(|record| {
-                                        match record.operation {
-                                        FederationBarkOperation::ActionTransition(prior)
-                                            if prior.phase
-                                                == FederationBarkSemanticPhase::SendHtlcsCosigned =>
-                                        {
-                                            Some((record.operation_index, prior.result_hash))
-                                        }
-                                        _ => None,
-                                    }
-                                    })
-                                    .max_by_key(|(index, _)| *index)
-                                    .map(|(_, hash)| hash)
-                                    .ok_or_else(|| {
-                                        bark_state_error("accepted HTLC result is missing")
-                                    })?
-                            };
-                            (
-                                plan.external_amount,
-                                plan.fee_amount,
-                                federation_bark_send_failed_result(&plan, cosigned_result_hash)?
-                                    .hash,
-                            )
-                        }
-                        FederationBarkSemanticPhase::RevocationCompleted => {
-                            let revocation_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        transition.plan_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("revocation plan is missing"))?;
-                            let FederationBarkOperation::ActionPlan(revocation) =
-                                bark_operation(&revocation_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "revocation result references a non-plan",
-                                ));
-                            };
-                            let failed_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        revocation.predecessor_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("payment failure is missing"))?;
-                            let FederationBarkOperation::ActionTransition(failed) =
-                                bark_operation(&failed_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "revocation predecessor is not a payment failure",
-                                ));
-                            };
-                            let send_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(failed.plan_operation_id),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| bark_state_error("send plan is missing"))?;
-                            let FederationBarkOperation::ActionPlan(send) =
-                                bark_operation(&send_entry.envelope.operation)?
-                            else {
-                                return Err(bark_state_error(
-                                    "payment failure references a non-plan",
-                                ));
-                            };
-                            if send.kind != FederationBarkActionKind::LightningSend {
-                                return Err(bark_state_error(
-                                    "payment failure references a non-send plan",
-                                ));
-                            }
-                            (
-                                send.external_amount,
-                                send.fee_amount,
-                                transition.result_hash,
-                            )
-                        }
-                        _ => {
-                            return Err(bark_state_error(
-                                "failed observation follows an unsafe action phase",
-                            ));
-                        }
-                    };
-                    if observation.result_hash != expected_result_hash
+                self.validate_bark_member_observation(&application, store, action, observation)
+                    .await
+            }
+            FederationBarkOperation::ActionTransition(transition)
+                if transition.phase == FederationBarkSemanticPhase::ReceiveHtlcsReady =>
+            {
+                Err(bark_state_error(
+                    "receive readiness must be certified in the claim plan",
+                ))
+            }
+            FederationBarkOperation::EvidenceCertificate(certificate) => {
+                self.validate_bark_evidence_certificate(&application, action, certificate)
+            }
+            FederationBarkOperation::ActionPlan(plan) => {
+                self.validate_bark_action_plan(
+                    &config,
+                    &application,
+                    store,
+                    action,
+                    plan,
+                    accepted_operation_index,
+                )
+                .await
+            }
+            FederationBarkOperation::ActionTransition(transition)
+                if matches!(
+                    transition.phase,
+                    FederationBarkSemanticPhase::SendHtlcsCosigned
+                        | FederationBarkSemanticPhase::PaymentSucceeded
+                        | FederationBarkSemanticPhase::PaymentFailed
+                ) =>
+            {
+                self.validate_bark_send_transition(&config, &application, store, action, transition)
+                    .await
+            }
+            FederationBarkOperation::ActionTransition(transition)
+                if matches!(
+                    transition.phase,
+                    FederationBarkSemanticPhase::RevocationCompleted
+                        | FederationBarkSemanticPhase::RefreshCompleted
+                        | FederationBarkSemanticPhase::ExitRegistered
+                        | FederationBarkSemanticPhase::ExitPublished
+                        | FederationBarkSemanticPhase::ExitConfirmed
+                ) =>
+            {
+                self.validate_bark_maintenance_transition(
+                    &config,
+                    &application,
+                    store,
+                    action,
+                    transition,
+                )
+                .await
+            }
+            FederationBarkOperation::ActionTransition(transition)
+                if matches!(
+                    transition.phase,
+                    FederationBarkSemanticPhase::ReceivePreimageDisclosed
+                        | FederationBarkSemanticPhase::ReceiveClaimed
+                ) =>
+            {
+                self.validate_bark_receive_transition(action, transition)
+                    .await
+            }
+            FederationBarkOperation::ReceiveIntent(_)
+            | FederationBarkOperation::ReceivePrepared(_)
+            | FederationBarkOperation::ActionTransition(_) => Ok(()),
+        }
+    }
+
+    async fn load_accepted_bark_plan(
+        &self,
+        plan_operation_id: FederationOperationId,
+        missing_reason: &'static str,
+        non_plan_reason: &'static str,
+    ) -> Result<(FederationOperationId, FederationBarkActionPlan), Error> {
+        let plan_entry = self
+            .localstore()
+            .get_federation_journal_entry(
+                FederationJournalEntryKey::Operation(plan_operation_id),
+                None,
+            )
+            .await?
+            .ok_or_else(|| bark_state_error(missing_reason))?;
+        let FederationBarkOperation::ActionPlan(plan) =
+            bark_operation(&plan_entry.envelope.operation)?
+        else {
+            return Err(bark_state_error(non_plan_reason));
+        };
+        Ok((plan_entry.operation_id, plan))
+    }
+
+    async fn validate_bark_signing_retry(
+        &self,
+        config: &super::FederationRuntimeConfig,
+        action: Option<&FederationBarkActionRecord>,
+        transition: &FederationBarkActionTransition,
+    ) -> Result<(), Error> {
+        let action =
+            action.ok_or_else(|| bark_state_error("signing retry has no accepted action"))?;
+        let retry_phase = action.effective_phase();
+        if !matches!(
+            retry_phase,
+            FederationBarkSemanticPhase::ClaimPlanned
+                | FederationBarkSemanticPhase::ReceivePreimageDisclosed
+                | FederationBarkSemanticPhase::SendPlanned
+                | FederationBarkSemanticPhase::RevocationPlanned
+                | FederationBarkSemanticPhase::RefreshPlanned
+                | FederationBarkSemanticPhase::ExitPlanned
+                | FederationBarkSemanticPhase::ExitRegistered
+                | FederationBarkSemanticPhase::ExitPublished
+        ) {
+            return Err(bark_state_error(
+                "signing retry does not follow a custody phase",
+            ));
+        }
+        let plan_operation_id = action
+            .plan_operation_id
+            .ok_or_else(|| bark_state_error("signing retry has no accepted plan"))?;
+        let (plan_operation_id, plan) = self
+            .load_accepted_bark_plan(
+                plan_operation_id,
+                "signing retry plan is missing",
+                "signing retry references a non-plan",
+            )
+            .await?;
+        let attempt = action
+            .attempt
+            .checked_add(1)
+            .ok_or_else(|| bark_state_error("signing retry attempt overflow"))?;
+        let signer_set = federation_bark_signer_set_for_attempt(config.public_config(), attempt)?;
+        let fallback_actor = federation_bark_next_actor(config.public_config(), action.actor)?;
+        if transition.actor != action.actor && transition.actor != fallback_actor {
+            return Err(bark_state_error(
+                "signing retry actor is not the current or next canonical actor",
+            ));
+        }
+        let expected = FederationBarkActionTransition::signing_attempt_advanced(
+            plan_operation_id,
+            action.latest_operation_id,
+            &plan,
+            transition.actor,
+            attempt,
+            signer_set,
+        )?;
+        if transition != &expected {
+            return Err(bark_state_error(
+                "signing retry differs from the deterministic next attempt",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_bark_member_observation(
+        &self,
+        application: &cdk_federation_bark::FederationBarkFrostApplicationConfig,
+        store: &DynFederationBarkStore,
+        action: Option<&FederationBarkActionRecord>,
+        observation: &cdk_federation_bark::FederationBarkMemberObservation,
+    ) -> Result<(), Error> {
+        let action = action.ok_or_else(|| bark_state_error("observation has no action"))?;
+        if action.quote.as_deref() != observation.quote.as_deref()
+            || action.payment_hash != observation.payment_hash
+            || observation.source_scope
+                != ark_server_commitment(&application.ark_server_public_key)?
+        {
+            return Err(bark_state_error(
+                "observation differs from its action or Ark source",
+            ));
+        }
+        if observation.status == FederationBarkObservationStatus::Succeeded {
+            let FederationBarkOperation::ActionTransition(transition) = &action.operation else {
+                return Err(bark_state_error(
+                    "successful observation does not follow an action result",
+                ));
+            };
+            match action.effective_phase() {
+                FederationBarkSemanticPhase::ReceiveClaimed => {
+                    let amount = transition
+                        .vtxo_transitions
+                        .iter()
+                        .filter(|mutation| {
+                            mutation.previous_state.is_none()
+                                && mutation.new_state == FederationBarkVtxoState::Spendable
+                        })
+                        .try_fold(Amount::ZERO, |sum, mutation| {
+                            sum.checked_add(mutation.amount).ok_or_else(|| {
+                                bark_state_error("claimed output observation amount overflow")
+                            })
+                        })?;
+                    if observation.result_hash != transition.result_hash
                         || observation.amount != amount
-                        || observation.fee != fee
+                        || observation.fee != Amount::ZERO
                     {
                         return Err(bark_state_error(
-                            "failed observation differs from its accepted recovery phase",
+                            "successful observation differs from the accepted claim result",
                         ));
                     }
-                } else if observation.status == FederationBarkObservationStatus::Accepted
-                    && matches!(
-                        action.effective_phase(),
-                        FederationBarkSemanticPhase::RefreshPlanned
-                            | FederationBarkSemanticPhase::ExitPlanned
-                    )
-                {
-                    let plan = match &action.operation {
-                        FederationBarkOperation::ActionPlan(plan) => plan.clone(),
-                        FederationBarkOperation::ActionTransition(transition) => {
-                            let plan_entry = self
-                                .localstore()
-                                .get_federation_journal_entry(
-                                    FederationJournalEntryKey::Operation(
-                                        transition.plan_operation_id,
-                                    ),
-                                    None,
-                                )
-                                .await?
-                                .ok_or_else(|| {
-                                    bark_state_error(
-                                        "maintenance trigger observation has no accepted plan",
-                                    )
-                                })?;
-                            match bark_operation(&plan_entry.envelope.operation)? {
-                                FederationBarkOperation::ActionPlan(plan) => plan,
-                                _ => {
-                                    return Err(bark_state_error(
-                                        "maintenance trigger observation has no accepted plan",
-                                    ));
+                }
+                FederationBarkSemanticPhase::PaymentSucceeded => {
+                    let (_plan_operation_id, plan) = self
+                        .load_accepted_bark_plan(
+                            transition.plan_operation_id,
+                            "send plan is missing",
+                            "payment success references a non-plan",
+                        )
+                        .await?;
+                    validate_federation_bark_send_succeeded_result(&plan, transition)?;
+                    if plan.kind != FederationBarkActionKind::LightningSend
+                        || observation.result_hash != transition.result_hash
+                        || observation.amount != plan.external_amount
+                        || observation.fee != plan.fee_amount
+                    {
+                        return Err(bark_state_error(
+                            "successful observation differs from the accepted payment result",
+                        ));
+                    }
+                }
+                FederationBarkSemanticPhase::ExitPublished => {
+                    let (_plan_operation_id, plan) = self
+                        .load_accepted_bark_plan(
+                            transition.plan_operation_id,
+                            "exit plan is missing",
+                            "exit publication references a non-plan",
+                        )
+                        .await?;
+                    if plan.kind != FederationBarkActionKind::EmergencyExit
+                        || observation.amount != plan.external_amount
+                        || observation.fee != plan.fee_amount
+                    {
+                        return Err(bark_state_error(
+                            "exit confirmation observation differs from its accepted plan",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(bark_state_error(
+                        "successful observation follows a non-terminal action phase",
+                    ));
+                }
+            }
+        } else if observation.status == FederationBarkObservationStatus::Failed {
+            let FederationBarkOperation::ActionTransition(transition) = &action.operation else {
+                return Err(bark_state_error(
+                    "failed observation does not follow an action result",
+                ));
+            };
+            let (amount, fee, expected_result_hash) = match action.effective_phase() {
+                FederationBarkSemanticPhase::SendHtlcsCosigned => {
+                    let (_plan_operation_id, plan) = self
+                        .load_accepted_bark_plan(
+                            transition.plan_operation_id,
+                            "send plan is missing",
+                            "outgoing HTLC result references a non-plan",
+                        )
+                        .await?;
+                    if plan.kind != FederationBarkActionKind::LightningSend {
+                        return Err(bark_state_error(
+                            "outgoing HTLC result references a non-send plan",
+                        ));
+                    }
+                    let cosigned_result_hash = if transition.phase
+                        == FederationBarkSemanticPhase::SendHtlcsCosigned
+                    {
+                        transition.result_hash
+                    } else {
+                        store
+                            .bark_action_transitions(action.action_id)
+                            .await?
+                            .into_iter()
+                            .filter_map(|record| match record.operation {
+                                FederationBarkOperation::ActionTransition(prior)
+                                    if prior.phase
+                                        == FederationBarkSemanticPhase::SendHtlcsCosigned =>
+                                {
+                                    Some((record.operation_index, prior.result_hash))
                                 }
-                            }
-                        }
+                                _ => None,
+                            })
+                            .max_by_key(|(index, _)| *index)
+                            .map(|(_, hash)| hash)
+                            .ok_or_else(|| bark_state_error("accepted HTLC result is missing"))?
+                    };
+                    (
+                        plan.external_amount,
+                        plan.fee_amount,
+                        federation_bark_send_failed_result(&plan, cosigned_result_hash)?.hash,
+                    )
+                }
+                FederationBarkSemanticPhase::RevocationCompleted => {
+                    let revocation_entry = self
+                        .localstore()
+                        .get_federation_journal_entry(
+                            FederationJournalEntryKey::Operation(transition.plan_operation_id),
+                            None,
+                        )
+                        .await?
+                        .ok_or_else(|| bark_state_error("revocation plan is missing"))?;
+                    let FederationBarkOperation::ActionPlan(revocation) =
+                        bark_operation(&revocation_entry.envelope.operation)?
+                    else {
+                        return Err(bark_state_error("revocation result references a non-plan"));
+                    };
+                    let failed_entry = self
+                        .localstore()
+                        .get_federation_journal_entry(
+                            FederationJournalEntryKey::Operation(
+                                revocation.predecessor_operation_id,
+                            ),
+                            None,
+                        )
+                        .await?
+                        .ok_or_else(|| bark_state_error("payment failure is missing"))?;
+                    let FederationBarkOperation::ActionTransition(failed) =
+                        bark_operation(&failed_entry.envelope.operation)?
+                    else {
+                        return Err(bark_state_error(
+                            "revocation predecessor is not a payment failure",
+                        ));
+                    };
+                    let send_entry = self
+                        .localstore()
+                        .get_federation_journal_entry(
+                            FederationJournalEntryKey::Operation(failed.plan_operation_id),
+                            None,
+                        )
+                        .await?
+                        .ok_or_else(|| bark_state_error("send plan is missing"))?;
+                    let FederationBarkOperation::ActionPlan(send) =
+                        bark_operation(&send_entry.envelope.operation)?
+                    else {
+                        return Err(bark_state_error("payment failure references a non-plan"));
+                    };
+                    if send.kind != FederationBarkActionKind::LightningSend {
+                        return Err(bark_state_error(
+                            "payment failure references a non-send plan",
+                        ));
+                    }
+                    (
+                        send.external_amount,
+                        send.fee_amount,
+                        transition.result_hash,
+                    )
+                }
+                _ => {
+                    return Err(bark_state_error(
+                        "failed observation follows an unsafe action phase",
+                    ));
+                }
+            };
+            if observation.result_hash != expected_result_hash
+                || observation.amount != amount
+                || observation.fee != fee
+            {
+                return Err(bark_state_error(
+                    "failed observation differs from its accepted recovery phase",
+                ));
+            }
+        } else if observation.status == FederationBarkObservationStatus::Accepted
+            && matches!(
+                action.effective_phase(),
+                FederationBarkSemanticPhase::RefreshPlanned
+                    | FederationBarkSemanticPhase::ExitPlanned
+            )
+        {
+            let plan = match &action.operation {
+                FederationBarkOperation::ActionPlan(plan) => plan.clone(),
+                FederationBarkOperation::ActionTransition(transition) => {
+                    let plan_entry = self
+                        .localstore()
+                        .get_federation_journal_entry(
+                            FederationJournalEntryKey::Operation(transition.plan_operation_id),
+                            None,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            bark_state_error("maintenance trigger observation has no accepted plan")
+                        })?;
+                    match bark_operation(&plan_entry.envelope.operation)? {
+                        FederationBarkOperation::ActionPlan(plan) => plan,
                         _ => {
                             return Err(bark_state_error(
                                 "maintenance trigger observation has no accepted plan",
                             ));
                         }
-                    };
-                    let amount = if plan.kind == FederationBarkActionKind::Refresh {
-                        plan.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
-                            sum.checked_add(input.amount).ok_or_else(|| {
-                                bark_state_error("maintenance observation amount overflow")
-                            })
-                        })?
-                    } else {
-                        plan.external_amount
-                    };
-                    if !matches!(
-                        plan.kind,
-                        FederationBarkActionKind::Refresh | FederationBarkActionKind::EmergencyExit
-                    ) || observation.amount != amount
-                        || observation.fee != plan.fee_amount
-                        || observation.result_hash
-                            != FederationBarkOperation::ActionPlan(plan.clone()).commitment()?
-                    {
-                        return Err(bark_state_error(
-                            "maintenance trigger observation differs from its accepted plan",
-                        ));
                     }
                 }
-            }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ReceiveHtlcsReady =>
-            {
-                return Err(bark_state_error(
-                    "receive readiness must be certified in the claim plan",
-                ));
-            }
-            FederationBarkOperation::EvidenceCertificate(certificate) => {
-                verify_bark_evidence_certificate(config.public_config(), certificate)?;
-                let action =
-                    action.ok_or_else(|| bark_state_error("evidence certificate has no action"))?;
-                let FederationBarkOperation::ActionTransition(transition) = &action.operation
-                else {
+                _ => {
                     return Err(bark_state_error(
-                        "result certificate does not follow an action result",
-                    ));
-                };
-                let binding = &certificate.binding;
-                let amount = transition
-                    .vtxo_transitions
-                    .iter()
-                    .filter(|mutation| {
-                        mutation.previous_state.is_none()
-                            && mutation.new_state == FederationBarkVtxoState::Spendable
-                    })
-                    .try_fold(Amount::ZERO, |sum, mutation| {
-                        sum.checked_add(mutation.amount)
-                            .ok_or_else(|| bark_state_error("claim certificate amount overflow"))
-                    })?;
-                if binding.phase != FederationBarkEvidencePhase::ReceiveClaimed
-                    || action.phase != FederationBarkSemanticPhase::ReceiveClaimed
-                    || binding.action_id != action.action_id
-                    || action.quote.as_deref() != Some(binding.quote.as_str())
-                    || binding.evidence_operation_id != action.latest_operation_id
-                    || binding.payment_hash
-                        != action.payment_hash.ok_or_else(|| {
-                            bark_state_error("claim certificate has no payment hash")
-                        })?
-                    || binding.source_scope
-                        != ark_server_commitment(&application.ark_server_public_key)?
-                    || binding.amount != amount
-                    || binding.fee != Amount::ZERO
-                    || binding.evidence_digest != transition.result_hash
-                    || binding.attempt != transition.attempt
-                {
-                    return Err(bark_state_error(
-                        "claim certificate differs from the accepted result",
+                        "maintenance trigger observation has no accepted plan",
                     ));
                 }
-            }
-            FederationBarkOperation::ActionPlan(plan)
-                if plan.kind == FederationBarkActionKind::Refresh =>
+            };
+            let amount = if plan.kind == FederationBarkActionKind::Refresh {
+                plan.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
+                    sum.checked_add(input.amount)
+                        .ok_or_else(|| bark_state_error("maintenance observation amount overflow"))
+                })?
+            } else {
+                plan.external_amount
+            };
+            if !matches!(
+                plan.kind,
+                FederationBarkActionKind::Refresh | FederationBarkActionKind::EmergencyExit
+            ) || observation.amount != amount
+                || observation.fee != plan.fee_amount
+                || observation.result_hash
+                    != FederationBarkOperation::ActionPlan(plan.clone()).commitment()?
             {
+                return Err(bark_state_error(
+                    "maintenance trigger observation differs from its accepted plan",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_bark_evidence_certificate(
+        &self,
+        application: &cdk_federation_bark::FederationBarkFrostApplicationConfig,
+        action: Option<&FederationBarkActionRecord>,
+        certificate: &cdk_federation_bark::FederationBarkEvidenceCertificate,
+    ) -> Result<(), Error> {
+        let action =
+            action.ok_or_else(|| bark_state_error("evidence certificate has no action"))?;
+        let FederationBarkOperation::ActionTransition(transition) = &action.operation else {
+            return Err(bark_state_error(
+                "result certificate does not follow an action result",
+            ));
+        };
+        let binding = &certificate.binding;
+        let amount = transition
+            .vtxo_transitions
+            .iter()
+            .filter(|mutation| {
+                mutation.previous_state.is_none()
+                    && mutation.new_state == FederationBarkVtxoState::Spendable
+            })
+            .try_fold(Amount::ZERO, |sum, mutation| {
+                sum.checked_add(mutation.amount)
+                    .ok_or_else(|| bark_state_error("claim certificate amount overflow"))
+            })?;
+        if binding.phase != FederationBarkEvidencePhase::ReceiveClaimed
+            || action.phase != FederationBarkSemanticPhase::ReceiveClaimed
+            || binding.action_id != action.action_id
+            || action.quote.as_deref() != Some(binding.quote.as_str())
+            || binding.evidence_operation_id != action.latest_operation_id
+            || binding.payment_hash
+                != action
+                    .payment_hash
+                    .ok_or_else(|| bark_state_error("claim certificate has no payment hash"))?
+            || binding.source_scope != ark_server_commitment(&application.ark_server_public_key)?
+            || binding.amount != amount
+            || binding.fee != Amount::ZERO
+            || binding.evidence_digest != transition.result_hash
+            || binding.attempt != transition.attempt
+        {
+            return Err(bark_state_error(
+                "claim certificate differs from the accepted result",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_bark_action_plan(
+        &self,
+        config: &super::FederationRuntimeConfig,
+        application: &cdk_federation_bark::FederationBarkFrostApplicationConfig,
+        store: &DynFederationBarkStore,
+        action: Option<&FederationBarkActionRecord>,
+        plan: &FederationBarkActionPlan,
+        accepted_operation_index: Option<u64>,
+    ) -> Result<(), Error> {
+        match plan.kind {
+            FederationBarkActionKind::Refresh => {
                 let spendable = store
                     .bark_vtxos_in_state(FederationBarkVtxoState::Spendable)
                     .await?;
                 let output_index = next_bark_locator_index(store.bark_max_locator_index().await?)?;
                 self.validate_federation_bark_refresh_plan_submission(
-                    &config,
-                    &application,
+                    config,
+                    application,
                     &spendable,
                     output_index,
                     action,
                     plan,
                 )?;
             }
-            FederationBarkOperation::ActionPlan(plan)
-                if plan.kind == FederationBarkActionKind::EmergencyExit =>
-            {
+            FederationBarkActionKind::EmergencyExit => {
                 let allocations = self.federation_address_allocation_state().await?;
                 self.validate_federation_bark_exit_plan_submission(
-                    &config,
-                    &application,
+                    config,
+                    application,
                     action,
                     plan,
                     &allocations,
                 )
                 .await?;
             }
-            FederationBarkOperation::ActionPlan(plan)
-                if plan.kind == FederationBarkActionKind::IncomingClaim =>
-            {
+            FederationBarkActionKind::IncomingClaim => {
                 let action = action.ok_or_else(|| bark_state_error("claim plan has no action"))?;
                 let intent = self
                     .federation_bark_receive_intent(action.origin_operation_id)
@@ -718,9 +760,7 @@ impl Mint {
                     }
                 }
             }
-            FederationBarkOperation::ActionPlan(plan)
-                if plan.kind == FederationBarkActionKind::LightningSend =>
-            {
+            FederationBarkActionKind::LightningSend => {
                 if action.is_some() {
                     return Err(bark_state_error("Lightning send action already exists"));
                 }
@@ -789,14 +829,14 @@ impl Mint {
                     .verify_authorization(config.public_config())?;
                 let expected_actor = match accepted_operation_index {
                     Some(operation_index) => Self::federation_external_action_lease_actor_at_index(
-                        &config,
+                        config,
                         author,
                         predecessor.index,
                         operation_index,
                     )?,
                     None => {
                         self.federation_external_action_lease_actor(
-                            &config,
+                            config,
                             author,
                             predecessor.index,
                         )
@@ -887,9 +927,7 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ActionPlan(plan)
-                if plan.kind == FederationBarkActionKind::FailedSendRevocation =>
-            {
+            FederationBarkActionKind::FailedSendRevocation => {
                 let action =
                     action.ok_or_else(|| bark_state_error("revocation plan has no action"))?;
                 if action.phase != FederationBarkSemanticPhase::PaymentFailed
@@ -993,32 +1031,30 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::SendHtlcsCosigned =>
-            {
+        }
+        Ok(())
+    }
+
+    async fn validate_bark_send_transition(
+        &self,
+        config: &super::FederationRuntimeConfig,
+        application: &cdk_federation_bark::FederationBarkFrostApplicationConfig,
+        store: &DynFederationBarkStore,
+        action: Option<&FederationBarkActionRecord>,
+        transition: &FederationBarkActionTransition,
+    ) -> Result<(), Error> {
+        match transition.phase {
+            FederationBarkSemanticPhase::SendHtlcsCosigned => {
                 let action =
                     action.ok_or_else(|| bark_state_error("outgoing HTLC result has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted send plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error(
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted send plan is missing",
                         "outgoing HTLC result references a non-plan",
-                    ));
-                };
-                validate_send_transition_header(
-                    action,
-                    plan_entry.operation_id,
-                    &plan,
-                    transition,
-                )?;
+                    )
+                    .await?;
+                validate_send_transition_header(action, plan_operation_id, &plan, transition)?;
                 if action.effective_phase() != FederationBarkSemanticPhase::SendPlanned
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.request_hash
@@ -1125,30 +1161,17 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::PaymentSucceeded =>
-            {
+            FederationBarkSemanticPhase::PaymentSucceeded => {
                 let action =
                     action.ok_or_else(|| bark_state_error("payment success has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted send plan is missing",
+                        "payment success references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted send plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("payment success references a non-plan"));
-                };
-                validate_send_transition_header(
-                    action,
-                    plan_entry.operation_id,
-                    &plan,
-                    transition,
-                )?;
+                    .await?;
+                validate_send_transition_header(action, plan_operation_id, &plan, transition)?;
                 let FederationBarkOperation::ActionTransition(previous) = &action.operation else {
                     return Err(bark_state_error(
                         "payment success does not follow an HTLC result",
@@ -1246,30 +1269,17 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::PaymentFailed =>
-            {
+            FederationBarkSemanticPhase::PaymentFailed => {
                 let action =
                     action.ok_or_else(|| bark_state_error("payment failure has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted send plan is missing",
+                        "payment failure references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted send plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("payment failure references a non-plan"));
-                };
-                validate_send_transition_header(
-                    action,
-                    plan_entry.operation_id,
-                    &plan,
-                    transition,
-                )?;
+                    .await?;
+                validate_send_transition_header(action, plan_operation_id, &plan, transition)?;
                 let FederationBarkOperation::ActionTransition(previous) = &action.operation else {
                     return Err(bark_state_error(
                         "payment failure does not follow an HTLC result",
@@ -1311,30 +1321,36 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::RevocationCompleted =>
-            {
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn validate_bark_maintenance_transition(
+        &self,
+        config: &super::FederationRuntimeConfig,
+        application: &cdk_federation_bark::FederationBarkFrostApplicationConfig,
+        store: &DynFederationBarkStore,
+        action: Option<&FederationBarkActionRecord>,
+        transition: &FederationBarkActionTransition,
+    ) -> Result<(), Error> {
+        match transition.phase {
+            FederationBarkSemanticPhase::RevocationCompleted => {
                 let action =
                     action.ok_or_else(|| bark_state_error("revocation result has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted revocation plan is missing",
+                        "revocation result references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted revocation plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("revocation result references a non-plan"));
-                };
+                    .await?;
                 let expected_signers = action_custody_signers(action, &plan)?;
                 if plan.kind != FederationBarkActionKind::FailedSendRevocation
                     || action.effective_phase() != FederationBarkSemanticPhase::RevocationPlanned
                     || transition.action_id != plan.action_id
                     || transition.quote != plan.quote
-                    || transition.plan_operation_id != plan_entry.operation_id
+                    || transition.plan_operation_id != plan_operation_id
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.payment_hash != plan.payment_hash
                     || transition.actor != action.actor
@@ -1354,27 +1370,19 @@ impl Mint {
                     transition,
                 )?;
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::RefreshCompleted =>
-            {
+            FederationBarkSemanticPhase::RefreshCompleted => {
                 let action =
                     action.ok_or_else(|| bark_state_error("refresh result has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted refresh plan is missing",
+                        "refresh result references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted refresh plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("refresh result references a non-plan"));
-                };
+                    .await?;
                 validate_maintenance_transition_header(
                     action,
-                    plan_entry.operation_id,
+                    plan_operation_id,
                     &plan,
                     transition,
                     FederationBarkActionKind::Refresh,
@@ -1397,27 +1405,19 @@ impl Mint {
                     transition,
                 )?;
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ExitRegistered =>
-            {
+            FederationBarkSemanticPhase::ExitRegistered => {
                 let action =
                     action.ok_or_else(|| bark_state_error("exit registration has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted exit plan is missing",
+                        "exit registration references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted exit plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("exit registration references a non-plan"));
-                };
+                    .await?;
                 validate_maintenance_transition_header(
                     action,
-                    plan_entry.operation_id,
+                    plan_operation_id,
                     &plan,
                     transition,
                     FederationBarkActionKind::EmergencyExit,
@@ -1441,34 +1441,26 @@ impl Mint {
                 )?;
                 validate_bark_recovery_package_set(
                     self,
-                    &config,
-                    plan_entry.operation_id,
+                    config,
+                    plan_operation_id,
                     &plan,
                     transition,
                 )
                 .await?;
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ExitPublished =>
-            {
+            FederationBarkSemanticPhase::ExitPublished => {
                 let action =
                     action.ok_or_else(|| bark_state_error("exit publication has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted exit plan is missing",
+                        "exit publication references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted exit plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("exit publication references a non-plan"));
-                };
+                    .await?;
                 validate_maintenance_transition_header(
                     action,
-                    plan_entry.operation_id,
+                    plan_operation_id,
                     &plan,
                     transition,
                     FederationBarkActionKind::EmergencyExit,
@@ -1488,27 +1480,19 @@ impl Mint {
                 )
                 .await?;
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ExitConfirmed =>
-            {
+            FederationBarkSemanticPhase::ExitConfirmed => {
                 let action =
                     action.ok_or_else(|| bark_state_error("exit confirmation has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted exit plan is missing",
+                        "exit confirmation references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted exit plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("exit confirmation references a non-plan"));
-                };
+                    .await?;
                 validate_maintenance_transition_header(
                     action,
-                    plan_entry.operation_id,
+                    plan_operation_id,
                     &plan,
                     transition,
                     FederationBarkActionKind::EmergencyExit,
@@ -1569,24 +1553,27 @@ impl Mint {
                     transition,
                 )?;
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ReceivePreimageDisclosed =>
-            {
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn validate_bark_receive_transition(
+        &self,
+        action: Option<&FederationBarkActionRecord>,
+        transition: &FederationBarkActionTransition,
+    ) -> Result<(), Error> {
+        match transition.phase {
+            FederationBarkSemanticPhase::ReceivePreimageDisclosed => {
                 let action =
                     action.ok_or_else(|| bark_state_error("preimage disclosure has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted claim plan is missing",
+                        "claim transition references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted claim plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("claim transition references a non-plan"));
-                };
+                    .await?;
                 let transitioned = transition
                     .vtxo_transitions
                     .iter()
@@ -1602,7 +1589,7 @@ impl Mint {
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.action_id != plan.action_id
                     || transition.quote != plan.quote
-                    || transition.plan_operation_id != plan_entry.operation_id
+                    || transition.plan_operation_id != plan_operation_id
                     || transition.payment_hash != plan.payment_hash
                     || transition.actor != action.actor
                     || transition.attempt != action.attempt
@@ -1631,27 +1618,19 @@ impl Mint {
                     }
                 }
             }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::ReceiveClaimed =>
-            {
+            FederationBarkSemanticPhase::ReceiveClaimed => {
                 let action =
                     action.ok_or_else(|| bark_state_error("claimed receive has no action"))?;
-                let plan_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
+                let (plan_operation_id, plan) = self
+                    .load_accepted_bark_plan(
+                        transition.plan_operation_id,
+                        "accepted claim plan is missing",
+                        "claim result references a non-plan",
                     )
-                    .await?
-                    .ok_or_else(|| bark_state_error("accepted claim plan is missing"))?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(bark_state_error("claim result references a non-plan"));
-                };
+                    .await?;
                 validate_receive_claim_transition_header(
                     action,
-                    plan_entry.operation_id,
+                    plan_operation_id,
                     &plan,
                     transition,
                 )?;
@@ -1700,10 +1679,7 @@ impl Mint {
                     ));
                 }
             }
-            FederationBarkOperation::ReceiveIntent(_)
-            | FederationBarkOperation::ReceivePrepared(_)
-            | FederationBarkOperation::ActionPlan(_)
-            | FederationBarkOperation::ActionTransition(_) => {}
+            _ => {}
         }
         Ok(())
     }

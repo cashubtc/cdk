@@ -358,6 +358,17 @@ pub enum FederationCheckpointKind {
     Recovery,
 }
 
+impl FederationCheckpointKind {
+    /// Stable lowercase label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
 /// Consensus-configured scheduled-checkpoint interval policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

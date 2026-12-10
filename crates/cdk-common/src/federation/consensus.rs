@@ -379,10 +379,11 @@ impl FederationAlephBftUnitPayload {
     pub fn ensure_within_size_limit(&self, max_bytes: usize) -> Result<usize> {
         let actual = self.canonical_size()?;
         if actual > max_bytes {
-            return Err(FederationError::ConsensusItemTooLarge {
+            return Err(FederationError::too_large(
+                "consensus item",
                 actual,
-                max: max_bytes,
-            });
+                max_bytes,
+            ));
         }
 
         Ok(actual)
@@ -391,11 +392,11 @@ impl FederationAlephBftUnitPayload {
     /// Reject this payload if its metadata or body hash cannot be verified.
     pub fn ensure_supported_version(&self) -> Result<()> {
         if self.version != FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION {
-            return Err(FederationError::ProtocolVersionMismatch {
-                component: "aleph_bft_unit_payload",
-                expected: FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION,
-                found: self.version,
-            });
+            return Err(FederationError::version_mismatch(
+                "aleph_bft_unit_payload",
+                FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION,
+                self.version,
+            ));
         }
         for item in &self.items {
             item.ensure_supported_version()?;
@@ -432,6 +433,19 @@ pub enum FederationAlephBftFinalizedItemStatus {
     RejectedInvalidOperation,
     /// The recovery barrier requested a cursor beyond its own finalized position.
     RejectedInvalidRecoveryBarrier,
+}
+
+impl FederationAlephBftFinalizedItemStatus {
+    /// Stable lowercase snake_case label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::DuplicateOperation => "duplicate_operation",
+            Self::RejectedInvalidOperation => "rejected_invalid_operation",
+            Self::RejectedInvalidRecoveryBarrier => "rejected_invalid_recovery_barrier",
+        }
+    }
 }
 
 /// One consensus item after AlephBFT finalized its containing unit.
@@ -720,11 +734,11 @@ impl FederationRecoveryBarrier {
     /// Validate version, anchor shape, and generation binding.
     pub fn ensure_supported_version(&self) -> Result<()> {
         if self.version != FEDERATION_RECOVERY_BARRIER_VERSION {
-            return Err(FederationError::ProtocolVersionMismatch {
-                component: "recovery_barrier",
-                expected: FEDERATION_RECOVERY_BARRIER_VERSION,
-                found: self.version,
-            });
+            return Err(FederationError::version_mismatch(
+                "recovery_barrier",
+                FEDERATION_RECOVERY_BARRIER_VERSION,
+                self.version,
+            ));
         }
         if (self.scheduled_checkpoint_sequence == 0) != self.scheduled_anchor_id.is_none() {
             return Err(FederationCheckpointError::Invalid {
@@ -812,10 +826,11 @@ impl FederationConsensusItem {
 
         let actual = self.canonical_size()?;
         if actual > max_bytes {
-            return Err(FederationError::ConsensusItemTooLarge {
+            return Err(FederationError::too_large(
+                "consensus item",
                 actual,
-                max: max_bytes,
-            });
+                max_bytes,
+            ));
         }
 
         Ok(actual)
@@ -976,10 +991,11 @@ impl FederationConsensusModuleFact {
 #[cfg(any(test, feature = "test"))]
 fn ensure_consensus_item_version(version: u16) -> Result<()> {
     if version != FEDERATION_CONSENSUS_ITEM_VERSION {
-        return Err(FederationError::ConsensusItemVersionMismatch {
-            expected: FEDERATION_CONSENSUS_ITEM_VERSION,
-            found: version,
-        });
+        return Err(FederationError::version_mismatch(
+            "consensus item",
+            FEDERATION_CONSENSUS_ITEM_VERSION,
+            version,
+        ));
     }
 
     Ok(())
@@ -1385,10 +1401,11 @@ impl FederationConsensusItemQueue {
             if group_bytes > max_bytes {
                 if batch.is_empty() {
                     if group.len() == 1 {
-                        return Err(FederationError::ConsensusItemTooLarge {
-                            actual: group_bytes,
-                            max: max_bytes,
-                        });
+                        return Err(FederationError::too_large(
+                            "consensus item",
+                            group_bytes,
+                            max_bytes,
+                        ));
                     }
                     return Err(FederationAlephBftError::OrderedGroupBodyTooLarge {
                         actual: group_bytes,

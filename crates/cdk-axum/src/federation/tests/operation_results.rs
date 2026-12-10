@@ -1660,8 +1660,11 @@ async fn measure_synthetic_checkpoint_startup(
     let consensus = consensus.expect("synthetic checkpoint consensus");
     if load_active_session_backup {
         let session = consensus.lock().await.status().session;
-        let keychain = CdkAlephBftKeychain::try_new(public_config, local_private.clone())
-            .expect("synthetic startup keychain");
+        let keychain = cdk_federation::aleph_bft_runtime::CdkAlephBftKeychain::try_new(
+            public_config,
+            local_private.clone(),
+        )
+        .expect("synthetic startup keychain");
         let db = state.mint.localstore();
         let _session_io = CdkAlephBftSessionIo::from_db(
             Arc::clone(&consensus),

@@ -45,6 +45,15 @@ impl FederationSetupLocalRole {
         }
     }
 
+    /// Stable lowercase label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator { .. } => "coordinator",
+            Self::Member { .. } => "member",
+        }
+    }
+
     const fn is_coordinator(self) -> bool {
         matches!(self, Self::Coordinator { .. })
     }
@@ -67,6 +76,18 @@ pub enum FederationSetupCoordinatorPhase {
 }
 
 impl FederationSetupCoordinatorPhase {
+    /// Stable lowercase snake_case label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CollectingEnrollments => "collecting_enrollments",
+            Self::ProposalPublished => "proposal_published",
+            Self::Certified => "certified",
+            Self::Closed => "closed",
+            Self::Aborted => "aborted",
+        }
+    }
+
     fn can_transition_to(self, next: Self) -> bool {
         self == next
             || matches!(
@@ -105,6 +126,22 @@ pub enum FederationSetupParticipantPhase {
 }
 
 impl FederationSetupParticipantPhase {
+    /// Stable lowercase snake_case label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IdentityCreated => "identity_created",
+            Self::Enrolled => "enrolled",
+            Self::ProposalReviewed => "proposal_reviewed",
+            Self::Approved => "approved",
+            Self::Certified => "certified",
+            Self::DkgRunning => "dkg_running",
+            Self::ReadyToActivate => "ready_to_activate",
+            Self::Activated => "activated",
+            Self::Aborted => "aborted",
+        }
+    }
+
     fn can_transition_to(self, next: Self) -> bool {
         self == next
             || matches!(
@@ -270,6 +307,18 @@ pub enum FederationSetupInvitationState {
     Consumed,
     /// The invitation expired before consumption.
     Expired,
+}
+
+impl FederationSetupInvitationState {
+    /// Stable lowercase label for persistence and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Consumed => "consumed",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// Secret-free durable record for one invitation.

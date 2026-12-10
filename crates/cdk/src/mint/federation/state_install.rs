@@ -861,7 +861,7 @@ impl Mint {
                 .collect::<Vec<_>>();
             let signatures = records
                 .into_iter()
-                .map(crate::mint::federation_signature_share_to_blind_signature)
+                .map(super::federation_signature_share_to_blind_signature)
                 .collect::<Vec<_>>();
             tx.add_blinded_messages(quote.as_ref(), &blinded_messages, &operation)
                 .await?;

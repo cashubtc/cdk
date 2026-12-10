@@ -2149,7 +2149,9 @@ impl_fixed_bytes!(
 
 impl FederationOperationSignature {
     fn as_schnorr(self) -> Result<Signature> {
-        Signature::from_slice(&self.0).map_err(|_| FederationError::InvalidOperationSignature)
+        Signature::from_slice(&self.0).map_err(|_| FederationError::InvalidSignature {
+            context: "operation",
+        })
     }
 }
 
@@ -2412,10 +2414,11 @@ impl FederationOperationEnvelope {
     pub fn ensure_supported_version(&self) -> Result<()> {
         let expected = FEDERATION_OPERATION_VERSION;
         if self.version != expected {
-            return Err(FederationError::OperationVersionMismatch {
+            return Err(FederationError::version_mismatch(
+                "operation",
                 expected,
-                found: self.version,
-            });
+                self.version,
+            ));
         }
 
         Ok(())
@@ -2457,10 +2460,11 @@ impl FederationOperationEnvelope {
         self.ensure_supported_version()?;
         let actual = self.canonical_size()?;
         if actual > max_bytes {
-            return Err(FederationError::OperationEnvelopeTooLarge {
+            return Err(FederationError::too_large(
+                "operation envelope",
                 actual,
-                max: max_bytes,
-            });
+                max_bytes,
+            ));
         }
 
         Ok(actual)
@@ -3064,10 +3068,11 @@ mod tests {
                 .expect_err("unsupported version should fail admission");
             assert!(matches!(
                 err,
-                FederationError::OperationVersionMismatch {
-                    expected: FEDERATION_OPERATION_VERSION,
-                    found: actual
-                } if actual == found
+                FederationError::VersionMismatch {
+                    kind: "operation",
+                    expected,
+                    found: actual,
+                } if expected == u64::from(FEDERATION_OPERATION_VERSION) && actual == u64::from(found)
             ));
 
             let err = unsupported
@@ -3075,10 +3080,11 @@ mod tests {
                 .expect_err("unsupported version should not hash");
             assert!(matches!(
                 err,
-                FederationError::OperationVersionMismatch {
-                    expected: FEDERATION_OPERATION_VERSION,
-                    found: actual
-                } if actual == found
+                FederationError::VersionMismatch {
+                    kind: "operation",
+                    expected,
+                    found: actual,
+                } if expected == u64::from(FEDERATION_OPERATION_VERSION) && actual == u64::from(found)
             ));
         }
     }
@@ -3126,10 +3132,11 @@ mod tests {
             .expect_err("legacy envelope version must not carry an application operation");
         assert!(matches!(
             err,
-            FederationError::OperationVersionMismatch {
-                expected: FEDERATION_OPERATION_VERSION,
+            FederationError::VersionMismatch {
+                kind: "operation",
+                expected,
                 found: 5,
-            }
+            } if expected == u64::from(FEDERATION_OPERATION_VERSION)
         ));
     }
 
@@ -3153,10 +3160,11 @@ mod tests {
                 .expect_err("unsupported version should fail decode");
             assert!(matches!(
                 err,
-                FederationError::OperationVersionMismatch {
-                    expected: FEDERATION_OPERATION_VERSION,
-                    found: actual
-                } if actual == found
+                FederationError::VersionMismatch {
+                    kind: "operation",
+                    expected,
+                    found: actual,
+                } if expected == u64::from(FEDERATION_OPERATION_VERSION) && actual == u64::from(found)
             ));
         }
 
@@ -3313,10 +3321,7 @@ mod tests {
             .ensure_admissible_size()
             .expect_err("oversized operation should fail");
 
-        assert!(matches!(
-            err,
-            FederationError::OperationEnvelopeTooLarge { .. }
-        ));
+        assert!(matches!(err, FederationError::TooLarge { .. }));
     }
 
     #[test]

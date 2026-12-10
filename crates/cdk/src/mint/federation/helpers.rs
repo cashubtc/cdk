@@ -382,6 +382,34 @@ pub(super) fn federation_payment_identifier_from_label(payment_id: &str) -> Paym
     }
 }
 
+pub(in crate::mint) fn federation_restore_share_matches_output(
+    share: &cdk_common::federation::FederationSignatureShareRecord,
+    output: &cdk_common::BlindedMessage,
+) -> bool {
+    share.blinded_secret == output.blinded_secret
+        && share.keyset_id == output.keyset_id
+        && (output.amount == Amount::ZERO || share.amount == output.amount)
+}
+
+pub(super) fn federation_blind_signature_from_share(
+    amount: Amount,
+    keyset_id: cdk_common::Id,
+    share: &cdk_common::nuts::nut01::BlsBlindSignatureShare,
+) -> BlindSignature {
+    BlindSignature {
+        amount,
+        keyset_id,
+        c: cdk_common::PublicKey::from(share.signature()),
+        dleq: None,
+    }
+}
+
+pub(in crate::mint) fn federation_signature_share_to_blind_signature(
+    share: cdk_common::federation::FederationSignatureShareRecord,
+) -> BlindSignature {
+    federation_blind_signature_from_share(share.amount, share.keyset_id, &share.share)
+}
+
 /// Converts a member's signature shares into wallet-facing blind signatures.
 pub(in crate::mint) fn federation_share_signatures(
     share_set: FederationBlindSignatureShareSet,
@@ -390,11 +418,7 @@ pub(in crate::mint) fn federation_share_signatures(
         .shares
         .into_iter()
         .map(|share| {
-            crate::mint::federation_blind_signature_from_share(
-                share.amount,
-                share.keyset_id,
-                &share.share,
-            )
+            federation_blind_signature_from_share(share.amount, share.keyset_id, &share.share)
         })
         .collect()
 }

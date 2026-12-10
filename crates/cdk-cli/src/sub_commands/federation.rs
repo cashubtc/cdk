@@ -1,13 +1,12 @@
-use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use cdk::mint_url::MintUrl;
 use cdk::wallet::{
     FederationConnectorPolicy, FederationImportOptions, FederationRegistry, FederationSource,
     RegisteredFederation, WalletRepository,
 };
-use cdk_common::federation::{FederationConfig, MemberId};
+use cdk_common::federation::MemberId;
 use clap::{Args, Subcommand};
 
 /// Federation-aware wallet commands.
@@ -104,13 +103,7 @@ impl FederationAddSubCommand {
 
     fn source(&self) -> Result<FederationSource> {
         match (&self.public_config, &self.invite_code, &self.mint_url) {
-            (Some(path), None, None) => {
-                let contents = fs::read_to_string(path)
-                    .with_context(|| format!("could not read {}", path.display()))?;
-                let public_config: FederationConfig = serde_json::from_str(&contents)
-                    .with_context(|| format!("could not parse {}", path.display()))?;
-                Ok(FederationSource::PublicConfig(Box::new(public_config)))
-            }
+            (Some(path), None, None) => Ok(FederationSource::from_config_file(path)?),
             (None, Some(invite_code), None) => Ok(FederationSource::Invite(invite_code.clone())),
             (None, None, Some(mint_url)) => Ok(FederationSource::MemberUrl(mint_url.clone())),
             _ => bail!("Provide exactly one of --mint-url, --public-config, or --invite-code"),
@@ -189,6 +182,7 @@ fn print_federation(federation: &RegisteredFederation) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use cdk::cdk_database::{self, WalletDatabase};

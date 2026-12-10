@@ -88,50 +88,6 @@ where
     .transpose()
 }
 
-fn sql_i64(label: &'static str, value: u64) -> Result<i64, Error> {
-    i64::try_from(value)
-        .map_err(|_| Error::Internal(format!("Federation setup {label} exceeds SQL i64")))
-}
-
-fn local_role_to_str(role: FederationSetupLocalRole) -> &'static str {
-    match role {
-        FederationSetupLocalRole::Coordinator { .. } => "coordinator",
-        FederationSetupLocalRole::Member { .. } => "member",
-    }
-}
-
-fn coordinator_phase_to_str(phase: FederationSetupCoordinatorPhase) -> &'static str {
-    match phase {
-        FederationSetupCoordinatorPhase::CollectingEnrollments => "collecting_enrollments",
-        FederationSetupCoordinatorPhase::ProposalPublished => "proposal_published",
-        FederationSetupCoordinatorPhase::Certified => "certified",
-        FederationSetupCoordinatorPhase::Closed => "closed",
-        FederationSetupCoordinatorPhase::Aborted => "aborted",
-    }
-}
-
-fn participant_phase_to_str(phase: FederationSetupParticipantPhase) -> &'static str {
-    match phase {
-        FederationSetupParticipantPhase::IdentityCreated => "identity_created",
-        FederationSetupParticipantPhase::Enrolled => "enrolled",
-        FederationSetupParticipantPhase::ProposalReviewed => "proposal_reviewed",
-        FederationSetupParticipantPhase::Approved => "approved",
-        FederationSetupParticipantPhase::Certified => "certified",
-        FederationSetupParticipantPhase::DkgRunning => "dkg_running",
-        FederationSetupParticipantPhase::ReadyToActivate => "ready_to_activate",
-        FederationSetupParticipantPhase::Activated => "activated",
-        FederationSetupParticipantPhase::Aborted => "aborted",
-    }
-}
-
-fn invitation_state_to_str(state: FederationSetupInvitationState) -> &'static str {
-    match state {
-        FederationSetupInvitationState::Available => "available",
-        FederationSetupInvitationState::Consumed => "consumed",
-        FederationSetupInvitationState::Expired => "expired",
-    }
-}
-
 #[async_trait]
 impl<RM> FederationSetupTransaction for SQLTransaction<RM>
 where
@@ -158,19 +114,18 @@ where
             "#,
         )?
         .bind("setup_id", session.setup_id.to_string())
-        .bind("local_role", local_role_to_str(session.local_role))
+        .bind("local_role", session.local_role.as_str())
         .bind(
             "local_member_id",
             i64::from(session.local_role.member_id().get()),
         )
         .bind(
             "coordinator_phase",
-            session.coordinator_phase.map(coordinator_phase_to_str),
+            session
+                .coordinator_phase
+                .map(FederationSetupCoordinatorPhase::as_str),
         )
-        .bind(
-            "participant_phase",
-            participant_phase_to_str(session.participant_phase),
-        )
+        .bind("participant_phase", session.participant_phase.as_str())
         .bind(
             "created_at_unix",
             sql_i64("creation time", session.created_at_unix)?,
@@ -215,12 +170,11 @@ where
         .bind("setup_id", expected.setup_id.to_string())
         .bind(
             "coordinator_phase",
-            updated.coordinator_phase.map(coordinator_phase_to_str),
+            updated
+                .coordinator_phase
+                .map(FederationSetupCoordinatorPhase::as_str),
         )
-        .bind(
-            "participant_phase",
-            participant_phase_to_str(updated.participant_phase),
-        )
+        .bind("participant_phase", updated.participant_phase.as_str())
         .bind(
             "updated_at_unix",
             sql_i64("update time", updated.updated_at_unix)?,
@@ -256,10 +210,7 @@ where
             sql_i64("invitation expiry", invitation.expires_at_unix)?,
         )
         .bind("capability_hash", invitation.capability_hash.to_string())
-        .bind(
-            "invitation_state",
-            invitation_state_to_str(invitation.state),
-        )
+        .bind("invitation_state", invitation.state.as_str())
         .bind("payload_json", payload_json.clone())
         .execute(&self.inner)
         .await?;
@@ -317,7 +268,7 @@ where
         )?
         .bind("setup_id", expected.setup_id.to_string())
         .bind("invitation_id", expected.invitation_id.to_string())
-        .bind("invitation_state", invitation_state_to_str(updated.state))
+        .bind("invitation_state", updated.state.as_str())
         .bind("updated_payload_json", setup_json(updated)?)
         .execute(&self.inner)
         .await?;
@@ -358,7 +309,7 @@ where
         .bind("member_id", i64::from(expected.member_id.get()))
         .bind(
             "invitation_state",
-            invitation_state_to_str(FederationSetupInvitationState::Expired),
+            FederationSetupInvitationState::Expired.as_str(),
         )
         .bind("expired_payload_json", setup_json(&expired)?)
         .execute(&self.inner)
@@ -622,11 +573,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Option<FederationSetupSession>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         query("SELECT payload_json FROM federation_setup_sessions WHERE setup_id = :setup_id")?
             .bind("setup_id", setup_id.to_string())
             .fetch_one(&*conn)
@@ -639,11 +586,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Vec<FederationSetupInvitationRecord>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         let rows = query(
             r#"
             SELECT payload_json
@@ -663,11 +606,7 @@ where
         setup_id: FederationSetupId,
         invitation_id: FederationSetupInvitationId,
     ) -> Result<Option<FederationSetupInvitationRecord>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT payload_json
@@ -687,11 +626,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Vec<FederationSetupEnrollment>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         let rows = query(
             r#"
             SELECT payload_json
@@ -710,11 +645,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Option<FederationSetupProposal>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         query("SELECT payload_json FROM federation_setup_proposals WHERE setup_id = :setup_id")?
             .bind("setup_id", setup_id.to_string())
             .fetch_one(&*conn)
@@ -728,11 +659,7 @@ where
         setup_id: FederationSetupId,
         member_id: MemberId,
     ) -> Result<Option<FederationSetupApproval>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         query(
             r#"
             SELECT payload_json
@@ -752,11 +679,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Vec<FederationSetupApproval>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         let rows = query(
             r#"
             SELECT payload_json
@@ -775,11 +698,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Option<FederationSetupManifest>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         query("SELECT payload_json FROM federation_setup_manifests WHERE setup_id = :setup_id")?
             .bind("setup_id", setup_id.to_string())
             .fetch_one(&*conn)
@@ -792,11 +711,7 @@ where
         &self,
         setup_id: FederationSetupId,
     ) -> Result<Vec<FederationSetupActivation>, Self::Err> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let conn = self.conn().await?;
         let rows = query(
             r#"
             SELECT payload_json

@@ -2,10 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::FEDERATION_REST_API_VERSION;
-use crate::federation::{
-    FederationCheckpointError, FederationError, FederationId, MemberId, Result,
-};
+use super::{ensure_rest_federation, ensure_rest_version, FEDERATION_REST_API_VERSION};
+use crate::federation::{FederationCheckpointError, FederationId, MemberId, Result};
 
 /// Maximum number of opaque backup chunks returned by one page.
 pub const FEDERATION_MAX_ALEPH_BFT_BACKUP_CHUNKS_PER_PAGE: usize = 512;
@@ -41,12 +39,7 @@ impl FederationAlephBftBackupRequest {
 
     /// Validate the private REST payload version.
     pub fn validate(&self) -> Result<()> {
-        if self.version != FEDERATION_REST_API_VERSION {
-            return Err(FederationError::RestVersionMismatch {
-                expected: FEDERATION_REST_API_VERSION,
-                found: self.version,
-            });
-        }
+        ensure_rest_version(self.version)?;
         Ok(())
     }
 }
@@ -104,18 +97,8 @@ impl FederationAlephBftBackupResponse {
         expected_member_id: MemberId,
         request: FederationAlephBftBackupRequest,
     ) -> Result<()> {
-        if self.version != FEDERATION_REST_API_VERSION {
-            return Err(FederationError::RestVersionMismatch {
-                expected: FEDERATION_REST_API_VERSION,
-                found: self.version,
-            });
-        }
-        if self.federation_id != expected_federation_id {
-            return Err(FederationError::RestFederationMismatch {
-                expected: expected_federation_id,
-                found: self.federation_id,
-            });
-        }
+        ensure_rest_version(self.version)?;
+        ensure_rest_federation(expected_federation_id, self.federation_id)?;
         if self.member_id != expected_member_id {
             return Err(FederationCheckpointError::Invalid {
                 reason: "AlephBFT backup response member mismatch",

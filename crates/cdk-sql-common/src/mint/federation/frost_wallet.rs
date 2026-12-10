@@ -150,33 +150,21 @@ where
     async fn get_federation_frost_root_public_configs(
         &self,
     ) -> Result<Vec<FederationFrostRootPublicConfig>, Self::Err> {
-        let connection = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let connection = self.conn().await?;
         fetch_records(&*connection, ROOT_PUBLIC).await
     }
 
     async fn get_federation_frost_root_private_configs(
         &self,
     ) -> Result<Vec<FederationFrostRootPrivateConfig>, Self::Err> {
-        let connection = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let connection = self.conn().await?;
         fetch_records(&*connection, ROOT_PRIVATE).await
     }
 
     async fn get_federation_frost_application_configs(
         &self,
     ) -> Result<Vec<FederationFrostApplicationConfig>, Self::Err> {
-        let connection = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?;
+        let connection = self.conn().await?;
         fetch_records(&*connection, APPLICATION).await
     }
 }

@@ -1443,14 +1443,15 @@ where
             )
             .await?;
         if response.version != FEDERATION_REST_API_VERSION {
-            return Err(FederationError::RestVersionMismatch {
-                expected: FEDERATION_REST_API_VERSION,
-                found: response.version,
-            }
+            return Err(FederationError::version_mismatch(
+                "REST",
+                FEDERATION_REST_API_VERSION,
+                response.version,
+            )
             .into());
         }
         if response.federation_id != self.federation_id {
-            return Err(FederationError::CatchUpFederationMismatch {
+            return Err(FederationError::FederationIdMismatch {
                 expected: self.federation_id,
                 found: response.federation_id,
             }
@@ -1683,10 +1684,11 @@ fn validate_peer_status(
     status: &FederationPeerStatus,
 ) -> anyhow::Result<()> {
     if status.version != FEDERATION_REST_API_VERSION {
-        return Err(FederationError::RestVersionMismatch {
-            expected: FEDERATION_REST_API_VERSION,
-            found: status.version,
-        }
+        return Err(FederationError::version_mismatch(
+            "REST",
+            FEDERATION_REST_API_VERSION,
+            status.version,
+        )
         .into());
     }
     if status.member_id != member.member_id {
@@ -1697,7 +1699,7 @@ fn validate_peer_status(
         .into());
     }
     if status.federation_id != public_config.federation_id {
-        return Err(FederationError::RestFederationMismatch {
+        return Err(FederationError::FederationIdMismatch {
             expected: public_config.federation_id,
             found: status.federation_id,
         }

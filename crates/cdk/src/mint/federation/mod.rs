@@ -5,6 +5,8 @@
 //! preserving standalone mint behavior outside federation mode.
 
 mod address_allocation;
+#[cfg(feature = "federation-bark")]
+mod bark;
 mod chain_observation;
 #[cfg(feature = "federation-bark")]
 mod projection;
@@ -20,7 +22,10 @@ mod helpers;
 
 pub(super) use self::configuration_and_admission::FederationProofVerificationContext;
 pub use self::configuration_and_admission::{FederationMode, FederationRuntimeConfig};
-pub(super) use self::helpers::{federation_operation_uuid, federation_share_signatures};
+pub(super) use self::helpers::{
+    federation_operation_uuid, federation_restore_share_matches_output,
+    federation_share_signatures, federation_signature_share_to_blind_signature,
+};
 pub use self::transaction_policy::{
     FederationCpfpPolicy, FederationFeeRateSource, FederationOnchainTransactionPolicy,
 };

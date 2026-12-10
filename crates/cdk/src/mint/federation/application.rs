@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[cfg(feature = "federation-bark")]
-use cdk_common::bitcoin::hashes::{sha256, Hash};
 use cdk_common::database;
 use cdk_common::database::mint::{
     FederationCheckpointSelector, FederationJournalEntryKey, FederationPaymentObservationSelection,
@@ -15,13 +13,12 @@ use cdk_common::federation::{
     FederationAddressKeychain, FederationApplicationState, FederationBlindSignatureShareSet,
     FederationError, FederationJournalEntry, FederationKeysetRotationOperation,
     FederationMaterializedStateKey, FederationMaterializedStateKind, FederationMeltOperation,
-    FederationMeltQuoteOperation, FederationMeltQuotePaymentObservation, FederationMintOperation,
-    FederationMintQuoteOperation, FederationMintQuotePaymentObservation,
-    FederationOnchainMeltPaymentReceipt, FederationOperation, FederationOperationConflictKey,
-    FederationOperationId, FederationOperationStatus, FederationPaymentObservation,
-    FederationPaymentObservationContext, FederationPaymentObservationRecord,
-    FederationPaymentObservationReport, FederationSignatureShareRecord, FederationSwapOperation,
-    MemberId,
+    FederationMeltQuotePaymentObservation, FederationMintQuoteOperation,
+    FederationMintQuotePaymentObservation, FederationOnchainMeltPaymentReceipt,
+    FederationOperation, FederationOperationConflictKey, FederationOperationId,
+    FederationOperationStatus, FederationPaymentObservation, FederationPaymentObservationContext,
+    FederationPaymentObservationRecord, FederationPaymentObservationReport,
+    FederationSignatureShareRecord, MemberId,
 };
 use cdk_common::mint::{
     MeltQuote, MeltSagaState, MintQuote, Operation, OperationKind, SagaStateEnum,
@@ -32,11 +29,6 @@ use cdk_common::{
     MintQuoteBolt12Response, MintQuoteCustomResponse, MintQuoteOnchainResponse, MintQuoteRequest,
     MintQuoteResponse, MintQuoteState, MintResponse, NotificationPayload, Proofs, ProofsMethods,
     PublicKey, QuoteId, SpendingConditionVerification, State, SwapRequest, SwapResponse,
-};
-#[cfg(feature = "federation-bark")]
-use cdk_federation_bark::{
-    FederationBarkCpfpPackageSet, FederationBarkCpfpPublication, FederationBarkOperation,
-    FederationBarkRecoveryState, FederationBarkSemanticPhase,
 };
 use futures::future::BoxFuture;
 
@@ -55,8 +47,6 @@ use super::helpers::{
     mint_quote_state_label, payment_observation_record_from_entry, quote_id_from_federation,
     validate_federation_mint_quote_states_for_signing, validate_federation_onchain_melt_receipt,
 };
-#[cfg(feature = "federation-bark")]
-use super::projection;
 use super::transaction_state::persist_pending_onchain_intent;
 use crate::mint::melt::ensure_melt_quote_matches_request;
 use crate::mint::melt::shared::MeltNotifications;
@@ -98,9 +88,7 @@ fn match_signature_shares_for_outputs(
                     "missing persisted federation signature share for operation {operation_id} output {output_index}"
                 ))
             })?;
-        signatures.push(crate::mint::federation_signature_share_to_blind_signature(
-            share,
-        ));
+        signatures.push(super::federation_signature_share_to_blind_signature(share));
     }
     Ok(signatures)
 }
@@ -162,33 +150,11 @@ impl BatchPostCommitNotification {
     }
 }
 
-enum BatchEntryError {
-    NeedsSingleOpFallback,
-    Apply(Error),
-}
-
-impl From<Error> for BatchEntryError {
-    fn from(error: Error) -> Self {
-        Self::Apply(error)
-    }
-}
-
-impl From<database::Error> for BatchEntryError {
-    fn from(error: database::Error) -> Self {
-        Self::Apply(Error::from(error))
-    }
-}
-
-impl From<FederationError> for BatchEntryError {
-    fn from(error: FederationError) -> Self {
-        Self::Apply(Error::from(error))
-    }
-}
-
 struct PreparedBatchSwap {
     swap_plan: SwapPlan,
     input_ys: Vec<PublicKey>,
     blinded_secrets: Vec<PublicKey>,
+    completed_swap: bool,
     pre_signed_shares: Option<Result<FederationBlindSignatureShareSet, Error>>,
 }
 
@@ -264,47 +230,9 @@ async fn finish_federation_transaction<T>(
 /// A Bolt11 invoice is paid once; an issued Bolt11 quote is final. Bolt12
 /// offers and on-chain addresses can be paid again at any time, so their
 /// quotes never become final.
-fn mint_quote_payments_are_final(quote: &MintQuote) -> bool {
+pub(super) fn mint_quote_payments_are_final(quote: &MintQuote) -> bool {
     quote.payment_method == cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11)
         && quote.state() == MintQuoteState::Issued
-}
-
-/// Whether the quote a payment observation names is final, so the
-/// observation is not recorded: nothing it says can change the quote.
-///
-/// Quote state is consensus state (every member stores it and the
-/// materialized-state digest covers it), so every member decides alike. A
-/// final quote's earlier observations are retired, and a member may already
-/// have deleted them; recording a replay of one would differ between
-/// members that deleted it and members that did not.
-#[cfg(feature = "federation-bark")]
-async fn payment_observation_quote_is_final(
-    tx: &mut database::mint::DynMintTransaction,
-    observation: &FederationPaymentObservation,
-) -> Result<bool, Error> {
-    let quote_id = quote_id_from_federation(observation.quote())?;
-    Ok(match observation.context() {
-        FederationPaymentObservationContext::MintQuote => tx
-            .get_mint_quote(&quote_id)
-            .await?
-            .is_some_and(|quote| mint_quote_payments_are_final(&quote)),
-        FederationPaymentObservationContext::MeltQuote => tx
-            .get_melt_quote(&quote_id)
-            .await?
-            .is_some_and(|quote| quote.state == cdk_common::MeltQuoteState::Paid),
-    })
-}
-
-/// Record a payment observation unless its quote is final.
-#[cfg(feature = "federation-bark")]
-async fn record_live_payment_observation(
-    tx: &mut database::mint::DynMintTransaction,
-    record: &FederationPaymentObservationRecord,
-) -> Result<(), Error> {
-    if !payment_observation_quote_is_final(tx, &record.observation).await? {
-        tx.add_federation_payment_observation(record, None).await?;
-    }
-    Ok(())
 }
 
 /// Retire the payment observations of `quote` if it became final, at the
@@ -455,159 +383,6 @@ pub(super) async fn finish_federation_apply_transaction<T>(
     finish_federation_transaction(transaction, entry, "apply", outcome).await
 }
 
-#[cfg(feature = "federation-bark")]
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FederationBarkResultObservationKey {
-    pub(super) action_id: cdk_federation_bark::FederationBarkActionId,
-    pub(super) status: cdk_federation_bark::FederationBarkObservationStatus,
-    pub(super) payment_hash: cdk_federation_bark::FederationBarkDigest,
-    pub(super) source_scope: cdk_federation_bark::FederationBarkDigest,
-    pub(super) amount: Amount,
-    pub(super) fee: Amount,
-    pub(super) result_hash: cdk_federation_bark::FederationBarkDigest,
-}
-
-#[cfg(feature = "federation-bark")]
-const FEDERATION_BARK_CERTIFICATE_OBSERVATION_ID_DOMAIN: &[u8] =
-    b"cdk/federation/bark-certificate-observation-id/v1";
-
-#[cfg(feature = "federation-bark")]
-enum FederationBarkRecoveryMutation {
-    Reserve {
-        package_set: FederationBarkCpfpPackageSet,
-    },
-    Publish {
-        package_set: FederationBarkCpfpPackageSet,
-        registered_operation_id: FederationOperationId,
-        publication: FederationBarkCpfpPublication,
-    },
-}
-
-#[cfg(feature = "federation-bark")]
-fn federation_bark_certificate_observation_id(
-    operation_id: FederationOperationId,
-    observer: MemberId,
-) -> FederationOperationId {
-    let mut bytes =
-        Vec::with_capacity(FEDERATION_BARK_CERTIFICATE_OBSERVATION_ID_DOMAIN.len() + 32 + 2);
-    bytes.extend_from_slice(FEDERATION_BARK_CERTIFICATE_OBSERVATION_ID_DOMAIN);
-    bytes.extend_from_slice(&operation_id.to_bytes());
-    bytes.extend_from_slice(&observer.get().to_be_bytes());
-    FederationOperationId::from_bytes(sha256::Hash::hash(&bytes).to_byte_array())
-}
-
-#[cfg(all(test, feature = "federation-bark"))]
-pub(super) fn federation_bark_matching_result_observers(
-    projection: &cdk_federation_bark::FederationBarkProjectionSnapshot,
-    key: FederationBarkResultObservationKey,
-) -> std::collections::BTreeSet<MemberId> {
-    projection
-        .observations
-        .iter()
-        .filter_map(|record| match &record.operation {
-            cdk_federation_bark::FederationBarkOperation::MemberObservation(observation)
-                if observation.action_id == key.action_id
-                    && observation.status == key.status
-                    && observation.payment_hash == Some(key.payment_hash)
-                    && observation.source_scope == key.source_scope
-                    && observation.amount == key.amount
-                    && observation.fee == key.fee
-                    && observation.result_hash == key.result_hash =>
-            {
-                Some(observation.observer)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(feature = "federation-bark")]
-#[derive(Debug, Clone)]
-pub(super) enum FederationBarkPaymentObservationTemplate {
-    Mint(FederationMintQuotePaymentObservation),
-    Melt(FederationMeltQuotePaymentObservation),
-}
-
-#[cfg(feature = "federation-bark")]
-impl FederationBarkPaymentObservationTemplate {
-    fn with_observer(&self, observer: MemberId) -> FederationPaymentObservation {
-        match self {
-            Self::Mint(template) => {
-                let mut observation = template.clone();
-                observation.observer = observer;
-                FederationPaymentObservation::MintQuote(observation)
-            }
-            Self::Melt(template) => {
-                let mut observation = template.clone();
-                observation.observer = observer;
-                FederationPaymentObservation::MeltQuote(observation)
-            }
-        }
-    }
-}
-
-#[cfg(feature = "federation-bark")]
-pub(super) fn federation_bark_result_payment_records(
-    action_observations: &[cdk_federation_bark::FederationBarkObservationRecord],
-    expected: &cdk_federation_bark::FederationBarkMemberObservation,
-    required_bark_observers: u16,
-    template: &FederationBarkPaymentObservationTemplate,
-) -> Vec<FederationPaymentObservationRecord> {
-    let Some(payment_hash) = expected.payment_hash else {
-        return Vec::new();
-    };
-    let key = FederationBarkResultObservationKey {
-        action_id: expected.action_id,
-        status: expected.status,
-        payment_hash,
-        source_scope: expected.source_scope,
-        amount: expected.amount,
-        fee: expected.fee,
-        result_hash: expected.result_hash,
-    };
-    let mut matching_by_observer = std::collections::BTreeMap::new();
-    for record in action_observations {
-        let FederationBarkOperation::MemberObservation(candidate) = &record.operation else {
-            continue;
-        };
-        if candidate.quote.as_deref() != expected.quote.as_deref()
-            || candidate.action_id != key.action_id
-            || candidate.status != key.status
-            || candidate.payment_hash != Some(key.payment_hash)
-            || candidate.source_scope != key.source_scope
-            || candidate.amount != key.amount
-            || candidate.fee != key.fee
-            || candidate.result_hash != key.result_hash
-        {
-            continue;
-        }
-        matching_by_observer
-            .entry(candidate.observer)
-            .and_modify(
-                |existing: &mut &cdk_federation_bark::FederationBarkObservationRecord| {
-                    if record.operation_index < existing.operation_index {
-                        *existing = record;
-                    }
-                },
-            )
-            .or_insert(record);
-    }
-    if matching_by_observer.len() < usize::from(required_bark_observers) {
-        return Vec::new();
-    }
-
-    let mut records = matching_by_observer
-        .into_iter()
-        .map(|(observer, record)| FederationPaymentObservationRecord {
-            operation_id: record.operation_id,
-            operation_index: record.operation_index,
-            observation: template.with_observer(observer),
-        })
-        .collect::<Vec<_>>();
-    records.sort_by_key(|record| record.operation_index);
-    records
-}
-
 impl Mint {
     fn claim_active_federation_melt_payment(
         &self,
@@ -704,362 +479,6 @@ impl Mint {
             .verify_authorization(config.public_config())?;
         self.federation_external_action_lease_actor(&config, author, entry.index)
             .await
-    }
-
-    /// Return the replaceable receive-worker actor for one applied Bark receive intent.
-    #[cfg(feature = "federation-bark")]
-    pub async fn federation_bark_receive_actor(
-        &self,
-        operation_id: FederationOperationId,
-    ) -> Result<MemberId, Error> {
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let entry = self
-            .localstore
-            .get_federation_journal_entry(FederationJournalEntryKey::Operation(operation_id), None)
-            .await?
-            .ok_or(Error::Internal)?;
-        if entry.status() != FederationOperationStatus::Applied
-            || !matches!(
-                projection::bark_operation(&entry.envelope.operation),
-                Ok(cdk_federation_bark::FederationBarkOperation::ReceiveIntent(
-                    _
-                ))
-            )
-        {
-            return Err(Error::Internal);
-        }
-        let author = entry
-            .envelope
-            .verify_authorization(config.public_config())?;
-        self.federation_external_action_lease_actor(&config, author, entry.index)
-            .await
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_result_payment_records(
-        &self,
-        entry: &FederationJournalEntry,
-        observation: &cdk_federation_bark::FederationBarkMemberObservation,
-    ) -> Result<Vec<FederationPaymentObservationRecord>, Error> {
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let store = self.federation_bark_store()?;
-        let mut observations = store
-            .bark_action_observations(observation.action_id)
-            .await?;
-        if !observations
-            .iter()
-            .any(|record| record.operation_id == entry.operation_id)
-        {
-            observations.push(cdk_federation_bark::FederationBarkObservationRecord {
-                operation_id: entry.operation_id,
-                operation_index: entry.index,
-                operation: FederationBarkOperation::MemberObservation(observation.clone()),
-            });
-        }
-
-        let Some(action) = store.bark_action(observation.action_id).await? else {
-            return Err(Error::Internal);
-        };
-        let Some(template) = self
-            .federation_bark_payment_observation_template(&action, observation)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        Ok(federation_bark_result_payment_records(
-            &observations,
-            observation,
-            config.public_config().threshold_params.signature_threshold,
-            &template,
-        ))
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_certificate_payment_records(
-        &self,
-        entry: &FederationJournalEntry,
-        certificate: &cdk_federation_bark::FederationBarkEvidenceCertificate,
-    ) -> Result<Vec<FederationPaymentObservationRecord>, Error> {
-        let observer = certificate
-            .attestations
-            .first()
-            .map(|attestation| attestation.signer)
-            .ok_or(Error::Internal)?;
-        let observation = certificate.observation_for(observer);
-        let action = self
-            .federation_bark_action(certificate.binding.action_id)
-            .await?
-            .ok_or(Error::Internal)?;
-        let template = self
-            .federation_bark_payment_observation_template(&action, &observation)
-            .await?
-            .ok_or(Error::Internal)?;
-        Ok(certificate
-            .signers()
-            .map(|observer| FederationPaymentObservationRecord {
-                operation_id: federation_bark_certificate_observation_id(
-                    entry.operation_id,
-                    observer,
-                ),
-                operation_index: entry.index,
-                observation: template.with_observer(observer),
-            })
-            .collect())
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_transition_certificate_payment_records(
-        &self,
-        entry: &FederationJournalEntry,
-        transition: &cdk_federation_bark::FederationBarkActionTransition,
-    ) -> Result<Vec<FederationPaymentObservationRecord>, Error> {
-        let certificate = transition
-            .evidence_certificate
-            .as_deref()
-            .ok_or(Error::Internal)?;
-        let observer = certificate
-            .attestations
-            .first()
-            .map(|attestation| attestation.signer)
-            .ok_or(Error::Internal)?;
-        let observation = certificate.observation_for(observer);
-        let current = self
-            .federation_bark_action(transition.action_id)
-            .await?
-            .ok_or(Error::Internal)?;
-        let operation = FederationBarkOperation::ActionTransition(transition.clone());
-        let action = current.advanced(entry, &operation)?;
-        let template = self
-            .federation_bark_payment_observation_template(&action, &observation)
-            .await?
-            .ok_or(Error::Internal)?;
-        Ok(certificate
-            .signers()
-            .map(|observer| FederationPaymentObservationRecord {
-                operation_id: federation_bark_certificate_observation_id(
-                    entry.operation_id,
-                    observer,
-                ),
-                operation_index: entry.index,
-                observation: template.with_observer(observer),
-            })
-            .collect())
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_payment_observation_template(
-        &self,
-        action: &cdk_federation_bark::FederationBarkActionRecord,
-        observation: &cdk_federation_bark::FederationBarkMemberObservation,
-    ) -> Result<Option<FederationBarkPaymentObservationTemplate>, Error> {
-        match (action.phase, observation.status) {
-            (
-                cdk_federation_bark::FederationBarkSemanticPhase::ReceiveClaimed,
-                cdk_federation_bark::FederationBarkObservationStatus::Succeeded,
-            ) => {
-                let FederationBarkOperation::ActionTransition(transition) = &action.operation
-                else {
-                    return Err(Error::Internal);
-                };
-                let intent = self
-                    .federation_bark_receive_intent(action.origin_operation_id)
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let quote_id =
-                    quote_id_from_federation(observation.quote.as_deref().ok_or(Error::Internal)?)?;
-                let quote = self
-                    .localstore
-                    .get_mint_quote(&quote_id)
-                    .await?
-                    .ok_or(Error::UnknownQuote)?;
-                let spendable = transition
-                    .vtxo_transitions
-                    .iter()
-                    .filter(|mutation| {
-                        mutation.previous_state.is_none()
-                            && mutation.new_state
-                                == cdk_federation_bark::FederationBarkVtxoState::Spendable
-                    })
-                    .try_fold(Amount::ZERO, |sum, mutation| {
-                        sum.checked_add(mutation.amount).ok_or(Error::Internal)
-                    })?;
-                if !quote.payment_method.is_bolt11()
-                    || quote.unit != CurrencyUnit::Sat
-                    || spendable != observation.amount
-                    || spendable < intent.cashu_amount
-                {
-                    return Err(Error::InvalidPaymentRequest);
-                }
-                Ok(Some(FederationBarkPaymentObservationTemplate::Mint(
-                    FederationMintQuotePaymentObservation {
-                        quote: quote.id.to_string(),
-                        observer: observation.observer,
-                        method: quote.payment_method.clone(),
-                        state: MintQuoteState::Paid,
-                        amount_paid: intent.cashu_amount,
-                        amount_issued: Amount::ZERO,
-                        payment_id: Some(PaymentIdentifier::QuoteId(quote.id.clone())),
-                        payment_proof: None,
-                    },
-                )))
-            }
-            (
-                cdk_federation_bark::FederationBarkSemanticPhase::PaymentSucceeded,
-                cdk_federation_bark::FederationBarkObservationStatus::Succeeded,
-            ) => {
-                let FederationBarkOperation::ActionTransition(transition) = &action.operation
-                else {
-                    return Err(Error::Internal);
-                };
-                let plan_entry = self
-                    .localstore
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(transition.plan_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    projection::bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(Error::Internal);
-                };
-                cdk_federation_bark::validate_federation_bark_send_succeeded_result(
-                    &plan, transition,
-                )?;
-                let proof = transition
-                    .artifacts
-                    .iter()
-                    .find(|artifact| {
-                        artifact.kind == cdk_federation_bark::FederationBarkArtifactKind::Proof
-                    })
-                    .ok_or(Error::Internal)?;
-                self.federation_bark_melt_payment_template(
-                    observation,
-                    &plan,
-                    cdk_common::MeltQuoteState::Paid,
-                    Some(crate::util::hex::encode(&proof.bytes)),
-                )
-                .await
-                .map(Some)
-            }
-            (
-                cdk_federation_bark::FederationBarkSemanticPhase::RevocationCompleted,
-                cdk_federation_bark::FederationBarkObservationStatus::Failed,
-            ) => {
-                let FederationBarkOperation::ActionTransition(completed) = &action.operation else {
-                    return Err(Error::Internal);
-                };
-                let revocation_entry = self
-                    .localstore
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(completed.plan_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let FederationBarkOperation::ActionPlan(revocation) =
-                    projection::bark_operation(&revocation_entry.envelope.operation)?
-                else {
-                    return Err(Error::Internal);
-                };
-                if revocation.kind
-                    != cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation
-                {
-                    return Err(Error::Internal);
-                }
-                let failed_entry = self
-                    .localstore
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(revocation.predecessor_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let FederationBarkOperation::ActionTransition(failed) =
-                    projection::bark_operation(&failed_entry.envelope.operation)?
-                else {
-                    return Err(Error::Internal);
-                };
-                let plan_entry = self
-                    .localstore
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(failed.plan_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let FederationBarkOperation::ActionPlan(plan) =
-                    projection::bark_operation(&plan_entry.envelope.operation)?
-                else {
-                    return Err(Error::Internal);
-                };
-                self.federation_bark_melt_payment_template(
-                    observation,
-                    &plan,
-                    cdk_common::MeltQuoteState::Failed,
-                    Some(completed.result_hash.to_hex()),
-                )
-                .await
-                .map(Some)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_melt_payment_template(
-        &self,
-        observation: &cdk_federation_bark::FederationBarkMemberObservation,
-        plan: &cdk_federation_bark::FederationBarkActionPlan,
-        state: cdk_common::MeltQuoteState,
-        payment_proof: Option<String>,
-    ) -> Result<FederationBarkPaymentObservationTemplate, Error> {
-        if plan.kind != cdk_federation_bark::FederationBarkActionKind::LightningSend {
-            return Err(Error::Internal);
-        }
-        let payment_hash = plan.payment_hash.ok_or(Error::Internal)?;
-        let quote_id =
-            quote_id_from_federation(observation.quote.as_deref().ok_or(Error::Internal)?)?;
-        let quote = self
-            .localstore
-            .get_melt_quote(&quote_id)
-            .await?
-            .ok_or(Error::UnknownQuote)?;
-        if !quote.payment_method.is_bolt11()
-            || quote.unit != CurrencyUnit::Sat
-            || observation.payment_hash != Some(payment_hash)
-            || observation.amount != plan.external_amount
-            || observation.fee != plan.fee_amount
-        {
-            return Err(Error::InvalidPaymentRequest);
-        }
-        Ok(FederationBarkPaymentObservationTemplate::Melt(
-            FederationMeltQuotePaymentObservation {
-                quote: quote.id.to_string(),
-                observer: observation.observer,
-                method: quote.payment_method.clone(),
-                state,
-                amount: quote.amount().into(),
-                fee_reserve: quote.fee_reserve().into(),
-                total_spent: match state {
-                    cdk_common::MeltQuoteState::Paid => Some(
-                        plan.external_amount
-                            .checked_add(plan.fee_amount)
-                            .ok_or(Error::AmountOverflow)?,
-                    ),
-                    _ => None,
-                },
-                payment_id: Some(PaymentIdentifier::PaymentHash(payment_hash.to_bytes())),
-                payment_proof,
-            },
-        ))
     }
 
     /// Probe an incoming payment backend without mutating federated quote state.
@@ -1562,16 +981,12 @@ impl Mint {
                     | FederationApplicationState::Rejected { .. }
                     | FederationApplicationState::ConsensusRejected {}),
                 ) => {
-                    if !pending_batch.is_empty() {
-                        let segment = std::mem::take(&mut pending_batch);
-                        outcomes.extend(
-                            self.apply_prepared_batch_segment(
-                                &segment,
-                                record_definitive_rejections,
-                            )
-                            .await?,
-                        );
-                    }
+                    self.flush_pending_batch(
+                        &mut pending_batch,
+                        &mut outcomes,
+                        record_definitive_rejections,
+                    )
+                    .await?;
                     if !record_definitive_rejections
                         && state.status() == FederationOperationStatus::Rejected
                     {
@@ -1585,16 +1000,12 @@ impl Mint {
                     continue;
                 }
                 Some(FederationApplicationState::Failed {}) => {
-                    if !pending_batch.is_empty() {
-                        let segment = std::mem::take(&mut pending_batch);
-                        outcomes.extend(
-                            self.apply_prepared_batch_segment(
-                                &segment,
-                                record_definitive_rejections,
-                            )
-                            .await?,
-                        );
-                    }
+                    self.flush_pending_batch(
+                        &mut pending_batch,
+                        &mut outcomes,
+                        record_definitive_rejections,
+                    )
+                    .await?;
                     outcomes.push(
                         self.apply_single_entry_for_batch(entry, record_definitive_rejections)
                             .await?,
@@ -1606,30 +1017,22 @@ impl Mint {
 
             match entry.status() {
                 FederationOperationStatus::Applied => {
-                    if !pending_batch.is_empty() {
-                        let segment = std::mem::take(&mut pending_batch);
-                        outcomes.extend(
-                            self.apply_prepared_batch_segment(
-                                &segment,
-                                record_definitive_rejections,
-                            )
-                            .await?,
-                        );
-                    }
+                    self.flush_pending_batch(
+                        &mut pending_batch,
+                        &mut outcomes,
+                        record_definitive_rejections,
+                    )
+                    .await?;
                     outcomes.push((entry.operation_id, false, entry.application.clone()));
                     continue;
                 }
                 FederationOperationStatus::Rejected => {
-                    if !pending_batch.is_empty() {
-                        let segment = std::mem::take(&mut pending_batch);
-                        outcomes.extend(
-                            self.apply_prepared_batch_segment(
-                                &segment,
-                                record_definitive_rejections,
-                            )
-                            .await?,
-                        );
-                    }
+                    self.flush_pending_batch(
+                        &mut pending_batch,
+                        &mut outcomes,
+                        record_definitive_rejections,
+                    )
+                    .await?;
                     if !record_definitive_rejections {
                         return Err(Error::Custom(format!(
                             "federation operation {} has local status {} and is not accepted for apply",
@@ -1641,16 +1044,12 @@ impl Mint {
                     continue;
                 }
                 FederationOperationStatus::Failed => {
-                    if !pending_batch.is_empty() {
-                        let segment = std::mem::take(&mut pending_batch);
-                        outcomes.extend(
-                            self.apply_prepared_batch_segment(
-                                &segment,
-                                record_definitive_rejections,
-                            )
-                            .await?,
-                        );
-                    }
+                    self.flush_pending_batch(
+                        &mut pending_batch,
+                        &mut outcomes,
+                        record_definitive_rejections,
+                    )
+                    .await?;
                     if !record_definitive_rejections {
                         return Err(Error::Custom(format!(
                             "federation operation {} has local status {} and is not accepted for apply",
@@ -1670,13 +1069,12 @@ impl Mint {
             if is_batchable_federation_operation(&entry.envelope.operation) {
                 pending_batch.push(entry);
             } else {
-                if !pending_batch.is_empty() {
-                    let segment = std::mem::take(&mut pending_batch);
-                    outcomes.extend(
-                        self.apply_prepared_batch_segment(&segment, record_definitive_rejections)
-                            .await?,
-                    );
-                }
+                self.flush_pending_batch(
+                    &mut pending_batch,
+                    &mut outcomes,
+                    record_definitive_rejections,
+                )
+                .await?;
                 outcomes.push(
                     self.apply_single_entry_for_batch(entry, record_definitive_rejections)
                         .await?,
@@ -1684,14 +1082,54 @@ impl Mint {
             }
         }
 
-        if !pending_batch.is_empty() {
-            outcomes.extend(
-                self.apply_prepared_batch_segment(&pending_batch, record_definitive_rejections)
-                    .await?,
-            );
-        }
+        self.flush_pending_batch(
+            &mut pending_batch,
+            &mut outcomes,
+            record_definitive_rejections,
+        )
+        .await?;
 
         Ok(outcomes)
+    }
+
+    async fn flush_pending_batch(
+        &self,
+        pending_batch: &mut Vec<&FederationJournalEntry>,
+        outcomes: &mut Vec<(FederationOperationId, bool, FederationApplicationState)>,
+        record_definitive_rejections: bool,
+    ) -> Result<(), Error> {
+        if pending_batch.is_empty() {
+            return Ok(());
+        }
+        let segment = std::mem::take(pending_batch);
+        outcomes.extend(
+            self.apply_prepared_batch_segment(&segment, record_definitive_rejections)
+                .await?,
+        );
+        Ok(())
+    }
+
+    async fn commit_batch_tx(
+        &self,
+        mut tx: database::mint::DynMintTransaction,
+        advance_frontier: bool,
+        notifications: Vec<BatchPostCommitNotification>,
+        shares: Vec<(FederationOperationId, Vec<FederationSignatureShareRecord>)>,
+    ) -> Result<(), Error> {
+        if advance_frontier {
+            if let Err(frontier_err) = tx.advance_federation_application_frontier().await {
+                let _ = tx.rollback().await;
+                return Err(frontier_err.into());
+            }
+        }
+        tx.commit().await?;
+        for notification in notifications {
+            notification.publish(self);
+        }
+        for (operation_id, entry_shares) in shares {
+            self.cache_committed_signature_shares(operation_id, entry_shares);
+        }
+        Ok(())
     }
 
     async fn apply_single_entry_for_batch(
@@ -1803,6 +1241,7 @@ impl Mint {
                         swap_plan,
                         input_ys,
                         blinded_secrets,
+                        completed_swap: false,
                         pre_signed_shares: None,
                     })
                 })();
@@ -1860,7 +1299,7 @@ impl Mint {
         }
     }
 
-    async fn federation_history_start(&self) -> Result<Option<u64>, Error> {
+    pub(super) async fn federation_history_start(&self) -> Result<Option<u64>, Error> {
         let transfer_base = self
             .localstore
             .get_federation_checkpoint(FederationCheckpointSelector::StateTransferBase)
@@ -1910,6 +1349,16 @@ impl Mint {
                 .map(|entry| Some(self.prepare_batch_entry(&config, entry)))
                 .collect::<Vec<_>>();
 
+            for prepared in prepared_entries.iter_mut().flatten() {
+                if let PreparedBatchEntry::Swap(Ok(prepared_swap)) = prepared {
+                    prepared_swap.completed_swap = self
+                        .localstore
+                        .get_completed_operation(prepared_swap.swap_plan.operation.id())
+                        .await?
+                        .is_some_and(|op| op.kind() == OperationKind::Swap);
+                }
+            }
+
             // Pre-sign valid Swap and Mint outputs off the async worker threads
             // and outside the DB write transaction. Shares for entries that
             // later fail stateful DB checks are dropped without persistence.
@@ -1957,215 +1406,187 @@ impl Mint {
                 }
             }
 
-            let mut results = Vec::with_capacity(entries.len());
-            let mut offset = 0usize;
-
             const FEDERATION_BATCH_APPLY_SAVEPOINT: &str = "fed_apply_entry";
 
-            while offset < entries.len() {
-                let mut tx = self.localstore.begin_transaction().await?;
-                let mut tx_results = Vec::with_capacity(entries.len() - offset);
-                let mut tx_notifications = Vec::new();
-                let mut tx_shares = Vec::new();
-                let mut fallback_index: Option<usize> = None;
+            let mut tx = self.localstore.begin_transaction().await?;
+            let mut tx_results = Vec::with_capacity(entries.len());
+            let mut tx_notifications = Vec::new();
+            let mut tx_shares = Vec::new();
 
-                for idx in offset..entries.len() {
-                    let entry = entries[idx];
-                    let Some(prepared) = prepared_entries[idx].take() else {
-                        let _ = tx.rollback().await;
-                        return Err(Error::Internal);
-                    };
-                    if let Err(sp_err) = tx
-                        .begin_federation_apply_savepoint(FEDERATION_BATCH_APPLY_SAVEPOINT)
-                        .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(sp_err.into());
-                    }
+            for (idx, entry) in entries.iter().enumerate() {
+                let Some(prepared) = prepared_entries[idx].take() else {
+                    let _ = tx.rollback().await;
+                    return Err(Error::Internal);
+                };
+                if let Err(sp_err) = tx
+                    .begin_federation_apply_savepoint(FEDERATION_BATCH_APPLY_SAVEPOINT)
+                    .await
+                {
+                    let _ = tx.rollback().await;
+                    return Err(sp_err.into());
+                }
 
-                    let outcome = self
-                        .apply_prepared_batch_entry_in_tx(
-                            &mut tx,
-                            &config,
-                            entry,
-                            prepared,
-                            history_start,
-                        )
-                        .await;
+                let outcome = self
+                    .apply_prepared_batch_entry_in_tx(
+                        &mut tx,
+                        &config,
+                        entry,
+                        prepared,
+                        history_start,
+                    )
+                    .await;
 
-                    match outcome {
-                        Ok((entry_notifications, entry_shares)) => {
-                            let mark_result = tx
-                                .record_federation_operation_application_state_deferred(
-                                    entry,
-                                    &FederationApplicationState::Applied {},
-                                )
-                                .await;
-                            match mark_result {
-                                Ok(()) => {
-                                    if let Err(rel_err) = tx
-                                        .release_federation_apply_savepoint(
-                                            FEDERATION_BATCH_APPLY_SAVEPOINT,
-                                        )
-                                        .await
-                                    {
-                                        let _ = tx.rollback().await;
-                                        return Err(rel_err.into());
-                                    }
-                                    tx_results.push((
-                                        entry.operation_id,
-                                        true,
-                                        FederationApplicationState::Applied {},
-                                    ));
-                                    tx_notifications.extend(entry_notifications);
-                                    if !entry_shares.is_empty() {
-                                        tx_shares.push((entry.operation_id, entry_shares));
-                                    }
-                                }
-                                Err(db_err) => {
+                match outcome {
+                    Ok((entry_notifications, entry_shares)) => {
+                        let mark_result = tx
+                            .record_federation_operation_application_state_deferred(
+                                entry,
+                                &FederationApplicationState::Applied {},
+                            )
+                            .await;
+                        match mark_result {
+                            Ok(()) => {
+                                if let Err(rel_err) = tx
+                                    .release_federation_apply_savepoint(
+                                        FEDERATION_BATCH_APPLY_SAVEPOINT,
+                                    )
+                                    .await
+                                {
                                     let _ = tx.rollback().await;
-                                    return Err(db_err.into());
+                                    return Err(rel_err.into());
+                                }
+                                tx_results.push((
+                                    entry.operation_id,
+                                    true,
+                                    FederationApplicationState::Applied {},
+                                ));
+                                tx_notifications.extend(entry_notifications);
+                                if !entry_shares.is_empty() {
+                                    tx_shares.push((entry.operation_id, entry_shares));
                                 }
                             }
-                        }
-                        Err(BatchEntryError::NeedsSingleOpFallback) => {
-                            if let Err(rb_err) = tx
-                                .rollback_federation_apply_savepoint(
-                                    FEDERATION_BATCH_APPLY_SAVEPOINT,
-                                )
-                                .await
-                            {
+                            Err(db_err) => {
                                 let _ = tx.rollback().await;
-                                return Err(rb_err.into());
+                                return Err(db_err.into());
                             }
-                            fallback_index = Some(idx);
-                            break;
                         }
-                        Err(BatchEntryError::Apply(err))
-                            if is_retryable_federation_batch_apply_error(&err) =>
+                    }
+                    Err(err) if is_retryable_federation_batch_apply_error(&err) => {
+                        let _ = tx.rollback().await;
+                        return Err(err);
+                    }
+                    Err(err)
+                        if record_definitive_rejections
+                            && super::is_definitive_federation_apply_rejection(&err) =>
+                    {
+                        if let Err(rb_err) = tx
+                            .rollback_federation_apply_savepoint(FEDERATION_BATCH_APPLY_SAVEPOINT)
+                            .await
                         {
                             let _ = tx.rollback().await;
-                            return Err(err);
+                            return Err(rb_err.into());
                         }
-                        Err(BatchEntryError::Apply(err))
-                            if record_definitive_rejections
-                                && super::is_definitive_federation_apply_rejection(&err) =>
+                        let rejection = FederationApplicationState::Rejected {
+                            response: cdk_common::error::ErrorResponse::from(err),
+                        };
+                        if let Err(mark_err) = tx
+                            .record_federation_operation_application_state_deferred(
+                                entry, &rejection,
+                            )
+                            .await
                         {
-                            if let Err(rb_err) = tx
-                                .rollback_federation_apply_savepoint(
-                                    FEDERATION_BATCH_APPLY_SAVEPOINT,
-                                )
-                                .await
-                            {
-                                let _ = tx.rollback().await;
-                                return Err(rb_err.into());
-                            }
-                            let rejection = FederationApplicationState::Rejected {
-                                response: cdk_common::error::ErrorResponse::from(err),
-                            };
+                            let _ = tx.rollback().await;
+                            return Err(mark_err.into());
+                        }
+                        tx_results.push((entry.operation_id, false, rejection));
+                    }
+                    Err(err) => {
+                        if let Err(rb_err) = tx
+                            .rollback_federation_apply_savepoint(FEDERATION_BATCH_APPLY_SAVEPOINT)
+                            .await
+                        {
+                            let _ = tx.rollback().await;
+                            return Err(rb_err.into());
+                        }
+                        if record_definitive_rejections {
                             if let Err(mark_err) = tx
                                 .record_federation_operation_application_state_deferred(
-                                    entry, &rejection,
+                                    entry,
+                                    &FederationApplicationState::Failed {},
                                 )
                                 .await
                             {
                                 let _ = tx.rollback().await;
                                 return Err(mark_err.into());
                             }
-                            tx_results.push((entry.operation_id, false, rejection));
-                        }
-                        Err(BatchEntryError::Apply(err)) => {
-                            if let Err(rb_err) = tx
-                                .rollback_federation_apply_savepoint(
-                                    FEDERATION_BATCH_APPLY_SAVEPOINT,
-                                )
-                                .await
-                            {
-                                let _ = tx.rollback().await;
-                                return Err(rb_err.into());
-                            }
-                            if record_definitive_rejections {
-                                if let Err(mark_err) = tx
-                                    .record_federation_operation_application_state_deferred(
-                                        entry,
-                                        &FederationApplicationState::Failed {},
-                                    )
-                                    .await
-                                {
-                                    let _ = tx.rollback().await;
-                                    return Err(mark_err.into());
-                                }
-                                if !tx_results.is_empty() {
-                                    if let Err(frontier_err) =
-                                        tx.advance_federation_application_frontier().await
-                                    {
-                                        let _ = tx.rollback().await;
-                                        return Err(frontier_err.into());
-                                    }
-                                }
-                                tx.commit().await?;
-                                for notification in tx_notifications {
-                                    notification.publish(self);
-                                }
-                                for (operation_id, shares) in tx_shares {
-                                    self.cache_committed_signature_shares(operation_id, shares);
-                                }
-                            } else if !tx_results.is_empty() {
-                                if let Err(frontier_err) =
-                                    tx.advance_federation_application_frontier().await
-                                {
-                                    let _ = tx.rollback().await;
-                                    return Err(frontier_err.into());
-                                }
-                                tx.commit().await?;
-                                for notification in tx_notifications {
-                                    notification.publish(self);
-                                }
-                                for (operation_id, shares) in tx_shares {
-                                    self.cache_committed_signature_shares(operation_id, shares);
-                                }
-                            } else {
-                                tx.rollback().await?;
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-
-                if !tx_results.is_empty() {
-                    if let Err(frontier_err) = tx.advance_federation_application_frontier().await {
-                        let _ = tx.rollback().await;
-                        return Err(frontier_err.into());
-                    }
-                    tx.commit().await?;
-                    for notification in tx_notifications {
-                        notification.publish(self);
-                    }
-                    for (operation_id, shares) in tx_shares {
-                        self.cache_committed_signature_shares(operation_id, shares);
-                    }
-                    results.extend(tx_results);
-                } else {
-                    tx.rollback().await?;
-                }
-
-                match fallback_index {
-                    Some(idx) => {
-                        results.push(
-                            self.apply_single_entry_for_batch(
-                                entries[idx],
-                                record_definitive_rejections,
+                            self.commit_batch_tx(
+                                tx,
+                                !tx_results.is_empty(),
+                                tx_notifications,
+                                tx_shares,
                             )
-                            .await?,
-                        );
-                        offset = idx.saturating_add(1);
+                            .await?;
+                        } else if !tx_results.is_empty() {
+                            self.commit_batch_tx(tx, true, tx_notifications, tx_shares)
+                                .await?;
+                        } else {
+                            tx.rollback().await?;
+                        }
+                        return Err(err);
                     }
-                    None => break,
                 }
             }
 
-            Ok(results)
+            if !tx_results.is_empty() {
+                self.commit_batch_tx(tx, true, tx_notifications, tx_shares)
+                    .await?;
+            } else {
+                tx.rollback().await?;
+            }
+
+            Ok(tx_results)
         })
+    }
+
+    async fn apply_prepared_single_entry(
+        &self,
+        entry: &FederationJournalEntry,
+    ) -> Result<(), Error> {
+        let config = self
+            .effective_federation_config()
+            .await?
+            .ok_or(Error::Internal)?;
+        let history_start = if matches!(
+            entry.envelope.operation,
+            FederationOperation::Mint(_)
+                | FederationOperation::MintQuote(_)
+                | FederationOperation::MintQuotePayment(_)
+        ) {
+            self.federation_history_start().await?
+        } else {
+            None
+        };
+        let mut prepared = self.prepare_batch_entry(&config, entry);
+        if let PreparedBatchEntry::Swap(Ok(ref mut prepared_swap)) = prepared {
+            prepared_swap.completed_swap = self
+                .localstore
+                .get_completed_operation(prepared_swap.swap_plan.operation.id())
+                .await?
+                .is_some_and(|op| op.kind() == OperationKind::Swap);
+        }
+        let mut tx = self.localstore.begin_transaction().await?;
+        let outcome = self
+            .apply_prepared_batch_entry_in_tx(&mut tx, &config, entry, prepared, history_start)
+            .await;
+        let (notifications, shares) =
+            finish_federation_apply_transaction(tx, entry, outcome).await?;
+        if !shares.is_empty() {
+            self.cache_committed_signature_shares(entry.operation_id, shares);
+        }
+        for notification in notifications {
+            notification.publish(self);
+        }
+        Ok(())
     }
 
     async fn apply_prepared_batch_entry_in_tx(
@@ -2180,7 +1601,7 @@ impl Mint {
             Vec<BatchPostCommitNotification>,
             Vec<FederationSignatureShareRecord>,
         ),
-        BatchEntryError,
+        Error,
     > {
         match (&entry.envelope.operation, prepared) {
             (FederationOperation::Swap(operation), PreparedBatchEntry::Swap(prepared)) => {
@@ -2206,13 +1627,26 @@ impl Mint {
                                 .count();
                             if signatures_present == existing_signatures.len()
                                 && signatures_present > 0
+                                && prepared.completed_swap
                             {
-                                return Err(BatchEntryError::NeedsSingleOpFallback);
+                                let share_set = match prepared.pre_signed_shares {
+                                    Some(share_set) => share_set?,
+                                    None => {
+                                        config.swap_signature_shares(entry, &operation.request)?
+                                    }
+                                };
+                                let signature_share_records =
+                                    FederationSignatureShareRecord::from_accepted_journal_entry(
+                                        &share_set, entry,
+                                    )?;
+                                tx.add_federation_signature_shares(&signature_share_records)
+                                    .await?;
+                                return Ok((Vec::new(), signature_share_records));
                             }
-                            return Err(Error::TokenAlreadySpent.into());
+                            return Err(Error::TokenAlreadySpent);
                         }
                         if proof_states.contains(&Some(State::Spent)) {
-                            return Err(Error::TokenAlreadySpent.into());
+                            return Err(Error::TokenAlreadySpent);
                         }
                         if proof_states.iter().any(|state| {
                             matches!(
@@ -2220,7 +1654,7 @@ impl Mint {
                                 Some(State::Pending | State::Reserved | State::PendingSpent)
                             )
                         }) {
-                            return Err(Error::TokenPending.into());
+                            return Err(Error::TokenPending);
                         }
                         if !proof_states.is_empty()
                             && proof_states
@@ -2229,7 +1663,7 @@ impl Mint {
                         {
                             tx.get_proofs(&prepared.input_ys).await?
                         } else {
-                            return Err(Error::TokenPending.into());
+                            return Err(Error::TokenPending);
                         }
                     }
                     Err(err) => return Err(err.into()),
@@ -2245,19 +1679,30 @@ impl Mint {
                 match proofs.state {
                     State::Unspent if signatures_present == 0 => {}
                     State::Unspent => {
-                        return Err(Error::BlindedMessageAlreadySigned.into());
+                        return Err(Error::BlindedMessageAlreadySigned);
                     }
                     State::Spent
                         if signatures_present == existing_signatures.len()
-                            && signatures_present > 0 =>
+                            && signatures_present > 0
+                            && prepared.completed_swap =>
                     {
-                        return Err(BatchEntryError::NeedsSingleOpFallback);
+                        let share_set = match prepared.pre_signed_shares {
+                            Some(share_set) => share_set?,
+                            None => config.swap_signature_shares(entry, &operation.request)?,
+                        };
+                        let signature_share_records =
+                            FederationSignatureShareRecord::from_accepted_journal_entry(
+                                &share_set, entry,
+                            )?;
+                        tx.add_federation_signature_shares(&signature_share_records)
+                            .await?;
+                        return Ok((Vec::new(), signature_share_records));
                     }
                     State::Spent => {
-                        return Err(Error::TokenAlreadySpent.into());
+                        return Err(Error::TokenAlreadySpent);
                     }
                     State::Pending | State::Reserved | State::PendingSpent => {
-                        return Err(Error::TokenPending.into());
+                        return Err(Error::TokenPending);
                     }
                 }
 
@@ -2283,10 +1728,8 @@ impl Mint {
                     )
                     .await
                     .map_err(|err| match err {
-                        database::Error::Duplicate => {
-                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
-                        }
-                        other => BatchEntryError::from(other),
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
                     })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, None)
                         .await?;
@@ -2300,7 +1743,7 @@ impl Mint {
                 #[cfg(test)]
                 if crate::test_helpers::mint::should_fail_for("FEDERATION_SWAP_APPLY_BEFORE_STATUS")
                 {
-                    return Err(Error::Internal.into());
+                    return Err(Error::Internal);
                 }
 
                 Ok((
@@ -2335,7 +1778,7 @@ impl Mint {
                     quotes.iter().map(|quote| &**quote),
                 )?;
                 if prepared.outputs_amount.unit() != &unit {
-                    return Err(Error::UnsupportedUnit.into());
+                    return Err(Error::UnsupportedUnit);
                 }
                 let expected_amounts = expected_federation_mint_amounts(
                     &prepared.input,
@@ -2352,8 +1795,7 @@ impl Mint {
                         total_expected,
                         prepared.outputs_amount.value(),
                         0,
-                    )
-                    .into());
+                    ));
                 }
 
                 prepared
@@ -2386,7 +1828,7 @@ impl Mint {
                     operation_owns_existing_signatures,
                 )?;
                 if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                    return Err(Error::BlindedMessageAlreadySigned.into());
+                    return Err(Error::BlindedMessageAlreadySigned);
                 }
 
                 for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
@@ -2416,7 +1858,7 @@ impl Mint {
                         )
                         .await?
                     {
-                        return Err(Error::UnpaidQuote.into());
+                        return Err(Error::UnpaidQuote);
                     }
                 }
 
@@ -2467,10 +1909,8 @@ impl Mint {
                     )
                     .await
                     .map_err(|err| match err {
-                        database::Error::Duplicate => {
-                            BatchEntryError::from(Error::BlindedMessageAlreadySigned)
-                        }
-                        other => BatchEntryError::from(other),
+                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
+                        other => Error::from(other),
                     })?;
                     tx.add_blind_signatures(&prepared.blinded_secrets, &signatures, quote_id)
                         .await?;
@@ -2491,11 +1931,11 @@ impl Mint {
                         }
                         MintQuoteState::Issued => {
                             if quote.amount_issued() < amount_issued {
-                                return Err(Error::IssuedQuote.into());
+                                return Err(Error::IssuedQuote);
                             }
                         }
                         MintQuoteState::Unpaid => {
-                            return Err(Error::UnpaidQuote.into());
+                            return Err(Error::UnpaidQuote);
                         }
                     }
                     retire_final_mint_quote_observations(tx, quote, entry.index).await?;
@@ -2504,7 +1944,7 @@ impl Mint {
                 #[cfg(test)]
                 if crate::test_helpers::mint::should_fail_for("FEDERATION_MINT_APPLY_BEFORE_STATUS")
                 {
-                    return Err(Error::Internal.into());
+                    return Err(Error::Internal);
                 }
 
                 Ok((notifications, signature_share_records))
@@ -2525,12 +1965,12 @@ impl Mint {
                         tx.add_mint_quote(proposed_quote.clone())
                             .await
                             .map_err(|err| match err {
-                                database::Error::Duplicate => BatchEntryError::from(Error::from(
+                                database::Error::Duplicate => Error::from(
                                     FederationError::OperationStateInvalid {
                                         reason: "mint quote conflicts with an existing quote request or lookup id",
                                     },
-                                )),
-                                other => BatchEntryError::from(other),
+                                ),
+                                other => Error::from(other),
                             })?;
                         database::mint::Acquired::from(proposed_quote)
                     }
@@ -2587,7 +2027,7 @@ impl Mint {
                         .federation_config()
                         .is_some_and(|runtime| runtime.public_config().frost_wallet.is_some())
                 {
-                    return Err(Error::UnknownQuote.into());
+                    return Err(Error::UnknownQuote);
                 }
                 if let Some(quote) = quote.as_deref() {
                     self.validate_federation_onchain_payment_observation(
@@ -2642,16 +2082,16 @@ impl Mint {
                 if let Some(existing) = tx.get_melt_quote(&quote.id).await? {
                     ensure_melt_quote_matches_request(&existing, &operation.request)?;
                     if !federation_melt_quote_immutable_terms_match(&existing, &quote) {
-                        return Err(Error::InvalidPaymentRequest.into());
+                        return Err(Error::InvalidPaymentRequest);
                     }
                 } else {
                     tx.add_melt_quote(quote).await.map_err(|err| match err {
-                        database::Error::Duplicate => BatchEntryError::from(Error::from(
+                        database::Error::Duplicate => Error::from(
                             FederationError::OperationStateInvalid {
                                 reason: "melt quote conflicts with an existing quote request or lookup id",
                             },
-                        )),
-                        other => BatchEntryError::from(other),
+                        ),
+                        other => Error::from(other),
                     })?;
                 }
                 Ok((Vec::new(), Vec::new()))
@@ -2762,24 +2202,12 @@ impl Mint {
                     .await
                     .map(drop)
             }),
-            FederationOperation::MintQuote(operation) => {
-                Box::pin(self.apply_federation_mint_quote(entry, operation))
-            }
-            FederationOperation::MintQuotePayment(observation) => {
-                Box::pin(self.apply_federation_mint_quote_payment(entry, observation))
-            }
-            FederationOperation::Mint(operation) => {
-                Box::pin(self.apply_federation_mint(entry, operation))
-            }
-            FederationOperation::MeltQuote(operation) => {
-                Box::pin(self.apply_federation_melt_quote(entry, operation))
-            }
-            FederationOperation::MeltQuotePayment(observation) => {
-                Box::pin(self.apply_federation_melt_quote_payment(entry, observation))
-            }
-            FederationOperation::Swap(operation) => {
-                Box::pin(self.apply_federation_swap(entry, operation))
-            }
+            FederationOperation::MintQuote(_)
+            | FederationOperation::MintQuotePayment(_)
+            | FederationOperation::Mint(_)
+            | FederationOperation::MeltQuote(_)
+            | FederationOperation::MeltQuotePayment(_)
+            | FederationOperation::Swap(_) => Box::pin(self.apply_prepared_single_entry(entry)),
             FederationOperation::Melt(operation) => {
                 Box::pin(self.apply_federation_melt(entry, operation))
             }
@@ -2825,395 +2253,6 @@ impl Mint {
         })
     }
 
-    #[cfg(feature = "federation-bark")]
-    async fn apply_federation_bark(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationBarkOperation,
-    ) -> Result<(), Error> {
-        operation.validate()?;
-        if self
-            .federation_bark_operation_recorded(entry, operation)
-            .await?
-        {
-            // The projection already holds this exact operation, committed
-            // together with its payment and recovery effects. An operation
-            // re-ordered after its validity window is already applied; its
-            // validation against the action's current phase would fail.
-            let transaction = self.localstore.begin_transaction().await?;
-            return finish_federation_apply_transaction(transaction, entry, Ok(())).await;
-        }
-        self.validate_federation_bark_operation_submission(operation, Some(entry.index))
-            .await?;
-        if let FederationBarkOperation::ReceiveIntent(intent) = operation {
-            let runtime_config = self.federation_config().ok_or(Error::Internal)?;
-            intent.validate_secret_acknowledgements(runtime_config.public_config())?;
-        }
-        let application = match &entry.envelope.operation {
-            FederationOperation::Application(application) => application,
-            _ => return Err(Error::Internal),
-        };
-        let payment_records = match operation {
-            FederationBarkOperation::MemberObservation(observation) => {
-                self.federation_bark_result_payment_records(entry, observation)
-                    .await?
-            }
-            FederationBarkOperation::EvidenceCertificate(certificate) => {
-                self.federation_bark_certificate_payment_records(entry, certificate)
-                    .await?
-            }
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.evidence_certificate.is_some() =>
-            {
-                self.federation_bark_transition_certificate_payment_records(entry, transition)
-                    .await?
-            }
-            FederationBarkOperation::ReceiveIntent(_)
-            | FederationBarkOperation::ReceivePrepared(_)
-            | FederationBarkOperation::ActionPlan(_)
-            | FederationBarkOperation::ActionTransition(_) => Vec::new(),
-        };
-        let representative = payment_records
-            .iter()
-            .find(|record| record.operation_id == entry.operation_id)
-            .or_else(|| payment_records.last())
-            .cloned();
-        let recovery_mutation = self.federation_bark_recovery_mutation(operation).await?;
-
-        if let Some((representative, FederationPaymentObservation::MeltQuote(observation))) =
-            representative
-                .as_ref()
-                .map(|record| (record, &record.observation))
-        {
-            // Bark melt payment evidence: the projection rows, every
-            // observation and the melt outcome commit together with the
-            // applied mark, or not at all.
-            let config = self
-                .effective_federation_config()
-                .await?
-                .ok_or(Error::Internal)?;
-            let mut transaction = self.localstore.begin_transaction().await?;
-            let outcome = async {
-                transaction
-                    .apply_federation_application_operation(entry, application)
-                    .await?;
-                for record in &payment_records {
-                    record_live_payment_observation(&mut transaction, record).await?;
-                }
-
-                self.apply_federation_melt_quote_payment_record_in_transaction(
-                    &mut transaction,
-                    &config,
-                    entry,
-                    observation,
-                    representative,
-                )
-                .await
-            }
-            .await;
-            let notifications =
-                finish_federation_apply_transaction(transaction, entry, outcome).await?;
-            notifications.publish(&self.pubsub_manager);
-            return Ok(());
-        }
-
-        let history_start = if matches!(
-            representative.as_ref().map(|record| &record.observation),
-            Some(FederationPaymentObservation::MintQuote(_))
-        ) {
-            self.federation_history_start().await?
-        } else {
-            None
-        };
-        let mut transaction = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            transaction
-                .apply_federation_application_operation(entry, application)
-                .await?;
-            if let Some(mutation) = recovery_mutation {
-                Self::apply_federation_bark_recovery_mutation(&mut transaction, entry, mutation)
-                    .await?;
-            }
-            for record in &payment_records {
-                record_live_payment_observation(&mut transaction, record).await?;
-            }
-            let mut paid_notification = None;
-            if let Some(FederationPaymentObservation::MintQuote(observation)) =
-                representative.as_ref().map(|record| &record.observation)
-            {
-                let quote_id = quote_id_from_federation(&observation.quote)?;
-                let mut quote = transaction
-                    .get_mint_quote(&quote_id)
-                    .await?
-                    .ok_or(Error::UnknownQuote)?;
-                let observations = transaction
-                    .get_federation_payment_observations(
-                        FederationPaymentObservationSelection::Live {
-                            context: FederationPaymentObservationContext::MintQuote,
-                            quote: &observation.quote,
-                        },
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|observation| observation.record)
-                    .collect::<Vec<_>>();
-                if let Some(amount_paid) = self
-                    .apply_mint_payment_observations_to_quote(
-                        &mut transaction,
-                        &mut quote,
-                        &observations,
-                        history_start,
-                    )
-                    .await?
-                {
-                    paid_notification = Some(((*quote).clone(), amount_paid));
-                }
-                settle_paid_mint_quote_application(&mut transaction, &quote, entry.index).await?;
-            }
-            Ok(paid_notification)
-        }
-        .await;
-        let paid_notification =
-            finish_federation_apply_transaction(transaction, entry, outcome).await?;
-        if let Some((quote, amount_paid)) = paid_notification {
-            self.pubsub_manager.mint_quote_payment(&quote, amount_paid);
-        }
-        Ok(())
-    }
-
-    /// Whether the Bark projection recorded `entry`'s operation id for its
-    /// action (as the action origin, a transition or an observation), or the
-    /// action is retired.
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_operation_recorded(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationBarkOperation,
-    ) -> Result<bool, Error> {
-        let store = self.federation_bark_store()?;
-        let action_id = operation.action_id();
-        let Some(action) = store.bark_action(action_id).await? else {
-            return Ok(false);
-        };
-        // A retired action changes no more. Its transitions and observations
-        // may already be deleted, so this is decided from the action alone.
-        if action.retired_operation_index().is_some()
-            || action.origin_operation_id == entry.operation_id
-            || store
-                .bark_action_transitions(action_id)
-                .await?
-                .iter()
-                .any(|transition| transition.operation_id == entry.operation_id)
-        {
-            return Ok(true);
-        }
-        Ok(store
-            .bark_action_observations(action_id)
-            .await?
-            .iter()
-            .any(|observation| observation.operation_id == entry.operation_id))
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn federation_bark_recovery_mutation(
-        &self,
-        operation: &FederationBarkOperation,
-    ) -> Result<Option<FederationBarkRecoveryMutation>, Error> {
-        let FederationBarkOperation::ActionTransition(transition) = operation else {
-            return Ok(None);
-        };
-        match transition.phase {
-            FederationBarkSemanticPhase::ExitRegistered => {
-                let package_sets = transition
-                    .artifacts
-                    .iter()
-                    .filter_map(|artifact| {
-                        FederationBarkCpfpPackageSet::from_artifact(artifact).ok()
-                    })
-                    .collect::<Vec<_>>();
-                let [package_set] = package_sets.as_slice() else {
-                    return Err(Error::Internal);
-                };
-                Ok(Some(FederationBarkRecoveryMutation::Reserve {
-                    package_set: package_set.clone(),
-                }))
-            }
-            FederationBarkSemanticPhase::ExitPublished => {
-                let publications = transition
-                    .artifacts
-                    .iter()
-                    .filter_map(|artifact| {
-                        FederationBarkCpfpPublication::from_artifact(artifact).ok()
-                    })
-                    .collect::<Vec<_>>();
-                let [publication] = publications.as_slice() else {
-                    return Err(Error::Internal);
-                };
-                let registered_operation_id = self
-                    .federation_bark_store()?
-                    .bark_action_transitions(transition.action_id)
-                    .await?
-                    .iter()
-                    .find(|record| {
-                        record.action_id == transition.action_id
-                            && record.phase == FederationBarkSemanticPhase::ExitRegistered
-                    })
-                    .map(|record| record.operation_id)
-                    .ok_or(Error::Internal)?;
-                let registered_entry = self
-                    .localstore()
-                    .get_federation_journal_entry(
-                        FederationJournalEntryKey::Operation(registered_operation_id),
-                        None,
-                    )
-                    .await?
-                    .ok_or(Error::Internal)?;
-                let FederationBarkOperation::ActionTransition(registered) =
-                    projection::bark_operation(&registered_entry.envelope.operation)?
-                else {
-                    return Err(Error::Internal);
-                };
-                let package_sets = registered
-                    .artifacts
-                    .iter()
-                    .filter_map(|artifact| {
-                        FederationBarkCpfpPackageSet::from_artifact(artifact).ok()
-                    })
-                    .collect::<Vec<_>>();
-                let [package_set] = package_sets.as_slice() else {
-                    return Err(Error::Internal);
-                };
-                let expected = FederationBarkCpfpPublication::new(
-                    package_set,
-                    publication.signed_children.clone(),
-                )?;
-                if publication != &expected {
-                    return Err(Error::Internal);
-                }
-                Ok(Some(FederationBarkRecoveryMutation::Publish {
-                    package_set: package_set.clone(),
-                    registered_operation_id,
-                    publication: publication.clone(),
-                }))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    #[cfg(feature = "federation-bark")]
-    async fn apply_federation_bark_recovery_mutation(
-        transaction: &mut database::mint::DynMintTransaction,
-        entry: &FederationJournalEntry,
-        mutation: FederationBarkRecoveryMutation,
-    ) -> Result<(), Error> {
-        let mut recovery_state = cdk_common::federation::FederationStoredState::<
-            FederationBarkRecoveryState,
-        >::load(transaction)
-        .await?;
-        match mutation {
-            FederationBarkRecoveryMutation::Reserve { package_set } => {
-                let outpoints = package_set
-                    .packages
-                    .iter()
-                    .flat_map(|package| &package.recovery_inputs)
-                    .map(|input| input.outpoint)
-                    .collect::<Vec<_>>();
-                if recovery_state.reserve(&package_set, entry.operation_id)? {
-                    cdk_common::federation::reserve_federation_chain_utxos_in_tx(
-                        transaction,
-                        &outpoints,
-                    )
-                    .await?;
-                } else {
-                    let chain_state = cdk_common::federation::load_federation_chain_utxos_in_tx(
-                        transaction,
-                        &outpoints,
-                    )
-                    .await?;
-                    if outpoints.iter().any(|outpoint| {
-                        chain_state.utxo(*outpoint).is_none_or(|utxo| {
-                            utxo.state
-                                != cdk_common::federation::FederationWalletUtxoState::Reserved
-                        })
-                    }) {
-                        return Err(Error::Internal);
-                    }
-                }
-            }
-            FederationBarkRecoveryMutation::Publish {
-                package_set,
-                registered_operation_id,
-                publication,
-            } => {
-                let expected = FederationBarkCpfpPublication::new(
-                    &package_set,
-                    publication.signed_children.clone(),
-                )?;
-                if publication != expected {
-                    return Err(Error::Internal);
-                }
-                let outpoints = package_set
-                    .packages
-                    .iter()
-                    .flat_map(|package| &package.recovery_inputs)
-                    .map(|input| input.outpoint)
-                    .collect::<Vec<_>>();
-                if recovery_state.publish(
-                    &package_set,
-                    registered_operation_id,
-                    entry.operation_id,
-                    entry.index,
-                )? {
-                    cdk_common::federation::spend_reserved_federation_chain_utxos_in_tx(
-                        transaction,
-                        &outpoints,
-                        entry.index,
-                    )
-                    .await?;
-                } else {
-                    let chain_state = cdk_common::federation::load_federation_chain_utxos_in_tx(
-                        transaction,
-                        &outpoints,
-                    )
-                    .await?;
-                    if outpoints
-                        .iter()
-                        .any(|outpoint| !chain_state.is_spent(*outpoint))
-                    {
-                        return Err(Error::Internal);
-                    }
-                }
-            }
-        }
-        recovery_state.save(transaction).await
-    }
-
-    async fn require_prior_applied_mint_quote(
-        &self,
-        quote: &QuoteId,
-        max_operation_index: u64,
-    ) -> Result<(), Error> {
-        self.require_prior_applied_quote_operation(
-            FederationOperationConflictKey::MintQuote {
-                quote: quote.to_string(),
-            },
-            max_operation_index,
-        )
-        .await
-    }
-
-    async fn require_prior_applied_mint_quotes(
-        &self,
-        quotes: &[QuoteId],
-        max_operation_index: u64,
-    ) -> Result<(), Error> {
-        for quote in quotes {
-            self.require_prior_applied_mint_quote(quote, max_operation_index)
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn require_prior_applied_quote_operation_in_tx(
         tx: &mut database::mint::DynMintTransaction,
         quote_key: FederationOperationConflictKey,
@@ -3240,68 +2279,6 @@ impl Mint {
                 .await?
                 .is_some(),
             FederationOperationConflictKey::MeltQuote { quote } => tx
-                .get_melt_quote(&quote_id_from_federation(quote)?)
-                .await?
-                .is_some(),
-            _ => false,
-        };
-        if installed {
-            Ok(())
-        } else {
-            Err(Error::UnknownQuote)
-        }
-    }
-
-    /// Requires that the operation creating a quote was applied before
-    /// `max_operation_index`.
-    ///
-    /// A quote's conflict key is reserved by exactly one journal entry: the
-    /// quote operation itself. Any later operation with the same key is
-    /// rejected by consensus and never applied. Reading that one entry
-    /// therefore answers the question without scanning the journal.
-    async fn require_prior_applied_quote_operation(
-        &self,
-        quote_key: FederationOperationConflictKey,
-        max_operation_index: u64,
-    ) -> Result<(), Error> {
-        let applied_before = self
-            .localstore
-            .get_federation_applied_conflict_key_index(&quote_key, Some(max_operation_index))
-            .await?
-            .is_some();
-
-        if applied_before {
-            return Ok(());
-        }
-        // A quote created below the first journal entry this member holds
-        // (a state transfer base, or the retention floor once older entries
-        // are deleted) has no journal row here. Operations apply in order, so
-        // its stored row is the proof that the creating operation was
-        // applied before `max_operation_index`.
-        let transfer_base = self
-            .localstore
-            .get_federation_checkpoint(FederationCheckpointSelector::StateTransferBase)
-            .await?
-            .map(|base| base.journal_next_index);
-        let retention_floor = self
-            .localstore
-            .get_federation_retention_floor()
-            .await?
-            .map(|floor| floor.journal_start);
-        let Some(history_start) = transfer_base.max(retention_floor) else {
-            return Err(Error::UnknownQuote);
-        };
-        if history_start > max_operation_index {
-            return Err(Error::UnknownQuote);
-        }
-        let installed = match &quote_key {
-            FederationOperationConflictKey::MintQuote { quote } => self
-                .localstore
-                .get_mint_quote(&quote_id_from_federation(quote)?)
-                .await?
-                .is_some(),
-            FederationOperationConflictKey::MeltQuote { quote } => self
-                .localstore
                 .get_melt_quote(&quote_id_from_federation(quote)?)
                 .await?
                 .is_some(),
@@ -3517,70 +2494,6 @@ impl Mint {
         Ok(false)
     }
 
-    async fn apply_federation_mint_quote(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationMintQuoteOperation,
-    ) -> Result<(), Error> {
-        self.validate_federation_onchain_mint_quote_allocation(operation)
-            .await?;
-        let proposed_quote = mint_quote_from_federation_operation(operation)?;
-        let history_start = self.federation_history_start().await?;
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            let mut quote = match tx.get_mint_quote(&proposed_quote.id).await? {
-                Some(existing) => {
-                    ensure_mint_quote_matches(&existing, &proposed_quote)?;
-                    existing
-                }
-                None => {
-                    tx.add_mint_quote(proposed_quote.clone())
-                        .await
-                        .map_err(|err| match err {
-                            database::Error::Duplicate => {
-                                Error::from(FederationError::OperationStateInvalid {
-                                    reason: "mint quote conflicts with an existing quote request or lookup id",
-                                })
-                            }
-                            other => Error::from(other),
-                        })?;
-                    database::mint::Acquired::from(proposed_quote)
-                }
-            };
-
-            let observations = tx
-                .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
-                    context: FederationPaymentObservationContext::MintQuote,
-                    quote: &operation.quote,
-                })
-                .await?
-                .into_iter()
-                .map(|observation| observation.record)
-                .collect::<Vec<_>>();
-            let paid_notification = self
-                .apply_mint_payment_observations_to_quote(
-                    &mut tx,
-                    &mut quote,
-                    &observations,
-                    history_start,
-                )
-                .await?
-                .map(|amount_paid| ((*quote).clone(), amount_paid));
-
-            Ok(((*quote).clone(), paid_notification))
-        }
-        .await;
-        let (published_quote, paid_notification) =
-            finish_federation_apply_transaction(tx, entry, outcome).await?;
-
-        self.publish_federation_mint_quote_created(&published_quote)?;
-        if let Some((quote, amount_paid)) = paid_notification {
-            self.pubsub_manager.mint_quote_payment(&quote, amount_paid);
-        }
-
-        Ok(())
-    }
-
     async fn validate_federation_onchain_mint_quote_allocation_in_tx(
         &self,
         tx: &mut database::mint::DynMintTransaction,
@@ -3626,82 +2539,6 @@ impl Mint {
         .ok_or(FederationError::AddressAllocationInvalid {
             reason: "federated on-chain mint quote has no accepted address allocation",
         })?;
-        if allocation.keychain != FederationAddressKeychain::External {
-            return Err(FederationError::AddressAllocationInvalid {
-                reason: "federated on-chain mint quote requires an external address allocation",
-            }
-            .into());
-        }
-        let wallet = runtime
-            .public_config()
-            .frost_wallet
-            .as_ref()
-            .ok_or(Error::Internal)?;
-        let script = wallet.derive_cdk_onchain_script(
-            runtime.public_config(),
-            application.application_id,
-            application.application_key_epoch,
-            allocation.keychain,
-            allocation.derivation_index,
-        )?;
-        let expected_address =
-            cdk_common::bitcoin::Address::from_script(script.as_script(), application.network)
-                .map_err(|_| FederationError::OperationStateInvalid {
-                    reason: "federated on-chain mint quote address is not representable",
-                })?;
-        if response.request != expected_address.to_string() {
-            return Err(FederationError::OperationStateInvalid {
-                reason: "federated on-chain mint quote address does not match the derived address",
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    async fn validate_federation_onchain_mint_quote_allocation(
-        &self,
-        operation: &FederationMintQuoteOperation,
-    ) -> Result<(), Error> {
-        let Some(runtime) = self.federation_config() else {
-            return Ok(());
-        };
-        if runtime.public_config().frost_wallet.is_none()
-            || !matches!(operation.request, MintQuoteRequest::Onchain(_))
-        {
-            return Ok(());
-        }
-        let (MintQuoteRequest::Onchain(request), MintQuoteResponse::Onchain(response)) =
-            (&operation.request, &operation.response)
-        else {
-            return Err(Error::InvalidPaymentMethod);
-        };
-        let quote_id = quote_id_from_federation(&operation.quote)?;
-        if operation.request_lookup_id != PaymentIdentifier::QuoteId(quote_id)
-            || response.unit != request.unit
-            || response.pubkey != request.pubkey
-            || response.expiry.is_some()
-            || response.amount_paid != Amount::ZERO
-            || response.amount_issued != Amount::ZERO
-        {
-            return Err(FederationError::OperationStateInvalid {
-                reason: "federated on-chain mint quote response does not match its request",
-            }
-            .into());
-        }
-
-        let application = runtime.cdk_onchain_application()?;
-        let allocation = self
-            .federation_address_allocation(
-                FederationAddressAllocationScope {
-                    application_id: application.application_id,
-                    application_key_epoch: application.application_key_epoch,
-                },
-                &operation.quote,
-            )
-            .await?
-            .ok_or(FederationError::AddressAllocationInvalid {
-                reason: "federated on-chain mint quote has no accepted address allocation",
-            })?;
         if allocation.keychain != FederationAddressKeychain::External {
             return Err(FederationError::AddressAllocationInvalid {
                 reason: "federated on-chain mint quote requires an external address allocation",
@@ -3805,77 +2642,6 @@ impl Mint {
         let transaction = self.localstore.begin_transaction().await?;
         finish_federation_apply_transaction(transaction, entry, Ok(())).await?;
         self.rebuild_effective_federation_config(true).await?;
-        Ok(())
-    }
-
-    async fn apply_federation_mint_quote_payment(
-        &self,
-        entry: &FederationJournalEntry,
-        observation: &FederationMintQuotePaymentObservation,
-    ) -> Result<(), Error> {
-        let quote_id = quote_id_from_federation(&observation.quote)?;
-        self.require_prior_applied_mint_quote(&quote_id, entry.index)
-            .await?;
-        let record = payment_observation_record_from_entry(entry)?;
-        let history_start = self.federation_history_start().await?;
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            let mut quote = tx.get_mint_quote(&quote_id).await?;
-            if quote.is_none()
-                && observation.method.is_onchain()
-                && self
-                    .federation_config()
-                    .is_some_and(|runtime| runtime.public_config().frost_wallet.is_some())
-            {
-                return Err(Error::UnknownQuote);
-            }
-            if let Some(quote) = quote.as_deref() {
-                self.validate_federation_onchain_payment_observation(
-                    &mut tx,
-                    quote,
-                    observation,
-                    record.operation_index,
-                    false,
-                )
-                .await?;
-            }
-            if quote.as_deref().is_some_and(mint_quote_payments_are_final) {
-                return Ok(None);
-            }
-            tx.add_federation_payment_observation(&record, None).await?;
-            let observations = tx
-                .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
-                    context: FederationPaymentObservationContext::MintQuote,
-                    quote: &observation.quote,
-                })
-                .await?
-                .into_iter()
-                .map(|observation| observation.record)
-                .collect::<Vec<_>>();
-            let mut paid_notification = None;
-            if let Some(mut quote) = quote.take() {
-                if let Some(amount_paid) = self
-                    .apply_mint_payment_observations_to_quote(
-                        &mut tx,
-                        &mut quote,
-                        &observations,
-                        history_start,
-                    )
-                    .await?
-                {
-                    paid_notification = Some(((*quote).clone(), amount_paid));
-                }
-                settle_paid_mint_quote_application(&mut tx, &quote, entry.index).await?;
-            }
-            Ok(paid_notification)
-        }
-        .await;
-        let paid_notification = finish_federation_apply_transaction(tx, entry, outcome).await?;
-
-        if let Some((quote, amount_paid)) = paid_notification {
-            self.pubsub_manager.mint_quote_payment(&quote, amount_paid);
-        }
-
         Ok(())
     }
 
@@ -4000,483 +2766,12 @@ impl Mint {
         Ok(())
     }
 
-    async fn apply_federation_mint(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationMintOperation,
-    ) -> Result<(), Error> {
-        let operation_id = entry.operation_id;
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let input = mint_input_from_federation_request(&operation.request)?;
-        input.validate()?;
-        let output_verification = verification::verify_outputs(
-            &config.keysets(),
-            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
-            input.outputs(),
-        )?;
-        let outputs_amount = output_verification.amount;
-        let blinded_secrets = input
-            .outputs()
-            .iter()
-            .map(|output| output.blinded_secret)
-            .collect::<Vec<PublicKey>>();
-        let quote_ids = input.quote_ids();
-        self.require_prior_applied_mint_quotes(&quote_ids, entry.index)
-            .await?;
-        let history_start = self.federation_history_start().await?;
-
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            let mut quotes = Vec::with_capacity(quote_ids.len());
-            for quote_id in &quote_ids {
-                quotes.push(
-                    tx.get_mint_quote(quote_id)
-                        .await?
-                        .ok_or(Error::UnknownQuote)?,
-                );
-            }
-
-            let (payment_method, unit) =
-                crate::mint::issue::uniform_method_and_unit(quotes.iter().map(|quote| &**quote))?;
-            if outputs_amount.unit() != &unit {
-                return Err(Error::UnsupportedUnit);
-            }
-            let expected_amounts =
-                expected_federation_mint_amounts(&input, &quotes, outputs_amount.clone())?;
-            let total_expected = expected_amounts.iter().try_fold(0_u64, |total, amount| {
-                total
-                    .checked_add(amount.value())
-                    .ok_or(Error::AmountOverflow)
-            })?;
-            if outputs_amount.value() != total_expected {
-                return Err(Error::TransactionUnbalanced(
-                    total_expected,
-                    outputs_amount.value(),
-                    0,
-                ));
-            }
-
-            input.verify_quote_signatures(quotes.iter().map(|quote| &**quote))?;
-
-            let existing_signatures = tx.get_blind_signatures(&blinded_secrets).await?;
-            let signatures_present = existing_signatures
-                .iter()
-                .filter(|sig| sig.is_some())
-                .count();
-            let operation_owns_existing_signatures = if signatures_present == 0 {
-                false
-            } else {
-                let op_uuid = federation_operation_uuid(operation_id);
-                let existing_op_secrets = tx.get_blinded_secrets_by_operation_id(&op_uuid).await?;
-                existing_op_secrets.len() == blinded_secrets.len()
-                    && blinded_secrets
-                        .iter()
-                        .all(|secret| existing_op_secrets.contains(secret))
-            };
-            validate_federation_mint_quote_states_for_signing(
-                &quotes,
-                &expected_amounts,
-                signatures_present,
-                existing_signatures.len(),
-                operation_owns_existing_signatures,
-            )?;
-            if signatures_present != 0 && signatures_present != existing_signatures.len() {
-                return Err(Error::BlindedMessageAlreadySigned);
-            }
-
-            for (quote, amount_issued) in quotes.iter().zip(&expected_amounts) {
-                let required_amount = quote
-                    .amount_issued()
-                    .checked_add(amount_issued)
-                    .map_err(|_| Error::AmountOverflow)?;
-                let observations = tx
-                    .get_federation_payment_observations(
-                        FederationPaymentObservationSelection::Live {
-                            context: FederationPaymentObservationContext::MintQuote,
-                            quote: &quote.id.to_string(),
-                        },
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|observation| observation.record)
-                    .collect::<Vec<_>>();
-                if !self
-                    .federation_mint_payment_evidence_covers_amount(
-                        &mut tx,
-                        quote,
-                        &required_amount,
-                        &observations,
-                        entry.index,
-                        history_start,
-                    )
-                    .await?
-                {
-                    return Err(Error::UnpaidQuote);
-                }
-            }
-
-            // Consensus orders completion but does not attest its wall-clock time.
-            let completed_at = Some(0);
-            let operation_record = if input.is_batch() {
-                Operation::new(
-                    federation_operation_uuid(operation_id),
-                    OperationKind::BatchMint,
-                    outputs_amount.clone().into(),
-                    Amount::ZERO,
-                    Amount::ZERO,
-                    completed_at,
-                    Some(payment_method.clone()),
-                )
-            } else {
-                Operation::new(
-                    federation_operation_uuid(operation_id),
-                    OperationKind::Mint,
-                    outputs_amount.clone().into(),
-                    Amount::ZERO,
-                    Amount::ZERO,
-                    completed_at,
-                    Some(payment_method.clone()),
-                )
-            };
-
-            let share_set = config.mint_signature_shares(entry, &input)?;
-            let signature_share_records =
-                FederationSignatureShareRecord::from_accepted_journal_entry(&share_set, entry)?;
-            tx.add_federation_signature_shares(&signature_share_records)
-                .await?;
-            let mut issued_notifications = Vec::new();
-
-            if signatures_present == 0 {
-                let signatures = federation_share_signatures(share_set);
-                let quote_id = match input.is_batch() {
-                    true => None,
-                    false => quote_ids.first().cloned(),
-                };
-                tx.add_blinded_messages(quote_id.as_ref(), input.outputs(), &operation_record)
-                    .await
-                    .map_err(|err| match err {
-                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
-                        other => Error::from(other),
-                    })?;
-                tx.add_blind_signatures(&blinded_secrets, &signatures, quote_id)
-                    .await?;
-                let fee_by_keyset = HashMap::new();
-                tx.add_completed_operation(&operation_record, &fee_by_keyset)
-                    .await?;
-            }
-
-            for (quote, amount_issued) in quotes.iter_mut().zip(expected_amounts) {
-                match quote.state() {
-                    MintQuoteState::Paid => {
-                        quote.add_issuance(amount_issued)?;
-                        tx.update_mint_quote(quote).await?;
-                        issued_notifications.push((quote.clone(), quote.amount_issued()));
-                    }
-                    MintQuoteState::Issued => {
-                        if quote.amount_issued() < amount_issued {
-                            return Err(Error::IssuedQuote);
-                        }
-                    }
-                    MintQuoteState::Unpaid => {
-                        return Err(Error::UnpaidQuote);
-                    }
-                }
-                retire_final_mint_quote_observations(&mut tx, quote, entry.index).await?;
-            }
-
-            #[cfg(test)]
-            if crate::test_helpers::mint::should_fail_for("FEDERATION_MINT_APPLY_BEFORE_STATUS") {
-                return Err(Error::Internal);
-            }
-
-            Ok((issued_notifications, signature_share_records))
-        }
-        .await;
-        let (issued_notifications, signature_share_records) =
-            finish_federation_apply_transaction(tx, entry, outcome).await?;
-
-        self.cache_committed_signature_shares(operation_id, signature_share_records);
-        for (quote, amount_issued) in issued_notifications {
-            self.pubsub_manager.mint_quote_issue(&quote, amount_issued);
-        }
-
-        Ok(())
-    }
-
-    async fn apply_federation_swap(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationSwapOperation,
-    ) -> Result<(), Error> {
-        let operation_id = entry.operation_id;
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let input_proofs = operation.request.inputs();
-        if input_proofs.is_empty() {
-            return Err(Error::TransactionUnbalanced(
-                0,
-                operation.request.output_amount()?.to_u64(),
-                0,
-            ));
-        }
-
-        let input_verification = self.verify_federation_inputs_with_config_and_context(
-            &config,
-            operation_id,
-            input_proofs,
-            FederationProofVerificationContext::SwapApply,
-        )?;
-        operation
-            .request
-            .verify_spending_conditions_at(operation.evaluation_time())?;
-        // Consensus orders completion but does not attest its wall-clock time.
-        let SwapPlan {
-            fee_breakdown,
-            operation: operation_record,
-        } = plan_swap(
-            &config.keysets(),
-            cdk_common::federation::FEDERATION_MAX_OUTPUTS,
-            input_verification,
-            input_proofs,
-            operation.request.outputs(),
-            federation_operation_uuid(operation_id),
-            Some(0),
-        )?;
-        let input_ys = input_proofs.ys()?;
-        let blinded_secrets = operation
-            .request
-            .outputs()
-            .iter()
-            .map(|output| output.blinded_secret)
-            .collect::<Vec<PublicKey>>();
-        let completed_swap = self
-            .localstore
-            .get_completed_operation(operation_record.id())
-            .await?
-            .is_some_and(|operation| operation.kind() == OperationKind::Swap);
-
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            let mut proofs = match tx
-                .add_proofs(input_proofs.clone(), None, &operation_record)
-                .await
-            {
-                Ok(proofs) => proofs,
-                Err(database::Error::Duplicate | database::Error::AttemptUpdateSpentProof) => {
-                    let proof_states = tx.get_proofs_states(&input_ys).await?;
-                    if !proof_states.is_empty()
-                        && proof_states
-                            .iter()
-                            .all(|state| *state == Some(State::Spent))
-                    {
-                        let existing_signatures = tx.get_blind_signatures(&blinded_secrets).await?;
-                        let signatures_present = existing_signatures
-                            .iter()
-                            .filter(|sig| sig.is_some())
-                            .count();
-                        if signatures_present == existing_signatures.len()
-                            && signatures_present > 0
-                            && completed_swap
-                        {
-                            let share_set =
-                                config.swap_signature_shares(entry, &operation.request)?;
-                            let signature_share_records =
-                                FederationSignatureShareRecord::from_accepted_journal_entry(
-                                    &share_set, entry,
-                                )?;
-                            tx.add_federation_signature_shares(&signature_share_records)
-                                .await?;
-                            return Ok((false, signature_share_records));
-                        }
-                        return Err(Error::TokenAlreadySpent);
-                    }
-                    if proof_states.contains(&Some(State::Spent)) {
-                        return Err(Error::TokenAlreadySpent);
-                    }
-                    if proof_states.iter().any(|state| {
-                        matches!(
-                            state,
-                            Some(State::Pending | State::Reserved | State::PendingSpent)
-                        )
-                    }) {
-                        return Err(Error::TokenPending);
-                    }
-                    if !proof_states.is_empty()
-                        && proof_states
-                            .iter()
-                            .all(|state| *state == Some(State::Unspent))
-                    {
-                        tx.get_proofs(&input_ys).await?
-                    } else {
-                        return Err(Error::TokenPending);
-                    }
-                }
-                Err(err) => return Err(err.into()),
-            };
-
-            let existing_signatures = tx.get_blind_signatures(&blinded_secrets).await?;
-            let signatures_present = existing_signatures
-                .iter()
-                .filter(|sig| sig.is_some())
-                .count();
-
-            match proofs.state {
-                State::Unspent if signatures_present == 0 => {}
-                State::Unspent => return Err(Error::BlindedMessageAlreadySigned),
-                State::Spent
-                    if signatures_present == existing_signatures.len()
-                        && signatures_present > 0
-                        && completed_swap =>
-                {
-                    let share_set = config.swap_signature_shares(entry, &operation.request)?;
-                    let signature_share_records =
-                        FederationSignatureShareRecord::from_accepted_journal_entry(
-                            &share_set, entry,
-                        )?;
-                    tx.add_federation_signature_shares(&signature_share_records)
-                        .await?;
-                    return Ok((false, signature_share_records));
-                }
-                State::Spent => {
-                    return Err(Error::TokenAlreadySpent);
-                }
-                State::Pending | State::Reserved | State::PendingSpent => {
-                    return Err(Error::TokenPending);
-                }
-            }
-
-            Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await?;
-
-            let mut signature_share_records = Vec::new();
-            if signatures_present == 0 {
-                let share_set = config.swap_signature_shares(entry, &operation.request)?;
-                signature_share_records =
-                    FederationSignatureShareRecord::from_accepted_journal_entry(&share_set, entry)?;
-                let signatures = federation_share_signatures(share_set);
-                tx.add_federation_signature_shares(&signature_share_records)
-                    .await?;
-                tx.add_blinded_messages(None, operation.request.outputs(), &operation_record)
-                    .await
-                    .map_err(|err| match err {
-                        database::Error::Duplicate => Error::BlindedMessageAlreadySigned,
-                        other => Error::from(other),
-                    })?;
-                tx.add_blind_signatures(&blinded_secrets, &signatures, None)
-                    .await?;
-                tx.add_completed_operation(&operation_record, &fee_breakdown.per_keyset)
-                    .await?;
-            }
-
-            #[cfg(test)]
-            if crate::test_helpers::mint::should_fail_for("FEDERATION_SWAP_APPLY_BEFORE_STATUS") {
-                return Err(Error::Internal);
-            }
-
-            Ok((true, signature_share_records))
-        }
-        .await;
-        let (notify_spent, signature_share_records) =
-            finish_federation_apply_transaction(tx, entry, outcome).await?;
-
-        self.cache_committed_signature_shares(operation_id, signature_share_records);
-        if notify_spent {
-            for y in input_ys {
-                self.pubsub_manager.proof_state((y, State::Spent));
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn apply_federation_melt_quote(
-        &self,
-        entry: &FederationJournalEntry,
-        operation: &FederationMeltQuoteOperation,
-    ) -> Result<(), Error> {
-        let quote_id = quote_id_from_federation(&operation.quote)?;
-        let quote = operation.into_melt_quote(quote_id)?;
-        ensure_melt_quote_matches_request(&quote, &operation.request)?;
-
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            if let Some(existing) = tx.get_melt_quote(&quote.id).await? {
-                ensure_melt_quote_matches_request(&existing, &operation.request)?;
-                if !federation_melt_quote_immutable_terms_match(&existing, &quote) {
-                    return Err(Error::InvalidPaymentRequest);
-                }
-            } else {
-                tx.add_melt_quote(quote).await.map_err(|err| match err {
-                    database::Error::Duplicate => {
-                        Error::from(FederationError::OperationStateInvalid {
-                            reason:
-                                "melt quote conflicts with an existing quote request or lookup id",
-                        })
-                    }
-                    other => Error::from(other),
-                })?;
-            }
-            Ok(())
-        }
-        .await;
-        finish_federation_apply_transaction(tx, entry, outcome).await
-    }
-
-    async fn apply_federation_melt_quote_payment(
-        &self,
-        entry: &FederationJournalEntry,
-        observation: &FederationMeltQuotePaymentObservation,
-    ) -> Result<(), Error> {
-        let record = payment_observation_record_from_entry(entry)?;
-        self.apply_federation_melt_quote_payment_record(entry, observation, &record)
-            .await
-    }
-
-    /// Apply one melt payment observation in one transaction.
-    ///
-    /// The observation, the melt outcome it triggers (finalization, rollback
-    /// or quote state update) and the applied mark commit together.
-    /// Notifications are published only after the commit. Any error rolls
-    /// back everything, including the observation row, and leaves the entry
-    /// unapplied so replay retries it.
-    async fn apply_federation_melt_quote_payment_record(
-        &self,
-        entry: &FederationJournalEntry,
-        observation: &FederationMeltQuotePaymentObservation,
-        record: &FederationPaymentObservationRecord,
-    ) -> Result<(), Error> {
-        // Rebuilding the effective config reads the database, so load it
-        // before the transaction holds the connection.
-        let config = self
-            .effective_federation_config()
-            .await?
-            .ok_or(Error::Internal)?;
-        let mut transaction = self.localstore.begin_transaction().await?;
-        let outcome = self
-            .apply_federation_melt_quote_payment_record_in_transaction(
-                &mut transaction,
-                &config,
-                entry,
-                observation,
-                record,
-            )
-            .await;
-        let notifications =
-            finish_federation_apply_transaction(transaction, entry, outcome).await?;
-        notifications.publish(&self.pubsub_manager);
-        Ok(())
-    }
-
     /// Add a melt payment observation and apply its outcome inside `tx`.
     ///
     /// Takes the same branch decisions as a standalone apply would, reading
     /// the quote and the saga inside `tx`. Returns the notifications to
     /// publish after the caller commits.
-    async fn apply_federation_melt_quote_payment_record_in_transaction(
+    pub(super) async fn apply_federation_melt_quote_payment_record_in_transaction(
         &self,
         tx: &mut database::mint::DynMintTransaction,
         config: &FederationRuntimeConfig,

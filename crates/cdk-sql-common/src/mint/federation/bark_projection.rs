@@ -14,57 +14,6 @@ fn sql_i64(label: &str, value: u64) -> Result<i64, Error> {
     })
 }
 
-fn phase_label(phase: cdk_federation_bark::FederationBarkSemanticPhase) -> &'static str {
-    use cdk_federation_bark::FederationBarkSemanticPhase as Phase;
-    match phase {
-        Phase::ReceiveIntent => "receive_intent",
-        Phase::ReceivePrepared => "receive_prepared",
-        Phase::SendPlanned => "send_planned",
-        Phase::ClaimPlanned => "claim_planned",
-        Phase::RevocationPlanned => "revocation_planned",
-        Phase::RefreshPlanned => "refresh_planned",
-        Phase::ExitPlanned => "exit_planned",
-        Phase::SigningAttemptAdvanced => "signing_attempt_advanced",
-        Phase::ReceiveHtlcsReady => "receive_htlcs_ready",
-        Phase::ReceivePreimageDisclosed => "receive_preimage_disclosed",
-        Phase::ReceiveClaimed => "receive_claimed",
-        Phase::SendHtlcsCosigned => "send_htlcs_cosigned",
-        Phase::PaymentSucceeded => "payment_succeeded",
-        Phase::PaymentFailed => "payment_failed",
-        Phase::RevocationCompleted => "revocation_completed",
-        Phase::RefreshCompleted => "refresh_completed",
-        Phase::ExitRegistered => "exit_registered",
-        Phase::ExitPublished => "exit_published",
-        Phase::ExitConfirmed => "exit_confirmed",
-        Phase::Observation => "observation",
-    }
-}
-
-fn action_kind_label(
-    kind: Option<cdk_federation_bark::FederationBarkActionKind>,
-) -> Option<&'static str> {
-    use cdk_federation_bark::FederationBarkActionKind as Kind;
-    kind.map(|kind| match kind {
-        Kind::LightningSend => "lightning_send",
-        Kind::IncomingClaim => "incoming_claim",
-        Kind::FailedSendRevocation => "failed_send_revocation",
-        Kind::Refresh => "refresh",
-        Kind::EmergencyExit => "emergency_exit",
-    })
-}
-
-fn vtxo_state_label(state: FederationBarkVtxoState) -> &'static str {
-    match state {
-        FederationBarkVtxoState::Observed => "observed",
-        FederationBarkVtxoState::Spendable => "spendable",
-        FederationBarkVtxoState::Reserved => "reserved",
-        FederationBarkVtxoState::PendingSpend => "pending_spend",
-        FederationBarkVtxoState::Spent => "spent",
-        FederationBarkVtxoState::Exiting => "exiting",
-        FederationBarkVtxoState::Exited => "exited",
-    }
-}
-
 pub(super) async fn get_action<C>(
     connection: &C,
     action_id: cdk_federation_bark::FederationBarkActionId,
@@ -194,8 +143,8 @@ where
             .payment_hash
             .map(|payment_hash| payment_hash.to_string()),
     )
-    .bind("action_kind", action_kind_label(action.action_kind))
-    .bind("phase", phase_label(action.phase))
+    .bind("action_kind", action.action_kind.map(|k| k.as_str()))
+    .bind("phase", action.phase.as_str())
     .bind("actor_member_id", i64::from(action.actor.get()))
     .bind("attempt", i64::from(action.attempt))
     .bind(
@@ -279,8 +228,8 @@ where
             .payment_hash
             .map(|payment_hash| payment_hash.to_string()),
     )
-    .bind("action_kind", action_kind_label(action.action_kind))
-    .bind("phase", phase_label(action.phase))
+    .bind("action_kind", action.action_kind.map(|k| k.as_str()))
+    .bind("phase", action.phase.as_str())
     .bind("actor_member_id", i64::from(action.actor.get()))
     .bind("attempt", i64::from(action.attempt))
     .bind(
@@ -525,7 +474,7 @@ where
     .bind("locator_index", i64::from(vtxo.locator.index))
     .bind("locator_version", i64::from(vtxo.locator.version))
     .bind("amount", sql_i64("VTXO amount", u64::from(vtxo.amount))?)
-    .bind("state", vtxo_state_label(vtxo.state))
+    .bind("state", vtxo.state.as_str())
     .bind("artifact_hash", vtxo.artifact.hash.to_string())
     .bind(
         "reservation_action_id",
@@ -564,7 +513,7 @@ where
         WHERE vtxo_id = :vtxo_id
         "#,
     )?
-    .bind("state", vtxo_state_label(updated.state))
+    .bind("state", updated.state.as_str())
     .bind(
         "reservation_action_id",
         updated
@@ -848,7 +797,7 @@ where
         sql_i64("transition operation index", record.operation_index)?,
     )
     .bind("action_id", record.action_id.to_string())
-    .bind("phase", phase_label(record.phase))
+    .bind("phase", record.phase.as_str())
     .bind(
         "predecessor_operation_id",
         record
@@ -1521,7 +1470,7 @@ where
         ORDER BY vtxo_id ASC
         "#,
     )?
-    .bind("state", vtxo_state_label(state))
+    .bind("state", state.as_str())
     .fetch_all(connection)
     .await?
     .into_iter()

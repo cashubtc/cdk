@@ -14,7 +14,7 @@ fn mint_quote_status_quorum_ignores_member_update_times() {
     ];
 
     assert!(
-        has_threshold_matching_mint_quote_status(&responses, 2),
+        select_threshold_mint_quote_status(&responses, 2).is_some(),
         "responses that differ only in updated_at must form one quorum"
     );
 }

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arboard::Clipboard;
 use cdk_common::federation::MemberId;
+use cdk_common::util::unix_time;
 use cdk_common::wallet::Transaction;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -1253,13 +1253,6 @@ fn positive_amount(value: &str) -> Result<u64, String> {
                 .then_some(amount)
                 .ok_or_else(|| "Amount must be greater than zero".to_string())
         })
-}
-
-fn unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
 }
 
 pub fn short(value: &str, max: usize) -> String {

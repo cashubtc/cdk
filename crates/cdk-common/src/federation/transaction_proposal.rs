@@ -18,8 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::canonical::canonical_json_bytes;
 use super::state_table::{
-    ensure_federation_state_index_initialized_kv, is_federation_state_index_initialized_kv,
-    read_federation_state_kv,
+    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from, KvRead,
 };
 use super::{
     decode_row, digest_row_key, hex_row_key, insert_row, outpoint_row_key, row_kind,
@@ -29,9 +28,7 @@ use super::{
     FEDERATION_STATE_PRIMARY_NAMESPACE,
 };
 use crate::database;
-use crate::database::mint::{
-    DynMintDatabase, DynMintTransaction, KVStoreDatabase, KVStoreTransaction,
-};
+use crate::database::mint::{DynMintDatabase, DynMintTransaction, KVStoreTransaction};
 use crate::error::Error;
 
 const PAYMENT_INTENT_VERSION: u16 = 3;
@@ -2862,131 +2859,8 @@ impl LoadedFederationTransactionLineage {
     where
         T: KVStoreTransaction<database::Error> + ?Sized + Send,
     {
-        ensure_federation_state_index_initialized_kv::<FederationTransactionState, _>(transaction)
-            .await?;
-        let batch_key = hex_row_key(BATCH_OWNER_ROW, &batch_id.to_hex());
-        let Some(batch_bytes) = transaction
-            .kv_read(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FederationTransactionState::SECONDARY_NAMESPACE,
-                &batch_key,
-            )
-            .await?
-        else {
-            return Ok(Self {
-                batch_id,
-                state: FederationTransactionState::new(),
-                baseline: FederationStateRows::new(),
-                initial_tx_ids: Vec::new(),
-            });
-        };
-        let batch_row = decode_batch_owner_row(&batch_key, &batch_bytes)?;
-
-        let mut proposal_ids = BTreeSet::new();
-        proposal_ids.insert(batch_row.owner);
-        if let Some(bytes) = transaction
-            .kv_read(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FEDERATION_TRANSACTION_INDEX_NAMESPACE,
-                &batch_txs_index_key(batch_id),
-            )
-            .await?
-        {
-            let indexed: Vec<FederationTransactionProposalId> =
-                serde_json::from_slice(&bytes).map_err(FederationError::from)?;
-            proposal_ids.extend(indexed);
-        }
-
-        let mut baseline = FederationStateRows::new();
-        let mut state = FederationTransactionState::new();
-        let mut terminal_index: Option<Option<u64>> = None;
-        let mut intent_ids = BTreeSet::new();
-        let mut outpoints = BTreeSet::new();
-
-        for proposal_id in proposal_ids {
-            let tx_key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
-            let tx_bytes = transaction
-                .kv_read(
-                    FEDERATION_STATE_PRIMARY_NAMESPACE,
-                    FederationTransactionState::SECONDARY_NAMESPACE,
-                    &tx_key,
-                )
-                .await?
-                .ok_or_else(|| invalid("transaction lineage index references a missing row"))?;
-            let accepted = decode_transaction_row(&tx_key, &tx_bytes)?;
-            match terminal_index {
-                None => terminal_index = Some(accepted.terminal_operation_index),
-                Some(expected) if expected != accepted.terminal_operation_index => {
-                    return Err(invalid("transaction lineage is partly terminal").into());
-                }
-                Some(_) => {}
-            }
-            for intent_id in &accepted.proposal.intent_ids {
-                intent_ids.insert(*intent_id);
-            }
-            for input in &accepted.proposal.selected_inputs {
-                outpoints.insert(input.outpoint);
-            }
-            baseline.insert(tx_key, tx_bytes);
-            state.accepted_transactions.insert(proposal_id, accepted);
-        }
-
-        if matches!(terminal_index, Some(Some(_))) {
-            return Ok(Self {
-                batch_id,
-                state: FederationTransactionState::new(),
-                baseline: FederationStateRows::new(),
-                initial_tx_ids: Vec::new(),
-            });
-        }
-
-        baseline.insert(batch_key, batch_bytes);
-        state
-            .batch_owners
-            .insert(batch_row.batch_id, batch_row.owner);
-
-        for intent_id in intent_ids {
-            let intent_key = hex_row_key(INTENT_ROW, &intent_id.to_hex());
-            if let Some(intent_bytes) = transaction
-                .kv_read(
-                    FEDERATION_STATE_PRIMARY_NAMESPACE,
-                    FederationTransactionState::SECONDARY_NAMESPACE,
-                    &intent_key,
-                )
-                .await?
-            {
-                let record = decode_intent_row(&intent_key, &intent_bytes)?;
-                if state
-                    .quote_intents
-                    .insert(record.intent.quote.clone(), record.intent_id)
-                    .is_some()
-                {
-                    return Err(invalid("two on-chain intents share one quote").into());
-                }
-                baseline.insert(intent_key, intent_bytes);
-                state.intents.insert(record.intent_id, record);
-            }
-        }
-
-        for outpoint in outpoints {
-            let res_key = outpoint_row_key(RESERVATION_ROW, &outpoint);
-            if let Some(res_bytes) = transaction
-                .kv_read(
-                    FEDERATION_STATE_PRIMARY_NAMESPACE,
-                    FederationTransactionState::SECONDARY_NAMESPACE,
-                    &res_key,
-                )
-                .await?
-            {
-                let row = decode_reservation_row(&res_key, &res_bytes)?;
-                baseline.insert(res_key, res_bytes);
-                state
-                    .utxo_reservations
-                    .insert(row.outpoint.to_string(), row.owner);
-            }
-        }
-
-        state.validate()?;
+        let (state, baseline) =
+            read_transaction_lineage_from(&mut kv_tx(transaction), batch_id, true).await?;
         let initial_tx_ids = state.accepted_transactions.keys().copied().collect();
         Ok(Self {
             batch_id,
@@ -3123,33 +2997,7 @@ pub async fn read_federation_accepted_transaction(
     db: &DynMintDatabase,
     proposal_id: FederationTransactionProposalId,
 ) -> std::result::Result<Option<FederationAcceptedTransaction>, Error> {
-    read_federation_accepted_transaction_kv(db.as_ref(), proposal_id).await
-}
-
-pub(crate) async fn read_federation_accepted_transaction_kv<D>(
-    db: &D,
-    proposal_id: FederationTransactionProposalId,
-) -> std::result::Result<Option<FederationAcceptedTransaction>, Error>
-where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    let key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
-    let Some(bytes) = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationTransactionState::SECONDARY_NAMESPACE,
-            &key,
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let accepted = decode_transaction_row(&key, &bytes)?;
-    if accepted.terminal_operation_index.is_some() {
-        return Ok(None);
-    }
-    validate_accepted_transaction_self(proposal_id, &accepted)?;
-    Ok(Some(accepted))
+    read_federation_accepted_transaction_from(&mut kv_db(db.as_ref()), proposal_id).await
 }
 
 /// Load one active accepted transaction inside `transaction` in O(1).
@@ -3159,18 +3007,18 @@ pub async fn load_federation_accepted_transaction_in_tx(
     transaction: &mut DynMintTransaction,
     proposal_id: FederationTransactionProposalId,
 ) -> std::result::Result<Option<FederationAcceptedTransaction>, Error> {
-    load_federation_accepted_transaction_kv(&mut **transaction, proposal_id).await
+    read_federation_accepted_transaction_from(&mut kv_tx(&mut **transaction), proposal_id).await
 }
 
-pub(crate) async fn load_federation_accepted_transaction_kv<T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_accepted_transaction_from<K>(
+    reader: &mut K,
     proposal_id: FederationTransactionProposalId,
 ) -> std::result::Result<Option<FederationAcceptedTransaction>, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
     let key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
-    let Some(bytes) = transaction
+    let Some(bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3193,21 +3041,27 @@ pub async fn read_federation_transaction_lineage(
     db: &DynMintDatabase,
     batch_id: FederationOnchainBatchId,
 ) -> std::result::Result<FederationTransactionState, Error> {
-    read_federation_transaction_lineage_kv(db.as_ref(), batch_id).await
+    let (state, _) =
+        read_transaction_lineage_from(&mut kv_db(db.as_ref()), batch_id, false).await?;
+    Ok(state)
 }
 
-pub(crate) async fn read_federation_transaction_lineage_kv<D>(
-    db: &D,
+async fn read_transaction_lineage_from<K>(
+    reader: &mut K,
     batch_id: FederationOnchainBatchId,
-) -> std::result::Result<FederationTransactionState, Error>
+    collect_baseline: bool,
+) -> std::result::Result<(FederationTransactionState, FederationStateRows), Error>
 where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
+    K: KvRead,
 {
-    if !is_federation_state_index_initialized_kv::<FederationTransactionState, _>(db).await? {
-        return read_federation_state_kv::<FederationTransactionState, _>(db).await;
+    if !reader.prepare_index::<FederationTransactionState>().await? {
+        return Ok((
+            read_federation_state_from::<FederationTransactionState, _>(reader).await?,
+            FederationStateRows::new(),
+        ));
     }
     let batch_key = hex_row_key(BATCH_OWNER_ROW, &batch_id.to_hex());
-    let Some(batch_bytes) = db
+    let Some(batch_bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3215,13 +3069,16 @@ where
         )
         .await?
     else {
-        return Ok(FederationTransactionState::new());
+        return Ok((
+            FederationTransactionState::new(),
+            FederationStateRows::new(),
+        ));
     };
     let batch_row = decode_batch_owner_row(&batch_key, &batch_bytes)?;
 
     let mut proposal_ids = BTreeSet::new();
     proposal_ids.insert(batch_row.owner);
-    if let Some(bytes) = db
+    if let Some(bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FEDERATION_TRANSACTION_INDEX_NAMESPACE,
@@ -3234,6 +3091,7 @@ where
         proposal_ids.extend(indexed);
     }
 
+    let mut baseline = FederationStateRows::new();
     let mut state = FederationTransactionState::new();
     let mut terminal_index: Option<Option<u64>> = None;
     let mut intent_ids = BTreeSet::new();
@@ -3241,7 +3099,7 @@ where
 
     for proposal_id in proposal_ids {
         let tx_key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
-        let tx_bytes = db
+        let tx_bytes = reader
             .kv_read(
                 FEDERATION_STATE_PRIMARY_NAMESPACE,
                 FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3263,20 +3121,29 @@ where
         for input in &accepted.proposal.selected_inputs {
             outpoints.insert(input.outpoint);
         }
+        if collect_baseline {
+            baseline.insert(tx_key, tx_bytes);
+        }
         state.accepted_transactions.insert(proposal_id, accepted);
     }
 
     if matches!(terminal_index, Some(Some(_))) {
-        return Ok(FederationTransactionState::new());
+        return Ok((
+            FederationTransactionState::new(),
+            FederationStateRows::new(),
+        ));
     }
 
+    if collect_baseline {
+        baseline.insert(batch_key, batch_bytes);
+    }
     state
         .batch_owners
         .insert(batch_row.batch_id, batch_row.owner);
 
     for intent_id in intent_ids {
         let intent_key = hex_row_key(INTENT_ROW, &intent_id.to_hex());
-        if let Some(intent_bytes) = db
+        if let Some(intent_bytes) = reader
             .kv_read(
                 FEDERATION_STATE_PRIMARY_NAMESPACE,
                 FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3292,13 +3159,16 @@ where
             {
                 return Err(invalid("two on-chain intents share one quote").into());
             }
+            if collect_baseline {
+                baseline.insert(intent_key, intent_bytes);
+            }
             state.intents.insert(record.intent_id, record);
         }
     }
 
     for outpoint in outpoints {
         let res_key = outpoint_row_key(RESERVATION_ROW, &outpoint);
-        if let Some(res_bytes) = db
+        if let Some(res_bytes) = reader
             .kv_read(
                 FEDERATION_STATE_PRIMARY_NAMESPACE,
                 FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3307,6 +3177,9 @@ where
             .await?
         {
             let row = decode_reservation_row(&res_key, &res_bytes)?;
+            if collect_baseline {
+                baseline.insert(res_key, res_bytes);
+            }
             state
                 .utxo_reservations
                 .insert(row.outpoint.to_string(), row.owner);
@@ -3314,7 +3187,7 @@ where
     }
 
     state.validate()?;
-    Ok(state)
+    Ok((state, baseline))
 }
 
 /// Load one active payment intent inside `transaction` in O(1), returning
@@ -3323,20 +3196,19 @@ pub async fn load_federation_onchain_intent_in_tx(
     transaction: &mut DynMintTransaction,
     intent_id: FederationOnchainPaymentIntentId,
 ) -> std::result::Result<Option<FederationOnchainPaymentIntentRecord>, Error> {
-    load_federation_onchain_intent_kv(&mut **transaction, intent_id).await
+    read_federation_onchain_intent_from(&mut kv_tx(&mut **transaction), intent_id).await
 }
 
-pub(crate) async fn load_federation_onchain_intent_kv<T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_onchain_intent_from<K>(
+    reader: &mut K,
     intent_id: FederationOnchainPaymentIntentId,
 ) -> std::result::Result<Option<FederationOnchainPaymentIntentRecord>, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
-    ensure_federation_state_index_initialized_kv::<FederationTransactionState, _>(transaction)
-        .await?;
+    let index_ready = reader.prepare_index::<FederationTransactionState>().await?;
     let key = hex_row_key(INTENT_ROW, &intent_id.to_hex());
-    let Some(bytes) = transaction
+    let Some(bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3348,8 +3220,8 @@ where
     };
     let record = decode_intent_row(&key, &bytes)?;
     record.validate()?;
-    if record.settled_operation_index.is_some() {
-        if let Some(batch_bytes) = transaction
+    if record.settled_operation_index.is_some() && index_ready {
+        if let Some(batch_bytes) = reader
             .kv_read(
                 FEDERATION_STATE_PRIMARY_NAMESPACE,
                 FEDERATION_TRANSACTION_INDEX_NAMESPACE,
@@ -3360,7 +3232,7 @@ where
             let batch_id: FederationOnchainBatchId =
                 serde_json::from_slice(&batch_bytes).map_err(FederationError::from)?;
             let batch_key = hex_row_key(BATCH_OWNER_ROW, &batch_id.to_hex());
-            if let Some(owner_bytes) = transaction
+            if let Some(owner_bytes) = reader
                 .kv_read(
                     FEDERATION_STATE_PRIMARY_NAMESPACE,
                     FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3370,7 +3242,7 @@ where
             {
                 let batch_row = decode_batch_owner_row(&batch_key, &owner_bytes)?;
                 let tx_key = hex_row_key(TRANSACTION_ROW, &batch_row.owner.to_hex());
-                if let Some(tx_bytes) = transaction
+                if let Some(tx_bytes) = reader
                     .kv_read(
                         FEDERATION_STATE_PRIMARY_NAMESPACE,
                         FederationTransactionState::SECONDARY_NAMESPACE,
@@ -3467,7 +3339,7 @@ where
     {
         let existing_id: FederationOnchainPaymentIntentId =
             serde_json::from_slice(&existing_id_bytes).map_err(FederationError::from)?;
-        let existing = load_federation_onchain_intent_kv(transaction, existing_id)
+        let existing = read_federation_onchain_intent_from(&mut kv_tx(transaction), existing_id)
             .await?
             .ok_or_else(|| invalid("on-chain quote index is corrupt"))?;
         if existing == record {
@@ -3478,7 +3350,7 @@ where
         );
     }
 
-    if load_federation_onchain_intent_kv(transaction, record.intent_id)
+    if read_federation_onchain_intent_from(&mut kv_tx(transaction), record.intent_id)
         .await?
         .is_some()
     {
@@ -3528,9 +3400,10 @@ pub(crate) async fn mark_federation_transaction_signed_kv<T>(
 where
     T: KVStoreTransaction<database::Error> + ?Sized + Send,
 {
-    let mut accepted = load_federation_accepted_transaction_kv(transaction, proposal_id)
-        .await?
-        .ok_or_else(|| invalid("cannot sign an unknown accepted transaction"))?;
+    let mut accepted =
+        read_federation_accepted_transaction_from(&mut kv_tx(transaction), proposal_id)
+            .await?
+            .ok_or_else(|| invalid("cannot sign an unknown accepted transaction"))?;
     if let Some(existing) = &accepted.signed {
         if existing == &signed {
             return Ok(FederationTransactionStateOutcome::Existing);
@@ -3591,9 +3464,10 @@ where
         return Err(invalid("broadcast intent operation index is zero").into());
     }
     intent.settlement_policy.validate()?;
-    let mut accepted = load_federation_accepted_transaction_kv(transaction, intent.proposal_id)
-        .await?
-        .ok_or_else(|| invalid("cannot broadcast an unknown accepted transaction"))?;
+    let mut accepted =
+        read_federation_accepted_transaction_from(&mut kv_tx(transaction), intent.proposal_id)
+            .await?
+            .ok_or_else(|| invalid("cannot broadcast an unknown accepted transaction"))?;
     let signed = accepted
         .signed
         .as_ref()
@@ -3668,9 +3542,10 @@ where
     }
     ensure_federation_state_index_initialized_kv::<FederationTransactionState, _>(transaction)
         .await?;
-    let observed = load_federation_accepted_transaction_kv(transaction, observation.proposal_id)
-        .await?
-        .ok_or_else(|| invalid("broadcast observation references an unknown transaction"))?;
+    let observed =
+        read_federation_accepted_transaction_from(&mut kv_tx(transaction), observation.proposal_id)
+            .await?
+            .ok_or_else(|| invalid("broadcast observation references an unknown transaction"))?;
     if observed.broadcast.as_ref().is_some_and(|broadcast| {
         broadcast
             .observations
@@ -3699,66 +3574,7 @@ pub async fn read_federation_completed_payment_for_quote(
     db: &DynMintDatabase,
     quote: &str,
 ) -> std::result::Result<Option<FederationOnchainMeltPaymentReceipt>, Error> {
-    read_federation_completed_payment_for_quote_kv(db.as_ref(), quote).await
-}
-
-pub(crate) async fn read_federation_completed_payment_for_quote_kv<D>(
-    db: &D,
-    quote: &str,
-) -> std::result::Result<Option<FederationOnchainMeltPaymentReceipt>, Error>
-where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    if !is_federation_state_index_initialized_kv::<FederationTransactionState, _>(db).await? {
-        return Ok(
-            read_federation_state_kv::<FederationTransactionState, _>(db)
-                .await?
-                .completed_payment_for_quote(quote)?,
-        );
-    }
-    let Some(intent_id_bytes) = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_TRANSACTION_INDEX_NAMESPACE,
-            &quote_index_key(quote),
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let intent_id: FederationOnchainPaymentIntentId =
-        serde_json::from_slice(&intent_id_bytes).map_err(FederationError::from)?;
-    let intent_key = hex_row_key(INTENT_ROW, &intent_id.to_hex());
-    let Some(intent_bytes) = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationTransactionState::SECONDARY_NAMESPACE,
-            &intent_key,
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let record = decode_intent_row(&intent_key, &intent_bytes)?;
-    record.validate()?;
-    if !matches!(
-        record.state,
-        FederationOnchainPaymentIntentState::Completed { .. }
-    ) {
-        return Ok(None);
-    }
-    let batch_bytes = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_TRANSACTION_INDEX_NAMESPACE,
-            &intent_batch_index_key(intent_id),
-        )
-        .await?
-        .ok_or_else(|| invalid("completed payment intent has no accepted transaction"))?;
-    let batch_id: FederationOnchainBatchId =
-        serde_json::from_slice(&batch_bytes).map_err(FederationError::from)?;
-    let lineage = read_federation_transaction_lineage_kv(db, batch_id).await?;
-    Ok(lineage.completed_payment_for_quote(quote)?)
+    read_federation_completed_payment_for_quote_from(&mut kv_db(db.as_ref()), quote).await
 }
 
 /// Load the confirmed on-chain payment receipt for one melt quote inside
@@ -3767,19 +3583,24 @@ pub async fn load_federation_completed_payment_for_quote_in_tx(
     transaction: &mut DynMintTransaction,
     quote: &str,
 ) -> std::result::Result<Option<FederationOnchainMeltPaymentReceipt>, Error> {
-    load_federation_completed_payment_for_quote_kv(&mut **transaction, quote).await
+    read_federation_completed_payment_for_quote_from(&mut kv_tx(&mut **transaction), quote).await
 }
 
-pub(crate) async fn load_federation_completed_payment_for_quote_kv<T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_completed_payment_for_quote_from<K>(
+    reader: &mut K,
     quote: &str,
 ) -> std::result::Result<Option<FederationOnchainMeltPaymentReceipt>, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
-    ensure_federation_state_index_initialized_kv::<FederationTransactionState, _>(transaction)
-        .await?;
-    let Some(intent_id_bytes) = transaction
+    if !reader.prepare_index::<FederationTransactionState>().await? {
+        return Ok(
+            read_federation_state_from::<FederationTransactionState, _>(reader)
+                .await?
+                .completed_payment_for_quote(quote)?,
+        );
+    }
+    let Some(intent_id_bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FEDERATION_TRANSACTION_INDEX_NAMESPACE,
@@ -3791,7 +3612,7 @@ where
     };
     let intent_id: FederationOnchainPaymentIntentId =
         serde_json::from_slice(&intent_id_bytes).map_err(FederationError::from)?;
-    let Some(record) = load_federation_onchain_intent_kv(transaction, intent_id).await? else {
+    let Some(record) = read_federation_onchain_intent_from(reader, intent_id).await? else {
         return Ok(None);
     };
     if !matches!(
@@ -3800,7 +3621,7 @@ where
     ) {
         return Ok(None);
     }
-    let batch_bytes = transaction
+    let batch_bytes = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FEDERATION_TRANSACTION_INDEX_NAMESPACE,
@@ -3810,7 +3631,7 @@ where
         .ok_or_else(|| invalid("completed payment intent has no accepted transaction"))?;
     let batch_id: FederationOnchainBatchId =
         serde_json::from_slice(&batch_bytes).map_err(FederationError::from)?;
-    let lineage = LoadedFederationTransactionLineage::load_kv(transaction, batch_id).await?;
+    let (lineage, _) = read_transaction_lineage_from(reader, batch_id, false).await?;
     Ok(lineage.completed_payment_for_quote(quote)?)
 }
 
@@ -3846,7 +3667,9 @@ where
     };
     let intent_id: FederationOnchainPaymentIntentId =
         serde_json::from_slice(&intent_id_bytes).map_err(FederationError::from)?;
-    let Some(record) = load_federation_onchain_intent_kv(transaction, intent_id).await? else {
+    let Some(record) =
+        read_federation_onchain_intent_from(&mut kv_tx(transaction), intent_id).await?
+    else {
         return Ok(None);
     };
     if record.settled_operation_index.is_some() {

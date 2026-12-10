@@ -11,16 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::canonical::canonical_json_bytes;
-use super::state_table::ensure_federation_state_index_initialized_kv;
+use super::state_table::{ensure_federation_state_index_initialized_kv, kv_db, kv_tx, KvRead};
 use super::{
     decode_row, digest_row_key, insert_row, row_kind, unknown_row_kind, FederationError,
     FederationFrostApplicationId, FederationOperationId, FederationStateRows, FederationStateTable,
     Result, FEDERATION_STATE_PRIMARY_NAMESPACE,
 };
 use crate::database;
-use crate::database::mint::{
-    DynMintDatabase, DynMintTransaction, KVStoreDatabase, KVStoreTransaction,
-};
+use crate::database::mint::{DynMintDatabase, DynMintTransaction, KVStoreTransaction};
 use crate::error::Error;
 
 const MAX_QUOTE_ID_BYTES: usize = 256;
@@ -448,34 +446,7 @@ pub async fn read_federation_address_allocation(
     scope: FederationAddressAllocationScope,
     quote: &str,
 ) -> std::result::Result<Option<FederationAddressAllocation>, Error> {
-    read_federation_address_allocation_kv(db.as_ref(), scope, quote).await
-}
-
-pub(crate) async fn read_federation_address_allocation_kv<D>(
-    db: &D,
-    scope: FederationAddressAllocationScope,
-    quote: &str,
-) -> std::result::Result<Option<FederationAddressAllocation>, Error>
-where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    if scope.application_key_epoch == 0 || quote.is_empty() || quote.len() > MAX_QUOTE_ID_BYTES {
-        return Ok(None);
-    }
-    let key = allocation_row_key(scope, quote);
-    let Some(bytes) = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationAddressAllocationState::SECONDARY_NAMESPACE,
-            &key,
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(decode_and_validate_allocation(
-        &key, &bytes, scope, quote,
-    )?))
+    read_federation_address_allocation_from(&mut kv_db(db.as_ref()), scope, quote).await
 }
 
 /// Look up one accepted address allocation inside a transaction in O(1).
@@ -484,22 +455,22 @@ pub async fn load_federation_address_allocation_in_tx(
     scope: FederationAddressAllocationScope,
     quote: &str,
 ) -> std::result::Result<Option<FederationAddressAllocation>, Error> {
-    load_federation_address_allocation_kv(&mut **transaction, scope, quote).await
+    read_federation_address_allocation_from(&mut kv_tx(&mut **transaction), scope, quote).await
 }
 
-pub(crate) async fn load_federation_address_allocation_kv<T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_address_allocation_from<K>(
+    reader: &mut K,
     scope: FederationAddressAllocationScope,
     quote: &str,
 ) -> std::result::Result<Option<FederationAddressAllocation>, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
     if scope.application_key_epoch == 0 || quote.is_empty() || quote.len() > MAX_QUOTE_ID_BYTES {
         return Ok(None);
     }
     let key = allocation_row_key(scope, quote);
-    let Some(bytes) = transaction
+    let Some(bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationAddressAllocationState::SECONDARY_NAMESPACE,

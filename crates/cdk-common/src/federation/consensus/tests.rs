@@ -976,7 +976,7 @@ fn consensus_item_queue_rejects_oversized_items() {
 
     assert!(matches!(
         queue.submit(item),
-        Err(FederationError::ConsensusItemTooLarge { .. })
+        Err(FederationError::TooLarge { .. })
     ));
     assert!(queue.is_empty());
 }
@@ -990,17 +990,21 @@ fn consensus_item_queue_rejects_future_module_fact_versions() {
 
     assert!(matches!(
         item.canonical_bytes(),
-        Err(FederationError::ConsensusItemVersionMismatch {
-            expected: FEDERATION_CONSENSUS_ITEM_VERSION,
+        Err(FederationError::VersionMismatch {
+            kind: "consensus item",
+            expected,
             found,
-        }) if found == FEDERATION_CONSENSUS_ITEM_VERSION + 1
+        }) if expected == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION)
+            && found == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION + 1)
     ));
     assert!(matches!(
         queue.submit(item),
-        Err(FederationError::ConsensusItemVersionMismatch {
-            expected: FEDERATION_CONSENSUS_ITEM_VERSION,
+        Err(FederationError::VersionMismatch {
+            kind: "consensus item",
+            expected,
             found,
-        }) if found == FEDERATION_CONSENSUS_ITEM_VERSION + 1
+        }) if expected == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION)
+            && found == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION + 1)
     ));
     assert!(queue.is_empty());
 }
@@ -1204,10 +1208,12 @@ fn aleph_bft_unit_payload_rejects_item_version_at_item_boundary() {
             0,
             vec![FederationConsensusItem::ModuleFact(item)],
         ),
-        Err(FederationError::ConsensusItemVersionMismatch {
-            expected: FEDERATION_CONSENSUS_ITEM_VERSION,
+        Err(FederationError::VersionMismatch {
+            kind: "consensus item",
+            expected,
             found,
-        }) if found == FEDERATION_CONSENSUS_ITEM_VERSION + 1
+        }) if expected == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION)
+            && found == u64::from(FEDERATION_CONSENSUS_ITEM_VERSION + 1)
     ));
 }
 
@@ -1254,11 +1260,12 @@ fn aleph_bft_unit_payload_rejects_tampered_body_hash_and_operation_ids() {
     payload.version = FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION + 1;
     assert!(matches!(
         payload.ensure_supported_version(),
-        Err(FederationError::ProtocolVersionMismatch {
-            component: "aleph_bft_unit_payload",
-            expected: FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION,
+        Err(FederationError::VersionMismatch {
+            kind: "aleph_bft_unit_payload",
+            expected,
             found,
-        }) if found == FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION + 1
+        }) if expected == u64::from(FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION)
+            && found == u64::from(FEDERATION_ALEPH_BFT_UNIT_PAYLOAD_VERSION + 1)
     ));
 }
 
@@ -1591,7 +1598,7 @@ fn aleph_bft_data_provider_enforces_body_byte_limit_without_spinning_or_dropping
 
     assert!(matches!(
         provider.next_unit_payload(),
-        Err(FederationError::ConsensusItemTooLarge { .. })
+        Err(FederationError::TooLarge { .. })
     ));
     assert_eq!(provider.queued_len(), 1);
 }

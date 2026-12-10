@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::canonical::canonical_json_bytes;
 use super::state_table::{
-    ensure_federation_state_index_initialized_kv, is_federation_state_index_initialized_kv,
-    read_federation_state_kv,
+    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from, KvRead,
 };
 use super::{
     decode_row, digest_row_key, insert_row, outpoint_row_key, row_kind, unknown_row_kind,
@@ -23,9 +22,7 @@ use super::{
     FederationStateTable, MemberId, Result, FEDERATION_STATE_PRIMARY_NAMESPACE,
 };
 use crate::database;
-use crate::database::mint::{
-    DynMintDatabase, DynMintTransaction, KVStoreDatabase, KVStoreTransaction,
-};
+use crate::database::mint::{DynMintDatabase, DynMintTransaction, KVStoreTransaction};
 use crate::error::Error;
 
 const MAX_QUOTE_ID_BYTES: usize = 256;
@@ -1490,51 +1487,23 @@ fn decode_loaded_outpoint(
     }
 }
 
-async fn load_outpoint_in_tx<T>(
-    transaction: &mut T,
+async fn read_outpoint_from<K>(
+    reader: &mut K,
     outpoint: OutPoint,
 ) -> std::result::Result<LoadedOutpoint, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
     let utxo_key = outpoint_row_key(UTXO_ROW, &outpoint);
     let spent_key = outpoint_row_key(SPENT_ROW, &outpoint);
-    let utxo_bytes = transaction
+    let utxo_bytes = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationChainObservationState::SECONDARY_NAMESPACE,
             &utxo_key,
         )
         .await?;
-    let spent_bytes = transaction
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationChainObservationState::SECONDARY_NAMESPACE,
-            &spent_key,
-        )
-        .await?;
-    Ok(decode_loaded_outpoint(
-        &utxo_key,
-        utxo_bytes,
-        &spent_key,
-        spent_bytes,
-    )?)
-}
-
-async fn read_outpoint<D>(db: &D, outpoint: OutPoint) -> std::result::Result<LoadedOutpoint, Error>
-where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    let utxo_key = outpoint_row_key(UTXO_ROW, &outpoint);
-    let spent_key = outpoint_row_key(SPENT_ROW, &outpoint);
-    let utxo_bytes = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationChainObservationState::SECONDARY_NAMESPACE,
-            &utxo_key,
-        )
-        .await?;
-    let spent_bytes = db
+    let spent_bytes = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationChainObservationState::SECONDARY_NAMESPACE,
@@ -1633,24 +1602,7 @@ pub async fn load_federation_chain_utxos_in_tx(
     transaction: &mut DynMintTransaction,
     outpoints: &[OutPoint],
 ) -> std::result::Result<FederationChainObservationState, Error> {
-    load_federation_chain_utxos_kv(&mut **transaction, outpoints).await
-}
-
-pub(crate) async fn load_federation_chain_utxos_kv<T>(
-    transaction: &mut T,
-    outpoints: &[OutPoint],
-) -> std::result::Result<FederationChainObservationState, Error>
-where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
-{
-    let mut state = FederationChainObservationState::new();
-    let unique = outpoints.iter().copied().collect::<BTreeSet<_>>();
-    for outpoint in unique {
-        let loaded = load_outpoint_in_tx(transaction, outpoint).await?;
-        insert_loaded_outpoint(&mut state, loaded);
-    }
-    state.validate()?;
-    Ok(state)
+    read_federation_chain_utxos_from(&mut kv_tx(&mut **transaction), outpoints).await
 }
 
 /// Read a targeted subset of wallet UTXOs outside a transaction in O(|outpoints|).
@@ -1658,20 +1610,20 @@ pub async fn read_federation_chain_utxos(
     db: &DynMintDatabase,
     outpoints: &[OutPoint],
 ) -> std::result::Result<FederationChainObservationState, Error> {
-    read_federation_chain_utxos_kv(db.as_ref(), outpoints).await
+    read_federation_chain_utxos_from(&mut kv_db(db.as_ref()), outpoints).await
 }
 
-pub(crate) async fn read_federation_chain_utxos_kv<D>(
-    db: &D,
+pub(crate) async fn read_federation_chain_utxos_from<K>(
+    reader: &mut K,
     outpoints: &[OutPoint],
 ) -> std::result::Result<FederationChainObservationState, Error>
 where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
+    K: KvRead,
 {
     let mut state = FederationChainObservationState::new();
     let unique = outpoints.iter().copied().collect::<BTreeSet<_>>();
     for outpoint in unique {
-        let loaded = read_outpoint(db, outpoint).await?;
+        let loaded = read_outpoint_from(reader, outpoint).await?;
         insert_loaded_outpoint(&mut state, loaded);
     }
     state.validate()?;
@@ -1719,7 +1671,7 @@ where
 {
     ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
         .await?;
-    let loaded = load_outpoint_in_tx(transaction, observation.outpoint).await?;
+    let loaded = read_outpoint_from(&mut kv_tx(transaction), observation.outpoint).await?;
     let previous_quote = match &loaded {
         LoadedOutpoint::Live(utxo) => Some(utxo.allocation.quote.clone()),
         LoadedOutpoint::Absent | LoadedOutpoint::Spent(_) => None,
@@ -1790,7 +1742,7 @@ where
 {
     ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
         .await?;
-    let loaded = load_outpoint_in_tx(transaction, observation.outpoint).await?;
+    let loaded = read_outpoint_from(&mut kv_tx(transaction), observation.outpoint).await?;
     let mut subset = FederationChainObservationState::new();
     insert_loaded_outpoint(&mut subset, loaded);
 
@@ -1831,7 +1783,7 @@ where
 {
     ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
         .await?;
-    let mut subset = load_federation_chain_utxos_kv(transaction, outpoints).await?;
+    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), outpoints).await?;
     subset.reserve_utxos(outpoints)?;
     for outpoint in outpoints {
         let utxo = subset
@@ -1871,7 +1823,7 @@ where
 {
     ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
         .await?;
-    let mut subset = load_federation_chain_utxos_kv(transaction, outpoints).await?;
+    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), outpoints).await?;
     subset.spend_reserved_utxos(outpoints, operation_index)?;
     for outpoint in outpoints {
         let utxo = subset
@@ -1898,40 +1850,12 @@ pub async fn read_federation_quote_payment_at_or_before(
     quote: &str,
     max_operation_index: u64,
 ) -> std::result::Result<Option<FederationOnchainQuotePayment>, Error> {
-    read_federation_quote_payment_at_or_before_kv(db.as_ref(), quote, max_operation_index).await
-}
-
-pub(crate) async fn read_federation_quote_payment_at_or_before_kv<D>(
-    db: &D,
-    quote: &str,
-    max_operation_index: u64,
-) -> std::result::Result<Option<FederationOnchainQuotePayment>, Error>
-where
-    D: KVStoreDatabase<Err = database::Error> + ?Sized + Sync,
-{
-    if quote.is_empty() || quote.len() > MAX_QUOTE_ID_BYTES {
-        return Err(invalid_state("on-chain quote payment key is invalid").into());
-    }
-    if !is_federation_state_index_initialized_kv::<FederationChainObservationState, _>(db).await? {
-        return Ok(
-            read_federation_state_kv::<FederationChainObservationState, _>(db)
-                .await?
-                .quote_payment_at_or_before(quote, max_operation_index)?,
-        );
-    }
-    let Some(bytes) = db
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_CHAIN_OBSERVATION_INDEX_NAMESPACE,
-            &quote_index_key(quote),
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let outpoints = decode_quote_outpoints(&bytes)?;
-    let subset = read_federation_chain_utxos_kv(db, &outpoints).await?;
-    Ok(subset.quote_payment_at_or_before(quote, max_operation_index)?)
+    read_federation_quote_payment_at_or_before_from(
+        &mut kv_db(db.as_ref()),
+        quote,
+        max_operation_index,
+    )
+    .await
 }
 
 /// Compute the canonical cumulative on-chain payment for one quote inside
@@ -1941,24 +1865,36 @@ pub async fn load_federation_quote_payment_at_or_before_in_tx(
     quote: &str,
     max_operation_index: u64,
 ) -> std::result::Result<Option<FederationOnchainQuotePayment>, Error> {
-    load_federation_quote_payment_at_or_before_kv(&mut **transaction, quote, max_operation_index)
-        .await
+    read_federation_quote_payment_at_or_before_from(
+        &mut kv_tx(&mut **transaction),
+        quote,
+        max_operation_index,
+    )
+    .await
 }
 
-pub(crate) async fn load_federation_quote_payment_at_or_before_kv<T>(
-    transaction: &mut T,
+pub(crate) async fn read_federation_quote_payment_at_or_before_from<K>(
+    reader: &mut K,
     quote: &str,
     max_operation_index: u64,
 ) -> std::result::Result<Option<FederationOnchainQuotePayment>, Error>
 where
-    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    K: KvRead,
 {
     if quote.is_empty() || quote.len() > MAX_QUOTE_ID_BYTES {
         return Err(invalid_state("on-chain quote payment key is invalid").into());
     }
-    ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
-        .await?;
-    let Some(bytes) = transaction
+    if !reader
+        .prepare_index::<FederationChainObservationState>()
+        .await?
+    {
+        return Ok(
+            read_federation_state_from::<FederationChainObservationState, _>(reader)
+                .await?
+                .quote_payment_at_or_before(quote, max_operation_index)?,
+        );
+    }
+    let Some(bytes) = reader
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FEDERATION_CHAIN_OBSERVATION_INDEX_NAMESPACE,
@@ -1969,7 +1905,7 @@ where
         return Ok(None);
     };
     let outpoints = decode_quote_outpoints(&bytes)?;
-    let subset = load_federation_chain_utxos_kv(transaction, &outpoints).await?;
+    let subset = read_federation_chain_utxos_from(reader, &outpoints).await?;
     Ok(subset.quote_payment_at_or_before(quote, max_operation_index)?)
 }
 
@@ -2018,7 +1954,7 @@ where
         Some(bytes) => decode_quote_outpoints(&bytes)?,
         None => Vec::new(),
     };
-    let mut subset = load_federation_chain_utxos_kv(transaction, &outpoints).await?;
+    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), &outpoints).await?;
     let marked = subset.mark_quote_liability_issued_at_or_before(
         quote,
         max_operation_index,

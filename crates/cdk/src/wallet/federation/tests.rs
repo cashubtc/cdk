@@ -29,7 +29,7 @@ use cdk_common::{MintQuoteRequest, MintQuoteResponse, MintResponse, SecretKey};
 use cdk_fake_wallet::{create_fake_invoice, FakeWallet};
 
 use super::{
-    has_threshold_matching_mint_quote_status, member_websocket_url, FederatedMintConnector,
+    member_websocket_url, select_threshold_mint_quote_status, FederatedMintConnector,
     FederatedMintConnectorConfig, ShareAmountValidation, FEDERATION_CATCH_UP_MAX_RETRIES,
 };
 use crate::dhke::verify_bls_blind_signature;

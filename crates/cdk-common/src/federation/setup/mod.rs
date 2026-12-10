@@ -263,13 +263,12 @@ pub struct FederationSetupSignature([u8; 64]);
 impl FederationSetupSignature {
     /// Parse a Schnorr signature from exactly 64 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes: [u8; 64] =
-            bytes
-                .try_into()
-                .map_err(|_| FederationError::InvalidSetupSignature {
-                    context: "artifact",
-                })?;
-        Signature::from_slice(&bytes).map_err(|_| FederationError::InvalidSetupSignature {
+        let bytes: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| FederationError::InvalidSignature {
+                context: "artifact",
+            })?;
+        Signature::from_slice(&bytes).map_err(|_| FederationError::InvalidSignature {
             context: "artifact",
         })?;
         Ok(Self(bytes))
@@ -307,7 +306,7 @@ impl FederationSetupSignature {
 
     fn verify(self, transcript: &[u8], public_key: PublicKey, context: &'static str) -> Result<()> {
         let signature = Signature::from_slice(&self.0)
-            .map_err(|_| FederationError::InvalidSetupSignature { context })?;
+            .map_err(|_| FederationError::InvalidSignature { context })?;
         public_key
             .verify(transcript, &signature)
             .map_err(|_| FederationError::SetupSignatureVerificationFailed { context })
@@ -391,11 +390,9 @@ impl FederationSetupProtocolVersions {
             ),
         ] {
             if found != expected {
-                return Err(FederationError::SetupVersionMismatch {
-                    component,
-                    expected,
-                    found,
-                });
+                return Err(FederationError::version_mismatch(
+                    component, expected, found,
+                ));
             }
         }
         Ok(())
@@ -1795,11 +1792,11 @@ fn is_iroh_setup_url(value: &MintUrl) -> bool {
 
 fn validate_setup_version(component: &'static str, found: u16) -> Result<()> {
     if found != FEDERATION_SETUP_PROTOCOL_VERSION {
-        return Err(FederationError::SetupVersionMismatch {
+        return Err(FederationError::version_mismatch(
             component,
-            expected: FEDERATION_SETUP_PROTOCOL_VERSION,
+            FEDERATION_SETUP_PROTOCOL_VERSION,
             found,
-        });
+        ));
     }
     Ok(())
 }
@@ -1816,11 +1813,7 @@ fn validate_nonzero_identifier(context: &'static str, value: [u8; 32]) -> Result
 
 fn ensure_size(artifact: &'static str, found: usize, max: usize) -> Result<()> {
     if found > max {
-        return Err(FederationError::SetupSizeLimitExceeded {
-            artifact,
-            found,
-            max,
-        });
+        return Err(FederationError::too_large(artifact, found, max));
     }
     Ok(())
 }

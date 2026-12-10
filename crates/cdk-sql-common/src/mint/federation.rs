@@ -43,14 +43,17 @@ macro_rules! federation_aleph_bft_finalized_item_select {
     };
 }
 
+mod aleph_bft;
 mod application;
 #[cfg(feature = "federation-bark")]
 mod bark_projection;
 #[cfg(feature = "federation-bark")]
 mod bark_store;
+mod checkpoint;
 mod dkg;
 mod frost_wallet;
 mod journal;
+mod retention;
 mod setup;
 mod state_transfer;
 
@@ -69,13 +72,12 @@ use cdk_common::database::Error;
 use cdk_common::federation::FederationOperation;
 use cdk_common::federation::{
     federation_state_snapshot_digest, FederationAlephBftFinalizedItem,
-    FederationAlephBftFinalizedItemStatus, FederationAlephBftOrderedOperationGroup,
-    FederationAlephBftPendingOperationRecord, FederationApplicationDigest,
-    FederationApplicationOperation, FederationApplicationState, FederationCheckpoint,
-    FederationCheckpointFrontier, FederationCheckpointId, FederationCheckpointKind,
-    FederationCheckpointQuorum, FederationCheckpointSignature, FederationConfigDigest,
-    FederationConfigSnapshot, FederationDkgActivationRequest, FederationDkgCeremonyId,
-    FederationDkgCeremonyRecord, FederationDkgMemberKeysetShare,
+    FederationAlephBftOrderedOperationGroup, FederationAlephBftPendingOperationRecord,
+    FederationApplicationDigest, FederationApplicationOperation, FederationApplicationState,
+    FederationCheckpoint, FederationCheckpointFrontier, FederationCheckpointId,
+    FederationCheckpointKind, FederationCheckpointQuorum, FederationCheckpointSignature,
+    FederationConfigDigest, FederationConfigSnapshot, FederationDkgActivationRequest,
+    FederationDkgCeremonyId, FederationDkgCeremonyRecord, FederationDkgMemberKeysetShare,
     FederationDkgParticipantCommitment, FederationDkgParticipantCommitmentReveal,
     FederationDkgParticipantState, FederationDkgSecretShareRequest, FederationDkgTranscriptHash,
     FederationDkgTranscriptSignatureRequest, FederationFinalizedItemDigest,
@@ -90,11 +92,10 @@ use cdk_common::federation::{
     FederationPaymentObservationRecord, FederationRetentionFloor, FederationSetupActivation,
     FederationSetupApproval, FederationSetupCoordinatorPhase, FederationSetupEnrollment,
     FederationSetupId, FederationSetupInvitationId, FederationSetupInvitationRecord,
-    FederationSetupInvitationState, FederationSetupLocalRole, FederationSetupManifest,
-    FederationSetupParticipantPhase, FederationSetupProposal, FederationSetupRecord,
-    FederationSetupSession, FederationSignatureShareRecord, FederationStateSnapshotInfo,
-    FederationStateSnapshotRow, FederationStateTransferWindowBounds, MemberId,
-    VerifiedFederationCheckpointQuorum, VerifiedFederationStateTransferWindow,
+    FederationSetupInvitationState, FederationSetupManifest, FederationSetupProposal,
+    FederationSetupRecord, FederationSetupSession, FederationSignatureShareRecord,
+    FederationStateSnapshotInfo, FederationStateSnapshotRow, FederationStateTransferWindowBounds,
+    MemberId, VerifiedFederationCheckpointQuorum, VerifiedFederationStateTransferWindow,
     FEDERATION_OPERATION_VALIDITY_SESSIONS,
 };
 use cdk_common::quote_id::QuoteId;
@@ -113,7 +114,7 @@ use super::completed_operations::get_completed_operations_by_ids_inner;
 use super::quotes::{get_federation_melt_quotes_inner, get_federation_mint_quote_states_inner};
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::DatabaseExecutor;
-use crate::pool::DatabasePool;
+use crate::pool::{DatabasePool, PooledResource};
 use crate::stmt::{query, Column};
 use crate::{
     column_as_binary, column_as_nullable_string, column_as_number, column_as_string, unpack_into,
@@ -130,13 +131,95 @@ const FEDERATION_FROST_DKG_CONFIRMATION_RECORD: &str = "confirmation";
 const FEDERATION_ALEPH_BFT_ACTIVE_SESSION_KEY: &str = "active";
 const FEDERATION_CHECKPOINT_STATE_KEY: &str = "active";
 
-fn status_to_str(status: FederationOperationStatus) -> &'static str {
-    match status {
-        FederationOperationStatus::Accepted => "accepted",
-        FederationOperationStatus::Applied => "applied",
-        FederationOperationStatus::Rejected => "rejected",
-        FederationOperationStatus::Failed => "failed",
+impl<RM> SQLMintDatabase<RM>
+where
+    RM: DatabasePool + 'static,
+{
+    async fn conn(&self) -> Result<PooledResource<RM>, Error> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))
     }
+}
+
+fn sql_i64(label: &str, value: u64) -> Result<i64, Error> {
+    i64::try_from(value).map_err(|_| Error::Internal(format!("Federation {label} exceeds SQL i64")))
+}
+
+fn optional_u64_row(row: Option<Vec<Column>>) -> Result<Option<u64>, Error> {
+    match row.and_then(|row| row.into_iter().next()) {
+        None | Some(Column::Null) => Ok(None),
+        Some(col) => Ok(Some(column_as_number!(col))),
+    }
+}
+
+fn decode_json_column<T>(column: &Column, label: &str) -> Result<T, Error>
+where
+    T: DeserializeOwned,
+{
+    serde_json::from_str(&column_as_string!(column))
+        .map_err(|e| Error::Internal(format!("Invalid federation {label} JSON: {e}")))
+}
+
+fn decode_checked_row_1<K, T, FKey, FCheck>(
+    row: Vec<Column>,
+    label: &str,
+    parse_key: FKey,
+    check: FCheck,
+) -> Result<T, Error>
+where
+    K: core::fmt::Display + PartialEq,
+    T: DeserializeOwned,
+    FKey: FnOnce(Column) -> Result<K, Error>,
+    FCheck: FnOnce(&T) -> K,
+{
+    unpack_into!(let (key_col, payload_json) = row);
+    let expected = parse_key(key_col)?;
+    let value: T = decode_json_column(&payload_json, label)?;
+    let found = check(&value);
+    if found != expected {
+        return Err(Error::Internal(format!(
+            "Federation {label} key mismatch: expected={expected}, found={found}"
+        )));
+    }
+    Ok(value)
+}
+
+fn decode_checked_row_2<K1, K2, T, FK1, FK2, FC1, FC2>(
+    row: Vec<Column>,
+    label: &str,
+    parse_k1: FK1,
+    parse_k2: FK2,
+    check_1: FC1,
+    check_2: FC2,
+) -> Result<T, Error>
+where
+    K1: core::fmt::Display + PartialEq,
+    K2: core::fmt::Display + PartialEq,
+    T: DeserializeOwned,
+    FK1: FnOnce(Column) -> Result<K1, Error>,
+    FK2: FnOnce(Column) -> Result<K2, Error>,
+    FC1: FnOnce(&T) -> K1,
+    FC2: FnOnce(&T) -> K2,
+{
+    unpack_into!(let (k1_col, k2_col, payload_json) = row);
+    let expected_1 = parse_k1(k1_col)?;
+    let expected_2 = parse_k2(k2_col)?;
+    let value: T = decode_json_column(&payload_json, label)?;
+    let found_1 = check_1(&value);
+    if found_1 != expected_1 {
+        return Err(Error::Internal(format!(
+            "Federation {label} primary key mismatch: expected={expected_1}, found={found_1}"
+        )));
+    }
+    let found_2 = check_2(&value);
+    if found_2 != expected_2 {
+        return Err(Error::Internal(format!(
+            "Federation {label} secondary key mismatch: expected={expected_2}, found={found_2}"
+        )));
+    }
+    Ok(value)
 }
 
 fn status_from_str(status: &str) -> Result<FederationOperationStatus, Error> {
@@ -148,37 +231,6 @@ fn status_from_str(status: &str) -> Result<FederationOperationStatus, Error> {
         other => Err(Error::Internal(format!(
             "Invalid federation operation status: {other}"
         ))),
-    }
-}
-
-fn payment_observation_context_to_str(
-    context: FederationPaymentObservationContext,
-) -> &'static str {
-    match context {
-        FederationPaymentObservationContext::MintQuote => "mint_quote",
-        FederationPaymentObservationContext::MeltQuote => "melt_quote",
-    }
-}
-
-fn aleph_bft_finalized_item_status_to_str(
-    status: FederationAlephBftFinalizedItemStatus,
-) -> &'static str {
-    match status {
-        FederationAlephBftFinalizedItemStatus::Accepted => "accepted",
-        FederationAlephBftFinalizedItemStatus::DuplicateOperation => "duplicate_operation",
-        FederationAlephBftFinalizedItemStatus::RejectedInvalidOperation => {
-            "rejected_invalid_operation"
-        }
-        FederationAlephBftFinalizedItemStatus::RejectedInvalidRecoveryBarrier => {
-            "rejected_invalid_recovery_barrier"
-        }
-    }
-}
-
-fn checkpoint_kind_to_str(kind: FederationCheckpointKind) -> &'static str {
-    match kind {
-        FederationCheckpointKind::Scheduled => "scheduled",
-        FederationCheckpointKind::Recovery => "recovery",
     }
 }
 
@@ -450,10 +502,10 @@ fn sql_row_to_federation_aleph_bft_finalized_item(
         ));
     }
     let status = column_as_string!(&status);
-    if aleph_bft_finalized_item_status_to_str(item.status) != status {
+    if item.status.as_str() != status {
         return Err(Error::Internal(format!(
             "Federation AlephBFT finalized item status mismatch: expected={status}, found={}",
-            aleph_bft_finalized_item_status_to_str(item.status)
+            item.status.as_str()
         )));
     }
     let unit_body_hash = column_as_string!(&unit_body_hash);
@@ -535,264 +587,6 @@ fn sql_row_to_federation_aleph_bft_pending_operation(
     })
 }
 
-fn sql_row_to_federation_dkg_commitment(
-    row: Vec<Column>,
-) -> Result<FederationDkgParticipantCommitment, Error> {
-    unpack_into!(let (member_id, payload_json) = row);
-    let member_id = sql_member_id(member_id)?;
-    let commitment = serde_json::from_str::<FederationDkgParticipantCommitment>(
-        &column_as_string!(&payload_json),
-    )
-    .map_err(|e| Error::Internal(format!("Invalid federation DKG commitment JSON: {e}")))?;
-    if commitment.member_id != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG commitment member mismatch: expected={member_id}, found={}",
-            commitment.member_id
-        )));
-    }
-
-    Ok(commitment)
-}
-
-fn sql_row_to_federation_dkg_ceremony(
-    row: Vec<Column>,
-) -> Result<FederationDkgCeremonyRecord, Error> {
-    unpack_into!(let (ceremony_id, payload_json) = row);
-    let ceremony_id = FederationDkgCeremonyId::from_hex(column_as_string!(&ceremony_id))
-        .map_err(|e| Error::Internal(format!("Invalid federation DKG ceremony ID: {e}")))?;
-    let ceremony =
-        serde_json::from_str::<FederationDkgCeremonyRecord>(&column_as_string!(&payload_json))
-            .map_err(|e| Error::Internal(format!("Invalid federation DKG ceremony JSON: {e}")))?;
-    if ceremony.ceremony_id != ceremony_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG ceremony ID mismatch: expected={ceremony_id}, found={}",
-            ceremony.ceremony_id
-        )));
-    }
-    Ok(ceremony)
-}
-
-fn sql_row_to_federation_dkg_reveal(
-    row: Vec<Column>,
-) -> Result<FederationDkgParticipantCommitmentReveal, Error> {
-    unpack_into!(let (member_id, payload_json) = row);
-    let member_id = sql_member_id(member_id)?;
-    let reveal = serde_json::from_str::<FederationDkgParticipantCommitmentReveal>(
-        &column_as_string!(&payload_json),
-    )
-    .map_err(|e| Error::Internal(format!("Invalid federation DKG reveal JSON: {e}")))?;
-    if reveal.member_id != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG reveal member mismatch: expected={member_id}, found={}",
-            reveal.member_id
-        )));
-    }
-
-    Ok(reveal)
-}
-
-fn sql_row_to_federation_dkg_participant_state(
-    row: Vec<Column>,
-) -> Result<FederationDkgParticipantState, Error> {
-    unpack_into!(let (ceremony_id, member_id, payload_json) = row);
-    let ceremony_id = FederationDkgCeremonyId::from_hex(column_as_string!(&ceremony_id))
-        .map_err(|e| Error::Internal(format!("Invalid federation DKG ceremony ID: {e}")))?;
-    let member_id = sql_member_id(member_id)?;
-    let state =
-        serde_json::from_str::<FederationDkgParticipantState>(&column_as_string!(&payload_json))
-            .map_err(|e| {
-                Error::Internal(format!(
-                    "Invalid federation DKG participant state JSON: {e}"
-                ))
-            })?;
-    if state.ceremony_id() != ceremony_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG participant-state ceremony mismatch: expected={ceremony_id}, found={}",
-            state.ceremony_id()
-        )));
-    }
-    if state.member_id() != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG participant-state member mismatch: expected={member_id}, found={}",
-            state.member_id()
-        )));
-    }
-
-    Ok(state)
-}
-
-fn sql_row_to_federation_dkg_secret_share(
-    row: Vec<Column>,
-) -> Result<FederationDkgSecretShareRequest, Error> {
-    unpack_into!(let (sender_id, receiver_id, payload_json) = row);
-    let sender_id = sql_member_id(sender_id)?;
-    let receiver_id = sql_member_id(receiver_id)?;
-    let secret_share =
-        serde_json::from_str::<FederationDkgSecretShareRequest>(&column_as_string!(&payload_json))
-            .map_err(|e| {
-                Error::Internal(format!("Invalid federation DKG secret share JSON: {e}"))
-            })?;
-    if secret_share.sender != sender_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG secret share sender mismatch: expected={sender_id}, found={}",
-            secret_share.sender
-        )));
-    }
-    if secret_share.receiver != receiver_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG secret share receiver mismatch: expected={receiver_id}, found={}",
-            secret_share.receiver
-        )));
-    }
-
-    Ok(secret_share)
-}
-
-fn sql_row_to_federation_dkg_member_keyset_share(
-    row: Vec<Column>,
-) -> Result<FederationDkgMemberKeysetShare, Error> {
-    unpack_into!(let (keyset_id, member_id, payload_json) = row);
-    let keyset_id = column_as_string!(&keyset_id);
-    let member_id = sql_member_id(member_id)?;
-    let share = serde_json::from_str::<FederationDkgMemberKeysetShare>(&column_as_string!(
-        &payload_json
-    ))
-    .map_err(|e| Error::Internal(format!("Invalid federation DKG keyset share JSON: {e}")))?;
-    if share.keyset.id.to_string() != keyset_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG keyset share id mismatch: expected={keyset_id}, found={}",
-            share.keyset.id
-        )));
-    }
-    if share.member_id != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG keyset share member mismatch: expected={member_id}, found={}",
-            share.member_id
-        )));
-    }
-
-    Ok(share)
-}
-
-fn sql_row_to_federation_dkg_transcript_signature(
-    row: Vec<Column>,
-) -> Result<FederationDkgTranscriptSignatureRequest, Error> {
-    unpack_into!(let (transcript_hash, member_id, payload_json) = row);
-    let transcript_hash =
-        FederationDkgTranscriptHash::from_hex(column_as_string!(&transcript_hash))
-            .map_err(|e| Error::Internal(format!("Invalid federation DKG transcript hash: {e}")))?;
-    let member_id = sql_member_id(member_id)?;
-    let signature = serde_json::from_str::<FederationDkgTranscriptSignatureRequest>(
-        &column_as_string!(&payload_json),
-    )
-    .map_err(|e| {
-        Error::Internal(format!(
-            "Invalid federation DKG transcript signature JSON: {e}"
-        ))
-    })?;
-    if signature.transcript_hash != transcript_hash {
-        return Err(Error::Internal(format!(
-            "Federation DKG transcript signature hash mismatch: expected={transcript_hash}, found={}",
-            signature.transcript_hash
-        )));
-    }
-    if signature.signer != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG transcript signature member mismatch: expected={member_id}, found={}",
-            signature.signer
-        )));
-    }
-
-    Ok(signature)
-}
-
-fn sql_row_to_federation_dkg_activation(
-    row: Vec<Column>,
-) -> Result<FederationDkgActivationRequest, Error> {
-    unpack_into!(let (ceremony_id, member_id, payload_json) = row);
-    let ceremony_id = FederationDkgCeremonyId::from_hex(column_as_string!(&ceremony_id))
-        .map_err(|e| Error::Internal(format!("Invalid federation DKG ceremony ID: {e}")))?;
-    let member_id = sql_member_id(member_id)?;
-    let activation =
-        serde_json::from_str::<FederationDkgActivationRequest>(&column_as_string!(&payload_json))
-            .map_err(|e| Error::Internal(format!("Invalid federation DKG activation JSON: {e}")))?;
-    if activation.ceremony_id != ceremony_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG activation ceremony mismatch: expected={ceremony_id}, found={}",
-            activation.ceremony_id
-        )));
-    }
-    if activation.signer != member_id {
-        return Err(Error::Internal(format!(
-            "Federation DKG activation member mismatch: expected={member_id}, found={}",
-            activation.signer
-        )));
-    }
-
-    Ok(activation)
-}
-
-fn federation_dkg_conflict_error(phase: &str, member_id: MemberId) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG {phase} for member {member_id}"
-    ))
-}
-
-fn federation_dkg_ceremony_conflict_error(ceremony_id: FederationDkgCeremonyId) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG ceremony lifecycle record for {ceremony_id}"
-    ))
-}
-
-fn federation_dkg_member_keyset_share_conflict_error(
-    share: &FederationDkgMemberKeysetShare,
-) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG keyset share for member {} keyset {}",
-        share.member_id, share.keyset.id
-    ))
-}
-
-fn federation_dkg_participant_state_conflict_error(state: &FederationDkgParticipantState) -> Error {
-    Error::Internal(format!(
-        "Conflicting local federation DKG participant state for member {} ceremony {}",
-        state.member_id(),
-        state.ceremony_id()
-    ))
-}
-
-fn federation_dkg_secret_share_conflict_error(
-    contribution: &FederationDkgSecretShareRequest,
-) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG secret share from member {} to member {}",
-        contribution.sender, contribution.receiver
-    ))
-}
-
-fn federation_signature_share_conflict_error(share: &FederationSignatureShareRecord) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation signature share for operation {} output {} member {}",
-        share.operation_id, share.output_index, share.member_id
-    ))
-}
-
-fn federation_aleph_bft_finalized_item_conflict_error(
-    item: &FederationAlephBftFinalizedItem,
-) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation AlephBFT finalized item at accepted index {}",
-        item.accepted_item_index
-    ))
-}
-
-fn federation_config_conflict_error(config: &FederationConfigSnapshot) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation config for federation {}",
-        config.federation_id
-    ))
-}
-
 fn is_dkg_finalization_config_update(
     existing: &FederationConfigSnapshot,
     replacement: &FederationConfigSnapshot,
@@ -812,22 +606,6 @@ fn is_dkg_finalization_config_update(
     stripped_replacement.setup_transcript = None;
     stripped_replacement.frost_wallet = None;
     stripped_replacement == existing.config
-}
-
-fn federation_dkg_transcript_signature_conflict_error(
-    signature: &FederationDkgTranscriptSignatureRequest,
-) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG transcript signature for member {} transcript {}",
-        signature.signer, signature.transcript_hash
-    ))
-}
-
-fn federation_dkg_activation_conflict_error(activation: &FederationDkgActivationRequest) -> Error {
-    Error::Internal(format!(
-        "Conflicting federation DKG activation for member {} ceremony {}",
-        activation.signer, activation.ceremony_id
-    ))
 }
 
 fn sql_row_to_federation_checkpoint(row: Vec<Column>) -> Result<FederationCheckpoint, Error> {
