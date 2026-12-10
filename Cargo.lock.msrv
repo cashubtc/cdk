@@ -4434,9 +4434,9 @@ dependencies = [
 
 [[package]]
 name = "lightning"
-version = "0.2.8"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cb355abfb61d8ffe201cd5ce6b3e4304c9a897b05988ceed71987f9514fb642"
+checksum = "3fd50998b780ffc8322f90be71739062db230ddd2575e3ef368e46044e178fa0"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",
@@ -4479,9 +4479,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-invoice"
-version = "0.34.1"
+version = "0.34.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d83bd798e04ab9eecc8bbef1fa17d3808859bcdc0406bd16c55d51c8834444"
+checksum = "69cb0572e2e1e7ed94b32f6532a0a5e22b6ebeb479488737917e26380247bc37"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",
@@ -4491,9 +4491,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-liquidity"
-version = "0.2.7"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75947be75873138097adb72c080a853ad576a295ac63f73d8fbeb07543c136b1"
+checksum = "17b341bd5fbd8587fde6fef4b4b5d01e1051c37c9bb7899ca966f0f813f34c1a"
 dependencies = [
  "bitcoin",
  "chrono",
@@ -4529,9 +4529,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-persister"
-version = "0.2.3"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c374a770c3654b00fe3b57e30e79416fb30d773b4fefeea231171d3a82dfa1b"
+checksum = "ffc2a2db6171b0fa5f415297f0cf51953b5b669bed83964733ab005bf53c7043"
 dependencies = [
  "bitcoin",
  "lightning",
@@ -4553,9 +4553,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-transaction-sync"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbcb06ccc3abb415465c396448562a811e4405ea3da893c52ccda31d3ed853ad"
+checksum = "ea1f31446aea434dce51f727107196ff0191f826523841424f6e82454caed8eb"
 dependencies = [
  "bitcoin",
  "electrum-client 0.24.2",
@@ -4567,9 +4567,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-types"
-version = "0.3.5"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c77c676d4a34cceb2ae3756916e446b4d17f9430a24107e099981f0f9aec77e6"
+checksum = "3e048314d982a533496633f9e386d3c2b61c0ee2b486b402f176435ab5064a29"
 dependencies = [
  "bitcoin",
 ]
