@@ -78,6 +78,7 @@ impl WalletSagaState {
         match self {
             WalletSagaState::Send(s) => match s {
                 SendSagaState::ProofsReserved => "proofs_reserved",
+                SendSagaState::Confirming => "confirming",
                 SendSagaState::TokenCreated => "token_created",
                 SendSagaState::RollingBack => "rolling_back",
             },
@@ -95,6 +96,7 @@ impl WalletSagaState {
             },
             WalletSagaState::Melt(s) => match s {
                 MeltSagaState::ProofsReserved => "proofs_reserved",
+                MeltSagaState::Confirming => "confirming",
                 MeltSagaState::MeltRequested => "melt_requested",
                 MeltSagaState::PaymentPending => "payment_pending",
             },

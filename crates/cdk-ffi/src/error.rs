@@ -41,6 +41,15 @@ pub enum FfiError {
         /// Transport delivery failure.
         error_message: String,
     },
+
+    /// A prepared send or melt whose confirm or cancel already ran.
+    ///
+    /// Prepare the operation again to get a handle that owns its own proofs.
+    #[error("Prepared operation {operation_id} was already used")]
+    PreparedOperationUsed {
+        /// Operation that the first call owns.
+        operation_id: String,
+    },
 }
 
 impl FfiError {

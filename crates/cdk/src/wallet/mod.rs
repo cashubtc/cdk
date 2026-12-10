@@ -50,6 +50,8 @@ pub use mint_connector::{
 };
 mod balance;
 mod builder;
+#[cfg(test)]
+pub mod faulty_database;
 mod issue;
 mod keysets;
 mod melt;

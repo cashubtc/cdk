@@ -33,6 +33,7 @@
 //! | `[skipped]` | Payment still pending, will retry on next recovery |
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cdk_common::amount::SplitTarget;
 use cdk_common::dhke::construct_proofs;
@@ -881,9 +882,24 @@ impl<'a> MeltSaga<'a, Prepared> {
     ///
     /// - `skip_swap`: If true, skips the pre-melt swap and sends proofs directly.
     ///
+    /// Claims the saga into `Confirming` before any of it. The nested swap
+    /// leaves the parent untouched while it runs, so a second confirm reading
+    /// a prepared melt, or a cancel, would otherwise release the inputs under
+    /// a swap the mint is already settling and strand its outputs with no saga
+    /// to recover them.
+    ///
     /// # Compensation
     ///
-    /// On failure, compensations revert proof states and release the quote.
+    /// No melt reaches the mint here, so a failure releases the quote and the
+    /// operation's proofs through [`Wallet::claim_and_compensate_melt`], which
+    /// reads them back from storage rather than from the saga's own queue:
+    /// [`MeltSaga::from_prepared`] rebuilds the saga with that queue empty, so
+    /// on the path the FFI takes it would release nothing.
+    ///
+    /// The exception is a swap that reported the mint may hold the inputs,
+    /// since releasing inputs the mint may have spent is the one unsafe
+    /// direction; that one is left to recovery. A swap that failed before its
+    /// request went out releases here like anything else.
     #[instrument(skip_all)]
     pub async fn request_melt_with_options(
         mut self,
@@ -900,261 +916,319 @@ impl<'a> MeltSaga<'a, Prepared> {
             options.skip_swap
         );
 
-        let keyset_policy = self.state_data.keyset_policy;
-        let active_keyset_id = self
-            .wallet
-            .active_keyset_with_policy(keyset_policy)
-            .await?
-            .id;
-        let mut final_proofs = self.state_data.proofs.clone();
-
-        // Handle proofs_to_swap based on skip_swap option
-        if !self.state_data.proofs_to_swap.is_empty() {
-            if options.skip_swap {
-                // Skip swap: use proofs_to_swap directly
-                // The mint will return change from the melt
-                tracing::debug!(
-                    "Skipping swap, using {} proofs directly (total: {})",
-                    self.state_data.proofs_to_swap.len(),
-                    self.state_data.proofs_to_swap.total_amount()?,
-                );
-                final_proofs.extend(self.state_data.proofs_to_swap.clone());
-            } else {
-                // Current behavior: swap first to get optimal denominations
-                // The swap's own outputs charge an input fee that must be
-                // paid out of the swapped value, otherwise `final_proofs`
-                // lands short of `amount + fee_reserve + actual_input_fee`
-                // and the melt is refused after the swap fee is spent
-                // (#2772). Solve `T = needed + fee(split(T))` to a fixed
-                // point; `input_fee` stays as the floor so a conservative
-                // prepare-side reservation is never dropped.
-                let needed = quote_info
-                    .amount
-                    .checked_add(quote_info.fee_reserve)
-                    .ok_or(Error::AmountOverflow)?;
-                let mut target_swap_amount =
-                    needed.checked_add(input_fee).ok_or(Error::AmountOverflow)?;
-                let swap_output_fees = self
-                    .wallet
-                    .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
-                    .await?;
-                let mut target_converged = false;
-                for _ in 0..MELT_INPUT_FEE_FIXED_POINT_LIMIT {
-                    let count = target_swap_amount.split(&swap_output_fees)?.len() as u64;
-                    let fee = self
-                        .wallet
-                        .get_keyset_count_fee_with_policy(&active_keyset_id, count, keyset_policy)
-                        .await?;
-                    let next = needed.checked_add(fee).ok_or(Error::AmountOverflow)?;
-                    if next <= target_swap_amount {
-                        target_converged = true;
-                        break;
-                    }
-                    target_swap_amount = next;
-                }
-                if !target_converged {
-                    // No target covers its own outputs' fee. Refuse before the
-                    // swap goes out, so its fee is not spent on a melt the
-                    // wallet already knows it cannot afford.
-                    self.compensate().await;
-                    return Err(Error::InsufficientFunds);
-                }
-
-                tracing::debug!(
-                    "Swapping {} proofs (total: {}) for target amount {}",
-                    self.state_data.proofs_to_swap.len(),
-                    self.state_data.proofs_to_swap.total_amount()?,
-                    target_swap_amount
-                );
-
-                if let Some(swapped) = self
-                    .wallet
-                    .swap_no_reserve(
-                        Some(target_swap_amount),
-                        SplitTarget::None,
-                        self.state_data.proofs_to_swap.clone(),
-                        None,
-                        false,
-                        false,
-                    )
-                    .await?
-                {
-                    final_proofs.extend(swapped);
-                }
-            }
-        }
-
-        // Recalculate the actual input_fee based on final_proofs
-        let actual_input_fee = self.wallet.get_proofs_fee(&final_proofs).await?.total;
-        let inputs_needed_amount = quote_info
-            .amount
-            .checked_add(quote_info.fee_reserve)
-            .ok_or(Error::AmountOverflow)?
-            .checked_add(actual_input_fee)
-            .ok_or(Error::AmountOverflow)?;
-
-        let proofs_total = final_proofs.total_amount()?;
-        if proofs_total < inputs_needed_amount {
-            // Insufficient funds - execute compensations
-            self.compensate().await;
-            return Err(Error::InsufficientFunds);
-        }
-
-        // Set proofs to Pending state before making melt request
-        let final_proof_ys = final_proofs.ys()?;
-        let existing_proofs = self
-            .wallet
-            .localstore
-            .get_proofs_by_ys(final_proof_ys)
-            .await?;
-        let mut proofs_info = final_proofs
-            .clone()
-            .into_iter()
-            .map(|p| {
-                ProofInfo::new_with_operations(
-                    p,
-                    self.wallet.mint_url.clone(),
-                    State::Pending,
-                    self.wallet.unit.clone(),
-                    Some(operation_id),
-                    None,
-                )
-            })
-            .collect::<Result<Vec<ProofInfo>, _>>()?;
-        for proof_info in &mut proofs_info {
-            proof_info.derivation_index = existing_proofs
-                .iter()
-                .find(|existing| existing.y == proof_info.y)
-                .and_then(|existing| existing.derivation_index);
-        }
-
-        self.wallet
-            .localstore
-            .update_proofs(proofs_info, vec![])
-            .await?;
-
-        // Add compensation to revert the new proofs if the saga fails later
-        add_compensation(
-            &mut self.compensations,
-            Box::new(RevertProofReservation {
-                localstore: self.wallet.localstore.clone(),
-                proof_ys: final_proofs.ys()?,
-                saga_id: operation_id,
-            }),
-        )
-        .await;
-
-        // Calculate change accounting for input fees
-        let change_amount = proofs_total - quote_info.amount - actual_input_fee;
-
-        let premint_secrets = if change_amount <= Amount::ZERO {
-            PreMintSecrets::new(active_keyset_id)
-        } else {
-            let num_secrets =
-                ((u64::from(change_amount) as f64).log2().ceil() as u64).max(1) as u32;
-
-            let new_counter = self
-                .wallet
-                .localstore
-                .increment_keyset_counter(&active_keyset_id, num_secrets)
-                .await?;
-
-            let count = new_counter - num_secrets;
-
-            PreMintSecrets::from_seed_blank(
-                active_keyset_id,
-                count,
-                &self.wallet.seed,
-                change_amount,
-            )?
-        };
-
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
-
-        let change_blinded_messages = if change_amount > Amount::ZERO {
-            Some(premint_secrets.blinded_messages())
-        } else {
-            None
-        };
-
-        let final_proof_ys = final_proofs.ys()?;
-
-        // Update saga state to MeltRequested BEFORE making the melt call
-        let mut saga = self.state_data.saga.clone();
-        saga.update_state(WalletSagaState::Melt(MeltSagaState::MeltRequested));
-        if let OperationData::Melt(ref mut data) = saga.data {
-            data.counter_start = Some(counter_start);
-            data.counter_end = Some(counter_end);
-            data.change_amount = if change_amount > Amount::ZERO {
-                Some(change_amount)
-            } else {
-                None
-            };
-            data.final_proof_ys = Some(final_proof_ys);
-            data.change_blinded_messages = change_blinded_messages.clone();
-        }
-
-        let metadata = match &saga.data {
-            OperationData::Melt(data) => data.metadata.clone(),
-            _ => HashMap::new(),
-        };
-
-        if !self.wallet.localstore.update_saga(saga.clone()).await? {
+        let mut claimed = self.state_data.saga.clone();
+        claimed.update_state(WalletSagaState::Melt(MeltSagaState::Confirming));
+        if !self.wallet.localstore.update_saga(claimed.clone()).await? {
             return Err(Error::ConcurrentUpdate);
         }
 
-        self.wallet
-            .upsert_transaction(Transaction {
-                mint_url: self.wallet.mint_url.clone(),
-                direction: TransactionDirection::Outgoing,
-                amount: quote_info.amount,
-                fee: quote_info.fee_reserve,
-                unit: self.wallet.unit.clone(),
-                ys: final_proofs.ys()?,
-                timestamp: unix_time(),
-                memo: None,
-                metadata,
-                quote_id: Some(quote_info.id.clone()),
-                payment_request: Some(quote_info.request.clone()),
-                payment_proof: None,
-                payment_method: Some(quote_info.payment_method.clone()),
-                saga_id: Some(operation_id),
-                status: TransactionStatus::Pending,
-            })
-            .await?;
+        let mut swap_outcome_unknown = false;
 
-        Ok(MeltSaga {
-            wallet: self.wallet,
-            compensations: self.compensations,
-            state_data: MeltRequested {
+        let logic_res = async {
+            let keyset_policy = self.state_data.keyset_policy;
+            let active_keyset_id = self
+                .wallet
+                .active_keyset_with_policy(keyset_policy)
+                .await?
+                .id;
+            let mut final_proofs = self.state_data.proofs.clone();
+
+            // Handle proofs_to_swap based on skip_swap option
+            if !self.state_data.proofs_to_swap.is_empty() {
+                if options.skip_swap {
+                    // Skip swap: use proofs_to_swap directly
+                    // The mint will return change from the melt
+                    tracing::debug!(
+                        "Skipping swap, using {} proofs directly (total: {})",
+                        self.state_data.proofs_to_swap.len(),
+                        self.state_data.proofs_to_swap.total_amount()?,
+                    );
+                    final_proofs.extend(self.state_data.proofs_to_swap.clone());
+                } else {
+                    // Current behavior: swap first to get optimal denominations
+                    // The swap's own outputs charge an input fee that must be
+                    // paid out of the swapped value, otherwise `final_proofs`
+                    // lands short of `amount + fee_reserve + actual_input_fee`
+                    // and the melt is refused after the swap fee is spent
+                    // (#2772). Solve `T = needed + fee(split(T))` to a fixed
+                    // point; `input_fee` stays as the floor so a conservative
+                    // prepare-side reservation is never dropped.
+                    let needed = quote_info
+                        .amount
+                        .checked_add(quote_info.fee_reserve)
+                        .ok_or(Error::AmountOverflow)?;
+                    let mut target_swap_amount =
+                        needed.checked_add(input_fee).ok_or(Error::AmountOverflow)?;
+                    let swap_output_fees = self
+                        .wallet
+                        .get_keyset_fees_and_amounts_by_id_with_policy(
+                            active_keyset_id,
+                            keyset_policy,
+                        )
+                        .await?;
+                    let mut target_converged = false;
+                    for _ in 0..MELT_INPUT_FEE_FIXED_POINT_LIMIT {
+                        let count = target_swap_amount.split(&swap_output_fees)?.len() as u64;
+                        let fee = self
+                            .wallet
+                            .get_keyset_count_fee_with_policy(
+                                &active_keyset_id,
+                                count,
+                                keyset_policy,
+                            )
+                            .await?;
+                        let next = needed.checked_add(fee).ok_or(Error::AmountOverflow)?;
+                        if next <= target_swap_amount {
+                            target_converged = true;
+                            break;
+                        }
+                        target_swap_amount = next;
+                    }
+                    if !target_converged {
+                        // No target covers its own outputs' fee. Refuse before the
+                        // swap goes out, so its fee is not spent on a melt the
+                        // wallet already knows it cannot afford.
+                        return Err(Error::InsufficientFunds);
+                    }
+
+                    tracing::debug!(
+                        "Swapping {} proofs (total: {}) for target amount {}",
+                        self.state_data.proofs_to_swap.len(),
+                        self.state_data.proofs_to_swap.total_amount()?,
+                        target_swap_amount
+                    );
+
+                    let mint_state_unknown = AtomicBool::new(false);
+                    let swapped = self
+                        .wallet
+                        .swap_no_reserve(
+                            Some(target_swap_amount),
+                            SplitTarget::None,
+                            self.state_data.proofs_to_swap.clone(),
+                            None,
+                            false,
+                            false,
+                            operation_id,
+                            &mint_state_unknown,
+                        )
+                        .await;
+                    swap_outcome_unknown = mint_state_unknown.load(Ordering::Relaxed);
+
+                    if let Some(swapped_proofs) = swapped? {
+                        final_proofs.extend(swapped_proofs);
+                    }
+                }
+            }
+
+            // Recalculate the actual input_fee based on final_proofs
+            let actual_input_fee = self.wallet.get_proofs_fee(&final_proofs).await?.total;
+            let inputs_needed_amount = quote_info
+                .amount
+                .checked_add(quote_info.fee_reserve)
+                .ok_or(Error::AmountOverflow)?
+                .checked_add(actual_input_fee)
+                .ok_or(Error::AmountOverflow)?;
+
+            let proofs_total = final_proofs.total_amount()?;
+            if proofs_total < inputs_needed_amount {
+                return Err(Error::InsufficientFunds);
+            }
+
+            // Set proofs to Pending state before making melt request
+            let final_proof_ys = final_proofs.ys()?;
+            let existing_proofs = self
+                .wallet
+                .localstore
+                .get_proofs_by_ys(final_proof_ys)
+                .await?;
+            let mut proofs_info = final_proofs
+                .clone()
+                .into_iter()
+                .map(|p| {
+                    ProofInfo::new_with_operations(
+                        p,
+                        self.wallet.mint_url.clone(),
+                        State::Pending,
+                        self.wallet.unit.clone(),
+                        Some(operation_id),
+                        None,
+                    )
+                })
+                .collect::<Result<Vec<ProofInfo>, _>>()?;
+            for proof_info in &mut proofs_info {
+                proof_info.derivation_index = existing_proofs
+                    .iter()
+                    .find(|existing| existing.y == proof_info.y)
+                    .and_then(|existing| existing.derivation_index);
+            }
+
+            self.wallet
+                .localstore
+                .update_proofs(proofs_info, vec![])
+                .await?;
+
+            // Add compensation to revert the new proofs if the saga fails later
+            add_compensation(
+                &mut self.compensations,
+                Box::new(RevertProofReservation {
+                    localstore: self.wallet.localstore.clone(),
+                    proof_ys: final_proofs.ys()?,
+                    saga_id: operation_id,
+                }),
+            )
+            .await;
+
+            // Calculate change accounting for input fees
+            let change_amount = proofs_total - quote_info.amount - actual_input_fee;
+
+            let premint_secrets = if change_amount <= Amount::ZERO {
+                PreMintSecrets::new(active_keyset_id)
+            } else {
+                let num_secrets =
+                    ((u64::from(change_amount) as f64).log2().ceil() as u64).max(1) as u32;
+
+                let new_counter = self
+                    .wallet
+                    .localstore
+                    .increment_keyset_counter(&active_keyset_id, num_secrets)
+                    .await?;
+
+                let count = new_counter - num_secrets;
+
+                PreMintSecrets::from_seed_blank(
+                    active_keyset_id,
+                    count,
+                    &self.wallet.seed,
+                    change_amount,
+                )?
+            };
+
+            // Get counter range for recovery
+            let counter_end = self
+                .wallet
+                .localstore
+                .increment_keyset_counter(&active_keyset_id, 0)
+                .await?;
+            let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+
+            let change_blinded_messages = if change_amount > Amount::ZERO {
+                Some(premint_secrets.blinded_messages())
+            } else {
+                None
+            };
+
+            let final_proof_ys = final_proofs.ys()?;
+
+            // Update saga state to MeltRequested BEFORE making the melt call
+            let mut saga = claimed.clone();
+            saga.update_state(WalletSagaState::Melt(MeltSagaState::MeltRequested));
+            if let OperationData::Melt(ref mut data) = saga.data {
+                data.counter_start = Some(counter_start);
+                data.counter_end = Some(counter_end);
+                data.change_amount = if change_amount > Amount::ZERO {
+                    Some(change_amount)
+                } else {
+                    None
+                };
+                data.final_proof_ys = Some(final_proof_ys);
+                data.change_blinded_messages = change_blinded_messages.clone();
+            }
+
+            let metadata = match &saga.data {
+                OperationData::Melt(data) => data.metadata.clone(),
+                _ => HashMap::new(),
+            };
+
+            if !self.wallet.localstore.update_saga(saga.clone()).await? {
+                return Err(Error::ConcurrentUpdate);
+            }
+
+            self.wallet
+                .upsert_transaction(Transaction {
+                    mint_url: self.wallet.mint_url.clone(),
+                    direction: TransactionDirection::Outgoing,
+                    amount: quote_info.amount,
+                    fee: quote_info.fee_reserve,
+                    unit: self.wallet.unit.clone(),
+                    ys: final_proofs.ys()?,
+                    timestamp: unix_time(),
+                    memo: None,
+                    metadata,
+                    quote_id: Some(quote_info.id.clone()),
+                    payment_request: Some(quote_info.request.clone()),
+                    payment_proof: None,
+                    payment_method: Some(quote_info.payment_method.clone()),
+                    saga_id: Some(operation_id),
+                    status: TransactionStatus::Pending,
+                })
+                .await?;
+
+            Ok(MeltRequested {
                 operation_id,
                 quote: quote_info,
                 final_proofs,
                 premint_secrets,
-            },
-        })
-    }
+            })
+        }
+        .await;
 
-    /// Execute compensations and cancel the melt.
-    async fn compensate(self) {
-        // Move compensations out of self to iterate while owning self
-        let mut compensations = self.compensations;
-        while let Some(action) = compensations.pop_front() {
-            if let Err(e) = action.execute().await {
-                tracing::warn!("Compensation {} failed: {}", action.name(), e);
+        match logic_res {
+            Ok(state_data) => Ok(MeltSaga {
+                wallet: self.wallet,
+                compensations: self.compensations,
+                state_data,
+            }),
+            Err(e) => {
+                if swap_outcome_unknown {
+                    tracing::warn!(
+                        "Melt saga {} failed with the swap outcome unknown: {}. Leaving its proofs to recovery.",
+                        operation_id,
+                        e
+                    );
+                } else {
+                    match self
+                        .wallet
+                        .claim_and_compensate_melt(&operation_id, &[MeltSagaState::Confirming])
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => tracing::warn!(
+                            "Melt saga {} failed with {} but another task holds it. Leaving its proofs to recovery.",
+                            operation_id,
+                            e
+                        ),
+                        Err(cleanup) => tracing::warn!(
+                            "Failed to release melt saga {} after {}: {}",
+                            operation_id,
+                            e,
+                            cleanup
+                        ),
+                    }
+                }
+                Err(e)
             }
         }
     }
 
     /// Cancel the prepared melt and release reserved proofs.
+    ///
+    /// Goes through the same claim a confirm takes, and releases what the
+    /// operation owns in storage rather than the queue this saga carries: that
+    /// queue is empty on the path the FFI takes, and a cancel that wrote the
+    /// proofs it was handed would hand back inputs a confirm in flight is
+    /// already swapping.
     pub async fn cancel(self) -> Result<(), Error> {
-        self.compensate().await;
+        let operation_id = self.state_data.operation_id;
+        tracing::info!("Cancelling prepared melt for operation {}", operation_id);
+
+        if !self
+            .wallet
+            .claim_and_compensate_melt(&operation_id, &[MeltSagaState::ProofsReserved])
+            .await?
+        {
+            return Err(Error::ConcurrentUpdate);
+        }
+
         Ok(())
     }
 }
@@ -1594,17 +1668,19 @@ mod tests {
     use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
     use cdk_common::nuts::{CurrencyUnit, State};
     use cdk_common::wallet::{
-        KeysetLoadPolicy, MeltPrepareOptions, OperationData, TransactionStatus,
+        KeysetLoadPolicy, MeltPrepareOptions, MeltSagaState, OperationData, TransactionStatus,
+        WalletSaga, WalletSagaState,
     };
     use cdk_common::{MeltQuoteOnchainResponse, MeltQuoteResponse, MeltQuoteState, PaymentMethod};
     use uuid::Uuid;
 
-    use super::{construct_proofs, finalize_melt_common, MeltSaga, MeltSagaResult};
+    use super::{construct_proofs, finalize_melt_common, MeltSaga, MeltSagaResult, Wallet};
     use crate::nuts::{BlindSignature, PreMintSecrets};
     use crate::wallet::saga::new_compensations;
     use crate::wallet::test_utils::{
-        create_test_db, create_test_wallet_with_mock, make_inactive_keyset, test_keyset,
-        test_keyset_id, test_melt_quote, test_mint_url, test_proof_info, MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, make_inactive_keyset, mint_signing_keyset,
+        test_keyset, test_keyset_id, test_melt_quote, test_mint_url, test_proof_info,
+        MockMintConnector,
     };
     use crate::wallet::MeltConfirmOptions;
     use crate::{Amount, Error};
@@ -1639,7 +1715,7 @@ mod tests {
 
         let client = Arc::new(MockMintConnector::new());
         client.reset_default_mint_state();
-        let mut keyset = crate::wallet::test_utils::test_keyset();
+        let mut keyset = test_keyset();
         keyset.input_fee_ppk = 0;
         client.set_active_keyset(keyset);
         let wallet = Arc::new(create_test_wallet_with_mock(db.clone(), client).await);
@@ -2621,6 +2697,575 @@ mod tests {
             result.is_ok(),
             "melt refused after swap: {:?}",
             result.err()
+        );
+    }
+
+    /// Nothing between the swap and the melt request reaches the mint, so an
+    /// error there has to release the quote and the swapped proofs rather than
+    /// hold both until recovery. It goes through `from_prepared` because that
+    /// is the path the FFI takes: the saga's own compensation queue is empty
+    /// there, so cleanup has to come from storage.
+    #[tokio::test]
+    async fn melt_failing_after_its_swap_releases_the_quote_and_the_swapped_proofs() {
+        let free = mint_signing_keyset(0);
+        let rotated = mint_signing_keyset(1000);
+
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(free.id, 2048, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(prepared.state_data.proofs_to_swap.len(), 1);
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("prepare persisted the saga");
+        let rebuilt = MeltSaga::from_prepared(
+            &wallet,
+            operation_id,
+            prepared.state_data.quote.clone(),
+            prepared.state_data.proofs.clone(),
+            prepared.state_data.proofs_to_swap.clone(),
+            prepared.state_data.input_fee,
+            prepared.state_data.input_fee_without_swap,
+            stale,
+        );
+
+        let mut deactivated = free.clone();
+        deactivated.active = Some(false);
+        mock_client.set_mint_keys_response(Ok(vec![deactivated, rotated]));
+        mock_client.push_post_swap_response(Err(Error::InactiveKeyset));
+
+        let err = rebuilt
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err(
+                "the retry signs proofs that cost more to melt than the melt was sized for",
+            );
+        assert!(
+            matches!(err, Error::InsufficientFunds),
+            "expected InsufficientFunds, got: {err:?}"
+        );
+
+        assert!(
+            !mock_client.captured_swap_requests().is_empty(),
+            "the swap has to have settled for this to be the post-swap window"
+        );
+
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the swapped proofs come back rather than waiting for recovery"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(2048),
+            "the free keyset charged nothing, so the whole input is spendable again"
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(
+            quote.used_by_operation.is_none(),
+            "the quote is free to retry, not held until recovery"
+        );
+    }
+
+    /// The release above has to be claimed, because the same window is reached
+    /// by a second confirm of one prepared melt: `PreparedMelt::confirm` takes
+    /// `&self`, so two callers can both read `ProofsReserved` and the loser's
+    /// claim is what fails. The winner is already posting the melt with those
+    /// proofs, so releasing them would hand the wallet proofs the mint is
+    /// spending and leave nothing for `wait_pending_melt` to settle.
+    #[tokio::test]
+    async fn melt_losing_a_confirm_race_leaves_the_proofs_to_the_winner() {
+        let free = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(free.id, 2048, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("prepare persisted the saga");
+        let rebuilt = MeltSaga::from_prepared(
+            &wallet,
+            operation_id,
+            prepared.state_data.quote.clone(),
+            prepared.state_data.proofs.clone(),
+            prepared.state_data.proofs_to_swap.clone(),
+            prepared.state_data.input_fee,
+            prepared.state_data.input_fee_without_swap,
+            stale.clone(),
+        );
+
+        let mut winner = stale;
+        winner.update_state(WalletSagaState::Melt(MeltSagaState::MeltRequested));
+        assert!(
+            wallet.localstore.update_saga(winner).await.unwrap(),
+            "the winner takes the version by advancing the saga, the write it \
+             makes right before the melt goes out"
+        );
+
+        let err = rebuilt
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("the saga write fails once the winner has the version");
+        assert!(
+            matches!(err, Error::ConcurrentUpdate),
+            "expected ConcurrentUpdate, got: {err:?}"
+        );
+
+        let owned = db.get_reserved_proofs(&operation_id).await.unwrap();
+        assert!(
+            !owned.is_empty(),
+            "the melt in flight still has to own its proofs"
+        );
+        assert!(
+            owned
+                .iter()
+                .all(|proof| matches!(proof.state, State::Reserved | State::Pending)),
+            "the loser must not hand back proofs the winner is melting: {:?}",
+            owned.iter().map(|proof| proof.state).collect::<Vec<_>>()
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert_eq!(
+            quote.used_by_operation,
+            Some(operation_id.to_string()),
+            "the winner's quote reservation survives the loser's cleanup"
+        );
+        let saga = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the saga has to survive for the winner and recovery to settle it");
+        assert_eq!(
+            saga.state,
+            WalletSagaState::Melt(MeltSagaState::MeltRequested)
+        );
+    }
+
+    /// Only the mint can tell that a keyset it still lists as active was
+    /// deactivated, so the swap retries on a keyset the melt never sized
+    /// against. A dearer one makes the swapped proofs cost more to melt than
+    /// they hold, and the melt is refused after the swap already settled.
+    /// Its outputs have to come back to the wallet rather than sit reserved.
+    #[tokio::test]
+    async fn melt_refused_after_its_swap_releases_the_swapped_proofs() {
+        let free = mint_signing_keyset(0);
+        let rotated = mint_signing_keyset(1000);
+        let rotated_id = rotated.id;
+
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(free.id, 2048, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(prepared.state_data.proofs_to_swap.len(), 1);
+
+        let mut deactivated = free.clone();
+        deactivated.active = Some(false);
+        mock_client.set_mint_keys_response(Ok(vec![deactivated, rotated]));
+        mock_client.push_post_swap_response(Err(Error::InactiveKeyset));
+
+        let err = prepared
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err(
+                "the retry signs proofs that cost more to melt than the melt was sized for",
+            );
+        assert!(
+            matches!(err, Error::InsufficientFunds),
+            "expected InsufficientFunds, got: {err:?}"
+        );
+
+        let requests = mock_client.captured_swap_requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the swap has to retry for this to be a test of the retry"
+        );
+        assert!(
+            requests[1]
+                .outputs()
+                .iter()
+                .all(|output| output.keyset_id == rotated_id),
+            "the retry signs on the rotated keyset, which the melt never sized against"
+        );
+
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the swapped proofs are released, not stranded"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(2048),
+            "the free keyset charged nothing, so the whole input comes back spendable"
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(
+            quote.used_by_operation.is_none(),
+            "a refused melt leaves the quote free to retry"
+        );
+    }
+
+    /// Leave the operation claimed the way a confirm does before its swap.
+    async fn claim_for_recovery(wallet: &Wallet, operation_id: &uuid::Uuid) -> WalletSaga {
+        let mut claimed = wallet
+            .localstore
+            .get_saga(operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared melt persisted its saga");
+        claimed.update_state(WalletSagaState::Melt(MeltSagaState::Confirming));
+        assert!(wallet
+            .localstore
+            .update_saga(claimed.clone())
+            .await
+            .unwrap());
+        claimed
+    }
+
+    /// A confirm claims the operation before its nested swap, so a second
+    /// confirm has nothing to release. Without the claim it released the
+    /// operation's proofs and deleted the saga under the swap in flight, and
+    /// the outputs the mint then signed were left reserved with no saga to
+    /// recover them.
+    #[tokio::test]
+    async fn melt_a_failing_confirm_leaves_a_swap_in_flight_alone() {
+        let free = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(free.id, 2048, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.state_data.proofs_to_swap.len(),
+            1,
+            "the window to protect is the one a nested swap is in"
+        );
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("prepare persisted the saga");
+        let second = MeltSaga::from_prepared(
+            &wallet,
+            operation_id,
+            prepared.state_data.quote.clone(),
+            prepared.state_data.proofs.clone(),
+            prepared.state_data.proofs_to_swap.clone(),
+            prepared.state_data.input_fee,
+            prepared.state_data.input_fee_without_swap,
+            stale,
+        );
+
+        mock_client.hold_swap();
+
+        let winner = prepared.request_melt_with_options(MeltConfirmOptions::default());
+        let loser = async {
+            mock_client.swap_entered().await;
+            let result = second
+                .request_melt_with_options(MeltConfirmOptions::default())
+                .await
+                .map(|_| ());
+            mock_client.release_swap();
+            result
+        };
+        let (winner, loser) = tokio::join!(winner, loser);
+
+        winner
+            .map(|_| ())
+            .expect("the confirm that claimed the operation still finishes");
+
+        let err = loser.expect_err("the second confirm does not hold the operation");
+        assert!(
+            matches!(err, Error::ConcurrentUpdate),
+            "expected ConcurrentUpdate, got: {err:?}"
+        );
+
+        let owned = db.get_reserved_proofs(&operation_id).await.unwrap();
+        assert!(
+            !owned.is_empty(),
+            "the melt in flight still has to own its proofs"
+        );
+        assert!(
+            owned.iter().all(|proof| proof.state == State::Pending),
+            "the loser must not hand back proofs the winner is melting: {:?}",
+            owned.iter().map(|proof| proof.state).collect::<Vec<_>>()
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert_eq!(
+            quote.used_by_operation,
+            Some(operation_id.to_string()),
+            "the winner's quote reservation survives the loser's cleanup"
+        );
+        assert_eq!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .expect("the saga survives for the winner and recovery to settle it")
+                .state,
+            WalletSagaState::Melt(MeltSagaState::MeltRequested),
+            "the loser must not roll the winner back or delete it"
+        );
+    }
+
+    /// Cancel releases what the operation owns in storage rather than the
+    /// caller's copy, so a cancel racing a confirm has to lose the operation or
+    /// it hands back proofs the mint is being asked to melt.
+    #[tokio::test]
+    async fn melt_a_cancel_cannot_release_a_confirm_in_flight() {
+        let free = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(free.id, 2048, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        let operation_id = prepared.operation_id();
+
+        mock_client.hold_swap();
+
+        let confirming = prepared.request_melt_with_options(MeltConfirmOptions::default());
+        let cancelling = async {
+            mock_client.swap_entered().await;
+            let result = wallet.cancel_prepared_melt(operation_id).await;
+            mock_client.release_swap();
+            result
+        };
+        let (confirming, cancelling) = tokio::join!(confirming, cancelling);
+
+        confirming
+            .map(|_| ())
+            .expect("the confirm that claimed the operation still finishes");
+
+        let err = cancelling.expect_err("a cancel cannot take an operation a confirm holds");
+        assert!(
+            matches!(err, Error::InvalidOperationState),
+            "expected InvalidOperationState, got: {err:?}"
+        );
+
+        let owned = db.get_reserved_proofs(&operation_id).await.unwrap();
+        assert!(
+            owned.iter().all(|proof| proof.state == State::Pending),
+            "the cancel must not hand back proofs the melt is about to spend: {:?}",
+            owned.iter().map(|proof| proof.state).collect::<Vec<_>>()
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert_eq!(
+            quote.used_by_operation,
+            Some(operation_id.to_string()),
+            "the quote stays with the melt in flight"
+        );
+    }
+
+    /// A confirm that died leaves the saga claimed. Its inputs may be anywhere,
+    /// so recovery releases them only on the mint's word that they are unspent.
+    #[tokio::test]
+    async fn melt_recovery_releases_a_claimed_melt_the_mint_never_took() {
+        let free = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let input = test_proof_info(free.id, 2048, test_mint_url());
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        let operation_id = prepared.operation_id();
+        let claimed = claim_for_recovery(&wallet, &operation_id).await;
+
+        mock_client.set_proof_state(input_y, State::Unspent);
+
+        let finalized = wallet
+            .resume_melt_saga(&claimed)
+            .await
+            .expect("recovery settles a claimed melt")
+            .expect("the operation is rolled back rather than left pending");
+        assert_eq!(finalized.state(), MeltQuoteState::Unpaid);
+
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(2048),
+            "an input the mint never took is spendable again"
+        );
+        assert!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the released saga is gone"
+        );
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(
+            quote.used_by_operation.is_none(),
+            "the quote is free to retry"
+        );
+    }
+
+    /// The nested swap can settle at the mint without its write landing. The
+    /// inputs are still reserved to the melt then, and recovery that released
+    /// them would show the wallet a balance the mint has already taken.
+    #[tokio::test]
+    async fn melt_recovery_keeps_what_the_mint_took_from_a_claimed_melt() {
+        let free = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let input = test_proof_info(free.id, 2048, test_mint_url());
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        let operation_id = prepared.operation_id();
+        let claimed = claim_for_recovery(&wallet, &operation_id).await;
+
+        mock_client.set_proof_state(input_y, State::Spent);
+
+        wallet
+            .resume_melt_saga(&claimed)
+            .await
+            .expect("recovery settles a claimed melt")
+            .expect("the operation is rolled back rather than left pending");
+
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::ZERO,
+            "what the mint spent must not come back as spendable"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "and it must not stay reserved to a saga that is gone"
+        );
+        assert_eq!(
+            wallet
+                .localstore
+                .get_proofs_by_ys(vec![input_y])
+                .await
+                .unwrap()
+                .first()
+                .expect("the input is still on record")
+                .state,
+            State::Spent,
+            "the input is recorded as the mint reports it"
         );
     }
 }

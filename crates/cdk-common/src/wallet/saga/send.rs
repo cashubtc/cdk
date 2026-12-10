@@ -13,6 +13,10 @@ use crate::{Amount, Error};
 pub enum SendSagaState {
     /// Proofs selected and reserved for sending, ready to create token
     ProofsReserved,
+    /// A confirm owns the operation and holds it across its nested swap, so no
+    /// second confirm, cancel or recovery pass can release inputs the mint may
+    /// already have spent.
+    Confirming,
     /// Token created and ready to share, proofs marked as pending spent awaiting claim
     TokenCreated,
     /// Rollback in progress, reclaiming proofs via swap (transient state)
@@ -23,6 +27,7 @@ impl std::fmt::Display for SendSagaState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SendSagaState::ProofsReserved => write!(f, "proofs_reserved"),
+            SendSagaState::Confirming => write!(f, "confirming"),
             SendSagaState::TokenCreated => write!(f, "token_created"),
             SendSagaState::RollingBack => write!(f, "rolling_back"),
         }
@@ -34,6 +39,7 @@ impl std::str::FromStr for SendSagaState {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "proofs_reserved" => Ok(SendSagaState::ProofsReserved),
+            "confirming" => Ok(SendSagaState::Confirming),
             "token_created" => Ok(SendSagaState::TokenCreated),
             "rolling_back" => Ok(SendSagaState::RollingBack),
             _ => Err(Error::InvalidOperationState),

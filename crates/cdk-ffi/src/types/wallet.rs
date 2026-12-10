@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cdk_common::bitcoin;
@@ -542,11 +543,31 @@ impl From<cdk::wallet::NUT13Options> for NUT13Options {
     }
 }
 
+/// Give the one confirm or cancel a prepared operation allows to the first
+/// caller that asks for it.
+///
+/// The FFI objects sit behind an `Arc` and clone their fields per call, so a
+/// second call would otherwise reach the operation's proofs while the first
+/// call still holds them.
+fn claim_single_use(used: &AtomicBool, operation_id: uuid::Uuid) -> Result<(), FfiError> {
+    if used.swap(true, Ordering::SeqCst) {
+        return Err(FfiError::PreparedOperationUsed {
+            operation_id: operation_id.to_string(),
+        });
+    }
+
+    Ok(())
+}
+
 /// FFI-compatible PreparedSend
 ///
 /// This wraps the data from a prepared send operation along with a reference
 /// to the wallet. The actual PreparedSend<'a> from cdk has a lifetime parameter
 /// that doesn't work with FFI, so we store the wallet and cached data separately.
+///
+/// Confirm or cancel it one time only: the operation reserves its proofs once,
+/// and a later call on the same handle gets
+/// [`FfiError::PreparedOperationUsed`].
 #[derive(uniffi::Object)]
 pub struct PreparedSend {
     wallet: std::sync::Arc<cdk::Wallet>,
@@ -557,6 +578,7 @@ pub struct PreparedSend {
     proofs_to_send: cdk::nuts::Proofs,
     swap_fee: Amount,
     send_fee: Amount,
+    used: AtomicBool,
 }
 
 impl std::fmt::Debug for PreparedSend {
@@ -583,6 +605,7 @@ impl PreparedSend {
             proofs_to_send: prepared.proofs_to_send().clone(),
             swap_fee: prepared.swap_fee().into(),
             send_fee: prepared.send_fee().into(),
+            used: AtomicBool::new(false),
         }
     }
 }
@@ -621,6 +644,8 @@ impl PreparedSend {
         self: std::sync::Arc<Self>,
         memo: Option<String>,
     ) -> Result<Token, FfiError> {
+        claim_single_use(&self.used, self.operation_id)?;
+
         let send_memo = memo.map(|m| cdk::wallet::SendMemo::for_token(&m));
         let token = self
             .wallet
@@ -641,6 +666,8 @@ impl PreparedSend {
 
     /// Cancel the prepared send operation
     pub async fn cancel(self: std::sync::Arc<Self>) -> Result<(), FfiError> {
+        claim_single_use(&self.used, self.operation_id)?;
+
         self.wallet
             .cancel_send(
                 self.operation_id,
@@ -771,6 +798,10 @@ pub enum MeltConfirmOutcome {
 /// This wraps the data from a prepared melt operation along with a reference
 /// to the wallet. The actual PreparedMelt<'a> from cdk has a lifetime parameter
 /// that doesn't work with FFI, so we store the wallet and cached data separately.
+///
+/// Confirm or cancel it one time only: the operation reserves its proofs once,
+/// and a later call on the same handle gets
+/// [`FfiError::PreparedOperationUsed`].
 #[derive(uniffi::Object)]
 pub struct PreparedMelt {
     wallet: Arc<cdk::Wallet>,
@@ -782,6 +813,7 @@ pub struct PreparedMelt {
     input_fee: Amount,
     input_fee_without_swap: Amount,
     metadata: HashMap<String, String>,
+    used: AtomicBool,
 }
 
 impl std::fmt::Debug for PreparedMelt {
@@ -807,6 +839,7 @@ impl PreparedMelt {
             input_fee: prepared.input_fee().into(),
             input_fee_without_swap: prepared.input_fee_without_swap().into(),
             metadata: prepared.metadata().clone(),
+            used: AtomicBool::new(false),
         }
     }
 
@@ -814,6 +847,8 @@ impl PreparedMelt {
         &self,
         options: MeltConfirmOptions,
     ) -> Result<MeltConfirmOutcome, FfiError> {
+        claim_single_use(&self.used, self.operation_id)?;
+
         let outcome = self
             .wallet
             .confirm_prepared_melt_prefer_async_with_options(
@@ -939,6 +974,8 @@ impl PreparedMelt {
         &self,
         options: MeltConfirmOptions,
     ) -> Result<FinalizedMelt, FfiError> {
+        claim_single_use(&self.used, self.operation_id)?;
+
         let finalized = self
             .wallet
             .confirm_prepared_melt_with_options(
@@ -975,13 +1012,9 @@ impl PreparedMelt {
 
     /// Cancel the prepared melt and release reserved proofs
     pub async fn cancel(&self) -> Result<(), FfiError> {
-        self.wallet
-            .cancel_prepared_melt(
-                self.operation_id,
-                self.proofs.clone(),
-                self.proofs_to_swap.clone(),
-            )
-            .await?;
+        claim_single_use(&self.used, self.operation_id)?;
+
+        self.wallet.cancel_prepared_melt(self.operation_id).await?;
         Ok(())
     }
 }
@@ -1135,6 +1168,21 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(preimage));
+    }
+
+    #[test]
+    fn a_prepared_operation_is_single_use() {
+        let used = AtomicBool::new(false);
+        let operation_id = uuid::Uuid::new_v4();
+
+        claim_single_use(&used, operation_id).expect("the first call owns the operation");
+
+        let err = claim_single_use(&used, operation_id)
+            .expect_err("a second call must not reach the operation's proofs");
+        assert!(
+            matches!(err, FfiError::PreparedOperationUsed { .. }),
+            "expected PreparedOperationUsed, got: {err:?}"
+        );
     }
 
     #[test]
