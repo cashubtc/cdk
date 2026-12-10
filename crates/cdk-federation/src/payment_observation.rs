@@ -1250,9 +1250,6 @@ impl FederationPaymentObserver {
         }
 
         let submitted = Box::pin(self.drive_active_direct_quotes(state, direct, trigger)).await?;
-        // A dispatched quote has only started an attempt; its task reports
-        // its own progress. Counting it here made every dispatch look like a
-        // submitted observation.
         self.dispatch_classified_quotes(state, background, trigger, queued_at)
             .await?;
         Ok(submitted)
@@ -1335,22 +1332,24 @@ impl FederationPaymentObserver {
     /// the task starts neither dispatches it a second time nor finds it due.
     /// Saturation in one lane skips only further quotes in that lane so unpaid
     /// incoming waits never block ready claims, outgoing melts, or direct probes.
+    ///
+    /// A dispatched quote has only started an attempt, and its task reports
+    /// its own progress, so dispatching submits nothing by itself.
     async fn dispatch_classified_quotes(
         &self,
         state: &FederationNode,
         quotes: Vec<ClassifiedPaymentQuote>,
         trigger: FederationPaymentObservationTrigger,
         queued_at: Instant,
-    ) -> Result<usize, cdk::Error> {
+    ) -> Result<(), cdk::Error> {
         let Some(federation_config) = state.mint.federation_config() else {
-            return Ok(0);
+            return Ok(());
         };
         if quotes.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let member_id = federation_config.member_id();
         let db = state.mint.localstore();
-        let mut dispatched = 0_usize;
         let mut saturated_lanes = [false; 4];
         let event_driven = matches!(
             trigger,
@@ -1452,9 +1451,8 @@ impl FederationPaymentObserver {
                     ),
                 }
             });
-            dispatched = dispatched.saturating_add(1);
         }
-        Ok(dispatched)
+        Ok(())
     }
 
     /// Reserve a quote task permit in `lane` and the quote's attempt lease together.
@@ -1967,7 +1965,8 @@ impl FederationPaymentObserver {
             FederationPaymentObservationTrigger::BackendNotified,
             Instant::now(),
         )
-        .await
+        .await?;
+        Ok(0)
     }
 
     async fn dispatch_accepted_wake(
@@ -1982,7 +1981,8 @@ impl FederationPaymentObserver {
             .classify_and_filter_active_quotes(state, vec![wake.quote], trigger, wake.priority)
             .await?;
         self.dispatch_classified_quotes(state, classified, trigger, queued_at)
-            .await
+            .await?;
+        Ok(0)
     }
 
     /// Fast-path scheduled wakeup driven directly from the in-memory priority
@@ -2029,7 +2029,8 @@ impl FederationPaymentObserver {
             FederationPaymentObservationTrigger::Scheduled,
             Instant::now(),
         )
-        .await
+        .await?;
+        Ok(0)
     }
 
     async fn scheduled_quotes(&self, state: &FederationNode) -> Result<usize, cdk::Error> {
