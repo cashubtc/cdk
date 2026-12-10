@@ -128,6 +128,7 @@ attic-push:
     '.#deps-rusqlite-compat-max'
     '.#examples'
     '.#python-bindings'
+    '.#cdk-ffi-python'
     '.#dart-bindings'
     '.#kotlin-bindings'
     '.#go-bindings'
@@ -183,6 +184,7 @@ ci-cache-build:
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
     '.#python-bindings' \
+    '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings'
@@ -199,6 +201,7 @@ ci-cache-push:
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
     '.#python-bindings' \
+    '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings' \
@@ -1437,48 +1440,63 @@ binding-python:
   # tag is read back off this file from there.
   INSTALLED="${PWD}/${PKG_DIR}/libcdk_ffi.${LIB_EXT}"
 
-  echo "🔨 Building cdk-ffi-python..."
-  # Plain release, unlike the release workflow's release-ffi: the LTO that
-  # profile turns on costs minutes and changes nothing a local wheel is for.
-  #
-  # The cdylib path comes out of cargo's own JSON: a configured target triple
-  # (CARGO_BUILD_TARGET, or build.target in any config.toml) moves the artifact
-  # under target/<triple>/, which an assumed path does not survive.
-  BUILT=$(cargo build --locked --release -p cdk-ffi-python --message-format=json-render-diagnostics \
-    | python3 -c 'import json,sys; libs=[f for line in sys.stdin for msg in [json.loads(line)] if msg.get("reason") == "compiler-artifact" and (msg.get("target") or {}).get("name") == "cdk_ffi_python" for f in msg.get("filenames") or [] if f.endswith(sys.argv[1])]; print(libs[-1] if libs else "")' ".${LIB_EXT}")
+  if [[ -n "${CDK_PYTHON_BINDINGS_DIR:-}" ]]; then
+    echo "📦 Using prebuilt cdk-ffi-python bindings from ${CDK_PYTHON_BINDINGS_DIR}..."
+    BUILT="${CDK_PYTHON_BINDINGS_DIR}/libcdk_ffi_python.${LIB_EXT}"
+    GENERATED="${CDK_PYTHON_BINDINGS_DIR}/cdk_ffi.py"
+    if [[ ! -f "$BUILT" ]]; then
+      echo "error: prebuilt library not found at $BUILT" >&2
+      exit 1
+    fi
+    if [[ ! -f "$GENERATED" ]]; then
+      echo "error: prebuilt bindings not found at $GENERATED" >&2
+      exit 1
+    fi
+  else
+    echo "🔨 Building cdk-ffi-python..."
+    # Plain release, unlike the release workflow's release-ffi: the LTO that
+    # profile turns on costs minutes and changes nothing a local wheel is for.
+    #
+    # The cdylib path comes out of cargo's own JSON: a configured target triple
+    # (CARGO_BUILD_TARGET, or build.target in any config.toml) moves the artifact
+    # under target/<triple>/, which an assumed path does not survive.
+    BUILT=$(cargo build --locked --release -p cdk-ffi-python --message-format=json-render-diagnostics \
+      | python3 -c 'import json,sys; libs=[f for line in sys.stdin for msg in [json.loads(line)] if msg.get("reason") == "compiler-artifact" and (msg.get("target") or {}).get("name") == "cdk_ffi_python" for f in msg.get("filenames") or [] if f.endswith(sys.argv[1])]; print(libs[-1] if libs else "")' ".${LIB_EXT}")
 
-  if [[ ! -f "$BUILT" ]]; then
-    echo "error: cargo reported no cdk-ffi-python cdylib ending in .${LIB_EXT}" >&2
-    exit 1
+    if [[ ! -f "$BUILT" ]]; then
+      echo "error: cargo reported no cdk-ffi-python cdylib ending in .${LIB_EXT}" >&2
+      exit 1
+    fi
+
+    # The Linux platform tag below is read off the interpreter rather than off the
+    # library, so a foreign triple would hand pip a wheel tagged for the host with
+    # a library it cannot load. Refuse it here instead.
+    HOST_TRIPLE=$(rustc -vV | awk '/^host:/ { print $2 }')
+    TARGET_DIR=$(cargo metadata --format-version 1 --no-deps \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    case "${BUILT#"${TARGET_DIR}"/}" in
+      release/* | "${HOST_TRIPLE}"/release/*) ;;
+      *)
+        echo "error: $BUILT was not built for the host triple $HOST_TRIPLE." >&2
+        echo "  This recipe builds the wheel for the machine it runs on;" >&2
+        echo "  cross-built wheels come from the release workflow." >&2
+        exit 1
+        ;;
+    esac
+
+    echo "🔨 Generating Python bindings..."
+    rm -rf bindings/python/generated-bindings
+    mkdir -p bindings/python/generated-bindings
+    cargo run --locked --release -p cdk-ffi-python --bin uniffi-bindgen-python -- \
+      generate \
+      --library "$BUILT" \
+      --language python \
+      --out-dir bindings/python/generated-bindings \
+      --no-format
+    GENERATED="bindings/python/generated-bindings/cdk_ffi.py"
   fi
 
-  # The Linux platform tag below is read off the interpreter rather than off the
-  # library, so a foreign triple would hand pip a wheel tagged for the host with
-  # a library it cannot load. Refuse it here instead.
-  HOST_TRIPLE=$(rustc -vV | awk '/^host:/ { print $2 }')
-  TARGET_DIR=$(cargo metadata --format-version 1 --no-deps \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-  case "${BUILT#"${TARGET_DIR}"/}" in
-    release/* | "${HOST_TRIPLE}"/release/*) ;;
-    *)
-      echo "error: $BUILT was not built for the host triple $HOST_TRIPLE." >&2
-      echo "  This recipe builds the wheel for the machine it runs on;" >&2
-      echo "  cross-built wheels come from the release workflow." >&2
-      exit 1
-      ;;
-  esac
-
-  echo "🔨 Generating Python bindings..."
-  rm -rf bindings/python/generated-bindings
-  mkdir -p bindings/python/generated-bindings
-  cargo run --locked --release -p cdk-ffi-python --bin uniffi-bindgen-python -- \
-    generate \
-    --library "$BUILT" \
-    --language python \
-    --out-dir bindings/python/generated-bindings \
-    --no-format
-
-  if ! grep -q "class Wallet" bindings/python/generated-bindings/cdk_ffi.py; then
+  if ! grep -q "class Wallet" "$GENERATED"; then
     echo "error: uniffi-bindgen produced no usable bindings." >&2
     echo "  It reads the component interface from the library's symbol table," >&2
     echo "  so a fully stripped build yields nothing. Strip after generating," >&2
@@ -1488,10 +1506,15 @@ binding-python:
 
   echo "📦 Assembling the package..."
   rm -rf bindings/python/build bindings/python/dist
+  find bindings/python -name '*.egg-info' -type d -prune -exec rm -rf {} +
+  rm -f "${PKG_DIR}/cdk_ffi.py"
   find "$PKG_DIR" -type f \
     \( -name '*.so' -o -name '*.dylib' \) -delete
-  cp bindings/python/generated-bindings/cdk_ffi.py "${PKG_DIR}/cdk_ffi.py"
+  cp "$GENERATED" "${PKG_DIR}/cdk_ffi.py"
   cp "$BUILT" "$INSTALLED"
+  # Prebuilt files copied out of the Nix store are read-only, which would block
+  # strip and subsequent runs from overwriting them.
+  chmod u+w "${PKG_DIR}/cdk_ffi.py" "$INSTALLED"
 
   # Best effort: a missing strip costs size, not correctness.
   if command -v strip >/dev/null 2>&1; then
@@ -1505,9 +1528,9 @@ binding-python:
 
   cd bindings/python
 
-  # The nix ffi shell already provides build and wheel. Elsewhere the system
-  # interpreter is often externally managed and refuses installs, so fall back
-  # to a throwaway venv rather than touching it.
+  # The nix ffi shell already provides build, setuptools and wheel. Elsewhere
+  # the system interpreter is often externally managed and refuses installs, so
+  # fall back to a throwaway venv rather than touching it.
   if python3 -c 'import build, wheel' 2>/dev/null; then
     PY=python3
   else
@@ -1522,8 +1545,15 @@ binding-python:
     PY="$BUILD_VENV/bin/python"
   fi
 
+  BUILD_ARGS=(--wheel)
+  # Use pinned build dependencies offline when setuptools>=77 (required by
+  # pyproject.toml) is already present in $PY, avoiding a PyPI venv fetch.
+  if "$PY" -c 'import importlib.metadata, setuptools; raise SystemExit(0 if int(importlib.metadata.version("setuptools").split(".")[0]) >= 77 else 1)' 2>/dev/null; then
+    BUILD_ARGS+=(--no-isolation)
+  fi
+
   echo "📦 Building wheel..."
-  "$PY" -m build --wheel
+  "$PY" -m build "${BUILD_ARGS[@]}"
 
   # The library is loaded with ctypes rather than linked as a CPython
   # extension, so the wheel is valid for any Python 3 and is retagged to say so.

@@ -18,11 +18,6 @@ SETTLEMENT_DELAY_SECONDS = int(
     os.environ.get("CDK_PYTHON_MINT_SETTLEMENT_DELAY_SECONDS") or "3"
 )
 
-requires_mint = pytest.mark.skipif(
-    not LIVE_MINT_URL,
-    reason="Set CDK_PYTHON_TEST_MINT_URL to run live mint tests",
-)
-
 
 def build_wallet(mint_url=OFFLINE_MINT_URL, config=None, store_path=":memory:"):
     """Build a wallet backed by a fresh SQLite store."""
