@@ -253,14 +253,21 @@ impl Mint {
                         "signing retry actor is not the current or next canonical actor",
                     ));
                 }
-                let expected = FederationBarkActionTransition::signing_attempt_advanced(
-                    plan_operation_id,
-                    action.latest_operation_id,
-                    &plan,
-                    transition.actor,
-                    attempt,
-                    signer_set,
-                )?;
+                if !action.accepts_resumed_round(plan.kind, transition) {
+                    return Err(bark_state_error(
+                        "signing retry resumes a round its actor cannot hold",
+                    ));
+                }
+                let expected =
+                    FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
+                        plan_operation_id,
+                        action.latest_operation_id,
+                        &plan,
+                        transition.actor,
+                        attempt,
+                        signer_set,
+                        transition.resumed_round_attempt,
+                    )?;
                 if transition != &expected {
                     return Err(bark_state_error(
                         "signing retry differs from the deterministic next attempt",
@@ -2488,6 +2495,7 @@ mod transition_tests {
             request_hash,
             result_hash,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             external_id: plan.external_id,
             artifacts: vec![FederationBarkArtifact {
                 kind: FederationBarkArtifactKind::Proof,
@@ -2529,6 +2537,7 @@ mod transition_tests {
             request_hash: htlc_result,
             result_hash: artifact.hash,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             external_id: plan.external_id,
             artifacts: vec![artifact],
             vtxo_transitions: Vec::new(),

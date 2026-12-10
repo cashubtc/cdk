@@ -2779,9 +2779,10 @@ async fn validate_bark_authorization(
         .reference
         .validate_accepted_operation(public_config, &entry)?;
     let operation = super::bark_operation(&entry.envelope.operation)?;
-    let (plan_entry, authorization_attempt, active_actor) = match &operation {
+    let (plan_entry, authorization_attempt, resumed_round_attempt, active_actor) = match &operation
+    {
         cdk::federation::FederationBarkOperation::ActionPlan(plan) => {
-            (entry.clone(), plan.attempt, plan.actor)
+            (entry.clone(), plan.attempt, None, plan.actor)
         }
         cdk::federation::FederationBarkOperation::ActionTransition(transition)
             if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced =>
@@ -2795,6 +2796,7 @@ async fn validate_bark_authorization(
                     .await?
                     .ok_or_else(|| frost_invalid("accepted Bark action plan is unavailable"))?,
                 transition.attempt,
+                transition.resumed_round_attempt,
                 transition.actor,
             )
         }
@@ -2815,14 +2817,16 @@ async fn validate_bark_authorization(
             public_config,
             transition.attempt,
         )?;
-        let expected = cdk::federation::FederationBarkActionTransition::signing_attempt_advanced(
-            plan_entry.operation_id,
-            transition.predecessor_operation_id,
-            &plan,
-            transition.actor,
-            transition.attempt,
-            signer_set,
-        )?;
+        let expected =
+            cdk::federation::FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
+                plan_entry.operation_id,
+                transition.predecessor_operation_id,
+                &plan,
+                transition.actor,
+                transition.attempt,
+                signer_set,
+                transition.resumed_round_attempt,
+            )?;
         if transition != &expected {
             return Err(frost_invalid(
                 "Bark custody retry differs from the deterministic accepted attempt",
@@ -2930,6 +2934,7 @@ async fn validate_bark_authorization(
         &plan,
         plan_commitment,
         authorization_attempt,
+        resumed_round_attempt,
         &adapter,
         server_pubkey,
         &typed,

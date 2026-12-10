@@ -8,9 +8,10 @@ use bitcoin::consensus::deserialize as deserialize_transaction;
 use bitcoin::{ScriptBuf, Transaction};
 use cdk_bitcoin_wallet::FederatedDescriptorWalletKeychain;
 use cdk_common::federation::{
-    FederationAddressAllocation, FederationAddressAllocationScope, FederationAddressKeychain,
-    FederationAllocatedAddressRef, FederationChainObservationState, FederationJournalEntry,
-    FederationOperationId, FederationOperationStatus, MemberId,
+    redact_federation_operator_message, FederationAddressAllocation,
+    FederationAddressAllocationScope, FederationAddressKeychain, FederationAllocatedAddressRef,
+    FederationChainObservationState, FederationJournalEntry, FederationOperationId,
+    FederationOperationStatus, MemberId,
 };
 use cdk_federation_bark::{
     federation_bark_cpfp_allocation_quote, federation_bark_exit_allocation_quote,
@@ -74,6 +75,18 @@ impl<E> FederatedBarkRecoveryDriverError<E>
 where
     E: std::error::Error + Send + Sync + 'static,
 {
+    /// Describe the failure for operator logs and responses without secrets.
+    ///
+    /// Backend errors are already typed and redacted. Host errors come from
+    /// outside this crate and are redacted here.
+    pub fn operator_reason(&self) -> String {
+        match self {
+            Self::Host(error) => redact_federation_operator_message(&error.to_string()),
+            Self::Backend(error) => error.to_string(),
+            Self::InvalidAcceptedState => "accepted recovery state is invalid".to_string(),
+        }
+    }
+
     fn host(error: E) -> Self {
         Self::Host(error)
     }
@@ -343,7 +356,7 @@ where
             .await
             .map_err(FederatedBarkRecoveryDriverError::host),
         Err(Error::CustodySignerUnavailable) => {
-            submit_signing_retry(host, runtime, &action, &plan_entry).await
+            submit_refresh_signing_retry(host, runtime, &projection, &action, &plan_entry).await
         }
         Err(error) => Err(FederatedBarkRecoveryDriverError::backend(error)),
     }
@@ -659,9 +672,37 @@ where
             );
             return Ok(0);
         }
-        return submit_signing_retry(host, runtime, action, refresh_plan_entry).await;
+        return submit_refresh_signing_retry(host, runtime, projection, action, refresh_plan_entry)
+            .await;
     }
     host.submit_operation(operation)
+        .await
+        .map_err(FederatedBarkRecoveryDriverError::host)
+}
+
+/// Advance an accepted refresh to its next signing attempt.
+async fn submit_refresh_signing_retry<H>(
+    host: &H,
+    runtime: &Arc<FederatedBarkRuntime>,
+    projection: &FederationBarkProjectionSnapshot,
+    action: &FederationBarkActionRecord,
+    refresh_plan_entry: &FederationJournalEntry,
+) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
+where
+    H: FederatedBarkRecoveryHost,
+{
+    let authorization_entry =
+        accepted_custody_authorization(host, projection, action, refresh_plan_entry).await?;
+    let retry = runtime
+        .advance_refresh_signing_attempt(
+            projection,
+            action,
+            refresh_plan_entry,
+            &authorization_entry,
+        )
+        .await
+        .map_err(FederatedBarkRecoveryDriverError::backend)?;
+    host.submit_operation(FederationBarkOperation::ActionTransition(retry))
         .await
         .map_err(FederatedBarkRecoveryDriverError::host)
 }
@@ -1054,6 +1095,7 @@ mod tests {
             signer_set: vec![member_1, member_2],
             attempt: 2,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             artifacts: Vec::new(),
             vtxo_transitions: Vec::new(),
         });

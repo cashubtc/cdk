@@ -3168,3 +3168,23 @@ fn batch_signing_rejects_duplicates_and_burns_tombstones_on_failure_and_abort() 
         );
     }
 }
+
+#[test]
+fn virtual_musig_outer_keys_have_one_order_for_every_input_order() {
+    let secp = Secp256k1::new();
+    let key = |byte| {
+        bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32])
+            .expect("secret key")
+            .public_key(&secp)
+            .serialize()
+    };
+    let (first, second) = (key(0x11), key(0x22));
+    let canonical = crate::canonical_virtual_musig_outer_pubkeys([first, second]);
+
+    assert_eq!(
+        crate::canonical_virtual_musig_outer_pubkeys([second, first]),
+        canonical
+    );
+    assert!(canonical[0] < canonical[1]);
+    assert!(canonical.contains(&first) && canonical.contains(&second));
+}

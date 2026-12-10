@@ -249,6 +249,8 @@ struct AcceptedCustodyAttempt {
     entry: FederationJournalEntry,
     actor: MemberId,
     attempt: u32,
+    /// Attempt whose custody session holds this attempt's Ark round.
+    round_attempt: u32,
     signer_set: Vec<MemberId>,
 }
 
@@ -673,6 +675,17 @@ impl FederatedBarkRuntime {
         action: &FederationBarkActionRecord,
         accepted_plan: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
+        self.next_signing_attempt(action, accepted_plan, None)
+    }
+
+    /// Build the next signer attempt for this actor, optionally recording the
+    /// earlier refresh round it finishes.
+    fn next_signing_attempt(
+        &self,
+        action: &FederationBarkActionRecord,
+        accepted_plan: &FederationJournalEntry,
+        resumed_round_attempt: Option<u32>,
+    ) -> Result<FederationBarkActionTransition, Error> {
         let plan = accepted_action_plan(accepted_plan)?;
         if action.action_id != plan.action_id
             || action.actor != self.member_id
@@ -686,13 +699,14 @@ impl FederatedBarkRuntime {
             .ok_or(Error::InvalidCustodyAuthorization)?;
         let signer_set = federation_bark_signer_set_for_attempt(&self.federation, attempt)
             .map_err(|_| Error::InvalidCustodyAuthorization)?;
-        FederationBarkActionTransition::signing_attempt_advanced(
+        FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
             accepted_plan.operation_id,
             action.latest_operation_id,
             &plan,
             self.member_id,
             attempt,
             signer_set,
+            resumed_round_attempt,
         )
         .map_err(|_| Error::InvalidCustodyAuthorization)
     }
@@ -1283,6 +1297,52 @@ fn classify_maintenance_execution_error(error: anyhow::Error, signer_unavailable
     }
 }
 
+fn classify_refresh_execution_error(error: anyhow::Error, signer_unavailable: bool) -> Error {
+    let reason = refresh_failure_reason(&error);
+    match classify_maintenance_execution_error(error, signer_unavailable) {
+        Error::MaintenanceExecutionFailed => Error::RefreshExecutionFailed { reason },
+        error => error,
+    }
+}
+
+/// Map a Bark refresh failure to a fixed description.
+///
+/// Bark's messages can carry endpoints, transactions, and unlock preimages, so
+/// only known constant messages are recognized and none is passed through.
+fn refresh_failure_reason(error: &anyhow::Error) -> &'static str {
+    error
+        .chain()
+        .find_map(|cause| match cause.to_string().as_str() {
+            "failed to lock input VTXOs" => Some("inputs are locked by another Bark round"),
+            "maintenance input is unavailable" => Some("an input is no longer available"),
+            "accepted refresh plan is not canonical" => {
+                Some("Ark terms differ from the accepted plan")
+            }
+            "accepted refresh has multiple persisted round states" => {
+                Some("several persisted rounds match the accepted plan")
+            }
+            "accepted refresh round was canceled" | "round canceled" => Some("round was canceled"),
+            "events stream broke" | "error on event stream" => Some("round event stream failed"),
+            "error checking funding tx confirmations" => {
+                Some("round funding transaction could not be checked")
+            }
+            "error forfeiting VTXOs after round" => {
+                Some("finished round could not exchange its inputs")
+            }
+            "error after having signed and sent forfeit signatures to server" => {
+                Some("forfeits were sent but the new VTXO is still locked")
+            }
+            message
+                if message.starts_with("round failed: ")
+                    || message.starts_with("accepted refresh round failed: ") =>
+            {
+                Some("round failed")
+            }
+            _ => None,
+        })
+        .unwrap_or("unclassified Bark error")
+}
+
 fn accepted_custody_attempt(
     plan_entry: &FederationJournalEntry,
     authorization_entry: &FederationJournalEntry,
@@ -1294,13 +1354,18 @@ fn accepted_custody_attempt(
     let Some(operation) = bark_operation(authorization_entry) else {
         return Err(Error::InvalidCustodyAuthorization);
     };
-    let (actor, attempt, signer_set) = match &operation {
+    let (actor, attempt, round_attempt, signer_set) = match &operation {
         FederationBarkOperation::ActionPlan(authorized_plan)
             if authorization_entry.operation_id == plan_entry.operation_id
                 && authorization_entry.index == plan_entry.index
                 && authorized_plan == &plan =>
         {
-            (plan.actor, plan.attempt, plan.signer_set.clone())
+            (
+                plan.actor,
+                plan.attempt,
+                plan.attempt,
+                plan.signer_set.clone(),
+            )
         }
         FederationBarkOperation::ActionTransition(transition)
             if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
@@ -1313,6 +1378,7 @@ fn accepted_custody_attempt(
             (
                 transition.actor,
                 transition.attempt,
+                transition.custody_round_attempt(),
                 transition.signer_set.clone(),
             )
         }
@@ -1322,6 +1388,7 @@ fn accepted_custody_attempt(
         entry: authorization_entry.clone(),
         actor,
         attempt,
+        round_attempt,
         signer_set,
     })
 }
@@ -1483,6 +1550,7 @@ fn send_htlc_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions,
@@ -1564,6 +1632,7 @@ fn payment_succeeded_transition(
         request_hash: htlcs.result_hash,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions,
@@ -1677,6 +1746,7 @@ fn revocation_completed_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -1933,6 +2003,7 @@ fn refresh_completed_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -2159,6 +2230,7 @@ fn exit_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -2566,6 +2638,7 @@ fn certified_receive_htlc_transition(
         request_hash: certified.request_hash,
         result_hash: certified.certificate.binding.evidence_digest,
         evidence_certificate: Some(Box::new(certified.certificate.clone())),
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             plan.action_id,
@@ -2644,6 +2717,7 @@ fn receive_htlc_transition(
         request_hash,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             intent.action_id,
@@ -2708,6 +2782,7 @@ fn receive_preimage_disclosed_transition(
         request_hash: plan_commitment,
         result_hash: bark_digest(&result)?,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-preimage-external/v1",
             plan.action_id,
@@ -2985,5 +3060,40 @@ mod tests {
             ),
             Error::CustodySignerUnavailable
         ));
+        assert!(matches!(
+            classify_refresh_execution_error(anyhow::anyhow!("opaque Bark refresh failure"), true,),
+            Error::CustodySignerUnavailable
+        ));
+    }
+
+    #[test]
+    fn refresh_failures_are_described_without_passing_bark_messages_through() {
+        let locked = anyhow::anyhow!("VTXO 0123abcd:0 is locked")
+            .context("failed to lock input VTXOs")
+            .context("joining round for accepted refresh");
+        match classify_refresh_execution_error(locked, false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "inputs are locked by another Bark round");
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
+
+        let secret = "preimage 00112233445566778899aabbccddeeff";
+        match classify_refresh_execution_error(anyhow::anyhow!("round failed: {secret}"), false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "round failed");
+                assert!(!Error::RefreshExecutionFailed { reason }
+                    .to_string()
+                    .contains(secret));
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
+
+        match classify_refresh_execution_error(anyhow::anyhow!("{secret} leaked"), false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "unclassified Bark error");
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
     }
 }
