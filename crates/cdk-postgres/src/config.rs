@@ -17,9 +17,6 @@ const DEFAULT_MAX_CONNECTIONS: usize = 20;
 /// Default connection timeout in seconds
 const DEFAULT_CONNECTION_TIMEOUT_SECS: u64 = 10;
 
-/// The driver's own keepalive idle time, used when the URL does not set one.
-const DRIVER_KEEPALIVES_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
-
 /// Keepalive idle time used instead of the driver's two hours.
 ///
 /// A database or network path that disappears without resetting the
@@ -39,6 +36,7 @@ pub struct PgConfig {
     pub(crate) legacy_schema: Option<String>,
     tls_mode: Option<String>,
     inferred_tls_policy: Option<TlsPolicy>,
+    has_keepalives_idle: bool,
     parse_error: Option<ConfigError>,
     max_connections: usize,
     connection_timeout: Duration,
@@ -121,6 +119,7 @@ impl PgConfig {
             legacy_schema: parsed.legacy_schema,
             tls_mode: tls_mode.map(str::to_owned),
             inferred_tls_policy: parsed.tls_policy,
+            has_keepalives_idle: parsed.has_keepalives_idle,
             parse_error,
             max_connections: max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
             connection_timeout: Duration::from_secs(
@@ -175,7 +174,7 @@ impl PgConfig {
     pub(crate) fn driver_config(&self) -> Result<(tokio_postgres::Config, SslMode), Error> {
         let (mut driver, policy) = self.resolve_driver()?;
         // Settings given in the URL take precedence.
-        if driver.get_keepalives_idle() == DRIVER_KEEPALIVES_IDLE {
+        if !self.has_keepalives_idle {
             driver.keepalives_idle(DEFAULT_KEEPALIVES_IDLE);
         }
         if driver.get_tcp_user_timeout().is_none() {

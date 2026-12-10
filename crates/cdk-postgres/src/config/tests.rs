@@ -340,3 +340,36 @@ fn connection_string_overrides_keepalive_defaults() {
     assert_eq!(driver.get_keepalives_idle(), Duration::from_secs(90));
     assert_eq!(driver.get_tcp_user_timeout(), Some(&Duration::from_secs(5)));
 }
+
+#[test]
+fn explicit_driver_default_keepalives_idle_is_preserved() {
+    for input in [
+        "host=localhost user=cdk dbname=cdk keepalives_idle=7200",
+        "postgres://cdk@localhost/cdk?keepalives_idle=7200",
+        "postgres://cdk@localhost/cdk?%6beepa%6cives_idle=7200",
+        "postgres://cdk@localhost/cdk?keepalives_idle=7200 schema=mint",
+    ] {
+        let config = PgConfig::from(input);
+        let (driver, _) = config.driver_config().expect("valid configuration");
+        assert_eq!(
+            driver.get_keepalives_idle(),
+            Duration::from_secs(7200),
+            "{input}"
+        );
+    }
+
+    // Text resembling `keepalives_idle=` inside credentials must not suppress
+    // the CDK default.
+    for input in [
+        "host=localhost user=cdk password='keepalives_idle=7200' dbname=cdk",
+        "postgres://cdk:keepalives_idle=7200@localhost/cdk",
+    ] {
+        let config = PgConfig::from(input);
+        let (driver, _) = config.driver_config().expect("valid configuration");
+        assert_eq!(
+            driver.get_keepalives_idle(),
+            DEFAULT_KEEPALIVES_IDLE,
+            "{input}"
+        );
+    }
+}
