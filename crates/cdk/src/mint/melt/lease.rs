@@ -94,14 +94,21 @@ pub(crate) struct MeltLease {
 }
 
 impl MeltLease {
+    /// Takes over a lease that the caller has just written.
+    ///
+    /// `leased_at` must not be later than the moment the database computed
+    /// the lease's expiry, so the local deadline never outlives it.
     pub(crate) fn owned(
         db: DynMintDatabase,
         quote: &MeltQuote,
+        leased_at: Instant,
         cleanup: crate::mint::tasks::Operations,
     ) -> Self {
         Self::with_timing(
             db,
             quote,
+            leased_at,
+            Duration::from_secs(MELT_LEASE_SECONDS),
             Duration::from_secs(MELT_LEASE_SECONDS / 4),
             EXECUTION_TIMEOUT,
             cleanup,
@@ -111,6 +118,8 @@ impl MeltLease {
     fn with_timing(
         db: DynMintDatabase,
         quote: &MeltQuote,
+        leased_at: Instant,
+        lease: Duration,
         interval: Duration,
         budget: Duration,
         cleanup: crate::mint::tasks::Operations,
@@ -128,10 +137,17 @@ impl MeltLease {
             let lost = lost.clone();
             let committed = committed.clone();
             async move {
+                // Give up the lease locally before the database lets a peer
+                // claim it. Deadlines are measured from before each claim or
+                // renewal started, so they never outlive the database's.
+                let margin = lease / 6;
+                let mut valid_until = leased_at + lease - margin;
                 let _ = tokio::time::timeout_at(deadline, async {
                     loop {
-                        tokio::time::sleep(interval).await;
-                        let result = async {
+                        tokio::time::sleep_until((Instant::now() + interval).min(valid_until))
+                            .await;
+                        let attempt = Instant::now();
+                        let renewal = async {
                             #[cfg(test)]
                             if crate::test_helpers::mint::take_fail_for("MELT_LEASE_RENEW") {
                                 return Err(Error::Internal);
@@ -142,17 +158,26 @@ impl MeltLease {
                                 .await?;
                             tx.commit().await?;
                             Ok::<_, Error>(renewed)
-                        }
-                        .await;
+                        };
+                        let result = match attempt < valid_until {
+                            true => tokio::time::timeout_at(valid_until, renewal).await.ok(),
+                            false => None,
+                        };
                         match result {
-                            Ok(true) => {}
-                            Ok(false) => {
+                            Some(Ok(true)) => valid_until = attempt + lease - margin,
+                            Some(Ok(false)) | None => {
+                                if result.is_none() {
+                                    tracing::warn!(
+                                        "Melt lease for {} lapsed before it could be renewed",
+                                        quote_id
+                                    );
+                                }
                                 if !*committed.lock().await {
                                     lost.cancel();
                                 }
                                 return;
                             }
-                            Err(err) => {
+                            Some(Err(err)) => {
                                 tracing::warn!(
                                     "Could not renew melt lease for {}: {}",
                                     quote_id,
@@ -195,6 +220,7 @@ impl MeltLease {
         if crate::test_helpers::mint::take_fail_for("MELT_LEASE_CLAIM") {
             return Err(Error::Internal);
         }
+        let leased_at = Instant::now();
         let mut tx = db.begin_transaction().await?;
         let Some(current) = tx
             .claim_melt_quote_lease(
@@ -214,7 +240,7 @@ impl MeltLease {
         };
         // Arm cleanup before submitting the commit. Cancellation can race
         // the database acknowledging a lease it has already persisted.
-        let lease = Self::owned(db.clone(), &current, cleanup.clone());
+        let lease = Self::owned(db.clone(), &current, leased_at, cleanup.clone());
         tx.commit().await?;
         #[cfg(test)]
         if crate::test_helpers::mint::take_fail_for("MELT_LEASE_CLAIM_ACK") {
