@@ -15,6 +15,7 @@ path = "tests/signatory_rotation.rs"
 [features]
 http_subscription = ["cdk/http_subscription"]
 bdk = ["cdk-mintd/bdk"]
+redis = ["cdk-axum/redis"]
 
 [dependencies]
 async-trait.workspace = true
