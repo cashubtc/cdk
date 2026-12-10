@@ -127,6 +127,26 @@ fn confirmation_matches_known_anchor(
     }
 }
 
+/// Return the epoch at which this member reports deposit evidence for
+/// `outpoint`, or `None` when consensus accepts no more evidence for it.
+///
+/// A spent output is final. Its record is read back as a tombstone, so it is
+/// absent from the live UTXOs, and looking only there would report the spent
+/// deposit again as a new one on every pass.
+#[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+fn next_deposit_observation_epoch(
+    canonical: &cdk::federation::FederationChainObservationState,
+    outpoint: cdk_common::bitcoin::OutPoint,
+) -> Result<Option<u64>, cdk::Error> {
+    if canonical.is_spent(outpoint) {
+        return Ok(None);
+    }
+    match canonical.utxo(outpoint) {
+        Some(utxo) => Ok(utxo.next_deposit_observation_epoch()?),
+        None => Ok(Some(0)),
+    }
+}
+
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
 fn should_skip_deposit_for_canonical_utxo(
     utxo: &cdk::federation::FederationWalletUtxo,
@@ -319,7 +339,10 @@ struct ObservationEnvelopeChunkItem {
 #[cfg(any(test, feature = "federation-bdk", feature = "federation-bark"))]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ObservationBatchSubmitResult {
+    /// Items whose operation is applied, including ones accepted earlier.
     applied_indices: Vec<usize>,
+    /// Items this submission appended to the journal.
+    appended_indices: Vec<usize>,
     newly_submitted: usize,
 }
 
@@ -733,6 +756,7 @@ impl FederationPaymentObserver {
                     response.outcome,
                     FederationJournalAppendOutcome::Appended(_)
                 ) {
+                    result.appended_indices.push(index);
                     result.newly_submitted = result.newly_submitted.saturating_add(1);
                 }
                 Ok(())
@@ -978,14 +1002,12 @@ impl FederationPaymentObserver {
                                 .confirmation_depth
                                 .min(minimum_confirmations),
                         });
-                let canonical_utxo = canonical.utxo(output.outpoint);
-                let observation_epoch = match canonical_utxo {
-                    Some(utxo) => match utxo.next_deposit_observation_epoch()? {
-                        Some(observation_epoch) => observation_epoch,
-                        None => continue,
-                    },
-                    None => 0,
+                let Some(observation_epoch) =
+                    next_deposit_observation_epoch(&canonical, output.outpoint)?
+                else {
+                    continue;
                 };
+                let canonical_utxo = canonical.utxo(output.outpoint);
                 if canonical_utxo
                     .is_some_and(|utxo| should_skip_deposit_for_canonical_utxo(utxo, confirmation))
                 {
@@ -1144,20 +1166,27 @@ impl FederationPaymentObserver {
         let mut confirmed_mint_quotes = BTreeSet::new();
         for index in &batch_result.applied_indices {
             if let Some(pending) = pending_observations.get(*index) {
+                // Only log what this pass appended: an identical observation
+                // accepted earlier is applied too, but nothing was submitted.
+                let appended = batch_result.appended_indices.contains(index);
                 if pending.is_reorg {
-                    tracing::debug!(
-                        quote = %pending.quote,
-                        outpoint = %pending.outpoint,
-                        "Federation payment observer submitted deposit reorg observation"
-                    );
+                    if appended {
+                        tracing::debug!(
+                            quote = %pending.quote,
+                            outpoint = %pending.outpoint,
+                            "Federation payment observer submitted deposit reorg observation"
+                        );
+                    }
                 } else {
-                    tracing::debug!(
-                        quote = %pending.quote,
-                        outpoint = %pending.outpoint,
-                        confirmed = pending.confirmed,
-                        observation_epoch = pending.observation_epoch,
-                        "Federation payment observer submitted deposit observation"
-                    );
+                    if appended {
+                        tracing::debug!(
+                            quote = %pending.quote,
+                            outpoint = %pending.outpoint,
+                            confirmed = pending.confirmed,
+                            observation_epoch = pending.observation_epoch,
+                            "Federation payment observer submitted deposit observation"
+                        );
+                    }
                     if let Some(quote_id) = &pending.confirmed_external_mint_quote {
                         confirmed_mint_quotes.insert(quote_id.clone());
                     }
@@ -2830,6 +2859,70 @@ mod tests {
 
     #[test]
     #[cfg(feature = "federation-bdk")]
+    fn spent_deposit_is_never_observed_again_after_its_record_is_retired() {
+        use cdk::federation::{
+            insert_row, outpoint_row_key, FederationChainObservationState, FederationStateRows,
+            FederationStateTable,
+        };
+
+        let utxo = |vout, state, spent_operation_index| cdk::federation::FederationWalletUtxo {
+            outpoint: cdk_common::bitcoin::OutPoint::new(
+                cdk_common::bitcoin::Txid::from_byte_array([7; 32]),
+                vout,
+            ),
+            txout: cdk_common::bitcoin::TxOut {
+                value: cdk_common::bitcoin::Amount::from_sat(10_000),
+                script_pubkey: cdk_common::bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            },
+            allocation: cdk::federation::FederationAllocatedAddressRef {
+                application_id: cdk::federation::FederationFrostApplicationId::from_bytes([1; 32])
+                    .expect("app id"),
+                application_key_epoch: 1,
+                quote: format!("q{vout}"),
+                keychain: cdk::federation::FederationAddressKeychain::External,
+                derivation_index: vout,
+            },
+            block: Some((BlockHash::from_byte_array([1; 32]), 100)),
+            state,
+            required_observers: 1,
+            minimum_confirmations: 1,
+            observation_epoch: 0,
+            observations: BTreeMap::new(),
+            reorg_observations: BTreeMap::new(),
+            conflicting_observers: BTreeSet::new(),
+            liability_issued: true,
+            liability_alarm: false,
+            spent_operation_index,
+        };
+        let spent = utxo(0, FederationWalletUtxoState::Spent, Some(7));
+        let unknown = cdk_common::bitcoin::OutPoint::new(
+            cdk_common::bitcoin::Txid::from_byte_array([8; 32]),
+            0,
+        );
+
+        let mut rows = FederationStateRows::new();
+        insert_row(&mut rows, outpoint_row_key("utxo", &spent.outpoint), &spent).expect("row");
+        // Load the projection the way the node does: spent outputs become
+        // tombstones, so they are no longer live UTXOs.
+        let canonical = FederationChainObservationState::from_rows(
+            &FederationChainObservationState::retire_terminal_rows(rows).expect("retire"),
+        )
+        .expect("state");
+        assert!(canonical.utxo(spent.outpoint).is_none());
+        assert!(canonical.is_spent(spent.outpoint));
+
+        assert_eq!(
+            next_deposit_observation_epoch(&canonical, spent.outpoint).expect("epoch"),
+            None
+        );
+        assert_eq!(
+            next_deposit_observation_epoch(&canonical, unknown).expect("epoch"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "federation-bdk")]
     fn reorg_requires_positive_local_chain_disconnection_evidence() {
         for membership in [
             cdk_bitcoin_wallet::FederatedBlockMembership::Connected,
@@ -4088,6 +4181,7 @@ mod tests {
             .expect("batched chain observation submit");
         assert_eq!(batch_result.newly_submitted, 3);
         assert_eq!(batch_result.applied_indices, vec![0, 1, 2]);
+        assert_eq!(batch_result.appended_indices, vec![0, 1, 2]);
 
         // All 3 UTXO observations landed in one single AlephBFT unit consecutively.
         let mut unit_indices = BTreeSet::new();
@@ -4292,6 +4386,8 @@ mod tests {
             .expect("fallback should preserve valid UTXOs");
         assert_eq!(batch_result.newly_submitted, 2);
         assert_eq!(batch_result.applied_indices, vec![0, 1, 2]);
+        // Observation 0 was already accepted: applied, but not appended again.
+        assert_eq!(batch_result.appended_indices, vec![1, 2]);
 
         let chain_state = node
             .mint
@@ -4344,6 +4440,7 @@ mod tests {
             .expect("mixed batch should land valid observation");
         assert_eq!(mixed_result.newly_submitted, 1);
         assert_eq!(mixed_result.applied_indices, vec![1]);
+        assert_eq!(mixed_result.appended_indices, vec![1]);
 
         let updated_state = node
             .mint
