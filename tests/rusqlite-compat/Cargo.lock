@@ -675,9 +675,9 @@ dependencies = [
 
 [[package]]
 name = "lightning"
-version = "0.2.8"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cb355abfb61d8ffe201cd5ce6b3e4304c9a897b05988ceed71987f9514fb642"
+checksum = "3fd50998b780ffc8322f90be71739062db230ddd2575e3ef368e46044e178fa0"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -692,9 +692,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-invoice"
-version = "0.34.1"
+version = "0.34.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d83bd798e04ab9eecc8bbef1fa17d3808859bcdc0406bd16c55d51c8834444"
+checksum = "69cb0572e2e1e7ed94b32f6532a0a5e22b6ebeb479488737917e26380247bc37"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -715,9 +715,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-types"
-version = "0.3.5"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c77c676d4a34cceb2ae3756916e446b4d17f9430a24107e099981f0f9aec77e6"
+checksum = "3e048314d982a533496633f9e386d3c2b61c0ee2b486b402f176435ab5064a29"
 dependencies = [
  "bitcoin",
 ]
