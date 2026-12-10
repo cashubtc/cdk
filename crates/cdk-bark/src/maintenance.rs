@@ -356,7 +356,7 @@ where
             .await
             .map_err(FederatedBarkRecoveryDriverError::host),
         Err(Error::CustodySignerUnavailable) => {
-            submit_signing_retry(host, runtime, &action, &plan_entry).await
+            submit_refresh_signing_retry(host, runtime, &projection, &action, &plan_entry).await
         }
         Err(error) => Err(FederatedBarkRecoveryDriverError::backend(error)),
     }
@@ -672,9 +672,37 @@ where
             );
             return Ok(0);
         }
-        return submit_signing_retry(host, runtime, action, refresh_plan_entry).await;
+        return submit_refresh_signing_retry(host, runtime, projection, action, refresh_plan_entry)
+            .await;
     }
     host.submit_operation(operation)
+        .await
+        .map_err(FederatedBarkRecoveryDriverError::host)
+}
+
+/// Advance an accepted refresh to its next signing attempt.
+async fn submit_refresh_signing_retry<H>(
+    host: &H,
+    runtime: &Arc<FederatedBarkRuntime>,
+    projection: &FederationBarkProjectionSnapshot,
+    action: &FederationBarkActionRecord,
+    refresh_plan_entry: &FederationJournalEntry,
+) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
+where
+    H: FederatedBarkRecoveryHost,
+{
+    let authorization_entry =
+        accepted_custody_authorization(host, projection, action, refresh_plan_entry).await?;
+    let retry = runtime
+        .advance_refresh_signing_attempt(
+            projection,
+            action,
+            refresh_plan_entry,
+            &authorization_entry,
+        )
+        .await
+        .map_err(FederatedBarkRecoveryDriverError::backend)?;
+    host.submit_operation(FederationBarkOperation::ActionTransition(retry))
         .await
         .map_err(FederatedBarkRecoveryDriverError::host)
 }
@@ -1067,6 +1095,7 @@ mod tests {
             signer_set: vec![member_1, member_2],
             attempt: 2,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             artifacts: Vec::new(),
             vtxo_transitions: Vec::new(),
         });

@@ -925,6 +925,7 @@ mod tests {
                 request_hash: FederationBarkDigest::from_bytes([seed; 32]).expect("req"),
                 result_hash: FederationBarkDigest::from_bytes([seed + 2; 32]).expect("res"),
                 evidence_certificate: None,
+                resumed_round_attempt: None,
                 external_id: FederationBarkExternalId::from_bytes([seed; 32]).expect("ext"),
                 artifacts: Vec::new(),
                 vtxo_transitions: Vec::new(),

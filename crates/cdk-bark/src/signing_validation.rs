@@ -67,8 +67,8 @@ const MUSIG2_TRAILER_WITH_TWEAK_LEN: usize = MUSIG2_TRAILER_NO_TWEAK_LEN + 4 + 3
 /// Validated cryptographic parameters extracted from a Bark custody transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedBarkSigningTranscript {
-    /// Expected user and server outer keys for virtual MuSig2, in the sorted
-    /// order `VirtualMusigTranscript::outer_pubkeys` uses.
+    /// Expected user and server outer keys for virtual MuSig2, in the order
+    /// `cdk_frost::canonical_virtual_musig_outer_pubkeys` defines.
     pub musig_outer_keys: Option<[[u8; 33]; 2]>,
     /// Expected x-only taproot tweak for virtual MuSig2.
     pub musig_xonly_tweak: Option<[u8; 32]>,
@@ -97,10 +97,16 @@ pub(crate) struct EmergencyExitDrainParams {
 
 /// Independently parse `typed.request_transcript`, bind it to `plan`, and
 /// cryptographically re-derive `typed.message` (and MuSig2 outer keys/tweak).
+///
+/// `attempt` is the accepted authorization's signing attempt and
+/// `resumed_round_attempt` the earlier refresh attempt it records, if any.
+/// Bark derives every custody session identifier from one attempt: the
+/// recorded round's attempt when it finishes that round, otherwise its own.
 pub fn validate_bark_signing_transcript(
     plan: &FederationBarkActionPlan,
     plan_commitment: FederationBarkDigest,
     attempt: u32,
+    resumed_round_attempt: Option<u32>,
     adapter: &FrostBark,
     server_pubkey: PublicKey,
     typed: &FederationBarkFrostAuthorization,
@@ -144,9 +150,10 @@ pub fn validate_bark_signing_transcript(
                     "Bark MuSig2 transcript public keys differ from derived VTXO and server keys",
                 ));
             }
-            let mut outer_keys = [derived_key.serialize(), server_pubkey.serialize()];
-            outer_keys.sort();
-            Some(outer_keys)
+            Some(cdk_frost::canonical_virtual_musig_outer_pubkeys([
+                derived_key.serialize(),
+                server_pubkey.serialize(),
+            ]))
         }
         FederationBarkCustodyProtocol::ThresholdDh => {
             return Err(invalid(
@@ -155,7 +162,22 @@ pub fn validate_bark_signing_transcript(
         }
     };
 
-    let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), attempt)
+    let session_attempt = match resumed_round_attempt {
+        None => attempt,
+        Some(round_attempt)
+            if plan.kind == FederationBarkActionKind::Refresh
+                && round_attempt >= plan.attempt
+                && round_attempt < attempt =>
+        {
+            round_attempt
+        }
+        Some(_) => {
+            return Err(invalid(
+                "Bark resumed round attempt is not an earlier attempt of this refresh",
+            ));
+        }
+    };
+    let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), session_attempt)
         .map_err(|_| invalid("Bark custody session context is invalid"))?;
 
     if trailer.exit_drain_params.is_some() && plan.kind != FederationBarkActionKind::EmergencyExit {
@@ -1021,7 +1043,7 @@ fn validate_refresh(
                 "Bark round leaf message differs from reconstructed sighash",
             ));
         }
-        if !is_accepted_round_session(plan, session_ctx, 21, 0, inner_auth, trailer.session_id) {
+        if session_ctx.derive_session_id(21, 0, 0, inner_auth) != trailer.session_id {
             return Err(invalid(
                 "Bark round leaf session identifier differs from accepted attempt",
             ));
@@ -1098,14 +1120,7 @@ fn validate_refresh(
         let session_matches = plan.inputs.iter().enumerate().any(|(input_index, input)| {
             input.locator == typed.reference.locator
                 && u32::try_from(input_index).is_ok_and(|idx| {
-                    is_accepted_round_session(
-                        plan,
-                        session_ctx,
-                        22,
-                        idx,
-                        inner_auth,
-                        trailer.session_id,
-                    )
+                    session_ctx.derive_session_id(22, idx, 0, inner_auth) == trailer.session_id
                 })
         });
         if !session_matches {
@@ -1117,26 +1132,6 @@ fn validate_refresh(
     }
 
     Err(invalid("Bark refresh transcript domain is unrecognized"))
-}
-
-/// Check a finished round's session against every accepted attempt so far.
-///
-/// Bark keys a persisted round to the attempt that joined it, and a later
-/// signing attempt finishes that same round. The FROST session, nonces, signer
-/// set, and authorization reference still bind only the active attempt.
-fn is_accepted_round_session(
-    plan: &FederationBarkActionPlan,
-    session_ctx: CustodySessionContext,
-    protocol: u8,
-    part_index: u32,
-    inner_auth: &[u8],
-    session_id: CustodySessionId,
-) -> bool {
-    (plan.attempt..=session_ctx.attempt()).any(|attempt| {
-        CustodySessionContext::new(plan.action_id.to_bytes(), attempt).is_ok_and(|context| {
-            context.derive_session_id(protocol, part_index, 0, inner_auth) == session_id
-        })
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2119,6 +2114,7 @@ mod tests {
             &plan,
             plan_commitment,
             plan.attempt,
+            None,
             &adapter,
             server_pubkey,
             &typed,
@@ -2249,6 +2245,7 @@ mod tests {
                     &plan,
                     plan_commitment,
                     plan.attempt,
+                    None,
                     &adapter,
                     server_pubkey,
                     &typed,
@@ -2341,6 +2338,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &attacker_typed,
@@ -2401,6 +2399,7 @@ mod tests {
                     &plan,
                     plan_commitment,
                     plan.attempt,
+                    None,
                     &adapter,
                     server_pubkey,
                     &bad_typed,
@@ -2455,6 +2454,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &forged_cb_typed,
@@ -2752,6 +2752,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &valid_typed,
@@ -2774,6 +2775,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &amplified_typed,
@@ -2798,6 +2800,7 @@ mod tests {
                     &plan,
                     plan_commitment,
                     plan.attempt,
+                    None,
                     &adapter,
                     server_pubkey,
                     &bad_expiry_typed,
@@ -3053,6 +3056,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &arb_typed,
@@ -3105,6 +3109,7 @@ mod tests {
             &plan,
             plan_commitment,
             plan.attempt,
+            None,
             &adapter,
             server_pubkey,
             &leaf_typed,
@@ -3145,6 +3150,7 @@ mod tests {
             &plan,
             plan_commitment,
             plan.attempt,
+            None,
             &adapter,
             server_pubkey,
             &real_typed,
@@ -3180,6 +3186,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &bad_unlock_typed,
@@ -3220,6 +3227,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 plan.attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &bad_tx_typed,
@@ -3361,6 +3369,7 @@ mod tests {
                     &plan,
                     plan_commitment,
                     plan.attempt,
+                    None,
                     &adapter,
                     server_pubkey,
                     &typed,
@@ -3397,12 +3406,12 @@ mod tests {
     }
 
     #[test]
-    fn refresh_retry_signs_the_round_joined_by_an_earlier_attempt() {
+    fn refresh_retry_signs_only_the_round_of_its_recorded_attempt() {
         let server_pubkey = SecretKey::from_slice(&[0x11; 32])
             .expect("server key")
             .public_key(&Secp256k1::new());
         let (config, adapter) = test_adapter_and_config(server_pubkey);
-        let validate = |round_attempt, signing_attempt| {
+        let validate = |round_attempt, signing_attempt, resumed_round_attempt| {
             let (plan, plan_commitment, requests) = build_refresh_swap_authorizations(
                 &config,
                 &adapter,
@@ -3417,6 +3426,7 @@ mod tests {
                     &plan,
                     plan_commitment,
                     signing_attempt,
+                    resumed_round_attempt,
                     &adapter,
                     server_pubkey,
                     &typed,
@@ -3425,14 +3435,21 @@ mod tests {
             })
         };
 
-        // Bark persists the round under the attempt that joined it, so later
-        // signing attempts finish the leaf and forfeit under that session.
-        assert_eq!(validate(1, 2), [true, true]);
-        assert_eq!(validate(2, 3), [true, true]);
-        assert_eq!(validate(2, 2), [true, true]);
-        // A round session no accepted attempt could have created stays invalid.
-        assert_eq!(validate(3, 2), [false, false]);
-        assert_eq!(validate(0, 2), [false, false]);
+        // Bark keeps the round under the attempt that joined it. A retry that
+        // records that attempt finishes the leaf and forfeit in its session.
+        assert_eq!(validate(1, 2, Some(1)), [true, true]);
+        assert_eq!(validate(1, 3, Some(1)), [true, true]);
+        assert_eq!(validate(2, 3, Some(2)), [true, true]);
+        // A retry without a recorded round signs only a round of its own.
+        assert_eq!(validate(2, 2, None), [true, true]);
+        assert_eq!(validate(1, 2, None), [false, false]);
+        // Rounds of any attempt other than the recorded one stay invalid.
+        assert_eq!(validate(2, 3, Some(1)), [false, false]);
+        assert_eq!(validate(1, 3, Some(2)), [false, false]);
+        assert_eq!(validate(3, 3, Some(2)), [false, false]);
+        // A recorded round must be an earlier attempt of the plan.
+        assert_eq!(validate(2, 2, Some(2)), [false, false]);
+        assert_eq!(validate(0, 2, Some(0)), [false, false]);
     }
 
     #[test]
@@ -3520,6 +3537,7 @@ mod tests {
             &plan,
             plan_commitment,
             retry_attempt,
+            None,
             &adapter,
             server_pubkey,
             &attest_typed,
@@ -3555,6 +3573,7 @@ mod tests {
             &plan,
             plan_commitment,
             retry_attempt,
+            None,
             &adapter,
             server_pubkey,
             &musig_typed,
@@ -3591,6 +3610,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 retry_attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &wrong_typed,
@@ -3671,6 +3691,7 @@ mod tests {
                 &plan,
                 plan_commitment,
                 retry_attempt,
+                None,
                 &adapter,
                 server_pubkey,
                 &stale_typed,
@@ -3707,6 +3728,7 @@ mod tests {
             &plan,
             plan_commitment,
             retry_attempt,
+            None,
             &adapter,
             server_pubkey,
             &retry_typed,

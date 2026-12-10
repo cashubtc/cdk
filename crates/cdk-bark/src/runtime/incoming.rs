@@ -812,6 +812,7 @@ impl FederatedBarkRuntime {
             request_hash: disclosed.result_hash,
             result_hash: result.result_hash,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             external_id: receive_external_id(
                 b"cdk/bark/receive-claimed-external/v1",
                 result.action_id,

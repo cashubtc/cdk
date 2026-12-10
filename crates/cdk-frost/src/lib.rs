@@ -54,6 +54,7 @@ pub use crate::types::{
     SigningSessionId, MAX_SIGNING_BATCH_SIZE,
 };
 pub use crate::virtual_musig::{
+    canonical_outer_pubkeys as canonical_virtual_musig_outer_pubkeys,
     combine_partial_shares as combine_virtual_musig_partial_shares,
     verify_partial_share as verify_virtual_musig_partial_share, VirtualMusigNonceCommitment,
     VirtualMusigNonceCommitmentSet, VirtualMusigNonceId, VirtualMusigPartialShare,

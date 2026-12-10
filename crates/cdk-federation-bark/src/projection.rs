@@ -9,9 +9,10 @@ use cdk_common::federation::{
 use cdk_common::Amount;
 
 use crate::{
-    FederationBarkActionId, FederationBarkActionKind, FederationBarkArtifact, FederationBarkDigest,
-    FederationBarkOperation, FederationBarkSemanticPhase, FederationBarkVtxoId,
-    FederationBarkVtxoLocator, FederationBarkVtxoState, FEDERATION_MAX_BARK_REFRESH_INPUTS,
+    FederationBarkActionId, FederationBarkActionKind, FederationBarkActionTransition,
+    FederationBarkArtifact, FederationBarkDigest, FederationBarkOperation,
+    FederationBarkSemanticPhase, FederationBarkVtxoId, FederationBarkVtxoLocator,
+    FederationBarkVtxoState, FEDERATION_MAX_BARK_REFRESH_INPUTS,
     FEDERATION_MAX_BARK_REFRESH_INPUT_ARTIFACT_BYTES,
 };
 
@@ -61,6 +62,43 @@ pub struct FederationBarkActionRecord {
 }
 
 impl FederationBarkActionRecord {
+    /// Attempt whose custody session holds the Ark round of the current
+    /// signing attempt: the recorded resumed round, or the attempt itself.
+    #[must_use]
+    pub fn round_attempt(&self) -> u32 {
+        match &self.operation {
+            FederationBarkOperation::ActionTransition(transition)
+                if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced =>
+            {
+                transition.custody_round_attempt()
+            }
+            _ => self.attempt,
+        }
+    }
+
+    /// Return whether `retry`, the next signing attempt of this action, may
+    /// resume the round it records.
+    ///
+    /// Only the actor that joined a refresh round holds its locked inputs, so
+    /// only that actor resumes it, and only the round of the attempt it
+    /// retries: the attempt itself, or the round that attempt already resumed.
+    /// A retry handed to another actor joins a new round.
+    #[must_use]
+    pub fn accepts_resumed_round(
+        &self,
+        plan_kind: FederationBarkActionKind,
+        retry: &FederationBarkActionTransition,
+    ) -> bool {
+        match retry.resumed_round_attempt {
+            None => true,
+            Some(round_attempt) => {
+                plan_kind == FederationBarkActionKind::Refresh
+                    && retry.actor == self.actor
+                    && round_attempt == self.round_attempt()
+            }
+        }
+    }
+
     /// Journal index from which the action is retired: it reached a final
     /// phase and, when it is bound to a quote, that quote is final too.
     ///

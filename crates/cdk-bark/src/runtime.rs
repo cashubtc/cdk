@@ -249,6 +249,8 @@ struct AcceptedCustodyAttempt {
     entry: FederationJournalEntry,
     actor: MemberId,
     attempt: u32,
+    /// Attempt whose custody session holds this attempt's Ark round.
+    round_attempt: u32,
     signer_set: Vec<MemberId>,
 }
 
@@ -673,6 +675,17 @@ impl FederatedBarkRuntime {
         action: &FederationBarkActionRecord,
         accepted_plan: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
+        self.next_signing_attempt(action, accepted_plan, None)
+    }
+
+    /// Build the next signer attempt for this actor, optionally recording the
+    /// earlier refresh round it finishes.
+    fn next_signing_attempt(
+        &self,
+        action: &FederationBarkActionRecord,
+        accepted_plan: &FederationJournalEntry,
+        resumed_round_attempt: Option<u32>,
+    ) -> Result<FederationBarkActionTransition, Error> {
         let plan = accepted_action_plan(accepted_plan)?;
         if action.action_id != plan.action_id
             || action.actor != self.member_id
@@ -686,13 +699,14 @@ impl FederatedBarkRuntime {
             .ok_or(Error::InvalidCustodyAuthorization)?;
         let signer_set = federation_bark_signer_set_for_attempt(&self.federation, attempt)
             .map_err(|_| Error::InvalidCustodyAuthorization)?;
-        FederationBarkActionTransition::signing_attempt_advanced(
+        FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
             accepted_plan.operation_id,
             action.latest_operation_id,
             &plan,
             self.member_id,
             attempt,
             signer_set,
+            resumed_round_attempt,
         )
         .map_err(|_| Error::InvalidCustodyAuthorization)
     }
@@ -1340,13 +1354,18 @@ fn accepted_custody_attempt(
     let Some(operation) = bark_operation(authorization_entry) else {
         return Err(Error::InvalidCustodyAuthorization);
     };
-    let (actor, attempt, signer_set) = match &operation {
+    let (actor, attempt, round_attempt, signer_set) = match &operation {
         FederationBarkOperation::ActionPlan(authorized_plan)
             if authorization_entry.operation_id == plan_entry.operation_id
                 && authorization_entry.index == plan_entry.index
                 && authorized_plan == &plan =>
         {
-            (plan.actor, plan.attempt, plan.signer_set.clone())
+            (
+                plan.actor,
+                plan.attempt,
+                plan.attempt,
+                plan.signer_set.clone(),
+            )
         }
         FederationBarkOperation::ActionTransition(transition)
             if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
@@ -1359,6 +1378,7 @@ fn accepted_custody_attempt(
             (
                 transition.actor,
                 transition.attempt,
+                transition.custody_round_attempt(),
                 transition.signer_set.clone(),
             )
         }
@@ -1368,6 +1388,7 @@ fn accepted_custody_attempt(
         entry: authorization_entry.clone(),
         actor,
         attempt,
+        round_attempt,
         signer_set,
     })
 }
@@ -1529,6 +1550,7 @@ fn send_htlc_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions,
@@ -1610,6 +1632,7 @@ fn payment_succeeded_transition(
         request_hash: htlcs.result_hash,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions,
@@ -1723,6 +1746,7 @@ fn revocation_completed_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -1979,6 +2003,7 @@ fn refresh_completed_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -2205,6 +2230,7 @@ fn exit_transition(
         request_hash: plan_commitment,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: plan.external_id,
         artifacts,
         vtxo_transitions: transitions,
@@ -2612,6 +2638,7 @@ fn certified_receive_htlc_transition(
         request_hash: certified.request_hash,
         result_hash: certified.certificate.binding.evidence_digest,
         evidence_certificate: Some(Box::new(certified.certificate.clone())),
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             plan.action_id,
@@ -2690,6 +2717,7 @@ fn receive_htlc_transition(
         request_hash,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             intent.action_id,
@@ -2754,6 +2782,7 @@ fn receive_preimage_disclosed_transition(
         request_hash: plan_commitment,
         result_hash: bark_digest(&result)?,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-preimage-external/v1",
             plan.action_id,
