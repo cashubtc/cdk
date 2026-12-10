@@ -94,6 +94,8 @@ jobs:
     name: "swift: Sync sources to cdk-swift"
     needs: [validate-release-ref]
     runs-on: ubuntu-latest
+    outputs:
+      sync_sha: ${{ steps.push.outputs.sync_sha }}
     steps:
       # Fail here rather than deep in the assemble job, which derives the same
       # value again to stamp the frameworks.
@@ -143,6 +145,7 @@ jobs:
           rm -rf cdk-swift/rust cdk-swift/rust-toolchain.toml cdk-swift/resources
 
       - name: Push to cdk-swift release branch
+        id: push
         working-directory: cdk-swift
         env:
           FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
@@ -156,16 +159,24 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # A release branch left behind by an earlier, partial run is reused.
           # The synced sources are already in the working tree, so move HEAD
-          # onto that branch without checking it out: a checkout would refuse
-          # to overwrite the synced files.
+          # onto that branch without checking it out: a checkout would take
+          # every rsync-excluded path from that branch, and a principal with
+          # write access to the artifact repository can push a workflow there.
           git checkout -B "${RELEASE_BRANCH}"
           if git show-ref --verify --quiet "refs/remotes/origin/${RELEASE_BRANCH}"; then
             git reset --soft "origin/${RELEASE_BRANCH}"
           fi
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "sync: update sources for ${TAG}"
-          git -c "http.extraheader=$(auth_header)" push origin "${RELEASE_BRANCH}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "sync: update sources for ${TAG}"
+          fi
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "sync_sha=${SYNC_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Synced sources are at ${SYNC_SHA}"
+          git -c "http.extraheader=$(auth_header)" \
+            push origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
   swift-build-native:
     name: "swift: Build ${{ matrix.target }}"
@@ -204,7 +215,8 @@ jobs:
 
       - name: Build
         run: |
-          export DEVELOPER_DIR=$(/usr/bin/xcrun xcode-select -p)
+          DEVELOPER_DIR="$(/usr/bin/xcrun xcode-select -p)"
+          export DEVELOPER_DIR
           if [[ "${{ matrix.unset_macos_env }}" == "true" ]]; then
             env -u MACOSX_DEPLOYMENT_TARGET -u SDKROOT \
               cargo build --locked --profile release-ffi -p cdk-ffi-swift \
@@ -409,8 +421,32 @@ jobs:
           }
 
           git -c "http.extraheader=$(auth_header)" \
-            clone --branch "${RELEASE_BRANCH}" \
-            https://github.com/${{ vars.CDK_SWIFT_REPO }}.git cdk-swift
+            clone https://github.com/${{ vars.CDK_SWIFT_REPO }}.git cdk-swift
+
+      # Anyone with write access to the artifact repository can move the
+      # release branch, so the artifacts go onto the exact commit the sync job
+      # made rather than onto whatever that name points at now.
+      - name: Check out the synced commit
+        working-directory: cdk-swift
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+          SYNC_SHA: ${{ needs.swift-sync-sources.outputs.sync_sha }}
+        run: |
+          set -euo pipefail
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          if [[ ! "${SYNC_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The sync job reported '${SYNC_SHA}' as its commit"
+            exit 1
+          fi
+          # A re-run, or a force push, can leave the commit off every branch.
+          if ! git cat-file -e "${SYNC_SHA}^{commit}" 2>/dev/null; then
+            git -c "http.extraheader=$(auth_header)" fetch origin "${SYNC_SHA}"
+          fi
+          git checkout --detach "${SYNC_SHA}"
 
       - name: Download XCFramework
         uses: actions/download-artifact@v8
@@ -459,8 +495,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "release: ${TAG} - add Swift sources, the XCFramework and Package.swift"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "release: ${TAG} - add Swift sources, the XCFramework and Package.swift"
+          fi
+          echo "RELEASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Push release branch
         working-directory: cdk-swift
@@ -472,14 +512,18 @@ jobs:
             printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
           }
 
-          git -c "http.extraheader=$(auth_header)" push origin "${RELEASE_BRANCH}"
+          # The branch holds one run's lineage and is deleted when the run
+          # ends, so it is forced onto the synced commit. An earlier attempt,
+          # or a downstream writer, can have left something else there, and
+          # the release and the merge below both take this commit instead.
+          git -c "http.extraheader=$(auth_header)" \
+            push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
       - name: Create release on cdk-swift (creates tag and uploads asset atomically)
         working-directory: cdk-swift
         env:
           GH_TOKEN: ${{ secrets.FFI_DEPLOY_KEY }}
         run: |
-          COMMIT_SHA=$(git rev-parse HEAD)
           RELEASE_OPTIONS=(--generate-notes)
           if [[ "${{ inputs.nightly }}" == "true" ]]; then
             RELEASE_OPTIONS+=(
@@ -493,7 +537,7 @@ jobs:
 
           gh release create "${TAG}" \
             --repo ${{ vars.CDK_SWIFT_REPO }} \
-            --target "${COMMIT_SHA}" \
+            --target "${RELEASE_SHA}" \
             --title "Release ${TAG}" \
             "${RELEASE_OPTIONS[@]}" \
             ../artifacts/CashuDevKitFFI.xcframework.zip
@@ -512,7 +556,7 @@ jobs:
           DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')
           echo "DEFAULT_BRANCH=${DEFAULT_BRANCH}" >> "$GITHUB_ENV"
           git checkout "${DEFAULT_BRANCH}"
-          git merge "${RELEASE_BRANCH}" --squash
+          git merge "${RELEASE_SHA}" --squash
           git commit -m "release: ${TAG}"
           git -c "http.extraheader=$(auth_header)" push origin "${DEFAULT_BRANCH}"
 
