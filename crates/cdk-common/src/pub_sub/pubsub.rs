@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::subscriber::{ActiveSubscription, SubscriptionRequest};
 use super::{Error, Event, Spec, Subscriber};
@@ -127,8 +127,14 @@ where
         >,
     {
         let subscription_name = request.subscription_name();
-        let subscribed_to = request.try_get_topics()?;
-        let sender = Subscriber::new(subscription_name.clone(), sender);
+        let mut seen = HashSet::new();
+        let subscribed_to: Vec<_> = request
+            .try_get_topics()?
+            .into_iter()
+            .filter(|topic| seen.insert(topic.clone()))
+            .collect();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let sender = Subscriber::with_cancel(subscription_name.clone(), sender, cancel_rx);
         let mut index_storage = self.listeners_topics.write();
         let subscription_internal_id = self
             .unique_subscription_counter
@@ -145,6 +151,10 @@ where
         let inner = self.inner.clone();
         let subscribed_to_for_spawn = subscribed_to.clone();
 
+        // The back-fill task is not aborted unconditionally so a spec may let
+        // an already-started state transition finish for other subscribers,
+        // while observing `Subscriber::closed` / `Subscriber::is_closed` to
+        // cancel read-only or unstarted work once this subscription drops.
         spawn(async move {
             // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
             inner.fetch_events(subscribed_to_for_spawn, sender).await;
@@ -157,7 +167,8 @@ where
             self.listeners_topics.clone(),
             subscribed_to,
             receiver,
-        ))
+        )
+        .with_cancel(cancel_tx))
     }
 
     /// Subscribe

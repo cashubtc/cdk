@@ -1,4 +1,5 @@
 //! Subscription types and traits
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -30,46 +31,54 @@ impl SubscriptionRequest for Params {
     fn try_get_topics(&self) -> Result<Vec<Self::Topic>, Error> {
         validate_retained_strings(&self.kind, &self.filters, &self.id)?;
 
-        self.filters
-            .iter()
-            .map(|filter| match self.kind {
+        let mut seen = HashSet::with_capacity(self.filters.len());
+        let mut topics = Vec::with_capacity(self.filters.len());
+
+        for filter in &self.filters {
+            let topic = match self.kind {
                 Kind::Bolt11MeltQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MeltQuoteBolt11)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::Bolt11MintQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MintQuoteBolt11)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::ProofState => PublicKey::from_str(filter)
                     .map(NotificationId::ProofState)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
 
                 Kind::Bolt12MintQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MintQuoteBolt12)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::Bolt12MeltQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MeltQuoteBolt12)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::OnchainMintQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MintQuoteOnchain)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::OnchainMeltQuote => QuoteId::from_str(filter)
                     .map(NotificationId::MeltQuoteOnchain)
-                    .map_err(|_| Error::ParsingError(filter.to_owned())),
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
                 Kind::Custom(ref s) => {
                     if let Some(method) = s.strip_suffix("_mint_quote") {
                         QuoteId::from_str(filter)
                             .map(|id| NotificationId::MintQuoteCustom(method.to_string(), id))
-                            .map_err(|_| Error::ParsingError(filter.to_owned()))
+                            .map_err(|_| Error::ParsingError(filter.to_owned()))?
                     } else if let Some(method) = s.strip_suffix("_melt_quote") {
                         QuoteId::from_str(filter)
                             .map(|id| NotificationId::MeltQuoteCustom(method.to_string(), id))
-                            .map_err(|_| Error::ParsingError(filter.to_owned()))
+                            .map_err(|_| Error::ParsingError(filter.to_owned()))?
                     } else {
-                        Err(Error::ParsingError(filter.to_owned()))
+                        return Err(Error::ParsingError(filter.to_owned()));
                     }
                 }
-            })
-            .collect::<Result<Vec<_>, _>>()
+            };
+
+            if seen.insert(topic.clone()) {
+                topics.push(topic);
+            }
+        }
+
+        Ok(topics)
     }
 }
 
@@ -91,34 +100,40 @@ impl SubscriptionRequest for WalletParams {
     fn try_get_topics(&self) -> Result<Vec<Self::Topic>, Error> {
         validate_retained_strings(&self.kind, &self.filters, &self.id)?;
 
-        self.filters
-            .iter()
-            .map(|filter| {
-                Ok(match self.kind {
-                    Kind::Bolt11MeltQuote => NotificationId::MeltQuoteBolt11(filter.to_owned()),
-                    Kind::Bolt11MintQuote => NotificationId::MintQuoteBolt11(filter.to_owned()),
-                    Kind::ProofState => PublicKey::from_str(filter)
-                        .map(NotificationId::ProofState)
-                        .map_err(|_| Error::ParsingError(filter.to_owned()))?,
+        let mut seen = HashSet::with_capacity(self.filters.len());
+        let mut topics = Vec::with_capacity(self.filters.len());
 
-                    Kind::Bolt12MintQuote => NotificationId::MintQuoteBolt12(filter.to_owned()),
-                    Kind::Bolt12MeltQuote => NotificationId::MeltQuoteBolt12(filter.to_owned()),
-                    Kind::OnchainMintQuote => NotificationId::MintQuoteOnchain(filter.to_owned()),
-                    Kind::OnchainMeltQuote => NotificationId::MeltQuoteOnchain(filter.to_owned()),
-                    Kind::Custom(ref s) => {
-                        if let Some(method) = s.strip_suffix("_mint_quote") {
-                            NotificationId::MintQuoteCustom(method.to_string(), filter.to_owned())
-                        } else if let Some(method) = s.strip_suffix("_melt_quote") {
-                            NotificationId::MeltQuoteCustom(method.to_string(), filter.to_owned())
-                        } else {
-                            // If we can't parse the custom method, we can't create a NotificationId
-                            // This might happen if the custom kind doesn't follow the convention
-                            return Err(Error::ParsingError(format!("Invalid custom kind: {}", s)));
-                        }
+        for filter in &self.filters {
+            let topic = match self.kind {
+                Kind::Bolt11MeltQuote => NotificationId::MeltQuoteBolt11(filter.to_owned()),
+                Kind::Bolt11MintQuote => NotificationId::MintQuoteBolt11(filter.to_owned()),
+                Kind::ProofState => PublicKey::from_str(filter)
+                    .map(NotificationId::ProofState)
+                    .map_err(|_| Error::ParsingError(filter.to_owned()))?,
+
+                Kind::Bolt12MintQuote => NotificationId::MintQuoteBolt12(filter.to_owned()),
+                Kind::Bolt12MeltQuote => NotificationId::MeltQuoteBolt12(filter.to_owned()),
+                Kind::OnchainMintQuote => NotificationId::MintQuoteOnchain(filter.to_owned()),
+                Kind::OnchainMeltQuote => NotificationId::MeltQuoteOnchain(filter.to_owned()),
+                Kind::Custom(ref s) => {
+                    if let Some(method) = s.strip_suffix("_mint_quote") {
+                        NotificationId::MintQuoteCustom(method.to_string(), filter.to_owned())
+                    } else if let Some(method) = s.strip_suffix("_melt_quote") {
+                        NotificationId::MeltQuoteCustom(method.to_string(), filter.to_owned())
+                    } else {
+                        // If we can't parse the custom method, we can't create a NotificationId
+                        // This might happen if the custom kind doesn't follow the convention
+                        return Err(Error::ParsingError(format!("Invalid custom kind: {}", s)));
                     }
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+                }
+            };
+
+            if seen.insert(topic.clone()) {
+                topics.push(topic);
+            }
+        }
+
+        Ok(topics)
     }
 }
 
@@ -282,5 +297,55 @@ mod tests {
             id: Arc::new("a".repeat(MAX_SUBSCRIPTION_ID_LEN + 1)),
         };
         assert!(wallet_params.try_get_topics().is_err());
+    }
+
+    #[test]
+    fn duplicate_filters_are_deduplicated_while_preserving_order_and_validation() {
+        let first = QuoteId::new();
+        let second = QuoteId::new();
+        let params = Params {
+            kind: Kind::Bolt11MeltQuote,
+            filters: vec![
+                first.to_string(),
+                second.to_string(),
+                first.to_string(),
+                second.to_string(),
+            ],
+            id: Arc::new(SubId::from("dedup")),
+        };
+
+        assert_eq!(
+            params.try_get_topics().expect("deduplicated topics"),
+            vec![
+                NotificationId::MeltQuoteBolt11(first.clone()),
+                NotificationId::MeltQuoteBolt11(second),
+            ]
+        );
+
+        let with_invalid_after_dup = Params {
+            kind: Kind::Bolt11MeltQuote,
+            filters: vec![
+                first.to_string(),
+                first.to_string(),
+                "not-a-quote".to_owned(),
+            ],
+            id: Arc::new(SubId::from("dedup-invalid")),
+        };
+        assert!(with_invalid_after_dup.try_get_topics().is_err());
+
+        let wallet_params = WalletParams {
+            kind: Kind::Bolt11MintQuote,
+            filters: vec!["q1".to_owned(), "q2".to_owned(), "q1".to_owned()],
+            id: Arc::new("wallet-dedup".to_owned()),
+        };
+        assert_eq!(
+            wallet_params
+                .try_get_topics()
+                .expect("deduplicated wallet topics"),
+            vec![
+                NotificationId::MintQuoteBolt11("q1".to_owned()),
+                NotificationId::MintQuoteBolt11("q2".to_owned()),
+            ]
+        );
     }
 }
