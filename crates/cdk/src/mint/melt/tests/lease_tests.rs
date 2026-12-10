@@ -634,3 +634,53 @@ async fn lease_is_given_up_before_it_can_lapse_in_the_database() {
     );
     lease.release().await;
 }
+
+#[tokio::test]
+async fn lapsed_lease_skips_database_unlock_on_release_and_drop() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+    let operations = crate::mint::tasks::Operations::new();
+
+    for call_release in [true, false] {
+        let quote = pending_quote(&db).await;
+        let mut tx = db.begin_transaction().await.unwrap();
+        let quote = tx
+            .claim_melt_quote_lease(&quote.id, "owner", MELT_LEASE_SECONDS)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        for _ in 0..1_000 {
+            set_fail_for("MELT_LEASE_RENEW");
+        }
+        let mut lease = MeltLease::with_timing(
+            db.clone(),
+            &quote,
+            tokio::time::Instant::now(),
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+            operations.clone(),
+        );
+        let result = lease.run(std::future::pending::<Result<(), Error>>()).await;
+        crate::test_helpers::mint::clear_fail_for("MELT_LEASE_RENEW");
+        assert!(matches!(result, Err(Error::MeltQuoteLocked)));
+        assert!(lease.lost.is_cancelled());
+
+        // Neither release() nor Drop should attempt to unlock in the database
+        // once the lease has already been lost.
+        set_fail_for("MELT_LEASE_RELEASE");
+        if call_release {
+            lease.release().await;
+            assert!(lease.released);
+        }
+        drop(lease);
+        assert_eq!(operations.active(), 0);
+        assert!(
+            should_fail_for("MELT_LEASE_RELEASE"),
+            "release/drop must not touch the database after lease loss"
+        );
+        crate::test_helpers::mint::clear_fail_for("MELT_LEASE_RELEASE");
+    }
+}

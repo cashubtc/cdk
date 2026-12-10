@@ -295,6 +295,14 @@ impl MeltLease {
             }
             self.heartbeat = None;
 
+            if self.lost.is_cancelled() {
+                // Either another replica already took ownership, or the lease
+                // lapsed locally because the database could not be reached.
+                // Attempting an unlock now would block on a stalled database.
+                self.released = true;
+                return;
+            }
+
             #[cfg(test)]
             let injected_fail = crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE");
             #[cfg(not(test))]
@@ -338,7 +346,7 @@ impl Drop for MeltLease {
         if let Some(ref handle) = heartbeat {
             handle.abort();
         }
-        if !self.released {
+        if !self.released && !self.lost.is_cancelled() {
             let db = self.db.clone();
             let quote_id = self.quote_id.clone();
             let owner = self.owner.clone();
