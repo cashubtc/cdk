@@ -15,13 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use bitcoin::bip32::{DerivationPath, Xpriv};
-use bitcoin::secp256k1::{self, Secp256k1};
 use cdk_common::database::MintKeyDatabaseTransaction;
 use cdk_common::dhke::{sign_message, verify_message};
 use cdk_common::mint::MintKeySetInfo;
 use cdk_common::nuts::{BlindSignature, BlindedMessage, CurrencyUnit, Id, MintKeySet, Proof};
 use cdk_common::work_pool::{Admission, WorkPool};
-use cdk_common::{database, Error, PublicKey};
+use cdk_common::{database, Error, PublicKey, SECP256K1};
 use tokio::sync::{watch, Mutex};
 use tracing::instrument;
 
@@ -70,7 +69,6 @@ pub struct DbSignatory {
     /// serialization is the database's job.
     rotation_lock: Mutex<()>,
     localstore: Arc<dyn database::MintKeysDatabase<Err = database::Error> + Send + Sync>,
-    secp_ctx: Secp256k1<secp256k1::All>,
     custom_paths: HashMap<CurrencyUnit, DerivationPath>,
     /// Units to initialize on boot, as `init_keysets` expects them.
     supported_units: HashMap<CurrencyUnit, (u64, Vec<u64>)>,
@@ -131,10 +129,9 @@ impl DbSignatory {
         supported_units: HashMap<CurrencyUnit, (u64, Vec<u64>)>,
         custom_paths: HashMap<CurrencyUnit, DerivationPath>,
     ) -> Result<Self, Error> {
-        let secp_ctx = Secp256k1::new();
         let xpriv = Xpriv::new_master(bitcoin::Network::Bitcoin, seed).expect("RNG busted");
 
-        let xpub: PublicKey = xpriv.to_keypair(&secp_ctx).public_key().into();
+        let xpub: PublicKey = xpriv.to_keypair(&SECP256K1).public_key().into();
         let (keyset_updates, _) = watch::channel(SignatoryKeysets {
             pubkey: xpub,
             keysets: vec![],
@@ -147,7 +144,6 @@ impl DbSignatory {
             custom_paths,
             supported_units,
             xpub,
-            secp_ctx,
             xpriv,
             keyset_updates,
             work_pool: Arc::new(WorkPool::sized_to_host()),
@@ -240,7 +236,7 @@ impl DbSignatory {
     async fn boot_load(&self) -> Result<(), Error> {
         init_keysets(
             self.xpriv,
-            &self.secp_ctx,
+            &SECP256K1,
             &self.localstore,
             &self.supported_units,
         )
@@ -372,7 +368,7 @@ impl DbSignatory {
     }
 
     fn generate_keyset(&self, keyset_info: &MintKeySetInfo) -> Result<MintKeySet, Error> {
-        derive_keyset(&self.secp_ctx, self.xpriv, keyset_info)
+        derive_keyset(&SECP256K1, self.xpriv, keyset_info)
     }
 
     /// Snapshot the current keysets from memory (lock-free).
@@ -491,7 +487,7 @@ impl Signatory for DbSignatory {
         };
 
         let (keyset, info) = create_new_keyset(
-            &self.secp_ctx,
+            &SECP256K1,
             self.xpriv,
             derivation_path,
             Some(path_index),
