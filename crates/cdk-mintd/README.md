@@ -386,7 +386,12 @@ For replicas sharing a PostgreSQL mint database, set
 to deliver quote and proof updates to WebSocket clients on every replica.
 Use a direct PostgreSQL connection or a session-mode pooler so that each mint
 can keep a dedicated `LISTEN` connection. If that connection drops, WebSocket
-clients reconnect and read the current state when they re-subscribe.
+clients reconnect and read the current state when they re-subscribe. The mint
+probes the `LISTEN` connection after 30 seconds without traffic, so a
+connection that disappears without a reset is also noticed within a minute.
+PostgreSQL connections use a 30 second TCP keepalive idle time and, on Linux,
+a 30 second TCP user timeout unless the connection string sets
+`keepalives_idle` or `tcp_user_timeout` (in seconds).
 
 With PostgreSQL, mint replicas renew a recovery lease for swaps while the
 signatory is working. A surviving replica periodically recovers abandoned
@@ -394,7 +399,10 @@ swaps after their leases expire. Use the same lease-aware build on every
 replica sharing the database.
 
 Use the same Redis HTTP cache on each replica when clients need to replay a
-cached NUT-19 request through a different replica.
+cached NUT-19 request through a different replica. Redis calls time out after
+5 seconds. While Redis is unavailable, requests run without the cache, so a
+replayed request is answered by the database rather than from the cache. A
+replica cannot start while Redis is unreachable.
 
 Every replica must reach the same payment backend, such as one LND or CLN node
 or one gRPC payment processor. A replica may check or settle a payment another
