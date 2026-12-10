@@ -1232,6 +1232,7 @@
             buf
             nixpkgs-fmt
             typos
+            actionlint
             tokei
 
             cargo-outdated

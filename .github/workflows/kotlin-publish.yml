@@ -94,6 +94,8 @@ jobs:
     name: "kotlin: Sync sources to cdk-kotlin"
     needs: [validate-release-ref]
     runs-on: ubuntu-latest
+    outputs:
+      sync_sha: ${{ steps.push.outputs.sync_sha }}
     steps:
       - name: Resolve variables
         run: |
@@ -139,6 +141,7 @@ jobs:
           cat cdk-kotlin/gradle.properties
 
       - name: Push to cdk-kotlin release branch
+        id: push
         working-directory: cdk-kotlin
         env:
           FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
@@ -152,16 +155,24 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # A release branch left behind by an earlier, partial run is reused.
           # The synced sources are already in the working tree, so move HEAD
-          # onto that branch without checking it out: a checkout would refuse
-          # to overwrite the synced files.
+          # onto that branch without checking it out: a checkout would take
+          # every rsync-excluded path from that branch, and a principal with
+          # write access to the artifact repository can push a workflow there.
           git checkout -B "${RELEASE_BRANCH}"
           if git show-ref --verify --quiet "refs/remotes/origin/${RELEASE_BRANCH}"; then
             git reset --soft "origin/${RELEASE_BRANCH}"
           fi
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "sync: update sources for ${TAG}"
-          git -c "http.extraheader=$(auth_header)" push origin "${RELEASE_BRANCH}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "sync: update sources for ${TAG}"
+          fi
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "sync_sha=${SYNC_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Synced sources are at ${SYNC_SHA}"
+          git -c "http.extraheader=$(auth_header)" \
+            push origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
   kotlin-build-native:
     name: "kotlin: Build ${{ matrix.target }}"
@@ -239,6 +250,7 @@ jobs:
         shell: bash
         run: |
           FILE="target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}"
+          # shellcheck disable=SC2016
           nix develop --fallback -L .#kotlin-build --command \
             bash -c '"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all '"$FILE"
 
@@ -285,8 +297,32 @@ jobs:
           }
 
           git -c "http.extraheader=$(auth_header)" \
-            clone --branch "${RELEASE_BRANCH}" \
-            https://github.com/${{ vars.CDK_KOTLIN_REPO }}.git cdk-kotlin
+            clone https://github.com/${{ vars.CDK_KOTLIN_REPO }}.git cdk-kotlin
+
+      # Anyone with write access to the artifact repository can move the
+      # release branch, so the artifacts go onto the exact commit the sync job
+      # made rather than onto whatever that name points at now.
+      - name: Check out the synced commit
+        working-directory: cdk-kotlin
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+          SYNC_SHA: ${{ needs.kotlin-sync-sources.outputs.sync_sha }}
+        run: |
+          set -euo pipefail
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          if [[ ! "${SYNC_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The sync job reported '${SYNC_SHA}' as its commit"
+            exit 1
+          fi
+          # A re-run, or a force push, can leave the commit off every branch.
+          if ! git cat-file -e "${SYNC_SHA}^{commit}" 2>/dev/null; then
+            git -c "http.extraheader=$(auth_header)" fetch origin "${SYNC_SHA}"
+          fi
+          git checkout --detach "${SYNC_SHA}"
 
       - name: Checkout CDK (for Nix flake)
         uses: actions/checkout@v5
@@ -327,7 +363,7 @@ jobs:
           for f in artifacts/*; do
             filename=$(basename "$f")
             [[ "$filename" == *"-${suffix}" ]] || continue
-            rust_target="${filename%-${suffix}}"
+            rust_target="${filename%-"${suffix}"}"
             abi="${ANDROID_ABI[$rust_target]+${ANDROID_ABI[$rust_target]}}"
             [[ -n "$abi" ]] || { echo "no ABI mapping for ${rust_target}, skipping" >&2; continue; }
             dst="cdk-kotlin/cdk-android/src/main/jniLibs/${abi}"
@@ -348,8 +384,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "release: ${TAG} — add bindings and prebuilt binaries"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "release: ${TAG} — add bindings and prebuilt binaries"
+          fi
+          echo "RELEASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Push release branch
         working-directory: cdk-kotlin
@@ -361,7 +401,12 @@ jobs:
             printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
           }
 
-          git -c "http.extraheader=$(auth_header)" push origin "${RELEASE_BRANCH}"
+          # The branch holds one run's lineage and is deleted when the run
+          # ends, so it is forced onto the synced commit. An earlier attempt,
+          # or a downstream writer, can have left something else there, and
+          # the release and the merge below both take this commit instead.
+          git -c "http.extraheader=$(auth_header)" \
+            push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
       - name: Publish one deployment to Maven Central
         if: ${{ !inputs.nightly }}
@@ -381,7 +426,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.FFI_DEPLOY_KEY }}
         run: |
-          COMMIT_SHA=$(git rev-parse HEAD)
           RELEASE_OPTIONS=(--generate-notes)
           if [[ "${{ inputs.nightly }}" == "true" ]]; then
             RELEASE_OPTIONS+=(
@@ -395,7 +439,7 @@ jobs:
 
           gh release create "${TAG}" \
             --repo ${{ vars.CDK_KOTLIN_REPO }} \
-            --target "${COMMIT_SHA}" \
+            --target "${RELEASE_SHA}" \
             --title "Release ${TAG}" \
             "${RELEASE_OPTIONS[@]}"
 
@@ -413,7 +457,7 @@ jobs:
           DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')
           echo "DEFAULT_BRANCH=${DEFAULT_BRANCH}" >> "$GITHUB_ENV"
           git checkout "${DEFAULT_BRANCH}"
-          git merge "${RELEASE_BRANCH}" --squash
+          git merge "${RELEASE_SHA}" --squash
           git commit -m "release: ${TAG}"
           git -c "http.extraheader=$(auth_header)" push origin "${DEFAULT_BRANCH}"
 
