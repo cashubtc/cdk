@@ -36,6 +36,7 @@ use tokio::signal::unix::SignalKind;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const LDK_NODE_P2P_PORT_OFFSET: u16 = 10;
 
@@ -116,7 +117,7 @@ async fn start_cln_mint(
     shutdown: Arc<Notify>,
     mint_mnemonic: &Mnemonic,
     bdk_mnemonic: &Mnemonic,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<ManagedMint> {
     let cln_rpc_path = temp_dir
         .join("cln")
         .join("one")
@@ -146,6 +147,9 @@ async fn start_cln_mint(
     apply_onchain_settings(&mut settings, bdk_mnemonic);
     apply_database_settings(&mut settings, database_type, port)?;
 
+    let readiness_marker = format!("cln mint {}", Uuid::new_v4());
+    settings.mint_info.description = readiness_marker.clone();
+
     println!("Starting CLN mintd on port {port}");
 
     let temp_dir = temp_dir.to_path_buf();
@@ -159,7 +163,7 @@ async fn start_cln_mint(
             println!("CLN mint shutdown signal received");
         };
 
-        match cdk_mintd::run_mintd_with_shutdown(
+        let result = cdk_mintd::run_mintd_with_shutdown(
             &temp_dir,
             &settings,
             shutdown_future,
@@ -167,14 +171,22 @@ async fn start_cln_mint(
             None,
             vec![],
         )
-        .await
-        {
+        .await;
+
+        match &result {
             Ok(_) => println!("CLN mint exited normally"),
             Err(e) => eprintln!("CLN mint exited with error: {e}"),
         }
+
+        result
     });
 
-    Ok(handle)
+    Ok(ManagedMint {
+        name: "CLN",
+        port,
+        readiness_marker,
+        handle,
+    })
 }
 
 /// Start regtest LND mint using the library
@@ -185,7 +197,7 @@ async fn start_lnd_mint(
     shutdown: Arc<Notify>,
     mint_mnemonic: &Mnemonic,
     bdk_mnemonic: &Mnemonic,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<ManagedMint> {
     let lnd_cert_file = temp_dir.join("lnd").join("two").join("tls.cert");
     let lnd_macaroon_file = temp_dir
         .join("lnd")
@@ -215,6 +227,9 @@ async fn start_lnd_mint(
     apply_onchain_settings(&mut settings, bdk_mnemonic);
     apply_database_settings(&mut settings, database_type, port)?;
 
+    let readiness_marker = format!("lnd mint {}", Uuid::new_v4());
+    settings.mint_info.description = readiness_marker.clone();
+
     println!("Starting LND mintd on port {port}");
 
     let lnd_work_dir = lnd_work_dir.clone();
@@ -228,7 +243,7 @@ async fn start_lnd_mint(
             println!("LND mint shutdown signal received");
         };
 
-        match cdk_mintd::run_mintd_with_shutdown(
+        let result = cdk_mintd::run_mintd_with_shutdown(
             &lnd_work_dir,
             &settings,
             shutdown_future,
@@ -236,14 +251,22 @@ async fn start_lnd_mint(
             None,
             vec![],
         )
-        .await
-        {
+        .await;
+
+        match &result {
             Ok(_) => println!("LND mint exited normally"),
             Err(e) => eprintln!("LND mint exited with error: {e}"),
         }
+
+        result
     });
 
-    Ok(handle)
+    Ok(ManagedMint {
+        name: "LND",
+        port,
+        readiness_marker,
+        handle,
+    })
 }
 
 /// Start regtest LDK mint using the library.
@@ -254,7 +277,7 @@ async fn start_ldk_mint(
     shutdown: Arc<Notify>,
     runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     mnemonics: &RegtestMnemonics,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<ManagedMint> {
     let ldk_work_dir = temp_dir.join("ldk_mint");
     let ldk_node_p2p_port = derive_ldk_node_p2p_port(port)?;
 
@@ -290,6 +313,9 @@ async fn start_ldk_mint(
     apply_onchain_settings(&mut settings, &mnemonics.ldk_bdk);
     apply_database_settings(&mut settings, database_type, port)?;
 
+    let readiness_marker = format!("ldk mint {}", Uuid::new_v4());
+    settings.mint_info.description = readiness_marker.clone();
+
     println!("Starting LDK mintd on port {port}");
 
     let ldk_work_dir = ldk_work_dir.clone();
@@ -303,7 +329,7 @@ async fn start_ldk_mint(
             println!("LDK mint shutdown signal received");
         };
 
-        match cdk_mintd::run_mintd_with_shutdown(
+        let result = cdk_mintd::run_mintd_with_shutdown(
             &ldk_work_dir,
             &settings,
             shutdown_future,
@@ -311,14 +337,22 @@ async fn start_ldk_mint(
             runtime,
             vec![],
         )
-        .await
-        {
+        .await;
+
+        match &result {
             Ok(_) => println!("LDK mint exited normally"),
             Err(e) => eprintln!("LDK mint exited with error: {e}"),
         }
+
+        result
     });
 
-    Ok(handle)
+    Ok(ManagedMint {
+        name: "LDK",
+        port,
+        readiness_marker,
+        handle,
+    })
 }
 
 async fn wait_for_ldk_bolt12_ready(
@@ -593,6 +627,115 @@ fn create_onchain_settings(port: u16, mint_mnemonic: &Mnemonic) -> cdk_mintd::co
     }
 }
 
+struct ManagedMint {
+    name: &'static str,
+    port: u16,
+    readiness_marker: String,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn cleanup_mints(
+    mints: &mut [ManagedMint],
+    cancel_token: &CancellationToken,
+    shutdown: &Notify,
+) {
+    cancel_token.cancel();
+    shutdown.notify_waiters();
+
+    for mint in mints.iter_mut() {
+        if !mint.handle.is_finished()
+            && timeout(Duration::from_secs(5), &mut mint.handle)
+                .await
+                .is_err()
+        {
+            mint.handle.abort();
+            let _ = (&mut mint.handle).await;
+        }
+    }
+}
+
+async fn monitor_mints_early_exit(mints: &mut [ManagedMint]) -> Result<()> {
+    loop {
+        if let Some(idx) = mints.iter().position(|m| m.handle.is_finished()) {
+            let mint = &mut mints[idx];
+            return match (&mut mint.handle).await {
+                Ok(Ok(())) => Err(anyhow::anyhow!(
+                    "{} mint on port {} exited before becoming ready",
+                    mint.name,
+                    mint.port
+                )),
+                Ok(Err(err)) => Err(err.context(format!(
+                    "{} mint on port {} failed during startup",
+                    mint.name, mint.port
+                ))),
+                Err(join_err) => Err(anyhow::Error::new(join_err).context(format!(
+                    "{} mint task failed before becoming ready",
+                    mint.name
+                ))),
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_mints_ready(
+    mints: &mut [ManagedMint],
+    timeout_secs: u64,
+    cancel_token: Arc<CancellationToken>,
+    shutdown: &Arc<Notify>,
+) -> Result<()> {
+    let mut readiness_set = tokio::task::JoinSet::new();
+    for mint in mints.iter() {
+        let port = mint.port;
+        let marker = mint.readiness_marker.clone();
+        let token = Arc::clone(&cancel_token);
+        readiness_set.spawn(async move {
+            shared::wait_for_mint_ready_with_description_and_shutdown(
+                port,
+                timeout_secs,
+                token,
+                &marker,
+            )
+            .await
+        });
+    }
+
+    let wait_all_ready = async {
+        while let Some(res) = readiness_set.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(join_err) => return Err(join_err.into()),
+            }
+        }
+        Ok(())
+    };
+
+    let readiness_result = tokio::select! {
+        res = wait_all_ready => res,
+        early = monitor_mints_early_exit(mints) => early,
+    };
+
+    if let Err(err) = readiness_result {
+        cleanup_mints(mints, &cancel_token, shutdown).await;
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+async fn wait_for_mints_ready_and_signal(
+    temp_dir: &Path,
+    mints: &mut [ManagedMint],
+    timeout_secs: u64,
+    cancel_token: Arc<CancellationToken>,
+    shutdown: &Arc<Notify>,
+) -> Result<()> {
+    wait_for_mints_ready(mints, timeout_secs, cancel_token, shutdown).await?;
+    signal_mints_ready(temp_dir)?;
+    Ok(())
+}
+
 /// Start a mint configured with only onchain backend
 async fn start_onchain_mint(
     work_dir: &Path,
@@ -601,10 +744,13 @@ async fn start_onchain_mint(
     shutdown: Arc<Notify>,
     mint_mnemonic: &Mnemonic,
     bdk_mnemonic: &Mnemonic,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<ManagedMint> {
     let mut settings = create_onchain_settings(port, mint_mnemonic);
     apply_onchain_settings(&mut settings, bdk_mnemonic);
     apply_database_settings(&mut settings, database_type, port)?;
+
+    let readiness_marker = format!("onchain mint {}", Uuid::new_v4());
+    settings.mint_info.description = readiness_marker.clone();
 
     println!("Starting onchain-only mintd on port {port}");
 
@@ -618,7 +764,7 @@ async fn start_onchain_mint(
             println!("Onchain mint shutdown signal received");
         };
 
-        match cdk_mintd::run_mintd_with_shutdown(
+        let result = cdk_mintd::run_mintd_with_shutdown(
             &work_dir,
             &settings,
             shutdown_future,
@@ -626,14 +772,22 @@ async fn start_onchain_mint(
             None,
             vec![],
         )
-        .await
-        {
+        .await;
+
+        match &result {
             Ok(_) => println!("Onchain mint exited normally"),
             Err(e) => eprintln!("Onchain mint exited with error: {e}"),
         }
+
+        result
     });
 
-    Ok(handle)
+    Ok(ManagedMint {
+        name: "Onchain",
+        port,
+        readiness_marker,
+        handle,
+    })
 }
 
 fn main() -> Result<()> {
@@ -691,7 +845,8 @@ fn main() -> Result<()> {
                 }
             }
 
-            let onchain_handle = start_onchain_mint(
+            let cancel_token = Arc::new(CancellationToken::new());
+            let mut mints = match start_onchain_mint(
                 &temp_dir.join("onchain_mint"),
                 args.cln_port,
                 &args.database_type,
@@ -699,9 +854,15 @@ fn main() -> Result<()> {
                 &mnemonics.onchain_mint,
                 &mnemonics.onchain_bdk,
             )
-            .await?;
+            .await
+            {
+                Ok(mint) => vec![mint],
+                Err(e) => {
+                    shutdown_clone.notify_waiters();
+                    return Err(e);
+                }
+            };
 
-            let cancel_token = Arc::new(CancellationToken::new());
             let ctrl_c_token = Arc::clone(&cancel_token);
             let s_u = shutdown_clone.clone();
 
@@ -715,19 +876,24 @@ fn main() -> Result<()> {
                 s_u.notify_waiters();
             });
 
-            shared::wait_for_mint_ready_with_shutdown(
-                args.cln_port,
+            wait_for_mints_ready_and_signal(
+                &temp_dir,
+                &mut mints,
                 100,
                 Arc::clone(&cancel_token),
+                &shutdown_clone,
             )
             .await?;
 
             println!("Onchain-only mint is ready on port {}!", args.cln_port);
-            signal_mints_ready(&temp_dir)?;
 
             // Wait for shutdown
             shutdown_clone_one.notified().await;
-            let _ = onchain_handle.await;
+            if let Some(mint) = mints.pop() {
+                if let Ok(Err(err)) = mint.handle.await {
+                    eprintln!("Onchain mint exited with error: {err}");
+                }
+            }
             return Ok(());
         }
 
@@ -825,8 +991,11 @@ fn main() -> Result<()> {
             }
         }
 
+        let cancel_token = Arc::new(CancellationToken::new());
+        let mut mints = Vec::with_capacity(3);
+
         // Start LND mint
-        let lnd_handle = start_lnd_mint(
+        match start_lnd_mint(
             &temp_dir,
             args.lnd_port,
             &args.database_type,
@@ -834,10 +1003,17 @@ fn main() -> Result<()> {
             &mnemonics.lnd_mint,
             &mnemonics.lnd_bdk,
         )
-        .await?;
+        .await
+        {
+            Ok(mint) => mints.push(mint),
+            Err(e) => {
+                cleanup_mints(&mut mints, &cancel_token, &shutdown_clone).await;
+                return Err(e);
+            }
+        }
 
         // Start LDK mint from the node storage that was set up with channels.
-        let ldk_handle = start_ldk_mint(
+        match start_ldk_mint(
             &temp_dir,
             args.ldk_port,
             &args.database_type,
@@ -845,10 +1021,17 @@ fn main() -> Result<()> {
             Some(rt_clone),
             &mnemonics,
         )
-        .await?;
+        .await
+        {
+            Ok(mint) => mints.push(mint),
+            Err(e) => {
+                cleanup_mints(&mut mints, &cancel_token, &shutdown_clone).await;
+                return Err(e);
+            }
+        }
 
         // Start CLN mint
-        let cln_handle = start_cln_mint(
+        match start_cln_mint(
             &temp_dir,
             args.cln_port,
             &args.database_type,
@@ -856,9 +1039,14 @@ fn main() -> Result<()> {
             &mnemonics.cln_mint,
             &mnemonics.cln_bdk,
         )
-        .await?;
-
-        let cancel_token = Arc::new(CancellationToken::new());
+        .await
+        {
+            Ok(mint) => mints.push(mint),
+            Err(e) => {
+                cleanup_mints(&mut mints, &cancel_token, &shutdown_clone).await;
+                return Err(e);
+            }
+        }
 
         // Set up Ctrl+C handler before waiting for mints to be ready
         let ctrl_c_token = Arc::clone(&cancel_token);
@@ -874,24 +1062,10 @@ fn main() -> Result<()> {
             s_u.notify_waiters();
         });
 
-        match tokio::try_join!(
-            shared::wait_for_mint_ready_with_shutdown(
-                args.lnd_port,
-                100,
-                Arc::clone(&cancel_token)
-            ),
-            shared::wait_for_mint_ready_with_shutdown(
-                args.ldk_port,
-                100,
-                Arc::clone(&cancel_token)
-            ),
-            shared::wait_for_mint_ready_with_shutdown(
-                args.cln_port,
-                100,
-                Arc::clone(&cancel_token)
-            ),
-        ) {
-            Ok(_) => println!("All mint HTTP endpoints are ready!"),
+        match wait_for_mints_ready(&mut mints, 100, Arc::clone(&cancel_token), &shutdown_clone)
+            .await
+        {
+            Ok(()) => println!("All mint HTTP endpoints are ready!"),
             Err(e) => {
                 if cancel_token.is_cancelled() {
                     bail!("Startup canceled by user");
@@ -902,17 +1076,26 @@ fn main() -> Result<()> {
         }
 
         if cancel_token.is_cancelled() {
+            cleanup_mints(&mut mints, &cancel_token, &shutdown_clone).await;
             bail!("Token canceled");
         }
 
-        wait_for_ldk_bolt12_ready(
-            &temp_dir,
-            args.ldk_port,
-            ldk_node_p2p_port,
-            &ldk_node_id,
-            Arc::clone(&cancel_token),
-        )
-        .await?;
+        let bolt12_result = tokio::select! {
+            res = wait_for_ldk_bolt12_ready(
+                &temp_dir,
+                args.ldk_port,
+                ldk_node_p2p_port,
+                &ldk_node_id,
+                Arc::clone(&cancel_token),
+            ) => res,
+            early = monitor_mints_early_exit(&mut mints) => early,
+        };
+
+        if let Err(e) = bolt12_result {
+            cleanup_mints(&mut mints, &cancel_token, &shutdown_clone).await;
+            return Err(e);
+        }
+
         signal_mints_ready(&temp_dir)?;
 
         println!("All regtest mints started successfully!");
@@ -964,16 +1147,8 @@ fn main() -> Result<()> {
         // Monitor mint handles for unexpected termination
         let monitor_mints = async {
             loop {
-                if cln_handle.is_finished() {
-                    println!("CLN mint finished unexpectedly");
-                    return;
-                }
-                if lnd_handle.is_finished() {
-                    println!("LND mint finished unexpectedly");
-                    return;
-                }
-                if ldk_handle.is_finished() {
-                    println!("LDK mint finished unexpectedly");
+                if let Some(mint) = mints.iter().find(|m| m.handle.is_finished()) {
+                    println!("{} mint finished unexpectedly", mint.name);
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -992,12 +1167,337 @@ fn main() -> Result<()> {
         }
 
         // Wait for mints to finish gracefully
-        if let Err(e) = tokio::try_join!(ldk_handle, cln_handle, lnd_handle) {
-            eprintln!("Error waiting for mints to shut down: {e}");
+        for mint in mints {
+            if let Err(e) = mint.handle.await {
+                eprintln!("Error waiting for {} mint to shut down: {e}", mint.name);
+            }
         }
 
         println!("All services shut down successfully");
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use axum::routing::get;
+    use axum::Router;
+
+    use super::*;
+
+    fn reserve_free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    fn create_temp_test_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cdk-itest-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn test_intended_single_and_multi_mint_startup_publishes_ready() {
+        async fn spawn_mock_mint(
+            name: &'static str,
+            shutdown: &Arc<Notify>,
+        ) -> (ManagedMint, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock mint");
+            let port = listener.local_addr().expect("local addr").port();
+            let marker = format!("{name} mint {}", Uuid::new_v4());
+            let marker_for_route = marker.clone();
+
+            let app = Router::new().route(
+                "/v1/info",
+                get(move || {
+                    let desc = marker_for_route.clone();
+                    async move {
+                        let info = cdk::nuts::MintInfo {
+                            description: Some(desc),
+                            ..Default::default()
+                        };
+                        axum::Json(info)
+                    }
+                }),
+            );
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let shutdown_wait = Arc::clone(shutdown);
+            let mint = ManagedMint {
+                name,
+                port,
+                readiness_marker: marker,
+                handle: tokio::spawn(async move {
+                    shutdown_wait.notified().await;
+                    Ok(())
+                }),
+            };
+
+            (mint, server_handle)
+        }
+
+        // 1. Single-mint (onchain-only path)
+        let temp_single = create_temp_test_dir("single-happy");
+        let shutdown_single = Arc::new(Notify::new());
+        let cancel_single = Arc::new(CancellationToken::new());
+        let (single_mint, srv_single) = spawn_mock_mint("Onchain", &shutdown_single).await;
+        let mut single_mints = vec![single_mint];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_single,
+            &mut single_mints,
+            5,
+            Arc::clone(&cancel_single),
+            &shutdown_single,
+        )
+        .await
+        .is_ok());
+        assert!(temp_single.join(".ready").exists());
+        cleanup_mints(&mut single_mints, &cancel_single, &shutdown_single).await;
+        srv_single.abort();
+
+        // 2. Multi-mint path (CLN + LND + LDK)
+        let temp_multi = create_temp_test_dir("multi-happy");
+        let shutdown_multi = Arc::new(Notify::new());
+        let cancel_multi = Arc::new(CancellationToken::new());
+        let (m1, srv1) = spawn_mock_mint("LND", &shutdown_multi).await;
+        let (m2, srv2) = spawn_mock_mint("LDK", &shutdown_multi).await;
+        let (m3, srv3) = spawn_mock_mint("CLN", &shutdown_multi).await;
+        let mut multi_mints = vec![m1, m2, m3];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_multi,
+            &mut multi_mints,
+            5,
+            Arc::clone(&cancel_multi),
+            &shutdown_multi,
+        )
+        .await
+        .is_ok());
+        assert!(temp_multi.join(".ready").exists());
+        cleanup_mints(&mut multi_mints, &cancel_multi, &shutdown_multi).await;
+        srv1.abort();
+        srv2.abort();
+        srv3.abort();
+
+        let _ = fs::remove_dir_all(&temp_single);
+        let _ = fs::remove_dir_all(&temp_multi);
+    }
+
+    #[tokio::test]
+    async fn test_occupied_port_with_200_json_fails_readiness_and_skips_ready_file() {
+        let temp_dir = create_temp_test_dir("occupied-port");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let app = Router::new().route("/v1/info", get(|| async { "{}" }));
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mnemonics = RegtestMnemonics::generate().expect("generate mnemonics");
+        let shutdown = Arc::new(Notify::new());
+        let cancel_token = Arc::new(CancellationToken::new());
+
+        let mut mints = vec![start_onchain_mint(
+            &temp_dir.join("onchain_mint"),
+            port,
+            "sqlite",
+            Arc::clone(&shutdown),
+            &mnemonics.onchain_mint,
+            &mnemonics.onchain_bdk,
+        )
+        .await
+        .expect("spawn onchain mint")];
+
+        let result = wait_for_mints_ready_and_signal(
+            &temp_dir,
+            &mut mints,
+            5,
+            Arc::clone(&cancel_token),
+            &shutdown,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!temp_dir.join(".ready").exists());
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_unrelated_200_listener_rejected_while_mint_task_is_alive() {
+        let temp_dir = create_temp_test_dir("unrelated-alive");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let app = Router::new().route("/v1/info", get(|| async { "{}" }));
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let shutdown = Arc::new(Notify::new());
+        let cancel_token = Arc::new(CancellationToken::new());
+        let shutdown_wait = Arc::clone(&shutdown);
+
+        let mut mints = vec![ManagedMint {
+            name: "PendingMint",
+            port,
+            readiness_marker: format!("pending mint {}", Uuid::new_v4()),
+            handle: tokio::spawn(async move {
+                shutdown_wait.notified().await;
+                Ok(())
+            }),
+        }];
+
+        let result = wait_for_mints_ready_and_signal(
+            &temp_dir,
+            &mut mints,
+            0,
+            Arc::clone(&cancel_token),
+            &shutdown,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!temp_dir.join(".ready").exists());
+        assert!(mints[0].handle.is_finished());
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_early_exit_timeout_cancellation_and_sibling_cleanup() {
+        // 1. Premature Ok(()) exit before readiness
+        let temp_early = create_temp_test_dir("early-ok");
+        let shutdown_early = Arc::new(Notify::new());
+        let cancel_early = Arc::new(CancellationToken::new());
+        let mut early_mints = vec![ManagedMint {
+            name: "PrematureExit",
+            port: reserve_free_port(),
+            readiness_marker: format!("early exit {}", Uuid::new_v4()),
+            handle: tokio::spawn(async { Ok(()) }),
+        }];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_early,
+            &mut early_mints,
+            5,
+            Arc::clone(&cancel_early),
+            &shutdown_early,
+        )
+        .await
+        .is_err());
+        assert!(!temp_early.join(".ready").exists());
+
+        // 2. Sibling cleanup when one mint fails during multi-mint startup
+        let temp_sibling = create_temp_test_dir("sibling-fail");
+        let shutdown_sibling = Arc::new(Notify::new());
+        let cancel_sibling = Arc::new(CancellationToken::new());
+        let sibling_wait = Arc::clone(&shutdown_sibling);
+        let mut mixed_mints = vec![
+            ManagedMint {
+                name: "RunningSibling",
+                port: reserve_free_port(),
+                readiness_marker: format!("sibling {}", Uuid::new_v4()),
+                handle: tokio::spawn(async move {
+                    sibling_wait.notified().await;
+                    Ok(())
+                }),
+            },
+            ManagedMint {
+                name: "FailingSibling",
+                port: reserve_free_port(),
+                readiness_marker: format!("failing {}", Uuid::new_v4()),
+                handle: tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    anyhow::bail!("simulated startup bind failure")
+                }),
+            },
+        ];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_sibling,
+            &mut mixed_mints,
+            5,
+            Arc::clone(&cancel_sibling),
+            &shutdown_sibling,
+        )
+        .await
+        .is_err());
+        assert!(!temp_sibling.join(".ready").exists());
+        assert!(mixed_mints.iter().all(|m| m.handle.is_finished()));
+
+        // 3. Timeout and cancellation
+        let temp_timeout = create_temp_test_dir("timeout");
+        let shutdown_timeout = Arc::new(Notify::new());
+        let cancel_timeout = Arc::new(CancellationToken::new());
+        let timeout_wait = Arc::clone(&shutdown_timeout);
+        let mut timeout_mints = vec![ManagedMint {
+            name: "SlowMint",
+            port: reserve_free_port(),
+            readiness_marker: format!("slow mint {}", Uuid::new_v4()),
+            handle: tokio::spawn(async move {
+                timeout_wait.notified().await;
+                Ok(())
+            }),
+        }];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_timeout,
+            &mut timeout_mints,
+            0,
+            Arc::clone(&cancel_timeout),
+            &shutdown_timeout,
+        )
+        .await
+        .is_err());
+        assert!(!temp_timeout.join(".ready").exists());
+        assert!(timeout_mints[0].handle.is_finished());
+
+        let temp_cancel = create_temp_test_dir("cancel");
+        let shutdown_cancel = Arc::new(Notify::new());
+        let cancel_token = Arc::new(CancellationToken::new());
+        cancel_token.cancel();
+        let cancel_wait = Arc::clone(&shutdown_cancel);
+        let mut cancel_mints = vec![ManagedMint {
+            name: "CanceledMint",
+            port: reserve_free_port(),
+            readiness_marker: format!("canceled mint {}", Uuid::new_v4()),
+            handle: tokio::spawn(async move {
+                cancel_wait.notified().await;
+                Ok(())
+            }),
+        }];
+
+        assert!(wait_for_mints_ready_and_signal(
+            &temp_cancel,
+            &mut cancel_mints,
+            10,
+            Arc::clone(&cancel_token),
+            &shutdown_cancel,
+        )
+        .await
+        .is_err());
+        assert!(!temp_cancel.join(".ready").exists());
+        assert!(cancel_mints[0].handle.is_finished());
+
+        let _ = fs::remove_dir_all(&temp_early);
+        let _ = fs::remove_dir_all(&temp_sibling);
+        let _ = fs::remove_dir_all(&temp_timeout);
+        let _ = fs::remove_dir_all(&temp_cancel);
+    }
 }
