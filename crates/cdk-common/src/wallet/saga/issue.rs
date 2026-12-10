@@ -1,9 +1,37 @@
 //! Issue (mint) saga types
 
+use core::fmt;
+
 use cashu::BlindedMessage;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+
+/// How the mint refused a sent mint request.
+///
+/// Once the mint refuses a request with one of these errors, the request is no
+/// longer in flight: recovery must not replay `post_mint` and instead settles
+/// any already-signed outputs via `/restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueRefusal {
+    /// The mint rejected the request because the quote was already issued.
+    /// An empty `/restore` proves none of this request's outputs were signed.
+    IssuedQuote,
+    /// The mint rejected the request because one or more blinded messages were
+    /// already signed. An empty `/restore` is inconclusive and keeps recovery
+    /// pending.
+    BlindedMessageAlreadySigned,
+}
+
+impl fmt::Display for IssueRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IssuedQuote => write!(f, "issued_quote"),
+            Self::BlindedMessageAlreadySigned => write!(f, "blinded_message_already_signed"),
+        }
+    }
+}
 
 /// States specific to mint (issue) saga
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,11 +43,11 @@ pub enum IssueSagaState {
     MintRequested,
 }
 
-impl std::fmt::Display for IssueSagaState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for IssueSagaState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IssueSagaState::SecretsPrepared => write!(f, "secrets_prepared"),
-            IssueSagaState::MintRequested => write!(f, "mint_requested"),
+            Self::SecretsPrepared => write!(f, "secrets_prepared"),
+            Self::MintRequested => write!(f, "mint_requested"),
         }
     }
 }
@@ -70,6 +98,13 @@ pub struct MintOperationData {
     /// Amount issued for each batch quote, in quote order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_quote_amounts: Option<Vec<crate::Amount>>,
+    /// Mint refusal recorded for this request, if any.
+    ///
+    /// Once set, the request is no longer in flight: the quote reservation can
+    /// be released and recovery settles via `/restore` without replaying
+    /// `post_mint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<IssueRefusal>,
 }
 
 impl MintOperationData {
@@ -91,6 +126,7 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: None,
             batch_quote_amounts: None,
+            refusal: None,
         }
     }
 
@@ -114,6 +150,7 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: None,
             batch_quote_amounts: None,
+            refusal: None,
         }
     }
 
@@ -139,6 +176,7 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: Some(batch_output_counts),
             batch_quote_amounts: Some(batch_quote_amounts),
+            refusal: None,
         }
     }
 

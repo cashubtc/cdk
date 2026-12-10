@@ -746,6 +746,31 @@ impl Mint {
         check_batch_ids(quote_ids, max_batch_size)
     }
 
+    /// The error for a mint request rejected because its quote moved on
+    ///
+    /// A request that repeats one the mint already issued may find its quote
+    /// already issued, or (for multi-payment quotes) still paid with a
+    /// different mintable amount. Its outputs are then already signed, which
+    /// is NUT-00 error 11003 rather than `rejection`: the wallet must recover
+    /// those signatures, not discard the outputs.
+    async fn already_signed_or(&self, outputs: &[BlindedMessage], rejection: Error) -> Error {
+        let blinded_secrets = outputs
+            .iter()
+            .map(|output| output.blinded_secret)
+            .collect::<Vec<PublicKey>>();
+
+        match self.localstore.get_blind_signatures(&blinded_secrets).await {
+            Ok(signatures) if signatures.iter().any(Option::is_some) => {
+                Error::BlindedMessageAlreadySigned
+            }
+            Ok(_) => rejection,
+            Err(err) => {
+                tracing::warn!("Could not look up signatures for a rejected mint request: {err}");
+                rejection
+            }
+        }
+    }
+
     /// Processes a mint request to issue new tokens
     ///
     /// Supports both single (NUT-04) and batch (NUT-29) mint requests.
@@ -868,7 +893,9 @@ impl Mint {
                                 entry.quote_id
                             );
                         }
-                        return Err(Error::IssuedQuote);
+                        return Err(self
+                            .already_signed_or(input.outputs(), Error::IssuedQuote)
+                            .await);
                     }
                     MintQuoteState::Paid => (),
                 }
@@ -898,11 +925,16 @@ impl Mint {
                         expected_amount,
                         mintable
                     );
-                    return Err(Error::TransactionUnbalanced(
-                        mintable.value(),
-                        expected_amount.value(),
-                        0,
-                    ));
+                    return Err(self
+                        .already_signed_or(
+                            input.outputs(),
+                            Error::TransactionUnbalanced(
+                                mintable.value(),
+                                expected_amount.value(),
+                                0,
+                            ),
+                        )
+                        .await);
                 }
 
                 if expected_amount == Amount::new(0, mint_quote.unit.clone()) {
@@ -977,11 +1009,16 @@ impl Mint {
             }
 
             if outputs_amount.value() > total_expected_value {
-                return Err(Error::TransactionUnbalanced(
-                    total_expected_value,
-                    outputs_amount.value(),
-                    0,
-                ));
+                return Err(self
+                    .already_signed_or(
+                        input.outputs(),
+                        Error::TransactionUnbalanced(
+                            total_expected_value,
+                            outputs_amount.value(),
+                            0,
+                        ),
+                    )
+                    .await);
             }
 
             if outputs_amount.value() < total_expected_value {
@@ -990,11 +1027,16 @@ impl Mint {
                 let is_partial_allowed = !input.is_batch() && !batch_method.is_bolt11();
 
                 if !is_partial_allowed {
-                    return Err(Error::TransactionUnbalanced(
-                        total_expected_value,
-                        outputs_amount.value(),
-                        0,
-                    ));
+                    return Err(self
+                        .already_signed_or(
+                            input.outputs(),
+                            Error::TransactionUnbalanced(
+                                total_expected_value,
+                                outputs_amount.value(),
+                                0,
+                            ),
+                        )
+                        .await);
                 }
 
                 tracing::info!(
@@ -1048,7 +1090,10 @@ impl Mint {
                         return Err(Error::UnpaidQuote);
                     }
                     MintQuoteState::Issued => {
-                        return Err(Error::IssuedQuote);
+                        tx.rollback().await?;
+                        return Err(self
+                            .already_signed_or(input.outputs(), Error::IssuedQuote)
+                            .await);
                     }
                     MintQuoteState::Paid => (),
                 }
@@ -1455,7 +1500,7 @@ mod batch_mint_tests {
         let now = cdk_common::util::unix_time();
         let quote = MintQuote::new(
             Some(quote_id.clone()),
-            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
+            format!("bc1q-{quote_id}"),
             CurrencyUnit::Sat,
             None,
             0,
@@ -1476,7 +1521,7 @@ mod batch_mint_tests {
         quote
             .add_payment(
                 Amount::new(paid_amount, CurrencyUnit::Sat),
-                "onchain-test-payment".to_string(),
+                format!("onchain-test-payment-{quote_id}"),
                 None,
             )
             .unwrap();
@@ -1733,6 +1778,199 @@ mod batch_mint_tests {
         assert!(
             matches!(err, Error::BlindedMessageAlreadySigned),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repeated_mint_request_reports_blinded_message_already_signed() {
+        let mint = create_test_mint().await;
+
+        let quote: MintQuoteBolt11Response<QuoteId> = mint
+            .get_mint_quote(
+                MintQuoteBolt11Request {
+                    amount: Amount::from(64),
+                    unit: CurrencyUnit::Sat,
+                    description: None,
+                    pubkey: None,
+                }
+                .into(),
+            )
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        wait_for_quote_paid(&mint, &quote.quote).await;
+
+        let request = mint_request_for_amount(&mint, quote.quote.clone(), 64);
+        mint.process_mint_request(crate::mint::MintInput::Single(request.clone()))
+            .await
+            .expect("first mint request should succeed");
+
+        let repeat_err = mint
+            .process_mint_request(crate::mint::MintInput::Single(request))
+            .await
+            .expect_err("repeating an already-issued mint request must fail");
+
+        assert!(
+            matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated outputs: {repeat_err:?}"
+        );
+
+        let fresh_request = mint_request_for_amount(&mint, quote.quote, 64);
+        let fresh_err = mint
+            .process_mint_request(crate::mint::MintInput::Single(fresh_request))
+            .await
+            .expect_err("fresh outputs on an already-issued quote must fail");
+
+        assert!(
+            matches!(fresh_err, Error::IssuedQuote),
+            "unexpected error for fresh outputs: {fresh_err:?}"
+        );
+    }
+
+    async fn add_onchain_payment(
+        mint: &Mint,
+        quote_id: &QuoteId,
+        paid_amount: u64,
+        payment_id: &str,
+    ) {
+        let mut tx = mint.localstore().begin_transaction().await.unwrap();
+        let mut quote = tx.get_mint_quote(quote_id).await.unwrap().unwrap();
+        quote
+            .add_payment(
+                Amount::new(paid_amount, CurrencyUnit::Sat),
+                payment_id.to_string(),
+                None,
+            )
+            .unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_repeated_single_multi_payment_mint_request_reports_blinded_message_already_signed(
+    ) {
+        let mint = create_test_mint_with_onchain_limits(1, 10_000).await;
+        let quote_id = add_paid_onchain_mint_quote(&mint, 64).await;
+
+        let request = mint_request_for_amount(&mint, quote_id.clone(), 64);
+        mint.process_mint_request(crate::mint::MintInput::Single(request.clone()))
+            .await
+            .expect("first mint request should succeed");
+
+        // Second payment arrives so the quote stays Paid with only 32 sats mintable
+        add_onchain_payment(&mint, &quote_id, 32, "onchain-test-payment-2").await;
+
+        let repeat_err = mint
+            .process_mint_request(crate::mint::MintInput::Single(request))
+            .await
+            .expect_err("repeating an already-signed mint request must fail");
+
+        assert!(
+            matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated outputs: {repeat_err:?}"
+        );
+
+        let fresh_request = mint_request_for_amount(&mint, quote_id, 64);
+        let fresh_err = mint
+            .process_mint_request(crate::mint::MintInput::Single(fresh_request))
+            .await
+            .expect_err("fresh outputs exceeding mintable amount must fail");
+
+        assert!(
+            matches!(fresh_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "unexpected error for fresh outputs: {fresh_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repeated_batch_multi_payment_mint_request_reports_blinded_message_already_signed()
+    {
+        let mint = create_test_mint_with_onchain_limits(1, 10_000).await;
+        configure_nut29(&mint, Some(10), Some(vec!["onchain".to_string()])).await;
+
+        // Case 1: expected_amount > mintable (explicit quote_amounts)
+        let quote_id_1 = add_paid_onchain_mint_quote(&mint, 64).await;
+        let outputs_1 = mint_request_for_amount(&mint, quote_id_1.clone(), 64).outputs;
+        let batch_request_1 = BatchMintRequest {
+            quotes: vec![quote_id_1.clone()],
+            quote_amounts: Some(vec![Amount::from(64)]),
+            outputs: outputs_1,
+            signatures: None,
+        };
+
+        mint.process_mint_request(crate::mint::MintInput::Batch(batch_request_1.clone()))
+            .await
+            .expect("first batch mint request should succeed");
+
+        add_onchain_payment(&mint, &quote_id_1, 32, "onchain-test-payment-2").await;
+
+        let repeat_err = mint
+            .process_mint_request(crate::mint::MintInput::Batch(batch_request_1))
+            .await
+            .expect_err("repeating an already-signed batch mint request must fail");
+
+        assert!(
+            matches!(repeat_err, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated batch outputs: {repeat_err:?}"
+        );
+
+        let fresh_batch_1 = BatchMintRequest {
+            quotes: vec![quote_id_1.clone()],
+            quote_amounts: Some(vec![Amount::from(64)]),
+            outputs: mint_request_for_amount(&mint, quote_id_1, 64).outputs,
+            signatures: None,
+        };
+        let fresh_err = mint
+            .process_mint_request(crate::mint::MintInput::Batch(fresh_batch_1))
+            .await
+            .expect_err("fresh batch outputs exceeding mintable amount must fail");
+
+        assert!(
+            matches!(fresh_err, Error::TransactionUnbalanced(32, 64, 0)),
+            "unexpected error for fresh batch outputs: {fresh_err:?}"
+        );
+
+        // Case 2: outputs_amount < total_expected_value (no quote_amounts, larger subsequent payment)
+        let quote_id_2 = add_paid_onchain_mint_quote(&mint, 64).await;
+        let outputs_2 = mint_request_for_amount(&mint, quote_id_2.clone(), 64).outputs;
+        let batch_request_2 = BatchMintRequest {
+            quotes: vec![quote_id_2.clone()],
+            quote_amounts: None,
+            outputs: outputs_2,
+            signatures: None,
+        };
+
+        mint.process_mint_request(crate::mint::MintInput::Batch(batch_request_2.clone()))
+            .await
+            .expect("second batch mint request should succeed");
+
+        add_onchain_payment(&mint, &quote_id_2, 128, "onchain-test-payment-3").await;
+
+        let repeat_err_2 = mint
+            .process_mint_request(crate::mint::MintInput::Batch(batch_request_2))
+            .await
+            .expect_err("repeating an already-signed batch mint request must fail");
+
+        assert!(
+            matches!(repeat_err_2, Error::BlindedMessageAlreadySigned),
+            "unexpected error for repeated batch outputs: {repeat_err_2:?}"
+        );
+
+        let fresh_batch_2 = BatchMintRequest {
+            quotes: vec![quote_id_2.clone()],
+            quote_amounts: None,
+            outputs: mint_request_for_amount(&mint, quote_id_2, 64).outputs,
+            signatures: None,
+        };
+        let fresh_err_2 = mint
+            .process_mint_request(crate::mint::MintInput::Batch(fresh_batch_2))
+            .await
+            .expect_err("fresh batch outputs below mintable amount must fail");
+
+        assert!(
+            matches!(fresh_err_2, Error::TransactionUnbalanced(128, 64, 0)),
+            "unexpected error for fresh batch outputs: {fresh_err_2:?}"
         );
     }
 

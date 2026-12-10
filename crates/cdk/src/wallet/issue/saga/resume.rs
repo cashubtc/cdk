@@ -10,13 +10,13 @@
 //!    If the mint cached the response (NUT-19), we get signatures immediately.
 //! 2. **Fallback**: If replay fails, use `/restore` to recover outputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cdk_common::wallet::{
-    IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction, TransactionDirection,
-    TransactionId, TransactionStatus, WalletSaga,
+    IssueRefusal, IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction,
+    TransactionDirection, TransactionId, TransactionStatus, WalletSaga,
 };
-use cdk_common::{Amount, PaymentMethod};
+use cdk_common::{Amount, BlindedMessage, PaymentMethod};
 use tracing::instrument;
 
 use crate::dhke::hash_to_curve;
@@ -34,6 +34,31 @@ fn is_mint_limit_error(error: &Error) -> bool {
         error,
         Error::MaxInputsExceeded { .. } | Error::MaxOutputsExceeded { .. }
     )
+}
+
+/// Outcome of replaying an interrupted mint request.
+enum ReplayMintResult {
+    /// Replay returned signatures and we reconstructed the proofs.
+    Recovered(Vec<ProofInfo>),
+    /// The mint refused the replayed request with an error that leaves open
+    /// whether outputs were already signed.
+    Refused(IssueRefusal),
+    /// Replay did not decide the outcome; fall back to `/restore`.
+    FallbackToRestore,
+}
+
+/// How settling a mint request the mint refused ended
+#[derive(Debug)]
+pub(crate) enum RefusedIssue {
+    /// The mint had issued the outputs; these are their proofs
+    Recovered(Vec<ProofInfo>),
+    /// The mint had issued only a subset of the outputs; those proofs were
+    /// persisted and the saga was released
+    PartiallyRecovered,
+    /// The mint issued nothing and the saga was compensated
+    NothingIssued,
+    /// The outcome could not be decided; the saga is kept
+    Pending,
 }
 
 impl Wallet {
@@ -86,7 +111,7 @@ impl Wallet {
                     saga.id
                 );
                 // Return the result directly (RecoveryAction)
-                self.complete_issue_from_restore(&saga.id, data).await
+                self.complete_issue_from_restore(saga, data).await
             }
         }
     }
@@ -95,10 +120,22 @@ impl Wallet {
     /// Replay leverages NUT-19 caching.
     async fn complete_issue_from_restore(
         &self,
-        saga_id: &uuid::Uuid,
+        saga: &WalletSaga,
         data: &MintOperationData,
     ) -> Result<RecoveryAction, Error> {
+        let saga_id = &saga.id;
         self.ensure_pending_issue_transaction(saga_id, data).await?;
+
+        // If the mint already refused this request, do not replay `post_mint`
+        // (replaying against a released reusable quote could mint a later
+        // payment). Ensure the quote reservation is released and settle via
+        // `/restore` with partial semantics.
+        if let Some(refusal) = data.refusal {
+            self.release_refused_quote(saga_id).await;
+            return self
+                .settle_refused_issue_from_counters(saga_id, data, refusal)
+                .await;
+        }
 
         // Try replay first
         let replay_result = self.try_replay_mint(saga_id, data).await;
@@ -109,19 +146,27 @@ impl Wallet {
             }
         }
 
-        if let Some(proofs) = replay_result? {
-            // Replay succeeded - save proofs and clean up
-            self.localstore
-                .update_proofs(proofs.clone(), vec![])
-                .await?;
+        match replay_result? {
+            ReplayMintResult::Recovered(proofs) => {
+                // Replay succeeded - save proofs and clean up
+                self.persist_recovered_proofs(&proofs).await?;
 
-            self.record_recovered_issue_transaction(saga_id, data, &proofs)
-                .await?;
-            self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
-                .await?;
+                self.record_recovered_issue_transaction(saga_id, data, &proofs)
+                    .await?;
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
+                    .await?;
 
-            self.release_quote_and_delete_saga(saga_id).await?;
-            return Ok(RecoveryAction::Recovered);
+                self.release_quote_and_delete_saga(saga_id).await?;
+                return Ok(RecoveryAction::Recovered);
+            }
+            ReplayMintResult::Refused(refusal) => {
+                self.mark_issue_saga_refused_and_release_quote(saga, refusal)
+                    .await?;
+                return self
+                    .settle_refused_issue_from_counters(saga_id, data, refusal)
+                    .await;
+            }
+            ReplayMintResult::FallbackToRestore => {}
         }
 
         // Replay failed, fall back to /restore
@@ -139,9 +184,7 @@ impl Wallet {
         match recovery_result {
             OutputRecoveryResult::Restored(proofs) => {
                 // Issue has no input proofs to remove - just add the recovered proofs
-                self.localstore
-                    .update_proofs(proofs.clone(), vec![])
-                    .await?;
+                self.persist_recovered_proofs(&proofs).await?;
 
                 self.record_recovered_issue_transaction(saga_id, data, &proofs)
                     .await?;
@@ -169,6 +212,246 @@ impl Wallet {
                 );
                 Ok(RecoveryAction::Skipped)
             }
+        }
+    }
+
+    /// Settle a mint request that the mint refused after it was sent.
+    ///
+    /// The refusal shows the mint is done with the request, so we record the
+    /// refusal on the saga and release the quote reservation (unblocking
+    /// reusable BOLT12/onchain quotes) before consulting `/restore`:
+    /// - A signature for every output means the mint had issued the request.
+    /// - A strict subset is also terminal (the mint will not sign the remaining
+    ///   outputs for a refused request), so the restored proofs are persisted
+    ///   and the saga is deleted. Recording the refusal before settlement makes
+    ///   this crash-safe: restart recovery finishes with the same partial
+    ///   semantics without replaying `post_mint`.
+    /// - An empty restore only proves nothing was issued when the mint refused
+    ///   with `IssueRefusal::IssuedQuote`; on `BlindedMessageAlreadySigned`, or
+    ///   when `/restore` is unavailable/fails, the saga stays pending for
+    ///   later `/restore` recovery while the quote reservation remains free.
+    pub(crate) async fn settle_refused_issue(
+        &self,
+        saga: &WalletSaga,
+        premint_secrets: &PreMintSecrets,
+        refusal: IssueRefusal,
+    ) -> Result<RefusedIssue, Error> {
+        self.mark_issue_saga_refused_and_release_quote(saga, refusal)
+            .await?;
+        let data = match &saga.data {
+            OperationData::Mint(data) => data,
+            _ => {
+                return Err(Error::Custom(format!(
+                    "Invalid operation data type for issue saga {}",
+                    saga.id
+                )))
+            }
+        };
+
+        self.settle_refused_issue_with_secrets(&saga.id, data, premint_secrets, refusal)
+            .await
+    }
+
+    /// Settle a refused issue saga during crash recovery using its stored
+    /// counter range.
+    async fn settle_refused_issue_from_counters(
+        &self,
+        saga_id: &uuid::Uuid,
+        data: &MintOperationData,
+        refusal: IssueRefusal,
+    ) -> Result<RecoveryAction, Error> {
+        let blinded_messages = match data.blinded_messages.as_deref() {
+            Some(messages) if !messages.is_empty() => messages,
+            _ => {
+                tracing::warn!(
+                    "Issue saga {} - no blinded messages stored, keeping refused saga pending",
+                    saga_id
+                );
+                return Ok(RecoveryAction::Skipped);
+            }
+        };
+        let (counter_start, counter_end) = match (data.counter_start, data.counter_end) {
+            (Some(start), Some(end)) => (start, end),
+            _ => {
+                tracing::warn!(
+                    "Issue saga {} - no counter range stored, keeping refused saga pending",
+                    saga_id
+                );
+                return Ok(RecoveryAction::Skipped);
+            }
+        };
+
+        let premint_secrets = PreMintSecrets::restore_batch(
+            blinded_messages[0].keyset_id,
+            &self.seed,
+            counter_start,
+            counter_end,
+        )?;
+
+        match self
+            .settle_refused_issue_with_secrets(saga_id, data, &premint_secrets, refusal)
+            .await?
+        {
+            RefusedIssue::Recovered(_) | RefusedIssue::PartiallyRecovered => {
+                Ok(RecoveryAction::Recovered)
+            }
+            RefusedIssue::NothingIssued => Ok(RecoveryAction::Compensated),
+            RefusedIssue::Pending => Ok(RecoveryAction::Skipped),
+        }
+    }
+
+    /// Persist the refusal on the saga and release its quote reservation.
+    ///
+    /// Once `data.refusal` is durable, recovery will never replay `post_mint`
+    /// for this saga, so releasing the quote reservation cannot race with a
+    /// future mint on a reusable BOLT12/onchain quote.
+    async fn mark_issue_saga_refused_and_release_quote(
+        &self,
+        saga: &WalletSaga,
+        refusal: IssueRefusal,
+    ) -> Result<(), Error> {
+        let already_recorded = match &saga.data {
+            OperationData::Mint(data) => data.refusal == Some(refusal),
+            _ => {
+                return Err(Error::Custom(format!(
+                    "Invalid operation data type for issue saga {}",
+                    saga.id
+                )))
+            }
+        };
+
+        if !already_recorded {
+            let mut updated_saga = saga.clone();
+            if let OperationData::Mint(ref mut data) = updated_saga.data {
+                data.refusal = Some(refusal);
+            }
+            updated_saga.update_state(saga.state);
+            if !self.localstore.update_saga(updated_saga).await? {
+                return Err(Error::ConcurrentUpdate);
+            }
+        }
+
+        self.release_refused_quote(&saga.id).await;
+        Ok(())
+    }
+
+    /// Best-effort release of the mint quote reservation for a refused saga.
+    async fn release_refused_quote(&self, saga_id: &uuid::Uuid) {
+        if let Err(e) = (ReleaseMintQuote {
+            localstore: self.localstore.clone(),
+            operation_id: *saga_id,
+        }
+        .execute()
+        .await)
+        {
+            tracing::warn!(
+                "Failed to release mint quote for refused saga {}: {}. Continuing with settlement.",
+                saga_id,
+                escape_log_value(&e)
+            );
+        }
+    }
+
+    /// Persist recovered proofs idempotently without overwriting proofs that
+    /// are already stored (preserving any later state such as `Spent`).
+    async fn persist_recovered_proofs(&self, proofs: &[ProofInfo]) -> Result<(), Error> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let existing_ys: HashSet<_> = self
+            .localstore
+            .get_proofs_by_ys(proofs.iter().map(|proof| proof.y).collect())
+            .await?
+            .into_iter()
+            .map(|proof| proof.y)
+            .collect();
+        let new_proofs: Vec<ProofInfo> = proofs
+            .iter()
+            .filter(|proof| !existing_ys.contains(&proof.y))
+            .cloned()
+            .collect();
+        if !new_proofs.is_empty() {
+            self.localstore.update_proofs(new_proofs, vec![]).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Run `/restore` with partial-output semantics and settle a refused saga.
+    async fn settle_refused_issue_with_secrets(
+        &self,
+        saga_id: &uuid::Uuid,
+        data: &MintOperationData,
+        premint_secrets: &PreMintSecrets,
+        refusal: IssueRefusal,
+    ) -> Result<RefusedIssue, Error> {
+        let blinded_messages = match data.blinded_messages.as_deref() {
+            Some(messages) if !messages.is_empty() => messages,
+            _ => return Ok(RefusedIssue::Pending),
+        };
+        let output_count = blinded_messages.len();
+
+        let recovery_result = self
+            .restore_outputs_with_premint_secrets(
+                saga_id,
+                "Issue",
+                blinded_messages,
+                premint_secrets,
+                OutputRecoveryMode::Partial,
+            )
+            .await?;
+
+        match recovery_result {
+            OutputRecoveryResult::Restored(proofs) if proofs.len() == output_count => {
+                self.persist_recovered_proofs(&proofs).await?;
+
+                self.record_recovered_issue_transaction(saga_id, data, &proofs)
+                    .await?;
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
+                    .await?;
+
+                self.release_quote_and_delete_saga(saga_id).await?;
+                Ok(RefusedIssue::Recovered(proofs))
+            }
+            OutputRecoveryResult::Restored(proofs) => {
+                tracing::warn!(
+                    "Issue saga {} - mint restored {} of {} outputs after refusal '{}'; persisting recovered proofs and releasing saga",
+                    saga_id,
+                    proofs.len(),
+                    output_count,
+                    refusal
+                );
+                self.persist_recovered_proofs(&proofs).await?;
+
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Failed)
+                    .await?;
+                self.record_partially_recovered_issue_transaction(
+                    saga_id,
+                    data,
+                    premint_secrets,
+                    &proofs,
+                )
+                .await?;
+
+                self.release_quote_and_delete_saga(saga_id).await?;
+                Ok(RefusedIssue::PartiallyRecovered)
+            }
+            OutputRecoveryResult::EmptyResponse if refusal == IssueRefusal::IssuedQuote => {
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Failed)
+                    .await?;
+                self.compensate_issue(saga_id).await?;
+                Ok(RefusedIssue::NothingIssued)
+            }
+            OutputRecoveryResult::EmptyResponse => {
+                tracing::warn!(
+                    "Issue saga {} - mint refused with '{}' but /restore returned no outputs, keeping it pending",
+                    saga_id,
+                    refusal
+                );
+                Ok(RefusedIssue::Pending)
+            }
+            OutputRecoveryResult::Unavailable => Ok(RefusedIssue::Pending),
         }
     }
 
@@ -348,6 +631,135 @@ impl Wallet {
         Ok(())
     }
 
+    /// Record transaction(s) for a strict subset of recovered issue proofs.
+    ///
+    /// Unlike full recovery, each quote's transaction amount and `ys` reflect
+    /// only the proofs actually restored for that quote. Quotes with no
+    /// restored proofs are left untouched (already marked `Failed`).
+    async fn record_partially_recovered_issue_transaction(
+        &self,
+        saga_id: &uuid::Uuid,
+        data: &MintOperationData,
+        premint_secrets: &PreMintSecrets,
+        proofs: &[ProofInfo],
+    ) -> Result<(), Error> {
+        let quote_ids = data.quote_ids();
+        let blinded_messages = data.blinded_messages.as_deref();
+        let total_outputs = blinded_messages
+            .map(<[BlindedMessage]>::len)
+            .unwrap_or(premint_secrets.secrets.len());
+        let output_counts = data
+            .batch_output_counts
+            .clone()
+            .unwrap_or_else(|| vec![total_outputs]);
+        let is_batch = quote_ids.len() > 1 && output_counts.len() == quote_ids.len();
+        let proof_by_y: HashMap<_, _> = proofs.iter().map(|proof| (proof.y, proof)).collect();
+        let y_by_blinded_secret: HashMap<_, _> = premint_secrets
+            .secrets
+            .iter()
+            .map(|premint| {
+                Ok::<_, Error>((
+                    premint.blinded_message.blinded_secret,
+                    hash_to_curve(premint.secret.as_bytes())?,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut offset: usize = 0;
+
+        for (index, quote_id) in quote_ids.iter().enumerate() {
+            if !is_batch && index > 0 {
+                break;
+            }
+
+            let quote_proofs: Vec<&ProofInfo> = if is_batch {
+                let count = output_counts.get(index).copied().unwrap_or_default();
+                let end = offset.checked_add(count).ok_or(Error::AmountOverflow)?;
+                let mut matched = Vec::new();
+                match blinded_messages {
+                    Some(messages) => {
+                        let slice = messages.get(offset..end).ok_or(Error::AmountUndefined)?;
+                        for message in slice {
+                            if let Some(y) = y_by_blinded_secret.get(&message.blinded_secret) {
+                                if let Some(proof) = proof_by_y.get(y) {
+                                    matched.push(*proof);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let slice = premint_secrets
+                            .secrets
+                            .get(offset..end)
+                            .ok_or(Error::AmountUndefined)?;
+                        for premint in slice {
+                            let y = hash_to_curve(premint.secret.as_bytes())?;
+                            if let Some(proof) = proof_by_y.get(&y) {
+                                matched.push(*proof);
+                            }
+                        }
+                    }
+                }
+                offset = end;
+                matched
+            } else {
+                proofs.iter().collect()
+            };
+
+            if quote_proofs.is_empty() {
+                continue;
+            }
+
+            let quote = match self.localstore.get_mint_quote(quote_id).await? {
+                Some(mut quote) => {
+                    if let Err(e) = self.check_state(&mut quote).await {
+                        tracing::warn!(
+                            "Failed to check quote state for transaction recording: {}",
+                            escape_log_value(&e)
+                        );
+                    }
+                    if let Err(e) = self.localstore.add_mint_quote(quote.clone()).await {
+                        tracing::warn!(
+                            "Failed to save updated quote state: {}",
+                            escape_log_value(&e)
+                        );
+                    }
+                    quote
+                }
+                None => continue,
+            };
+
+            let amount = quote_proofs.iter().try_fold(Amount::ZERO, |sum, proof| {
+                sum.checked_add(proof.proof.amount)
+                    .ok_or(Error::AmountOverflow)
+            })?;
+            let mut metadata = HashMap::new();
+            if is_batch {
+                metadata.insert("batch_quote_id".to_string(), quote_id.clone());
+            }
+
+            self.upsert_transaction(Transaction {
+                mint_url: self.mint_url.clone(),
+                direction: TransactionDirection::Incoming,
+                amount,
+                fee: Amount::ZERO,
+                unit: self.unit.clone(),
+                ys: quote_proofs.iter().map(|proof| proof.y).collect(),
+                timestamp: unix_time(),
+                memo: None,
+                metadata,
+                quote_id: Some(quote_id.clone()),
+                payment_request: Some(quote.request.clone()),
+                payment_proof: None,
+                payment_method: Some(quote.payment_method.clone()),
+                saga_id: Some(*saga_id),
+                status: TransactionStatus::Completed,
+            })
+            .await?;
+        }
+
+        Ok(())
+    }
+
     /// Attempt to replay the original mint request.
     ///
     /// This leverages NUT-19 caching: if the mint has a cached response for this
@@ -356,14 +768,16 @@ impl Wallet {
     /// For batch operations, uses post_batch_mint instead of post_mint.
     ///
     /// Returns:
-    /// - `Ok(Some(proofs))` if replay succeeded and we got signatures
-    /// - `Ok(None)` if replay failed (fall back to /restore)
+    /// - `Ok(ReplayMintResult::Recovered(proofs))` if replay succeeded and we got signatures
+    /// - `Ok(ReplayMintResult::Refused(refusal))` if the mint refused with `IssuedQuote`
+    ///   or `BlindedMessageAlreadySigned`
+    /// - `Ok(ReplayMintResult::FallbackToRestore)` if replay failed ambiguously
     /// - `Err` only for unrecoverable errors
     async fn try_replay_mint(
         &self,
         saga_id: &uuid::Uuid,
         data: &MintOperationData,
-    ) -> Result<Option<Vec<ProofInfo>>, Error> {
+    ) -> Result<ReplayMintResult, Error> {
         use crate::nuts::BatchMintRequest;
 
         // We need blinded messages to reconstruct the request
@@ -374,7 +788,7 @@ impl Wallet {
                     "Issue saga {} - no blinded messages stored, cannot replay",
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplayMintResult::FallbackToRestore);
             }
         };
 
@@ -395,7 +809,7 @@ impl Wallet {
                             saga_id,
                             quote_id
                         );
-                        return Ok(None);
+                        return Ok(ReplayMintResult::FallbackToRestore);
                     }
                 };
                 payment_method = Some(quote.payment_method.clone());
@@ -471,12 +885,21 @@ impl Wallet {
                         return Err(e);
                     }
 
+                    if let Some(refusal) = super::issue_refusal(&e) {
+                        tracing::info!(
+                            "Issue saga {} - batch replay refused ({}), settling via restore",
+                            saga_id,
+                            escape_log_value(&e)
+                        );
+                        return Ok(ReplayMintResult::Refused(refusal));
+                    }
+
                     tracing::info!(
                         "Issue saga {} - batch replay failed ({}), falling back to restore",
                         saga_id,
                         escape_log_value(&e)
                     );
-                    return Ok(None);
+                    return Ok(ReplayMintResult::FallbackToRestore);
                 }
             };
 
@@ -488,11 +911,11 @@ impl Wallet {
                         "Issue saga {} - no counter range stored, cannot construct proofs",
                         saga_id
                     );
-                    return Ok(None);
+                    return Ok(ReplayMintResult::FallbackToRestore);
                 }
             };
 
-            return self
+            return match self
                 .construct_replayed_proofs(
                     saga_id,
                     "Issue",
@@ -501,7 +924,11 @@ impl Wallet {
                     counter_start,
                     counter_end,
                 )
-                .await;
+                .await?
+            {
+                Some(proofs) => Ok(ReplayMintResult::Recovered(proofs)),
+                None => Ok(ReplayMintResult::FallbackToRestore),
+            };
         }
 
         // Single quote replay (existing logic)
@@ -517,7 +944,7 @@ impl Wallet {
                     "Issue saga {} - mint quote not found, cannot replay",
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplayMintResult::FallbackToRestore);
             }
         };
 
@@ -536,7 +963,7 @@ impl Wallet {
                     saga_id,
                     escape_log_value(&e)
                 );
-                return Ok(None);
+                return Ok(ReplayMintResult::FallbackToRestore);
             }
         }
 
@@ -570,12 +997,21 @@ impl Wallet {
                     return Err(e);
                 }
 
+                if let Some(refusal) = super::issue_refusal(&e) {
+                    tracing::info!(
+                        "Issue saga {} - replay refused ({}), settling via restore",
+                        saga_id,
+                        escape_log_value(&e)
+                    );
+                    return Ok(ReplayMintResult::Refused(refusal));
+                }
+
                 tracing::info!(
                     "Issue saga {} - replay failed ({}), falling back to restore",
                     saga_id,
                     escape_log_value(&e)
                 );
-                return Ok(None);
+                return Ok(ReplayMintResult::FallbackToRestore);
             }
         };
 
@@ -594,19 +1030,24 @@ impl Wallet {
                     "Issue saga {} - no counter range stored, cannot construct proofs",
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplayMintResult::FallbackToRestore);
             }
         };
 
-        self.construct_replayed_proofs(
-            saga_id,
-            "Issue",
-            mint_response.signatures,
-            blinded_messages,
-            counter_start,
-            counter_end,
-        )
-        .await
+        match self
+            .construct_replayed_proofs(
+                saga_id,
+                "Issue",
+                mint_response.signatures,
+                blinded_messages,
+                counter_start,
+                counter_end,
+            )
+            .await?
+        {
+            Some(proofs) => Ok(ReplayMintResult::Recovered(proofs)),
+            None => Ok(ReplayMintResult::FallbackToRestore),
+        }
     }
 
     /// Compensate an issue saga by releasing the quote and deleting the saga.
@@ -1197,5 +1638,312 @@ mod tests {
 
         let mint_quote = db.get_mint_quote(&quote_id).await.unwrap().unwrap();
         assert!(mint_quote.used_by_operation.is_none());
+    }
+
+    /// Simulates a crash mid-way through partial refusal settlement (after
+    /// persisting the recovered proof, before finishing the transaction update
+    /// and deleting the saga). Recovery must finish idempotently without
+    /// replaying `post_mint` or overwriting already-persisted proof state.
+    #[tokio::test]
+    async fn test_recover_refused_partial_issue_after_crash_mid_settlement() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+        let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8]));
+        let premint_secrets = PreMintSecrets::from_seed(
+            keyset_id,
+            0,
+            &wallet.seed,
+            Amount::from(8),
+            &SplitTarget::Values(vec![Amount::from(4), Amount::from(4)]),
+            &fee_and_amounts,
+        )
+        .unwrap();
+        let outputs = premint_secrets.blinded_messages();
+        assert_eq!(outputs.len(), 2);
+
+        // The mock mint signs amount 2^n with key [n + 1; 32] (4 = 2^2 -> [3; 32])
+        let key = crate::nuts::SecretKey::from_slice(&[3; 32]).unwrap();
+        let signature = cdk_common::BlindSignature {
+            amount: Amount::from(4),
+            keyset_id,
+            c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).unwrap(),
+            dleq: None,
+        };
+        mock_client._set_restore_response(Ok(RestoreResponse {
+            outputs: vec![outputs[0].clone()],
+            signatures: vec![signature.clone()],
+        }));
+
+        // Pre-persist the recovered proof as already Spent to verify recovery
+        // does not clobber existing proof state when retrying idempotently.
+        let keys = wallet.keyset(keyset_id).await.unwrap().keys;
+        let pre_persisted_proof = crate::dhke::construct_proofs(
+            vec![signature],
+            vec![premint_secrets.secrets[0].r.clone()],
+            vec![premint_secrets.secrets[0].secret.clone()],
+            &keys,
+        )
+        .unwrap()
+        .remove(0);
+        let pre_persisted_info = ProofInfo::new(
+            pre_persisted_proof,
+            mint_url.clone(),
+            State::Spent,
+            CurrencyUnit::Sat,
+        )
+        .unwrap();
+        let recovered_y = pre_persisted_info.y;
+        db.update_proofs(vec![pre_persisted_info], vec![])
+            .await
+            .unwrap();
+
+        let mut mint_quote = test_mint_quote(mint_url.clone());
+        mint_quote.used_by_operation = Some(saga_id.to_string());
+        let quote_id = mint_quote.id.clone();
+        db.add_mint_quote(mint_quote).await.unwrap();
+
+        let mut data = MintOperationData::new_single(
+            quote_id.clone(),
+            Amount::from(8),
+            Some(0),
+            Some(2),
+            Some(outputs),
+        );
+        data.refusal = Some(cdk_common::wallet::IssueRefusal::IssuedQuote);
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Issue(IssueSagaState::MintRequested),
+            Amount::from(8),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Mint(data),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+        assert!(mock_client.post_mint_requests().is_empty());
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let mint_quote = db.get_mint_quote(&quote_id).await.unwrap().unwrap();
+        assert!(mint_quote.used_by_operation.is_none());
+
+        let stored = db.get_proofs_by_ys(vec![recovered_y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Spent);
+
+        let tx = db
+            .get_transaction(TransactionId::from_saga_id(saga_id))
+            .await
+            .unwrap()
+            .expect("transaction exists");
+        assert_eq!(tx.status, TransactionStatus::Completed);
+        assert_eq!(tx.amount, Amount::from(4));
+        assert_eq!(tx.ys, vec![recovered_y]);
+    }
+
+    /// Partial crash recovery on a refused batch saga must finalize only the
+    /// quotes whose outputs were restored and leave unrecovered quotes Failed.
+    #[tokio::test]
+    async fn test_recover_refused_partial_batch_issue_records_per_quote_transactions() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+        let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8]));
+        let premint_secrets = PreMintSecrets::from_seed(
+            keyset_id,
+            0,
+            &wallet.seed,
+            Amount::from(8),
+            &SplitTarget::Values(vec![Amount::from(4), Amount::from(4)]),
+            &fee_and_amounts,
+        )
+        .unwrap();
+        let outputs = premint_secrets.blinded_messages();
+        assert_eq!(outputs.len(), 2);
+
+        let mut quote_a = test_mint_quote(mint_url.clone());
+        quote_a.used_by_operation = Some(saga_id.to_string());
+        let quote_a_id = quote_a.id.clone();
+        db.add_mint_quote(quote_a).await.unwrap();
+
+        let mut quote_b = test_mint_quote(mint_url.clone());
+        quote_b.used_by_operation = Some(saga_id.to_string());
+        let quote_b_id = quote_b.id.clone();
+        db.add_mint_quote(quote_b).await.unwrap();
+
+        // Only quote A's output (outputs[0]) is returned by `/restore`.
+        let key = crate::nuts::SecretKey::from_slice(&[3; 32]).unwrap();
+        let signature = cdk_common::BlindSignature {
+            amount: Amount::from(4),
+            keyset_id,
+            c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).unwrap(),
+            dleq: None,
+        };
+        mock_client._set_restore_response(Ok(RestoreResponse {
+            outputs: vec![outputs[0].clone()],
+            signatures: vec![signature],
+        }));
+
+        let mut data = MintOperationData::new_partitioned_batch(
+            vec![quote_a_id.clone(), quote_b_id.clone()],
+            Amount::from(8),
+            Some(0),
+            Some(2),
+            Some(outputs),
+            vec![1, 1],
+            vec![Amount::from(4), Amount::from(4)],
+        );
+        data.refusal = Some(cdk_common::wallet::IssueRefusal::BlindedMessageAlreadySigned);
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Issue(IssueSagaState::MintRequested),
+            Amount::from(8),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Mint(data),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+        assert!(mock_client.post_mint_requests().is_empty());
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let stored = db.get_proofs(None, None, None, None).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].proof.amount, Amount::from(4));
+
+        assert!(db
+            .get_mint_quote(&quote_a_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_by_operation
+            .is_none());
+        assert!(db
+            .get_mint_quote(&quote_b_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_by_operation
+            .is_none());
+
+        let tx_a = db
+            .get_transaction(TransactionId::from_batch_quote(saga_id, &quote_a_id))
+            .await
+            .unwrap()
+            .expect("quote A transaction exists");
+        assert_eq!(tx_a.status, TransactionStatus::Completed);
+        assert_eq!(tx_a.amount, Amount::from(4));
+        assert_eq!(tx_a.ys, vec![stored[0].y]);
+
+        let tx_b = db
+            .get_transaction(TransactionId::from_batch_quote(saga_id, &quote_b_id))
+            .await
+            .unwrap()
+            .expect("quote B transaction exists");
+        assert_eq!(tx_b.status, TransactionStatus::Failed);
+    }
+
+    /// If a wallet crashed before recording a refusal, replay during recovery
+    /// receives `IssuedQuote` / `BlindedMessageAlreadySigned` and must settle
+    /// a strict subset from `/restore` instead of failing with
+    /// `InvalidMintResponse`.
+    #[tokio::test]
+    async fn test_recover_issue_replay_refusal_settles_partial_restore() {
+        for refusal_err in [
+            crate::Error::IssuedQuote,
+            crate::Error::BlindedMessageAlreadySigned,
+        ] {
+            let db = create_test_db().await;
+            let mint_url = test_mint_url();
+            let saga_id = uuid::Uuid::new_v4();
+
+            let mock_client = Arc::new(MockMintConnector::new());
+            mock_client.enable_mint_signing();
+            mock_client.push_post_mint_response(Err(refusal_err));
+            let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+            let keyset_id = wallet.active_keyset().await.unwrap().id;
+            let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8]));
+            let premint_secrets = PreMintSecrets::from_seed(
+                keyset_id,
+                0,
+                &wallet.seed,
+                Amount::from(8),
+                &SplitTarget::Values(vec![Amount::from(4), Amount::from(4)]),
+                &fee_and_amounts,
+            )
+            .unwrap();
+            let outputs = premint_secrets.blinded_messages();
+            assert_eq!(outputs.len(), 2);
+
+            let key = crate::nuts::SecretKey::from_slice(&[3; 32]).unwrap();
+            let signature = cdk_common::BlindSignature {
+                amount: Amount::from(4),
+                keyset_id,
+                c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).unwrap(),
+                dleq: None,
+            };
+            mock_client._set_restore_response(Ok(RestoreResponse {
+                outputs: vec![outputs[0].clone()],
+                signatures: vec![signature],
+            }));
+
+            let mut mint_quote = test_mint_quote(mint_url.clone());
+            mint_quote.used_by_operation = Some(saga_id.to_string());
+            let quote_id = mint_quote.id.clone();
+            db.add_mint_quote(mint_quote).await.unwrap();
+
+            let saga = WalletSaga::new(
+                saga_id,
+                WalletSagaState::Issue(IssueSagaState::MintRequested),
+                Amount::from(8),
+                mint_url,
+                CurrencyUnit::Sat,
+                OperationData::Mint(MintOperationData::new_single(
+                    quote_id.clone(),
+                    Amount::from(8),
+                    Some(0),
+                    Some(2),
+                    Some(outputs),
+                )),
+            );
+            db.add_saga(saga).await.unwrap();
+
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+            assert_eq!(report.recovered, 1);
+            assert_eq!(report.failed, 0);
+            assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+            let stored = db.get_proofs(None, None, None, None).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof.amount, Amount::from(4));
+            let mint_quote = db.get_mint_quote(&quote_id).await.unwrap().unwrap();
+            assert!(mint_quote.used_by_operation.is_none());
+            let tx = db
+                .get_transaction(TransactionId::from_saga_id(saga_id))
+                .await
+                .unwrap()
+                .expect("transaction exists");
+            assert_eq!(tx.status, TransactionStatus::Completed);
+            assert_eq!(tx.amount, Amount::from(4));
+            assert_eq!(tx.ys, vec![stored[0].y]);
+        }
     }
 }

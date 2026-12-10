@@ -22,9 +22,9 @@ use crate::{Amount, Error};
 pub mod saga;
 
 pub use saga::{
-    IssueSagaState, MeltOperationData, MeltSagaState, MintOperationData, OperationData,
-    ReceiveOperationData, ReceiveSagaState, SendOperationData, SendSagaState, SwapOperationData,
-    SwapSagaState, WalletSaga, WalletSagaState,
+    IssueRefusal, IssueSagaState, MeltOperationData, MeltSagaState, MintOperationData,
+    OperationData, ReceiveOperationData, ReceiveSagaState, SendOperationData, SendSagaState,
+    SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
 };
 
 /// Wallet Key

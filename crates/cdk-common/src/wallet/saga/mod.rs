@@ -39,7 +39,7 @@ mod receive;
 mod send;
 mod swap;
 
-pub use issue::{IssueSagaState, MintOperationData};
+pub use issue::{IssueRefusal, IssueSagaState, MintOperationData};
 pub use melt::{MeltOperationData, MeltSagaState};
 pub use receive::{ReceiveOperationData, ReceiveSagaState};
 pub use send::{SendOperationData, SendSagaState};
