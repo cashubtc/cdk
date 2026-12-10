@@ -67,7 +67,8 @@ const MUSIG2_TRAILER_WITH_TWEAK_LEN: usize = MUSIG2_TRAILER_NO_TWEAK_LEN + 4 + 3
 /// Validated cryptographic parameters extracted from a Bark custody transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedBarkSigningTranscript {
-    /// Expected `[user_pubkey, server_pubkey]` outer keys for virtual MuSig2.
+    /// Expected user and server outer keys for virtual MuSig2, in the sorted
+    /// order `VirtualMusigTranscript::outer_pubkeys` uses.
     pub musig_outer_keys: Option<[[u8; 33]; 2]>,
     /// Expected x-only taproot tweak for virtual MuSig2.
     pub musig_xonly_tweak: Option<[u8; 32]>,
@@ -143,7 +144,9 @@ pub fn validate_bark_signing_transcript(
                     "Bark MuSig2 transcript public keys differ from derived VTXO and server keys",
                 ));
             }
-            Some([derived_key.serialize(), server_pubkey.serialize()])
+            let mut outer_keys = [derived_key.serialize(), server_pubkey.serialize()];
+            outer_keys.sort();
+            Some(outer_keys)
         }
         FederationBarkCustodyProtocol::ThresholdDh => {
             return Err(invalid(
@@ -1018,7 +1021,7 @@ fn validate_refresh(
                 "Bark round leaf message differs from reconstructed sighash",
             ));
         }
-        if session_ctx.derive_session_id(21, 0, 0, inner_auth) != trailer.session_id {
+        if !is_accepted_round_session(plan, session_ctx, 21, 0, inner_auth, trailer.session_id) {
             return Err(invalid(
                 "Bark round leaf session identifier differs from accepted attempt",
             ));
@@ -1095,7 +1098,14 @@ fn validate_refresh(
         let session_matches = plan.inputs.iter().enumerate().any(|(input_index, input)| {
             input.locator == typed.reference.locator
                 && u32::try_from(input_index).is_ok_and(|idx| {
-                    session_ctx.derive_session_id(22, idx, 0, inner_auth) == trailer.session_id
+                    is_accepted_round_session(
+                        plan,
+                        session_ctx,
+                        22,
+                        idx,
+                        inner_auth,
+                        trailer.session_id,
+                    )
                 })
         });
         if !session_matches {
@@ -1107,6 +1117,26 @@ fn validate_refresh(
     }
 
     Err(invalid("Bark refresh transcript domain is unrecognized"))
+}
+
+/// Check a finished round's session against every accepted attempt so far.
+///
+/// Bark keys a persisted round to the attempt that joined it, and a later
+/// signing attempt finishes that same round. The FROST session, nonces, signer
+/// set, and authorization reference still bind only the active attempt.
+fn is_accepted_round_session(
+    plan: &FederationBarkActionPlan,
+    session_ctx: CustodySessionContext,
+    protocol: u8,
+    part_index: u32,
+    inner_auth: &[u8],
+    session_id: CustodySessionId,
+) -> bool {
+    (plan.attempt..=session_ctx.attempt()).any(|attempt| {
+        CustodySessionContext::new(plan.action_id.to_bytes(), attempt).is_ok_and(|context| {
+            context.derive_session_id(protocol, part_index, 0, inner_auth) == session_id
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2825,28 +2855,16 @@ mod tests {
         transcript
     }
 
-    #[test]
-    fn refresh_forfeit_requires_verified_round_output_leaf_matching_unlock_hash() {
-        let secp = Secp256k1::new();
-        let server_kp = bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x11; 32]).expect("sk");
-        let server_pubkey = server_kp.public_key();
-        let (config, adapter) = test_adapter_and_config(server_pubkey);
-        let loc0 = FederationBarkVtxoLocator::vtxo_custody(0);
-        let out_loc = FederationBarkVtxoLocator::vtxo_custody(1);
-        let key0 = adapter
-            .derive(BarkKeyLocator::vtxo(loc0.index))
-            .expect("k0")
-            .public_key();
-        let out_key = adapter
-            .derive(BarkKeyLocator::vtxo(out_loc.index))
-            .expect("out k")
-            .public_key();
-        let vtxo0 = test_vtxo(key0, server_pubkey, 20_000, 0x05);
+    fn build_refresh_plan(
+        vtxo: &Vtxo<Full>,
+        input_locator: FederationBarkVtxoLocator,
+        output_locator: FederationBarkVtxoLocator,
+    ) -> FederationBarkActionPlan {
         let m1 = MemberId::new(1).expect("m1");
         let m2 = MemberId::new(2).expect("m2");
         let action_id = FederationBarkActionId::from_bytes([0x65; 32]).expect("action");
         let pred_id = FederationOperationId::from_bytes([0x66; 32]);
-        let vtxo_bytes = vtxo0.serialize();
+        let vtxo_bytes = vtxo.serialize();
         let vtxo_artifact = FederationBarkArtifact {
             kind: FederationBarkArtifactKind::Vtxo,
             hash: FederationBarkDigest::from_bytes(
@@ -2864,12 +2882,12 @@ mod tests {
             predecessor_operation_id: pred_id,
             payment_hash: None,
             inputs: vec![FederationBarkVtxoInput {
-                vtxo_id: FederationBarkVtxoId::from_bytes(vtxo0.id().to_bytes()).expect("id"),
-                locator: loc0,
+                vtxo_id: FederationBarkVtxoId::from_bytes(vtxo.id().to_bytes()).expect("id"),
+                locator: input_locator,
                 amount: Amount::from(20_000),
             }],
             outputs: vec![cdk_federation_bark::FederationBarkVtxoOutput {
-                locator: out_loc,
+                locator: output_locator,
                 amount: Amount::from(20_000),
                 artifact_hash: FederationBarkDigest::from_bytes([0x67; 32]).expect("ah"),
             }],
@@ -2887,6 +2905,107 @@ mod tests {
         };
         plan.bind_refresh_artifacts(800, 1_000, [vtxo_artifact])
             .expect("bind refresh");
+        plan
+    }
+
+    /// Build a fully cosigned hArk round tree and return its first leaf, which
+    /// pays `out_key`, together with the round funding transaction.
+    fn build_refresh_round_leaf(
+        server_pubkey: PublicKey,
+        out_key: PublicKey,
+        amount_sat: u64,
+        unlock_hash: UnlockHash,
+    ) -> (Vtxo<Full>, Transaction) {
+        let secp = Secp256k1::new();
+        let user_cosign_kp =
+            bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x21; 32]).expect("uc");
+        let server_cosign_kp =
+            bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x22; 32]).expect("sc");
+        let other_key = SecretKey::from_slice(&[0x31; 32])
+            .expect("ok")
+            .public_key(&secp);
+        let spec = bark::ark::tree::signed::VtxoTreeSpec::new(
+            vec![
+                bark::ark::tree::signed::VtxoLeafSpec {
+                    vtxo: VtxoRequest {
+                        amount: BtcAmount::from_sat(amount_sat),
+                        policy: VtxoPolicy::new_pubkey(out_key),
+                    },
+                    cosign_pubkey: None,
+                    unlock_hash,
+                },
+                bark::ark::tree::signed::VtxoLeafSpec {
+                    vtxo: VtxoRequest {
+                        amount: BtcAmount::from_sat(15_000),
+                        policy: VtxoPolicy::new_pubkey(other_key),
+                    },
+                    cosign_pubkey: None,
+                    unlock_hash: UnlockHash::from_byte_array([0xee; 32]),
+                },
+            ],
+            server_pubkey,
+            101_000,
+            24,
+            vec![user_cosign_kp.public_key(), server_cosign_kp.public_key()],
+        );
+        let funding_tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![spec.funding_tx_txout()],
+        };
+        let utxo = OutPoint::new(funding_tx.compute_txid(), 0);
+        let unsigned = spec.into_unsigned_tree(utxo);
+        let gen_nonces = |kp: &bitcoin::key::Keypair| -> (Vec<_>, Vec<_>) {
+            unsigned
+                .internal_sighashes
+                .iter()
+                .map(|sh| musig::nonce_pair_with_msg(kp, &sh.to_byte_array()))
+                .unzip()
+        };
+        let (u_sec, u_pub) = gen_nonces(&user_cosign_kp);
+        let (s_sec, s_pub) = gen_nonces(&server_cosign_kp);
+        let agg_nonces = u_pub
+            .iter()
+            .zip(&s_pub)
+            .map(|(u, s)| musig::AggregatedNonce::new(&[u, s]))
+            .collect::<Vec<_>>();
+        let u_sigs = unsigned.cosign_tree(&agg_nonces, &user_cosign_kp, u_sec);
+        let s_sigs = unsigned.cosign_tree(&agg_nonces, &server_cosign_kp, s_sec);
+        let sigs = unsigned
+            .combine_partial_signatures(
+                &agg_nonces,
+                &std::collections::HashMap::new(),
+                &[&u_sigs, &s_sigs],
+            )
+            .expect("combine");
+        let signed_tree = unsigned.into_signed_tree(sigs);
+        let leaf_vtxo = signed_tree
+            .into_cached_tree()
+            .output_vtxos()
+            .next()
+            .expect("leaf vtxo");
+        (leaf_vtxo, funding_tx)
+    }
+
+    #[test]
+    fn refresh_forfeit_requires_verified_round_output_leaf_matching_unlock_hash() {
+        let secp = Secp256k1::new();
+        let server_kp = bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x11; 32]).expect("sk");
+        let server_pubkey = server_kp.public_key();
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let loc0 = FederationBarkVtxoLocator::vtxo_custody(0);
+        let out_loc = FederationBarkVtxoLocator::vtxo_custody(1);
+        let key0 = adapter
+            .derive(BarkKeyLocator::vtxo(loc0.index))
+            .expect("k0")
+            .public_key();
+        let out_key = adapter
+            .derive(BarkKeyLocator::vtxo(out_loc.index))
+            .expect("out k")
+            .public_key();
+        let vtxo0 = test_vtxo(key0, server_pubkey, 20_000, 0x05);
+        let plan = build_refresh_plan(&vtxo0, loc0, out_loc);
         let plan_commitment = FederationBarkOperation::ActionPlan(plan.clone())
             .commitment()
             .expect("commit");
@@ -2945,74 +3064,8 @@ mod tests {
         // 2. Build a real signed hArk VTXO tree whose leaf pays `out_key` for 20_000 sat
         //    under `real_unlock_hash`.
         let real_unlock = UnlockHash::from_byte_array([0xcd; 32]);
-        let user_cosign_kp =
-            bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x21; 32]).expect("uc");
-        let server_cosign_kp =
-            bitcoin::key::Keypair::from_seckey_slice(&secp, &[0x22; 32]).expect("sc");
-        let other_key = SecretKey::from_slice(&[0x31; 32])
-            .expect("ok")
-            .public_key(&secp);
-        let spec = bark::ark::tree::signed::VtxoTreeSpec::new(
-            vec![
-                bark::ark::tree::signed::VtxoLeafSpec {
-                    vtxo: VtxoRequest {
-                        amount: BtcAmount::from_sat(20_000),
-                        policy: VtxoPolicy::new_pubkey(out_key),
-                    },
-                    cosign_pubkey: None,
-                    unlock_hash: real_unlock,
-                },
-                bark::ark::tree::signed::VtxoLeafSpec {
-                    vtxo: VtxoRequest {
-                        amount: BtcAmount::from_sat(15_000),
-                        policy: VtxoPolicy::new_pubkey(other_key),
-                    },
-                    cosign_pubkey: None,
-                    unlock_hash: UnlockHash::from_byte_array([0xee; 32]),
-                },
-            ],
-            server_pubkey,
-            101_000,
-            24,
-            vec![user_cosign_kp.public_key(), server_cosign_kp.public_key()],
-        );
-        let funding_tx = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![spec.funding_tx_txout()],
-        };
-        let utxo = OutPoint::new(funding_tx.compute_txid(), 0);
-        let unsigned = spec.into_unsigned_tree(utxo);
-        let gen_nonces = |kp: &bitcoin::key::Keypair| -> (Vec<_>, Vec<_>) {
-            unsigned
-                .internal_sighashes
-                .iter()
-                .map(|sh| musig::nonce_pair_with_msg(kp, &sh.to_byte_array()))
-                .unzip()
-        };
-        let (u_sec, u_pub) = gen_nonces(&user_cosign_kp);
-        let (s_sec, s_pub) = gen_nonces(&server_cosign_kp);
-        let agg_nonces = u_pub
-            .iter()
-            .zip(&s_pub)
-            .map(|(u, s)| musig::AggregatedNonce::new(&[u, s]))
-            .collect::<Vec<_>>();
-        let u_sigs = unsigned.cosign_tree(&agg_nonces, &user_cosign_kp, u_sec);
-        let s_sigs = unsigned.cosign_tree(&agg_nonces, &server_cosign_kp, s_sec);
-        let sigs = unsigned
-            .combine_partial_signatures(
-                &agg_nonces,
-                &std::collections::HashMap::new(),
-                &[&u_sigs, &s_sigs],
-            )
-            .expect("combine");
-        let signed_tree = unsigned.into_signed_tree(sigs);
-        let leaf_vtxo = signed_tree
-            .into_cached_tree()
-            .output_vtxos()
-            .next()
-            .expect("leaf vtxo");
+        let (leaf_vtxo, funding_tx) =
+            build_refresh_round_leaf(server_pubkey, out_key, 20_000, real_unlock);
         let leaf_vtxo_bytes = leaf_vtxo.serialize();
         let funding_tx_bytes = bitcoin::consensus::serialize(&funding_tx);
 
@@ -3174,6 +3227,212 @@ mod tests {
             .is_err(),
             "ROUND_FORFEIT_DOMAIN with tampered funding_tx must be rejected"
         );
+    }
+
+    /// Build the leaf and forfeit authorizations of one finished round that was
+    /// joined under `round_attempt` and is signed under `signing_attempt`.
+    fn build_refresh_swap_authorizations(
+        config: &FederationConfig,
+        adapter: &FrostBark,
+        server_pubkey: PublicKey,
+        input_locator: FederationBarkVtxoLocator,
+        output_locator: FederationBarkVtxoLocator,
+        round_attempt: u32,
+        signing_attempt: u32,
+    ) -> (
+        FederationBarkActionPlan,
+        FederationBarkDigest,
+        [FederationBarkFrostAuthorization; 2],
+    ) {
+        let derive = |locator: FederationBarkVtxoLocator| {
+            adapter
+                .derive(BarkKeyLocator::vtxo(locator.index))
+                .expect("derived key")
+                .public_key()
+        };
+        let input_key = derive(input_locator);
+        let output_key = derive(output_locator);
+        let input = test_vtxo(input_key, server_pubkey, 20_000, 0x05);
+        let plan = build_refresh_plan(&input, input_locator, output_locator);
+        let plan_commitment = FederationBarkOperation::ActionPlan(plan.clone())
+            .commitment()
+            .expect("plan commitment");
+        let round_session =
+            CustodySessionContext::new(plan.action_id.to_bytes(), round_attempt).expect("session");
+        let unlock_hash = UnlockHash::from_byte_array([0xcd; 32]);
+        let (leaf, funding_tx) =
+            build_refresh_round_leaf(server_pubkey, output_key, 20_000, unlock_hash);
+        let leaf_bytes = leaf.serialize();
+        let funding_tx_bytes = bitcoin::consensus::serialize(&funding_tx);
+        let phase = if signing_attempt == plan.attempt {
+            FederationBarkSemanticPhase::RefreshPlanned
+        } else {
+            FederationBarkSemanticPhase::SigningAttemptAdvanced
+        };
+        let authorize = |locator, message, transcript| {
+            let mut typed = build_bark_auth(
+                config,
+                adapter,
+                &plan,
+                plan_commitment,
+                phase,
+                FederationBarkCustodyProtocol::Musig2,
+                locator,
+                message,
+                transcript,
+            );
+            typed.reference.attempt = signing_attempt;
+            typed
+        };
+
+        let mut leaf_auth = plan_commitment.to_bytes().to_vec();
+        leaf_auth.extend_from_slice(ROUND_LEAF_DOMAIN);
+        leaf_auth.extend_from_slice(&leaf_bytes);
+        leaf_auth.extend_from_slice(&funding_tx_bytes);
+        let leaf_message = ExternalLeafVtxoCosignContext::signing_message_for(&leaf, &funding_tx);
+        let leaf_typed = authorize(
+            output_locator,
+            leaf_message,
+            build_musig2_transcript(
+                &leaf_auth,
+                round_session.derive_session_id(21, 0, 0, &leaf_auth),
+                output_locator.index,
+                leaf_message,
+                5,
+                output_key,
+                server_pubkey,
+                None,
+            ),
+        );
+
+        let mut nonce_bytes = [0_u8; 66];
+        nonce_bytes[..33].copy_from_slice(&server_pubkey.serialize());
+        nonce_bytes[33..].copy_from_slice(&server_pubkey.serialize());
+        let nonce = musig::PublicNonce::from_byte_array(&nonce_bytes).expect("nonce");
+        let intent = HashLockedForfeitBundle::signing_intent(&input, unlock_hash, nonce);
+        let mut forfeit_auth = plan_commitment.to_bytes().to_vec();
+        forfeit_auth.extend_from_slice(ROUND_FORFEIT_DOMAIN);
+        forfeit_auth.extend_from_slice(&input.serialize());
+        forfeit_auth.extend_from_slice(&unlock_hash.to_byte_array());
+        let forfeit_typed = authorize(
+            input_locator,
+            intent.sighash,
+            build_forfeit_musig2_transcript(
+                &forfeit_auth,
+                round_session.derive_session_id(22, 0, 0, &forfeit_auth),
+                input_locator.index,
+                intent.sighash,
+                2,
+                input_key,
+                server_pubkey,
+                Some(intent.xonly_tweak),
+                &leaf_bytes,
+                &funding_tx_bytes,
+            ),
+        );
+        (plan, plan_commitment, [leaf_typed, forfeit_typed])
+    }
+
+    #[test]
+    fn validated_musig_outer_keys_match_the_signing_transcript_for_either_key_order() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("server key")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let server_key = server_pubkey.serialize();
+        let mut nonce = [0_u8; 66];
+        nonce[..33].copy_from_slice(&server_key);
+        nonce[33..].copy_from_slice(&server_key);
+        let mut sorts_before_server = 0;
+        let mut sorts_after_server = 0;
+
+        for index in 0..8 {
+            let (plan, plan_commitment, requests) = build_refresh_swap_authorizations(
+                &config,
+                &adapter,
+                server_pubkey,
+                FederationBarkVtxoLocator::vtxo_custody(index),
+                FederationBarkVtxoLocator::vtxo_custody(index + 8),
+                1,
+                1,
+            );
+            for typed in requests {
+                let validated = validate_bark_signing_transcript(
+                    &plan,
+                    plan_commitment,
+                    plan.attempt,
+                    &adapter,
+                    server_pubkey,
+                    &typed,
+                )
+                .expect("honest refresh signature request");
+                let user_key = adapter
+                    .derive(BarkKeyLocator::vtxo(typed.reference.locator.index))
+                    .expect("user key")
+                    .public_key()
+                    .serialize();
+                if user_key < server_key {
+                    sorts_before_server += 1;
+                } else {
+                    sorts_after_server += 1;
+                }
+                let transcript = cdk_frost::VirtualMusigTranscript::new(
+                    cdk_frost::SigningSessionId::from_bytes([0x44; 32]).expect("session"),
+                    [user_key, server_key],
+                    user_key,
+                    nonce,
+                    nonce,
+                    validated.message,
+                    validated.musig_xonly_tweak,
+                )
+                .expect("signing transcript");
+                assert_eq!(
+                    validated.musig_outer_keys.as_ref(),
+                    Some(transcript.outer_pubkeys()),
+                    "participants must accept the transcript the coordinator signs"
+                );
+            }
+        }
+        assert!(sorts_before_server > 0 && sorts_after_server > 0);
+    }
+
+    #[test]
+    fn refresh_retry_signs_the_round_joined_by_an_earlier_attempt() {
+        let server_pubkey = SecretKey::from_slice(&[0x11; 32])
+            .expect("server key")
+            .public_key(&Secp256k1::new());
+        let (config, adapter) = test_adapter_and_config(server_pubkey);
+        let validate = |round_attempt, signing_attempt| {
+            let (plan, plan_commitment, requests) = build_refresh_swap_authorizations(
+                &config,
+                &adapter,
+                server_pubkey,
+                FederationBarkVtxoLocator::vtxo_custody(0),
+                FederationBarkVtxoLocator::vtxo_custody(1),
+                round_attempt,
+                signing_attempt,
+            );
+            requests.map(|typed| {
+                validate_bark_signing_transcript(
+                    &plan,
+                    plan_commitment,
+                    signing_attempt,
+                    &adapter,
+                    server_pubkey,
+                    &typed,
+                )
+                .is_ok()
+            })
+        };
+
+        // Bark persists the round under the attempt that joined it, so later
+        // signing attempts finish the leaf and forfeit under that session.
+        assert_eq!(validate(1, 2), [true, true]);
+        assert_eq!(validate(2, 3), [true, true]);
+        assert_eq!(validate(2, 2), [true, true]);
+        // A round session no accepted attempt could have created stays invalid.
+        assert_eq!(validate(3, 2), [false, false]);
+        assert_eq!(validate(0, 2), [false, false]);
     }
 
     #[test]

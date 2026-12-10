@@ -8,9 +8,10 @@ use bitcoin::consensus::deserialize as deserialize_transaction;
 use bitcoin::{ScriptBuf, Transaction};
 use cdk_bitcoin_wallet::FederatedDescriptorWalletKeychain;
 use cdk_common::federation::{
-    FederationAddressAllocation, FederationAddressAllocationScope, FederationAddressKeychain,
-    FederationAllocatedAddressRef, FederationChainObservationState, FederationJournalEntry,
-    FederationOperationId, FederationOperationStatus, MemberId,
+    redact_federation_operator_message, FederationAddressAllocation,
+    FederationAddressAllocationScope, FederationAddressKeychain, FederationAllocatedAddressRef,
+    FederationChainObservationState, FederationJournalEntry, FederationOperationId,
+    FederationOperationStatus, MemberId,
 };
 use cdk_federation_bark::{
     federation_bark_cpfp_allocation_quote, federation_bark_exit_allocation_quote,
@@ -74,6 +75,18 @@ impl<E> FederatedBarkRecoveryDriverError<E>
 where
     E: std::error::Error + Send + Sync + 'static,
 {
+    /// Describe the failure for operator logs and responses without secrets.
+    ///
+    /// Backend errors are already typed and redacted. Host errors come from
+    /// outside this crate and are redacted here.
+    pub fn operator_reason(&self) -> String {
+        match self {
+            Self::Host(error) => redact_federation_operator_message(&error.to_string()),
+            Self::Backend(error) => error.to_string(),
+            Self::InvalidAcceptedState => "accepted recovery state is invalid".to_string(),
+        }
+    }
+
     fn host(error: E) -> Self {
         Self::Host(error)
     }

@@ -1283,6 +1283,52 @@ fn classify_maintenance_execution_error(error: anyhow::Error, signer_unavailable
     }
 }
 
+fn classify_refresh_execution_error(error: anyhow::Error, signer_unavailable: bool) -> Error {
+    let reason = refresh_failure_reason(&error);
+    match classify_maintenance_execution_error(error, signer_unavailable) {
+        Error::MaintenanceExecutionFailed => Error::RefreshExecutionFailed { reason },
+        error => error,
+    }
+}
+
+/// Map a Bark refresh failure to a fixed description.
+///
+/// Bark's messages can carry endpoints, transactions, and unlock preimages, so
+/// only known constant messages are recognized and none is passed through.
+fn refresh_failure_reason(error: &anyhow::Error) -> &'static str {
+    error
+        .chain()
+        .find_map(|cause| match cause.to_string().as_str() {
+            "failed to lock input VTXOs" => Some("inputs are locked by another Bark round"),
+            "maintenance input is unavailable" => Some("an input is no longer available"),
+            "accepted refresh plan is not canonical" => {
+                Some("Ark terms differ from the accepted plan")
+            }
+            "accepted refresh has multiple persisted round states" => {
+                Some("several persisted rounds match the accepted plan")
+            }
+            "accepted refresh round was canceled" | "round canceled" => Some("round was canceled"),
+            "events stream broke" | "error on event stream" => Some("round event stream failed"),
+            "error checking funding tx confirmations" => {
+                Some("round funding transaction could not be checked")
+            }
+            "error forfeiting VTXOs after round" => {
+                Some("finished round could not exchange its inputs")
+            }
+            "error after having signed and sent forfeit signatures to server" => {
+                Some("forfeits were sent but the new VTXO is still locked")
+            }
+            message
+                if message.starts_with("round failed: ")
+                    || message.starts_with("accepted refresh round failed: ") =>
+            {
+                Some("round failed")
+            }
+            _ => None,
+        })
+        .unwrap_or("unclassified Bark error")
+}
+
 fn accepted_custody_attempt(
     plan_entry: &FederationJournalEntry,
     authorization_entry: &FederationJournalEntry,
@@ -2985,5 +3031,40 @@ mod tests {
             ),
             Error::CustodySignerUnavailable
         ));
+        assert!(matches!(
+            classify_refresh_execution_error(anyhow::anyhow!("opaque Bark refresh failure"), true,),
+            Error::CustodySignerUnavailable
+        ));
+    }
+
+    #[test]
+    fn refresh_failures_are_described_without_passing_bark_messages_through() {
+        let locked = anyhow::anyhow!("VTXO 0123abcd:0 is locked")
+            .context("failed to lock input VTXOs")
+            .context("joining round for accepted refresh");
+        match classify_refresh_execution_error(locked, false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "inputs are locked by another Bark round");
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
+
+        let secret = "preimage 00112233445566778899aabbccddeeff";
+        match classify_refresh_execution_error(anyhow::anyhow!("round failed: {secret}"), false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "round failed");
+                assert!(!Error::RefreshExecutionFailed { reason }
+                    .to_string()
+                    .contains(secret));
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
+
+        match classify_refresh_execution_error(anyhow::anyhow!("{secret} leaked"), false) {
+            Error::RefreshExecutionFailed { reason } => {
+                assert_eq!(reason, "unclassified Bark error");
+            }
+            error => panic!("unexpected refresh error: {error}"),
+        }
     }
 }

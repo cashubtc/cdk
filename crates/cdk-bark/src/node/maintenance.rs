@@ -18,7 +18,7 @@ use cdk::nuts::MeltQuoteState;
 use cdk_common::database::mint::{FederationIndexRange, FederationJournalEntryKey};
 
 use super::FederatedBarkNode;
-use crate::{FederatedBarkRecoveryDriver, FederatedBarkRecoveryDriverError, FederatedBarkRuntime};
+use crate::{FederatedBarkRecoveryDriver, FederatedBarkRuntime};
 
 const BARK_ROUTINE_MAINTENANCE_PAYMENT_QUIET_PERIOD: std::time::Duration =
     std::time::Duration::from_secs(30);
@@ -43,20 +43,11 @@ where
         .advance(&FederatedBarkNodeRecoveryHost::new(node), Some(action_id))
         .await
         .map_err(|error| {
-            let reason = match error {
-                FederatedBarkRecoveryDriverError::Backend(error) => error.to_string(),
-                FederatedBarkRecoveryDriverError::Host(error) => {
-                    cdk::federation::redact_federation_operator_message(&error.to_string())
-                }
-                FederatedBarkRecoveryDriverError::InvalidAcceptedState => {
-                    "accepted recovery state is invalid".to_string()
-                }
-            };
             cdk::federation::FederationError::BackendFailure {
                 backend: "Bark",
                 phase: "advance maintenance",
                 operation_id: None,
-                reason,
+                reason: error.operator_reason(),
             }
             .into()
         })

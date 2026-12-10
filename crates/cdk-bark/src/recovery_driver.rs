@@ -622,10 +622,11 @@ impl FederatedBarkRecoveryDriver {
                     consecutive_no_progress = consecutive_no_progress.saturating_add(1);
                     next_delay = recovery_retry_delay(consecutive_no_progress);
                 }
-                Err(_) => {
+                Err(error) => {
                     consecutive_no_progress = consecutive_no_progress.saturating_add(1);
                     next_delay = recovery_retry_delay(consecutive_no_progress);
                     tracing::warn!(
+                        reason = %error.operator_reason(),
                         consecutive_no_progress,
                         retry_delay_secs = next_delay.as_secs(),
                         "federated Bark recovery driver step failed"
