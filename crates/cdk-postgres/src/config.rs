@@ -17,6 +17,20 @@ const DEFAULT_MAX_CONNECTIONS: usize = 20;
 /// Default connection timeout in seconds
 const DEFAULT_CONNECTION_TIMEOUT_SECS: u64 = 10;
 
+/// The driver's own keepalive idle time, used when the URL does not set one.
+const DRIVER_KEEPALIVES_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Keepalive idle time used instead of the driver's two hours.
+///
+/// A database or network path that disappears without resetting the
+/// connection, as after a failover or a dropped NAT entry, is then noticed in
+/// about a minute rather than hours.
+const DEFAULT_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+
+/// How long sent data may stay unacknowledged before the connection is
+/// dropped. Only Linux supports it.
+const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Postgres configuration
 #[derive(Clone)]
 pub struct PgConfig {
@@ -160,6 +174,13 @@ impl PgConfig {
     /// Build the driver configuration and TLS connector used to connect.
     pub(crate) fn driver_config(&self) -> Result<(tokio_postgres::Config, SslMode), Error> {
         let (mut driver, policy) = self.resolve_driver()?;
+        // Settings given in the URL take precedence.
+        if driver.get_keepalives_idle() == DRIVER_KEEPALIVES_IDLE {
+            driver.keepalives_idle(DEFAULT_KEEPALIVES_IDLE);
+        }
+        if driver.get_tcp_user_timeout().is_none() {
+            driver.tcp_user_timeout(DEFAULT_TCP_USER_TIMEOUT);
+        }
         let tls = tls::configure(&mut driver, policy)?;
         Ok((driver, tls))
     }
