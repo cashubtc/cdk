@@ -2145,6 +2145,7 @@ impl PreparedMintd {
                         matches!(
                             endpoint.path,
                             RoutePath::MintQuote(_)
+                                | RoutePath::MintQuoteCheck(_)
                                 | RoutePath::Mint(_)
                                 | RoutePath::MeltQuote(_)
                                 | RoutePath::Melt(_)
@@ -2226,6 +2227,13 @@ impl PreparedMintd {
                                 ProtectedEndpoint::new(
                                     Method::Get,
                                     RoutePath::MintQuote(method_name.clone()),
+                                ),
+                                auth,
+                            );
+                            protected_endpoints.insert(
+                                ProtectedEndpoint::new(
+                                    Method::Post,
+                                    RoutePath::MintQuoteCheck(method_name.clone()),
                                 ),
                                 auth,
                             );
