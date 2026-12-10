@@ -13,7 +13,7 @@ use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::work_pool::Admission;
 use cdk_common::{
     BlindSignature, BlindedMessage, CurrencyUnit, DhkePoint, Id, KeySet, Keys, MintKeySet, Proof,
-    PublicKey,
+    ProofId, PublicKey,
 };
 
 /// RotateKeyArguments
@@ -172,8 +172,11 @@ pub trait Signatory {
         admission: Admission,
     ) -> Result<Vec<BlindSignature>, Error>;
 
-    /// Verify [`Proof`] meets conditions and is signed by the mint (ignores P2PK/HTLC signatures"
-    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<(), Error>;
+    /// Verify [`Proof`] meets conditions and is signed by the mint (ignores P2PK/HTLC signatures).
+    ///
+    /// Returns each verified proof's `Y` (`hash_to_curve(secret)`) in input
+    /// order so callers do not hash the secrets again.
+    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<Vec<ProofId>, Error>;
 
     /// Retrieve the list of all mint keysets
     async fn keysets(&self) -> Result<SignatoryKeysets, Error>;

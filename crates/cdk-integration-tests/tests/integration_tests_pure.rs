@@ -2680,6 +2680,7 @@ async fn test_restore_releases_unowned_pending_proofs() {
     let mut pending = tx
         .add_proofs(
             vec![proof.clone()],
+            &[y],
             None,
             &Operation::new_swap(Amount::ZERO, proof.amount, Amount::ZERO),
         )

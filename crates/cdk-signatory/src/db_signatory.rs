@@ -17,9 +17,11 @@ use arc_swap::ArcSwap;
 use bitcoin::bip32::{DerivationPath, Xpriv};
 use bitcoin::secp256k1::{self, Secp256k1};
 use cdk_common::database::MintKeyDatabaseTransaction;
-use cdk_common::dhke::{sign_message, verify_proof_with_mint_key};
+use cdk_common::dhke::{sign_message, verify_proof_with_mint_key_and_y};
 use cdk_common::mint::MintKeySetInfo;
-use cdk_common::nuts::{BlindSignature, BlindedMessage, CurrencyUnit, Id, MintKeySet, Proof};
+use cdk_common::nuts::{
+    BlindSignature, BlindedMessage, CurrencyUnit, Id, MintKeySet, Proof, ProofId,
+};
 use cdk_common::work_pool::{Admission, WorkPool};
 use cdk_common::{database, Error, PublicKey};
 use tokio::sync::{watch, Mutex};
@@ -417,7 +419,7 @@ impl Signatory for DbSignatory {
     /// [`Error::Busy`]: it precedes any state change, so the request can be
     /// retried.
     #[tracing::instrument(skip_all)]
-    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<(), Error> {
+    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<Vec<ProofId>, Error> {
         let keysets = self.keysets.load_full();
         self.work_pool
             .run(Admission::Bounded, move || {
@@ -611,17 +613,22 @@ fn blind_sign_with(
         .collect()
 }
 
-/// Verify `proofs` against the keys in `keysets`.
-fn verify_proofs_with(keysets: &KeysetSnapshot, proofs: &[Proof]) -> Result<(), Error> {
-    proofs.iter().try_for_each(|proof| {
+/// Verify `proofs` against the keys in `keysets` and return each proof's `Y`
+/// in input order.
+fn verify_proofs_with(keysets: &KeysetSnapshot, proofs: &[Proof]) -> Result<Vec<ProofId>, Error> {
+    let mut ys = Vec::with_capacity(proofs.len());
+    for proof in proofs {
         let (_, key) = keysets
             .by_id
             .get(&proof.keyset_id)
             .ok_or(Error::UnknownKeySet)?;
         let key_pair = key.keys.get(&proof.amount).ok_or(Error::UnknownKeySet)?;
-        verify_proof_with_mint_key(proof, &key_pair.secret_key)?;
-        Ok(())
-    })
+        ys.push(verify_proof_with_mint_key_and_y(
+            proof,
+            &key_pair.secret_key,
+        )?);
+    }
+    Ok(ys)
 }
 
 #[cfg(test)]
@@ -743,7 +750,8 @@ mod test {
         let c = unblind_message(&signed[0].c, &r, &mint_key).unwrap();
         let proof = Proof::new(Amount::from(1), keyset.id, secret, c);
 
-        signatory.verify_proofs(vec![proof.clone()]).await.unwrap();
+        let verified_ys = signatory.verify_proofs(vec![proof.clone()]).await.unwrap();
+        assert_eq!(verified_ys, vec![proof.y().unwrap()]);
 
         // A signature for a different secret is rejected.
         let mut wrong_secret = proof.clone();

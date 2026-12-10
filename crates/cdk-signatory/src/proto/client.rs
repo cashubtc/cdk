@@ -6,7 +6,7 @@ use cdk_common::error::Error;
 use cdk_common::grpc::{VersionInterceptor, VERSION_SIGNATORY_HEADER};
 use cdk_common::stream::{BackoffPolicy, SupervisedStream};
 use cdk_common::work_pool::Admission;
-use cdk_common::{BlindSignature, BlindedMessage, Proof};
+use cdk_common::{BlindSignature, BlindedMessage, Proof, ProofId};
 use tokio::sync::watch;
 use tonic::codegen::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
@@ -262,22 +262,39 @@ impl Signatory for SignatoryRpcClient {
     }
 
     #[tracing::instrument(skip_all)]
-    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<(), Error> {
+    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<Vec<ProofId>, Error> {
+        let expected_len = proofs.len();
         let req: super::Proofs = proofs.into();
-        self.client
+        let mut obj = self
+            .client
             .clone()
             .verify_proofs(tonic::Request::new(req))
             .await
-            .map(|response| {
-                if handle_error!(response, success, scalar) {
-                    Ok(())
-                } else {
-                    // The server only reports `success: false` for a DHKE failure, which the
-                    // in-process signatory surfaces as `TokenNotVerified`.
-                    Err(Error::DHKE(cdk_common::dhke::Error::TokenNotVerified))
-                }
-            })
             .map_err(status_to_error)?
+            .into_inner();
+
+        if let Some(err) = obj.error.take() {
+            return Err(err.into());
+        }
+
+        if !obj.success {
+            // The server only reports `success: false` for a DHKE failure, which the
+            // in-process signatory surfaces as `TokenNotVerified`.
+            return Err(Error::DHKE(cdk_common::dhke::Error::TokenNotVerified));
+        }
+
+        if obj.ys.len() != expected_len {
+            return Err(Error::Custom(format!(
+                "Signatory returned {} Ys for {} proofs",
+                obj.ys.len(),
+                expected_len
+            )));
+        }
+
+        obj.ys
+            .iter()
+            .map(|bytes| ProofId::from_slice(bytes).map_err(Into::into))
+            .collect()
     }
 
     #[tracing::instrument(skip_all)]
@@ -509,5 +526,67 @@ mod tests {
             matches!(remote_err, Error::Busy),
             "unexpected remote error: {remote_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn verify_proofs_returns_ys_in_input_order_over_grpc() {
+        use cdk_common::dhke::{blind_secret, unblind_message};
+        use cdk_common::nuts::nut02::KeySetVersion;
+
+        let (local, remote) = remote_signatory().await;
+        let legacy_keyset = local.keysets().await.expect("keysets").keysets[0].clone();
+        let bls_keyset = remote
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2],
+                input_fee_ppk: 0,
+                keyset_id_type: KeySetVersion::Version02,
+                final_expiry: None,
+            })
+            .await
+            .expect("rotate to v3 keyset");
+
+        let legacy_secret = Secret::generate();
+        let (legacy_blinded, legacy_r) =
+            blind_secret(&legacy_secret, None, KeySetVersion::Version00).expect("blind legacy");
+        let (v3_secret, _) = Secret::generate_v3();
+        let (v3_blinded, v3_r) =
+            blind_secret(&v3_secret, None, KeySetVersion::Version02).expect("blind v3");
+
+        let signed = remote
+            .blind_sign(
+                vec![
+                    BlindedMessage::new(Amount::from(1), legacy_keyset.id, legacy_blinded),
+                    BlindedMessage::new(Amount::from(2), bls_keyset.id, v3_blinded),
+                ],
+                Admission::Unbounded,
+            )
+            .await
+            .expect("sign");
+
+        let legacy_c = unblind_message(
+            &signed[0].c,
+            &legacy_r,
+            &legacy_keyset.keys.amount_key(Amount::from(1)).unwrap(),
+        )
+        .expect("unblind legacy");
+        let v3_c = unblind_message(
+            &signed[1].c,
+            &v3_r,
+            &bls_keyset.keys.amount_key(Amount::from(2)).unwrap(),
+        )
+        .expect("unblind v3");
+
+        let proofs = vec![
+            Proof::new(Amount::from(2), bls_keyset.id, v3_secret, v3_c),
+            Proof::new(Amount::from(1), legacy_keyset.id, legacy_secret, legacy_c),
+        ];
+        let expected_ys = vec![proofs[0].y().unwrap(), proofs[1].y().unwrap()];
+
+        let local_ys = local.verify_proofs(proofs.clone()).await.expect("local");
+        let remote_ys = remote.verify_proofs(proofs).await.expect("remote");
+
+        assert_eq!(local_ys, expected_ys);
+        assert_eq!(remote_ys, expected_ys);
     }
 }

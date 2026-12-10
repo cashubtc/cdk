@@ -489,13 +489,17 @@ pub trait ProofsTransaction {
     /// Mint Proof Database Error
     type Err: Into<Error> + From<Error>;
 
-    /// Add  [`Proofs`]
+    /// Add [`Proofs`] with their precomputed `Y` values.
     ///
-    /// Adds proofs to the database. The database should error if the proof already exits, with a
+    /// `ys` must hold the `Y` (`hash_to_curve(secret)`) of each proof in the
+    /// same order as `proof`. Returns an error if the lengths differ.
+    ///
+    /// Adds proofs to the database. The database should error if the proof already exists, with a
     /// `AttemptUpdateSpentProof` if the proof is already spent or a `Duplicate` error otherwise.
     async fn add_proofs(
         &mut self,
         proof: Proofs,
+        ys: &[ProofId],
         quote_id: Option<QuoteId>,
         operation: &Operation,
     ) -> Result<Acquired<ProofsWithState>, Self::Err>;

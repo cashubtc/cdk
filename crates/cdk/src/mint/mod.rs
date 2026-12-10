@@ -1703,9 +1703,9 @@ impl Mint {
         result
     }
 
-    /// Verify [`Proof`] meets conditions and is signed
+    /// Verify [`Proof`] meets conditions and is signed, returning each proof's `Y` in input order.
     #[tracing::instrument(skip_all)]
-    pub async fn verify_proofs(&self, proofs: Proofs) -> Result<(), Error> {
+    pub async fn verify_proofs(&self, proofs: Proofs) -> Result<Vec<ProofId>, Error> {
         // This ignore P2PK and HTLC, as all NUT-10 spending conditions are
         // checked elsewhere.
         #[cfg(feature = "prometheus")]
@@ -1998,7 +1998,10 @@ mod tests {
             Err(Error::Custom("unsupported in mock".to_string()))
         }
 
-        async fn verify_proofs(&self, _proofs: Vec<cdk_common::Proof>) -> Result<(), Error> {
+        async fn verify_proofs(
+            &self,
+            _proofs: Vec<cdk_common::Proof>,
+        ) -> Result<Vec<ProofId>, Error> {
             Err(Error::Custom("unsupported in mock".to_string()))
         }
 
@@ -2417,7 +2420,10 @@ mod tests {
             self.inner.blind_sign(blinded_messages, admission).await
         }
 
-        async fn verify_proofs(&self, proofs: Vec<cdk_common::Proof>) -> Result<(), Error> {
+        async fn verify_proofs(
+            &self,
+            proofs: Vec<cdk_common::Proof>,
+        ) -> Result<Vec<ProofId>, Error> {
             self.inner.verify_proofs(proofs).await
         }
 

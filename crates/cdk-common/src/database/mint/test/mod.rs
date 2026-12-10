@@ -428,6 +428,8 @@ macro_rules! mint_db_test {
             get_nonexistent_keyset_info,
             get_active_keyset_when_none_set,
             get_proofs_states,
+            get_proof_ys_by_quote_id,
+            proofs_with_state_ys_match_proofs_order,
             get_nonexistent_proof_states,
             get_proofs_by_nonexistent_ys,
             proof_transaction_isolation,

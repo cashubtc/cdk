@@ -63,7 +63,8 @@ impl Mint {
         // NUT-00: a v3 proof carrying a DLEQ proof is malformed.
         proof.ensure_dleq_allowed()?;
 
-        self.signatory.verify_proofs(vec![proof]).await
+        self.signatory.verify_proofs(vec![proof]).await?;
+        Ok(())
     }
 
     /// Verify Auth

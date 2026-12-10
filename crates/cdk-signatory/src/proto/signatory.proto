@@ -53,6 +53,8 @@ message BlindedMessage {
 message BooleanResponse {
   Error error = 1;
   bool success = 2;
+  // Verified proof Ys in input order, populated by VerifyProofs on success.
+  repeated bytes ys = 3;
 }
 
 message KeyRotationResponse {
