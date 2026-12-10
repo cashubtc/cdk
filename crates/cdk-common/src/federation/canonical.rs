@@ -644,6 +644,49 @@ pub fn append_hash_bytes(transcript: &mut Vec<u8>, value: &[u8]) {
     transcript.extend_from_slice(value);
 }
 
+/// Appends UTF-8 `value` to `transcript` behind a big-endian `u32` length prefix.
+pub fn append_hash_str(transcript: &mut Vec<u8>, value: &str) {
+    append_hash_bytes(transcript, value.as_bytes());
+}
+
+/// Appends `value` to `transcript` behind a big-endian `u64` length prefix.
+pub fn append_hash_bytes_u64(transcript: &mut Vec<u8>, value: &[u8]) {
+    transcript.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    transcript.extend_from_slice(value);
+}
+
+/// Implements lowercase-hex `Display`, `Serialize`, and `Deserialize` for a type
+/// that provides `to_hex(self) -> String` and implements `FromStr`.
+macro_rules! impl_hex_display_serde {
+    ($name:ident) => {
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(&self.to_hex())
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_str(&self.to_hex())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+                <Self as core::str::FromStr>::from_str(&value).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+pub(crate) use impl_hex_display_serde;
+
 /// Implements byte access and lowercase-hex `Display`, `FromStr` and serde for
 /// a `struct $name([u8; $len])` newtype.
 ///
@@ -655,7 +698,7 @@ macro_rules! impl_fixed_bytes {
         impl $name {
             /// Construct from raw bytes.
             #[must_use]
-            pub fn from_bytes(bytes: [u8; $len]) -> Self {
+            pub const fn from_bytes(bytes: [u8; $len]) -> Self {
                 Self(bytes)
             }
 
@@ -682,7 +725,7 @@ macro_rules! impl_fixed_bytes {
 
             /// Return the raw bytes.
             #[must_use]
-            pub fn to_bytes(self) -> [u8; $len] {
+            pub const fn to_bytes(self) -> [u8; $len] {
                 self.0
             }
 
@@ -690,12 +733,6 @@ macro_rules! impl_fixed_bytes {
             #[must_use]
             pub fn to_hex(self) -> String {
                 $crate::util::hex::encode(self.0)
-            }
-        }
-
-        impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(&self.to_hex())
             }
         }
 
@@ -707,24 +744,7 @@ macro_rules! impl_fixed_bytes {
             }
         }
 
-        impl serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                serializer.serialize_str(&self.to_hex())
-            }
-        }
-
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-                Self::from_hex(value).map_err(serde::de::Error::custom)
-            }
-        }
+        $crate::federation::canonical::impl_hex_display_serde!($name);
     };
 }
 pub(crate) use impl_fixed_bytes;

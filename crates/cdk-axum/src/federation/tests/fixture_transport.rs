@@ -618,30 +618,6 @@ impl MockFederationTransport {
         self
     }
 
-    pub(super) fn with_mock_aleph_bft_network_message_delays<I>(self, delays: I) -> Self
-    where
-        I: IntoIterator<Item = Duration>,
-    {
-        self.state
-            .lock()
-            .expect("mock transport lock")
-            .aleph_bft_network_message_delays
-            .extend(delays);
-        self
-    }
-
-    pub(super) fn with_aleph_bft_network_message_status_error(
-        self,
-        status: u16,
-        message: impl Into<String>,
-    ) -> Self {
-        self.state
-            .lock()
-            .expect("mock transport lock")
-            .aleph_bft_network_message_status_error = Some((status, message.into()));
-        self
-    }
-
     pub(super) fn with_dkg_setup_response(self, response: FederationDkgSetupResponse) -> Self {
         self.state
             .lock()

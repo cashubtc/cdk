@@ -93,68 +93,7 @@ macro_rules! setup_hash_type {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name([u8; 32]);
 
-        impl $name {
-            /// Construct from exactly 32 bytes.
-            #[must_use]
-            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-                Self(bytes)
-            }
-
-            /// Parse from exactly 32 bytes.
-            pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-                let bytes = bytes.try_into().map_err(|_| FederationError::InvalidByteLength {
-                    kind: $label,
-                    expected: 32,
-                    found: bytes.len(),
-                })?;
-                Ok(Self(bytes))
-            }
-
-            /// Return the raw bytes.
-            #[must_use]
-            pub const fn to_bytes(self) -> [u8; 32] {
-                self.0
-            }
-
-            /// Return lowercase hexadecimal.
-            #[must_use]
-            pub fn to_hex(self) -> String {
-                crate::util::hex::encode(self.0)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.to_hex())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = FederationError;
-
-            fn from_str(value: &str) -> Result<Self> {
-                Self::from_slice(&crate::util::hex::decode(value)?)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_str(&self.to_hex())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let value = String::deserialize(deserializer)?;
-                Self::from_str(&value).map_err(de::Error::custom)
-            }
-        }
+        crate::federation::canonical::impl_fixed_bytes!($name, 32, $label);
     };
 }
 
@@ -375,12 +314,6 @@ impl FederationSetupSignature {
     }
 }
 
-impl fmt::Display for FederationSetupSignature {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
 impl FromStr for FederationSetupSignature {
     type Err = FederationError;
 
@@ -389,24 +322,7 @@ impl FromStr for FederationSetupSignature {
     }
 }
 
-impl Serialize for FederationSetupSignature {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for FederationSetupSignature {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::from_str(&value).map_err(de::Error::custom)
-    }
-}
+crate::federation::canonical::impl_hex_display_serde!(FederationSetupSignature);
 
 /// URL validation policy selected by the local setup runtime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

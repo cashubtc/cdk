@@ -341,7 +341,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use cdk_bdk::DescriptorConfig;
+    use cdk_bitcoin_wallet::DescriptorConfig;
     use cdk_frost::{DerivedPublicPackage, MemberId, RootKeyEpoch};
 
     use super::*;

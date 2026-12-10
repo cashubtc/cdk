@@ -352,7 +352,4 @@ fn federation_bark_recovery_registration(epoch: u64) -> Result<ApplicationRegist
         .map_err(|_| invalid_bark("Bark recovery application registration is invalid"))
 }
 
-fn append_bytes(target: &mut Vec<u8>, value: &[u8]) {
-    target.extend_from_slice(&(value.len() as u64).to_be_bytes());
-    target.extend_from_slice(value);
-}
+use cdk_common::federation::append_hash_bytes_u64 as append_bytes;

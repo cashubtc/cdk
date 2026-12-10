@@ -8,6 +8,7 @@ use thiserror::Error;
 
 mod address_allocation;
 mod backup;
+mod bounded_fifo;
 pub mod canonical;
 mod chain_observation;
 mod checkpoint;
@@ -17,6 +18,7 @@ mod dkg;
 mod dkg_driver;
 mod frost_config;
 mod frost_dkg;
+pub mod hex_serde;
 mod journal;
 #[allow(missing_docs)]
 pub mod latency;
@@ -70,6 +72,8 @@ pub use self::backup::{
     FederationDatabaseBackupManifest, FEDERATION_DATABASE_BACKUP_MANIFEST_VERSION,
     FEDERATION_DATABASE_BACKUP_SCHEMA_VERSION,
 };
+pub use self::bounded_fifo::BoundedFifoMap;
+pub use self::canonical::{append_hash_bytes, append_hash_bytes_u64, append_hash_str};
 pub use self::chain_observation::{
     apply_federation_deposit_observation_in_tx, apply_federation_reorg_observation_in_tx,
     load_federation_chain_utxos_in_tx, load_federation_quote_payment_at_or_before_in_tx,
@@ -1493,14 +1497,7 @@ pub enum FederationError {
     CanonicalEncoding(#[from] serde_json::Error),
 }
 
-fn append_str(transcript: &mut Vec<u8>, value: &str) {
-    append_bytes(transcript, value.as_bytes());
-}
-
-fn append_bytes(transcript: &mut Vec<u8>, value: &[u8]) {
-    transcript.extend_from_slice(&(value.len() as u32).to_be_bytes());
-    transcript.extend_from_slice(value);
-}
+use self::canonical::{append_hash_bytes as append_bytes, append_hash_str as append_str};
 
 #[cfg(test)]
 mod tests {

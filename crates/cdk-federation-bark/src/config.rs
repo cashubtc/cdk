@@ -140,7 +140,7 @@ impl FederationBarkPolicyConfig {
 struct FederationBarkPublicConfiguration {
     version: u16,
     network: Network,
-    #[serde(with = "point_serde")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     ark_server_public_key: [u8; 33],
     locator_derivation_version: u16,
     policy: FederationBarkPolicyConfig,
@@ -239,15 +239,15 @@ pub struct FederationBarkFrostApplicationConfig {
     /// Derived Bark application signing threshold.
     pub threshold: u16,
     /// Derived Bark application verification shares.
-    #[serde(with = "point_map_serde")]
+    #[serde(with = "cdk_common::federation::hex_serde::point_map")]
     pub verification_shares: BTreeMap<MemberId, [u8; 33]>,
     /// Derived Bark application aggregate key before locator derivation.
-    #[serde(with = "point_serde")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     pub derived_group_key: [u8; 33],
     /// Immutable Bitcoin network accepted for this application.
     pub network: Network,
     /// Exact compressed public key of the single accepted Ark server.
-    #[serde(with = "point_serde")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     pub ark_server_public_key: [u8; 33],
     /// Version of the CDK-owned VTXO locator derivation.
     pub locator_derivation_version: u16,
@@ -503,70 +503,5 @@ impl ApplicationAuthorization for FederationBarkFrostRegistrationAdapter {
             authorization.message,
             derivation,
         ))
-    }
-}
-
-mod point_serde {
-    use serde::{de, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(point: &[u8; 33], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(point))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 33], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let encoded = String::deserialize(deserializer)?;
-        let bytes = cdk_common::util::hex::decode(&encoded).map_err(de::Error::custom)?;
-        bytes.try_into().map_err(|bytes: Vec<u8>| {
-            de::Error::custom(format!(
-                "compressed secp256k1 point must be 33 bytes, found {}",
-                bytes.len()
-            ))
-        })
-    }
-}
-
-mod point_map_serde {
-    use std::collections::BTreeMap;
-
-    use cdk_common::federation::MemberId;
-    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S>(
-        points: &BTreeMap<MemberId, [u8; 33]>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        points
-            .iter()
-            .map(|(member, point)| (*member, cdk_common::util::hex::encode(point)))
-            .collect::<BTreeMap<_, _>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<MemberId, [u8; 33]>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        BTreeMap::<MemberId, String>::deserialize(deserializer)?
-            .into_iter()
-            .map(|(member, encoded)| {
-                let bytes = cdk_common::util::hex::decode(&encoded).map_err(de::Error::custom)?;
-                let point = bytes.try_into().map_err(|bytes: Vec<u8>| {
-                    de::Error::custom(format!(
-                        "compressed secp256k1 point must be 33 bytes, found {}",
-                        bytes.len()
-                    ))
-                })?;
-                Ok((member, point))
-            })
-            .collect()
     }
 }

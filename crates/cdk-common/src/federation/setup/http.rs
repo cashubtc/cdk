@@ -1,9 +1,8 @@
 //! Setup-only HTTP request correlation and authenticated response types.
 
-use core::fmt;
 use core::str::FromStr;
 
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::{
     append_bytes, append_count, hash_transcript, invalid, transcript, validate_nonzero_identifier,
@@ -47,12 +46,6 @@ impl FederationSetupCorrelationNonce {
     }
 }
 
-impl fmt::Display for FederationSetupCorrelationNonce {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
 impl FromStr for FederationSetupCorrelationNonce {
     type Err = super::FederationError;
 
@@ -65,24 +58,7 @@ impl FromStr for FederationSetupCorrelationNonce {
     }
 }
 
-impl Serialize for FederationSetupCorrelationNonce {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for FederationSetupCorrelationNonce {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::from_str(&value).map_err(de::Error::custom)
-    }
-}
+crate::federation::canonical::impl_hex_display_serde!(FederationSetupCorrelationNonce);
 
 /// Stable setup response route discriminants from the frozen v1 transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

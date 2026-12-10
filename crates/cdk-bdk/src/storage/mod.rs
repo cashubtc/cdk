@@ -234,12 +234,6 @@ impl KvRecord for FailedSendAttemptRecord {
     }
 }
 
-impl ReplaceState<crate::send::payment_intent::record::SendIntentState> for SendIntentRecord {
-    fn replace_state(&mut self, state: crate::send::payment_intent::record::SendIntentState) {
-        self.state = state;
-    }
-}
-
 impl KvRecord for SendBatchRecord {
     const NAMESPACE: &'static str = SEND_BATCH_NAMESPACE;
 

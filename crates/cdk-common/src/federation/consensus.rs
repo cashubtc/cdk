@@ -5,8 +5,6 @@
 //! status/catch-up/submit payloads used by private REST. Production ordering
 //! backends can replace the decision source while keeping this API shape.
 
-use core::fmt;
-use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::canonical::canonical_json_bytes;
@@ -26,7 +24,7 @@ use super::{
 };
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 /// Version of consensus item payloads.
 pub const FEDERATION_CONSENSUS_ITEM_VERSION: u16 = 1;
@@ -668,79 +666,7 @@ pub struct FederationAlephBftOrderedOperationGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FederationRecoveryBarrierId([u8; 32]);
 
-impl FederationRecoveryBarrierId {
-    /// Create a barrier ID from raw bytes.
-    #[must_use]
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Parse a barrier ID from a byte slice.
-    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| FederationError::InvalidByteLength {
-                kind: "recovery barrier id",
-                expected: 32,
-                found: bytes.len(),
-            })?;
-        Ok(Self(bytes))
-    }
-
-    /// Parse a barrier ID from hex.
-    pub fn from_hex<S>(hex: S) -> Result<Self>
-    where
-        S: AsRef<str>,
-    {
-        let bytes = crate::util::hex::decode(hex.as_ref())?;
-        Self::from_slice(&bytes)
-    }
-
-    /// Return the raw barrier ID bytes.
-    #[must_use]
-    pub fn to_bytes(self) -> [u8; 32] {
-        self.0
-    }
-
-    /// Return the barrier ID as hex.
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        crate::util::hex::encode(self.0)
-    }
-}
-
-impl fmt::Display for FederationRecoveryBarrierId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl FromStr for FederationRecoveryBarrierId {
-    type Err = FederationError;
-
-    fn from_str(value: &str) -> Result<Self> {
-        Self::from_hex(value)
-    }
-}
-
-impl Serialize for FederationRecoveryBarrierId {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for FederationRecoveryBarrierId {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::from_hex(value).map_err(serde::de::Error::custom)
-    }
-}
+super::canonical::impl_fixed_bytes!(FederationRecoveryBarrierId, 32, "recovery barrier id");
 
 /// Bounded request to select a recovery checkpoint through AlephBFT order.
 ///

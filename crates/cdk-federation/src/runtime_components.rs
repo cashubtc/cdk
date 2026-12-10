@@ -223,7 +223,7 @@ pub struct FederationDkgCoordinator {
 #[allow(missing_debug_implementations)]
 pub struct FederationWalletReconciler {
     #[cfg(feature = "federation-bdk")]
-    pub onchain_wallets: Vec<cdk_bdk::FederatedBdkWallet>,
+    pub onchain_wallets: Vec<cdk_bitcoin_wallet::FederatedBdkWallet>,
     pub frost_signing: Option<FederationFrostSigningRuntime>,
     #[cfg(feature = "federation-bark")]
     pub bark: Option<Arc<cdk_bark::FederatedBarkRuntime>>,
@@ -295,7 +295,9 @@ impl FederationRuntimeComponents {
         sync: Option<FederationSyncHandle>,
         dkg_auto_start_config: Option<Arc<FederationDkgAutoStartConfig>>,
         dkg_member_admission: Option<FederationDkgMemberAdmissionHandle>,
-        #[cfg(feature = "federation-bdk")] onchain_wallets: Vec<cdk_bdk::FederatedBdkWallet>,
+        #[cfg(feature = "federation-bdk")] onchain_wallets: Vec<
+            cdk_bitcoin_wallet::FederatedBdkWallet,
+        >,
         frost_signing: Option<FederationFrostSigningRuntime>,
         #[cfg(feature = "federation-bark")] bark: Option<Arc<cdk_bark::FederatedBarkRuntime>>,
     ) -> Self {

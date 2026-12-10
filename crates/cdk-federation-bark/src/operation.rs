@@ -137,15 +137,15 @@ fn invalid_bark(reason: &'static str) -> FederationError {
 }
 
 macro_rules! bark_hash_type {
-    ($name:ident, $description:literal) => {
+    ($name:ident, $len:literal, $description:literal) => {
         #[doc = $description]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name([u8; 32]);
+        pub struct $name([u8; $len]);
 
         impl $name {
             /// Construct a canonical non-zero identifier.
-            pub fn from_bytes(bytes: [u8; 32]) -> Result<Self> {
-                if bytes == [0; 32] {
+            pub fn from_bytes(bytes: [u8; $len]) -> Result<Self> {
+                if bytes == [0; $len] {
                     return Err(invalid_bark(concat!(
                         stringify!($name),
                         " must be non-zero"
@@ -157,10 +157,10 @@ macro_rules! bark_hash_type {
             /// Parse a lowercase or uppercase hexadecimal identifier.
             pub fn from_hex(value: &str) -> Result<Self> {
                 let bytes = cdk_common::util::hex::decode(value)?;
-                let bytes: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+                let bytes: [u8; $len] = bytes.try_into().map_err(|bytes: Vec<u8>| {
                     FederationError::InvalidByteLength {
                         kind: stringify!($name),
-                        expected: 32,
+                        expected: $len,
                         found: bytes.len(),
                     }
                 })?;
@@ -169,7 +169,7 @@ macro_rules! bark_hash_type {
 
             /// Return the canonical bytes.
             #[must_use]
-            pub fn to_bytes(self) -> [u8; 32] {
+            pub const fn to_bytes(self) -> [u8; $len] {
                 self.0
             }
 
@@ -209,78 +209,22 @@ macro_rules! bark_hash_type {
 
 bark_hash_type!(
     FederationBarkActionId,
+    32,
     "Stable identifier for one federated Bark economic action."
 );
 bark_hash_type!(
     FederationBarkDigest,
+    32,
     "Domain-specific commitment to canonical Bark data."
 );
-/// Canonical 36-byte Bark virtual transaction output identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FederationBarkVtxoId([u8; 36]);
-
-impl FederationBarkVtxoId {
-    /// Construct an exact non-zero Bark VTXO identifier.
-    pub fn from_bytes(bytes: [u8; 36]) -> Result<Self> {
-        if bytes == [0; 36] {
-            return Err(invalid_bark("FederationBarkVtxoId must be non-zero"));
-        }
-        Ok(Self(bytes))
-    }
-
-    /// Parse the canonical hexadecimal identifier.
-    pub fn from_hex(value: &str) -> Result<Self> {
-        let bytes = cdk_common::util::hex::decode(value)?;
-        let bytes: [u8; 36] =
-            bytes
-                .try_into()
-                .map_err(|bytes: Vec<u8>| FederationError::InvalidByteLength {
-                    kind: "FederationBarkVtxoId",
-                    expected: 36,
-                    found: bytes.len(),
-                })?;
-        Self::from_bytes(bytes)
-    }
-
-    /// Return exact Bark VTXO identifier bytes.
-    #[must_use]
-    pub const fn to_bytes(self) -> [u8; 36] {
-        self.0
-    }
-
-    /// Return lowercase hexadecimal form.
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        cdk_common::util::hex::encode(self.0)
-    }
-}
-
-impl fmt::Display for FederationBarkVtxoId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
-impl Serialize for FederationBarkVtxoId {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for FederationBarkVtxoId {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::from_hex(&value).map_err(serde::de::Error::custom)
-    }
-}
+bark_hash_type!(
+    FederationBarkVtxoId,
+    36,
+    "Canonical 36-byte Bark virtual transaction output identifier."
+);
 bark_hash_type!(
     FederationBarkExternalId,
+    32,
     "Federation-internal identity for one accepted external side-effect request."
 );
 
@@ -496,7 +440,7 @@ pub struct FederationBarkReceiveIntent {
     /// Commitment to the member-independent mailbox scope.
     pub mailbox_scope: FederationBarkDigest,
     /// Exact notification-only mailbox identifier supplied to the Ark server.
-    #[serde(with = "hex_array_33")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     pub mailbox_id: [u8; 33],
     /// Commitment to the pinned Ark server identity and capability snapshot.
     pub ark_server: FederationBarkDigest,
@@ -664,7 +608,7 @@ pub struct FederationBarkArtifact {
     /// Canonical artifact commitment.
     pub hash: FederationBarkDigest,
     /// Exact canonical bytes, hex-encoded on the wire.
-    #[serde(with = "hex_bytes")]
+    #[serde(with = "cdk_common::federation::hex_serde::bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -983,7 +927,7 @@ pub struct FederationBarkExitRequest {
     /// Consensus allocation owned by Bark's recovery application.
     pub destination: FederationAllocatedAddressRef,
     /// Exact destination script committed by the allocation.
-    #[serde(with = "hex_bytes")]
+    #[serde(with = "cdk_common::federation::hex_serde::bytes")]
     pub destination_script: Vec<u8>,
     /// Immutable Bitcoin network.
     pub network: Network,
@@ -3256,7 +3200,7 @@ pub struct FederationBarkAuthorizationReference {
     /// Immutable Bitcoin network.
     pub network: Network,
     /// Exact compressed public key of the pinned Ark server.
-    #[serde(with = "hex_array_33")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     pub ark_server_public_key: [u8; 33],
 }
 
@@ -3413,7 +3357,7 @@ impl FederationBarkAuthorizationReference {
             protocol: FederationBarkCustodyProtocol,
             transcript_hash: FederationBarkDigest,
             network: Network,
-            #[serde(with = "hex_array_33")]
+            #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
             ark_server_public_key: [u8; 33],
         }
 
@@ -3474,7 +3418,7 @@ pub struct FederationBarkFrostAuthorization {
     /// Exact bounded Bark request transcript independently checked by members.
     ///
     /// The participant authorization wire uses a compact CBOR byte string.
-    #[serde(with = "compact_bytes")]
+    #[serde(with = "cdk_common::federation::hex_serde::compact_bytes")]
     pub request_transcript: Vec<u8>,
 }
 
@@ -3896,95 +3840,6 @@ fn bark_state_keys(
     keys.sort_by(|left, right| (&left.collection, &left.key).cmp(&(&right.collection, &right.key)));
     keys.dedup();
     Ok(keys)
-}
-
-mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-mod compact_bytes {
-    use core::fmt;
-
-    use serde::de::Visitor;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_bytes(bytes)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ByteVisitor;
-
-        impl<'de> Visitor<'de> for ByteVisitor {
-            type Value = Vec<u8>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a bounded byte string")
-            }
-
-            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(value.to_vec())
-            }
-
-            fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(value)
-            }
-        }
-
-        deserializer.deserialize_byte_buf(ByteVisitor)
-    }
-}
-
-mod hex_array_33 {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(bytes: &[u8; 33], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 33], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let bytes = cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)?;
-        bytes.try_into().map_err(|bytes: Vec<u8>| {
-            serde::de::Error::custom(format!(
-                "compressed public key must contain 33 bytes, found {}",
-                bytes.len()
-            ))
-        })
-    }
 }
 
 #[cfg(test)]

@@ -61,9 +61,9 @@ cargo check -p cdk --target wasm32-unknown-unknown
 
 | Milestone | Sub-Milestone | Summary | Status | Commit |
 |---|---|---|---|---|
-| **M1** | **M1.1** | Confirm & fix real product bugs and dependency/test hazards | `[ ]` | — |
-| **M1** | **M1.2** | Consolidate shared low-level primitives, macros, hex serde & FIFO cache | `[ ]` | — |
-| **M1** | **M1.3** | Delete dead-in-production code & speculative micro-files | `[ ]` | — |
+| **M1** | **M1.1** | Confirm & fix real product bugs and dependency/test hazards | `[x]` | *(M1 commit)* |
+| **M1** | **M1.2** | Consolidate shared low-level primitives, macros, hex serde & FIFO cache | `[x]` | *(M1 commit)* |
+| **M1** | **M1.3** | Delete dead-in-production code & speculative micro-files | `[x]` | *(M1 commit)* |
 | **M2** | **M2.1** | Unify mint batch/single apply & extract Bark logic from `application.rs` / `projection.rs` | `[ ]` | — |
 | **M2** | **M2.2** | Unify `KVStoreDatabase` / `KVStoreTransaction` reads via `KvRead` trait | `[ ]` | — |
 | **M2** | **M2.3** | Factor `cdk-sql-common` helpers & split `journal.rs` (4,046 LOC) | `[ ]` | — |
@@ -92,7 +92,9 @@ cargo check -p cdk --target wasm32-unknown-unknown
 
 | Bug ID | Milestone | Location | Root Cause & Impact | Fix & Regression Test | Commit |
 |---|---|---|---|---|---|
-| *(none yet)* | — | — | — | — | — |
+| **BUG-01** | M1 | `crates/cdk-bark/src/recovery_driver.rs:122-282, 429, 718` | `reconcile_from` called `source.replay_projection()` (a full-table SQL load of all 6 Bark projection tables) on every applied Bark journal entry plus twice more in `reconcile_maintenance` and frontier computation — causing $O(N \cdot \text{DB size})$ SQL queries and potential mid-loop snapshot skew during startup/catch-up replay. | Load `projection` once at the start of `reconcile_from` and pass `&projection` through entry replay, `reconcile_maintenance`, and `compute_frontier_after_reconcile_from_projection`. Verified with `cdk-bark` test suite (61 passed). | *(M1 commit)* |
+| **BUG-02** | M1 | `crates/cdk-iroh/src/server.rs:183, 238, 688`, `crates/cdk-iroh/src/client.rs:206` | `active_connections` was incremented manually in `accept_loop` before `serve_connection` created `ConnectionActivity` (allowing permanent gauge leak if the future was cancelled/dropped before first poll), and `Error::ShutdownTimeout` in `client.rs` omitted incrementing `metrics.timeouts`. | Moved `active_connections.fetch_add(1)` into `ConnectionActivity::new` constructed at accept time; incremented `metrics_inner().timeouts` on `ShutdownTimeout`. Added `server::tests::connection_and_stream_activity_guards_are_balanced`. | *(M1 commit)* |
+| **BUG-03** | M1 | `crates/cdk-bitcoin-wallet/src/chain/mod.rs:275`, `crates/cdk-bdk/Cargo.toml:15-24` | `cdk-bitcoin-wallet` failed to compile under `--no-default-features` (`E0282` in `opaque_source_id`), and `cdk-bdk` pinned unused `bdk_bitcoind_rpc = "0.22.0"` alongside `cdk-bitcoin-wallet`'s `"0.21.0"` plus unused `bdk_esplora`/`bdk_electrum` deps. | Annotated `identity: String` / feature-gating attributes in `chain/mod.rs` so `--no-default-features` compiles warning-free; removed unused BDK deps from `cdk-bdk` (moving `bdk_bitcoind_rpc = "0.21.0"` to dev-deps) and removed unused `dep:cdk-bdk` from `cdk-federation` & `cdk-frost-bip32`. | *(M1 commit)* |
 
 ---
 
@@ -100,8 +102,8 @@ cargo check -p cdk --target wasm32-unknown-unknown
 
 | Milestone | Status | Net Lines Changed (`git diff --shortstat`) | Confirmed Bugs Fixed | Verification Summary | Commit |
 |---|---|---|---|---|---|
-| **Plan** | `[x]` | Plan created | 0 | Baseline committed | *(pending)* |
-| **M1** | `[ ]` | — | — | — | — |
+| **Plan** | `[x]` | `+267` (`docs/federation-cleanup-plan.md`) | 0 | Baseline plan committed | `8d9c649f8` |
+| **M1** | `[x]` | ~`-1,855` net LOC across 69 files (6 dead files deleted, 9 tiny shared-primitive modules added) | 3 (`BUG-01`..`BUG-03`) | `cargo fmt --check`, clippy `-D warnings` (11 crates), `check_standalone_api.py`, 1,354 tests passed (0 failed) | *(M1 commit)* |
 | **M2** | `[ ]` | — | — | — | — |
 | **M3** | `[ ]` | — | — | — | — |
 | **M4** | `[ ]` | — | — | — | — |
@@ -114,28 +116,29 @@ cargo check -p cdk --target wasm32-unknown-unknown
 **Goal:** Eliminate confirmed real production bugs, remove dead-in-production code and speculative abstractions, and introduce shared low-level primitives that Milestones 2–5 build upon.
 
 ### M1.1 — Confirm & Fix Real Product Bugs and Dependency/Test Hazards
-- [ ] **BUG-CAND-1 (`cdk-bark/src/recovery_driver.rs:122-282, 429, 718`):** Confirm and fix $O(N \cdot \text{DB})$ full-table SQL reload of all 6 Bark projection tables inside the per-entry replay loop of `reconcile_from`. Load snapshot/index once (or refresh only when mutated) and add a regression test counting replay-projection loads.
-- [ ] **BUG-CAND-2 (`cdk-federation/src/dkg_persistence.rs:33`):** Confirm whether `persist_dkg_sequence` hardcoding `FederationRestMessageKind::DkgCommitment` corrupts/collides sequence watermarks across DKG message kinds (`DkgReveal`, `DkgSecretShare`, `DkgTranscriptSignature`, `DkgActivation`). Fix to pass the actual `FederationRestMessageKind` and add a regression test.
-- [ ] **BUG-CAND-3 (`cdk-bark/src/node/incoming.rs:132-136`):** Confirm off-by-one locator allocation (`max_locator_index().unwrap_or(0).checked_add(1)` skipping index `0` vs `next_bark_locator_index` returning `0`). Replace with `next_bark_locator_index` and add a regression test.
-- [ ] **BUG-CAND-4 (`cdk-iroh/src/server.rs:183, 238, 688` & `client.rs:206`):** Confirm asymmetric RAII `active_connections` gauge increment (can leak count if `serve_connection` is cancelled/dropped before creating `ConnectionActivity`) and missing `timeouts` increment on `ShutdownTimeout`. Construct `ConnectionActivity` at accept time and record `ShutdownTimeout` metric.
-- [ ] **BUG-CAND-5 (`cdk-common/src/federation/canonical.rs:643`, `federation.rs:1501` & `cdk-sql-common/src/mint/federation/journal.rs`):** Audit unchecked `as u32` length-prefix casts and inconsistent `as i64` SQL casts; replace with checked conversions where silent truncation/wrapping is possible.
-- [ ] **Workspace dependency & test hygiene:**
-  - Remove unused `bdk_bitcoind_rpc = "0.22.0"` (compiling alongside `0.21.0` in `cdk-bitcoin-wallet`), `bdk_esplora`, and `bdk_electrum` from `crates/cdk-bdk/Cargo.toml` (keep `bdk_bitcoind_rpc = "0.21.0"` as dev-dep only if needed by regtest).
-  - Remove unused `dep:cdk-bdk` from `crates/cdk-federation/Cargo.toml` and `crates/cdk-frost-bip32/Cargo.toml` (import directly from `cdk-bitcoin-wallet`).
-  - Fix mis-gated `#[cfg(all(test, feature = "federation-bdk"))]` in `crates/cdk-federation/src/state.rs:1281` so the 7 core non-BDK unit tests run under plain `cargo test -p cdk-federation`.
-  - Delete accidental merge-duplicated `mod transport_tests` (8 verbatim duplicate tests) in `crates/cdk-bitcoin-wallet/src/chain/bitcoin_rpc.rs:1350-1562`.
-  - Remove `tmp.keep()` `/tmp` directory leaks in `crates/cdk-bdk/src/send/service.rs:1150` and `crates/cdk-bdk/src/recovery.rs:675`.
+- [x] **BUG-01 (`cdk-bark/src/recovery_driver.rs`):** Confirmed & fixed $O(N \cdot \text{DB})$ full-table SQL reload inside `reconcile_from` by loading `projection` once per reconcile pass.
+- [x] **Audit note (`cdk-federation/src/dkg_persistence.rs:33`):** Audited and confirmed **not a product bug** — `FederationRestSequenceTracker::window_mut` intentionally maps all 8 DKG kinds to the single `durable_dkg` window. Passing the actual `kind` is deferred to M3.1 cleanup.
+- [x] **Defensive fix (`cdk-bark/src/node/incoming.rs:132-136`):** Replaced manual `max_locator_index().unwrap_or(0).checked_add(1)` with `projection.next_locator_index()` for consistency with all other allocation sites.
+- [x] **BUG-02 (`cdk-iroh/src/server.rs`, `client.rs`):** Confirmed & fixed asymmetric RAII `active_connections` gauge increment + missing `timeouts` metric increment on `ShutdownTimeout`, with unit test.
+- [x] **Audit note (`canonical.rs:643`, `journal.rs`):** Audited length-prefix `as u32` casts (all inputs are bounded well below 4 GiB) and internal sequential `as i64` SQL indices; uniform `sql_i64` cleanup deferred to M2.3.
+- [x] **BUG-03 & workspace dependency/test hygiene:**
+  - Fixed `cdk-bitcoin-wallet` `--no-default-features` compilation (`chain/mod.rs:275`).
+  - Removed unused `bdk_bitcoind_rpc = "0.22.0"`, `bdk_esplora`, and `bdk_electrum` from `crates/cdk-bdk/Cargo.toml` (moved `bdk_bitcoind_rpc = "0.21.0"` to dev-deps for regtest).
+  - Removed unused `dep:cdk-bdk` from `crates/cdk-federation/Cargo.toml` and `crates/cdk-frost-bip32/Cargo.toml`.
+  - Fixed mis-gated `#[cfg(all(test, feature = "federation-bdk"))]` in `crates/cdk-federation/src/state.rs:1281` so all 8 core state tests run under default features.
+  - Deleted accidental duplicate tests in `crates/cdk-bitcoin-wallet/src/chain/bitcoin_rpc.rs:1350-1562` (-156 LOC).
+  - Fixed `tmp.keep()` `/tmp` directory leaks in `crates/cdk-bdk/src/send/service.rs:1150` and `crates/cdk-bdk/src/recovery.rs:675`.
 
 ### M1.2 — Consolidate Shared Low-Level Primitives, Macros & Caches
-- [ ] Parameterize `impl_fixed_bytes!` (`crates/cdk-common/src/federation/canonical.rs:653`) to support length `$len`, `const fn`, doc attributes, and optional non-zero validation; migrate `setup_hash_type!` (`setup/mod.rs:90`), `canonical_hash_id!` (`transaction_proposal.rs:70`), `bark_hash_type!` + `FederationBarkVtxoId` (`cdk-federation-bark/src/operation.rs:139-281`), and the 5 hand-rolled fixed-byte newtypes (`FederationRecoveryBarrierId`, `FederationFrostApplicationId`, `FederationSetupCorrelationNonce`, `FederationSetupSignature`, `FederationSetupInvitationCapability`).
-- [ ] Extract shared hex/byte/point serde helper modules (eliminating the 7 copy-pasted inline `mod` blocks across `frost_config.rs`, `cdk-federation-bark/src/{config,operation,secret,recovery}.rs`, and fixing `AGENTS.md` inline-`mod` violations).
-- [ ] Unify length-prefixed transcript hashing (`append_hash_bytes` / `append_bytes` / `domain_hash`) into explicit `u32`-prefixed and `u64`-prefixed helpers in `cdk-common::federation::canonical` (preserving exact wire hashes & golden vectors), and move `From<&FederatedKeyset> for KeySet`/`KeySetInfo` + `immutable_terms_match` into `cdk-common` (removing duplicates in `cdk/src/mint/keysets/mod.rs` and `cdk/src/wallet/federation/validation.rs`).
-- [ ] Introduce a small generic `BoundedFifoMap<K, V>` and migrate `FederationSignatureShareCache`, `FederationVerifiedOperationCache`, and `RetainedMeltChangeOutputs`; move `FederationSignatureShareCache` off the process-global raw-pointer `OnceLock` (`application.rs:84-149`) onto `Mint` / `FederationRuntimeConfig`.
+- [x] Made `impl_fixed_bytes!` `const fn`, added `impl_hex_display_serde!`, migrated `FederationRecoveryBarrierId`, `setup_hash_type!`, `canonical_hash_id!`, `FederationSetupSignature`, `FederationSetupCorrelationNonce`, `FederationFrostApplicationId`, and parameterized `bark_hash_type!` by `$len` to absorb hand-copied `FederationBarkVtxoId([u8; 36])`.
+- [x] Created `cdk-common::federation::hex_serde::{fixed_array,point_map,bytes,compact_bytes}` and `cdk-federation-bark::tx_serde::{single,vec}`, eliminating all 7 inline `mod` blocks across `frost_config.rs` and `cdk-federation-bark` (resolving `AGENTS.md` inline-`mod` violations).
+- [x] Unified `append_hash_bytes`, `append_hash_str`, and `append_hash_bytes_u64` across `cdk-common`, `cdk-federation-bark`, and `cdk-bark`; added `From<&FederatedKeyset> for KeySet`/`KeySetInfo` and `FederatedKeyset::immutable_terms_match` in `cdk-common` (removing duplicates in `cdk/src/mint` and `cdk/src/wallet`).
+- [x] Added generic `BoundedFifoMap<K, V>` in `cdk-common::federation`, migrated `FederationVerifiedOperationCache`, `FederationSignatureShareCache`, and `RetainedMeltChangeOutputs`, and moved `FederationSignatureShareCache` off the process-global raw-pointer `OnceLock` onto `FederationRuntimeConfig`.
 
 ### M1.3 — Delete Dead-in-Production Code & Speculative Abstractions
-- [ ] Delete the 4 dead 3-line re-export stub files in `crates/cdk-bdk/src/{chain,error,federation,wallet_engine}.rs` and move misplaced `pub mod wallet_engine;` in `cdk-bdk/src/lib.rs:127`.
-- [ ] Collapse speculative abstractions in `crates/cdk-bdk`: simplify single-variant `ReceiveIntent<S>` typestate (`receive/receive_intent/`), delete unused `ReplaceState<SendIntentState>` (`storage/mod.rs:237`), test-only `create_send_intent_if_absent` (`storage/send.rs:19`), and unused `SendBatch<Built>` / `compensation.rs` scaffolding; merge tiny 9–35 line files into clean modules.
-- [ ] Delete the 474-LOC dead-in-production legacy AlephBFT single-message pump (`crates/cdk-federation/src/aleph_bft_network.rs:409-499, 1160-1557`) and migrate the `cdk-axum/src/federation/tests/operations.rs` callers onto the real production batched pump.
+- [x] Deleted the 4 dead 3-line re-export stub files in `crates/cdk-bdk/src/{chain,error,federation,wallet_engine}.rs` (replaced with `pub use cdk_bitcoin_wallet::{chain, error, federation, wallet_engine};` in `cdk-bdk/src/lib.rs`).
+- [x] Collapsed single-variant `ReceiveIntent<S>` / `ReceiveIntentAny` typestate in `cdk-bdk` (deleted `receive/receive_intent/state.rs`), deleted unused `ReplaceState<SendIntentState>`, and inlined `SendBatch<Built>::compensate` (deleted `send/batch_transaction/compensation.rs`).
+- [x] Deleted the ~495-LOC dead-in-production legacy AlephBFT single-message pump (`crates/cdk-federation/src/aleph_bft_network.rs`) plus ~670 LOC of legacy-pump-only tests and dead mock helpers (`crates/cdk-axum/src/federation/tests/{operations,fixture_transport,mod}.rs`).
 
 > **Compaction Gate 1:** After Milestone 1 passes all checks and is committed, report achievements and ask the user to run `/compact`.
 

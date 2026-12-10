@@ -226,7 +226,7 @@ async fn config_derived_member_cache_fails_closed_and_clears_on_rotation() {
         .keysets
         .iter()
         .find(|keyset| keyset.active)
-        .map(super::super::validation::federated_keyset_to_keyset)
+        .map(KeySet::from)
         .expect("rotated active keyset");
     let mut connectors = BTreeMap::new();
     let mut raw_connectors = Vec::new();

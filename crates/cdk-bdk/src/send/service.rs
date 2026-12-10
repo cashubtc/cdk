@@ -1145,9 +1145,9 @@ mod tests {
         /// `broadcast_transaction_internal` fails quickly without touching
         /// the network; `rebroadcast_stuck_batches` swallows that failure
         /// and still returns `Ok(())`.
-        async fn build_test_instance() -> CdkBdk {
+        async fn build_test_instance() -> (CdkBdk, tempfile::TempDir) {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let path = tmp.keep();
+            let path = tmp.path().to_string_lossy().into_owned();
             let mnemonic = Mnemonic::from_str(
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             )
@@ -1169,11 +1169,11 @@ mod tests {
                 percent_fee_reserve: 0.02,
             };
 
-            CdkBdk::new(
+            let backend = CdkBdk::new(
                 mnemonic,
                 Network::Regtest,
                 chain_source,
-                path.to_string_lossy().into_owned(),
+                path,
                 fee_reserve,
                 Arc::new(kv),
                 None,
@@ -1184,7 +1184,8 @@ mod tests {
                 Some(5),
                 None,
             )
-            .expect("build CdkBdk test instance")
+            .expect("build CdkBdk test instance");
+            (backend, tmp)
         }
 
         /// Serialize a minimal valid transaction so `consensus::deserialize`
@@ -1205,7 +1206,7 @@ mod tests {
         /// No persisted batches → nothing to do; must return Ok.
         #[tokio::test]
         async fn rebroadcast_noop_when_storage_empty() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             tokio::time::timeout(Duration::from_secs(5), backend.rebroadcast_stuck_batches())
                 .await
                 .expect("rebroadcast timed out")
@@ -1218,7 +1219,7 @@ mod tests {
         /// record must remain in `Broadcast` state for the next retry.
         #[tokio::test]
         async fn rebroadcast_stuck_batch_survives_transport_failure() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             let batch_id = Uuid::new_v4();
             let intent_id = Uuid::new_v4();
 
@@ -1266,7 +1267,7 @@ mod tests {
         /// would trigger a deserialize warning if the filter were wrong.
         #[tokio::test]
         async fn rebroadcast_ignores_built_batch() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             let batch_id = Uuid::new_v4();
 
             let batch = SendBatchRecord {
@@ -1301,7 +1302,7 @@ mod tests {
         /// steady-state rebroadcast loop. The helper must ignore them.
         #[tokio::test]
         async fn rebroadcast_ignores_signed_batch() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             let batch_id = Uuid::new_v4();
 
             let batch = SendBatchRecord {
@@ -1341,7 +1342,7 @@ mod tests {
         /// still be processed; here we just verify no error is returned.
         #[tokio::test]
         async fn rebroadcast_skips_unparsable_txid() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             let batch_id = Uuid::new_v4();
 
             let batch = SendBatchRecord {

@@ -16,7 +16,7 @@ use cdk::federation::{
 };
 use cdk::mint::Mint;
 #[cfg(feature = "federation-bdk")]
-use cdk_bdk::{
+use cdk_bitcoin_wallet::{
     FederatedBdkLocalConfig, FederatedBdkWallet, FederatedWalletConfig, FederatedWalletScope,
 };
 use cdk_common::database::mint::{
@@ -840,7 +840,7 @@ pub fn initialize_accepted_federation_onchain_wallets(
             )?;
             if matches!(
                 wallet.observation_source().scope,
-                cdk_bdk::FederatedChainSourceScope::Shared
+                cdk_bitcoin_wallet::FederatedChainSourceScope::Shared
             ) {
                 tracing::warn!(
                     source = ?wallet.engine().chain_source_kind(),

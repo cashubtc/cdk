@@ -569,7 +569,7 @@ impl FederationWalletLivenessWorker {
             };
         let change_script = wallet
             .peek_federated_script(
-                cdk_bdk::FederatedWalletKeychain::Internal,
+                cdk_bitcoin_wallet::FederatedWalletKeychain::Internal,
                 change_derivation_index,
             )
             .await;
@@ -1062,7 +1062,7 @@ impl FederationWalletLivenessWorker {
 fn wallet_for_scope(
     state: &FederationNode,
     scope: FederationTransactionScope,
-) -> Option<&cdk_bdk::FederatedBdkWallet> {
+) -> Option<&cdk_bitcoin_wallet::FederatedBdkWallet> {
     state.federation.onchain_wallets().iter().find(|wallet| {
         let wallet_scope = wallet.scope();
         wallet_scope.root_key_epoch() == scope.root_key_epoch

@@ -166,8 +166,11 @@ impl FederationBarkEvidenceBinding {
         let canonical = canonical_json_bytes(self)?;
         let mut transcript =
             Vec::with_capacity(BARK_EVIDENCE_CERTIFICATE_ID_DOMAIN.len() + canonical.len() + 8);
-        append_bytes(&mut transcript, BARK_EVIDENCE_CERTIFICATE_ID_DOMAIN);
-        append_bytes(&mut transcript, &canonical);
+        cdk_common::federation::append_hash_bytes_u64(
+            &mut transcript,
+            BARK_EVIDENCE_CERTIFICATE_ID_DOMAIN,
+        );
+        cdk_common::federation::append_hash_bytes_u64(&mut transcript, &canonical);
         FederationBarkDigest::from_bytes(Sha256Hash::hash(&transcript).to_byte_array())
     }
 
@@ -426,13 +429,11 @@ fn attestation_transcript(
     let canonical = canonical_json_bytes(binding)?;
     let mut transcript =
         Vec::with_capacity(BARK_EVIDENCE_ATTESTATION_DOMAIN.len() + canonical.len() + 16);
-    append_bytes(&mut transcript, BARK_EVIDENCE_ATTESTATION_DOMAIN);
-    append_bytes(&mut transcript, &signer.get().to_be_bytes());
-    append_bytes(&mut transcript, &canonical);
+    cdk_common::federation::append_hash_bytes_u64(
+        &mut transcript,
+        BARK_EVIDENCE_ATTESTATION_DOMAIN,
+    );
+    cdk_common::federation::append_hash_bytes_u64(&mut transcript, &signer.get().to_be_bytes());
+    cdk_common::federation::append_hash_bytes_u64(&mut transcript, &canonical);
     Ok(transcript)
-}
-
-fn append_bytes(transcript: &mut Vec<u8>, value: &[u8]) {
-    transcript.extend_from_slice(&(value.len() as u64).to_be_bytes());
-    transcript.extend_from_slice(value);
 }

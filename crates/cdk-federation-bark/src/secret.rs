@@ -6,7 +6,7 @@ use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::Network;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use cdk_common::federation::{
@@ -75,7 +75,7 @@ pub struct FederationBarkReceiveSecretBinding {
     /// Member-independent mailbox scope.
     pub mailbox_scope: FederationBarkDigest,
     /// Exact notification-only mailbox identifier supplied to Ark.
-    #[serde(with = "hex_array_33")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     pub mailbox_id: [u8; 33],
     /// Pinned Ark server identity commitment.
     pub ark_server: FederationBarkDigest,
@@ -206,7 +206,7 @@ pub struct FederationBarkPrepareReceiveSecretRequest {
     /// Intended storing member, also bound by the outer signed REST envelope.
     pub recipient: MemberId,
     /// Plaintext preimage carried only over authenticated private transport.
-    #[serde(with = "hex_array_32")]
+    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
     preimage: [u8; 32],
 }
 
@@ -442,68 +442,16 @@ fn acknowledgement_transcript(
     record_hash: FederationBarkDigest,
 ) -> Vec<u8> {
     let mut transcript = Vec::new();
-    append_bytes(&mut transcript, RECEIVE_SECRET_ACK_DOMAIN);
-    append_bytes(&mut transcript, &federation_id.to_bytes());
-    append_bytes(&mut transcript, &member.get().to_be_bytes());
-    append_bytes(&mut transcript, &record_hash.to_bytes());
+    cdk_common::federation::append_hash_bytes(&mut transcript, RECEIVE_SECRET_ACK_DOMAIN);
+    cdk_common::federation::append_hash_bytes(&mut transcript, &federation_id.to_bytes());
+    cdk_common::federation::append_hash_bytes(&mut transcript, &member.get().to_be_bytes());
+    cdk_common::federation::append_hash_bytes(&mut transcript, &record_hash.to_bytes());
     transcript
-}
-
-mod hex_array_33 {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(bytes: &[u8; 33], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 33], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let bytes = cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)?;
-        bytes.try_into().map_err(|bytes: Vec<u8>| {
-            serde::de::Error::custom(format!(
-                "mailbox identifier must contain 33 bytes, found {}",
-                bytes.len()
-            ))
-        })
-    }
 }
 
 fn domain_hash(domain: &[u8], value: &[u8]) -> Result<FederationBarkDigest> {
     let mut transcript = Vec::new();
-    append_bytes(&mut transcript, domain);
-    append_bytes(&mut transcript, value);
+    cdk_common::federation::append_hash_bytes(&mut transcript, domain);
+    cdk_common::federation::append_hash_bytes(&mut transcript, value);
     FederationBarkDigest::from_bytes(Sha256Hash::hash(&transcript).to_byte_array())
-}
-
-fn append_bytes(transcript: &mut Vec<u8>, value: &[u8]) {
-    transcript.extend_from_slice(&(value.len() as u32).to_be_bytes());
-    transcript.extend_from_slice(value);
-}
-
-mod hex_array_32 {
-    use super::*;
-
-    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<[u8; 32], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let bytes = cdk_common::util::hex::decode(value).map_err(serde::de::Error::custom)?;
-        bytes.try_into().map_err(|bytes: Vec<u8>| {
-            serde::de::Error::custom(format!("expected 32 secret bytes, found {}", bytes.len()))
-        })
-    }
 }

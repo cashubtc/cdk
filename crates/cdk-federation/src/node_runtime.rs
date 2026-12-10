@@ -541,7 +541,7 @@ impl FederationNodeRuntime {
     }
 
     #[cfg(feature = "federation-bdk")]
-    pub fn onchain_wallets(&self) -> &[cdk_bdk::FederatedBdkWallet] {
+    pub fn onchain_wallets(&self) -> &[cdk_bitcoin_wallet::FederatedBdkWallet] {
         &self.components.wallet.onchain_wallets
     }
 

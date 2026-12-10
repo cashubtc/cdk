@@ -1349,157 +1349,17 @@ mod tests {
 
 #[cfg(test)]
 mod transport_tests {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::str::FromStr;
-    use std::thread;
-
-    use bdk_wallet::bitcoin::BlockHash;
-    use serde_json::{json, Value};
-
-    use super::*;
-
-    const TIP_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    const BIRTHDAY_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
-
-    fn chain_info(tip: u32) -> Value {
-        json!({
-            "chain": "regtest",
-            "blocks": tip,
-            "headers": tip,
-            "bestblockhash": TIP_HASH,
-            "difficulty": 1.0,
-            "mediantime": 0,
-            "verificationprogress": 1.0,
-            "initialblockdownload": false,
-            "chainwork": "00",
-            "size_on_disk": 0,
-            "pruned": false,
-            "warnings": ""
-        })
-    }
-
-    fn network_info() -> Value {
-        json!({ "version": 290000 })
-    }
-
-    fn spawn_rpc_server(results: Vec<Value>) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test RPC server");
-        let port = listener.local_addr().expect("test RPC address").port();
-
-        thread::spawn(move || {
-            for result in results {
-                let (mut stream, _) = listener.accept().expect("accept test RPC connection");
-                let mut reader = BufReader::new(&mut stream);
-                let mut content_length = None;
-                loop {
-                    let mut line = String::new();
-                    reader
-                        .read_line(&mut line)
-                        .expect("read test RPC request header");
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line
-                        .to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(str::trim)
-                    {
-                        content_length =
-                            Some(value.parse::<usize>().expect("valid content length"));
-                    }
-                }
-                let mut request_body = vec![0; content_length.expect("request content length")];
-                reader
-                    .read_exact(&mut request_body)
-                    .expect("read test RPC request body");
-                let request: Value =
-                    serde_json::from_slice(&request_body).expect("valid JSON-RPC request");
-                let id = request["id"].clone();
-                drop(reader);
-
-                let body = json!({
-                    "jsonrpc": "2.0",
-                    "result": result,
-                    "error": null,
-                    "id": id
-                })
-                .to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .expect("write test RPC response");
-                stream.flush().expect("flush test RPC response");
-            }
-        });
-
-        port
-    }
-
-    fn rpc_config(port: u16, wallet_rescan_from_height: Option<u32>) -> BitcoinRpcConfig {
-        BitcoinRpcConfig {
-            host: "127.0.0.1".to_string(),
-            port,
-            user: "user".to_string(),
-            password: "password".to_string(),
-            wallet_rescan_from_height,
-            request_timeout_secs: 15,
-        }
-    }
-
-    #[test]
-    fn fresh_wallet_defaults_to_current_tip() {
-        let port = spawn_rpc_server(vec![chain_info(100), network_info()]);
-
-        let checkpoint = initial_checkpoint(&rpc_config(port, None))
-            .expect("current tip should become the initial checkpoint");
-
-        assert_eq!(checkpoint.height, 100);
-        assert_eq!(
-            checkpoint.hash,
-            BlockHash::from_str(TIP_HASH).expect("valid tip hash")
-        );
-    }
-
-    #[test]
-    fn fresh_wallet_can_rescan_from_birthday_height() {
-        let port = spawn_rpc_server(vec![chain_info(100), network_info(), json!(BIRTHDAY_HASH)]);
-
-        let checkpoint = initial_checkpoint(&rpc_config(port, Some(42)))
-            .expect("birthday block should become the initial checkpoint");
-
-        assert_eq!(checkpoint.height, 42);
-        assert_eq!(
-            checkpoint.hash,
-            BlockHash::from_str(BIRTHDAY_HASH).expect("valid birthday hash")
-        );
-    }
-
-    #[test]
-    fn fresh_wallet_rejects_rescan_height_above_tip() {
-        let port = spawn_rpc_server(vec![chain_info(100), network_info()]);
-
-        let error = initial_checkpoint(&rpc_config(port, Some(101)))
-            .expect_err("future birthday height should fail");
-
-        assert!(matches!(
-            error,
-            Error::WalletRescanHeightTooHigh {
-                requested: 101,
-                tip: 100
-            }
-        ));
-    }
-
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::thread;
 
     use bdk_wallet::bitcoin::bip32::{Xpriv, Xpub};
     use bdk_wallet::bitcoin::secp256k1::Secp256k1;
     use bdk_wallet::bitcoin::{absolute, transaction, Network};
+
+    use super::*;
 
     fn start_mock_rpc(
         response: &'static str,
@@ -1543,22 +1403,6 @@ mod transport_tests {
             input: Vec::new(),
             output: Vec::new(),
         }
-    }
-
-    #[test]
-    fn classify_bitcoin_rpc_broadcast_errors() {
-        assert_eq!(
-            classify_bitcoin_rpc_broadcast_message("RPC error: missing inputs"),
-            BroadcastErrorKind::Rejected
-        );
-        assert_eq!(
-            classify_bitcoin_rpc_broadcast_message("connection refused"),
-            BroadcastErrorKind::Transient
-        );
-        assert_eq!(
-            classify_bitcoin_rpc_broadcast_message("some new backend error"),
-            BroadcastErrorKind::Unknown
-        );
     }
 
     #[tokio::test]

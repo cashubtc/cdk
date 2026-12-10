@@ -502,6 +502,17 @@ impl FederatedKeyset {
         Id::v3_from_data(&keys, unit, input_fee_ppk, final_expiry)
     }
 
+    /// Return whether immutable keyset terms (all fields except `active`) match `other`.
+    #[must_use]
+    pub fn immutable_terms_match(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.unit == other.unit
+            && self.input_fee_ppk == other.input_fee_ppk
+            && self.final_expiry == other.final_expiry
+            && self.aggregate_keys == other.aggregate_keys
+            && self.public_shares == other.public_shares
+    }
+
     /// Convert aggregate BLS public keys into a standard Cashu `Keys` map.
     #[must_use]
     pub fn aggregate_keys_as_cashu_keys(
@@ -514,7 +525,34 @@ impl FederatedKeyset {
                 .collect(),
         )
     }
+}
 
+impl From<&FederatedKeyset> for crate::nuts::KeySet {
+    fn from(keyset: &FederatedKeyset) -> Self {
+        Self {
+            id: keyset.id,
+            unit: keyset.unit.clone(),
+            active: Some(keyset.active),
+            keys: keyset.keys(),
+            input_fee_ppk: keyset.input_fee_ppk,
+            final_expiry: keyset.final_expiry,
+        }
+    }
+}
+
+impl From<&FederatedKeyset> for crate::nuts::KeySetInfo {
+    fn from(keyset: &FederatedKeyset) -> Self {
+        Self {
+            id: keyset.id,
+            unit: keyset.unit.clone(),
+            active: keyset.active,
+            input_fee_ppk: keyset.input_fee_ppk,
+            final_expiry: keyset.final_expiry,
+        }
+    }
+}
+
+impl FederatedKeyset {
     /// Return aggregate public keys as a standard Cashu `Keys` map.
     #[must_use]
     pub fn keys(&self) -> Keys {

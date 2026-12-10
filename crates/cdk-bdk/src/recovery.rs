@@ -667,12 +667,9 @@ mod tests {
     /// loop is never started, so the unreachable URL is harmless; the
     /// BDK wallet is empty, which means `txid_has_required_confirmations`
     /// always returns `false` for any txid we ask about.
-    async fn build_test_instance() -> CdkBdk {
+    async fn build_test_instance() -> (CdkBdk, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        // Leak the tempdir so it outlives the test — CdkBdk opens a
-        // sqlite file under it and we don't want the path disappearing
-        // while recovery is running.
-        let path = tmp.keep();
+        let path = tmp.path().to_string_lossy().into_owned();
         let mnemonic = Mnemonic::from_str(
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         )
@@ -694,11 +691,11 @@ mod tests {
             percent_fee_reserve: 0.02,
         };
 
-        CdkBdk::new(
+        let backend = CdkBdk::new(
             mnemonic,
             Network::Regtest,
             chain_source,
-            path.to_string_lossy().into_owned(),
+            path,
             fee_reserve,
             Arc::new(kv),
             None,
@@ -709,7 +706,8 @@ mod tests {
             Some(5),
             None,
         )
-        .expect("build CdkBdk test instance")
+        .expect("build CdkBdk test instance");
+        (backend, tmp)
     }
 
     fn awaiting_intent(intent_id: Uuid, batch_id: Uuid, quote_id: &str) -> SendIntentRecord {
@@ -831,7 +829,7 @@ mod tests {
     /// will finalize it later if the tx confirms.
     #[tokio::test]
     async fn test_recover_send_saga_missing_batch_leaves_intent_awaiting() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let intent_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
 
@@ -861,7 +859,7 @@ mod tests {
     /// and leave the intent in place.
     #[tokio::test]
     async fn test_recover_send_saga_batch_not_listing_intent_leaves_intent_awaiting() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let intent_id = Uuid::new_v4();
         let other_intent_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
@@ -909,7 +907,7 @@ mod tests {
     /// alone (same terminal state) regardless of confirmation status.
     #[tokio::test]
     async fn test_recover_send_saga_valid_batch_listing_intent_is_untouched() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let intent_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
 
@@ -952,7 +950,7 @@ mod tests {
     /// must not revert them into a fresh batch or fail/unlock them.
     #[tokio::test]
     async fn test_recover_send_saga_signed_batch_repairs_pending_member() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let intent_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
         let tx_bytes = wallet_relevant_send_tx_bytes(&backend).await;
@@ -1019,7 +1017,7 @@ mod tests {
     /// catches up.
     #[tokio::test]
     async fn test_recover_send_saga_broadcast_batch_applies_tx_to_wallet_graph() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let batch_id = Uuid::new_v4();
         let intent_id = Uuid::new_v4();
         let tx_bytes = wallet_relevant_send_tx_bytes(&backend).await;
@@ -1068,7 +1066,7 @@ mod tests {
     /// from the persisted transaction bytes, not the batch record's txid field.
     #[tokio::test]
     async fn test_recover_send_saga_batched_repair_uses_computed_txid() {
-        let backend = build_test_instance().await;
+        let (backend, _tmp) = build_test_instance().await;
         let intent_id = Uuid::new_v4();
         let batch_id = Uuid::new_v4();
         let tx_bytes = wallet_relevant_send_tx_bytes(&backend).await;

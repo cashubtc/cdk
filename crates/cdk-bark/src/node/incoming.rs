@@ -130,10 +130,7 @@ fn receive_claim_proposal(
         .take(usize::from(application.threshold))
         .collect::<Vec<_>>();
     let projection_next_index = projection
-        .max_locator_index()
-        .unwrap_or(0)
-        .checked_add(1)
-        .filter(|index| *index <= FEDERATION_MAX_DERIVATION_INDEX)
+        .next_locator_index()
         .ok_or(cdk::Error::Internal)?;
     let next_index = runtime
         .reserve_next_receive_locator_index(projection_next_index)

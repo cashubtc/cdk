@@ -5,21 +5,19 @@ use cdk_common::payment::{Event, PaymentIdentifier, WaitPaymentResponse};
 use cdk_common::{Amount, CurrencyUnit, QuoteId};
 
 use crate::error::Error;
-use crate::receive::receive_intent::{
-    self, state as receive_state, ReceiveIntent, ReceiveIntentAny,
-};
+use crate::receive::receive_intent::{self, ReceiveIntent};
 use crate::CdkBdk;
 
 impl CdkBdk {
     pub(crate) async fn finalize_receive_intent_and_emit(
         &self,
-        intent: ReceiveIntent<receive_state::Detected>,
+        intent: ReceiveIntent,
     ) -> Result<(), Error> {
         let intent_id = intent.intent_id;
-        let payment_amount = Amount::new(intent.state.amount_sat, CurrencyUnit::Sat);
-        let quote_id = QuoteId::from_str(&intent.state.quote_id)
+        let payment_amount = Amount::new(intent.amount_sat, CurrencyUnit::Sat);
+        let quote_id = QuoteId::from_str(&intent.quote_id)
             .map_err(|_| Error::Wallet("Invalid QuoteId".to_string()))?;
-        let outpoint = intent.state.outpoint.clone();
+        let outpoint = intent.outpoint.clone();
 
         intent.finalize(&self.storage).await.map_err(|e| {
             tracing::error!("Failed to finalize receive intent {}: {}", intent_id, e);
@@ -46,13 +44,13 @@ impl CdkBdk {
     pub(crate) async fn confirmed_receive_intents_from_record(
         &self,
         persisted_intents: &[receive_intent::record::ReceiveIntentRecord],
-    ) -> Vec<ReceiveIntent<receive_state::Detected>> {
+    ) -> Vec<ReceiveIntent> {
         let mut confirmed = Vec::new();
         for persisted in persisted_intents {
-            let ReceiveIntentAny::Detected(intent) = receive_intent::from_record(persisted);
+            let intent = ReceiveIntent::from_record(persisted);
             if self
                 .txid_has_required_confirmations(
-                    &intent.state.txid,
+                    &intent.txid,
                     "receive_intent",
                     &intent.intent_id.to_string(),
                 )
@@ -122,9 +120,9 @@ impl CdkBdk {
             {
                 Ok(Some(intent)) => {
                     tracing::debug!(
-                        address = %intent.state.address,
-                        txid = %intent.state.txid,
-                        amount_sat = intent.state.amount_sat,
+                        address = %intent.address,
+                        txid = %intent.txid,
+                        amount_sat = intent.amount_sat,
                         "Created receive intent {} for outpoint {} during wallet scan",
                         intent.intent_id,
                         outpoint
@@ -146,7 +144,7 @@ impl CdkBdk {
 
     pub(crate) async fn finalize_receive_intents(
         &self,
-        intents: Vec<ReceiveIntent<receive_state::Detected>>,
+        intents: Vec<ReceiveIntent>,
     ) -> Result<(), Error> {
         for intent in intents {
             self.finalize_receive_intent_and_emit(intent).await?;

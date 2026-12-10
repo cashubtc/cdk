@@ -24,7 +24,7 @@ impl Mint {
                 .find(|keyset| &keyset.id == keyset_id)
                 .ok_or(Error::UnknownKeySet)
                 .map(|keyset| KeysResponse {
-                    keysets: vec![federated_keyset_to_keyset(keyset)],
+                    keysets: vec![KeySet::from(keyset)],
                 })
         }) {
             return response;
@@ -49,7 +49,7 @@ impl Mint {
             keysets: keysets
                 .iter()
                 .filter(|keyset| keyset.active && keyset.unit != CurrencyUnit::Auth)
-                .map(federated_keyset_to_keyset)
+                .map(KeySet::from)
                 .collect(),
         }) {
             return response;
@@ -74,7 +74,7 @@ impl Mint {
             keysets: keysets
                 .iter()
                 .filter(|keyset| keyset.unit != CurrencyUnit::Auth)
-                .map(federated_keyset_to_keyset_info)
+                .map(KeySetInfo::from)
                 .collect(),
         }) {
             return response;
@@ -105,7 +105,7 @@ impl Mint {
             keysets
                 .iter()
                 .find(|keyset| &keyset.id == id)
-                .map(federated_keyset_to_keyset)
+                .map(KeySet::from)
         }) {
             return keyset;
         }
@@ -168,29 +168,6 @@ impl Mint {
         self.keysets.store(new_keyset.keysets.into());
 
         Ok(result.into())
-    }
-}
-
-#[cfg(feature = "federation")]
-fn federated_keyset_to_keyset(keyset: &FederatedKeyset) -> KeySet {
-    KeySet {
-        id: keyset.id,
-        unit: keyset.unit.clone(),
-        active: Some(keyset.active),
-        keys: keyset.keys(),
-        input_fee_ppk: keyset.input_fee_ppk,
-        final_expiry: keyset.final_expiry,
-    }
-}
-
-#[cfg(feature = "federation")]
-fn federated_keyset_to_keyset_info(keyset: &FederatedKeyset) -> KeySetInfo {
-    KeySetInfo {
-        id: keyset.id,
-        unit: keyset.unit.clone(),
-        active: keyset.active,
-        input_fee_ppk: keyset.input_fee_ppk,
-        final_expiry: keyset.final_expiry,
     }
 }
 

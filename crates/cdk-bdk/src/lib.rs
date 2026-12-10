@@ -56,9 +56,7 @@ pub use crate::types::{
 };
 pub use crate::wallet_engine::{BdkWalletEngine, DescriptorConfig};
 
-pub mod chain;
-pub mod error;
-pub mod federation;
+pub use cdk_bitcoin_wallet::{chain, error, federation, wallet_engine};
 pub(crate) mod fee;
 pub mod receive;
 pub(crate) mod recovery;
@@ -124,7 +122,6 @@ pub fn validate_existing_wallet(
         None => Err(Error::ExistingWalletNotInitialized { path: wallet_path }),
     }
 }
-pub mod wallet_engine;
 
 pub(crate) struct BackgroundTasks {
     pub(crate) cancel: CancellationToken,

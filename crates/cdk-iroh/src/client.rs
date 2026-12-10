@@ -204,6 +204,10 @@ impl IrohClient {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(_))) | Ok(Err(_)) => return Err(Error::Http),
             Err(_) => {
+                self.node
+                    .metrics_inner()
+                    .timeouts
+                    .fetch_add(1, Ordering::Relaxed);
                 driver.abort();
                 let _ = driver.await;
                 return Err(Error::ShutdownTimeout);

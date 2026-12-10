@@ -1,7 +1,6 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 
 #[cfg(feature = "federation-bark")]
 use cdk_common::bitcoin::hashes::{sha256, Hash};
@@ -65,88 +64,8 @@ use crate::mint::swap::{plan_swap, SwapPlan};
 use crate::mint::verification::{self, Verification};
 use crate::mint::{Mint, MintInput};
 use crate::types::PaymentProcessorKey;
-const FEDERATION_SIGNATURE_SHARE_CACHE_CAPACITY: usize = 4096;
-
 type BatchApplyOutcome = (FederationOperationId, bool, FederationApplicationState);
 type BatchApplyFuture<'a> = BoxFuture<'a, Result<Vec<BatchApplyOutcome>, Error>>;
-
-struct CachedSignatureShares {
-    db: Weak<dyn database::MintDatabase<database::Error> + Send + Sync>,
-    shares: Vec<FederationSignatureShareRecord>,
-}
-
-#[derive(Default)]
-struct FederationSignatureShareCache {
-    entries: HashMap<(usize, FederationOperationId), CachedSignatureShares>,
-    order: VecDeque<(usize, FederationOperationId)>,
-}
-
-fn federation_signature_share_cache() -> &'static Mutex<FederationSignatureShareCache> {
-    static CACHE: OnceLock<Mutex<FederationSignatureShareCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(FederationSignatureShareCache::default()))
-}
-
-fn db_signature_share_cache_key(
-    db: &database::DynMintDatabase,
-    operation_id: FederationOperationId,
-) -> (usize, FederationOperationId) {
-    (Arc::as_ptr(db) as *const () as usize, operation_id)
-}
-
-fn cache_committed_signature_shares(
-    db: &database::DynMintDatabase,
-    operation_id: FederationOperationId,
-    shares: Vec<FederationSignatureShareRecord>,
-) {
-    if shares.is_empty() {
-        return;
-    }
-    let key = db_signature_share_cache_key(db, operation_id);
-    let mut cache = match federation_signature_share_cache().lock() {
-        Ok(cache) => cache,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let cached = CachedSignatureShares {
-        db: Arc::downgrade(db),
-        shares,
-    };
-    if let Entry::Occupied(mut entry) = cache.entries.entry(key) {
-        entry.insert(cached);
-        return;
-    }
-    while cache.entries.len() >= FEDERATION_SIGNATURE_SHARE_CACHE_CAPACITY {
-        match cache.order.pop_front() {
-            Some(evicted) => {
-                cache.entries.remove(&evicted);
-            }
-            None => break,
-        }
-    }
-    cache.entries.insert(key, cached);
-    cache.order.push_back(key);
-}
-
-fn cached_committed_signature_shares(
-    db: &database::DynMintDatabase,
-    operation_id: FederationOperationId,
-) -> Option<Vec<FederationSignatureShareRecord>> {
-    let key = db_signature_share_cache_key(db, operation_id);
-    let mut cache = match federation_signature_share_cache().lock() {
-        Ok(cache) => cache,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let matches = cache
-        .entries
-        .get(&key)
-        .and_then(|entry| entry.db.upgrade().map(|live| Arc::ptr_eq(&live, db)))
-        .unwrap_or(false);
-    if matches {
-        cache.entries.get(&key).map(|entry| entry.shares.clone())
-    } else {
-        cache.entries.remove(&key);
-        None
-    }
-}
 
 fn match_signature_shares_for_outputs(
     operation_id: FederationOperationId,
@@ -1442,6 +1361,16 @@ impl Mint {
         }))
     }
 
+    fn cache_committed_signature_shares(
+        &self,
+        operation_id: FederationOperationId,
+        shares: Vec<FederationSignatureShareRecord>,
+    ) {
+        if let Some(config) = self.federation_config() {
+            config.cache_signature_shares(operation_id, shares);
+        }
+    }
+
     async fn persisted_signature_shares_for_outputs(
         &self,
         operation_id: FederationOperationId,
@@ -1452,7 +1381,10 @@ impl Mint {
             .await?
             .ok_or(Error::Internal)?;
         let member_id = config.member_id();
-        if let Some(cached) = cached_committed_signature_shares(&self.localstore, operation_id) {
+        if let Some(cached) = self
+            .federation_config()
+            .and_then(|base| base.cached_signature_shares(operation_id))
+        {
             if let Ok(signatures) =
                 match_signature_shares_for_outputs(operation_id, member_id, outputs, cached)
             {
@@ -2176,11 +2108,7 @@ impl Mint {
                                     notification.publish(self);
                                 }
                                 for (operation_id, shares) in tx_shares {
-                                    cache_committed_signature_shares(
-                                        &self.localstore,
-                                        operation_id,
-                                        shares,
-                                    );
+                                    self.cache_committed_signature_shares(operation_id, shares);
                                 }
                             } else if !tx_results.is_empty() {
                                 if let Err(frontier_err) =
@@ -2194,11 +2122,7 @@ impl Mint {
                                     notification.publish(self);
                                 }
                                 for (operation_id, shares) in tx_shares {
-                                    cache_committed_signature_shares(
-                                        &self.localstore,
-                                        operation_id,
-                                        shares,
-                                    );
+                                    self.cache_committed_signature_shares(operation_id, shares);
                                 }
                             } else {
                                 tx.rollback().await?;
@@ -2218,7 +2142,7 @@ impl Mint {
                         notification.publish(self);
                     }
                     for (operation_id, shares) in tx_shares {
-                        cache_committed_signature_shares(&self.localstore, operation_id, shares);
+                        self.cache_committed_signature_shares(operation_id, shares);
                     }
                     results.extend(tx_results);
                 } else {
@@ -3862,12 +3786,7 @@ impl Mint {
             .ok_or(FederationError::UnknownFederatedKeyset {
                 keyset_id: operation.keyset.id,
             })?;
-        if existing.unit != operation.keyset.unit
-            || existing.input_fee_ppk != operation.keyset.input_fee_ppk
-            || existing.final_expiry != operation.keyset.final_expiry
-            || existing.aggregate_keys != operation.keyset.aggregate_keys
-            || existing.public_shares != operation.keyset.public_shares
-        {
+        if !existing.immutable_terms_match(&operation.keyset) {
             return Err(FederationError::OperationStateInvalid {
                 reason: "keyset rotation payload does not match provisioned federation keyset",
             }
@@ -4279,7 +4198,7 @@ impl Mint {
         let (issued_notifications, signature_share_records) =
             finish_federation_apply_transaction(tx, entry, outcome).await?;
 
-        cache_committed_signature_shares(&self.localstore, operation_id, signature_share_records);
+        self.cache_committed_signature_shares(operation_id, signature_share_records);
         for (quote, amount_issued) in issued_notifications {
             self.pubsub_manager.mint_quote_issue(&quote, amount_issued);
         }
@@ -4464,7 +4383,7 @@ impl Mint {
         let (notify_spent, signature_share_records) =
             finish_federation_apply_transaction(tx, entry, outcome).await?;
 
-        cache_committed_signature_shares(&self.localstore, operation_id, signature_share_records);
+        self.cache_committed_signature_shares(operation_id, signature_share_records);
         if notify_spent {
             for y in input_ys {
                 self.pubsub_manager.proof_state((y, State::Spent));
@@ -4985,11 +4904,7 @@ impl Mint {
                 .await?;
         }
         if !execution.signature_share_records.is_empty() {
-            cache_committed_signature_shares(
-                &self.localstore,
-                operation_id,
-                execution.signature_share_records,
-            );
+            self.cache_committed_signature_shares(operation_id, execution.signature_share_records);
         }
         execution.notifications.publish(&self.pubsub_manager);
 

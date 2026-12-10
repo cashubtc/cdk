@@ -18,6 +18,7 @@ mod store;
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub mod test_support;
+mod tx_serde;
 pub mod validation;
 
 pub use self::certificate::{

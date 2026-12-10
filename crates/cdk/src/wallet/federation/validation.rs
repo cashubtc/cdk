@@ -1,8 +1,6 @@
-use cdk_common::federation::{
-    FederatedKeyset, FederationConfig, FederationConfigDigest, FederationError, MemberId,
-};
+use cdk_common::federation::{FederationConfig, FederationConfigDigest, FederationError, MemberId};
 
-use crate::nuts::{KeySet, KeySetInfo, MintInfo};
+use crate::nuts::{KeySet, MintInfo};
 use crate::Error;
 
 /// Validate one member's federation metadata with a precomputed config digest.
@@ -21,27 +19,6 @@ pub(super) fn validate_member_mint_info_with_config_digest(
         federation_info,
         config_digest,
     )?)
-}
-
-pub(super) fn federated_keyset_to_keyset(keyset: &FederatedKeyset) -> KeySet {
-    KeySet {
-        id: keyset.id,
-        unit: keyset.unit.clone(),
-        active: Some(keyset.active),
-        keys: keyset.keys(),
-        input_fee_ppk: keyset.input_fee_ppk,
-        final_expiry: keyset.final_expiry,
-    }
-}
-
-pub(super) fn federated_keyset_to_keyset_info(keyset: &FederatedKeyset) -> KeySetInfo {
-    KeySetInfo {
-        id: keyset.id,
-        unit: keyset.unit.clone(),
-        active: keyset.active,
-        input_fee_ppk: keyset.input_fee_ppk,
-        final_expiry: keyset.final_expiry,
-    }
 }
 
 pub(super) fn validate_member_active_keysets(
@@ -92,7 +69,7 @@ pub(super) fn validate_member_advertised_keyset(
         .ok_or(FederationError::UnknownFederatedKeyset {
             keyset_id: advertised.id,
         })?;
-    let expected_keyset = federated_keyset_to_keyset(expected);
+    let expected_keyset = KeySet::from(expected);
 
     if advertised.id != expected_keyset.id
         || advertised.unit != expected_keyset.unit

@@ -9,30 +9,24 @@ use std::time::Duration;
 use aleph_bft::Recipient;
 use cdk::federation::{
     FederationAlephBftError, FederationAlephBftNetworkMessageBatchRequest,
-    FederationAlephBftNetworkMessageRequest, FederationOperationId, MemberConfigPublic, MemberId,
+    FederationAlephBftNetworkMessageRequest, FederationOperationId, MemberConfigPublic,
     FEDERATION_MAX_ALEPH_BFT_NETWORK_BATCH_BYTES, FEDERATION_MAX_ALEPH_BFT_NETWORK_BATCH_MESSAGES,
     FEDERATION_MAX_ALEPH_BFT_UNIT_PAYLOAD_BYTES,
 };
 use cdk_http_client::{HttpError, Transport};
-#[cfg(any(test, feature = "test-utils"))]
-use futures::future::join_all;
-#[cfg(any(test, feature = "test-utils"))]
-use futures::stream::{FuturesUnordered, StreamExt};
 use parity_scale_codec::{Decode, Encode};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 
 use super::aleph_bft_runtime::{
     CdkAlephBftActivityHint, CdkAlephBftInboundEnvelope, CdkAlephBftKeychain,
-    CdkAlephBftNetworkData, CdkAlephBftNetworkHandle, CdkAlephBftOutboundMessage,
+    CdkAlephBftNetworkData, CdkAlephBftNetworkHandle,
 };
 use super::peer_client::FederationRestPeerClient;
 
 pub const CDK_ALEPH_BFT_NETWORK_RETRY_QUEUE_LIMIT: usize = 4096;
 const CDK_ALEPH_BFT_PEER_OUTBOUND_QUEUE_LIMIT: usize = 1024;
 const CDK_ALEPH_BFT_SEEN_CONSENSUS_ACTIVITY_LIMIT: usize = 16_384;
-#[cfg(any(test, feature = "test-utils"))]
-const CDK_ALEPH_BFT_NETWORK_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(25);
 const CDK_ALEPH_BFT_NETWORK_RETRY_ATTEMPT_BUDGET: Duration = Duration::from_secs(1);
 const CDK_ALEPH_BFT_PEER_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const CDK_ALEPH_BFT_PEER_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
@@ -403,98 +397,6 @@ impl CdkAlephBftNetworkPumpConfig {
         }
 
         Ok(())
-    }
-}
-
-/// Summary of bounded AlephBFT network-pump work completed during one tick.
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CdkAlephBftNetworkPumpTickOutcome {
-    /// Number of outbound AlephBFT messages drained from the channel bridge.
-    pub messages_drained: usize,
-    /// Total encoded AlephBFT message bytes submitted to private REST.
-    pub encoded_bytes: usize,
-    /// Number of previously failed network messages retried in this tick.
-    pub retry_messages_drained: usize,
-    /// Remote members that accepted at least one message in this tick.
-    pub remote_accepted_members: Vec<MemberId>,
-    /// Remote members that failed at least one message delivery in this tick.
-    pub remote_failed_members: Vec<MemberId>,
-    /// Remote members whose failed delivery was retained for a later retry.
-    pub remote_requeued_members: Vec<MemberId>,
-    /// Remote members skipped by the bounded per-message delivery limit.
-    pub remote_skipped_members: Vec<MemberId>,
-    /// Retry messages waiting after this tick completes.
-    pub retry_queue_len: usize,
-    /// Oldest retry deliveries evicted by the bounded runtime queue.
-    pub retry_deliveries_dropped: usize,
-    /// True when the outbound channel was empty during this tick.
-    pub reached_idle: bool,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CdkAlephBftNetworkRetryDelivery {
-    request: FederationAlephBftNetworkMessageRequest,
-    peers: Vec<MemberConfigPublic>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct CdkAlephBftNetworkRetryPushOutcome {
-    member_ids: Vec<MemberId>,
-    dropped_deliveries: usize,
-}
-
-/// In-memory retry queue for failed private REST AlephBFT network deliveries.
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CdkAlephBftNetworkRetryQueue {
-    pending: VecDeque<CdkAlephBftNetworkRetryDelivery>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CdkAlephBftNetworkRetryQueue {
-    /// Number of failed network messages waiting for retry.
-    pub fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// True when no failed network messages are waiting for retry.
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    fn push_failed(
-        &mut self,
-        request: FederationAlephBftNetworkMessageRequest,
-        peers: Vec<MemberConfigPublic>,
-    ) -> CdkAlephBftNetworkRetryPushOutcome {
-        let member_ids = peers.iter().map(|peer| peer.member_id).collect::<Vec<_>>();
-        let mut outcome = CdkAlephBftNetworkRetryPushOutcome {
-            member_ids,
-            ..CdkAlephBftNetworkRetryPushOutcome::default()
-        };
-        if peers.is_empty() {
-            return outcome;
-        }
-
-        while self.pending.len() >= CDK_ALEPH_BFT_NETWORK_RETRY_QUEUE_LIMIT {
-            let Some(dropped) = self.pending.pop_front() else {
-                break;
-            };
-            outcome.dropped_deliveries = outcome.dropped_deliveries.saturating_add(1);
-            tracing::warn!(
-                dropped_members = dropped.peers.len(),
-                retry_queue_limit = CDK_ALEPH_BFT_NETWORK_RETRY_QUEUE_LIMIT,
-                "AlephBFT network retry queue dropped oldest failed delivery"
-            );
-        }
-
-        let delivery = CdkAlephBftNetworkRetryDelivery { request, peers };
-        self.pending.push_back(delivery);
-
-        outcome
     }
 }
 
@@ -1157,253 +1059,6 @@ fn record_delivered_batch_latency(batch: &[Arc<QueuedPeerAlephBftMessage>]) {
     }
 }
 
-/// Drain outbound AlephBFT network messages and deliver them over signed private REST.
-///
-/// This one-shot pump is intentionally bounded and best-effort. A failed peer
-/// delivery is recorded for operator visibility but does not make the whole tick
-/// fail. Local recipients are fed back through the in-memory AlephBFT network
-/// bridge and are never sent through private REST. Live sessions use
-/// [`run_cdk_aleph_bft_network_pump_tick_with_retry_queue`] to retain failed
-/// deliveries for later ticks.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn run_cdk_aleph_bft_network_pump_tick<T, D>(
-    handle: &mut CdkAlephBftNetworkHandle<D>,
-    keychain: &CdkAlephBftKeychain,
-    client: &FederationRestPeerClient<T>,
-    config: CdkAlephBftNetworkPumpConfig,
-) -> Result<CdkAlephBftNetworkPumpTickOutcome, cdk::Error>
-where
-    T: Transport,
-    D: Clone + Encode + Send + 'static,
-{
-    config.validate()?;
-
-    let mut outcome = CdkAlephBftNetworkPumpTickOutcome::default();
-    let mut deliveries = Vec::with_capacity(config.max_messages_per_tick);
-    for _ in 0..config.max_messages_per_tick {
-        let Some(outbound) = handle.try_next_outgoing() else {
-            outcome.reached_idle = true;
-            break;
-        };
-        outcome.messages_drained = outcome.messages_drained.saturating_add(1);
-        let delivery = cdk_aleph_bft_network_delivery(keychain, config, outbound)?;
-        queue_local_aleph_bft_network_delivery(handle, delivery.local_message).await?;
-        deliveries.push(delivery.retry_delivery);
-    }
-    let delivery_outcomes = join_all(deliveries.iter().map(|delivery| {
-        deliver_cdk_aleph_bft_network_request(
-            client,
-            config,
-            &delivery.request,
-            &delivery.peers,
-            delivery.peers.len(),
-            None,
-        )
-    }))
-    .await;
-    for message_outcome in delivery_outcomes {
-        let mut message_outcome = message_outcome?;
-        outcome.encoded_bytes = outcome
-            .encoded_bytes
-            .saturating_add(message_outcome.encoded_bytes);
-        outcome
-            .remote_accepted_members
-            .append(&mut message_outcome.remote_accepted_members);
-        outcome
-            .remote_failed_members
-            .append(&mut message_outcome.remote_failed_members);
-        outcome
-            .remote_skipped_members
-            .append(&mut message_outcome.remote_skipped_members);
-    }
-
-    Ok(outcome)
-}
-
-/// Drain failed AlephBFT deliveries and new outbound messages with retry retention.
-///
-/// Successful new outbound messages stay on the fast path. Failed deliveries
-/// remain only in the bounded queue for this live session.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn run_cdk_aleph_bft_network_pump_tick_with_retry_queue<T, D>(
-    handle: &mut CdkAlephBftNetworkHandle<D>,
-    keychain: &CdkAlephBftKeychain,
-    client: &FederationRestPeerClient<T>,
-    config: CdkAlephBftNetworkPumpConfig,
-    retry_queue: &mut CdkAlephBftNetworkRetryQueue,
-) -> Result<CdkAlephBftNetworkPumpTickOutcome, cdk::Error>
-where
-    T: Transport,
-    D: Clone + Encode + Send + 'static,
-{
-    run_cdk_aleph_bft_network_pump_tick_with_retry_queue_and_first_outbound(
-        handle,
-        keychain,
-        client,
-        config,
-        retry_queue,
-        None,
-    )
-    .await
-}
-
-/// Drain failed AlephBFT deliveries and new outbound messages, starting with a
-/// message that was already awaited by the live network task.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn run_cdk_aleph_bft_network_pump_tick_with_retry_queue_and_first_outbound<T, D>(
-    handle: &mut CdkAlephBftNetworkHandle<D>,
-    keychain: &CdkAlephBftKeychain,
-    client: &FederationRestPeerClient<T>,
-    config: CdkAlephBftNetworkPumpConfig,
-    retry_queue: &mut CdkAlephBftNetworkRetryQueue,
-    first_outbound: Option<CdkAlephBftOutboundMessage<D>>,
-) -> Result<CdkAlephBftNetworkPumpTickOutcome, cdk::Error>
-where
-    T: Transport,
-    D: Clone + Encode + Send + 'static,
-{
-    config.validate()?;
-
-    let mut outcome = CdkAlephBftNetworkPumpTickOutcome::default();
-    let mut first_outbound = first_outbound;
-    let mut deliveries = Vec::with_capacity(config.max_messages_per_tick);
-    for _ in 0..config.max_messages_per_tick {
-        let outbound = match first_outbound.take() {
-            Some(outbound) => Some(outbound),
-            None => handle.try_next_outgoing(),
-        };
-        let Some(outbound) = outbound else {
-            outcome.reached_idle = true;
-            break;
-        };
-        outcome.messages_drained = outcome.messages_drained.saturating_add(1);
-        let delivery = cdk_aleph_bft_network_delivery(keychain, config, outbound)?;
-        queue_local_aleph_bft_network_delivery(handle, delivery.local_message).await?;
-        deliveries.push(delivery.retry_delivery);
-    }
-    let delivery_outcomes = join_all(deliveries.iter().map(|delivery| {
-        deliver_cdk_aleph_bft_network_request(
-            client,
-            config,
-            &delivery.request,
-            &delivery.peers,
-            keychain.remote_delivery_threshold(delivery.peers.len()),
-            None,
-        )
-    }))
-    .await;
-    for message_outcome in delivery_outcomes {
-        let mut message_outcome = message_outcome?;
-        outcome.encoded_bytes = outcome
-            .encoded_bytes
-            .saturating_add(message_outcome.encoded_bytes);
-        outcome
-            .remote_accepted_members
-            .append(&mut message_outcome.remote_accepted_members);
-        outcome
-            .remote_failed_members
-            .append(&mut message_outcome.remote_failed_members);
-        outcome
-            .remote_skipped_members
-            .append(&mut message_outcome.remote_skipped_members);
-        let requeued =
-            retry_queue.push_failed(message_outcome.request, message_outcome.remote_failed_peers);
-        outcome.retry_deliveries_dropped = outcome
-            .retry_deliveries_dropped
-            .saturating_add(requeued.dropped_deliveries);
-        outcome.remote_requeued_members.extend(requeued.member_ids);
-    }
-
-    // An idle bridge can spend the remainder of this tick on retry traffic.
-    if outcome.messages_drained == 0 {
-        let retry_messages_to_drain = retry_queue.pending.len().min(config.max_messages_per_tick);
-        let mut retry_deliveries = Vec::with_capacity(retry_messages_to_drain);
-        for _ in 0..retry_messages_to_drain {
-            let Some(delivery) = retry_queue.pending.pop_front() else {
-                break;
-            };
-            outcome.retry_messages_drained = outcome.retry_messages_drained.saturating_add(1);
-            retry_deliveries.push(delivery);
-        }
-        let retry_outcomes = join_all(retry_deliveries.iter().map(|delivery| {
-            deliver_cdk_aleph_bft_network_request(
-                client,
-                config,
-                &delivery.request,
-                &delivery.peers,
-                delivery.peers.len(),
-                Some(CDK_ALEPH_BFT_NETWORK_RETRY_ATTEMPT_BUDGET),
-            )
-        }))
-        .await;
-        for (delivery, retry_outcome) in retry_deliveries.into_iter().zip(retry_outcomes) {
-            let mut retry_outcome = retry_outcome?;
-            outcome.encoded_bytes = outcome
-                .encoded_bytes
-                .saturating_add(retry_outcome.encoded_bytes);
-            outcome
-                .remote_accepted_members
-                .append(&mut retry_outcome.remote_accepted_members);
-            outcome
-                .remote_failed_members
-                .append(&mut retry_outcome.remote_failed_members);
-            outcome
-                .remote_skipped_members
-                .append(&mut retry_outcome.remote_skipped_members);
-            let requeued =
-                retry_queue.push_failed(delivery.request, retry_outcome.remote_failed_peers);
-            outcome.retry_deliveries_dropped = outcome
-                .retry_deliveries_dropped
-                .saturating_add(requeued.dropped_deliveries);
-            outcome.remote_requeued_members.extend(requeued.member_ids);
-        }
-    }
-    outcome.retry_queue_len = retry_queue.len();
-
-    Ok(outcome)
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CdkAlephBftNetworkMessageDeliveryOutcome {
-    request: FederationAlephBftNetworkMessageRequest,
-    encoded_bytes: usize,
-    remote_accepted_members: Vec<MemberId>,
-    remote_failed_members: Vec<MemberId>,
-    remote_failed_peers: Vec<MemberConfigPublic>,
-    remote_skipped_members: Vec<MemberId>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CdkAlephBftNetworkDelivery<D> {
-    retry_delivery: CdkAlephBftNetworkRetryDelivery,
-    local_message: Option<D>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-fn cdk_aleph_bft_network_delivery<D>(
-    keychain: &CdkAlephBftKeychain,
-    config: CdkAlephBftNetworkPumpConfig,
-    outbound: CdkAlephBftOutboundMessage<D>,
-) -> Result<CdkAlephBftNetworkDelivery<D>, cdk::Error>
-where
-    D: Clone + Encode,
-{
-    let encoded = outbound.data.encode();
-    let request = FederationAlephBftNetworkMessageRequest::new(config.session_id, encoded);
-    let peers = remote_members_for_recipient(keychain, &outbound.recipient)?;
-    let local_message = match recipient_includes_local(keychain, &outbound.recipient)? {
-        true => Some(outbound.data),
-        false => None,
-    };
-
-    Ok(CdkAlephBftNetworkDelivery {
-        retry_delivery: CdkAlephBftNetworkRetryDelivery { request, peers },
-        local_message,
-    })
-}
-
 async fn queue_local_aleph_bft_network_delivery<D>(
     handle: &CdkAlephBftNetworkHandle<D>,
     local_message: Option<D>,
@@ -1416,144 +1071,6 @@ async fn queue_local_aleph_bft_network_delivery<D>(
         .send_incoming(local_message)
         .await
         .map_err(|_| cdk::Error::Custom("AlephBFT local network receiver is closed".to_string()))
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-async fn deliver_cdk_aleph_bft_network_request<T>(
-    client: &FederationRestPeerClient<T>,
-    config: CdkAlephBftNetworkPumpConfig,
-    request: &FederationAlephBftNetworkMessageRequest,
-    peers: &[MemberConfigPublic],
-    minimum_remote_deliveries: usize,
-    attempt_budget: Option<Duration>,
-) -> Result<CdkAlephBftNetworkMessageDeliveryOutcome, cdk::Error>
-where
-    T: Transport,
-{
-    let encoded_bytes = request.ensure_admissible_size().map_err(cdk::Error::from)?;
-    let mut outcome = CdkAlephBftNetworkMessageDeliveryOutcome {
-        request: request.clone(),
-        encoded_bytes,
-        remote_accepted_members: Vec::new(),
-        remote_failed_members: Vec::new(),
-        remote_failed_peers: Vec::new(),
-        remote_skipped_members: Vec::new(),
-    };
-    let mut attempted_members = BTreeSet::new();
-    let mut attempted_peers = Vec::new();
-    for peer in peers.iter() {
-        if attempted_members.len() >= config.max_peer_deliveries_per_message {
-            break;
-        }
-        if attempted_members.insert(peer.member_id) {
-            attempted_peers.push(peer.clone());
-        }
-    }
-
-    let minimum_remote_deliveries = match attempted_peers.is_empty() {
-        true => 0,
-        false => minimum_remote_deliveries.clamp(1, attempted_peers.len()),
-    };
-    let mut attempts = FuturesUnordered::new();
-    for peer in attempted_peers.iter().cloned() {
-        attempts.push(async move {
-            let result = client
-                .submit_aleph_bft_network_message(&peer, request)
-                .await;
-            (peer, result)
-        });
-    }
-    let attempt_deadline = attempt_budget.map(|budget| tokio::time::Instant::now() + budget);
-    let mut completion_deadline = None;
-    let mut completed_members = BTreeSet::new();
-
-    while !attempts.is_empty() {
-        let deadline = match (attempt_deadline, completion_deadline) {
-            (Some(attempt), Some(completion)) => Some(attempt.min(completion)),
-            (Some(attempt), None) => Some(attempt),
-            (None, Some(completion)) => Some(completion),
-            (None, None) => None,
-        };
-        let next = match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, attempts.next()).await {
-                Ok(next) => next,
-                Err(_) => break,
-            },
-            None => attempts.next().await,
-        };
-        let Some((peer, result)) = next else {
-            break;
-        };
-        completed_members.insert(peer.member_id);
-        match result {
-            Ok(_) => {
-                #[cfg(not(any(test, feature = "test-utils")))]
-                if tracing::enabled!(
-                    target: "cdk_axum::federation::aleph_bft_latency",
-                    tracing::Level::TRACE
-                ) {
-                    crate::aleph_bft_latency::record(
-                        crate::aleph_bft_latency::CdkAlephBftLatencyStage::NetworkMessageDelivered,
-                        aleph_bft_network_request_operation_ids(request),
-                    );
-                }
-                #[cfg(any(test, feature = "test-utils"))]
-                crate::aleph_bft_latency::record(
-                    crate::aleph_bft_latency::CdkAlephBftLatencyStage::NetworkMessageDelivered,
-                    aleph_bft_network_request_operation_ids(request),
-                );
-                outcome.remote_accepted_members.push(peer.member_id);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    member_id = %peer.member_id,
-                    session_id = config.session_id,
-                    encoded_bytes = outcome.encoded_bytes,
-                    "AlephBFT network-message delivery failed: {}",
-                    err
-                );
-                outcome.remote_failed_members.push(peer.member_id);
-                if is_retryable_aleph_bft_network_delivery_error(&err) {
-                    outcome.remote_failed_peers.push(peer.clone());
-                } else {
-                    tracing::warn!(
-                        member_id = %peer.member_id,
-                        session_id = config.session_id,
-                        encoded_bytes = outcome.encoded_bytes,
-                        "Dropping non-retryable AlephBFT network-message delivery failure"
-                    );
-                }
-            }
-        }
-
-        if completion_deadline.is_none()
-            && outcome.remote_accepted_members.len() >= minimum_remote_deliveries
-            && !attempts.is_empty()
-        {
-            completion_deadline =
-                Some(tokio::time::Instant::now() + CDK_ALEPH_BFT_NETWORK_QUORUM_COMPLETION_GRACE);
-        }
-    }
-
-    for peer in attempted_peers
-        .iter()
-        .filter(|peer| !completed_members.contains(&peer.member_id))
-    {
-        outcome.remote_failed_peers.push(peer.clone());
-    }
-
-    outcome.remote_skipped_members = peers
-        .iter()
-        .filter(|peer| !attempted_members.contains(&peer.member_id))
-        .map(|peer| peer.member_id)
-        .collect();
-    outcome.remote_accepted_members.sort();
-    outcome.remote_failed_members.sort();
-    outcome
-        .remote_failed_peers
-        .sort_by_key(|peer| peer.member_id);
-
-    Ok(outcome)
 }
 
 fn is_retryable_aleph_bft_network_delivery_error(err: &anyhow::Error) -> bool {
@@ -1604,27 +1121,10 @@ fn recipient_includes_local(
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-fn aleph_bft_network_request_operation_ids(
-    request: &FederationAlephBftNetworkMessageRequest,
-) -> Vec<FederationOperationId> {
-    let Ok(message_bytes) = request.message_bytes() else {
-        return Vec::new();
-    };
-    let mut bytes = message_bytes.as_slice();
-    match CdkAlephBftNetworkData::decode(&mut bytes) {
-        Ok(message) => message
-            .included_data()
-            .iter()
-            .flat_map(|data| data.payload().operation_ids.iter().copied())
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use aleph_bft::Network;
+    use cdk::federation::MemberId;
     use parity_scale_codec::{Decode, Encode};
 
     use crate::aleph_bft_runtime::CdkAlephBftNetwork;

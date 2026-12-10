@@ -274,8 +274,12 @@ impl FederationNode {
                 && wallet_scope.application_key_epoch() == application_key_epoch
         }) {
             let wallet_keychain = match keychain {
-                FederationAddressKeychain::External => cdk_bdk::FederatedWalletKeychain::External,
-                FederationAddressKeychain::Internal => cdk_bdk::FederatedWalletKeychain::Internal,
+                FederationAddressKeychain::External => {
+                    cdk_bitcoin_wallet::FederatedWalletKeychain::External
+                }
+                FederationAddressKeychain::Internal => {
+                    cdk_bitcoin_wallet::FederatedWalletKeychain::Internal
+                }
             };
             return wallet
                 .reveal_address(wallet_keychain, allocation.derivation_index)
@@ -328,13 +332,13 @@ impl FederationNode {
             let observation_source = wallet.observation_source();
             let correlated_source_warning = matches!(
                 observation_source.scope,
-                cdk_bdk::FederatedChainSourceScope::Shared
+                cdk_bitcoin_wallet::FederatedChainSourceScope::Shared
             );
             statuses.push(FederationOnchainWalletStatus {
                 source: match status.source {
-                    cdk_bdk::ChainSourceKind::Esplora => "esplora",
-                    cdk_bdk::ChainSourceKind::BitcoinRpc => "bitcoin_rpc",
-                    cdk_bdk::ChainSourceKind::Electrum => "electrum",
+                    cdk_bitcoin_wallet::ChainSourceKind::Esplora => "esplora",
+                    cdk_bitcoin_wallet::ChainSourceKind::BitcoinRpc => "bitcoin_rpc",
+                    cdk_bitcoin_wallet::ChainSourceKind::Electrum => "electrum",
                 }
                 .to_string(),
                 source_scope: if correlated_source_warning {
@@ -346,9 +350,9 @@ impl FederationNode {
                 source_id: observation_source.source_id.clone(),
                 correlated_source_warning,
                 health: match status.health {
-                    cdk_bdk::FederatedWalletSyncHealth::NeverSynced => "never_synced",
-                    cdk_bdk::FederatedWalletSyncHealth::Healthy => "healthy",
-                    cdk_bdk::FederatedWalletSyncHealth::Degraded => "degraded",
+                    cdk_bitcoin_wallet::FederatedWalletSyncHealth::NeverSynced => "never_synced",
+                    cdk_bitcoin_wallet::FederatedWalletSyncHealth::Healthy => "healthy",
+                    cdk_bitcoin_wallet::FederatedWalletSyncHealth::Degraded => "degraded",
                 }
                 .to_string(),
                 local_tip_height: status.local_tip_height,

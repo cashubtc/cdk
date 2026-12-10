@@ -1,6 +1,6 @@
 //! Wallet-side federation validation and aggregation helpers.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
@@ -42,10 +42,7 @@ pub use self::registry::{
     FederationRegistryError, FederationSource, RegisteredFederation, FEDERATION_KV_NAMESPACE,
     FEDERATION_REGISTRY_ENTRY_VERSION, FEDERATION_REGISTRY_KV_NAMESPACE,
 };
-use self::validation::{
-    federated_keyset_to_keyset, federated_keyset_to_keyset_info, validate_member_active_keysets,
-    validate_member_advertised_keyset,
-};
+use self::validation::{validate_member_active_keysets, validate_member_advertised_keyset};
 
 const FEDERATION_CATCH_UP_MAX_RETRIES: u16 = 100;
 const FEDERATION_CATCH_UP_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -341,53 +338,11 @@ pub struct FederatedMintConnector {
     /// Original blinded change outputs retained per melt quote so status
     /// recovery can verify every member's change share and ignore invalid
     /// members instead of letting one bad share poison an honest threshold.
-    melt_change_outputs: Arc<tokio::sync::RwLock<RetainedMeltChangeOutputs>>,
-}
-
-/// Bounded FIFO store for melt change blinded messages retained for verified
-/// status recovery. Evicts the oldest entry when full so long-lived wallets
-/// never silently drop active melt quotes after 1,024 melts.
-#[derive(Debug, Default)]
-struct RetainedMeltChangeOutputs {
-    entries: BTreeMap<String, (u64, Vec<cdk_common::BlindedMessage>)>,
-    order: VecDeque<(u64, String)>,
-    next_generation: u64,
-}
-
-impl RetainedMeltChangeOutputs {
-    fn insert(&mut self, quote_id: String, outputs: Vec<cdk_common::BlindedMessage>) {
-        self.next_generation = self.next_generation.wrapping_add(1);
-        let generation = self.next_generation;
-        self.entries.insert(quote_id.clone(), (generation, outputs));
-        self.order.push_back((generation, quote_id));
-        while self.entries.len() > FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES {
-            let Some((queued_gen, oldest_key)) = self.order.pop_front() else {
-                break;
-            };
-            if self
-                .entries
-                .get(&oldest_key)
-                .is_some_and(|(current_gen, _)| *current_gen == queued_gen)
-            {
-                self.entries.remove(&oldest_key);
-            }
-        }
-        if self.order.len() > FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES * 2 {
-            self.order.retain(|(queued_gen, key)| {
-                self.entries
-                    .get(key)
-                    .is_some_and(|(current_gen, _)| *current_gen == *queued_gen)
-            });
-        }
-    }
-
-    fn get(&self, quote_id: &str) -> Option<&Vec<cdk_common::BlindedMessage>> {
-        self.entries.get(quote_id).map(|(_, outputs)| outputs)
-    }
-
-    fn remove(&mut self, quote_id: &str) {
-        self.entries.remove(quote_id);
-    }
+    melt_change_outputs: Arc<
+        tokio::sync::RwLock<
+            cdk_common::federation::BoundedFifoMap<String, Vec<cdk_common::BlindedMessage>>,
+        >,
+    >,
 }
 
 /// Maximum number of melt quotes whose change outputs the connector retains
@@ -819,7 +774,9 @@ impl FederatedMintConnector {
                 valid_member_connectors_cache,
             )),
             melt_change_outputs: Arc::new(tokio::sync::RwLock::new(
-                RetainedMeltChangeOutputs::default(),
+                cdk_common::federation::BoundedFifoMap::new(
+                    FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES,
+                ),
             )),
         })
     }
@@ -1037,7 +994,7 @@ impl FederatedMintConnector {
             .keysets
             .iter()
             .filter(|keyset| keyset.active)
-            .map(federated_keyset_to_keyset)
+            .map(KeySet::from)
             .collect()
     }
 
@@ -1045,7 +1002,7 @@ impl FederatedMintConnector {
         self.public_config
             .keysets
             .iter()
-            .map(federated_keyset_to_keyset_info)
+            .map(KeySetInfo::from)
             .collect()
     }
 
@@ -1054,7 +1011,7 @@ impl FederatedMintConnector {
             .keysets
             .iter()
             .find(|keyset| keyset.id == keyset_id)
-            .map(federated_keyset_to_keyset)
+            .map(KeySet::from)
             .ok_or(Error::UnknownKeySet)
     }
 

@@ -180,7 +180,7 @@ where
                         connection.close(0_u32.into(), b"peer admission limit");
                         return;
                     };
-                    metrics.active_connections.fetch_add(1, Ordering::Relaxed);
+                    let activity = ConnectionActivity::new(metrics.clone());
                     serve_connection(
                         connection,
                         service,
@@ -194,6 +194,7 @@ where
                         limits.max_header_bytes,
                         limits.max_request_body_bytes,
                         metrics,
+                        activity,
                         connection_permit,
                         peer_guard,
                     )
@@ -225,6 +226,7 @@ async fn serve_connection<S, B>(
     max_header_bytes: usize,
     max_request_body_bytes: usize,
     metrics: Arc<MetricsInner>,
+    _activity: ConnectionActivity,
     _connection_permit: OwnedSemaphorePermit,
     _peer_guard: PeerAdmissionGuard,
 ) where
@@ -235,7 +237,6 @@ async fn serve_connection<S, B>(
     B::Data: Send,
     B::Error: Into<BoxError>,
 {
-    let _activity = ConnectionActivity::new(metrics.clone());
     let remote_endpoint_id = connection.remote_id();
     let mut streams = JoinSet::new();
     let idle = tokio::time::sleep(connection_idle_timeout);
@@ -686,6 +687,7 @@ struct ConnectionActivity(Arc<MetricsInner>);
 
 impl ConnectionActivity {
     fn new(metrics: Arc<MetricsInner>) -> Self {
+        metrics.active_connections.fetch_add(1, Ordering::Relaxed);
         Self(metrics)
     }
 }
@@ -709,5 +711,33 @@ impl StreamActivity {
 impl Drop for StreamActivity {
     fn drop(&mut self) {
         self.0.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::{ConnectionActivity, StreamActivity};
+    use crate::metrics::MetricsInner;
+
+    #[test]
+    fn connection_and_stream_activity_guards_are_balanced() {
+        let metrics = Arc::new(MetricsInner::default());
+        assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.active_streams.load(Ordering::Relaxed), 0);
+
+        let conn_guard = ConnectionActivity::new(Arc::clone(&metrics));
+        assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 1);
+
+        let stream_guard = StreamActivity::new(Arc::clone(&metrics));
+        assert_eq!(metrics.active_streams.load(Ordering::Relaxed), 1);
+
+        drop(stream_guard);
+        assert_eq!(metrics.active_streams.load(Ordering::Relaxed), 0);
+
+        drop(conn_guard);
+        assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 0);
     }
 }

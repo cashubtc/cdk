@@ -19,7 +19,7 @@ use cdk_frost_bip32::{
     application_chain_code, application_registration_for_epoch, FrostBip32,
     APPLICATION_DERIVATION_VERSION,
 };
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::{
     append_bytes, FederationAddressKeychain, FederationCdkOnchainFrostAuthorization,
@@ -68,12 +68,6 @@ impl FederationFrostApplicationId {
     }
 }
 
-impl fmt::Display for FederationFrostApplicationId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
 impl FromStr for FederationFrostApplicationId {
     type Err = FederationError;
 
@@ -91,24 +85,7 @@ impl FromStr for FederationFrostApplicationId {
     }
 }
 
-impl Serialize for FederationFrostApplicationId {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for FederationFrostApplicationId {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::from_str(&value).map_err(de::Error::custom)
-    }
-}
+crate::federation::canonical::impl_hex_display_serde!(FederationFrostApplicationId);
 
 /// Canonical public root snapshot shared by every member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,10 +110,10 @@ pub struct FederationFrostRootPublicConfig {
     /// Explicit federation-member to FROST-identifier mapping.
     pub participant_mapping: BTreeMap<MemberId, u16>,
     /// Public verification shares keyed by federation member.
-    #[serde(with = "point_map_serde")]
+    #[serde(with = "super::hex_serde::point_map")]
     pub verification_shares: BTreeMap<MemberId, [u8; 33]>,
     /// Untweaked aggregate compressed secp256k1 key.
-    #[serde(with = "point_serde")]
+    #[serde(with = "super::hex_serde::fixed_array")]
     pub untweaked_group_key: [u8; 33],
     /// Root ceremony transcript binding.
     pub transcript_binding: [u8; 32],
@@ -318,7 +295,7 @@ pub struct FederationFrostRootPrivateConfig {
     /// Digest of the matching public root config.
     pub public_root_digest: [u8; 32],
     /// This member's public verification share.
-    #[serde(with = "point_serde")]
+    #[serde(with = "super::hex_serde::fixed_array")]
     pub local_verification_share: [u8; 33],
     /// Authenticated ciphertext containing only this member's root signing share.
     pub encrypted_root_share: Vec<u8>,
@@ -471,10 +448,10 @@ pub struct FederationFrostApplicationConfig {
     /// Derived application signing threshold.
     pub threshold: u16,
     /// Derived application verification shares.
-    #[serde(with = "point_map_serde")]
+    #[serde(with = "super::hex_serde::point_map")]
     pub verification_shares: BTreeMap<MemberId, [u8; 33]>,
     /// Derived application aggregate key before BIP32 child derivation.
-    #[serde(with = "point_serde")]
+    #[serde(with = "super::hex_serde::fixed_array")]
     pub derived_group_key: [u8; 33],
     /// Deterministic BIP32 chain code.
     pub chain_code: [u8; 32],
@@ -515,10 +492,10 @@ pub struct FederationFrostExtensionApplicationConfig {
     /// Derived application signing threshold.
     pub threshold: u16,
     /// Derived application verification shares.
-    #[serde(with = "point_map_serde")]
+    #[serde(with = "super::hex_serde::point_map")]
     pub verification_shares: BTreeMap<MemberId, [u8; 33]>,
     /// Derived application aggregate key before application-specific derivation.
-    #[serde(with = "point_serde")]
+    #[serde(with = "super::hex_serde::fixed_array")]
     pub derived_group_key: [u8; 33],
     /// Application-owned public configuration.
     pub configuration: serde_json::Value,
@@ -1033,70 +1010,4 @@ fn frost_error(error: cdk_frost::Error) -> FederationError {
 
 fn bip32_error(error: cdk_frost_bip32::Error) -> FederationError {
     FederationError::FrostDerivation(error)
-}
-
-mod point_serde {
-    use serde::{de, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(point: &[u8; 33], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&crate::util::hex::encode(point))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 33], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let encoded = String::deserialize(deserializer)?;
-        let bytes = crate::util::hex::decode(&encoded).map_err(de::Error::custom)?;
-        bytes.try_into().map_err(|bytes: Vec<u8>| {
-            de::Error::custom(format!(
-                "compressed secp256k1 point must be 33 bytes, found {}",
-                bytes.len()
-            ))
-        })
-    }
-}
-
-mod point_map_serde {
-    use std::collections::BTreeMap;
-
-    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::MemberId;
-
-    pub fn serialize<S>(
-        points: &BTreeMap<MemberId, [u8; 33]>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        points
-            .iter()
-            .map(|(member, point)| (*member, crate::util::hex::encode(point)))
-            .collect::<BTreeMap<_, _>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<MemberId, [u8; 33]>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        BTreeMap::<MemberId, String>::deserialize(deserializer)?
-            .into_iter()
-            .map(|(member, encoded)| {
-                let bytes = crate::util::hex::decode(&encoded).map_err(de::Error::custom)?;
-                let point = bytes.try_into().map_err(|bytes: Vec<u8>| {
-                    de::Error::custom(format!(
-                        "compressed secp256k1 point must be 33 bytes, found {}",
-                        bytes.len()
-                    ))
-                })?;
-                Ok((member, point))
-            })
-            .collect()
-    }
 }

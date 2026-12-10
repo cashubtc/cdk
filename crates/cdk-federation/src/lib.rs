@@ -22,7 +22,7 @@ pub use cdk_bark::{
 };
 /// Member-local configuration of the joint on-chain wallet.
 #[cfg(feature = "federation-bdk")]
-pub use cdk_bdk::FederatedBdkLocalConfig;
+pub use cdk_bitcoin_wallet::FederatedBdkLocalConfig;
 /// Random number generator used for DKG messages.
 pub use cdk_frost::rand_core::OsRng;
 

@@ -1248,7 +1248,7 @@ where
     pub async fn sign_accepted_transaction(
         &self,
         state: &FederationNode,
-        wallet: &cdk_bdk::FederatedBdkWallet,
+        wallet: &cdk_bitcoin_wallet::FederatedBdkWallet,
         proposal_id: FederationTransactionProposalId,
         attempt: u32,
         signer_set: Vec<cdk_frost::MemberId>,

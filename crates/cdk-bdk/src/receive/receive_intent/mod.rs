@@ -7,28 +7,31 @@
 //! truth for recovery, while typestate enforces valid runtime transitions.
 
 pub(crate) mod record;
-pub(crate) mod state;
 
 use uuid::Uuid;
 
 use self::record::{ReceiveIntentRecord, ReceiveIntentState};
-use self::state::Detected;
 use crate::error::Error;
 use crate::storage::{BdkStorage, FinalizedReceiveIntentRecord};
 
-/// A receive intent in a particular typestate
-///
-/// Each intent tracks a single detected incoming UTXO through the
-/// receive saga lifecycle.
+/// A detected incoming UTXO tracked by the receive saga.
 #[derive(Debug, Clone)]
-pub(crate) struct ReceiveIntent<S> {
+pub(crate) struct ReceiveIntent {
     /// Unique identifier for this intent
     pub intent_id: Uuid,
-    /// Current typestate
-    pub state: S,
+    /// Associated mint quote ID
+    pub quote_id: String,
+    /// The receiving Bitcoin address
+    pub address: String,
+    /// Transaction ID of the incoming payment
+    pub txid: String,
+    /// UTXO outpoint (`txid:vout`)
+    pub outpoint: String,
+    /// Received amount in satoshis
+    pub amount_sat: u64,
 }
 
-impl ReceiveIntent<Detected> {
+impl ReceiveIntent {
     /// Create a new detected receive intent and persist it immediately.
     pub async fn new(
         storage: &BdkStorage,
@@ -41,7 +44,7 @@ impl ReceiveIntent<Detected> {
         let intent_id = Uuid::new_v4();
         let created_at = crate::util::unix_now();
 
-        let request = storage
+        let quote_id = storage
             .get_quote_id_by_receive_address(&address)
             .await?
             .ok_or_else(|| {
@@ -50,8 +53,6 @@ impl ReceiveIntent<Detected> {
                     address
                 ))
             })?;
-
-        let quote_id = request;
 
         let record = ReceiveIntentRecord {
             intent_id,
@@ -75,15 +76,32 @@ impl ReceiveIntent<Detected> {
 
         Ok(Some(Self {
             intent_id,
-            state: Detected {
-                quote_id,
+            quote_id,
+            address,
+            txid,
+            outpoint,
+            amount_sat,
+        }))
+    }
+
+    /// Reconstruct a `ReceiveIntent` from a durable record for recovery.
+    pub fn from_record(record: &ReceiveIntentRecord) -> Self {
+        match &record.state {
+            ReceiveIntentState::Detected {
                 address,
                 txid,
                 outpoint,
                 amount_sat,
-                block_height,
+                ..
+            } => Self {
+                intent_id: record.intent_id,
+                quote_id: record.quote_id.clone(),
+                address: address.clone(),
+                txid: txid.clone(),
+                outpoint: outpoint.clone(),
+                amount_sat: *amount_sat,
             },
-        }))
+        }
     }
 
     /// Finalize a confirmed receive intent: write a tombstone and delete the
@@ -91,11 +109,11 @@ impl ReceiveIntent<Detected> {
     pub async fn finalize(self, storage: &BdkStorage) -> Result<(), Error> {
         let tombstone = FinalizedReceiveIntentRecord {
             intent_id: self.intent_id,
-            quote_id: self.state.quote_id.clone(),
-            address: self.state.address.clone(),
-            txid: self.state.txid.clone(),
-            outpoint: self.state.outpoint.clone(),
-            amount_sat: self.state.amount_sat,
+            quote_id: self.quote_id,
+            address: self.address,
+            txid: self.txid,
+            outpoint: self.outpoint,
+            amount_sat: self.amount_sat,
             finalized_at: crate::util::unix_now(),
         };
 
@@ -104,36 +122,6 @@ impl ReceiveIntent<Detected> {
             .await?;
         Ok(())
     }
-}
-
-/// Reconstruct a `ReceiveIntent` from a durable record for recovery
-pub(crate) fn from_record(record: &ReceiveIntentRecord) -> ReceiveIntentAny {
-    match &record.state {
-        ReceiveIntentState::Detected {
-            address,
-            txid,
-            outpoint,
-            amount_sat,
-            block_height,
-            ..
-        } => ReceiveIntentAny::Detected(ReceiveIntent {
-            intent_id: record.intent_id,
-            state: Detected {
-                quote_id: record.quote_id.clone(),
-                address: address.clone(),
-                txid: txid.clone(),
-                outpoint: outpoint.clone(),
-                amount_sat: *amount_sat,
-                block_height: *block_height,
-            },
-        }),
-    }
-}
-
-/// Type-erased receive intent for recovery and querying
-pub(crate) enum ReceiveIntentAny {
-    /// Intent in Detected state
-    Detected(ReceiveIntent<Detected>),
 }
 
 #[cfg(test)]
@@ -177,8 +165,8 @@ mod tests {
         .expect("create detected intent")
         .expect("should not be duplicate");
 
-        assert_eq!(intent.state.address, "bcrt1qaddr");
-        assert_eq!(intent.state.quote_id, quote_id);
+        assert_eq!(intent.address, "bcrt1qaddr");
+        assert_eq!(intent.quote_id, quote_id);
     }
 
     #[tokio::test]
@@ -205,8 +193,8 @@ mod tests {
         .expect("should not be duplicate");
 
         let intent_id = intent.intent_id;
-        let outpoint = intent.state.outpoint.clone();
-        let amount_sat = intent.state.amount_sat;
+        let outpoint = intent.outpoint.clone();
+        let amount_sat = intent.amount_sat;
 
         intent.finalize(&storage).await.expect("finalize");
 

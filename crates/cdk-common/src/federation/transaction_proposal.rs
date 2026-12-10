@@ -7,7 +7,6 @@
 //! owned by later layers and milestones.
 
 use core::cmp::Ordering;
-use core::fmt;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +14,7 @@ use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
 use bitcoin::{BlockHash, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::canonical::canonical_json_bytes;
 use super::state_table::{
@@ -73,63 +72,7 @@ macro_rules! canonical_hash_id {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name([u8; 32]);
 
-        impl $name {
-            /// Construct an identifier from its canonical hash bytes.
-            #[must_use]
-            pub fn from_bytes(bytes: [u8; 32]) -> Self {
-                Self(bytes)
-            }
-
-            /// Return the canonical hash bytes.
-            #[must_use]
-            pub fn to_bytes(self) -> [u8; 32] {
-                self.0
-            }
-
-            /// Return the lowercase hexadecimal representation.
-            #[must_use]
-            pub fn to_hex(self) -> String {
-                crate::util::hex::encode(self.0)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.to_hex())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = FederationError;
-
-            fn from_str(value: &str) -> Result<Self> {
-                let bytes = crate::util::hex::decode(value)?;
-                let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-                    invalid("canonical on-chain identifier must contain exactly 32 bytes")
-                })?;
-                Ok(Self(bytes))
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_str(&self.to_hex())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                String::deserialize(deserializer)?
-                    .parse()
-                    .map_err(serde::de::Error::custom)
-            }
-        }
+        crate::federation::canonical::impl_fixed_bytes!($name, 32, "canonical on-chain identifier");
     };
 }
 

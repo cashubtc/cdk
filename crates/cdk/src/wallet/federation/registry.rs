@@ -1077,12 +1077,7 @@ fn validate_monotonic_config_upgrade(
                 reason: format!("previously trusted keyset {} was removed", old_keyset.id),
             });
         };
-        if new_keyset.unit != old_keyset.unit
-            || new_keyset.input_fee_ppk != old_keyset.input_fee_ppk
-            || new_keyset.final_expiry != old_keyset.final_expiry
-            || new_keyset.aggregate_keys != old_keyset.aggregate_keys
-            || new_keyset.public_shares != old_keyset.public_shares
-        {
+        if !new_keyset.immutable_terms_match(old_keyset) {
             return Err(FederationRegistryError::ConfigDowngrade {
                 federation_id,
                 reason: format!("previously trusted keyset {} was mutated", old_keyset.id),

@@ -217,6 +217,7 @@ pub struct BroadcastFailure {
 }
 
 impl BroadcastFailure {
+    #[allow(dead_code)]
     pub(crate) fn new(kind: BroadcastErrorKind, message: String) -> Self {
         Self { kind, message }
     }
@@ -271,8 +272,9 @@ impl ChainSource {
 
     /// Return a stable opaque identity for diagnostics without exposing an endpoint.
     #[must_use]
+    #[allow(unreachable_code, unused_variables)]
     pub fn opaque_source_id(&self) -> String {
-        let identity = match self {
+        let identity: String = match self {
             #[cfg(feature = "esplora")]
             Self::Esplora(config) => format!("esplora:{}", config.url),
             #[cfg(feature = "electrum")]
@@ -289,7 +291,7 @@ impl ChainSource {
 
     pub(crate) async fn sync_engine_once(
         &self,
-        engine: &crate::BdkWalletEngine,
+        #[allow(unused_variables)] engine: &crate::BdkWalletEngine,
     ) -> Result<(), Error> {
         match self {
             #[cfg(feature = "esplora")]
@@ -307,7 +309,7 @@ impl ChainSource {
 
     pub(crate) async fn broadcast(
         &self,
-        tx: Transaction,
+        #[allow(unused_variables)] tx: Transaction,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         match self {
             #[cfg(feature = "esplora")]
@@ -322,7 +324,10 @@ impl ChainSource {
     }
 
     /// Fetch a local fee-rate estimate for the requested confirmation target.
-    pub async fn fetch_fee_rate(&self, target_blocks: u16) -> Result<f64, Error> {
+    pub async fn fetch_fee_rate(
+        &self,
+        #[allow(unused_variables)] target_blocks: u16,
+    ) -> Result<f64, Error> {
         match self {
             #[cfg(feature = "esplora")]
             ChainSource::Esplora(config) => {

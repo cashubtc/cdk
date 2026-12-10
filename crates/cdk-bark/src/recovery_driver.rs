@@ -119,6 +119,7 @@ impl FederatedBarkRecoveryDriver {
     {
         let secret_store = self.runtime.receive_secret_store();
         let replayed_until = replayed_until_index(base_next_index, entries);
+        let projection = source.replay_projection().await?;
         for entry in entries.iter().filter(|entry| {
             entry.index < replayed_until && entry.status() == FederationOperationStatus::Applied
         }) {
@@ -143,7 +144,6 @@ impl FederatedBarkRecoveryDriver {
                     }
                 }
                 FederationBarkOperation::ReceivePrepared(prepared) => {
-                    let projection = source.replay_projection().await?;
                     let Some((intent, _, _)) = self
                         .receive_replay_context(source, &projection, prepared.action_id)
                         .await?
@@ -167,7 +167,6 @@ impl FederatedBarkRecoveryDriver {
                 FederationBarkOperation::ActionPlan(plan)
                     if plan.kind == FederationBarkActionKind::IncomingClaim =>
                 {
-                    let projection = source.replay_projection().await?;
                     let Some((intent, _, prepared)) = self
                         .receive_replay_context(source, &projection, plan.action_id)
                         .await?
@@ -194,7 +193,6 @@ impl FederatedBarkRecoveryDriver {
                     let quote = source
                         .replay_melt_quote(plan.quote.as_deref().ok_or(Error::SendPlanInvalid)?)
                         .await?;
-                    let projection = source.replay_projection().await?;
                     if self
                         .runtime
                         .apply_lightning_send_plan(&quote, &projection, plan)
@@ -216,7 +214,6 @@ impl FederatedBarkRecoveryDriver {
                             | FederationBarkSemanticPhase::ReceiveClaimed
                     ) =>
                 {
-                    let projection = source.replay_projection().await?;
                     let Some((intent, _, prepared)) = self
                         .receive_replay_context(source, &projection, transition.action_id)
                         .await?
@@ -249,7 +246,7 @@ impl FederatedBarkRecoveryDriver {
                             | FederationBarkSemanticPhase::RevocationCompleted
                     ) =>
                 {
-                    self.replay_send_transition(source, entry, transition)
+                    self.replay_send_transition(source, &projection, entry, transition)
                         .await?;
                 }
                 FederationBarkOperation::ActionPlan(_)
@@ -258,9 +255,9 @@ impl FederatedBarkRecoveryDriver {
                 | FederationBarkOperation::EvidenceCertificate(_) => {}
             }
         }
-        self.reconcile_maintenance(source).await?;
+        self.reconcile_maintenance(source, &projection).await?;
         if let Some(frontier) =
-            compute_frontier_after_reconcile(source, base_next_index, entries).await?
+            compute_frontier_after_reconcile_from_projection(&projection, base_next_index, entries)
         {
             self.runtime.record_projection_frontier(frontier).await;
         }
@@ -273,13 +270,13 @@ impl FederatedBarkRecoveryDriver {
     async fn replay_send_transition<S>(
         &self,
         source: &S,
+        projection: &FederationBarkProjectionSnapshot,
         entry: &FederationJournalEntry,
         transition: &cdk_federation_bark::FederationBarkActionTransition,
     ) -> Result<(), Error>
     where
         S: FederatedBarkReplaySource,
     {
-        let projection = source.replay_projection().await?;
         let send_plan_operation_id = projection
             .transitions
             .iter()
@@ -306,17 +303,17 @@ impl FederatedBarkRecoveryDriver {
         let replay = match transition.phase {
             FederationBarkSemanticPhase::SendHtlcsCosigned => {
                 self.runtime
-                    .apply_lightning_send_htlcs(&quote, &projection, &plan_entry, entry)
+                    .apply_lightning_send_htlcs(&quote, projection, &plan_entry, entry)
                     .await
             }
             FederationBarkSemanticPhase::PaymentSucceeded => self
                 .runtime
-                .apply_lightning_send_succeeded(&quote, &projection, &plan_entry, entry, 1)
+                .apply_lightning_send_succeeded(&quote, projection, &plan_entry, entry, 1)
                 .await
                 .map(|_| ()),
             FederationBarkSemanticPhase::PaymentFailed => {
                 self.runtime
-                    .apply_lightning_send_failed(&quote, &projection, &plan_entry, entry)
+                    .apply_lightning_send_failed(&quote, projection, &plan_entry, entry)
                     .await
             }
             FederationBarkSemanticPhase::RevocationCompleted => {
@@ -326,7 +323,7 @@ impl FederatedBarkRecoveryDriver {
                     .runtime
                     .apply_failed_send_revocation(
                         &quote,
-                        &projection,
+                        projection,
                         &plan_entry,
                         &revocation_plan_entry,
                         entry,
@@ -422,11 +419,14 @@ impl FederatedBarkRecoveryDriver {
         Ok(Some((intent, prepared.0, prepared.1)))
     }
 
-    async fn reconcile_maintenance<S>(&self, source: &S) -> Result<(), Error>
+    async fn reconcile_maintenance<S>(
+        &self,
+        source: &S,
+        projection: &FederationBarkProjectionSnapshot,
+    ) -> Result<(), Error>
     where
         S: FederatedBarkReplaySource,
     {
-        let projection = source.replay_projection().await?;
         for action in &projection.actions {
             match action.effective_phase() {
                 FederationBarkSemanticPhase::RefreshPlanned => {
@@ -439,7 +439,7 @@ impl FederatedBarkRecoveryDriver {
                     else {
                         return Err(Error::MaintenanceReconciliationFailed);
                     };
-                    self.runtime.apply_refresh_plan(&projection, &plan).await?;
+                    self.runtime.apply_refresh_plan(projection, &plan).await?;
                 }
                 FederationBarkSemanticPhase::RefreshCompleted => {
                     let plan_entry = self
@@ -448,7 +448,7 @@ impl FederatedBarkRecoveryDriver {
                     let completed_entry = self
                         .maintenance_transition_entry(
                             source,
-                            &projection,
+                            projection,
                             action.action_id,
                             FederationBarkSemanticPhase::RefreshCompleted,
                         )
@@ -459,9 +459,9 @@ impl FederatedBarkRecoveryDriver {
                     else {
                         return Err(Error::MaintenanceReconciliationFailed);
                     };
-                    self.runtime.apply_refresh_plan(&projection, &plan).await?;
+                    self.runtime.apply_refresh_plan(projection, &plan).await?;
                     self.runtime
-                        .apply_refresh_completed(&projection, &plan_entry, &completed_entry)
+                        .apply_refresh_completed(projection, &plan_entry, &completed_entry)
                         .await?;
                 }
                 FederationBarkSemanticPhase::ExitPlanned => {
@@ -479,7 +479,7 @@ impl FederatedBarkRecoveryDriver {
                         return Err(Error::MaintenanceReconciliationFailed);
                     };
                     self.runtime
-                        .apply_emergency_exit_plan(&projection, &plan)
+                        .apply_emergency_exit_plan(projection, &plan)
                         .await?;
                 }
                 FederationBarkSemanticPhase::ExitRegistered
@@ -495,17 +495,13 @@ impl FederatedBarkRecoveryDriver {
                     let registered_entry = self
                         .maintenance_transition_entry(
                             source,
-                            &projection,
+                            projection,
                             action.action_id,
                             FederationBarkSemanticPhase::ExitRegistered,
                         )
                         .await?;
                     self.runtime
-                        .apply_emergency_exit_registered(
-                            &projection,
-                            &plan_entry,
-                            &registered_entry,
-                        )
+                        .apply_emergency_exit_registered(projection, &plan_entry, &registered_entry)
                         .await?;
                 }
                 _ => {}
@@ -702,6 +698,19 @@ pub(crate) fn replayed_until_index(
         .unwrap_or(base_next_index)
 }
 
+fn compute_frontier_after_reconcile_from_projection(
+    projection: &FederationBarkProjectionSnapshot,
+    base_next_index: u64,
+    entries: &[FederationJournalEntry],
+) -> Option<u64> {
+    let replayed_until = replayed_until_index(base_next_index, entries);
+    let replayed_max_index = replayed_until.checked_sub(1)?;
+    projection
+        .frontier()
+        .map(|live_frontier| live_frontier.min(replayed_max_index))
+}
+
+#[cfg(test)]
 async fn compute_frontier_after_reconcile<S>(
     source: &S,
     base_next_index: u64,
@@ -710,15 +719,12 @@ async fn compute_frontier_after_reconcile<S>(
 where
     S: FederatedBarkReplaySource,
 {
-    let replayed_until = replayed_until_index(base_next_index, entries);
-    let Some(replayed_max_index) = replayed_until.checked_sub(1) else {
-        return Ok(None);
-    };
-    Ok(source
-        .replay_projection()
-        .await?
-        .frontier()
-        .map(|live_frontier| live_frontier.min(replayed_max_index)))
+    let projection = source.replay_projection().await?;
+    Ok(compute_frontier_after_reconcile_from_projection(
+        &projection,
+        base_next_index,
+        entries,
+    ))
 }
 
 #[cfg(test)]

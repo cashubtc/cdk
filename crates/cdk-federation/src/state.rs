@@ -1278,16 +1278,16 @@ impl FederationSyncState {
     }
 }
 
-#[cfg(all(test, feature = "federation-bdk"))]
+#[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::bootstrap::initialize_accepted_federation_onchain_wallets;
     use cdk::federation::{FederationJournalAppendOutcome, FederationOperationEnvelope};
 
+    #[cfg(feature = "federation-bdk")]
     #[test]
     fn active_onchain_application_requires_local_watch_only_config() {
+        use crate::bootstrap::initialize_accepted_federation_onchain_wallets;
+        use std::collections::BTreeMap;
         let application_id = cdk::federation::FederationFrostApplicationId::from_bytes([7; 32])
             .expect("application id");
         let root = cdk::federation::FederationFrostRootPublicConfig {

@@ -1120,7 +1120,4 @@ fn open(
     Ok(Zeroizing::new(plaintext))
 }
 
-fn append_bytes(transcript: &mut Vec<u8>, value: &[u8]) {
-    transcript.extend_from_slice(&(value.len() as u32).to_be_bytes());
-    transcript.extend_from_slice(value);
-}
+use cdk_common::federation::append_hash_bytes as append_bytes;

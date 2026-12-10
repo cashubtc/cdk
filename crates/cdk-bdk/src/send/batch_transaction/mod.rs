@@ -5,7 +5,6 @@
 //!
 //! The wrapper is internal to the crate.
 
-pub(crate) mod compensation;
 pub(crate) mod record;
 pub(crate) mod state;
 
@@ -16,7 +15,7 @@ use self::record::SendBatchRecord;
 use self::record::{BatchOutputAssignment, SendBatchState};
 use self::state::{Built, Signed};
 use crate::error::Error;
-use crate::send::payment_intent::state::Batched;
+use crate::send::payment_intent::state::{Batched, Pending};
 use crate::send::payment_intent::SendIntent;
 use crate::storage::BdkStorage;
 
@@ -152,6 +151,16 @@ impl SendBatch<Built> {
             intents,
             _state: std::marker::PhantomData,
         }
+    }
+
+    /// Compensate a built batch: revert linked intents to Pending and delete the batch record.
+    pub async fn compensate(self, storage: &BdkStorage) -> Result<Vec<SendIntent<Pending>>, Error> {
+        let mut reverted = Vec::new();
+        for intent in self.intents {
+            reverted.push(intent.revert_to_pending(storage).await?);
+        }
+        storage.delete_send_batch(&self.batch_id).await?;
+        Ok(reverted)
     }
 
     /// Transition from Built to Signed after PSBT signing.

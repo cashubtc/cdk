@@ -299,17 +299,17 @@ pub struct FederationBarkCpfpPackage {
     /// Package schema version.
     pub version: u16,
     /// Parent exit transaction containing the P2A anchor.
-    #[serde(with = "transaction_bytes")]
+    #[serde(with = "crate::tx_serde::single")]
     pub parent: Transaction,
     /// Sorted recovery-wallet fee inputs; the P2A input is implicit and first.
     pub recovery_inputs: Vec<FederationBarkRecoveryInput>,
     /// Accepted internal allocation receiving deterministic change.
     pub change: FederationAllocatedAddressRef,
     /// Exact change script derived from `change`.
-    #[serde(with = "hex_bytes")]
+    #[serde(with = "cdk_common::federation::hex_serde::bytes")]
     pub change_script: Vec<u8>,
     /// Exact non-witness child transaction accepted before signing.
-    #[serde(with = "transaction_bytes")]
+    #[serde(with = "crate::tx_serde::single")]
     pub unsigned_child: Transaction,
     /// Exact child fee in satoshis.
     pub fee_sat: u64,
@@ -590,7 +590,7 @@ pub struct FederationBarkCpfpPublication {
     /// Commitment to the accepted package set.
     pub package_set: FederationBarkDigest,
     /// Signed children in package order.
-    #[serde(with = "transaction_vec_bytes")]
+    #[serde(with = "crate::tx_serde::vec")]
     pub signed_children: Vec<Transaction>,
 }
 
@@ -987,86 +987,6 @@ fn recovery_authorization_reference(
     bytes.extend_from_slice(&recovery_input_index.to_be_bytes());
     bytes.extend_from_slice(&message);
     Sha256Hash::hash(&bytes).to_byte_array()
-}
-
-mod transaction_bytes {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(
-        transaction: &Transaction,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(
-            bitcoin::consensus::serialize(transaction),
-        ))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Transaction, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let bytes = cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)?;
-        bitcoin::consensus::deserialize(&bytes).map_err(serde::de::Error::custom)
-    }
-}
-
-mod transaction_vec_bytes {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(
-        transactions: &[Transaction],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        transactions
-            .iter()
-            .map(|transaction| {
-                cdk_common::util::hex::encode(bitcoin::consensus::serialize(transaction))
-            })
-            .collect::<Vec<_>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Vec<Transaction>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Vec::<String>::deserialize(deserializer)?
-            .into_iter()
-            .map(|value| {
-                let bytes =
-                    cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)?;
-                bitcoin::consensus::deserialize(&bytes).map_err(serde::de::Error::custom)
-            })
-            .collect()
-    }
-}
-
-mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&cdk_common::util::hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        cdk_common::util::hex::decode(&value).map_err(serde::de::Error::custom)
-    }
 }
 
 #[cfg(test)]

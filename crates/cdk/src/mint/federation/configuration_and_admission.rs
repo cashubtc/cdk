@@ -1,5 +1,4 @@
 use core::fmt;
-use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "prometheus")]
@@ -9,15 +8,15 @@ use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::{Hash, HashEngine};
 use cdk_common::error::Error;
 use cdk_common::federation::{
-    FederationAcceptedSigningRequest, FederationAddressAllocationOperation,
+    BoundedFifoMap, FederationAcceptedSigningRequest, FederationAddressAllocationOperation,
     FederationAddressKeychain, FederationBlindSignatureShareSet, FederationChainObservation,
     FederationConfig, FederationConfigDigest, FederationError, FederationFrostApplicationId,
     FederationId, FederationJournalEntry, FederationKeysetRotationOperation,
     FederationMeltOperation, FederationMeltQuoteMetadata, FederationMeltQuoteOperation,
     FederationMeltQuotePaymentObservation, FederationMintOperation, FederationMintQuoteOperation,
     FederationMintQuotePaymentObservation, FederationOperation, FederationOperationEnvelope,
-    FederationOperationId, FederationPaymentObservationContext, FederationSignedTransaction,
-    FederationSwapOperation, FederationTransactionBroadcastIntent,
+    FederationOperationId, FederationPaymentObservationContext, FederationSignatureShareRecord,
+    FederationSignedTransaction, FederationSwapOperation, FederationTransactionBroadcastIntent,
     FederationTransactionBroadcastObservation, FederationTransactionProposal,
     FederationTransactionScope, FederationTransactionSettlementPolicy, MemberConfigPrivate,
     MemberId,
@@ -96,6 +95,8 @@ pub(super) const FEDERATION_BLS_PROOF_BATCH_MIN: usize = 2;
 
 /// Default maximum number of locally verified operations remembered per runtime config.
 pub const FEDERATION_VERIFIED_OPERATION_CACHE_CAPACITY: usize = 8192;
+/// Default maximum number of committed signature share sets retained per runtime config.
+const FEDERATION_SIGNATURE_SHARE_CACHE_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VerifiedOperationCacheKey {
@@ -104,16 +105,9 @@ struct VerifiedOperationCacheKey {
     proofs_digest: [u8; 32],
 }
 
-#[derive(Default)]
-struct VerifiedOperationCacheInner {
-    /// Maps `(operation_id, config_digest, proofs_digest)` to `admission_verified`.
-    entries: HashMap<VerifiedOperationCacheKey, bool>,
-    order: VecDeque<VerifiedOperationCacheKey>,
-    capacity: usize,
-}
-
 struct FederationVerifiedOperationCache {
-    inner: Mutex<VerifiedOperationCacheInner>,
+    /// Maps `(operation_id, config_digest, proofs_digest)` to `admission_verified`.
+    inner: Mutex<BoundedFifoMap<VerifiedOperationCacheKey, bool>>,
 }
 
 impl fmt::Debug for FederationVerifiedOperationCache {
@@ -122,7 +116,6 @@ impl fmt::Debug for FederationVerifiedOperationCache {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
             .len();
         f.debug_struct("FederationVerifiedOperationCache")
             .field("len", &len)
@@ -133,11 +126,7 @@ impl fmt::Debug for FederationVerifiedOperationCache {
 impl FederationVerifiedOperationCache {
     fn new(capacity: usize) -> Self {
         Self {
-            inner: Mutex::new(VerifiedOperationCacheInner {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                capacity,
-            }),
+            inner: Mutex::new(BoundedFifoMap::new(capacity)),
         }
     }
 
@@ -145,7 +134,6 @@ impl FederationVerifiedOperationCache {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
             .contains_key(&key)
     }
 
@@ -153,7 +141,6 @@ impl FederationVerifiedOperationCache {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
             .get(&key)
             .copied()
             .unwrap_or(false)
@@ -164,30 +151,19 @@ impl FederationVerifiedOperationCache {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.capacity == 0 {
-            return;
-        }
-        if let Some(existing) = guard.entries.get_mut(&key) {
+        if let Some(existing) = guard.get_mut(&key) {
             *existing |= admission_verified;
             return;
         }
-        guard.entries.insert(key, admission_verified);
-        guard.order.push_back(key);
-        while guard.order.len() > guard.capacity {
-            if let Some(evicted) = guard.order.pop_front() {
-                guard.entries.remove(&evicted);
-            }
-        }
+        guard.insert(key, admission_verified);
     }
 
     #[cfg(test)]
     fn clear(&self) {
-        let mut guard = self
-            .inner
+        self.inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entries.clear();
-        guard.order.clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     #[cfg(test)]
@@ -195,7 +171,6 @@ impl FederationVerifiedOperationCache {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
             .len()
     }
 }
@@ -320,6 +295,8 @@ pub struct FederationRuntimeConfig {
     config_digest: FederationConfigDigest,
     private_config: MemberConfigPrivate,
     verified_operations: Arc<FederationVerifiedOperationCache>,
+    signature_shares:
+        Arc<Mutex<BoundedFifoMap<FederationOperationId, Vec<FederationSignatureShareRecord>>>>,
 }
 
 impl PartialEq for FederationRuntimeConfig {
@@ -351,6 +328,7 @@ impl FederationRuntimeConfig {
             config_digest: self.config_digest,
             private_config: self.private_config.clone(),
             verified_operations: Arc::new(FederationVerifiedOperationCache::new(capacity)),
+            signature_shares: Arc::clone(&self.signature_shares),
         }
     }
 
@@ -375,7 +353,35 @@ impl FederationRuntimeConfig {
             verified_operations: Arc::new(FederationVerifiedOperationCache::new(
                 FEDERATION_VERIFIED_OPERATION_CACHE_CAPACITY,
             )),
+            signature_shares: Arc::new(Mutex::new(BoundedFifoMap::new(
+                FEDERATION_SIGNATURE_SHARE_CACHE_CAPACITY,
+            ))),
         })
+    }
+
+    pub(super) fn cache_signature_shares(
+        &self,
+        operation_id: FederationOperationId,
+        shares: Vec<FederationSignatureShareRecord>,
+    ) {
+        if shares.is_empty() {
+            return;
+        }
+        self.signature_shares
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(operation_id, shares);
+    }
+
+    pub(super) fn cached_signature_shares(
+        &self,
+        operation_id: FederationOperationId,
+    ) -> Option<Vec<FederationSignatureShareRecord>> {
+        self.signature_shares
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&operation_id)
+            .cloned()
     }
 
     /// Public federation config shared by all members.

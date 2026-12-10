@@ -1773,9 +1773,7 @@ name = "cdk-bdk"
 version = "0.18.0"
 dependencies = [
  "async-trait",
- "bdk_bitcoind_rpc 0.22.0",
- "bdk_electrum 0.24.0",
- "bdk_esplora",
+ "bdk_bitcoind_rpc 0.21.0",
  "bdk_wallet 3.2.0",
  "cdk-bitcoin-wallet",
  "cdk-common",
@@ -1954,7 +1952,6 @@ dependencies = [
  "bytes",
  "cdk",
  "cdk-bark",
- "cdk-bdk",
  "cdk-bitcoin-wallet",
  "cdk-common",
  "cdk-fake-wallet",
@@ -2099,7 +2096,7 @@ name = "cdk-frost-bip32"
 version = "0.18.0"
 dependencies = [
  "bitcoin",
- "cdk-bdk",
+ "cdk-bitcoin-wallet",
  "cdk-frost",
  "sha2 0.10.9",
  "thiserror 2.0.21",

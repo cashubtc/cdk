@@ -308,7 +308,7 @@ impl FederationTransactionBroadcaster {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfirmationPollDecision {
     WaitOrDone,
-    SubmitConfirmed(cdk_bdk::FederatedTransactionConfirmation),
+    SubmitConfirmed(cdk_bitcoin_wallet::FederatedTransactionConfirmation),
     NotConfirmed,
 }
 
@@ -316,7 +316,7 @@ fn confirmation_observation_action(
     accepted: &FederationAcceptedTransaction,
     broadcast: &cdk::federation::FederationTransactionBroadcastState,
     observer: cdk::federation::MemberId,
-    confirmation: Option<cdk_bdk::FederatedTransactionConfirmation>,
+    confirmation: Option<cdk_bitcoin_wallet::FederatedTransactionConfirmation>,
 ) -> ConfirmationPollDecision {
     if accepted.state == FederationAcceptedTransactionState::Confirmed {
         return ConfirmationPollDecision::WaitOrDone;
@@ -351,7 +351,7 @@ fn confirmation_observation_action(
 fn wallet_for_transaction<'a>(
     state: &'a FederationNode,
     accepted: &FederationAcceptedTransaction,
-) -> Option<&'a cdk_bdk::FederatedBdkWallet> {
+) -> Option<&'a cdk_bitcoin_wallet::FederatedBdkWallet> {
     state.federation.onchain_wallets().iter().find(|wallet| {
         let scope = wallet.scope();
         scope.root_key_epoch() == accepted.proposal.scope.root_key_epoch
@@ -424,34 +424,34 @@ fn rebroadcast_is_eligible(
 }
 
 fn classify_broadcast_attempt(
-    result: Result<cdk_bdk::BroadcastOutcome, cdk_bdk::BroadcastFailure>,
+    result: Result<cdk_bitcoin_wallet::BroadcastOutcome, cdk_bitcoin_wallet::BroadcastFailure>,
 ) -> (
     FederationTransactionBroadcastResult,
     Option<String>,
     Duration,
 ) {
     match result {
-        Ok(cdk_bdk::BroadcastOutcome::Accepted) => (
+        Ok(cdk_bitcoin_wallet::BroadcastOutcome::Accepted) => (
             FederationTransactionBroadcastResult::Accepted,
             None,
             BROADCAST_SUCCESS_RECHECK_DELAY,
         ),
-        Ok(cdk_bdk::BroadcastOutcome::AlreadyKnown) => (
+        Ok(cdk_bitcoin_wallet::BroadcastOutcome::AlreadyKnown) => (
             FederationTransactionBroadcastResult::AlreadyKnown,
             None,
             BROADCAST_SUCCESS_RECHECK_DELAY,
         ),
         Err(failure) => {
             let (result, delay) = match failure.kind {
-                cdk_bdk::BroadcastErrorKind::Rejected => (
+                cdk_bitcoin_wallet::BroadcastErrorKind::Rejected => (
                     FederationTransactionBroadcastResult::Rejected,
                     BROADCAST_REJECTION_RECHECK_DELAY,
                 ),
-                cdk_bdk::BroadcastErrorKind::Transient => (
+                cdk_bitcoin_wallet::BroadcastErrorKind::Transient => (
                     FederationTransactionBroadcastResult::Transient,
                     BROADCAST_RETRY_DELAY,
                 ),
-                cdk_bdk::BroadcastErrorKind::Unknown => (
+                cdk_bitcoin_wallet::BroadcastErrorKind::Unknown => (
                     FederationTransactionBroadcastResult::Unknown,
                     BROADCAST_RETRY_DELAY,
                 ),
@@ -482,12 +482,12 @@ mod tests {
     fn every_existing_bdk_broadcast_class_maps_to_federation_state() {
         for (backend, expected, expected_delay) in [
             (
-                Ok(cdk_bdk::BroadcastOutcome::Accepted),
+                Ok(cdk_bitcoin_wallet::BroadcastOutcome::Accepted),
                 FederationTransactionBroadcastResult::Accepted,
                 BROADCAST_SUCCESS_RECHECK_DELAY,
             ),
             (
-                Ok(cdk_bdk::BroadcastOutcome::AlreadyKnown),
+                Ok(cdk_bitcoin_wallet::BroadcastOutcome::AlreadyKnown),
                 FederationTransactionBroadcastResult::AlreadyKnown,
                 BROADCAST_SUCCESS_RECHECK_DELAY,
             ),
@@ -499,23 +499,23 @@ mod tests {
         }
         for (kind, expected, expected_delay) in [
             (
-                cdk_bdk::BroadcastErrorKind::Rejected,
+                cdk_bitcoin_wallet::BroadcastErrorKind::Rejected,
                 FederationTransactionBroadcastResult::Rejected,
                 BROADCAST_REJECTION_RECHECK_DELAY,
             ),
             (
-                cdk_bdk::BroadcastErrorKind::Transient,
+                cdk_bitcoin_wallet::BroadcastErrorKind::Transient,
                 FederationTransactionBroadcastResult::Transient,
                 BROADCAST_RETRY_DELAY,
             ),
             (
-                cdk_bdk::BroadcastErrorKind::Unknown,
+                cdk_bitcoin_wallet::BroadcastErrorKind::Unknown,
                 FederationTransactionBroadcastResult::Unknown,
                 BROADCAST_RETRY_DELAY,
             ),
         ] {
             let (result, detail, delay) =
-                classify_broadcast_attempt(Err(cdk_bdk::BroadcastFailure {
+                classify_broadcast_attempt(Err(cdk_bitcoin_wallet::BroadcastFailure {
                     kind,
                     message: "backend response".to_string(),
                 }));
@@ -524,12 +524,13 @@ mod tests {
             assert_eq!(delay, expected_delay);
         }
 
-        let (ambiguous, _, _) = classify_broadcast_attempt(Err(cdk_bdk::BroadcastFailure {
-            kind: cdk_bdk::BroadcastErrorKind::Unknown,
-            message: "response lost".to_string(),
-        }));
+        let (ambiguous, _, _) =
+            classify_broadcast_attempt(Err(cdk_bitcoin_wallet::BroadcastFailure {
+                kind: cdk_bitcoin_wallet::BroadcastErrorKind::Unknown,
+                message: "response lost".to_string(),
+            }));
         let (recovered, _, _) =
-            classify_broadcast_attempt(Ok(cdk_bdk::BroadcastOutcome::AlreadyKnown));
+            classify_broadcast_attempt(Ok(cdk_bitcoin_wallet::BroadcastOutcome::AlreadyKnown));
         assert_eq!(ambiguous, FederationTransactionBroadcastResult::Unknown);
         assert_eq!(
             recovered,
