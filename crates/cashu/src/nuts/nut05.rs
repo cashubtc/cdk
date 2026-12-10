@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::nut00::transaction::{
-    blinded_outputs, proof_inputs, Error as TransactionError, Transaction, TransactionOutput,
+    blinded_outputs, proof_inputs, proof_inputs_with_ys, Error as TransactionError, Transaction,
+    TransactionOutput,
 };
 use super::nut00::{
     strip_wallet_metadata, BlindSignature, BlindedMessage, CurrencyUnit, PaymentMethod, Proofs,
 };
+use super::nut01::ProofId;
 use crate::nut00::KnownMethod;
 #[cfg(feature = "mint")]
 use crate::quote_id::QuoteId;
@@ -167,6 +169,23 @@ where
         }];
         outputs.extend(blinded_outputs(self.outputs.as_deref().unwrap_or_default()));
         Transaction::new(proof_inputs(&self.inputs)?, outputs)
+    }
+
+    /// Build the transcript using the fee option selected on the stored quote,
+    /// reusing precomputed input `Y` values in input order.
+    pub fn transaction_with_fee_index_and_ys(
+        &self,
+        quote_amount: Amount,
+        fee_index: Option<u32>,
+        ys: &[ProofId],
+    ) -> Result<Transaction, TransactionError> {
+        let mut outputs = vec![TransactionOutput::MeltQuote {
+            amount: quote_amount,
+            quote_id: self.quote.to_string(),
+            fee_index,
+        }];
+        outputs.extend(blinded_outputs(self.outputs.as_deref().unwrap_or_default()));
+        Transaction::new(proof_inputs_with_ys(&self.inputs, ys)?, outputs)
     }
 }
 

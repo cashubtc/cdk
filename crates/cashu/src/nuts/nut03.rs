@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::nut00::transaction::{
-    blinded_outputs, proof_inputs, Error as TransactionError, Transaction,
+    blinded_outputs, proof_inputs, proof_inputs_with_ys, Error as TransactionError, Transaction,
 };
 #[cfg(feature = "wallet")]
 use super::nut00::PreMintSecrets;
 use super::nut00::{strip_wallet_metadata, BlindSignature, BlindedMessage, Proofs};
+use super::nut01::ProofId;
 use crate::Amount;
 
 /// NUT03 Error
@@ -83,6 +84,14 @@ impl SwapRequest {
     /// The swap's transaction: proof inputs to blinded outputs
     pub fn transaction(&self) -> Result<Transaction, TransactionError> {
         Transaction::new(proof_inputs(&self.inputs)?, blinded_outputs(&self.outputs))
+    }
+
+    /// The swap's transaction, reusing precomputed input `Y` values in input order
+    pub fn transaction_with_ys(&self, ys: &[ProofId]) -> Result<Transaction, TransactionError> {
+        Transaction::new(
+            proof_inputs_with_ys(&self.inputs, ys)?,
+            blinded_outputs(&self.outputs),
+        )
     }
 
     /// Total value of proofs in [`SwapRequest`]
@@ -264,5 +273,22 @@ mod tests {
         assert!(input.get("dleq").is_none());
         assert!(input.get("p2pk_e").is_none());
         assert_eq!(input.get("witness"), Some(&expected_witness));
+    }
+
+    #[test]
+    fn test_swap_request_transaction_with_ys_matches_transaction() {
+        use crate::nuts::nut00::ProofsMethods;
+
+        let req: SwapRequest = serde_json::from_str(SWAP_REQUEST_JSON).unwrap();
+        let ys = req.inputs().ys().unwrap();
+
+        assert_eq!(
+            req.transaction_with_ys(&ys).unwrap(),
+            req.transaction().unwrap()
+        );
+        assert!(matches!(
+            req.transaction_with_ys(&ys[..1]),
+            Err(TransactionError::YCountMismatch { proofs: 2, ys: 1 })
+        ));
     }
 }
