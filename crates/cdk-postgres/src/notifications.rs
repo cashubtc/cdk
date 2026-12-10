@@ -1,6 +1,9 @@
 //! PostgreSQL's committed mint state feed.
 
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use cdk_common::database::mint::{MintStateChange, MintStateChanges};
 use cdk_common::database::Error;
@@ -11,6 +14,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::{AsyncMessage, Client, Connection};
 
 use super::{PgConfig, SslMode};
+
+/// How long the notification session may stay quiet before it is probed.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a probe may take before the session counts as dead.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Ping = Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + Send>>;
 
 pub(super) async fn subscribe(config: &PgConfig) -> Result<MintStateChanges, Error> {
     let (connection_config, tls) = config.driver_config()?;
@@ -85,17 +95,58 @@ where
 
     // The feed owns its dedicated session. Dropping it closes the session
     // without leaving a connection driver or an unbounded queue behind.
+    //
+    // A LISTEN session only reads, so a server or network path that vanishes
+    // without resetting the connection would leave it waiting for hours. The
+    // feed therefore probes the session whenever it has been quiet, and ends
+    // with an error if a probe does not answer in time.
+    let client = Arc::new(client);
+    let state = (client, connection, None::<Ping>);
     Ok(Box::pin(stream::unfold(
-        (client, connection),
-        |(client, mut connection)| async {
+        state,
+        |(client, mut connection, mut ping)| async move {
             loop {
-                let message = poll_fn(|cx| connection.poll_message(cx)).await?;
-                let item = match message {
-                    Ok(AsyncMessage::Notification(notification)) => decode(notification.payload()),
-                    Ok(_) => continue,
-                    Err(err) => Err(db_error(err)),
+                let probe = async {
+                    match ping.as_mut() {
+                        Some(ping) => tokio::time::timeout(PING_TIMEOUT, ping).await,
+                        None => {
+                            tokio::time::sleep(PING_INTERVAL).await;
+                            Ok(Ok(()))
+                        }
+                    }
                 };
-                return Some((item, (client, connection)));
+                tokio::select! {
+                    message = poll_fn(|cx| connection.poll_message(cx)) => {
+                        let item = match message? {
+                            Ok(AsyncMessage::Notification(notification)) => {
+                                decode(notification.payload())
+                            }
+                            Ok(_) => continue,
+                            Err(err) => Err(db_error(err)),
+                        };
+                        return Some((item, (client, connection, ping)));
+                    }
+                    result = probe => match (ping.take(), result) {
+                        // Quiet for a full interval: start a probe.
+                        (None, _) => {
+                            let client = client.clone();
+                            ping = Some(Box::pin(async move {
+                                client.simple_query("").await.map(|_| ())
+                            }));
+                        }
+                        (Some(_), Ok(Ok(()))) => {}
+                        (Some(_), Ok(Err(err))) => {
+                            return Some((Err(db_error(err)), (client, connection, None)));
+                        }
+                        (Some(_), Err(_)) => {
+                            let err = Error::Internal(
+                                "PostgreSQL notification connection stopped responding"
+                                    .to_string(),
+                            );
+                            return Some((Err(err), (client, connection, None)));
+                        }
+                    },
+                }
             }
         },
     )))
