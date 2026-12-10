@@ -80,8 +80,11 @@ impl Mint {
             // (NUT-00 signing rule), on the work pool
             let input_digests = match has_v3_inputs(input_proofs) {
                 true => {
-                    self.verify_v3_proof_inputs(swap_request.transaction()?, input_proofs.clone())
-                        .await?
+                    self.verify_v3_proof_inputs(
+                        swap_request.transaction_with_ys(input_verification.ys())?,
+                        input_proofs.clone(),
+                    )
+                    .await?
                 }
                 false => Vec::new(),
             };

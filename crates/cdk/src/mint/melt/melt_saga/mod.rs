@@ -200,6 +200,7 @@ impl MeltSaga<Initial> {
     async fn verify_v3_inputs(
         &self,
         melt_request: &MeltRequest<QuoteId>,
+        input_ys: &[ProofId],
         payment_method: &cdk_common::PaymentMethod,
     ) -> Result<VerifiedV3Inputs, Error> {
         let mut quote = self
@@ -216,8 +217,11 @@ impl MeltSaga<Initial> {
         }
 
         let (amount, fee_index) = v3_quote_binding(&quote)?;
-        let transaction =
-            melt_request.transaction_with_fee_index(amount.clone().into(), fee_index)?;
+        let transaction = melt_request.transaction_with_fee_index_and_ys(
+            amount.clone().into(),
+            fee_index,
+            input_ys,
+        )?;
         let digests = self
             .mint
             .verify_v3_proof_inputs(transaction, melt_request.inputs().clone())
@@ -310,7 +314,10 @@ impl MeltSaga<Initial> {
         // Verify the v3 inputs' witnesses (NUT-00 signing rule) before any
         // lock is taken: the work is expensive and runs on the work pool.
         let verified_v3 = match has_v3_inputs(melt_request.inputs()) {
-            true => Some(self.verify_v3_inputs(melt_request, &payment_method).await?),
+            true => Some(
+                self.verify_v3_inputs(melt_request, &input_ys, &payment_method)
+                    .await?,
+            ),
             false => None,
         };
 
