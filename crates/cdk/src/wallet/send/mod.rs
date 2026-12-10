@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 
+use cdk_common::wallet::{SendSagaState, WalletSaga, WalletSagaState};
 use cdk_common::Id;
 use tracing::instrument;
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use uuid::Uuid;
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::{Proofs, Token};
-use crate::{Amount, Error, Wallet};
+use crate::{ensure_cdk, Amount, Error, Wallet};
 
 pub(crate) mod saga;
 
@@ -101,9 +102,7 @@ impl PreparedSend<'_> {
 
     /// Cancel the prepared send and release reserved proofs
     pub async fn cancel(self) -> Result<(), Error> {
-        self.wallet
-            .cancel_send(self.operation_id, self.proofs_to_swap, self.proofs_to_send)
-            .await
+        self.wallet.cancel_send(self.operation_id).await
     }
 }
 
@@ -221,35 +220,55 @@ impl Wallet {
         Ok(token)
     }
 
-    /// Internal method called by `PreparedSend::cancel` with cached data.
+    /// Reject an operation that is not a prepared send this wallet owns.
+    ///
+    /// A cancel reaches compensation without building a saga, so this is all
+    /// that stands between it and a token the operation already created.
+    fn ensure_send_saga_state(
+        &self,
+        saga: &WalletSaga,
+        expected: SendSagaState,
+    ) -> Result<(), Error> {
+        ensure_cdk!(
+            saga.mint_url == self.mint_url && saga.unit == self.unit,
+            Error::InvalidOperationState
+        );
+
+        let WalletSagaState::Send(state) = saga.state else {
+            return Err(Error::InvalidOperationState);
+        };
+
+        ensure_cdk!(state == expected, Error::InvalidOperationState);
+        Ok(())
+    }
+
+    /// Internal method called by `PreparedSend::cancel`.
     ///
     /// Not intended for direct use - use [`PreparedSend::cancel`] instead.
+    ///
+    /// Releases what the operation owns in storage, under the claim a confirm
+    /// takes, so a cancel cannot hand back inputs a confirm in flight is
+    /// already swapping.
     #[doc(hidden)]
-    #[instrument(skip(self, proofs_to_swap, proofs_to_send))]
-    pub async fn cancel_send(
-        &self,
-        operation_id: Uuid,
-        proofs_to_swap: Proofs,
-        proofs_to_send: Proofs,
-    ) -> Result<(), Error> {
+    #[instrument(skip(self))]
+    pub async fn cancel_send(&self, operation_id: Uuid) -> Result<(), Error> {
+        tracing::info!("Cancelling prepared send for operation {}", operation_id);
+
         let db_saga = self
             .localstore
             .get_saga(&operation_id)
             .await?
-            .ok_or(Error::Custom("Saga not found".to_string()))?;
+            .ok_or(Error::InvalidOperationState)?;
+        self.ensure_send_saga_state(&db_saga, SendSagaState::ProofsReserved)?;
 
-        let saga = SendSaga::from_prepared(
-            self,
-            operation_id,
-            Amount::ZERO,           // Dummy
-            SendOptions::default(), // Dummy
-            proofs_to_swap,
-            proofs_to_send,
-            Amount::ZERO, // Dummy
-            Amount::ZERO, // Dummy
-            db_saga,
-        )?;
-        saga.cancel().await
+        if !self
+            .claim_and_compensate_send(&operation_id, &[SendSagaState::ProofsReserved])
+            .await?
+        {
+            return Err(Error::ConcurrentUpdate);
+        }
+
+        Ok(())
     }
 
     /// Returns operation IDs for pending sends (tokens created but not claimed).

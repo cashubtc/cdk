@@ -13,6 +13,7 @@ use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::{SqliteBackend, SqliteConfig, SqliteConnection, SqliteTransaction};
 use tokio::sync::oneshot;
 
+use crate::wallet::swap::SwapFailure;
 use crate::wallet::test_utils::{
     create_test_wallet_with_mock_seed, test_keyset, test_keyset_id, test_melt_quote, test_mint_url,
     test_proof_info, MockMintConnector,
@@ -522,10 +523,14 @@ async fn swap_create_swap_failure_compensates_reservation_and_saga() {
             None,
             false,
             false,
+            parent_op_id,
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, crate::Error::Database(_)));
+    assert!(matches!(
+        err,
+        SwapFailure::InputsUnspent(crate::Error::Database(_))
+    ));
 
     let stored_b = db.get_proofs_by_ys(vec![proof_b.y]).await.unwrap();
     assert_eq!(stored_b.len(), 1);

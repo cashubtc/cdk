@@ -9,6 +9,22 @@ use crate::nuts::{Id, KeySet, KeySetInfo, Keys, Proofs, Token};
 use crate::wallet::mint_metadata_cache::{MintMetadata, RefreshOutcome};
 use crate::{ensure_cdk, Error, Wallet};
 
+/// A failure [`Wallet::retry_on_inactive_keyset`] can read a mint rejection
+/// out of.
+///
+/// A swap reports whether the mint may hold its inputs alongside the error, so
+/// the retry has to reach the error through either shape.
+pub(crate) trait RetryableFailure {
+    /// The mint error the retry decision reads.
+    fn error(&self) -> &Error;
+}
+
+impl RetryableFailure for Error {
+    fn error(&self) -> &Error {
+        self
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct KeysetSnapshot {
     pub(crate) metadata: Arc<MintMetadata>,
@@ -282,16 +298,17 @@ impl Wallet {
     ///
     /// Use this around any code path that selects the active keyset, builds
     /// outputs, and posts them to the mint.
-    pub(crate) async fn retry_on_inactive_keyset<F, Fut, T>(&self, f: F) -> Result<T, Error>
+    pub(crate) async fn retry_on_inactive_keyset<F, Fut, T, E>(&self, f: F) -> Result<T, E>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<T, Error>>,
+        Fut: std::future::Future<Output = Result<T, E>>,
+        E: RetryableFailure,
     {
         match f().await {
-            Err(err @ (Error::InactiveKeyset | Error::ExpiredKeyset)) => {
+            Err(err) if matches!(err.error(), Error::InactiveKeyset | Error::ExpiredKeyset) => {
                 tracing::info!(
                     "Mint rejected outputs ({}), refreshing keysets and retrying",
-                    err
+                    err.error()
                 );
 
                 let old_active = match self
@@ -1170,7 +1187,7 @@ mod tests {
                 let call_count = call_count_clone.clone();
                 async move {
                     call_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(99u32)
+                    Ok::<u32, Error>(99u32)
                 }
             })
             .await;

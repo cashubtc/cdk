@@ -43,7 +43,7 @@ use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::{nut10, Proofs, SpendingConditions, State};
+use crate::nuts::{nut10, Proofs, SpendingConditions, State, SwapResponse};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
@@ -51,7 +51,7 @@ use crate::wallet::saga::{
     add_compensation, clear_compensations, execute_compensations, new_compensations, Compensations,
     RevertProofReservation as RevertSwapProofReservation,
 };
-use crate::wallet::swap::ProofReservation;
+use crate::wallet::swap::{ProofReservation, SwapFailure};
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod resume;
@@ -93,9 +93,10 @@ impl<'a> SwapSaga<'a, Initial> {
     ///
     /// On reservation or swap-creation failure, executes compensations to delete
     /// the persisted saga record and release any proofs owned by this operation.
-    /// When `proof_reservation` is [`ProofReservation::Skip`], the swap does
-    /// not own the proof reservation and skips both the reservation call and
-    /// the corresponding compensation registration.
+    /// When `proof_reservation` is [`ProofReservation::Skip`], the parent saga
+    /// owns the proof lifecycle, so the swap skips both the reservation call and
+    /// the corresponding compensation, and stores the send outputs against the
+    /// parent.
     #[instrument(skip_all)]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare(
@@ -216,7 +217,7 @@ impl<'a> SwapSaga<'a, Initial> {
                             tracing::warn!("Failed to compensate swap prepare: {}", e);
                         }
                     }
-                    ProofReservation::Skip => {
+                    ProofReservation::Skip(_) => {
                         if let Err(e) = self
                             .wallet
                             .localstore
@@ -250,6 +251,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 spending_conditions,
                 pre_swap,
                 saga,
+                proof_reservation,
             },
         })
     }
@@ -260,44 +262,88 @@ impl<'a> SwapSaga<'a, Prepared> {
     ///
     /// Updates saga state for recovery, posts swap to mint, constructs new
     /// proofs from response, updates database, and deletes saga record.
+    ///
+    /// The outputs and the inputs turning Spent go out as one `update_proofs`
+    /// call, which the database trait requires to be atomic. A nested swap
+    /// stores its outputs against the parent, so a write that landed the
+    /// outputs without the input states would leave the parent releasing
+    /// inputs the mint has already spent.
+    ///
+    /// The verdict a failure carries is decided by phase, not by the call that
+    /// produced it. Nothing in [`Self::request_swap`] spends the inputs, apart
+    /// from a request the mint answered ambiguously, and everything in
+    /// [`Self::store_swap_outputs`] runs on a response the mint has already
+    /// signed, so a step added there is unknown by construction.
     #[instrument(skip_all)]
-    pub async fn execute(mut self) -> Result<SwapSaga<'a, Finalized>, Error> {
+    pub async fn execute(mut self) -> Result<SwapSaga<'a, Finalized>, SwapFailure> {
         tracing::info!(
             "Executing swap for operation {}",
             self.state_data.operation_id
         );
 
-        let mint_url = &self.wallet.mint_url;
-        let unit = &self.wallet.unit;
-        let operation_id = self.state_data.operation_id;
+        let swap_response = self.request_swap().await?;
 
+        self.store_swap_outputs(swap_response)
+            .await
+            .map_err(SwapFailure::MintStateUnknown)
+    }
+
+    /// Record that the request is going out, then post it.
+    ///
+    /// A definitive rejection spends nothing, so it compensates here and
+    /// reports the inputs unspent. An ambiguous one leaves the compensations
+    /// queued for recovery.
+    async fn request_swap(&mut self) -> Result<SwapResponse, SwapFailure> {
         let mut saga = self.state_data.saga.clone();
         saga.update_state(WalletSagaState::Swap(SwapSagaState::SwapRequested));
         if let OperationData::Swap(ref mut data) = saga.data {
             data.blinded_messages = Some(self.state_data.pre_swap.swap_request.outputs().clone());
         }
 
-        if !self.wallet.localstore.update_saga(saga).await? {
-            return Err(Error::ConcurrentUpdate);
+        let claimed = self
+            .wallet
+            .localstore
+            .update_saga(saga)
+            .await
+            .map_err(|err| SwapFailure::InputsUnspent(err.into()))?;
+        if !claimed {
+            return Err(SwapFailure::InputsUnspent(Error::ConcurrentUpdate));
         }
 
-        let swap_response = match self
+        match self
             .wallet
             .client
             .post_swap(self.state_data.pre_swap.swap_request.clone())
             .await
         {
-            Ok(response) => response,
+            Ok(response) => Ok(response),
             Err(err) => {
                 if err.is_definitive_failure() {
                     tracing::error!("Failed to post swap request (definitive): {}", err);
-                    execute_compensations(&mut self.compensations).await?;
+                    execute_compensations(&mut self.compensations)
+                        .await
+                        .map_err(SwapFailure::InputsUnspent)?;
+                    Err(SwapFailure::InputsUnspent(err))
                 } else {
                     tracing::warn!("Failed to post swap request (ambiguous): {}.", err,);
+                    Err(SwapFailure::MintStateUnknown(err))
                 }
-                return Err(err);
             }
-        };
+        }
+    }
+
+    /// Turn a signed response into proofs, and store them with the inputs the
+    /// mint spent.
+    ///
+    /// Every failure here leaves the mint holding the inputs, so the caller
+    /// must not release them.
+    async fn store_swap_outputs(
+        mut self,
+        swap_response: SwapResponse,
+    ) -> Result<SwapSaga<'a, Finalized>, Error> {
+        let mint_url = &self.wallet.mint_url;
+        let unit = &self.wallet.unit;
+        let operation_id = self.state_data.operation_id;
 
         let active_keyset_id = self.state_data.pre_swap.pre_mint_secrets.keyset_id;
         let active_keys = self
@@ -376,11 +422,22 @@ impl<'a> SwapSaga<'a, Prepared> {
                     }
                 }
 
+                let owner = match self.state_data.proof_reservation {
+                    ProofReservation::Reserve => None,
+                    ProofReservation::Skip(parent) => Some(parent),
+                };
                 let send_proofs_info = proofs_to_send
                     .clone()
                     .into_iter()
                     .map(|proof| {
-                        ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        ProofInfo::new_with_operations(
+                            proof,
+                            mint_url.clone(),
+                            State::Reserved,
+                            unit.clone(),
+                            owner,
+                            None,
+                        )
                     })
                     .collect::<Result<Vec<ProofInfo>, _>>()?;
                 added_proofs = send_proofs_info;
@@ -416,14 +473,28 @@ impl<'a> SwapSaga<'a, Prepared> {
                 derivation_by_secret.get(&proof_info.proof.secret).copied();
         }
 
-        // Add new proofs and mark input proofs as Spent (don't delete them)
+        let mut spent_inputs = self
+            .wallet
+            .localstore
+            .get_proofs_by_ys(self.state_data.input_ys.clone())
+            .await?;
+        for proof_info in &mut spent_inputs {
+            proof_info.state = State::Spent;
+            proof_info.used_by_operation = None;
+        }
+        if spent_inputs.len() != self.state_data.input_ys.len() {
+            tracing::warn!(
+                "Swap {} found {} stored rows for {} inputs the mint spent, so the rest stay unmarked",
+                operation_id,
+                spent_inputs.len(),
+                self.state_data.input_ys.len()
+            );
+        }
+        added_proofs.extend(spent_inputs);
+
         self.wallet
             .localstore
             .update_proofs(added_proofs, vec![])
-            .await?;
-        self.wallet
-            .localstore
-            .update_proofs_state(self.state_data.input_ys.clone(), State::Spent)
             .await?;
 
         clear_compensations(&mut self.compensations).await;
@@ -469,7 +540,7 @@ mod tests {
     use crate::amount::SplitTarget;
     use crate::nuts::nut00::ProofsMethods;
     use crate::nuts::{BlindSignature, Proofs, SecretKey as Nut01SecretKey, SwapResponse};
-    use crate::wallet::swap::ProofReservation;
+    use crate::wallet::swap::{ProofReservation, SwapFailure};
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, test_keyset_id, test_mint_url,
         test_proof_info, MockMintConnector,
@@ -626,7 +697,7 @@ mod tests {
                 None,
                 false,
                 false,
-                ProofReservation::Skip,
+                ProofReservation::Skip(parent_op_id),
             )
             .await
             .unwrap();
@@ -646,6 +717,76 @@ mod tests {
         assert!(
             prepared.compensations.is_empty(),
             "No compensation should be registered when skipping reservation"
+        );
+    }
+
+    /// Build a swap over one reserved proof and fail its request with `err`.
+    ///
+    /// The verdict the swap reports decides whether a parent saga may release
+    /// the inputs, so each rejection kind is checked against the reservation it
+    /// leaves behind.
+    async fn swap_failure_for_rejection(err: Error) -> (Wallet, SwapFailure) {
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(test_keyset_id(), 16, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let input_proofs = wallet.get_unspent_proofs().await.unwrap();
+        let prepared = SwapSaga::new(&wallet)
+            .prepare(
+                None,
+                SplitTarget::default(),
+                input_proofs,
+                None,
+                false,
+                false,
+                ProofReservation::Reserve,
+            )
+            .await
+            .expect("the wallet can fund the swap");
+
+        mock_client.set_post_swap_response(Err(err));
+
+        let failure = prepared
+            .execute()
+            .await
+            .expect_err("the mint rejected the request");
+
+        (wallet, failure)
+    }
+
+    #[tokio::test]
+    async fn test_a_definitive_rejection_reports_the_inputs_unspent() {
+        let (wallet, failure) =
+            swap_failure_for_rejection(Error::HttpError(Some(400), "bad request".to_string()))
+                .await;
+
+        assert!(
+            matches!(failure, SwapFailure::InputsUnspent(_)),
+            "a rejection that spends nothing has to stay releasable, got: {failure:?}"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the swap compensates its own reservation on a definitive rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_ambiguous_rejection_reports_the_mint_state_unknown() {
+        let (wallet, failure) = swap_failure_for_rejection(Error::Timeout).await;
+
+        assert!(
+            matches!(failure, SwapFailure::MintStateUnknown(_)),
+            "a request the mint may have taken must not be releasable, got: {failure:?}"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::from(16),
+            "the inputs stay reserved for recovery to settle"
         );
     }
 
@@ -693,7 +834,10 @@ mod tests {
 
         let result = prepared.execute().await;
 
-        assert!(matches!(result, Err(Error::InvalidMintResponse(_))));
+        assert!(matches!(
+            result,
+            Err(SwapFailure::MintStateUnknown(Error::InvalidMintResponse(_)))
+        ));
     }
 
     /// A wallet holding a single 16 sat proof from a mock mint that signs the
@@ -721,7 +865,8 @@ mod tests {
         amount_split_target: SplitTarget,
         input_fee_ppk: u64,
         include_fees: bool,
-    ) -> Proofs {
+        proof_reservation: ProofReservation,
+    ) -> (Wallet, Proofs) {
         let (wallet, mock_client) = wallet_with_16_sat_proof(input_fee_ppk).await;
 
         let input_proofs = wallet.get_unspent_proofs().await.unwrap();
@@ -733,7 +878,7 @@ mod tests {
                 None,
                 false,
                 include_fees,
-                ProofReservation::Reserve,
+                proof_reservation,
             )
             .await
             .expect("prepare swap saga");
@@ -761,18 +906,26 @@ mod tests {
         };
         mock_client.set_post_swap_response(Ok(SwapResponse { signatures }));
 
-        prepared
+        let send_proofs = prepared
             .execute()
             .await
             .expect("execute swap saga")
             .into_send_proofs()
-            .expect("swap with an amount returns send proofs")
+            .expect("swap with an amount returns send proofs");
+
+        (wallet, send_proofs)
     }
 
     #[tokio::test]
     async fn test_swap_with_split_target_sends_requested_amount() {
-        let send_proofs =
-            swap_16_sat_proof(10, SplitTarget::Value(Amount::from(1)), 0, false).await;
+        let (_wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::Value(Amount::from(1)),
+            0,
+            false,
+            ProofReservation::Reserve,
+        )
+        .await;
 
         assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(10));
     }
@@ -781,10 +934,60 @@ mod tests {
     async fn test_swap_with_include_fees_sends_redemption_fee() {
         // 1 sat per input: 10 sat splits into [8, 2], so the receiver needs 2 sat
         // on top of the amount to redeem the send proofs.
-        let send_proofs = swap_16_sat_proof(10, SplitTarget::default(), 1000, true).await;
+        let (_wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::default(),
+            1000,
+            true,
+            ProofReservation::Reserve,
+        )
+        .await;
 
         assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(12));
         assert_eq!(send_proofs.len(), 2);
+    }
+
+    /// The swap deletes its own saga row on success, so outputs it leaves
+    /// unowned can never be released. A nested swap hands them to the parent
+    /// that asked for them, whose `release_proofs` is the only thing that can
+    /// still reach them.
+    #[tokio::test]
+    async fn test_nested_swap_stores_send_outputs_against_the_parent() {
+        let parent_op_id = uuid::Uuid::new_v4();
+        let (wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::default(),
+            0,
+            false,
+            ProofReservation::Skip(parent_op_id),
+        )
+        .await;
+
+        let stored = wallet
+            .localstore
+            .get_proofs_by_ys(send_proofs.ys().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), send_proofs.len());
+        for proof_info in &stored {
+            assert_eq!(proof_info.state, State::Reserved);
+            assert_eq!(
+                proof_info.used_by_operation,
+                Some(parent_op_id),
+                "the parent saga has to own what its swap produced"
+            );
+        }
+
+        wallet
+            .localstore
+            .release_proofs(&parent_op_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the parent can release the outputs it owns"
+        );
     }
 
     #[tokio::test]

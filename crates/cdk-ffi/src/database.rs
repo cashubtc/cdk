@@ -159,7 +159,11 @@ pub trait WalletDatabase: Send + Sync {
 
     // ========== Write methods ==========
 
-    /// Update the proofs in storage by adding new proofs or removing proofs by their Y value
+    /// Atomically add proofs and remove proofs by their Y value.
+    ///
+    /// A swap stores its outputs in the call that marks its inputs spent. A
+    /// database that lands one half alone releases inputs the mint has taken,
+    /// or strands outputs nothing can recover.
     async fn update_proofs(
         &self,
         added: Vec<ProofInfo>,
@@ -710,8 +714,6 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
             .transpose()
             .map_err(into_database_error)
     }
-
-    // Write methods (non-transactional)
 
     async fn update_proofs(
         &self,

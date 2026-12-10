@@ -56,6 +56,16 @@ pub enum FfiError {
         /// Human-readable message of the underlying error.
         error_message: String,
     },
+
+    /// A prepared send or melt that another call owns, or one that is past the
+    /// point where a second call can reach it.
+    ///
+    /// Prepare the operation again to get a handle that owns its own proofs.
+    #[error("Prepared operation {operation_id} was already used")]
+    PreparedOperationUsed {
+        /// Operation that the first call owns.
+        operation_id: String,
+    },
 }
 
 impl FfiError {

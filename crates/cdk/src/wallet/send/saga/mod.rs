@@ -9,30 +9,35 @@
 //!                                  Normal Flow
 //!                                  ===========
 //!
-//! [saga created] ──► ProofsReserved ──► TokenCreated ──► [recipient claims] ──► [completed]
-//!                                            │
-//!                                            └──► [user revokes]
-//!                                                       │
-//!                                                       ├─ proofs already spent ──► [completed] + error
-//!                                                       │
-//!                                                       └─ proofs not spent
-//!                                                                 │
-//!                                                                 ▼
-//!                                                           RollingBack
-//!                                                                 │
-//!                                                       ┌─────────┴─────────┐
-//!                                                       │                   │
-//!                                                  swap succeeds       swap fails
-//!                                                       │                   │
-//!                                                       ▼                   ▼
-//!                                                  [completed]        TokenCreated
-//!                                                (proofs reclaimed)   (revert, retry)
+//! [saga created] ──► ProofsReserved ──► Confirming ──► TokenCreated ──► [recipient claims] ──► [completed]
+//!                                                           │
+//!                                                           └──► [user revokes]
+//!                                                                      │
+//!                                                                      ├─ proofs already spent ──► [completed] + error
+//!                                                                      │
+//!                                                                      └─ proofs not spent
+//!                                                                                │
+//!                                                                                ▼
+//!                                                                          RollingBack
+//!                                                                                │
+//!                                                                      ┌─────────┴─────────┐
+//!                                                                      │                   │
+//!                                                                 swap succeeds       swap fails
+//!                                                                      │                   │
+//!                                                                      ▼                   ▼
+//!                                                                 [completed]        TokenCreated
+//!                                                               (proofs reclaimed)   (revert, retry)
 //!
 //!
 //!                                  Recovery Flow
 //!                                  =============
 //!
 //! ProofsReserved ─────────────────────────────────────────► [compensated]
+//!
+//! Confirming
+//!     ├─ inputs unspent ──────► [compensated]
+//!     ├─ inputs spent ────────► [compensated] (inputs recorded spent, not released)
+//!     └─ mint unreachable ────► [skipped]
 //!
 //! TokenCreated
 //!     ├─ proofs spent ────────► [completed] (recipient claimed)
@@ -50,6 +55,7 @@
 //! | State | Description |
 //! |-------|-------------|
 //! | `ProofsReserved` | Proofs selected and reserved for sending, ready to create token |
+//! | `Confirming` | A confirm owns the operation and is building the token, nested swap included |
 //! | `TokenCreated` | Token created and ready to share, proofs marked as pending spent awaiting claim |
 //! | `RollingBack` | Rollback in progress, reclaiming proofs via swap (transient state) |
 //!
@@ -81,9 +87,9 @@ use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
 use crate::wallet::keysets::active_keyset_ids;
 use crate::wallet::saga::{
-    add_compensation, execute_compensations, new_compensations, Compensations,
-    RevertProofReservation,
+    add_compensation, new_compensations, Compensations, RevertProofReservation,
 };
+use crate::wallet::swap::SwapFailure;
 use crate::wallet::util::merge_keyring_keys;
 use crate::wallet::SendKind;
 use crate::{Amount, Error, Wallet};
@@ -934,9 +940,10 @@ impl<'a> SendSaga<'a, Prepared> {
         }
 
         if saga.state != WalletSagaState::Send(SendSagaState::ProofsReserved) {
-            return Err(Error::Custom(
-                "Operation is not a prepared send".to_string(),
-            ));
+            return Err(Error::Custom(format!(
+                "Operation is not a prepared send, it is {}",
+                saga.state.state_str()
+            )));
         }
 
         Ok(Self {
@@ -994,9 +1001,30 @@ impl<'a> SendSaga<'a, Prepared> {
     ///
     /// Performs necessary swaps, marks proofs as pending spent, creates the
     /// token, and persists the saga in TokenCreated state.
+    ///
+    /// Claims the saga into `Confirming` before any of it. The nested swap
+    /// leaves the parent untouched while it runs, so a second confirm reading
+    /// a prepared send, or a cancel, would otherwise release the inputs under
+    /// a swap the mint is already settling and strand its outputs with no saga
+    /// to recover them.
+    ///
+    /// Sizes the swap on the fee quoted when the send was prepared. Whether a
+    /// keyset rotation since then leaves the recipient short of the requested
+    /// amount is not settled here, because the figure to check against is the
+    /// net value of the token the swap actually builds rather than of the split
+    /// this send was quoted.
+    ///
+    /// # Errors
+    ///
+    /// A failure releases the operation's proofs, the swap's outputs among
+    /// them, unless the swap reported that the mint may hold the inputs, which
+    /// only recovery can settle. A swap that failed before its request went out
+    /// released nothing and so is released here, which is most of what can go
+    /// wrong inside it. The release is best-effort because it only beats
+    /// recovery to the same work.
     #[instrument(skip(self), err)]
     pub async fn confirm(
-        mut self,
+        self,
         memo: Option<SendMemo>,
     ) -> Result<(Token, SendSaga<'a, TokenCreated>), Error> {
         let operation_id = self.state_data.operation_id;
@@ -1020,11 +1048,16 @@ impl<'a> SendSaga<'a, Prepared> {
             }
         }
 
-        let logic_res = async {
-            let total_send_fee = swap_fee + send_fee;
-            let mut final_proofs_to_send = proofs_to_send.clone();
+        let mut claimed = self.state_data.saga.clone();
+        claimed.update_state(WalletSagaState::Send(SendSagaState::Confirming));
+        if !self.wallet.localstore.update_saga(claimed.clone()).await? {
+            return Err(Error::ConcurrentUpdate);
+        }
 
-            let total_send_amount = amount + send_fee;
+        let mut swap_outcome_unknown = false;
+
+        let logic_res = async {
+            let mut final_proofs_to_send = proofs_to_send.clone();
 
             let mut counter_start = None;
             let mut counter_end = None;
@@ -1062,9 +1095,25 @@ impl<'a> SendSaga<'a, Prepared> {
                     return Err(Error::InsufficientFunds);
                 }
 
-                let swap_amount = total_send_amount
+                let keyset_id = self.wallet.active_keyset().await?.id;
+
+                let swap_amount = (amount + send_fee)
                     .checked_sub(final_proofs_to_send.total_amount()?)
                     .unwrap_or(Amount::ZERO);
+
+                let swap_inputs_total = proofs_to_swap.total_amount()?;
+                let swap_cost = swap_amount
+                    .checked_add(self.wallet.get_proofs_fee(&proofs_to_swap).await?.total)
+                    .ok_or(Error::AmountOverflow)?;
+                if swap_cost > swap_inputs_total {
+                    tracing::warn!(
+                        "Keyset {} prices this send at {}, past the {} reserved to swap",
+                        keyset_id,
+                        swap_cost,
+                        swap_inputs_total
+                    );
+                    return Err(Error::InsufficientFunds);
+                }
 
                 tracing::debug!("Swapping proofs; swap_amount={:?}", swap_amount);
 
@@ -1075,8 +1124,6 @@ impl<'a> SendSaga<'a, Prepared> {
                     crate::wallet::util::sign_proofs(&mut proofs_to_swap, &keys)?;
                 }
 
-                let keyset_id = self.wallet.active_keyset().await?.id;
-
                 // Capture counter start before swap
                 counter_start = Some(
                     self.wallet
@@ -1085,7 +1132,7 @@ impl<'a> SendSaga<'a, Prepared> {
                         .await?,
                 );
 
-                if let Some(swapped_proofs) = self
+                let swapped = self
                     .wallet
                     .swap_no_reserve(
                         Some(swap_amount),
@@ -1094,9 +1141,20 @@ impl<'a> SendSaga<'a, Prepared> {
                         options.conditions.clone(),
                         false,
                         options.use_p2bk,
+                        operation_id,
                     )
-                    .await?
-                {
+                    .await;
+
+                let swapped = match swapped {
+                    Ok(swapped) => swapped,
+                    Err(SwapFailure::InputsUnspent(err)) => return Err(err),
+                    Err(SwapFailure::MintStateUnknown(err)) => {
+                        swap_outcome_unknown = true;
+                        return Err(err);
+                    }
+                };
+
+                if let Some(swapped_proofs) = swapped {
                     final_proofs_to_send.extend(swapped_proofs);
                 }
 
@@ -1129,7 +1187,7 @@ impl<'a> SendSaga<'a, Prepared> {
                     mint_url: self.wallet.mint_url.clone(),
                     direction: TransactionDirection::Outgoing,
                     amount,
-                    fee: total_send_fee,
+                    fee: swap_fee + send_fee,
                     unit: self.wallet.unit.clone(),
                     ys: sent_ys,
                     timestamp: unix_time(),
@@ -1151,7 +1209,7 @@ impl<'a> SendSaga<'a, Prepared> {
                 self.wallet.unit.clone(),
             );
 
-            let mut saga = self.state_data.saga.clone();
+            let mut saga = claimed.clone();
             saga.data = OperationData::Send(SendOperationData {
                 amount,
                 memo: options.memo.as_ref().map(|m| m.memo.clone()),
@@ -1185,33 +1243,57 @@ impl<'a> SendSaga<'a, Prepared> {
                 Ok((token, send_saga))
             }
             Err(e) => {
-                if e.is_definitive_failure() {
+                if swap_outcome_unknown {
                     tracing::warn!(
-                        "Send saga confirmation failed (definitive): {}. Running compensations.",
+                        "Send saga {} failed with the swap outcome unknown: {}. Leaving its proofs to recovery.",
+                        operation_id,
                         e
                     );
-                    self.wallet.mark_transaction_failed(operation_id).await?;
-                    execute_compensations(&mut self.compensations).await?;
+                } else {
+                    tracing::warn!(
+                        "Send saga {} confirmation failed: {}. Releasing its proofs.",
+                        operation_id,
+                        e
+                    );
+                    match self
+                        .wallet
+                        .claim_and_compensate_send(&operation_id, &[SendSagaState::Confirming])
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => tracing::warn!(
+                            "Send saga {} failed with {} but another task holds it. Leaving its proofs to recovery.",
+                            operation_id,
+                            e
+                        ),
+                        Err(cleanup) => tracing::warn!(
+                            "Failed to release send saga {}: {}",
+                            operation_id,
+                            cleanup
+                        ),
+                    }
                 }
                 Err(e)
             }
         }
     }
 
-    /// Cancel the prepared send and release reserved proofs
+    /// Cancel the prepared send and release reserved proofs.
+    ///
+    /// Claims the saga first, so a cancel racing a confirm that already holds
+    /// it releases nothing and says so instead of taking proofs out from under
+    /// a swap in flight.
     #[instrument(skip(self))]
     pub async fn cancel(self) -> Result<(), Error> {
         let operation_id = self.state_data.operation_id;
         tracing::info!("Cancelling prepared send for operation {}", operation_id);
 
-        self.wallet.localstore.release_proofs(&operation_id).await?;
-
-        if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await {
-            tracing::warn!(
-                "Failed to delete send saga {}: {}. Will be cleaned up on recovery.",
-                operation_id,
-                e
-            );
+        if !self
+            .wallet
+            .claim_and_compensate_send(&operation_id, &[SendSagaState::ProofsReserved])
+            .await?
+        {
+            return Err(Error::ConcurrentUpdate);
         }
 
         Ok(())
@@ -1261,8 +1343,10 @@ impl<'a> SendSaga<'a, TokenCreated> {
                 None,
                 false,
                 false,
+                operation_id,
             )
-            .await;
+            .await
+            .map_err(SwapFailure::into_error);
 
         match swap_result {
             Ok(swapped_proofs) => {
@@ -1397,22 +1481,24 @@ mod tests {
     use cdk_common::nuts::State;
     use cdk_common::wallet::{
         KeysetLoadPolicy, OperationData, ProofInfo, SendKind, SendOperationData, SendSagaState,
-        WalletSaga, WalletSagaState,
+        TransactionStatus, WalletSaga, WalletSagaState,
     };
     use cdk_common::{CurrencyUnit, ProofsMethods};
 
     use super::{
         calculate_fee, ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext,
-        SendPricing, SendSaga, SplitBasis,
+        SendPricing, SendSaga, SplitBasis, Wallet,
     };
     use crate::nuts::{Id, Proof, Proofs, SecretKey, SpendingConditions};
+    use crate::wallet::faulty_database::FaultyDatabase;
+    use crate::wallet::recovery::RecoveryAction;
     use crate::wallet::send::SendOptions;
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
-        test_keyset, test_keyset_id, test_keyset_with_fee, test_mint_url, test_proof,
-        test_proof_info, MockMintConnector,
+        mint_signing_keyset, test_keyset, test_keyset_id, test_keyset_with_fee, test_mint_url,
+        test_proof, test_proof_info, MockMintConnector,
     };
-    use crate::Amount;
+    use crate::{Amount, Error};
 
     #[tokio::test]
     async fn test_send_saga_new_uses_uuid_v7_operation_id() {
@@ -1430,6 +1516,23 @@ mod tests {
 
     fn fee_and_amounts(fee_ppk: u64) -> FeeAndAmounts {
         (fee_ppk, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into()
+    }
+
+    /// Leave the operation claimed the way a confirm does before its swap.
+    async fn claim_for_recovery(wallet: &Wallet, operation_id: &uuid::Uuid) -> WalletSaga {
+        let mut claimed = wallet
+            .localstore
+            .get_saga(operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared send persisted its saga");
+        claimed.update_state(WalletSagaState::Send(SendSagaState::Confirming));
+        assert!(wallet
+            .localstore
+            .update_saga(claimed.clone())
+            .await
+            .unwrap());
+        claimed
     }
 
     fn keyset_fees_with_ppk(fee_ppk: u64) -> KeysetFeeAndAmounts {
@@ -1627,16 +1730,33 @@ mod tests {
         let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
 
         let err = wallet
-            .cancel_send(saga_id, vec![], vec![proof])
+            .cancel_send(saga_id)
             .await
             .expect_err("cancel_send must reject a token-created send saga");
 
-        assert!(matches!(err, crate::Error::Custom(_)));
+        assert!(matches!(err, Error::InvalidOperationState));
 
         let after = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].state, State::PendingSpent);
         assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+    }
+
+    /// A cancel now reads the operation out of storage, so an id storage does
+    /// not know is the same refusal as one in the wrong state.
+    #[tokio::test]
+    async fn test_cancel_send_rejects_an_unknown_operation() {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let err = wallet
+            .cancel_send(uuid::Uuid::new_v4())
+            .await
+            .expect_err("cancel_send has nothing to release for an unknown operation");
+
+        assert!(matches!(err, Error::InvalidOperationState));
     }
 
     #[tokio::test]
@@ -2676,5 +2796,880 @@ mod tests {
             .await
             .unwrap();
         assert!(reserved.is_empty());
+    }
+
+    /// The one failure the send cannot clean up after is the swap call itself:
+    /// the mint may or may not have spent the inputs. Releasing them on a
+    /// guess would double-spend, so they stay reserved for recovery.
+    #[tokio::test]
+    async fn test_confirm_keeps_the_reservation_when_the_swap_outcome_is_unknown() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        let operation_id = prepared.operation_id();
+
+        mock_client.set_post_swap_response(Err(crate::Error::Timeout));
+
+        let err = prepared
+            .confirm(None)
+            .await
+            .map(|(token, _)| token)
+            .expect_err("the swap times out, so the mint may or may not have spent the inputs");
+        assert!(
+            matches!(err, crate::Error::Timeout),
+            "expected Timeout, got: {err:?}"
+        );
+
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::from(64),
+            "an unknown swap outcome must leave the inputs reserved, not released"
+        );
+        assert!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the saga has to survive for recovery to settle it"
+        );
+    }
+
+    /// A confirm that cannot read the row it has to claim has asked the mint
+    /// for nothing, so the operation stays prepared and its caller can still
+    /// cancel it. The FFI hands a prepared handle back on this failure, and it
+    /// reads that state to tell this case from one the mint has seen.
+    #[tokio::test]
+    async fn test_a_confirm_that_cannot_read_its_saga_leaves_the_operation_prepared() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let faulty = Arc::new(FaultyDatabase::new(db));
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(faulty.clone(), mock_client.clone()).await;
+
+        let prepared = wallet
+            .prepare_send(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        let operation_id = prepared.operation_id();
+        let proofs_to_swap = prepared.proofs_to_swap().clone();
+        let proofs_to_send = prepared.proofs_to_send().clone();
+
+        faulty.fail_next_get_saga();
+
+        let err = wallet
+            .confirm_send(
+                operation_id,
+                prepared.amount(),
+                prepared.options().clone(),
+                proofs_to_swap,
+                proofs_to_send,
+                prepared.swap_fee(),
+                prepared.send_fee(),
+                None,
+            )
+            .await
+            .expect_err("the confirm cannot read the saga row it has to claim");
+        assert!(
+            matches!(err, Error::Database(_)),
+            "expected the injected read failure, got: {err:?}"
+        );
+
+        assert!(
+            mock_client.captured_swap_requests().is_empty(),
+            "the confirm has to fail before it can reach the mint"
+        );
+        assert!(
+            wallet.operation_is_prepared(&operation_id).await.unwrap(),
+            "a confirm that never claimed the operation has to leave it cancellable"
+        );
+
+        wallet
+            .cancel_send(operation_id)
+            .await
+            .expect("the caller can still cancel what the failed confirm never claimed");
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the cancel releases the inputs the confirm never spent"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(64),
+            "the whole input is spendable again"
+        );
+    }
+
+    /// Most of what can fail inside the nested swap is local: its keyset
+    /// reads, its counter increments, its own saga row. No request has gone
+    /// out then, so the parent releases its inputs instead of leaving them
+    /// reserved for recovery.
+    #[tokio::test]
+    async fn test_confirm_releases_the_reservation_when_the_swap_fails_before_submitting() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let faulty = Arc::new(FaultyDatabase::new(db));
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(faulty.clone(), mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        let operation_id = prepared.operation_id();
+
+        faulty.fail_swap_saga_insert();
+
+        let err = prepared
+            .confirm(None)
+            .await
+            .map(|(token, _)| token)
+            .expect_err("the swap cannot write its own saga row");
+        assert!(
+            matches!(err, Error::Database(_)),
+            "expected the injected write failure, got: {err:?}"
+        );
+
+        assert!(
+            mock_client.captured_swap_requests().is_empty(),
+            "the failure has to land before the request for the inputs to be releasable"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "a failure the mint never saw releases the inputs rather than waiting for recovery"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(64),
+            "the whole input is spendable again"
+        );
+        assert!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the released saga is gone, so recovery has nothing to settle"
+        );
+    }
+
+    /// The swap hands its send outputs to the parent, so storing them and
+    /// marking its inputs Spent has to be one write. Were it two, a crash
+    /// between them would leave the parent reserving inputs the mint had taken
+    /// and hand them back as spendable on recovery.
+    #[tokio::test]
+    async fn test_crash_after_the_swap_write_returns_only_the_outputs_to_the_balance() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let input = test_proof_info(keyset.id, 64, test_mint_url());
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+
+        let faulty = Arc::new(FaultyDatabase::new(db));
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(faulty.clone(), mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+
+        faulty.fail_after_update_proofs();
+
+        let err = prepared
+            .confirm(None)
+            .await
+            .map(|(token, _)| token)
+            .expect_err("the write that stores the swap outputs fails once it has landed");
+        assert!(
+            matches!(err, Error::Database(_)),
+            "expected the injected write failure, got: {err:?}"
+        );
+
+        let stored_input = wallet
+            .localstore
+            .get_proofs_by_ys(vec![input_y])
+            .await
+            .unwrap();
+        assert_eq!(stored_input.len(), 1);
+        assert_eq!(
+            stored_input[0].state,
+            State::Spent,
+            "the mint took the input, so the crash cannot leave it reserved"
+        );
+        assert_eq!(
+            stored_input[0].used_by_operation, None,
+            "a spent input must not answer the parent's release"
+        );
+
+        mock_client.set_proof_state(input_y, State::Spent);
+        wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(64),
+            "only the swap outputs come back, not the input the mint spent"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "recovery leaves nothing reserved under the send"
+        );
+        assert!(
+            !wallet
+                .get_unspent_proofs()
+                .await
+                .unwrap()
+                .iter()
+                .any(|proof| proof.y().unwrap() == input_y),
+            "the spent input must never be selectable again"
+        );
+    }
+
+    /// A swap under spending conditions hands the mint outputs only the
+    /// recipient can spend, so a refusal once they exist marks proofs Unspent
+    /// that the sender holds no key for. The swap can retry onto a keyset the
+    /// send never priced, which is where that refusal came from, so the retry
+    /// has to reach the token instead. The token stays sized on the fee quoted
+    /// at prepare, which the recipient pays out of the amount.
+    #[tokio::test]
+    async fn test_conditional_send_survives_a_swap_retry_onto_a_dearer_keyset() {
+        let free = mint_signing_keyset(0);
+        let rotated = mint_signing_keyset(1000);
+        let rotated_id = rotated.id;
+        let recipient = SecretKey::generate();
+
+        let db = create_test_db().await;
+        db.update_proofs(vec![test_proof_info(free.id, 64, test_mint_url())], vec![])
+            .await
+            .unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![free.clone()]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    conditions: Some(SpendingConditions::new_p2pk(recipient.public_key(), None)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 conditional send on a free keyset");
+
+        // Only the mint knows the keyset it still lists as active was
+        // deactivated, so the first attempt prices on the cached free keyset
+        // and the retry lands on the dearer one.
+        let mut deactivated = free.clone();
+        deactivated.active = Some(false);
+        mock_client.set_mint_keys_response(Ok(vec![deactivated, rotated]));
+        mock_client.push_post_swap_response(Err(Error::InactiveKeyset));
+
+        let (_token, created) = prepared
+            .confirm(None)
+            .await
+            .expect("the retry's outputs are the recipient's, so the send cannot be refused");
+
+        let requests = mock_client.captured_swap_requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the swap has to retry for this to be a test of the retry"
+        );
+        assert!(
+            requests[1]
+                .outputs()
+                .iter()
+                .all(|output| output.keyset_id == rotated_id),
+            "the retry has to sign on the keyset the send never priced"
+        );
+
+        let sent = created.state_data.proofs;
+        assert!(
+            sent.iter().all(|proof| {
+                crate::nuts::nut10::Secret::try_from(proof.secret.clone()).is_ok()
+            }),
+            "the token carries the proofs locked to the recipient"
+        );
+        assert_eq!(
+            sent.total_amount().unwrap(),
+            Amount::from(32),
+            "the token holds the amount the quoted fee sized it for"
+        );
+
+        let stored = wallet
+            .localstore
+            .get_proofs_by_ys(sent.ys().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            stored.iter().all(|info| info.state == State::PendingSpent),
+            "the recipient's proofs go out pending, not back to the sender"
+        );
+        assert!(
+            wallet
+                .get_unspent_proofs()
+                .await
+                .unwrap()
+                .iter()
+                .all(|proof| {
+                    crate::nuts::nut10::Secret::try_from(proof.secret.clone()).is_err()
+                }),
+            "nothing the sender can see is locked to a key only the recipient holds"
+        );
+    }
+
+    /// Two FFI calls can confirm one prepared send, since PreparedSend::confirm
+    /// clones its fields off an Arc instead of consuming them. The loser used to
+    /// reach cleanup on the winner's operation and release proofs the winner had
+    /// already handed to a recipient, leaving a live token with no local trace.
+    #[tokio::test]
+    async fn test_a_lost_concurrent_confirm_leaves_the_winning_token_pending() {
+        let keyset = mint_signing_keyset(0);
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 32, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset.clone()]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("an exact proof covers the send on its own");
+
+        assert!(
+            prepared.proofs_to_swap().is_empty(),
+            "a direct send is the case where both confirms get all the way to the saga write"
+        );
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared send persisted its saga");
+        let amount = prepared.amount();
+        let options = prepared.options().clone();
+        let proofs_to_swap = prepared.proofs_to_swap().clone();
+        let proofs_to_send = prepared.proofs_to_send().clone();
+        let swap_fee = prepared.swap_fee();
+        let send_fee = prepared.send_fee();
+
+        prepared
+            .confirm(None)
+            .await
+            .expect("the first confirm wins");
+
+        let loser = SendSaga::from_prepared(
+            &wallet,
+            operation_id,
+            amount,
+            options,
+            proofs_to_swap,
+            proofs_to_send,
+            swap_fee,
+            send_fee,
+            stale,
+        )
+        .expect("the second FFI call reads the same prepared send");
+
+        let err = loser
+            .confirm(None)
+            .await
+            .map(|(token, _)| token)
+            .expect_err("the second confirm lost the race for the saga");
+        assert!(
+            matches!(err, Error::ConcurrentUpdate),
+            "expected ConcurrentUpdate, got: {err:?}"
+        );
+
+        assert_eq!(
+            wallet
+                .get_pending_spent_proofs()
+                .await
+                .unwrap()
+                .total_amount()
+                .unwrap(),
+            Amount::from(32),
+            "the whole winning token is still awaiting the recipient"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::ZERO,
+            "the loser must not hand the sender back what the token already promises"
+        );
+
+        let saga = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the winner's saga has to survive for revoke and recovery to find it");
+        assert_eq!(
+            saga.state,
+            WalletSagaState::Send(SendSagaState::TokenCreated),
+            "the loser must not roll the winner back to a prepared send"
+        );
+
+        let transaction = wallet
+            .list_transactions(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|transaction| transaction.saga_id == Some(operation_id))
+            .expect("the winner recorded a transaction");
+        assert_eq!(
+            transaction.status,
+            TransactionStatus::Pending,
+            "a live token's transaction stays pending, not failed"
+        );
+    }
+
+    /// Recovery reads a batch of sagas and then acts on each, so a confirm can
+    /// win in between. The stale ProofsReserved read must not release the token
+    /// the confirm just created.
+    #[tokio::test]
+    async fn test_recovery_on_a_stale_read_leaves_a_confirmed_send_alone() {
+        let keyset = mint_signing_keyset(0);
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 32, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset.clone()]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("an exact proof covers the send on its own");
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared send persisted its saga");
+
+        prepared.confirm(None).await.expect("the confirm wins");
+
+        let action = wallet
+            .resume_send_saga(&stale)
+            .await
+            .expect("a lost claim is not a recovery failure");
+        assert!(
+            matches!(action, RecoveryAction::Skipped),
+            "recovery that claimed nothing must not report a rollback, got: {action:?}"
+        );
+
+        assert_eq!(
+            wallet
+                .get_pending_spent_proofs()
+                .await
+                .unwrap()
+                .total_amount()
+                .unwrap(),
+            Amount::from(32),
+            "the token's proofs are untouched"
+        );
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::ZERO,
+            "recovery must not make a sent amount spendable again"
+        );
+        assert_eq!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .expect("the saga survives")
+                .state,
+            WalletSagaState::Send(SendSagaState::TokenCreated),
+            "the saga stays where the confirm left it"
+        );
+    }
+    /// A confirm claims the operation before its nested swap, so a second
+    /// confirm that fails locally has nothing to release. Without the claim it
+    /// deleted the saga under the swap in flight, and the outputs the mint
+    /// then signed were left reserved with nothing to recover them.
+    #[tokio::test]
+    async fn test_a_failing_confirm_leaves_a_swap_in_flight_alone() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let faulty = Arc::new(FaultyDatabase::new(db));
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(faulty.clone(), mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        assert!(
+            !prepared.proofs_to_swap().is_empty(),
+            "the window to protect is the one a nested swap is in"
+        );
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared send persisted its saga");
+        let second = SendSaga::from_prepared(
+            &wallet,
+            operation_id,
+            prepared.amount(),
+            prepared.options().clone(),
+            prepared.proofs_to_swap().clone(),
+            prepared.proofs_to_send().clone(),
+            prepared.swap_fee(),
+            prepared.send_fee(),
+            stale,
+        )
+        .expect("the second FFI call read the same prepared send");
+
+        mock_client.hold_swap();
+
+        let first = prepared.confirm(None);
+        let loser = async {
+            mock_client.swap_entered().await;
+            faulty.fail_swap_saga_insert();
+            let result = second.confirm(None).await.map(|(token, _)| token);
+            mock_client.release_swap();
+            result
+        };
+        let (first, loser) = tokio::join!(first, loser);
+
+        let (token, _) = first.expect("the confirm that claimed the operation still finishes");
+
+        let err = loser.expect_err("the second confirm does not hold the operation");
+        assert!(
+            matches!(err, Error::ConcurrentUpdate),
+            "expected ConcurrentUpdate, got: {err:?}"
+        );
+
+        assert_eq!(
+            token.value().unwrap(),
+            Amount::from(32),
+            "the recipient gets the whole send"
+        );
+        assert_eq!(
+            wallet
+                .get_pending_spent_proofs()
+                .await
+                .unwrap()
+                .total_amount()
+                .unwrap(),
+            Amount::from(32),
+            "the token's proofs are awaiting the recipient, not released"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the swap's change is spendable and nothing is left reserved"
+        );
+        assert_eq!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .expect("the saga survives for revoke and recovery to find it")
+                .state,
+            WalletSagaState::Send(SendSagaState::TokenCreated),
+            "the loser must not roll the winner back or delete it"
+        );
+    }
+
+    /// Cancel reads the operation's proofs rather than the caller's copy, so a
+    /// cancel racing a confirm has to lose the saga first or it hands back
+    /// proofs the mint is being asked to spend.
+    #[tokio::test]
+    async fn test_a_cancel_cannot_release_a_confirm_in_flight() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+
+        let operation_id = prepared.operation_id();
+        let stale = wallet
+            .localstore
+            .get_saga(&operation_id)
+            .await
+            .unwrap()
+            .expect("the prepared send persisted its saga");
+        let canceller = SendSaga::from_prepared(
+            &wallet,
+            operation_id,
+            prepared.amount(),
+            prepared.options().clone(),
+            prepared.proofs_to_swap().clone(),
+            prepared.proofs_to_send().clone(),
+            prepared.swap_fee(),
+            prepared.send_fee(),
+            stale,
+        )
+        .expect("the cancel call read the same prepared send");
+
+        mock_client.hold_swap();
+
+        let confirm = prepared.confirm(None);
+        let cancel = async {
+            mock_client.swap_entered().await;
+            let result = canceller.cancel().await;
+            mock_client.release_swap();
+            result
+        };
+        let (confirm, cancel) = tokio::join!(confirm, cancel);
+
+        let err = cancel.expect_err("the cancel does not hold the operation");
+        assert!(
+            matches!(err, Error::ConcurrentUpdate),
+            "expected ConcurrentUpdate, got: {err:?}"
+        );
+
+        let (token, _) = confirm.expect("the confirm that claimed the operation still finishes");
+        assert_eq!(
+            token.value().unwrap(),
+            Amount::from(32),
+            "the cancel must not strip the token the mint has already signed"
+        );
+    }
+
+    /// A confirm that died leaves the saga claimed. Its inputs may be anywhere,
+    /// so recovery releases them only on the mint's word that they are unspent.
+    #[tokio::test]
+    async fn test_recovery_releases_a_claimed_send_the_mint_never_took() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        let input_y = proof_info.y;
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        let operation_id = prepared.operation_id();
+        let claimed = claim_for_recovery(&wallet, &operation_id).await;
+
+        mock_client.set_proof_state(input_y, State::Unspent);
+
+        let action = wallet
+            .resume_send_saga(&claimed)
+            .await
+            .expect("recovery settles a claimed send");
+        assert!(
+            matches!(action, RecoveryAction::Compensated),
+            "expected the operation to be rolled back, got: {action:?}"
+        );
+
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::from(64),
+            "an input the mint never took is spendable again"
+        );
+        assert!(
+            wallet
+                .localstore
+                .get_saga(&operation_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the released saga is gone"
+        );
+    }
+
+    /// The nested swap can settle at the mint without its write landing. The
+    /// inputs are still reserved to the send then, and recovery that released
+    /// them would show the sender a balance the mint has already taken.
+    #[tokio::test]
+    async fn test_recovery_keeps_what_the_mint_took_from_a_claimed_send() {
+        let keyset = mint_signing_keyset(0);
+
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(keyset.id, 64, test_mint_url());
+        let input_y = proof_info.y;
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![keyset]));
+        let wallet = create_test_wallet_with_mock(db, mock_client.clone()).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("64 covers a 32 send on a free keyset");
+        let operation_id = prepared.operation_id();
+        let claimed = claim_for_recovery(&wallet, &operation_id).await;
+
+        mock_client.set_proof_state(input_y, State::Spent);
+
+        let action = wallet
+            .resume_send_saga(&claimed)
+            .await
+            .expect("recovery settles a claimed send");
+        assert!(
+            matches!(action, RecoveryAction::Compensated),
+            "expected the operation to be rolled back, got: {action:?}"
+        );
+
+        assert_eq!(
+            wallet.total_balance().await.unwrap(),
+            Amount::ZERO,
+            "what the mint spent must not come back as spendable"
+        );
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "and it must not stay reserved to a saga that is gone"
+        );
+        assert_eq!(
+            wallet
+                .localstore
+                .get_proofs_by_ys(vec![input_y])
+                .await
+                .unwrap()
+                .first()
+                .expect("the input is still on record")
+                .state,
+            State::Spent,
+            "the input is recorded as the mint reports it"
+        );
     }
 }
