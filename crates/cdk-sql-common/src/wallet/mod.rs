@@ -1213,6 +1213,8 @@ where
                     tos_url,
                     // Not persisted: a runtime hint the mint recomputes, refreshed with /v1/info.
                     max_array_length: _,
+                    // Not persisted: `None` until the next /v1/info fetch.
+                    demo: _,
                 } = mint_info;
 
                 (
@@ -2053,6 +2055,8 @@ fn sql_row_to_mint_info(row: Vec<Column>) -> Result<MintInfo, Error> {
         time: column_as_nullable_number!(mint_time).map(|t| t),
         tos_url: column_as_nullable_string!(tos_url),
         max_array_length: None,
+        // Not persisted: `None` until the next /v1/info fetch.
+        demo: None,
     })
 }
 

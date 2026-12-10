@@ -1185,6 +1185,7 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
     }
 
     builder = builder
+        .with_demo(settings.mint_info.demo)
         .with_keyset_v2(settings.info.use_keyset_v2)
         .with_keyset_version(settings.info.keyset_version.map(Into::into));
 
@@ -1956,6 +1957,8 @@ async fn reconcile_canonical_configuration(
     );
     let mut stored_mint_info = mint.mint_info().await?;
     stored_mint_info.version = Some(mint_version);
+    // Not RPC-managed, so it follows the configuration.
+    stored_mint_info.demo = configured_mint_info.demo;
     mint.set_mint_info(stored_mint_info).await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
@@ -3311,6 +3314,61 @@ engine = "sqlite"
             mint.quote_ttl().await.expect("quote ttl"),
             QuoteTTL::new(50, 60)
         );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn basic_info_advertises_demo_only_when_configured() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+
+        let mut settings = config::Settings::default();
+        let info =
+            configure_basic_info(&settings, MintBuilder::new(database.clone())).current_mint_info();
+        assert_eq!(info.demo, None);
+
+        settings.mint_info.demo = true;
+        let builder = configure_basic_info(&settings, MintBuilder::new(database));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+
+        // A builder seeded with an earlier `demo` follows the current setting.
+        settings.mint_info.demo = false;
+        let info = configure_basic_info(&settings, builder).current_mint_info();
+        assert_eq!(info.demo, None);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn preserve_mode_refreshes_demo_from_configuration() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+        let mut builder = MintBuilder::new(database.clone());
+        builder
+            .configure_unit(CurrencyUnit::Sat, Default::default())
+            .expect("configure unit");
+        let mint = builder
+            .build_with_seed(database.clone(), &[7; 32])
+            .await
+            .expect("build mint");
+        let stored_info = MintBuilder::new(database.clone())
+            .with_name("rpc-managed".to_owned())
+            .current_mint_info();
+        mint.set_mint_info(stored_info)
+            .await
+            .expect("set stored mint info");
+
+        for demo in [Some(true), None] {
+            let mut configured = MintBuilder::new(database.clone()).current_mint_info();
+            configured.demo = demo;
+            reconcile_canonical_configuration(&mint, configured, QuoteTTL::new(1, 2), true)
+                .await
+                .expect("preserve RPC-managed canonical values");
+            let info = mint.mint_info().await.expect("mint info");
+            assert_eq!(info.demo, demo);
+            assert_eq!(info.name.as_deref(), Some("rpc-managed"));
+        }
     }
 
     #[cfg(feature = "sqlite")]
