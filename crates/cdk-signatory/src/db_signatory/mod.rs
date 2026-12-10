@@ -20,18 +20,18 @@ use cdk_common::database::MintKeyDatabaseTransaction;
 use cdk_common::dhke::{sign_message, verify_message};
 use cdk_common::mint::MintKeySetInfo;
 use cdk_common::nuts::{BlindSignature, BlindedMessage, CurrencyUnit, Id, MintKeySet, Proof};
+use cdk_common::parking_lot::Mutex as SyncMutex;
 use cdk_common::work_pool::{Admission, WorkPool};
 use cdk_common::{database, Error, PublicKey};
 use tokio::sync::{watch, Mutex};
 use tracing::instrument;
 
-use crate::common::{
-    check_unit_string_collision, create_new_keyset, derivation_path_from_unit, derive_keyset,
-    init_keysets,
-};
+use crate::common::{derive_keyset, init_keysets};
 use crate::signatory::{
     ReconstructDleqArguments, RotateKeyArguments, Signatory, SignatoryKeySet, SignatoryKeysets,
 };
+
+mod rotation;
 
 /// Immutable in-memory view of the keysets, swapped atomically on every change.
 ///
@@ -82,6 +82,10 @@ pub struct DbSignatory {
     /// Runs signing and verification off the async workers, a bounded
     /// number of batches at a time.
     work_pool: Arc<WorkPool>,
+    /// Time of the last warning about each keyset from the auto-rotation loop,
+    /// so a keyset that the loop cannot rotate gets a report at a human
+    /// cadence, not on every tick. The map holds only the active keysets.
+    warned_at: SyncMutex<HashMap<Id, u64>>,
 }
 
 /// A pool with one slot, held by a job until the returned sender is dropped,
@@ -151,6 +155,7 @@ impl DbSignatory {
             xpriv,
             keyset_updates,
             work_pool: Arc::new(WorkPool::sized_to_host()),
+            warned_at: Default::default(),
         };
 
         signatory.boot_load().await?;
@@ -447,83 +452,20 @@ impl Signatory for DbSignatory {
         // rotations are serialized by the global keyset lock in the database.
         let _rotation = self.rotation_lock.lock().await;
 
-        // Persist the rotation. This is the only path that writes to the
-        // database. Opening the transaction takes the global keyset advisory
-        // lock, held to commit, so all keyset transactions serialize across
-        // processes: index allocation is authoritative and two rotations cannot
-        // interleave.
+        // Persist the rotation. Opening the transaction takes the global keyset
+        // advisory lock, held to commit, so all keyset transactions serialize
+        // across processes: index allocation is authoritative and two rotations
+        // cannot interleave.
         let mut tx = self.localstore.begin_transaction().await?;
         let path_index = tx.next_derivation_index(&args.unit).await?;
 
         // Reload in-memory keysets from committed state through this
         // transaction, under the global lock just taken. Both the default
-        // amounts below and the collision check further down then see peers'
+        // amounts and the collision check in `commit_rotation` then see peers'
         // committed rotations rather than a possibly-stale in-memory snapshot.
         self.reload_from_tx(&mut *tx).await?;
 
-        // Default amounts come from the in-memory active keyset and are only
-        // used when the caller does not specify any. The authoritative
-        // derivation index is allocated from the database above, not memory, so
-        // concurrent rotations across instances cannot pick the same index.
-        let default_amounts = {
-            let keysets = self.keysets.load();
-            keysets
-                .active_by_unit
-                .get(&args.unit)
-                .and_then(|id| keysets.by_id.get(id))
-                .map(|(info, _)| info.amounts.clone())
-                .unwrap_or_default()
-        };
-
-        let derivation_path = match self.custom_paths.get(&args.unit) {
-            Some(path) => path.clone(),
-            None => derivation_path_from_unit(args.unit.clone(), path_index)
-                .ok_or(Error::UnsupportedUnit)?,
-        };
-
-        let amounts = if args.amounts.is_empty() {
-            if default_amounts.is_empty() {
-                return Err(Error::Custom("Amounts cannot be empty".to_string()));
-            }
-            default_amounts
-        } else {
-            args.amounts
-        };
-
-        let (keyset, info) = create_new_keyset(
-            &self.secp_ctx,
-            self.xpriv,
-            derivation_path,
-            Some(path_index),
-            args.unit.clone(),
-            &amounts,
-            args.input_fee_ppk,
-            args.final_expiry,
-            args.keyset_id_type,
-        );
-
-        let keysets = self.keysets_snapshot();
-        check_unit_string_collision(keysets.keysets, &info)?;
-
-        let id = info.id;
-
-        tx.add_keyset_info(info.clone()).await?;
-        tx.set_active_keyset(args.unit.clone(), id).await?;
-        tx.commit().await?;
-
-        let mut info = info;
-        info.active = true;
-        let signatory_keyset: SignatoryKeySet = (&(info, keyset)).into();
-
-        // Refresh from the full database state rather than patching memory by
-        // hand. This picks up any concurrent peer rotation too, and records the
-        // keyset epoch we loaded, so the periodic refresh does not reload
-        // again on its next tick. (Recording the epoch from a bare post-commit
-        // read would be unsafe: it could already include a peer change this
-        // instance has not loaded.)
-        self.load_keys_from_db().await?;
-
-        Ok(signatory_keyset)
+        self.commit_rotation(tx, args, path_index).await
     }
 
     /// Reconstruction re-signs every entry, so it runs on the work pool. Like
@@ -635,6 +577,7 @@ mod test {
     use cdk_common::{Amount, MintKeySet, PublicKey};
 
     use super::*;
+    use crate::common::derivation_path_from_unit;
 
     #[tokio::test]
     async fn work_pool_refuses_bounded_work_and_queues_unbounded_signing() {

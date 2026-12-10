@@ -101,6 +101,10 @@ pub struct Mint {
     /// Embedded signatory periodic database reload, started and stopped with
     /// the mint's background services.
     keyset_refresh: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
+    /// Embedded signatory keyset auto-rotation, started and stopped with the
+    /// mint's background services. The interval is both the cadence of the
+    /// sweep and the age at which a keyset is due.
+    keyset_rotation: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -157,6 +161,8 @@ struct TaskState {
     /// Keyset subscription retained from construction, drained once by the first
     /// `start()`. `None` after it has been taken; a restart re-subscribes.
     keyset_updates: Option<watch::Receiver<SignatoryKeysets>>,
+    /// Handle to the embedded signatory's keyset auto-rotation task
+    rotation_handle: Option<JoinHandle<()>>,
 }
 
 /// Supervised subscription to a single payment processor's event stream.
@@ -456,6 +462,7 @@ impl Mint {
                 ..Default::default()
             })),
             keyset_refresh: None,
+            keyset_rotation: None,
             operations: tasks::Operations::new(),
             connections,
             max_inputs,
@@ -595,6 +602,13 @@ impl Mint {
                     )
                 });
 
+        let rotation_handle = self
+            .keyset_rotation
+            .as_ref()
+            .and_then(|(signatory, interval)| {
+                signatory.spawn_auto_rotation(Some(*interval), shutdown.clone().cancelled_owned())
+            });
+
         // Keyset drain: forward later signatory keyset updates into the
         // in-memory keysets, so a signatory-side rotation reaches the mint
         // without a restart or a mint-initiated rotate.
@@ -648,6 +662,7 @@ impl Mint {
         task_state.shutdown = Some(shutdown);
         task_state.supervisor_handle = Some(supervisor_handle);
         task_state.keyset_refresh_handle = keyset_refresh_handle;
+        task_state.rotation_handle = rotation_handle;
         task_state.keyset_drain_handle = keyset_drain_handle;
 
         // Reopen admission in the same step that marks the mint as running.
@@ -831,6 +846,7 @@ impl Mint {
             shutdown.cancel();
         } else if task_state.supervisor_handle.is_none()
             && task_state.keyset_refresh_handle.is_none()
+            && task_state.rotation_handle.is_none()
             && task_state.keyset_drain_handle.is_none()
         {
             tracing::debug!("Stop called but no background services were running");
@@ -881,6 +897,28 @@ impl Mint {
                     );
                     handle.abort();
                     task_state.keyset_refresh_handle = Some(handle);
+                    result = Err(Error::Internal);
+                }
+            }
+        }
+
+        // Wait for the keyset auto-rotation task to complete. The loop stops
+        // between two sweeps, so a rotation in flight completes first.
+        if let Some(mut handle) = task_state.rotation_handle.take() {
+            match tokio::time::timeout(STOP_GRACE, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) if join_error.is_cancelled() => {}
+                Ok(Err(join_error)) => {
+                    tracing::error!("Keyset auto-rotation task panicked: {:?}", join_error);
+                    result = Err(Error::Internal);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Keyset auto-rotation task did not stop within {:?}; aborting it",
+                        STOP_GRACE
+                    );
+                    handle.abort();
+                    task_state.rotation_handle = Some(handle);
                     result = Err(Error::Internal);
                 }
             }
@@ -2051,6 +2089,124 @@ mod tests {
         .await
         .map(Arc::new)
         .unwrap()
+    }
+
+    /// Auto-rotation follows the lifecycle of the other background tasks:
+    /// `start()` spawns it, `stop()` halts it, and a later `start()` spawns it
+    /// again.
+    #[tokio::test]
+    async fn auto_rotation_follows_mint_lifecycle() {
+        let localstore = Arc::new(
+            new_with_state(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                MintInfo::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let keystore = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+
+        // An interval of one second: the loop polls every second, because the
+        // cadence is min(interval, MAX_TICK_INTERVAL). The loop then rotates
+        // the keyset from the build at an age of one second. The timeout of 5s
+        // below gives a margin, because `valid_from` has a granularity of one
+        // second.
+        let mut builder = MintBuilder::new(localstore)
+            .with_keyset_rotation_interval(Some(Duration::from_secs(1)));
+        builder
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: 0,
+                },
+            )
+            .unwrap();
+        let mint = builder
+            .build_with_seed(keystore, b"auto-rotation-lifecycle-seed")
+            .await
+            .unwrap();
+
+        assert!(mint.task_state.lock().await.rotation_handle.is_none());
+
+        mint.start().await.expect("mint should start");
+        assert!(
+            mint.task_state.lock().await.rotation_handle.is_some(),
+            "start() should have spawned the rotation loop"
+        );
+
+        // Read rotation from the signatory, not from the mint's drained view:
+        // the test must measure the producer, not the consumer.
+        let initial = mint.signatory.keysets().await.unwrap().keysets.len();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mint.signatory.keysets().await.unwrap().keysets.len() == initial {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("auto-rotation should grow the keyset set before stop");
+
+        mint.stop().await.expect("mint should stop");
+        assert!(
+            mint.task_state.lock().await.rotation_handle.is_none(),
+            "stop() must halt embedded auto-rotation"
+        );
+
+        mint.start().await.expect("mint should start again");
+        assert!(
+            mint.task_state.lock().await.rotation_handle.is_some(),
+            "a restart spawns the rotation loop again"
+        );
+        mint.stop().await.expect("mint should stop again");
+    }
+
+    /// A zero interval is the documented off value in the mintd configuration,
+    /// in the README and in the signatory CLI.
+    #[tokio::test]
+    async fn zero_interval_disables_auto_rotation() {
+        let localstore = Arc::new(
+            new_with_state(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                MintInfo::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let keystore = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+
+        let mut builder =
+            MintBuilder::new(localstore).with_keyset_rotation_interval(Some(Duration::ZERO));
+        builder
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: 0,
+                },
+            )
+            .unwrap();
+        let mint = builder
+            .build_with_seed(keystore, b"zero-interval-seed")
+            .await
+            .unwrap();
+
+        mint.start().await.expect("mint should start");
+        assert!(
+            mint.task_state.lock().await.rotation_handle.is_none(),
+            "start() must not spawn rotation when it is disabled"
+        );
+
+        mint.stop().await.expect("mint should stop");
     }
 
     #[tokio::test]

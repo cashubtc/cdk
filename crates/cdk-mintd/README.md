@@ -493,6 +493,46 @@ The selector accepts `v1` or `v2`. The legacy
 `--use-keyset-v2 true|false` flag remains supported, but cannot be combined with
 `--keyset-version`. Omitting both selects V2.
 
+**Automatic Rotation:**
+An embedded signatory can rotate an active keyset automatically at a given age.
+The replacement keeps the amounts, the input fee, the version and the
+`final_expiry` of the previous keyset. The interval is for long periods of days,
+so 7776000 seconds, which is 90 days, is a reasonable value.
+
+- **Default**: `0`, and auto-rotation is off. An upgrade of a mint rotates no
+  keyset until you ask for it.
+- `[info].keyset_rotation_interval_seconds = <seconds>` (or
+  `CDK_MINTD_KEYSET_ROTATION_INTERVAL_SECONDS=<seconds>`): rotate at that
+  interval.
+
+The signatory checks the age of each active keyset on a fixed poll of two
+minutes, so a rotation can come up to two minutes after the interval. That delay
+is one poll, and it does not grow with the interval.
+
+Rotation follows the database, not the configuration file. The mint rotates
+every unit that holds an active keyset. That includes a unit you removed from
+the configuration and the `auth` unit, so each of those units gets one more
+keyset for each interval while rotation runs. The mint keeps the old keysets, so
+a token from an old keyset stays redeemable.
+
+The mint leaves two kinds of unit alone. It logs the unit and the keyset when
+the keyset reaches the interval, and not before:
+
+- A unit whose active keyset is already expired. The replacement inherits an
+  expiry in the past, so the replacement is expired at birth. Rotate the unit
+  explicitly to make the unit serve again. An expired keyset stops service at
+  its expiry, which can come long before the interval. For that earlier signal,
+  watch for the `Keyset has expired` error from a swap or a mint request, and
+  for the `skipping reactivation` log at startup.
+- A unit with a pin to a custom derivation path. The keys come from the seed and
+  the derivation path alone, so a fixed path derives the keys that the unit has.
+  Remove the pin to let the unit rotate, or rotate the unit explicitly.
+
+This setting applies only to an embedded signatory. A remote signatory keeps its
+own rotation schedule through `--rotation-interval-secs` on the signatory host,
+and it ignores this setting. mintd gives a warning at startup when both are
+configured.
+
 ## Production Examples
 
 ### With LDK Node (Recommended for Testing)
