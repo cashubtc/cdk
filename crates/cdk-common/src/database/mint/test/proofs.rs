@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cashu::nuts::nut01::BlsG1PublicKey;
 use cashu::secret::Secret;
-use cashu::{Amount, Id, ProofId, SecretKey, State};
+use cashu::{Amount, Id, ProofId, ProofsMethods, SecretKey, State};
 use tokio::sync::Barrier;
 
 use crate::database::mint::test::{setup_bls_keyset, setup_keyset};
@@ -42,10 +42,13 @@ where
         },
     ];
 
+    let ys = proofs.ys().unwrap();
+
     // Add proofs to database
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs,
+        &ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -102,10 +105,13 @@ where
         },
     ];
 
+    let ys = proofs.ys().unwrap();
+
     // Add proofs to database
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -113,9 +119,7 @@ where
     .unwrap();
     assert!(tx.commit().await.is_ok());
 
-    let proofs_from_db = db
-        .get_proofs_by_ys(&[proofs[0].y().unwrap(), proofs[1].y().unwrap()])
-        .await;
+    let proofs_from_db = db.get_proofs_by_ys(&ys).await;
     assert!(proofs_from_db.is_ok());
     assert_eq!(proofs_from_db.unwrap().len(), 2);
 
@@ -154,10 +158,13 @@ where
         },
     ];
 
+    let ys = proofs.ys().unwrap();
+
     // Add proofs to database
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -169,6 +176,7 @@ where
     let result = tx
         .add_proofs(
             proofs.clone(),
+            &ys,
             Some(quote_id.clone()),
             &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
         )
@@ -203,6 +211,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         vec![proof.clone()],
+        &[y],
         None,
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -259,6 +268,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -322,6 +332,7 @@ where
     let mut stale = tx
         .add_proofs(
             proofs,
+            &ys,
             None,
             &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
         )
@@ -382,6 +393,7 @@ where
     let mut stale = tx
         .add_proofs(
             proofs,
+            &ys,
             None,
             &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
         )
@@ -437,6 +449,7 @@ where
     let mut proofs = tx
         .add_proofs(
             proofs.clone(),
+            &ys,
             Some(quote_id),
             &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
         )
@@ -507,6 +520,7 @@ pub async fn concurrent_multi_keyset_spends_use_consistent_lock_order(db: DynMin
     let mut tx = db.begin_transaction().await.unwrap();
     tx.add_proofs(
         first_proofs,
+        &first_ys,
         None,
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -514,6 +528,7 @@ pub async fn concurrent_multi_keyset_spends_use_consistent_lock_order(db: DynMin
     .unwrap();
     tx.add_proofs(
         second_proofs,
+        &second_ys,
         None,
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -585,6 +600,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -655,6 +671,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -728,6 +745,8 @@ where
         p2pk_e: None,
     }];
 
+    let unknown_quote_id = QuoteId::new();
+
     let expected_ys1: Vec<_> = proofs1.iter().map(|p| p.y().unwrap()).collect();
     let expected_ys2: Vec<_> = proofs2.iter().map(|p| p.y().unwrap()).collect();
 
@@ -735,6 +754,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs1.clone(),
+        &expected_ys1,
         Some(quote_id1.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -742,6 +762,7 @@ where
     .unwrap();
     tx.add_proofs(
         proofs2.clone(),
+        &expected_ys2,
         Some(quote_id2.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -749,16 +770,129 @@ where
     .unwrap();
     tx.commit().await.unwrap();
 
-    // Get ys for first quote
+    // Get ys via database reader
     let ys1 = db.get_proof_ys_by_quote_id(&quote_id1).await.unwrap();
     assert_eq!(ys1.len(), 2);
     assert!(ys1.contains(&expected_ys1[0]));
     assert!(ys1.contains(&expected_ys1[1]));
 
-    // Get ys for second quote
     let ys2 = db.get_proof_ys_by_quote_id(&quote_id2).await.unwrap();
-    assert_eq!(ys2.len(), 1);
-    assert!(ys2.contains(&expected_ys2[0]));
+    assert_eq!(ys2, expected_ys2);
+
+    let ys_unknown = db
+        .get_proof_ys_by_quote_id(&unknown_quote_id)
+        .await
+        .unwrap();
+    assert!(ys_unknown.is_empty());
+
+    // Get ys via transaction reader
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let tx_ys1 = tx.get_proof_ys_by_quote_id(&quote_id1).await.unwrap();
+    assert_eq!(tx_ys1.len(), 2);
+    assert!(tx_ys1.contains(&expected_ys1[0]));
+    assert!(tx_ys1.contains(&expected_ys1[1]));
+
+    let tx_ys2 = tx.get_proof_ys_by_quote_id(&quote_id2).await.unwrap();
+    assert_eq!(tx_ys2, expected_ys2);
+
+    let tx_ys_unknown = tx
+        .get_proof_ys_by_quote_id(&unknown_quote_id)
+        .await
+        .unwrap();
+    assert!(tx_ys_unknown.is_empty());
+    tx.rollback().await.unwrap();
+}
+
+/// Test that `ProofsWithState::ys` matches the order of stored proofs from both
+/// `add_proofs` and `get_proofs`, and that `add_proofs` rejects length mismatches.
+pub async fn proofs_with_state_ys_match_proofs_order<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let keyset_id = setup_keyset(&db).await;
+    let bls_keyset_id = setup_bls_keyset(&db).await;
+
+    let mut proofs = vec![
+        Proof::new(
+            Amount::from(100),
+            keyset_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        ),
+        Proof::new(
+            Amount::from(200),
+            keyset_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        ),
+        Proof::new(
+            Amount::from(300),
+            bls_keyset_id,
+            Secret::generate_v3().0,
+            BlsG1PublicKey::hash_to_curve(b"bls proof sig"),
+        ),
+    ];
+
+    // Sort in reverse byte order so input order differs from primary-key order.
+    proofs.sort_by(|left, right| {
+        right
+            .y()
+            .unwrap()
+            .to_bytes()
+            .cmp(&left.y().unwrap().to_bytes())
+    });
+    let expected_ys = proofs.ys().unwrap();
+
+    // Length mismatch must fail before modifying the DB.
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let err = tx
+        .add_proofs(
+            proofs.clone(),
+            &expected_ys[..1],
+            None,
+            &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+        )
+        .await
+        .expect_err("mismatched ys length must be rejected");
+    assert!(matches!(err, Error::Internal(_)));
+    tx.rollback().await.unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let added = tx
+        .add_proofs(
+            proofs.clone(),
+            &expected_ys,
+            None,
+            &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(added.len(), proofs.len());
+    assert_eq!(added.ys().len(), added.len());
+    for (proof, y) in added.iter().zip(added.ys()) {
+        assert_eq!(*y, proof.y().unwrap());
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut fetched = tx.get_proofs(&expected_ys).await.unwrap();
+
+    assert_eq!(fetched.len(), proofs.len());
+    assert_eq!(fetched.ys().len(), fetched.len());
+    for (proof, y) in fetched.iter().zip(fetched.ys()) {
+        assert_eq!(*y, proof.y().unwrap());
+    }
+
+    tx.update_proofs_state(&mut fetched, State::Pending)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        db.get_proofs_states(&expected_ys).await.unwrap(),
+        vec![Some(State::Pending); proofs.len()]
+    );
 }
 
 /// Test getting proofs states
@@ -798,6 +932,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -883,6 +1018,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         vec![proof.clone()],
+        &[y],
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -922,6 +1058,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         vec![proof.clone()],
+        &[y],
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -954,10 +1091,13 @@ where
         })
         .collect();
 
+    let ys = proofs.ys().unwrap();
+
     // Add all proofs
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         None,
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -1016,6 +1156,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs.clone(),
+        &ys,
         Some(quote_id.clone()),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -1150,6 +1291,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         proofs,
+        &ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )
@@ -1248,6 +1390,7 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_proofs(
         stored_proofs,
+        &stored_ys,
         Some(quote_id),
         &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
     )

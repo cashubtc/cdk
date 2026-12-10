@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use cdk_common::nuts::nut01;
+use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::nut17::MAX_CUSTOM_KIND_LEN;
 use cdk_common::{
     database, Amount, BlindedMessage, CurrencyUnit, DhkePoint, Id, PaymentMethod, ProofId, Proofs,
@@ -329,16 +330,32 @@ impl Mint {
         }
 
         let unit = self.verify_inputs_keyset(inputs).await?;
-        let ys = inputs.ys()?;
-        Mint::check_inputs_unique(&ys)?;
 
         if unit == CurrencyUnit::Auth {
             return Err(Error::UnsupportedUnit);
         }
 
+        // Fast O(N) duplicate pre-check before touching the signatory work pool:
+        // avoids curve hashing on Tokio workers while still rejecting obvious
+        // duplicate secrets early.
+        let mut seen_secrets = HashSet::with_capacity(inputs_count);
+        for proof in inputs {
+            if !seen_secrets.insert((
+                proof.keyset_id.get_version() == KeySetVersion::Version02,
+                &proof.secret,
+            )) {
+                tracing::debug!("Transaction attempted with duplicate inputs");
+                return Err(Error::DuplicateInputs);
+            }
+        }
+
         let amount = inputs.total_amount()?.with_unit(unit);
 
-        self.verify_proofs(inputs.clone()).await?;
+        // Compute Ys once inside the signatory's bounded work pool while
+        // verifying signatures, keeping BLS hash_to_curve off Tokio workers
+        // and gated by admission control.
+        let ys = self.verify_proofs(inputs.clone()).await?;
+        Mint::check_inputs_unique(&ys)?;
 
         Ok(Verification::from_parts(amount, ys))
     }
@@ -391,5 +408,125 @@ impl Mint {
         }
 
         Ok(fee_breakdown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cdk_common::nuts::nut01::BlsG1PublicKey;
+    use cdk_common::nuts::nut02::KeySetVersion;
+    use cdk_common::secret::Secret;
+    use cdk_common::work_pool::Admission;
+    use cdk_common::{Amount, BlindSignature, BlindedMessage, CurrencyUnit, Proof, ProofId};
+    use cdk_signatory::db_signatory::DbSignatory;
+    use cdk_signatory::signatory::{
+        ReconstructDleqArguments, RotateKeyArguments, Signatory, SignatoryKeySet, SignatoryKeysets,
+    };
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::mint::MintBuilder;
+
+    struct BusyVerifySignatory {
+        inner: Arc<DbSignatory>,
+    }
+
+    #[async_trait::async_trait]
+    impl Signatory for BusyVerifySignatory {
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+
+        async fn blind_sign(
+            &self,
+            blinded_messages: Vec<BlindedMessage>,
+            admission: Admission,
+        ) -> Result<Vec<BlindSignature>, Error> {
+            self.inner.blind_sign(blinded_messages, admission).await
+        }
+
+        async fn verify_proofs(&self, _proofs: Vec<Proof>) -> Result<Vec<ProofId>, Error> {
+            Err(Error::Busy)
+        }
+
+        async fn keysets(&self) -> Result<SignatoryKeysets, Error> {
+            self.inner.keysets().await
+        }
+
+        async fn subscribe_keysets(&self) -> Result<watch::Receiver<SignatoryKeysets>, Error> {
+            self.inner.subscribe_keysets().await
+        }
+
+        async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+            self.inner.rotate_keyset(args).await
+        }
+
+        async fn reconstruct_dleq(
+            &self,
+            args: Vec<ReconstructDleqArguments>,
+        ) -> Result<Vec<BlindSignature>, Error> {
+            self.inner.reconstruct_dleq(args).await
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_inputs_hits_signatory_admission_before_hashing_v3_secrets() {
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let signatory = Arc::new(
+            DbSignatory::new(
+                db.clone(),
+                b"verify-inputs-busy-test-seed",
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let v3_keyset = signatory
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1],
+                input_fee_ppk: 0,
+                keyset_id_type: KeySetVersion::Version02,
+                final_expiry: None,
+            })
+            .await
+            .unwrap();
+
+        let mint = MintBuilder::new(db)
+            .build_with_signatory(Arc::new(BusyVerifySignatory { inner: signatory }))
+            .await
+            .unwrap();
+
+        // Using a secret that fails `proof.y()` (not a compressed point) proves
+        // `verify_inputs` does not hash secrets before signatory admission:
+        // hashing first would fail with `InvalidV3Secret` instead of `Busy`.
+        let proof = Proof::new(
+            Amount::from(1),
+            v3_keyset.id,
+            Secret::new("not-a-v3-point"),
+            BlsG1PublicKey::hash_to_curve(b"sig"),
+        );
+
+        let err = mint
+            .verify_inputs(&vec![proof.clone()])
+            .await
+            .expect_err("busy signatory must refuse before hashing");
+        assert!(
+            matches!(err, Error::Busy),
+            "expected Error::Busy before hashing v3 secrets, got {err:?}"
+        );
+
+        // Obvious duplicates are still rejected cheaply before hitting the signatory.
+        let dup_err = mint
+            .verify_inputs(&vec![proof.clone(), proof])
+            .await
+            .expect_err("duplicate secrets must be rejected before signatory");
+        assert!(
+            matches!(dup_err, Error::DuplicateInputs),
+            "expected Error::DuplicateInputs, got {dup_err:?}"
+        );
     }
 }

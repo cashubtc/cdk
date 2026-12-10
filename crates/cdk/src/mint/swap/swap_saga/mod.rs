@@ -185,7 +185,7 @@ impl<'a> SwapSaga<'a, Initial> {
 
         // Add input proofs to DB
         let mut new_proofs = match tx
-            .add_proofs(input_proofs.clone(), quote_id.clone(), &operation)
+            .add_proofs(input_proofs.clone(), &ys, quote_id.clone(), &operation)
             .await
         {
             Ok(proofs) => proofs,

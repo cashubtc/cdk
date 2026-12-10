@@ -5,7 +5,9 @@ use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::{Parity, PublicKey as NormalizedPublicKey, XOnlyPublicKey};
 use thiserror::Error;
 
-use crate::nuts::nut01::{bls, BlindingFactor, DhkePoint, MintPublicKey, MintSecretKey, PublicKey};
+use crate::nuts::nut01::{
+    bls, BlindingFactor, DhkePoint, MintPublicKey, MintSecretKey, ProofId, PublicKey,
+};
 use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::nut12::ProofDleq;
 use crate::nuts::{BlindSignature, Keys, Proof, Proofs};
@@ -248,6 +250,37 @@ pub fn sign_message(k: &MintSecretKey, blinded_message: &DhkePoint) -> Result<Dh
     }
 }
 
+/// Verify Message and return its `Y` (`hash_to_curve(msg)`)
+///
+/// Checks `C == a * Y` with the mint's secret key, on the curve of that key,
+/// returning the computed `Y` so callers can reuse it without hashing again.
+pub fn verify_message_and_y(
+    a: &MintSecretKey,
+    unblinded_message: DhkePoint,
+    msg: &[u8],
+) -> Result<ProofId, Error> {
+    // Compare the unblinded message with the expected value, a * Y
+    let (y, verified) = match a {
+        MintSecretKey::Secp256k1(a) => {
+            let y: PublicKey = hash_to_curve(msg)?;
+            let verified =
+                unblinded_message.as_secp256k1()? == y.mul_tweak(&SECP256K1, &a.as_scalar())?;
+            (ProofId::from(y), verified)
+        }
+        MintSecretKey::Bls(a) => {
+            let y = bls::BlsG1PublicKey::hash_to_curve(msg);
+            let verified = unblinded_message.as_bls()? == y.mul(a);
+            (ProofId::from(y), verified)
+        }
+    };
+
+    if verified {
+        return Ok(y);
+    }
+
+    Err(Error::TokenNotVerified)
+}
+
 /// Verify Message
 ///
 /// Checks `C == a * Y` with the mint's secret key, on the curve of that key.
@@ -256,22 +289,27 @@ pub fn verify_message(
     unblinded_message: DhkePoint,
     msg: &[u8],
 ) -> Result<(), Error> {
-    // Compare the unblinded message with the expected value, a * Y
-    let verified = match a {
-        MintSecretKey::Secp256k1(a) => {
-            let y: PublicKey = hash_to_curve(msg)?;
-            unblinded_message.as_secp256k1()? == y.mul_tweak(&SECP256K1, &a.as_scalar())?
-        }
-        MintSecretKey::Bls(a) => {
-            unblinded_message.as_bls()? == bls::BlsG1PublicKey::hash_to_curve(msg).mul(a)
-        }
-    };
+    verify_message_and_y(a, unblinded_message, msg).map(|_| ())
+}
 
-    if verified {
-        return Ok(());
-    }
-
-    Err(Error::TokenNotVerified)
+/// Verify a proof's signature with the mint's secret key and return its `Y`.
+///
+/// The secret key lets the mint check `C == a·Y` directly, without DLEQ
+/// proofs or pairings, and returns the `Y` computed during verification so
+/// callers do not hash the secret again. This function ignores any DLEQ proof
+/// attached to the proof: a legacy DLEQ carries nothing the mint needs, and the
+/// mint refuses a v3 proof that carries one (NUT-00) before it reaches this
+/// check, in `Mint::verify_inputs` for inputs and `Mint::verify_blind_auth` for
+/// blind auth tokens.
+pub fn verify_proof_with_mint_key_and_y(
+    proof: &Proof,
+    mint_secret_key: &MintSecretKey,
+) -> Result<ProofId, Error> {
+    verify_message_and_y(
+        mint_secret_key,
+        proof.c,
+        &proof.secret.hash_input(proof.keyset_id.get_version())?,
+    )
 }
 
 /// Verify a proof's signature with the mint's secret key.
@@ -286,11 +324,7 @@ pub fn verify_proof_with_mint_key(
     proof: &Proof,
     mint_secret_key: &MintSecretKey,
 ) -> Result<(), Error> {
-    verify_message(
-        mint_secret_key,
-        proof.c,
-        &proof.secret.hash_input(proof.keyset_id.get_version())?,
-    )
+    verify_proof_with_mint_key_and_y(proof, mint_secret_key).map(|_| ())
 }
 
 /// Batch verify BLS proofs using pairings.

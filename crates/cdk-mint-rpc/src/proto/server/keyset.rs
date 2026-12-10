@@ -345,7 +345,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut proofs = tx.add_proofs(vec![proof], None, &operation).await.unwrap();
+        let proof_ys = [proof.y().unwrap()];
+        let mut proofs = tx
+            .add_proofs(vec![proof], &proof_ys, None, &operation)
+            .await
+            .unwrap();
         tx.update_proofs_state(&mut proofs, State::Spent)
             .await
             .unwrap();

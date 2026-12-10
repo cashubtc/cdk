@@ -269,6 +269,7 @@ impl MeltSaga<Initial> {
         let mut proofs = match tx
             .add_proofs(
                 melt_request.inputs().clone(),
+                &input_ys,
                 Some(melt_request.quote_id().to_owned()),
                 &operation,
             )

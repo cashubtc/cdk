@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use cdk_common::database::{self, MintDatabase, MintKeysDatabase};
 use cdk_common::mint::{self, MintKeySetInfo, MintQuote, Operation};
-use cdk_common::nuts::{CurrencyUnit, Id, Proofs, State};
+use cdk_common::nuts::{CurrencyUnit, Id, Proofs, ProofsMethods, State};
 use cdk_common::MintInfo;
 
 use super::MintSqliteDatabase;
@@ -64,12 +64,18 @@ pub async fn new_with_state(
     let operation = Operation::new_swap(Default::default(), Default::default(), Default::default());
 
     if !pending_proofs.is_empty() {
-        let mut proofs = tx.add_proofs(pending_proofs, None, &operation).await?;
+        let pending_ys = pending_proofs.ys()?;
+        let mut proofs = tx
+            .add_proofs(pending_proofs, &pending_ys, None, &operation)
+            .await?;
         tx.update_proofs_state(&mut proofs, State::Pending).await?;
     }
 
     if !spent_proofs.is_empty() {
-        let mut proofs = tx.add_proofs(spent_proofs, None, &operation).await?;
+        let spent_ys = spent_proofs.ys()?;
+        let mut proofs = tx
+            .add_proofs(spent_proofs, &spent_ys, None, &operation)
+            .await?;
         tx.update_proofs_state(&mut proofs, State::Spent).await?;
     }
     let mint_info_bytes = serde_json::to_vec(&mint_info)?;
