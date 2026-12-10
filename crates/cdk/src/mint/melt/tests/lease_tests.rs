@@ -561,7 +561,8 @@ async fn committed_rollback_unlocks_quote_after_release() {
             tx.commit().await.unwrap();
         }
 
-        let mut lease = MeltLease::owned(db.clone(), &quote, tokio::time::Instant::now(), operations);
+        let mut lease =
+            MeltLease::owned(db.clone(), &quote, tokio::time::Instant::now(), operations);
         lease
             .run(rollback_melt_quote(
                 &db,

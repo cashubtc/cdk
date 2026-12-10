@@ -102,6 +102,7 @@ impl PostgresConnection {
             schema: &str,
             legacy_schema: Option<&str>,
         ) -> Result<(), Error> {
+            let db_err = |e: PgError| Error::Database(Box::new(e));
             if let Some(legacy_schema) = legacy_schema {
                 // Never start against a new, empty schema while existing data
                 // remains under the name earlier releases used.
@@ -111,53 +112,47 @@ impl PostgresConnection {
                         &[&legacy_schema],
                     )
                     .await
-                    .map_err(|e| Error::Database(Box::new(e)))?
+                    .map_err(db_err)?
                     .get(0);
                 if exists {
                     return Err(ConfigError::LegacySchema.into());
                 }
             }
-            let existing = conn
+            if conn
                 .query_opt(
                     "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text",
                     &[&schema],
                 )
                 .await
-                .map_err(|e| Error::Database(Box::new(e)))?;
-            if existing.is_none() {
-                let tx = conn
-                    .transaction()
-                    .await
-                    .map_err(|e| Error::Database(Box::new(e)))?;
+                .map_err(db_err)?
+                .is_none()
+            {
+                let tx = conn.transaction().await.map_err(db_err)?;
                 tx.execute(
                     "SELECT pg_catalog.pg_advisory_xact_lock(\
                      pg_catalog.hashtextextended('cdk:schema:' || $1::text, 0))",
                     &[&schema],
                 )
                 .await
-                .map_err(|e| Error::Database(Box::new(e)))?;
+                .map_err(db_err)?;
                 let create: String = tx
                     .query_one(
                         "SELECT pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', $1::text)",
                         &[&schema],
                     )
                     .await
-                    .map_err(|e| Error::Database(Box::new(e)))?
+                    .map_err(db_err)?
                     .try_get(0)
-                    .map_err(|e| Error::Database(Box::new(e)))?;
-                tx.batch_execute(&create)
-                    .await
-                    .map_err(|e| Error::Database(Box::new(e)))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| Error::Database(Box::new(e)))?;
+                    .map_err(db_err)?;
+                tx.batch_execute(&create).await.map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
             }
             conn.execute(
                 "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), false)",
                 &[&schema],
             )
             .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+            .map_err(db_err)?;
             Ok(())
         }
 
@@ -349,17 +344,18 @@ mod test {
 
     use super::*;
 
-    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+    fn test_db_config(schema: &str) -> String {
         let db_url = std::env::var("CDK_MINTD_DATABASE_URL")
             .or_else(|_| std::env::var("PG_DB_URL")) // Fallback for compatibility
-            .unwrap_or(
+            .unwrap_or_else(|_| {
                 "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
+        format!("{db_url} schema={schema}")
+    }
 
-        let db_url = format!("{db_url} schema={test_id}");
-
-        MintPgDatabase::new(db_url.as_str())
+    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+        MintPgDatabase::new(test_db_config(&test_id).as_str())
             .await
             .expect("database")
     }
@@ -413,25 +409,17 @@ mod test {
 
     #[tokio::test]
     async fn concurrent_auth_database_initialization_shares_one_migration_ledger() {
-        let url = std::env::var("CDK_MINTD_DATABASE_URL")
-            .or_else(|_| std::env::var("PG_DB_URL"))
-            .unwrap_or_else(|_| {
-                "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
-                    .to_owned()
-            });
         let schema = format!("test_auth_bootstrap_{}", uuid::Uuid::new_v4().simple());
-        let config = format!("{url} schema={schema}");
-        let config = config.as_str();
+        let config = test_db_config(&schema);
         let (first, second, third, fourth) = tokio::join!(
-            MintPgAuthDatabase::new(config),
-            MintPgAuthDatabase::new(config),
-            MintPgAuthDatabase::new(config),
-            MintPgAuthDatabase::new(config),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
         );
-        first.expect("first auth database initialization");
-        second.expect("second auth database initialization");
-        third.expect("third auth database initialization");
-        fourth.expect("fourth auth database initialization");
+        for res in [first, second, third, fourth] {
+            res.expect("auth database initialization");
+        }
     }
 
     #[tokio::test]
