@@ -1263,11 +1263,14 @@ where
         .unwrap();
 
     // Get total balance
-    let balance = db.get_balance(None, None, None).await.unwrap();
+    let balance = db.get_balance(None, None, None, None).await.unwrap();
     assert_eq!(balance, 300);
 
     // Get balance by mint
-    let balance = db.get_balance(Some(mint_url), None, None).await.unwrap();
+    let balance = db
+        .get_balance(Some(mint_url), None, None, None)
+        .await
+        .unwrap();
     assert_eq!(balance, 300);
 }
 
@@ -1287,17 +1290,101 @@ where
 
     // Get balance by state
     let balance = db
-        .get_balance(None, None, Some(vec![State::Unspent]))
+        .get_balance(None, None, Some(vec![State::Unspent]), None)
         .await
         .unwrap();
     assert_eq!(balance, 100);
 
     // Get balance by different state
     let balance = db
-        .get_balance(None, None, Some(vec![State::Spent]))
+        .get_balance(None, None, Some(vec![State::Spent]), None)
         .await
         .unwrap();
     assert_eq!(balance, 0);
+}
+
+/// Test filtering balance aggregation by included or excluded keyset IDs
+pub async fn get_balance_with_keyset_filter<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    use crate::database::KeysetFilter;
+
+    let mint_url = test_mint_url();
+    let kept = test_keyset_id();
+    let excluded = test_keyset_id_2();
+
+    db.update_proofs(
+        vec![
+            test_proof_info(kept, 100, mint_url.clone()),
+            test_proof_info(excluded, 200, mint_url.clone()),
+        ],
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Exclude one keyset
+    let balance = db
+        .get_balance(
+            None,
+            None,
+            None,
+            Some(KeysetFilter::Exclude(vec![excluded])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(balance, 100);
+
+    // Exclude all keysets
+    let balance = db
+        .get_balance(
+            None,
+            None,
+            None,
+            Some(KeysetFilter::Exclude(vec![kept, excluded])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(balance, 0);
+
+    // Empty exclude list leaves everything included
+    let balance = db
+        .get_balance(None, None, None, Some(KeysetFilter::Exclude(vec![])))
+        .await
+        .unwrap();
+    assert_eq!(balance, 300);
+
+    // Include one keyset (with duplicate ID to ensure no double counting)
+    let balance = db
+        .get_balance(
+            None,
+            None,
+            None,
+            Some(KeysetFilter::Include(vec![excluded, excluded])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(balance, 200);
+
+    // Empty include list matches nothing
+    let balance = db
+        .get_balance(None, None, None, Some(KeysetFilter::Include(vec![])))
+        .await
+        .unwrap();
+    assert_eq!(balance, 0);
+
+    // Combined with state filter
+    let balance = db
+        .get_balance(
+            None,
+            None,
+            Some(vec![State::Unspent]),
+            Some(KeysetFilter::Exclude(vec![excluded])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(balance, 100);
 }
 
 // =============================================================================
@@ -2477,6 +2564,7 @@ macro_rules! wallet_db_test {
             update_proofs_large_batch,
             get_balance,
             get_balance_by_state,
+            get_balance_with_keyset_filter,
             increment_keyset_counter,
             keyset_counter_isolation,
             increment_keyset_counter_zero,

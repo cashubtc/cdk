@@ -4,8 +4,8 @@ use cdk_common::database::Error as CdkDatabaseError;
 use cdk_postgres::WalletPgDatabase;
 
 use crate::{
-    CurrencyUnit, FfiError, FfiWalletDatabaseWrapper, Id, KeySet, KeySetInfo, Keys, MeltQuote,
-    MintInfo, MintQuote, MintUrl, P2PKSigningKey, ProofInfo, ProofState, PublicKey,
+    CurrencyUnit, FfiError, FfiWalletDatabaseWrapper, Id, KeySet, KeySetInfo, Keys, KeysetFilter,
+    MeltQuote, MintInfo, MintQuote, MintUrl, P2PKSigningKey, ProofInfo, ProofState, PublicKey,
     SpendingConditions, Transaction, TransactionDirection, TransactionId, WalletDatabase,
 };
 

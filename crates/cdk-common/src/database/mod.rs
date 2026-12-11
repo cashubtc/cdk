@@ -29,7 +29,7 @@ pub use mint::{
 #[cfg(feature = "mint")]
 pub use mint::{DynMintAuthDatabase, MintAuthDatabase, MintAuthTransaction};
 #[cfg(feature = "wallet")]
-pub use wallet::Database as WalletDatabase;
+pub use wallet::{Database as WalletDatabase, KeysetFilter};
 
 /// Data conversion error
 #[derive(thiserror::Error, Debug)]

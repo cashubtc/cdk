@@ -19,6 +19,53 @@ use crate::wallet::{
 #[cfg(feature = "test")]
 pub mod test;
 
+/// Keyset ID filter applied when aggregating proof balances.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeysetFilter {
+    /// Count only proofs belonging to one of these keyset IDs.
+    Include(Vec<Id>),
+    /// Count all proofs except those belonging to one of these keyset IDs.
+    Exclude(Vec<Id>),
+}
+
+impl KeysetFilter {
+    /// Returns true if a proof on `keyset_id` matches this filter.
+    pub fn matches(&self, keyset_id: &Id) -> bool {
+        match self {
+            Self::Include(ids) => ids.contains(keyset_id),
+            Self::Exclude(ids) => !ids.contains(keyset_id),
+        }
+    }
+}
+
+/// Fallback [`Database::get_balance`] implementation for backends without native
+/// aggregation: fetches matching proofs and sums them with `keyset_filter`.
+pub async fn get_balance_from_proofs<DB, Err>(
+    db: &DB,
+    mint_url: Option<MintUrl>,
+    unit: Option<CurrencyUnit>,
+    state: Option<Vec<State>>,
+    keyset_filter: Option<KeysetFilter>,
+) -> Result<u64, Err>
+where
+    DB: Database<Err> + ?Sized,
+    Err: Into<Error> + From<Error>,
+{
+    if matches!(&keyset_filter, Some(KeysetFilter::Include(ids)) if ids.is_empty()) {
+        return Ok(0);
+    }
+    let proofs = db.get_proofs(mint_url, unit, state, None).await?;
+    Ok(proofs
+        .iter()
+        .filter(|p| {
+            keyset_filter
+                .as_ref()
+                .is_none_or(|f| f.matches(&p.proof.keyset_id))
+        })
+        .map(|p| u64::from(p.proof.amount))
+        .sum())
+}
+
 /// Wallet Database trait
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -79,12 +126,18 @@ where
     /// Get proofs by Y values
     async fn get_proofs_by_ys(&self, ys: Vec<PublicKey>) -> Result<Vec<ProofInfo>, Err>;
 
-    /// Get balance
+    /// Get balance, optionally filtered by keyset IDs.
+    ///
+    /// Filtering in storage lets callers aggregate both spendable balances
+    /// (`Exclude`) and expired balances (`Include`) without loading every
+    /// stored proof row into memory. Backends without native aggregation can
+    /// delegate to [`get_balance_from_proofs`].
     async fn get_balance(
         &self,
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, Err>;
 
     /// Get transaction from storage
