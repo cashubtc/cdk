@@ -114,6 +114,23 @@ pub struct Async {
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "bitreq", feature = "reqwest"))]
+impl Async {
+    /// Create a transport with a request timeout.
+    ///
+    /// When compiled with the default `bitreq` backend, timeouts have 1-second
+    /// resolution and sub-second durations are clamped up to 1 second.
+    pub fn with_timeout(timeout: std::time::Duration) -> Result<Self, HttpError> {
+        Ok(Self {
+            inner: HttpClient::builder()
+                .no_redirects()
+                .timeout(timeout)
+                .build()?,
+            tls_verification_disabled: false,
+        })
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", feature = "bitreq", feature = "reqwest"))]
 impl Default for Async {
     fn default() -> Self {
         Self {
