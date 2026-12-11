@@ -865,12 +865,16 @@ async fn run_suite_mint_swap() {
         .await;
     }
 
+    bench_file_swaps().await;
+}
+
+async fn bench_file_swaps() {
     // SQLite file-backed WAL (4-in/4-out)
     for &(conc, ops_w) in &[(1, 100), (4, 40), (8, 25), (16, 15)] {
         bench_mint_swap_case(
             &format!("Mint Swap 4x4  [sqlite file WAL] c={}", conc),
             true,
-            &denoms4,
+            &[1, 2, 4, 8],
             conc,
             ops_w,
         )
@@ -1133,6 +1137,10 @@ async fn run_suite_mint_ops() {
         100,
     )
     .await;
+    bench_file_checkstate().await;
+}
+
+async fn bench_file_checkstate() {
     bench_mint_checkstate_case("CheckState 10sp+10un [sqlite file WAL] c=1", true, 1, 300).await;
     bench_mint_checkstate_case("CheckState 10sp+10un [sqlite file WAL] c=16", true, 16, 60).await;
 }
@@ -1315,6 +1323,10 @@ fn main() {
     }
     if filter == "all" || filter == "mint_ops" {
         rt.block_on(run_suite_mint_ops());
+    }
+    if filter == "sqlite" {
+        rt.block_on(bench_file_swaps());
+        rt.block_on(bench_file_checkstate());
     }
     if filter == "all" || filter == "wallet" {
         rt.block_on(run_suite_wallet());
