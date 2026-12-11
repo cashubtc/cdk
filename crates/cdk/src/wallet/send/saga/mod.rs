@@ -63,7 +63,7 @@
 
 use std::collections::HashMap;
 
-use cdk_common::amount::KeysetFeeAndAmounts;
+use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
 use cdk_common::util::unix_time;
 use cdk_common::wallet::{
     KeysetLoadPolicy, OperationData, P2PKLockedProofSendMode, SendOperationData, SendSagaState,
@@ -87,6 +87,12 @@ use crate::wallet::saga::{
 use crate::wallet::util::merge_keyring_keys;
 use crate::wallet::SendKind;
 use crate::{Amount, Error, Wallet};
+
+/// How many fees the redemption-fee search prices before it gives up.
+///
+/// A fee that repeats ends the search on its own, so this only bounds a
+/// pathological keyset that walks many distinct fees.
+const SEND_REDEMPTION_FEE_FIXED_POINT_LIMIT: u32 = 16;
 
 pub(crate) mod resume;
 pub(crate) mod state;
@@ -334,6 +340,138 @@ fn selected_proofs_net_after_swap_fees(
         .unwrap_or(Amount::ZERO);
 
     Ok(direct_total + swap_net)
+}
+
+/// What a send's split and its fee are priced against.
+struct SendPricing<'a> {
+    amount: Amount,
+    /// The swap signs its outputs on this keyset, so it prices that part of
+    /// the token.
+    swap_output_keyset: Id,
+    fee_and_amounts: &'a FeeAndAmounts,
+    keyset_fees: &'a HashMap<Id, u64>,
+    force_swap: bool,
+}
+
+impl SendPricing<'_> {
+    /// Split the proofs for a token worth `amount` plus `send_fee`.
+    ///
+    /// The fee decides what the token must hold, so a send counts as exact
+    /// against that total and not against the amount alone.
+    fn split_for_send_fee(
+        &self,
+        proofs: Proofs,
+        send_fee: Amount,
+        opts: &SendOptions,
+    ) -> Result<super::ProofSplitResult, Error> {
+        let target = self
+            .amount
+            .checked_add(send_fee)
+            .ok_or(Error::AmountOverflow)?;
+        let send_amounts = target.split(self.fee_and_amounts)?;
+
+        let mut exact_proofs = proofs.total_amount()? == target;
+        if let Some(max_proofs) = opts.max_proofs {
+            exact_proofs &= proofs.len() <= max_proofs;
+        }
+
+        let is_exact_or_offline =
+            exact_proofs || opts.send_kind.is_offline() || opts.send_kind.has_tolerance();
+
+        split_proofs_for_send_respecting_p2pk_locks(
+            proofs,
+            opts.p2pk_locked_proof_send_mode,
+            SendSplitContext {
+                send_amounts: &send_amounts,
+                amount: self.amount,
+                send_fee,
+                keyset_fees: self.keyset_fees,
+                force_swap: self.force_swap,
+                is_exact_or_offline,
+            },
+        )
+    }
+
+    /// What the receiver pays to redeem the token a split produces.
+    ///
+    /// The proofs handed over keep the keysets they were minted on, and the swap
+    /// outputs land on the keyset the swap signs on, so the token can be priced
+    /// against several keysets at once.
+    fn token_redemption_fee(
+        &self,
+        split: &super::ProofSplitResult,
+        send_fee: Amount,
+    ) -> Result<Amount, Error> {
+        let mut token_counts = split.proofs_to_send.count_by_keyset();
+
+        if !split.proofs_to_swap.is_empty() {
+            let swap_output = self
+                .amount
+                .checked_add(send_fee)
+                .ok_or(Error::AmountOverflow)?
+                .checked_sub(split.proofs_to_send.total_amount()?)
+                .unwrap_or(Amount::ZERO);
+            let output_count = swap_output.split(self.fee_and_amounts)?.len() as u64;
+            *token_counts.entry(self.swap_output_keyset).or_default() += output_count;
+        }
+
+        Ok(calculate_fee(&token_counts, self.keyset_fees)?.total)
+    }
+
+    /// Split the proofs and price the fee the send covers for the receiver.
+    ///
+    /// Walks from the initial basis estimate until a fee prices its own split;
+    /// on a cycle, keeps the cheapest covering fee. Reports
+    /// [`Error::InsufficientFunds`] if no covering token can be built.
+    fn split_covering_redemption_fee(
+        &self,
+        proofs: Proofs,
+        opts: &SendOptions,
+    ) -> Result<(Amount, super::ProofSplitResult), Error> {
+        let seed_split = self.amount.split_with_fee(self.fee_and_amounts)?;
+        let mut send_fee = calculate_fee(
+            &[(self.swap_output_keyset, seed_split.len() as u64)]
+                .into_iter()
+                .collect(),
+            self.keyset_fees,
+        )?
+        .total;
+
+        let mut seen: Vec<Amount> = Vec::new();
+        let mut best_covering: Option<(Amount, super::ProofSplitResult)> = None;
+
+        for _ in 0..SEND_REDEMPTION_FEE_FIXED_POINT_LIMIT {
+            if seen.contains(&send_fee) {
+                break;
+            }
+            seen.push(send_fee);
+
+            let split = match self.split_for_send_fee(proofs.clone(), send_fee, opts) {
+                Ok(split) => split,
+                Err(Error::InsufficientFunds) => {
+                    tracing::debug!("No token worth {} covers its redemption", send_fee);
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let redemption_fee = self.token_redemption_fee(&split, send_fee)?;
+            if redemption_fee == send_fee {
+                return Ok((send_fee, split));
+            }
+            if redemption_fee < send_fee
+                && best_covering
+                    .as_ref()
+                    .is_none_or(|(best, _)| send_fee < *best)
+            {
+                best_covering = Some((send_fee, split));
+            }
+
+            send_fee = redemption_fee;
+        }
+
+        best_covering.ok_or(Error::InsufficientFunds)
+    }
 }
 
 /// Saga pattern implementation for send operations.
@@ -587,42 +725,20 @@ impl<'a> SendSaga<'a, Initial> {
             .map(|(key, values)| (*key, values.fee()))
             .collect();
 
-        let (send_amounts, send_fee) = if opts.include_fee {
-            let send_split = amount.split_with_fee(fee_and_amounts)?;
-            let send_fee = calculate_fee(
-                &[(basis.id, send_split.len() as u64)].into_iter().collect(),
-                &keyset_fees,
-            )?;
-            (send_split, send_fee)
-        } else {
-            let send_split = amount.split(fee_and_amounts)?;
-            let send_fee = crate::fees::ProofsFeeBreakdown {
-                total: Amount::ZERO,
-                per_keyset: std::collections::HashMap::new(),
-            };
-            (send_split, send_fee)
+        let pricing = SendPricing {
+            amount,
+            swap_output_keyset: basis.id,
+            fee_and_amounts,
+            keyset_fees: &keyset_fees,
+            force_swap,
         };
 
-        let mut exact_proofs = proofs.total_amount()? == amount + send_fee.total;
-        if let Some(max_proofs) = opts.max_proofs {
-            exact_proofs &= proofs.len() <= max_proofs;
-        }
-
-        let is_exact_or_offline =
-            exact_proofs || opts.send_kind.is_offline() || opts.send_kind.has_tolerance();
-
-        let split_result = split_proofs_for_send_respecting_p2pk_locks(
-            proofs,
-            opts.p2pk_locked_proof_send_mode,
-            SendSplitContext {
-                send_amounts: &send_amounts,
-                amount,
-                send_fee: send_fee.total,
-                keyset_fees: &keyset_fees,
-                force_swap,
-                is_exact_or_offline,
-            },
-        )?;
+        let (send_fee, split_result) = if opts.include_fee {
+            pricing.split_covering_redemption_fee(proofs, &opts)?
+        } else {
+            let split = pricing.split_for_send_fee(proofs, Amount::ZERO, &opts)?;
+            (Amount::ZERO, split)
+        };
 
         if !split_result.proofs_to_swap.is_empty() {
             if let Some(verdict) = basis.unsignable {
@@ -679,7 +795,7 @@ impl<'a> SendSaga<'a, Initial> {
                 proofs_to_swap: split_result.proofs_to_swap,
                 swap_fee: split_result.swap_fee,
                 proofs_to_send: split_result.proofs_to_send,
-                send_fee: send_fee.total,
+                send_fee,
                 saga,
             },
         })
@@ -1163,7 +1279,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use cdk_common::amount::KeysetFeeAndAmounts;
+    use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
+    use cdk_common::database::{Error as DatabaseError, WalletDatabase};
     use cdk_common::nuts::State;
     use cdk_common::wallet::{
         KeysetLoadPolicy, OperationData, ProofInfo, SendKind, SendOperationData, SendSagaState,
@@ -1172,13 +1289,15 @@ mod tests {
     use cdk_common::{CurrencyUnit, ProofsMethods};
 
     use super::{
-        ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga, SplitBasis,
+        calculate_fee, ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga,
+        SplitBasis,
     };
-    use crate::nuts::{Proof, SecretKey, SpendingConditions};
+    use crate::nuts::{Id, Proof, Proofs, SecretKey, SpendingConditions};
     use crate::wallet::send::SendOptions;
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
-        test_keyset, test_keyset_id, test_mint_url, test_proof, test_proof_info, MockMintConnector,
+        test_keyset, test_keyset_id, test_keyset_with_fee, test_mint_url, test_proof,
+        test_proof_info, MockMintConnector,
     };
     use crate::Amount;
 
@@ -1196,13 +1315,50 @@ mod tests {
         );
     }
 
+    fn fee_and_amounts(fee_ppk: u64) -> FeeAndAmounts {
+        (fee_ppk, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into()
+    }
+
     fn keyset_fees_with_ppk(fee_ppk: u64) -> KeysetFeeAndAmounts {
         let mut fees = KeysetFeeAndAmounts::new();
-        fees.insert(
-            test_keyset_id(),
-            (fee_ppk, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
-        );
+        fees.insert(test_keyset_id(), fee_and_amounts(fee_ppk));
         fees
+    }
+
+    fn keyset_fees_for(entries: &[(Id, u64)]) -> KeysetFeeAndAmounts {
+        entries
+            .iter()
+            .map(|(id, fee_ppk)| (*id, fee_and_amounts(*fee_ppk)))
+            .collect()
+    }
+
+    fn fees_by_keyset(fees: &KeysetFeeAndAmounts) -> HashMap<Id, u64> {
+        fees.iter().map(|(id, entry)| (*id, entry.fee())).collect()
+    }
+
+    async fn stored_proofs(
+        db: &Arc<dyn WalletDatabase<DatabaseError> + Send + Sync>,
+        keyset_id: Id,
+        amounts: &[u64],
+    ) -> Proofs {
+        let proofs: Proofs = amounts
+            .iter()
+            .map(|amount| test_proof(keyset_id, *amount))
+            .collect();
+        let infos = proofs
+            .iter()
+            .map(|proof| {
+                ProofInfo::new(
+                    proof.clone(),
+                    test_mint_url(),
+                    State::Unspent,
+                    CurrencyUnit::Sat,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        db.update_proofs(infos, vec![]).await.unwrap();
+        proofs
     }
 
     fn test_p2pk_proof(keyset_id: crate::nuts::Id, amount: u64) -> Proof {
@@ -1899,5 +2055,236 @@ mod tests {
             matches!(err, crate::Error::ExpiredKeyset),
             "expected ExpiredKeyset, got: {err:?}"
         );
+    }
+
+    /// The receiver redeems the proofs the token carries, so a cheap keyset
+    /// behind the denominations must not hide the fee of the proofs the send
+    /// hands over. Here 100 walks 0 -> 3 -> 5 -> 4 -> 3 (a cycle with no exact
+    /// fixed point) and selects 4, the cheapest fee covering its own split.
+    #[tokio::test]
+    async fn internal_prepare_prices_the_send_fee_from_the_token_proofs() {
+        let db = create_test_db().await;
+        let basis_id = test_keyset_id();
+        let expensive_id = make_inactive_keyset().id;
+        let fees = keyset_fees_for(&[(basis_id, 0), (expensive_id, 1000)]);
+
+        let proofs = stored_proofs(&db, expensive_id, &[64, 32, 8, 4, 2, 1]).await;
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let amount = Amount::from(100);
+        let prepared = SendSaga::new(&wallet)
+            .internal_prepare(
+                amount,
+                SendOptions {
+                    include_fee: true,
+                    ..Default::default()
+                },
+                proofs,
+                false,
+                SplitBasis {
+                    id: basis_id,
+                    unsignable: None,
+                },
+                &fees,
+            )
+            .await
+            .unwrap();
+
+        assert!(prepared.state_data.proofs_to_swap.is_empty());
+        assert_eq!(prepared.send_fee(), Amount::from(4));
+
+        let token = &prepared.state_data.proofs_to_send;
+        let redemption = calculate_fee(&token.count_by_keyset(), &fees_by_keyset(&fees))
+            .unwrap()
+            .total;
+
+        assert_eq!(redemption, Amount::from(3));
+        assert_eq!(
+            token.total_amount().unwrap(),
+            amount + prepared.state_data.send_fee
+        );
+        assert!(token.total_amount().unwrap() - redemption >= amount);
+    }
+
+    /// A swap signs its outputs on the keyset the send swaps to, so that
+    /// keyset prices the token even when the proofs that fund the swap are
+    /// free to spend.
+    #[tokio::test]
+    async fn internal_prepare_prices_swap_outputs_against_the_swap_keyset() {
+        let db = create_test_db().await;
+        let basis_id = test_keyset_id();
+        let free_id = make_inactive_keyset().id;
+        let fees = keyset_fees_for(&[(basis_id, 1000), (free_id, 0)]);
+
+        let proofs = stored_proofs(&db, free_id, &[128]).await;
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let amount = Amount::from(100);
+        let prepared = SendSaga::new(&wallet)
+            .internal_prepare(
+                amount,
+                SendOptions {
+                    include_fee: true,
+                    ..Default::default()
+                },
+                proofs,
+                true,
+                SplitBasis {
+                    id: basis_id,
+                    unsignable: None,
+                },
+                &fees,
+            )
+            .await
+            .unwrap();
+
+        assert!(prepared.state_data.proofs_to_send.is_empty());
+
+        let send_fee = prepared.state_data.send_fee;
+        let token_value = amount + send_fee;
+        let outputs = token_value.split(fees.get(&basis_id).unwrap()).unwrap();
+        let redemption = calculate_fee(
+            &[(basis_id, outputs.len() as u64)].into_iter().collect(),
+            &fees_by_keyset(&fees),
+        )
+        .unwrap()
+        .total;
+
+        assert!(send_fee > Amount::ZERO);
+        assert!(token_value - redemption >= amount);
+    }
+
+    /// A cheaper inactive keyset is only a fallback for a send that signs
+    /// nothing, so a send that has to swap prices its recipient fee on the
+    /// keyset the mint rotated to.
+    #[tokio::test]
+    async fn test_online_send_prices_the_recipient_fee_on_the_rotated_keyset() {
+        let expired = make_expired_keyset();
+        let mut free = test_keyset_with_fee(0);
+        free.active = Some(false);
+        let rotated = test_keyset_with_fee(1000);
+
+        let (wallet, _db, mock_client) =
+            setup_send_wallet_with_proof(vec![expired.clone(), free.clone()], free.id, 64).await;
+        wallet.set_metadata_cache_ttl(None);
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let mut deactivated = expired;
+        deactivated.active = Some(false);
+        mock_client.set_mint_keys_response(Ok(vec![deactivated, free, rotated]));
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the rotated keyset can sign the swap this send needs");
+
+        assert!(
+            !prepared.state_data.proofs_to_swap.is_empty(),
+            "a 32 send from a single 64 proof has to swap"
+        );
+        assert_eq!(
+            prepared.send_fee(),
+            Amount::from(2),
+            "the allowance has to cover the rotated keyset's 1000 ppk, not the free fallback's 0"
+        );
+    }
+
+    /// At 1000 ppk, `15.split_with_fee` returns `[1, 2, 16]` (3 proofs -> fee 3),
+    /// but the 18-sat token splits into `[2, 16]` (fee 2). Stepping down to 2
+    /// produces a 17-sat `[1, 16]` token whose redemption fee is 2, matching its
+    /// own quote.
+    #[tokio::test]
+    async fn test_include_fee_quote_steps_down_to_self_pricing_fee() {
+        let keyset = test_keyset_with_fee(1000);
+        let (wallet, _db, _mock) =
+            setup_send_wallet_with_proof(vec![keyset.clone()], keyset.id, 32).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(15),
+                SendOptions {
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a 32 proof covers a 15 send, its redemption and the swap fee");
+
+        assert_eq!(
+            prepared.send_fee(),
+            Amount::from(2),
+            "the 17-sat token holds [16, 1], which costs the receiver 2 to redeem"
+        );
+        assert_eq!(
+            prepared.proofs_to_swap().total_amount().unwrap(),
+            Amount::from(32),
+            "no held proof matches the token denominations, so the proof is swapped"
+        );
+        assert_eq!(
+            prepared.swap_fee(),
+            Amount::from(1),
+            "the swap spends one proof on a 1000 ppk keyset"
+        );
+    }
+
+    /// The fee decides the total the token has to hold, so an initial over-quote
+    /// (`15 + 3 = 18`) must not make held proofs summing to 18 look like an exact
+    /// match when the self-pricing token is 17 (`15 + 2`).
+    #[tokio::test]
+    async fn test_include_fee_quote_does_not_treat_overquoted_proofs_as_exact() {
+        let db = create_test_db().await;
+        let keyset_id = test_keyset_id();
+        let fees = keyset_fees_for(&[(keyset_id, 1000)]);
+
+        let proofs = stored_proofs(&db, keyset_id, &[16, 2]).await;
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let prepared = SendSaga::new(&wallet)
+            .internal_prepare(
+                Amount::from(15),
+                SendOptions {
+                    include_fee: true,
+                    ..Default::default()
+                },
+                proofs,
+                false,
+                SplitBasis {
+                    id: keyset_id,
+                    unsignable: None,
+                },
+                &fees,
+            )
+            .await
+            .expect("16 + 2 covers a 17-sat token plus a 1-sat swap fee on the 2-sat proof");
+
+        assert_eq!(prepared.send_fee(), Amount::from(2));
+        assert_eq!(
+            prepared.proofs_to_send().total_amount().unwrap(),
+            Amount::from(16),
+            "the 16-sat proof goes directly into the 17-sat [16, 1] token"
+        );
+        assert_eq!(
+            prepared.proofs_to_swap().total_amount().unwrap(),
+            Amount::from(2),
+            "the 2-sat proof is swapped for the 1-sat output and 1-sat swap fee"
+        );
+        assert_eq!(prepared.swap_fee(), Amount::from(1));
     }
 }
