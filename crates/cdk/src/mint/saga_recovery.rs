@@ -527,7 +527,7 @@ mod tests {
             inner: cdk_fake_wallet::FakeWallet::new(
                 FeeReserve {
                     min_fee_reserve: 1.into(),
-                    percent_fee_reserve: 1.0,
+                    ppm_fee_reserve: 1_000_000,
                 },
                 std::collections::HashMap::default(),
                 std::collections::HashSet::default(),
@@ -1787,7 +1787,7 @@ mod tests {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: 1.into(),
-            percent_fee_reserve: 1.0,
+            ppm_fee_reserve: 1_000_000,
         };
         let backend = cdk_fake_wallet::FakeWallet::new(
             fee_reserve,

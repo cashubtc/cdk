@@ -79,7 +79,7 @@ impl PaymentBackendSetup for config::Cln {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: self.reserve_fee_min,
-            percent_fee_reserve: self.fee_percent,
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(self.fee_percent)?,
         };
 
         let cln = cdk_cln::Cln::new(
@@ -124,7 +124,7 @@ impl PaymentBackendSetup for config::Lnd {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: self.reserve_fee_min,
-            percent_fee_reserve: self.fee_percent,
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(self.fee_percent)?,
         };
 
         let lnd = cdk_lnd::Lnd::new(
@@ -154,7 +154,7 @@ impl PaymentBackendSetup for config::FakeWallet {
     ) -> anyhow::Result<cdk_fake_wallet::FakeWallet> {
         let fee_reserve = FeeReserve {
             min_fee_reserve: self.reserve_fee_min,
-            percent_fee_reserve: self.fee_percent,
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(self.fee_percent)?,
         };
 
         // calculate random delay time
@@ -476,7 +476,7 @@ impl PaymentBackendSetup for config::LdkNode {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: self.reserve_fee_min,
-            percent_fee_reserve: self.fee_percent,
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(self.fee_percent)?,
         };
 
         // Parse network from config
@@ -817,7 +817,7 @@ impl OnchainBackendSetup for crate::config::Bdk {
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: self.reserve_fee_min,
-            percent_fee_reserve: self.fee_percent,
+            ppm_fee_reserve: FeeReserve::ppm_from_percent(self.fee_percent)?,
         };
 
         let (mnemonic, network) = self.wallet_identity()?;

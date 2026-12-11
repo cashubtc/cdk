@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 
+use cdk_common::wallet::SendKind;
 use cdk_common::Id;
 use tracing::instrument;
 use uuid::Uuid;
@@ -66,7 +67,11 @@ impl PreparedSend<'_> {
         &self.proofs_to_send
     }
 
-    /// Fee the recipient will pay to redeem the token
+    /// Amount the token carries over [`Self::amount`], so the recipient nets
+    /// the amount after the mint's input fee on it.
+    ///
+    /// A keyset can offer no total that nets the amount exactly, so this can
+    /// pass that fee by the rounding a denomination forces.
     pub fn send_fee(&self) -> Amount {
         self.send_fee
     }
@@ -79,8 +84,26 @@ impl PreparedSend<'_> {
     }
 
     /// Total fee (swap + send)
+    ///
+    /// Saturates rather than erroring: both operands come from the checked
+    /// `calculate_fee`, and this getter is infallible because `Debug` uses it.
     pub fn fee(&self) -> Amount {
-        self.swap_fee + self.send_fee
+        self.swap_fee.saturating_add(self.send_fee)
+    }
+
+    /// Amount the wallet gives up, which a send kind with a tolerance can lift
+    /// above the amount and its fees.
+    pub fn debit_amount(&self) -> Result<Amount, Error> {
+        let token_total = self
+            .amount
+            .checked_add(self.send_fee)
+            .ok_or(Error::AmountOverflow)?;
+
+        send_debit(
+            self.proofs_to_send.total_amount()?,
+            token_total,
+            self.swap_fee,
+        )
     }
 
     /// Confirm the prepared send and create a token
@@ -371,6 +394,149 @@ pub struct ProofSplitResult {
     pub swap_fee: Amount,
 }
 
+/// A swap returns its change, so only what reaches the receiver and the mint's
+/// input fee leave the wallet, never the total of the selected proofs.
+pub fn send_debit(
+    direct_total: Amount,
+    token_total: Amount,
+    swap_fee: Amount,
+) -> Result<Amount, Error> {
+    direct_total
+        .max(token_total)
+        .checked_add(swap_fee)
+        .ok_or(Error::AmountOverflow)
+}
+
+/// Refuses a send that would debit more than the caller authorized.
+///
+/// `token_total` is the total the token carries, from
+/// [`authorized_token_total`], and `tolerance` is the overpayment the send kind
+/// permits.
+pub(crate) fn check_send_debit(
+    direct_total: Amount,
+    token_total: Amount,
+    swap_fee: Amount,
+    tolerance: Amount,
+) -> Result<(), Error> {
+    let authorized = token_total
+        .checked_add(swap_fee)
+        .ok_or(Error::AmountOverflow)?;
+    let debit = send_debit(direct_total, token_total, swap_fee)?;
+    let limit = authorized
+        .checked_add(tolerance)
+        .ok_or(Error::AmountOverflow)?;
+
+    if debit > limit {
+        return Err(Error::SendOverpayment { authorized, debit });
+    }
+
+    Ok(())
+}
+
+/// Total the token has to carry for the receiver to net `amount`, which is the
+/// total of `send_amounts` and not `amount` plus `redemption_fee`.
+///
+/// `send_amounts` comes from [`Amount::split_with_fee`], which inflates the
+/// total until the parts cover their own redemption fee. The denominations the
+/// keyset offers decide how far it inflates, so the total can pass the amount
+/// and that fee by the rounding one denomination forces. One more fee of
+/// rounding is the most a dense keyset asks for.
+///
+/// Past that the split names a denomination worth multiples of the amount,
+/// which a sparse keyset can leave as the only covering total, and a send kind
+/// with a tolerance is the one way to authorize that debit.
+pub(crate) fn authorized_token_total(
+    amount: Amount,
+    send_amounts: &[Amount],
+    redemption_fee: Amount,
+    tolerance: Amount,
+) -> Result<Amount, Error> {
+    let token_total = Amount::try_sum(send_amounts.iter().copied())?;
+    let authorized = amount
+        .checked_add(redemption_fee)
+        .and_then(|covered| covered.checked_add(redemption_fee))
+        .and_then(|rounded| rounded.checked_add(tolerance))
+        .ok_or(Error::AmountOverflow)?;
+
+    if token_total > authorized {
+        return Err(Error::SendOverpayment {
+            authorized,
+            debit: token_total,
+        });
+    }
+
+    Ok(token_total)
+}
+
+/// Whether the selected proofs go to the receiver as they are.
+///
+/// A tolerance is a permission to overpay, not a preference for it, so an
+/// overshoot past the tolerance goes through the swap rather than to the
+/// receiver. An offline wallet has no swap, and its tolerance is enforced
+/// before this point.
+pub(crate) fn sends_without_swap(
+    exact: bool,
+    selected_total: Amount,
+    token_total: Amount,
+    send_kind: &SendKind,
+) -> Result<bool, Error> {
+    if exact || send_kind.is_offline() {
+        return Ok(true);
+    }
+
+    if !send_kind.has_tolerance() {
+        return Ok(false);
+    }
+
+    let limit = token_total
+        .checked_add(send_kind.tolerance())
+        .ok_or(Error::AmountOverflow)?;
+
+    Ok(selected_total <= limit)
+}
+
+/// Partitions proofs into the ones that go straight to the receiver and the
+/// ones a swap has to rewrite.
+///
+/// A `send_amounts` entry can be worth far more than `authorized_total`, because
+/// a sparse keyset can leave the bounded split no total near the amount. A proof
+/// that matches such an entry goes to the swap, so the receiver cannot be paid
+/// the excess.
+pub(crate) fn partition_direct_send_proofs(
+    proofs: Proofs,
+    send_amounts: &[Amount],
+    authorized_total: Amount,
+) -> Result<(Proofs, Proofs), Error> {
+    let mut remaining_send_amounts: Vec<Amount> = send_amounts.to_vec();
+    let mut proofs_to_send = Proofs::new();
+    let mut proofs_to_swap = Proofs::new();
+    let mut send_total = Amount::ZERO;
+
+    for proof in proofs {
+        let matched = remaining_send_amounts
+            .iter()
+            .position(|a| a == &proof.amount);
+
+        match matched {
+            Some(idx) => {
+                let new_total = send_total
+                    .checked_add(proof.amount)
+                    .ok_or(Error::AmountOverflow)?;
+                if new_total > authorized_total {
+                    proofs_to_swap.push(proof);
+                } else {
+                    remaining_send_amounts.remove(idx);
+                    send_total = new_total;
+                    proofs_to_send.push(proof);
+                }
+            }
+            None => proofs_to_swap.push(proof),
+        }
+    }
+
+    Ok((proofs_to_send, proofs_to_swap))
+}
+
 /// Splits proofs between those that can be sent directly and those requiring swap.
 pub(crate) fn split_proofs_for_send(
     proofs: Proofs,
@@ -389,22 +555,14 @@ pub(crate) fn split_proofs_for_send(
     } else if is_exact_or_offline {
         proofs_to_send = proofs;
     } else {
-        let mut remaining_send_amounts: Vec<Amount> = send_amounts.to_vec();
-        for proof in proofs {
-            if let Some(idx) = remaining_send_amounts
-                .iter()
-                .position(|a| a == &proof.amount)
-            {
-                proofs_to_send.push(proof);
-                remaining_send_amounts.remove(idx);
-            } else {
-                proofs_to_swap.push(proof);
-            }
-        }
+        let authorized_total = amount.checked_add(send_fee).ok_or(Error::AmountOverflow)?;
+        let partitioned = partition_direct_send_proofs(proofs, send_amounts, authorized_total)?;
+        proofs_to_send = partitioned.0;
+        proofs_to_swap = partitioned.1;
 
         // Check if swap is actually needed
         if !proofs_to_swap.is_empty() {
-            let swap_output_needed = (amount + send_fee)
+            let swap_output_needed = authorized_total
                 .checked_sub(proofs_to_send.total_amount()?)
                 .unwrap_or(Amount::ZERO);
 
@@ -1687,5 +1845,199 @@ mod tests {
             .map(|p| p.amount.into())
             .collect();
         assert!(swap_amounts.contains(&16));
+    }
+
+    // ========================================================================
+    // Authorized Debit Tests
+    // ========================================================================
+
+    /// On `[1, 10000]` at 1 ppk, the bounded split of 1 reaches no total near
+    /// the amount, so it names 10000. A held 10000 proof must go to the swap,
+    /// because a direct send pays the receiver the whole denomination.
+    #[test]
+    fn test_split_swaps_a_denomination_over_the_authorized_total() {
+        let input_proofs = proofs(&[10_000]);
+        let send_amounts = amounts(&[10_000]);
+        let keyset_fees = keyset_fees_with_ppk(1);
+
+        let result = split_proofs_for_send(
+            input_proofs,
+            &send_amounts,
+            Amount::from(1),
+            Amount::from(1),
+            &keyset_fees,
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert!(result.proofs_to_send.is_empty());
+        assert_eq!(result.proofs_to_swap.len(), 1);
+    }
+
+    /// The bound must not shrink a normal direct send: the matched proofs are
+    /// allowed to reach the amount plus the fee the caller adds.
+    #[test]
+    fn test_split_fills_the_direct_send_up_to_the_authorized_total() {
+        let input_proofs = proofs(&[8, 2]);
+        let send_amounts = amounts(&[8, 2]);
+        let keyset_fees = keyset_fees_with_ppk(1000);
+
+        let result = split_proofs_for_send(
+            input_proofs,
+            &send_amounts,
+            Amount::from(9),
+            Amount::from(1),
+            &keyset_fees,
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.proofs_to_send.total_amount().unwrap(),
+            Amount::from(10)
+        );
+        assert!(result.proofs_to_swap.is_empty());
+    }
+
+    /// An online wallet can swap, so an overshoot past the tolerance is not a
+    /// reason to pay the receiver more.
+    #[test]
+    fn test_sends_without_swap_only_inside_the_tolerance() {
+        let kind = SendKind::OnlineTolerance(Amount::from(2));
+
+        assert!(
+            sends_without_swap(false, Amount::from(12), Amount::from(10), &kind).unwrap(),
+            "2 over the token total is inside the tolerance"
+        );
+        assert!(
+            !sends_without_swap(false, Amount::from(13), Amount::from(10), &kind).unwrap(),
+            "3 over the token total needs the swap"
+        );
+        assert!(
+            sends_without_swap(
+                false,
+                Amount::from(13),
+                Amount::from(10),
+                &SendKind::OfflineTolerance(Amount::from(2))
+            )
+            .unwrap(),
+            "an offline wallet has no swap to fall back on"
+        );
+    }
+
+    /// A keyset can offer no total that nets the amount exactly, so the send
+    /// funds one more redemption fee of rounding: 14 at 1000 ppk needs a 16,
+    /// and the receiver nets 15.
+    #[test]
+    fn test_authorized_token_total_allows_one_fee_of_rounding() {
+        let token_total = authorized_token_total(
+            Amount::from(14),
+            &amounts(&[16]),
+            Amount::from(1),
+            Amount::ZERO,
+        )
+        .expect("the only covering total is authorized");
+
+        assert_eq!(token_total, Amount::from(16));
+    }
+
+    /// Without the fee of the receiver the split is the amount itself, so
+    /// nothing rounds and nothing is authorized above it.
+    #[test]
+    fn test_authorized_token_total_is_the_amount_without_a_fee() {
+        let token_total = authorized_token_total(
+            Amount::from(10),
+            &amounts(&[8, 2]),
+            Amount::ZERO,
+            Amount::ZERO,
+        )
+        .expect("a token worth the amount is authorized");
+
+        assert_eq!(token_total, Amount::from(10));
+    }
+
+    #[test]
+    fn test_authorized_token_total_refuses_a_sparse_denomination() {
+        let err = authorized_token_total(
+            Amount::from(1),
+            &amounts(&[10_000]),
+            Amount::from(1),
+            Amount::ZERO,
+        )
+        .expect_err("a 10000 denomination pays an amount of 1 far too much");
+
+        match err {
+            Error::SendOverpayment { authorized, debit } => {
+                assert_eq!(authorized, Amount::from(3));
+                assert_eq!(debit, Amount::from(10_000));
+            }
+            other => panic!("expected SendOverpayment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_authorized_token_total_takes_the_tolerance() {
+        let token_total = authorized_token_total(
+            Amount::from(1),
+            &amounts(&[10_000]),
+            Amount::from(1),
+            Amount::from(9_997),
+        )
+        .expect("a tolerance that reaches the denomination authorizes it");
+
+        assert_eq!(token_total, Amount::from(10_000));
+    }
+
+    #[test]
+    fn test_check_send_debit_accepts_the_authorized_debit() {
+        check_send_debit(
+            Amount::from(10),
+            Amount::from(10),
+            Amount::from(1),
+            Amount::ZERO,
+        )
+        .expect("a debit equal to the amount plus both fees is authorized");
+    }
+
+    #[test]
+    fn test_check_send_debit_refuses_an_overpayment() {
+        let err = check_send_debit(
+            Amount::from(10_000),
+            Amount::from(2),
+            Amount::ZERO,
+            Amount::ZERO,
+        )
+        .expect_err("a direct send of 10000 for an authorized 2 is an overpayment");
+
+        match err {
+            Error::SendOverpayment { authorized, debit } => {
+                assert_eq!(authorized, Amount::from(2));
+                assert_eq!(debit, Amount::from(10_000));
+            }
+            other => panic!("expected SendOverpayment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_check_send_debit_allows_an_overpayment_inside_the_tolerance() {
+        check_send_debit(
+            Amount::from(5),
+            Amount::from(2),
+            Amount::ZERO,
+            Amount::from(3),
+        )
+        .expect("a tolerance of 3 covers the 3 over the authorized 2");
+
+        let err = check_send_debit(
+            Amount::from(6),
+            Amount::from(2),
+            Amount::ZERO,
+            Amount::from(3),
+        )
+        .expect_err("a tolerance of 3 does not cover the 4 over the authorized 2");
+
+        assert!(matches!(err, Error::SendOverpayment { .. }));
     }
 }

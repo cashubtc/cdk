@@ -32,7 +32,9 @@ use cdk::nuts::nut00::ProofsMethods;
 use cdk::subscription::Params;
 use cdk::types::QuoteTTL;
 use cdk::wallet::types::{TransactionDirection, TransactionId, TransactionStatus};
-use cdk::wallet::{MintConnector, P2PKLockedProofSendMode, ReceiveOptions, SendMemo, SendOptions};
+use cdk::wallet::{
+    MintConnector, P2PKLockedProofSendMode, ReceiveOptions, SendKind, SendMemo, SendOptions,
+};
 use cdk::{Amount, StreamExt};
 use cdk_common::mint::{Operation, OperationKind};
 use cdk_common::payment::{
@@ -41,6 +43,7 @@ use cdk_common::payment::{
 use cdk_common::wallet::ProofInfo;
 use cdk_common::{MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse};
 use cdk_fake_wallet::create_fake_invoice;
+use cdk_ffi::types::PreparedSend as FfiPreparedSend;
 use cdk_integration_tests::init_pure_tests::*;
 use futures::Stream;
 use tokio::time::sleep;
@@ -1487,7 +1490,10 @@ async fn test_p2pk_send_force_swap_with_fees() {
     );
 
     // Verify wallet balance decreased by amount + swap_fee
-    let expected_balance = Amount::from(64) - send_amount - swap_fee;
+    let expected_balance = Amount::from(64)
+        .checked_sub(send_amount)
+        .and_then(|b| b.checked_sub(swap_fee))
+        .expect("balance");
     assert_eq!(
         expected_balance,
         wallet.total_balance().await.unwrap(),
@@ -1560,7 +1566,7 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     let keysets_info = to_keyset_infos(&wallet_sender.keysets(Default::default()).await.unwrap());
     let token_proofs = token.proofs(&keysets_info).unwrap();
     assert_eq!(
-        send_amount + send_fee,
+        send_amount.checked_add(send_fee).expect("total"),
         token_proofs.total_amount().unwrap(),
         "Token should contain send amount + redemption fee"
     );
@@ -1584,11 +1590,180 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     );
 
     // Verify sender balance
-    let expected_sender_balance = Amount::from(64) - send_amount - swap_fee - send_fee;
+    let expected_sender_balance = Amount::from(64)
+        .checked_sub(send_amount)
+        .and_then(|b| b.checked_sub(swap_fee))
+        .and_then(|b| b.checked_sub(send_fee))
+        .expect("balance");
     assert_eq!(
         expected_sender_balance,
         wallet_sender.total_balance().await.unwrap(),
         "Sender balance should be reduced by amount + swap_fee + send_fee"
+    );
+}
+
+/// Tests that `include_fee` funds the total the keyset forces, not the amount
+/// plus the fee of a split the token never carries.
+///
+/// At 1000 ppk no total nets 14 exactly: 15 splits into four parts and nets 11,
+/// so the only covering total is 16, which costs one fee and nets 15. A token
+/// funded at 15 would pay the receiver 11.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_send_include_fee_funds_a_rounded_total() {
+    setup_tracing();
+
+    let mint = create_mint_with_fee(1000)
+        .await
+        .expect("Failed to create test mint with fees");
+    let wallet_sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(&wallet_sender, 64, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(14);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                include_fee: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed with include_fee");
+
+    let send_fee = prepared.send_fee();
+    let debit = prepared
+        .debit_amount()
+        .expect("prepare should price the debit");
+    let token = prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let keysets_info = to_keyset_infos(&wallet_sender.keysets(Default::default()).await.unwrap());
+    let token_proofs = token.proofs(&keysets_info).unwrap();
+    assert_eq!(
+        send_amount.checked_add(send_fee).expect("total"),
+        token_proofs.total_amount().unwrap(),
+        "Token should carry the amount plus what the sender funds for the receiver"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert!(
+        received_amount >= send_amount,
+        "Receiver redeemed {received_amount}, under the requested {send_amount}"
+    );
+
+    let expected_sender_balance = Amount::from(64).checked_sub(debit).expect("balance");
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should fall by the debit that prepare reported"
+    );
+}
+
+/// Tests that a send kind with a tolerance reports the debit it overpays, both
+/// on the CDK getter and on the one the bindings call.
+///
+/// A wallet that holds one proof of 4 covers 3 with that proof and nothing
+/// smaller, so the tolerance authorizes a debit of 4 while the amount and the
+/// fees stop at 3. An FFI caller reads that debit only through
+/// `PreparedSend::debit_amount`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_tolerated_send_reports_the_overpaid_debit() {
+    setup_tracing();
+
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let wallet_sender = Arc::new(
+        create_test_wallet_for_mint(mint.clone())
+            .await
+            .expect("Failed to create sender wallet"),
+    );
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(
+        &wallet_sender,
+        4,
+        Some(SplitTarget::Values(vec![Amount::from(4)])),
+    )
+    .await
+    .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(3);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                send_kind: SendKind::OfflineTolerance(Amount::from(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should accept an overpayment inside the tolerance");
+
+    let debit = prepared
+        .debit_amount()
+        .expect("prepare should price the debit");
+    let authorized = prepared
+        .amount()
+        .checked_add(prepared.fee())
+        .expect("authorized total");
+    assert!(
+        debit > authorized,
+        "Debit {debit} should pass the authorized {authorized} that the tolerance lifts"
+    );
+
+    let ffi_prepared = Arc::new(FfiPreparedSend::new(Arc::clone(&wallet_sender), &prepared));
+    let ffi_debit = ffi_prepared
+        .debit_amount()
+        .expect("the FFI getter should price the debit");
+    assert_eq!(
+        u64::from(debit),
+        ffi_debit.value,
+        "FFI debit_amount should report the debit the CDK getter reports"
+    );
+    assert!(
+        ffi_debit.value > ffi_prepared.amount().value + ffi_prepared.fee().value,
+        "The FFI amount and fee cannot carry the overpayment on their own"
+    );
+
+    let token = ffi_prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed through the FFI object");
+
+    let expected_sender_balance = Amount::from(4).checked_sub(debit).expect("balance");
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should fall by the debit the getter reported"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert_eq!(
+        debit, received_amount,
+        "The overpayment the tolerance authorized reaches the receiver"
+    );
+    assert!(
+        received_amount > send_amount,
+        "Receiver redeemed {received_amount}, not over the requested {send_amount}"
     );
 }
 
@@ -4305,6 +4480,6 @@ async fn test_receive_expired_htlc_through_refund_path() {
     assert_eq!(received, Amount::from(10));
     assert_eq!(
         wallet.total_balance().await.unwrap(),
-        balance_after_send + received
+        balance_after_send.checked_add(received).expect("balance")
     );
 }

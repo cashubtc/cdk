@@ -180,7 +180,7 @@ async fn build_test_mint(file_backed: bool) -> (Arc<Mint>, Option<PathBuf>) {
     let mut mint_builder = MintBuilder::new(localstore.clone());
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 0.02,
+        ppm_fee_reserve: 20_000,
     };
     let ln_fake_backend = FakeWallet::new(
         fee_reserve,

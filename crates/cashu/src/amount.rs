@@ -1,6 +1,12 @@
 //! CDK Amount
 //!
 //! Is any unit and will be treated as the unit of the wallet
+//!
+//! Money is still a raw `u64` in here, so `arithmetic_side_effects` is denied
+//! for this module alone: it stands in for the operator impls [`Amount`]
+//! deliberately does not have.
+
+#![deny(clippy::arithmetic_side_effects)]
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -41,7 +47,27 @@ pub enum Error {
     /// Cannot represent amount with available denominations
     #[error("Cannot represent amount {0} with available denominations (got {1})")]
     CannotSplitAmount(u64, u64),
+    /// Splitting would produce more parts than `MAX_SPLIT_PARTS`
+    #[error("Splitting {0} would produce {1} parts, more than the {MAX_SPLIT_PARTS} allowed")]
+    SplitTooManyParts(u64, u64),
+    /// No total covers both the amount and the fee of its own split
+    #[error("Could not cover the swap fee for {0} with the available denominations")]
+    SplitWithFeeDidNotConverge(u64),
 }
+
+/// Upper bound on the number of parts a single [`Amount::split`] may produce.
+///
+/// Denominations come from the mint's keyset, so without a bound a keyset
+/// offering only small denominations makes the split allocate one element per
+/// denomination unit. A power-of-two keyset never needs more than 64.
+pub const MAX_SPLIT_PARTS: u64 = 4096;
+
+/// Upper bound on the candidate totals [`Amount::split_with_fee`] may try at
+/// each stage of its search for a total that covers its own swap fee.
+///
+/// The fee comes from the mint's keyset, so a large one can push convergence
+/// arbitrarily far; realistic fees converge within a handful of steps.
+pub const MAX_SPLIT_WITH_FEE_STEPS: u64 = 1024;
 
 /// Amount can be any unit
 ///
@@ -194,6 +220,41 @@ impl Amount<()> {
         }
     }
 
+    /// Counts the parts of the greedy split, with no allocation.
+    ///
+    /// `split_with_fee` needs only the count, which can pass
+    /// [`MAX_SPLIT_PARTS`] while the split it returns stays far below.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "only `/` and `%` by a denomination, and zero denominations are rejected below"
+    )]
+    fn split_part_count(&self, fee_and_amounts: &FeeAndAmounts) -> Result<u64, Error> {
+        if fee_and_amounts.amounts.contains(&0) {
+            return Err(Error::InvalidAmount(
+                "denominations must be greater than zero".to_owned(),
+            ));
+        }
+
+        let mut part_count: u64 = 0;
+        let mut remaining = self.value;
+        for &amount in fee_and_amounts.amounts.iter().rev() {
+            part_count = part_count
+                .checked_add(remaining / amount)
+                .ok_or(Error::AmountOverflow)?;
+            remaining %= amount;
+        }
+
+        if remaining != 0 {
+            let representable = self
+                .value
+                .checked_sub(remaining)
+                .ok_or(Error::AmountOverflow)?;
+            return Err(Error::CannotSplitAmount(self.value, representable));
+        }
+
+        Ok(part_count)
+    }
+
     /// Split into parts using the available denominations
     ///
     /// Uses a greedy algorithm starting from the largest denomination,
@@ -202,11 +263,14 @@ impl Amount<()> {
     ///
     /// Returns an error if the amount cannot be fully represented
     /// with the available denominations.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "only `/` and `%` by a denomination, and zero denominations are rejected in `split_part_count`"
+    )]
     pub fn split(&self, fee_and_amounts: &FeeAndAmounts) -> Result<Vec<Self>, Error> {
-        if fee_and_amounts.amounts.contains(&0) {
-            return Err(Error::InvalidAmount(
-                "denominations must be greater than zero".to_owned(),
-            ));
+        let part_count = self.split_part_count(fee_and_amounts)?;
+        if part_count > MAX_SPLIT_PARTS {
+            return Err(Error::SplitTooManyParts(self.value, part_count));
         }
 
         let parts: Vec<Self> = fee_and_amounts
@@ -221,11 +285,6 @@ impl Amount<()> {
                 (acc, total % amount)
             })
             .0;
-
-        let sum: u64 = parts.iter().map(|a| a.value).sum();
-        if sum != self.value {
-            return Err(Error::CannotSplitAmount(self.value, sum));
-        }
 
         Ok(parts)
     }
@@ -301,30 +360,163 @@ impl Amount<()> {
         Ok(parts)
     }
 
-    /// Splits amount into powers of two while accounting for the swap fee
+    /// Splits into the available denominations, inflating the total until the
+    /// parts still cover their own swap fee.
+    ///
+    /// Two searches run and the smaller total wins, because neither one finds
+    /// the other's answer. The one-unit walk, bounded by
+    /// [`MAX_SPLIT_WITH_FEE_STEPS`], is exact on a dense keyset and is the only
+    /// one that reaches a total of mixed denominations. It also inflates by at
+    /// least the fee on every step, so on a sparse keyset it steps over the
+    /// one-part total that `smallest_covering_denomination_multiple` solves
+    /// for.
+    ///
+    /// A candidate total is a probe and not an answer, so the walk steps past
+    /// one it cannot use: over [`MAX_SPLIT_PARTS`], or with a fee too large to
+    /// price in a `u64`. Only the split this returns carries the bound. The
+    /// first over-bound candidate is kept, because it is the reason no total
+    /// works when neither search finds one.
+    ///
+    /// The total can pass the amount by far more than the fee it pays, because
+    /// [`MAX_SPLIT_PARTS`] can forbid every total near the amount: on
+    /// `[1, 10894]` at 7 ppk, the exact total for 4182 needs more one-unit
+    /// parts than a split may hold, so one 10894 part is the only answer left.
+    /// A caller that debits the sender must bound the total it accepts.
     pub fn split_with_fee(&self, fee_and_amounts: &FeeAndAmounts) -> Result<Vec<Self>, Error> {
-        let without_fee_amounts = self.split(fee_and_amounts)?;
-        let total_fee_ppk = fee_and_amounts
-            .fee
-            .checked_mul(without_fee_amounts.len() as u64)
-            .ok_or(Error::AmountOverflow)?;
-        let fee = Amount::from(total_fee_ppk.div_ceil(1000));
-        let new_amount = self.checked_add(fee).ok_or(Error::AmountOverflow)?;
+        let mut target = *self;
+        let mut over_bound: Option<Error> = None;
+        let mut walk: Option<(u64, Vec<Self>)> = None;
 
-        let split = new_amount.split(fee_and_amounts)?;
-        let split_fee_ppk = (split.len() as u64)
-            .checked_mul(fee_and_amounts.fee)
-            .ok_or(Error::AmountOverflow)?;
-        let split_fee = Amount::from(split_fee_ppk.div_ceil(1000));
+        for _ in 0..MAX_SPLIT_WITH_FEE_STEPS {
+            let without_fee_part_count = target.split_part_count(fee_and_amounts)?;
+            let Some(new_amount) = fee_and_amounts
+                .fee
+                .checked_mul(without_fee_part_count)
+                .map(|total_fee_ppk| Amount::from(total_fee_ppk.div_ceil(1000)))
+                .and_then(|fee| target.checked_add(fee))
+            else {
+                break;
+            };
 
-        if let Some(net_amount) = new_amount.checked_sub(split_fee) {
-            if net_amount >= *self {
-                return Ok(split);
+            match new_amount.split(fee_and_amounts) {
+                Ok(split) => {
+                    let net_amount = (split.len() as u64)
+                        .checked_mul(fee_and_amounts.fee)
+                        .map(|split_fee_ppk| Amount::from(split_fee_ppk.div_ceil(1000)))
+                        .and_then(|split_fee| new_amount.checked_sub(split_fee));
+
+                    if net_amount.is_some_and(|net_amount| net_amount >= target) {
+                        walk = Some((new_amount.value, split));
+                        break;
+                    }
+                }
+                Err(error @ Error::SplitTooManyParts(_, _)) => {
+                    over_bound = over_bound.or(Some(error));
+                }
+                Err(error) => return Err(error),
+            }
+
+            let Some(next_target) = target.checked_add(Amount::ONE) else {
+                break;
+            };
+            target = next_target;
+        }
+
+        let multiple = self.smallest_covering_denomination_multiple(fee_and_amounts)?;
+
+        match (walk, multiple) {
+            (Some((walk_total, _)), Some(multiple)) if multiple < walk_total => {
+                Self::from(multiple).split(fee_and_amounts)
+            }
+            (Some((_, split)), _) => Ok(split),
+            (None, Some(multiple)) => Self::from(multiple).split(fee_and_amounts),
+            (None, None) => Err(match over_bound {
+                Some(error) => error,
+                None => Error::SplitWithFeeDidNotConverge(self.value),
+            }),
+        }
+    }
+
+    /// Smallest total built out of one denomination whose own split nets
+    /// `self`, across every denomination the keyset offers.
+    fn smallest_covering_denomination_multiple(
+        &self,
+        fee_and_amounts: &FeeAndAmounts,
+    ) -> Result<Option<u64>, Error> {
+        let mut smallest: Option<u64> = None;
+
+        for &denomination in fee_and_amounts.amounts.iter() {
+            if let Some(total) = self.smallest_covering_multiple(denomination, fee_and_amounts)? {
+                smallest = Some(smallest.map_or(total, |current| current.min(total)));
             }
         }
-        self.checked_add(Amount::ONE)
-            .ok_or(Error::AmountOverflow)?
-            .split_with_fee(fee_and_amounts)
+
+        Ok(smallest)
+    }
+
+    /// Smallest multiple of `denomination` whose own split still nets `self`.
+    ///
+    /// A part of this denomination nets `denomination - fee / 1000`, so one at
+    /// or below the per-part fee never gets closer and gives `None`. The
+    /// greedy split of a multiple can hold more parts than the multiple has,
+    /// or fail outright, so every candidate goes through
+    /// [`Self::split_part_count`] before it counts as covering.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "`u128` cannot overflow at 1000 times a `u64`, and the divisor is positive"
+    )]
+    fn smallest_covering_multiple(
+        &self,
+        denomination: u64,
+        fee_and_amounts: &FeeAndAmounts,
+    ) -> Result<Option<u64>, Error> {
+        let fee_ppk = u128::from(fee_and_amounts.fee);
+        let scaled_denomination = u128::from(denomination) * 1000;
+        if scaled_denomination <= fee_ppk {
+            return Ok(None);
+        }
+
+        let needed = u128::from(self.value) * 1000 + 999;
+        let start = needed.div_ceil(scaled_denomination - fee_ppk);
+        if start > u128::from(MAX_SPLIT_PARTS) {
+            return Ok(None);
+        }
+        let mut count = u64::try_from(start).map_err(|_| Error::AmountOverflow)?;
+
+        for _ in 0..MAX_SPLIT_WITH_FEE_STEPS {
+            let Some(total) = count.checked_mul(denomination) else {
+                return Ok(None);
+            };
+            let total = Self::from(total);
+
+            let part_count = match total.split_part_count(fee_and_amounts) {
+                Ok(part_count) => part_count,
+                Err(Error::CannotSplitAmount(_, _)) => {
+                    count = count.checked_add(1).ok_or(Error::AmountOverflow)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            if part_count <= MAX_SPLIT_PARTS {
+                let fee = part_count
+                    .checked_mul(fee_and_amounts.fee)
+                    .ok_or(Error::AmountOverflow)?
+                    .div_ceil(1000);
+                if let Some(net) = total.value.checked_sub(fee) {
+                    if net >= self.value {
+                        return Ok(Some(total.value));
+                    }
+                }
+            }
+
+            count = count.checked_add(1).ok_or(Error::AmountOverflow)?;
+            if count > MAX_SPLIT_PARTS {
+                return Ok(None);
+            }
+        }
+
+        Ok(None)
     }
 
     /// Checked addition for Amount. Returns None if overflow occurs.
@@ -357,10 +549,17 @@ impl Amount<()> {
 
     /// Subtracts `other` from `self`, returning zero if the result would be negative.
     pub fn saturating_sub(self, other: Self) -> Self {
-        if other > self {
-            Self::ZERO
-        } else {
-            self - other
+        self.checked_sub(other).unwrap_or(Self::ZERO)
+    }
+
+    /// Adds `other` to `self`, clamping at [`u64::MAX`] instead of overflowing.
+    ///
+    /// For infallible getters where the operands are already bounded; prefer
+    /// [`Self::checked_add`] anywhere an error can be returned.
+    pub fn saturating_add(self, other: Self) -> Self {
+        Amount {
+            value: self.value.saturating_add(other.value),
+            unit: (),
         }
     }
 
@@ -668,58 +867,6 @@ impl AsRef<u64> for Amount<()> {
     }
 }
 
-impl std::ops::Add for Amount<()> {
-    type Output = Amount<()>;
-
-    fn add(self, rhs: Amount<()>) -> Self::Output {
-        self.checked_add(rhs)
-            .expect("Addition overflow: the sum of the amounts exceeds the maximum value")
-    }
-}
-
-impl std::ops::AddAssign for Amount<()> {
-    fn add_assign(&mut self, rhs: Self) {
-        *self = self
-            .checked_add(rhs)
-            .expect("AddAssign overflow: the sum of the amounts exceeds the maximum value");
-    }
-}
-
-impl std::ops::Sub for Amount<()> {
-    type Output = Amount<()>;
-
-    fn sub(self, rhs: Amount<()>) -> Self::Output {
-        self.checked_sub(rhs)
-            .expect("Subtraction underflow: cannot subtract a larger amount from a smaller amount")
-    }
-}
-
-impl std::ops::SubAssign for Amount<()> {
-    fn sub_assign(&mut self, other: Self) {
-        *self = self
-            .checked_sub(other)
-            .expect("SubAssign underflow: cannot subtract a larger amount from a smaller amount");
-    }
-}
-
-impl std::ops::Mul for Amount<()> {
-    type Output = Self;
-
-    fn mul(self, other: Self) -> Self::Output {
-        self.checked_mul(other)
-            .expect("Multiplication overflow: the product of the amounts exceeds the maximum value")
-    }
-}
-
-impl std::ops::Div for Amount<()> {
-    type Output = Self;
-
-    fn div(self, other: Self) -> Self::Output {
-        self.checked_div(other)
-            .expect("Division error: cannot divide by zero or overflow occurred")
-    }
-}
-
 /// Convert offer to amount in unit
 pub fn amount_for_offer(offer: &Offer, unit: &CurrencyUnit) -> Result<Amount, Error> {
     let offer_amount = offer.amount().ok_or(Error::AmountUndefined)?;
@@ -760,6 +907,7 @@ pub enum SplitTarget {
 pub const MSAT_IN_SAT: u64 = 1000;
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
 
@@ -989,6 +1137,255 @@ mod tests {
         assert!(
             result.is_ok(),
             "split_with_fee should handle extreme fees without infinite recursion"
+        );
+    }
+
+    /// A keyset offering only the smallest denomination must not make `split`
+    /// allocate one element per satoshi.
+    #[test]
+    fn test_split_rejects_unbounded_part_count() {
+        let fee_and_amounts = (0, vec![1u64]).into();
+        let amount = Amount::from(MAX_SPLIT_PARTS + 1);
+
+        match amount.split(&fee_and_amounts) {
+            Err(Error::SplitTooManyParts(value, parts)) => {
+                assert_eq!(value, MAX_SPLIT_PARTS + 1);
+                assert!(parts > MAX_SPLIT_PARTS);
+            }
+            other => panic!("expected SplitTooManyParts, got {other:?}"),
+        }
+
+        // Just under the bound still succeeds.
+        let amount = Amount::from(MAX_SPLIT_PARTS);
+        let parts = amount.split(&fee_and_amounts).expect("within the bound");
+        assert_eq!(parts.len() as u64, MAX_SPLIT_PARTS);
+    }
+
+    /// The intermediate count only prices the fee, so a keyset that forces a
+    /// huge count must still send when the returned parts are few.
+    #[test]
+    fn test_split_with_fee_allows_a_large_intermediate_count() {
+        let fee_and_amounts = (1, vec![1u64, 10_000]).into();
+        let amount = Amount::from(9_990);
+
+        let parts = amount
+            .split_with_fee(&fee_and_amounts)
+            .expect("the returned split is one part");
+        assert_eq!(parts, vec![Amount::from(10_000)]);
+    }
+
+    /// A candidate the bound rejects is only a probe, so the walk must step
+    /// past it: the next target inflates to one part of the large
+    /// denomination, which covers the amount and its own fee.
+    #[test]
+    fn test_split_with_fee_steps_past_an_over_bound_candidate() {
+        let fee_and_amounts = (1, vec![1u64, 10_000]).into();
+
+        let parts = Amount::from(9_989)
+            .split_with_fee(&fee_and_amounts)
+            .expect("the target above 9989 inflates to a single 10000 part");
+        assert_eq!(parts, vec![Amount::from(10_000)]);
+    }
+
+    /// The kept bound error must not outrank a later step that works. Every
+    /// candidate here is over the bound until the walk reaches a target that
+    /// inflates to one part.
+    #[test]
+    fn test_split_with_fee_prefers_a_later_step_to_the_kept_bound_error() {
+        let fee_and_amounts = (1, vec![1u64, 5_000]).into();
+
+        let parts = Amount::from(4_500)
+            .split_with_fee(&fee_and_amounts)
+            .expect("a target of 4995 inflates to a single 5000 part");
+        assert_eq!(parts, vec![Amount::from(5_000)]);
+    }
+
+    /// The walk keeps the first over-bound candidate, so an amount no total
+    /// can cover still names the bound rather than the convergence limit.
+    #[test]
+    fn test_split_with_fee_still_bounds_the_returned_parts() {
+        let fee_and_amounts = (0, vec![1u64]).into();
+        let amount = Amount::from(MAX_SPLIT_PARTS + 1);
+
+        match amount.split_with_fee(&fee_and_amounts) {
+            Err(Error::SplitTooManyParts(value, parts)) => {
+                assert_eq!(value, MAX_SPLIT_PARTS + 1);
+                assert_eq!(parts, MAX_SPLIT_PARTS + 1);
+            }
+            other => panic!("expected SplitTooManyParts, got {other:?}"),
+        }
+    }
+
+    /// A sender that covers the redemption fee funds the total of this split,
+    /// so a total that nets less than the amount pays the receiver short.
+    #[test]
+    fn test_split_with_fee_nets_the_amount() {
+        for fee in [0u64, 100, 250, 500, 1000, 2000] {
+            let fee_and_amounts: FeeAndAmounts =
+                (fee, (0..14).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into();
+
+            for amount in 1..=512u64 {
+                let split = Amount::from(amount)
+                    .split_with_fee(&fee_and_amounts)
+                    .unwrap();
+                let total = Amount::try_sum(split.iter().copied()).unwrap();
+                let redemption_fee = Amount::from(((split.len() as u64) * fee).div_ceil(1000));
+                let net = total.checked_sub(redemption_fee).unwrap();
+
+                assert!(
+                    net >= Amount::from(amount),
+                    "{amount} at {fee} ppk is funded with {total} and nets {net}"
+                );
+            }
+        }
+    }
+
+    /// A send pays the token out of the proofs it holds and swaps for the rest,
+    /// so the greedy split of what is left must not add a part that the
+    /// redemption fee did not price.
+    #[test]
+    fn test_split_of_a_remainder_adds_no_part() {
+        let fee_and_amounts: FeeAndAmounts = (1000, vec![1, 3, 4, 11, 40]).into();
+
+        for amount in 1..=200u64 {
+            let split = Amount::from(amount)
+                .split_with_fee(&fee_and_amounts)
+                .unwrap();
+            let total = Amount::try_sum(split.iter().copied()).unwrap();
+
+            for direct in 1..=split.len() {
+                let held = Amount::try_sum(split[..direct].iter().copied()).unwrap();
+                let remainder = total.checked_sub(held).unwrap();
+                let swapped = match remainder {
+                    Amount::ZERO => Vec::new(),
+                    remainder => remainder.split(&fee_and_amounts).unwrap(),
+                };
+
+                assert!(
+                    direct + swapped.len() <= split.len(),
+                    "{amount}: {direct} held parts and {swapped:?} swapped pass {split:?}"
+                );
+            }
+        }
+    }
+
+    /// An unrepresentable amount fails as such, even when the greedy count
+    /// also passes the bound.
+    #[test]
+    fn test_split_reports_unrepresentable_before_the_bound() {
+        let fee_and_amounts = (0, vec![2u64]).into();
+        let amount = Amount::from(2 * (MAX_SPLIT_PARTS + 1) + 1);
+
+        match amount.split(&fee_and_amounts) {
+            Err(Error::CannotSplitAmount(value, representable)) => {
+                assert_eq!(value, 2 * (MAX_SPLIT_PARTS + 1) + 1);
+                assert_eq!(representable, 2 * (MAX_SPLIT_PARTS + 1));
+            }
+            other => panic!("expected CannotSplitAmount, got {other:?}"),
+        }
+
+        match amount.split_with_fee(&fee_and_amounts) {
+            Err(Error::CannotSplitAmount(value, _)) => {
+                assert_eq!(value, 2 * (MAX_SPLIT_PARTS + 1) + 1);
+            }
+            other => panic!("expected CannotSplitAmount, got {other:?}"),
+        }
+    }
+
+    /// The reported count is the whole split, not the prefix that happened to
+    /// trip the bound: `2` alone already exceeds it here, and `1` adds one more.
+    #[test]
+    fn test_split_too_many_parts_reports_the_total_count() {
+        let fee_and_amounts = (0, vec![1u64, 2]).into();
+        let amount = Amount::from(2 * (MAX_SPLIT_PARTS + 1) + 1);
+
+        match amount.split(&fee_and_amounts) {
+            Err(Error::SplitTooManyParts(value, parts)) => {
+                assert_eq!(value, 2 * (MAX_SPLIT_PARTS + 1) + 1);
+                assert_eq!(parts, MAX_SPLIT_PARTS + 2);
+            }
+            other => panic!("expected SplitTooManyParts, got {other:?}"),
+        }
+    }
+
+    /// The one-unit walk stalls on a sparse keyset, because every unit it adds
+    /// buys exactly its own fee. Only the jump to a multiple of the large
+    /// denomination converges.
+    #[test]
+    fn test_split_with_fee_converges_past_the_walk() {
+        let fee_and_amounts = (1000, vec![1u64, 3000]).into();
+
+        let parts = Amount::from(1)
+            .split_with_fee(&fee_and_amounts)
+            .expect("a multiple of 3000 covers its own fee");
+        assert_eq!(parts, vec![Amount::from(3000)]);
+    }
+
+    /// The walk reaches a covering total before the one-part total a sparse
+    /// keyset holds, so the smaller total must win. Here the walk accepts
+    /// 8107 plus 6069, while one 6069 part already nets the amount.
+    #[test]
+    fn test_split_with_fee_takes_the_smaller_of_the_two_searches() {
+        let fee_and_amounts = (1540, vec![1u64, 6069, 8107, 16460, 19581]).into();
+
+        let parts = Amount::from(4_920)
+            .split_with_fee(&fee_and_amounts)
+            .expect("one 6069 part nets 6067");
+        assert_eq!(parts, vec![Amount::from(6069)]);
+    }
+
+    /// The multiple search keeps the smallest covering total, not the first
+    /// denomination that happens to work.
+    #[test]
+    fn test_split_with_fee_takes_the_smallest_covering_multiple() {
+        let fee_and_amounts = (1000, vec![1u64, 3000, 9000]).into();
+
+        let parts = Amount::from(1)
+            .split_with_fee(&fee_and_amounts)
+            .expect("both large denominations cover their own fee");
+        assert_eq!(parts, vec![Amount::from(3000)]);
+    }
+
+    /// The part bound can forbid every total near the amount, and the smallest
+    /// covering total then overpays by far more than the fee it pays. The
+    /// exact total here, 4212, needs one one-unit part per unit.
+    #[test]
+    fn test_split_with_fee_overpays_when_the_bound_forbids_the_exact_total() {
+        let fee_and_amounts = (7, vec![1u64, 10_894]).into();
+
+        let parts = Amount::from(4_182)
+            .split_with_fee(&fee_and_amounts)
+            .expect("one 10894 part nets 10893");
+        assert_eq!(parts, vec![Amount::from(10_894)]);
+    }
+
+    /// A fee of one unit per part never pays for itself on a `{1}` keyset:
+    /// each step buys as many parts as it adds fee, and the one denomination
+    /// is at the per-part fee, so neither the walk nor the fallback converges.
+    #[test]
+    fn test_split_with_fee_gives_up_when_it_cannot_converge() {
+        let fee_and_amounts = (1000, vec![1u64]).into();
+
+        let result = Amount::from(1).split_with_fee(&fee_and_amounts);
+
+        match result {
+            Err(Error::SplitWithFeeDidNotConverge(value)) => assert_eq!(value, 1),
+            other => panic!("expected SplitWithFeeDidNotConverge, got {other:?}"),
+        }
+    }
+
+    /// A fee so large that covering it needs more parts than a split may
+    /// produce leaves the walk with no usable candidate, and the first
+    /// over-bound one it kept names the reason.
+    #[test]
+    fn test_split_with_fee_rejects_a_fee_it_cannot_even_split() {
+        let fee_and_amounts = (u64::MAX / 2, vec![1u64]).into();
+
+        let result = Amount::from(1).split_with_fee(&fee_and_amounts);
+
+        assert!(
+            matches!(result, Err(Error::SplitTooManyParts(_, _))),
+            "expected SplitTooManyParts, got {result:?}"
         );
     }
 
@@ -1223,15 +1620,14 @@ mod tests {
     /// rather than wrap around on underflow. This is critical for preventing
     /// bugs where negative amounts could be interpreted as very large positive amounts.
     ///
-    /// Mutant testing: Catches mutations that remove the panic behavior or return
-    /// default values instead of properly handling underflow.
+    /// Mutant testing: Catches mutations that return a default value instead of
+    /// reporting the underflow.
     #[test]
-    #[should_panic(expected = "Subtraction underflow")]
     fn test_amount_sub_underflow() {
         let amount1 = Amount::from(30);
         let amount2 = Amount::from(100);
 
-        let _result = amount1 - amount2;
+        assert_eq!(amount1.checked_sub(amount2), None);
     }
 
     /// Tests that checked_add correctly computes the sum and returns the actual value.
@@ -1735,48 +2131,6 @@ mod tests {
         assert_ne!(result, Some(Amount::ZERO));
     }
 
-    /// Tests AddAssign actually modifies the value.
-    ///
-    /// Mutant testing: Catches mutation that replaces add_assign with ().
-    #[test]
-    fn test_add_assign() {
-        let mut amount = Amount::from(100);
-        amount += Amount::from(50);
-        assert_eq!(amount, Amount::from(150));
-        assert_ne!(amount, Amount::from(100)); // Should have changed
-
-        let mut amount = Amount::from(1);
-        amount += Amount::from(1);
-        assert_eq!(amount, Amount::from(2));
-        assert_ne!(amount, Amount::ONE); // Should have changed
-
-        let mut amount = Amount::ZERO;
-        amount += Amount::from(42);
-        assert_eq!(amount, Amount::from(42));
-        assert_ne!(amount, Amount::ZERO); // Should have changed
-    }
-
-    /// Tests SubAssign actually modifies the value.
-    ///
-    /// Mutant testing: Catches mutation that replaces sub_assign with ().
-    #[test]
-    fn test_sub_assign() {
-        let mut amount = Amount::from(100);
-        amount -= Amount::from(30);
-        assert_eq!(amount, Amount::from(70));
-        assert_ne!(amount, Amount::from(100)); // Should have changed
-
-        let mut amount = Amount::from(50);
-        amount -= Amount::from(1);
-        assert_eq!(amount, Amount::from(49));
-        assert_ne!(amount, Amount::from(50)); // Should have changed
-
-        let mut amount = Amount::from(10);
-        amount -= Amount::from(10);
-        assert_eq!(amount, Amount::ZERO);
-        assert_ne!(amount, Amount::from(10)); // Should have changed
-    }
-
     // Phase 2 tests: Amount<CurrencyUnit> methods
 
     #[test]
@@ -2184,15 +2538,6 @@ mod tests {
 
         let amount = Amount::new(123, CurrencyUnit::Custom("BTC".into()));
         assert_eq!(amount.display_with_unit(), "123 btc");
-    }
-
-    #[test]
-    fn test_amount_add_operator() {
-        let a = Amount::from(100);
-        let b = Amount::from(50);
-        let sum = a + b;
-        assert_eq!(sum, Amount::from(150));
-        assert_ne!(sum, Amount::ZERO);
     }
 
     /// Tests that saturating_sub correctly subtracts amounts without underflow.

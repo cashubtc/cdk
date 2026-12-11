@@ -255,7 +255,10 @@ pub async fn melt_flow<C: MintConnector>(conn: C) {
         .await
         .expect("melt quote");
     let (quote_id, needed) = match quote {
-        MeltQuoteCreateResponse::Bolt11(r) => (r.quote, r.amount + r.fee_reserve),
+        MeltQuoteCreateResponse::Bolt11(r) => (
+            r.quote,
+            r.amount.checked_add(r.fee_reserve).expect("melt total"),
+        ),
         _ => panic!("expected a bolt11 melt quote"),
     };
 
@@ -299,7 +302,10 @@ pub async fn melt_flow_prefer_async<C: MintConnector>(conn: C) {
         .await
         .expect("melt quote");
     let (quote_id, needed) = match quote {
-        MeltQuoteCreateResponse::Bolt11(r) => (r.quote, r.amount + r.fee_reserve),
+        MeltQuoteCreateResponse::Bolt11(r) => (
+            r.quote,
+            r.amount.checked_add(r.fee_reserve).expect("melt total"),
+        ),
         _ => panic!("expected a bolt11 melt quote"),
     };
 
@@ -343,7 +349,7 @@ pub async fn batch_flow<C: MintConnector>(conn: C) {
     let (a1, a2) = (Amount::from(16), Amount::from(48));
     let id1 = settled_mint_quote(&conn, a1).await;
     let id2 = settled_mint_quote(&conn, a2).await;
-    let total = a1 + a2;
+    let total = a1.checked_add(a2).expect("combined amount");
 
     let premint = PreMintSecrets::random(
         keyset_id,
@@ -497,7 +503,10 @@ pub async fn method_mismatch_rejected<C: MintConnector>(conn: C) {
         .await
         .expect("melt quote");
     let (melt_quote_id, needed) = match quote {
-        MeltQuoteCreateResponse::Bolt11(r) => (r.quote, r.amount + r.fee_reserve),
+        MeltQuoteCreateResponse::Bolt11(r) => (
+            r.quote,
+            r.amount.checked_add(r.fee_reserve).expect("melt total"),
+        ),
         _ => panic!("expected a bolt11 melt quote"),
     };
     let (melt_proofs, _, _) = mint_proofs(&conn, needed).await;

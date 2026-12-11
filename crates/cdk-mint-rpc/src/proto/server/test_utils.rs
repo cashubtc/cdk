@@ -32,7 +32,7 @@ pub(super) async fn create_test_rpc_server_with_payment_delay(payment_delay: u64
 
     let fee_reserve = cdk::types::FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
+        ppm_fee_reserve: 1_000_000,
     };
 
     let fake_backend = FakeWallet::new(

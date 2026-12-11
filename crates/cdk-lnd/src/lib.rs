@@ -107,14 +107,14 @@ impl Lnd {
         // The quote must cover the entire millisatoshi principal.
         let amount = Amount::new(amount_msat.into(), CurrencyUnit::Msat).convert_to_ceil(unit)?;
 
-        let fee = fee_reserve.fee_for_amount(amount.value());
+        let fee = fee_reserve.for_amount(amount.clone().into())?;
 
         Ok(PaymentQuoteResponse {
             request_lookup_id: Some(PaymentIdentifier::PaymentHash(
                 *bolt11_options.bolt11.payment_hash().as_ref(),
             )),
             amount,
-            fee: Amount::new(fee, unit.clone()),
+            fee: Amount::new(fee.to_u64(), unit.clone()),
             state: MeltQuoteState::Unpaid,
             extra_json: None,
             estimated_blocks: None,
@@ -791,9 +791,11 @@ impl MintPayment for Lnd {
                                 };
 
                                 // Get the actual amount paid in msats
-                                let total_amt_msat: u64 = payment_response
-                                    .route
-                                    .map_or(0, |route| route.total_amt_msat as u64);
+                                let total_amt_msat: u64 = match payment_response.route {
+                                    Some(route) => u64::try_from(route.total_amt_msat)
+                                        .map_err(|_| Error::AmountOverflow)?,
+                                    None => 0,
+                                };
 
                                 return Ok(MakePaymentResponse {
                                     payment_lookup_id: PaymentIdentifier::PaymentHash(
@@ -907,6 +909,7 @@ impl MintPayment for Lnd {
                             let total_msat = update
                                 .value_msat
                                 .checked_add(update.fee_msat)
+                                .and_then(|total| u64::try_from(total).ok())
                                 .ok_or(Error::AmountOverflow)?;
 
                             let payment_preimage = if update.payment_preimage.is_empty() {
@@ -922,7 +925,8 @@ impl MintPayment for Lnd {
                                 payment_lookup_id: payment_identifier,
                                 payment_proof: payment_preimage,
                                 status: response_status,
-                                total_spent: Amount::new(total_msat as u64, CurrencyUnit::Msat).convert_to_ceil(unit)?,
+                                total_spent: Amount::new(total_msat, CurrencyUnit::Msat)
+                                    .convert_to_ceil(unit)?,
                             });
                         }
 
@@ -1179,7 +1183,7 @@ mod tests {
     fn payment_quotes_round_up_sat_principals() {
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
+            ppm_fee_reserve: 0,
         };
         for (msat, sat) in [(1, 1), (999, 1), (1_000, 1), (1_999, 2), (2_000, 2)] {
             for (unit, expected) in [(CurrencyUnit::Sat, sat), (CurrencyUnit::Msat, msat)] {
@@ -1245,7 +1249,7 @@ mod tests {
     fn amountless_quotes_reject_zero_and_mismatched_amounts() {
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
+            ppm_fee_reserve: 0,
         };
         for (invoice_amount, requested_amount) in
             [(None, 0), (Some(10_000), 0), (Some(10_000), 9_999)]
@@ -1270,7 +1274,7 @@ mod tests {
     fn matching_amountless_option_preserves_quote_principal() {
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
+            ppm_fee_reserve: 0,
         };
         for invoice_amount in [None, Some(10_000)] {
             let quote = Lnd::bolt11_payment_quote(
@@ -1294,7 +1298,7 @@ mod tests {
     fn mpp_quotes_require_an_invoice_total_and_valid_shard() {
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
+            ppm_fee_reserve: 0,
         };
         for (invoice_amount, shard, valid) in [
             (None, 1, false),
@@ -1465,7 +1469,7 @@ mod tests {
     fn wrong_network_quotes_are_rejected_for_all_bolt11_options() {
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
+            ppm_fee_reserve: 0,
         };
         for melt_options in [
             None,

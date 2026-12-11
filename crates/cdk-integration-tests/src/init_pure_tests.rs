@@ -95,7 +95,7 @@ async fn build_and_start_mint(
 
     let fee_reserve = FeeReserve {
         min_fee_reserve: 1.into(),
-        percent_fee_reserve: 0.02,
+        ppm_fee_reserve: 20_000,
     };
 
     let ln_fake_backend = FakeWallet::new(

@@ -70,7 +70,7 @@ async fn create_mint_with_check_error(
     let backend = FakeWallet::new(
         FeeReserve {
             min_fee_reserve: 1.into(),
-            percent_fee_reserve: 1.0,
+            ppm_fee_reserve: 1_000_000,
         },
         payment_states,
         if check_error {

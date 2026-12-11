@@ -5373,7 +5373,7 @@ impl MsatVerifiedPaidBackend {
     fn new(spent_msat: u64, payment_proof: &str) -> Self {
         let fee_reserve = crate::types::FeeReserve {
             min_fee_reserve: 1.into(),
-            percent_fee_reserve: 1.0,
+            ppm_fee_reserve: 1_000_000,
         };
         Self {
             inner: cdk_fake_wallet::FakeWallet::new(

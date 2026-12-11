@@ -10,7 +10,7 @@ use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::{
     CheckStateRequest, Proof, ProofState, Proofs, PublicKey, SpendingConditions, State,
 };
-use crate::{ensure_cdk, Amount, Error, Wallet};
+use crate::{amount, ensure_cdk, Amount, Error, Wallet};
 
 #[cfg(test)]
 mod inactive_fee_tests;
@@ -178,7 +178,7 @@ impl Wallet {
             )
             .await?;
 
-        balance += amount;
+        balance = balance.checked_add(amount).ok_or(Error::AmountOverflow)?;
 
         Ok(balance)
     }
@@ -271,6 +271,12 @@ impl Wallet {
     /// Proofs without a derivation index are treated as oldest and spent first:
     /// they cannot be re-derived from the seed, so the wallet holds on to
     /// recoverable deterministic proofs instead.
+    ///
+    /// The split of the amount only names the denominations worth looking for,
+    /// so a keyset sparse enough to push it past
+    /// [`MAX_SPLIT_PARTS`](cdk_common::amount::MAX_SPLIT_PARTS) leaves the
+    /// amount itself as the one target and the passes below still select a
+    /// proof that covers it.
     pub(crate) fn select_proofs_with_derivation_indices(
         amount: Amount,
         proofs: Proofs,
@@ -349,7 +355,13 @@ impl Wallet {
 
         // Select proofs with the optimal amounts (only split once, not per keyset)
         if let Some(fee_and_amounts) = fee_and_amounts {
-            for optimal_amount in amount.split(fee_and_amounts)? {
+            let optimal_amounts = match amount.split(fee_and_amounts) {
+                Ok(optimal_amounts) => optimal_amounts,
+                Err(amount::Error::SplitTooManyParts(_, _)) => vec![amount],
+                Err(error) => return Err(error.into()),
+            };
+
+            for optimal_amount in optimal_amounts {
                 if !select_proof(&proofs, optimal_amount, true) {
                     // Add the remaining amount to the remaining amounts because proof with the optimal amount was not found
                     remaining_amounts.push(optimal_amount);
@@ -631,9 +643,9 @@ mod tests {
 
     use cdk_common::amount::KeysetFeeAndAmounts;
     use cdk_common::secret::Secret;
-    use cdk_common::{Amount, Id, Proof, PublicKey};
+    use cdk_common::{Amount, Id, Proof, Proofs, PublicKey};
 
-    use crate::Wallet;
+    use crate::{Error, Wallet};
 
     fn id() -> Id {
         Id::from_bytes(&[0; 8]).unwrap()
@@ -668,6 +680,72 @@ mod tests {
             id(),
             (0, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
         )])
+    }
+
+    /// A mint can advertise an `input_fee_ppk` large enough that the fee on the
+    /// selected proofs exceeds their total value. That must surface as
+    /// `InsufficientFunds`, not as an underflow panic in the wallet.
+    #[test]
+    fn test_select_proofs_fee_exceeding_total_is_insufficient_funds() {
+        let fees_and_amounts: KeysetFeeAndAmounts = HashMap::from([(
+            id(),
+            (2_000u64, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
+        )]);
+
+        // Ten 1-sat proofs are worth 10, but at 2000 ppk the fee on them is 20.
+        let proofs: Proofs = (0..10).map(|_| proof(1)).collect();
+
+        let result = Wallet::select_proofs(
+            Amount::from(8),
+            proofs,
+            &vec![id()],
+            &fees_and_amounts,
+            true,
+        );
+
+        assert!(
+            matches!(result, Err(Error::InsufficientFunds)),
+            "expected InsufficientFunds, got {result:?}"
+        );
+    }
+
+    /// The same oversized `input_fee_ppk`, but the wallet also holds a proof
+    /// large enough to cover the fee. Selection must reach for it instead of
+    /// giving up while it still has proofs in hand.
+    #[test]
+    fn test_select_proofs_fee_exceeding_selected_total_keeps_selecting() {
+        use cdk_common::nuts::nut00::ProofsMethods;
+
+        use crate::fees::calculate_fee;
+
+        let fee_ppk = 2_000u64;
+        let fees_and_amounts: KeysetFeeAndAmounts = HashMap::from([(
+            id(),
+            (fee_ppk, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
+        )]);
+
+        // The eight 1-sat proofs the split reaches for first are worth 8 while
+        // their own fee is 16; the 64-sat proof is what makes the send possible.
+        let mut proofs: Proofs = (0..10).map(|_| proof(1)).collect();
+        proofs.push(proof(64));
+
+        let amount = Amount::from(8);
+        let selected = Wallet::select_proofs(amount, proofs, &vec![id()], &fees_and_amounts, true)
+            .expect("the 64-sat proof covers the fee");
+
+        let total = selected.total_amount().expect("total");
+        let fee = calculate_fee(
+            &selected.count_by_keyset(),
+            &HashMap::from([(id(), fee_ppk)]),
+        )
+        .expect("fee")
+        .total;
+        let net = total.checked_sub(fee).expect("net");
+
+        assert!(
+            net >= amount,
+            "net {net} should cover {amount} (total {total}, fee {fee})"
+        );
     }
 
     #[test]
@@ -705,7 +783,10 @@ mod tests {
                     } else {
                         Amount::ZERO
                     };
-                    assert!(selected.total_amount().unwrap() >= Amount::from(requested) + cost);
+                    assert!(
+                        selected.total_amount().unwrap()
+                            >= Amount::from(requested).checked_add(cost).unwrap()
+                    );
                     assert!(selected.iter().all(|p| proofs.contains(p)));
                     assert_eq!(
                         selected.iter().collect::<HashSet<_>>().len(),
@@ -727,6 +808,65 @@ mod tests {
             false,
         );
         assert!(matches!(result, Err(crate::Error::InsufficientFunds)));
+    }
+
+    /// The split of the amount names the denominations worth looking for, so a
+    /// keyset whose only small denomination is 1 pushes it past the part bound
+    /// and selection must still find the proof that covers the amount.
+    #[test]
+    fn test_select_proofs_falls_back_when_the_split_hint_passes_the_bound() {
+        let fees_and_amounts = HashMap::from([(id(), (7u64, vec![1u64, 10_894]).into())]);
+
+        let held = proof(10_894);
+
+        let selected = Wallet::select_proofs(
+            4182.into(),
+            vec![held.clone()],
+            &vec![id()],
+            &fees_and_amounts,
+            false,
+        )
+        .expect("the 10894 proof covers 4182");
+        assert_eq!(selected, vec![held]);
+    }
+
+    /// The fee-inclusive path takes the same fallback, and the fee for one
+    /// input still fits inside the selected proof.
+    #[test]
+    fn test_select_proofs_with_fees_falls_back_when_the_split_hint_passes_the_bound() {
+        let fees_and_amounts = HashMap::from([(id(), (7u64, vec![1u64, 10_894]).into())]);
+
+        let held = proof(10_894);
+
+        let selected = Wallet::select_proofs(
+            4182.into(),
+            vec![held.clone()],
+            &vec![id()],
+            &fees_and_amounts,
+            true,
+        )
+        .expect("the 10894 proof covers 4182 and its own fee");
+        assert_eq!(selected, vec![held]);
+    }
+
+    /// The melt path selects through the derivation-index entry point, and it
+    /// asks for an exact match, so the same fallback has to hold there.
+    #[test]
+    fn test_select_proofs_with_indices_falls_back_when_the_split_hint_passes_the_bound() {
+        let fees_and_amounts = HashMap::from([(id(), (7u64, vec![1u64, 10_894]).into())]);
+        let held = indexed_proof(10_894, 0);
+        let indices = HashMap::from([(held.clone(), 0u32)]);
+
+        let selected = Wallet::select_proofs_with_derivation_indices(
+            4182.into(),
+            vec![held.clone()],
+            &vec![id()],
+            &fees_and_amounts,
+            true,
+            &indices,
+        )
+        .expect("the 10894 proof covers 4182 and its own fee");
+        assert_eq!(selected, vec![held]);
     }
 
     #[test]
@@ -760,7 +900,10 @@ mod tests {
                 } else {
                     Amount::ZERO
                 };
-                assert_eq!(selected.total_amount().unwrap(), Amount::from(4) + cost);
+                assert_eq!(
+                    selected.total_amount().unwrap(),
+                    Amount::from(4).checked_add(cost).unwrap()
+                );
                 assert_eq!(
                     selected.iter().collect::<std::collections::HashSet<_>>(),
                     proofs[..selected.len()].iter().collect()
@@ -1104,7 +1247,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1156,7 +1299,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1302,7 +1445,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert_eq!(selected_proofs.len(), 1);
         assert_eq!(selected_proofs[0].amount, 4096.into());
@@ -1359,7 +1502,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(net >= amount, "5120 - 1 = 5119 >= 5000");
     }
@@ -1402,7 +1545,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1451,7 +1594,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1492,7 +1635,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1536,7 +1679,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1651,7 +1794,7 @@ mod tests {
         .unwrap()
         .total;
 
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net == amount,
@@ -1698,7 +1841,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(net >= amount, "Net amount {} should be >= {}", net, amount);
     }
@@ -1734,7 +1877,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert_eq!(selected_proofs.len(), 2);
         assert_eq!(net, 5118.into(), "5120 - 2 = 5118");
@@ -1771,7 +1914,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -1872,7 +2015,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(net >= amount, "Net {} should be >= {}", net, amount);
     }
@@ -2005,7 +2148,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2055,7 +2198,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2099,7 +2242,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2143,7 +2286,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2198,7 +2341,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2276,7 +2419,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,
@@ -2327,7 +2470,7 @@ mod tests {
         )
         .unwrap()
         .total;
-        let net = total - fee;
+        let net = total.checked_sub(fee).expect("net");
 
         assert!(
             net >= amount,

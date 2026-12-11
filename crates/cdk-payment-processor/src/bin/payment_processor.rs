@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
                     let cln_settings = Cln::default().from_env();
                     let fee_reserve = FeeReserve {
                         min_fee_reserve: cln_settings.reserve_fee_min,
-                        percent_fee_reserve: cln_settings.fee_percent,
+                        ppm_fee_reserve: FeeReserve::ppm_from_percent(cln_settings.fee_percent)?,
                     };
 
                     let kv_store = Arc::new(MintSqliteDatabase::new(":memory:").await?);
@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
 
                     let fee_reserve = FeeReserve {
                         min_fee_reserve: 1.into(),
-                        percent_fee_reserve: 0.0,
+                        ppm_fee_reserve: 0,
                     };
 
                     let fake_wallet = FakeWallet::new(
@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
                     let lnd_settings = Lnd::default().from_env();
                     let fee_reserve = FeeReserve {
                         min_fee_reserve: lnd_settings.reserve_fee_min,
-                        percent_fee_reserve: lnd_settings.fee_percent,
+                        ppm_fee_reserve: FeeReserve::ppm_from_percent(lnd_settings.fee_percent)?,
                     };
 
                     let kv_store = Arc::new(MintSqliteDatabase::new(":memory:").await?);
