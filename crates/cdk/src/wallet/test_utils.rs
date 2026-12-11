@@ -400,6 +400,14 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// Create an active keyset with a custom `input_fee_ppk` and a properly computed v2 ID.
+pub fn test_keyset_with_fee(input_fee_ppk: u64) -> KeySet {
+    let mut ks = test_keyset();
+    ks.input_fee_ppk = input_fee_ppk;
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
 /// Create an expired keyset with a properly computed ID.
 ///
 /// The v2 keyset id commits to `final_expiry`, so setting it is enough to make

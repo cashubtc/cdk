@@ -127,6 +127,29 @@ impl Wallet {
         self.active_keyset_with_policy(Default::default()).await
     }
 
+    /// Load keysets under `policy` and select the active keyset from the same snapshot.
+    ///
+    /// When `policy` is [`KeysetLoadPolicy::CacheThenNetwork`] and cached
+    /// metadata leaves no usable active keyset ([`Error::ExpiredKeyset`] or
+    /// [`Error::NoActiveKeyset`]), refreshes once from the mint before
+    /// concluding none exists, so an operator keyset rotation behind a
+    /// long-lived cache is discovered.
+    pub(crate) async fn load_keysets_with_active(
+        &self,
+        policy: KeysetLoadPolicy,
+    ) -> Result<(Vec<KeySet>, Result<KeySet, Error>), Error> {
+        let keysets = self.keysets(policy).await?;
+        let selected = select_active_keyset(&keysets).cloned();
+        if matches!(selected, Err(Error::ExpiredKeyset | Error::NoActiveKeyset))
+            && matches!(policy, KeysetLoadPolicy::CacheThenNetwork)
+        {
+            let refreshed = self.keysets(KeysetLoadPolicy::Refresh).await?;
+            let selected = select_active_keyset(&refreshed).cloned();
+            return Ok((refreshed, selected));
+        }
+        Ok((keysets, selected))
+    }
+
     /// Get the active keyset using a specific [`KeysetLoadPolicy`].
     ///
     /// Same as [`active_keyset()`](Self::active_keyset) but lets callers
@@ -138,8 +161,8 @@ impl Wallet {
         &self,
         policy: KeysetLoadPolicy,
     ) -> Result<KeySet, Error> {
-        let keysets = self.keysets(policy).await?;
-        select_active_keyset(&keysets).cloned()
+        let (_, selected) = self.load_keysets_with_active(policy).await?;
+        selected
     }
 
     /// Run an operation and retry once if the mint rejects it with
@@ -279,16 +302,7 @@ impl Wallet {
             let Some(keys) = metadata.keys.get(&ks.id) else {
                 continue;
             };
-            fees.insert(
-                ks.id,
-                (
-                    ks.input_fee_ppk,
-                    keys.iter()
-                        .map(|(amount, _)| amount.to_u64())
-                        .collect::<Vec<_>>(),
-                )
-                    .into(),
-            );
+            fees.insert(ks.id, fee_and_amounts_from_keys(ks.input_fee_ppk, keys));
         }
         if fees.is_empty() {
             return Err(Error::UnknownKeySet);
@@ -327,14 +341,35 @@ impl Wallet {
             .filter(|ks| ks.unit == self.unit)
             .ok_or(Error::UnknownKeySet)?;
         let keys = metadata.keys.get(&ks.id).ok_or(Error::UnknownKeySet)?;
-        Ok((
-            ks.input_fee_ppk,
-            keys.iter()
-                .map(|(amount, _)| amount.to_u64())
-                .collect::<Vec<_>>(),
-        )
-            .into())
+        Ok(fee_and_amounts_from_keys(ks.input_fee_ppk, keys))
     }
+}
+
+fn fee_and_amounts_from_keys(input_fee_ppk: u64, keys: &Keys) -> FeeAndAmounts {
+    (
+        input_fee_ppk,
+        keys.iter()
+            .map(|(amount, _)| amount.to_u64())
+            .collect::<Vec<_>>(),
+    )
+        .into()
+}
+
+/// Active, unexpired keyset IDs from a loaded snapshot.
+pub(crate) fn active_keyset_ids(keysets: &[KeySet]) -> Vec<Id> {
+    keysets
+        .iter()
+        .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
+        .map(|k| k.id)
+        .collect()
+}
+
+/// Map each keyset in a loaded snapshot to its fee and supported denominations.
+pub(crate) fn keysets_fee_and_amounts(keysets: &[KeySet]) -> KeysetFeeAndAmounts {
+    keysets
+        .iter()
+        .map(|ks| (ks.id, fee_and_amounts_from_keys(ks.input_fee_ppk, &ks.keys)))
+        .collect()
 }
 
 /// Pick the cheapest active keyset the mint would still sign outputs on.
@@ -375,6 +410,39 @@ mod tests {
         create_test_wallet_with_mock(db, Arc::new(mock)).await
     }
 
+    /// A wallet whose keyset cache is primed and never goes stale, so a later
+    /// change to the mock's answer is visible only to code that refreshes.
+    async fn wallet_with_primed_cache(keysets: Vec<KeySet>) -> (Wallet, Arc<MockMintConnector>) {
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None)
+            .await
+            .expect("mint should be stored");
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(keysets));
+
+        let wallet = create_test_wallet_with_mock(db, mock.clone()).await;
+        wallet.set_metadata_cache_ttl(None);
+        wallet
+            .keysets(KeysetLoadPolicy::Refresh)
+            .await
+            .expect("keysets should prime the cache");
+
+        (wallet, mock)
+    }
+
+    /// The keysets a mint answers with after rotating away from `expired`.
+    fn rotation_away_from(expired: &KeySet) -> (Vec<KeySet>, Id) {
+        let mut deactivated = expired.clone();
+        deactivated.active = Some(false);
+
+        let mut rotated = make_inactive_keyset();
+        rotated.active = Some(true);
+        let rotated_id = rotated.id;
+
+        (vec![deactivated, rotated], rotated_id)
+    }
+
     #[tokio::test]
     async fn active_keyset_skips_an_expired_keyset() {
         let mut expired = make_expired_keyset();
@@ -410,6 +478,137 @@ mod tests {
             wallet.active_keyset().await,
             Err(Error::NoActiveKeyset)
         ));
+    }
+
+    /// The cached verdict that every active keyset expired cannot be final: the
+    /// mint does not rotate an expired keyset itself, so an operator rotates
+    /// behind it and the wallet has to ask before refusing.
+    #[tokio::test]
+    async fn active_keyset_refreshes_when_the_cached_active_keyset_expired() {
+        let expired = make_expired_keyset();
+        let (wallet, mock) = wallet_with_primed_cache(vec![expired.clone()]).await;
+
+        let (rotation, rotated_id) = rotation_away_from(&expired);
+        mock.set_mint_keys_response(Ok(rotation));
+
+        let cached = wallet
+            .keysets(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .expect("the cache is primed");
+        assert!(
+            cached.iter().all(|k| k.id != rotated_id),
+            "the cache has to still be stale for this to test anything"
+        );
+
+        let keyset = wallet
+            .active_keyset()
+            .await
+            .expect("the rotation the mint published is reachable");
+
+        assert_eq!(keyset.id, rotated_id);
+    }
+
+    /// A caller prices a whole transaction against the list this returns, so
+    /// the escalating refresh has to hand back the list it selected from and
+    /// not the stale one the first verdict came from.
+    #[tokio::test]
+    async fn load_keysets_with_active_returns_the_list_it_selected_from() {
+        let expired = make_expired_keyset();
+        let (wallet, mock) = wallet_with_primed_cache(vec![expired.clone()]).await;
+
+        let (rotation, rotated_id) = rotation_away_from(&expired);
+        mock.set_mint_keys_response(Ok(rotation));
+
+        let (keysets, selected) = wallet
+            .load_keysets_with_active(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .expect("the mint answers");
+
+        assert_eq!(
+            selected
+                .expect("the rotated keyset is active and unexpired")
+                .id,
+            rotated_id
+        );
+        assert!(keysets.iter().any(|k| k.id == rotated_id));
+    }
+
+    /// A refresh that reaches no further than the cache leaves the list and the
+    /// verdict in agreement, so a caller cannot read a failure against a list
+    /// that can sign.
+    #[tokio::test]
+    async fn load_keysets_with_active_agrees_with_its_list_when_the_refresh_fails() {
+        let expired = make_expired_keyset();
+        let (wallet, mock) = wallet_with_primed_cache(vec![expired.clone()]).await;
+
+        let (rotation, rotated_id) = rotation_away_from(&expired);
+        mock.set_mint_keys_response(Ok(rotation));
+        mock.set_keysets_unavailable(true);
+
+        let (keysets, selected) = wallet
+            .load_keysets_with_active(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .expect("the cache answers for the list");
+
+        assert!(matches!(selected, Err(Error::ExpiredKeyset)));
+        assert!(keysets.iter().all(|k| k.id != rotated_id));
+    }
+
+    /// A cache holding no active keyset at all is stale in the same way.
+    #[tokio::test]
+    async fn active_keyset_refreshes_when_no_cached_keyset_is_active() {
+        let (wallet, mock) = wallet_with_primed_cache(vec![make_inactive_keyset()]).await;
+
+        let rotated = test_keyset();
+        mock.set_mint_keys_response(Ok(vec![make_inactive_keyset(), rotated.clone()]));
+
+        let keyset = wallet
+            .active_keyset()
+            .await
+            .expect("the mint has an active keyset");
+
+        assert_eq!(keyset.id, rotated.id);
+    }
+
+    /// `CacheOnly` promises no network access, so it reports the cached verdict
+    /// even when the mint is already answering with a usable keyset.
+    #[tokio::test]
+    async fn active_keyset_with_cache_only_policy_stays_offline() {
+        let expired = make_expired_keyset();
+        let (wallet, mock) = wallet_with_primed_cache(vec![expired.clone()]).await;
+
+        let (rotation, _) = rotation_away_from(&expired);
+        mock.set_mint_keys_response(Ok(rotation));
+
+        assert!(matches!(
+            wallet
+                .active_keyset_with_policy(KeysetLoadPolicy::CacheOnly)
+                .await,
+            Err(Error::ExpiredKeyset)
+        ));
+    }
+
+    /// A mint that really has only an expired active keyset still reports
+    /// expiry, and the refusal is not latched: the next call asks again.
+    #[tokio::test]
+    async fn active_keyset_reports_expiry_when_the_mint_confirms_it() {
+        let expired = make_expired_keyset();
+        let (wallet, mock) = wallet_with_primed_cache(vec![expired.clone()]).await;
+
+        assert!(matches!(
+            wallet.active_keyset().await,
+            Err(Error::ExpiredKeyset)
+        ));
+
+        let (rotation, rotated_id) = rotation_away_from(&expired);
+        mock.set_mint_keys_response(Ok(rotation));
+
+        let keyset = wallet
+            .active_keyset()
+            .await
+            .expect("the refusal must not latch");
+
+        assert_eq!(keyset.id, rotated_id);
     }
 
     #[tokio::test]
