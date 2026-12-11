@@ -528,7 +528,12 @@ impl MintMetadataCache {
         // In-memory cache was empty (not just stale) — try database before network
         if !cached_metadata.status.is_populated {
             if let Ok(metadata) = self.load_from_db(storage).await {
-                if metadata.status.is_populated {
+                // A refresh can stop after saving the keysets but before their keys
+                let has_all_keys = metadata
+                    .keysets
+                    .keys()
+                    .all(|id| metadata.keys.contains_key(id));
+                if metadata.status.is_populated && has_all_keys {
                     return Ok(metadata);
                 }
             }
@@ -537,14 +542,14 @@ impl MintMetadataCache {
         // Cache was stale (TTL expired) or neither cache nor DB had data — fetch from mint
         match self.load_from_mint(storage, client).await {
             Ok(metadata) => Ok(metadata),
-            Err(e) if cached_metadata.status.is_populated => {
+            Err(e) if self.metadata.load().status.is_populated => {
                 // Network failed but we have usable stale data — return it
                 tracing::warn!(
                     "Failed to refresh metadata from mint {}, using stale cache: {}",
                     self.mint_url,
                     e
                 );
-                Ok(cached_metadata)
+                Ok(self.metadata.load().clone())
             }
             Err(e) => Err(e),
         }
@@ -1318,6 +1323,28 @@ mod tests {
         let cached = metadata.keysets.get(&keyset.id).expect("keyset");
         assert_eq!(cached.input_fee_ppk, keyset.input_fee_ppk);
         assert_eq!(metadata.active_keysets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_fetches_keys_missing_from_db() {
+        let storage = create_test_db().await;
+        let keyset = non_expiring_v2_keyset();
+
+        // The keyset list was saved but the refresh stopped before its keys
+        storage
+            .add_mint(test_mint_url(), None)
+            .await
+            .expect("add mint");
+        storage
+            .add_mint_keysets(test_mint_url(), vec![keyset_info(&keyset)])
+            .await
+            .expect("add keysets");
+
+        let (cache, mock) = cache_and_mock(keyset.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock;
+        let metadata = cache.load(&storage, &client).await.expect("load");
+
+        assert!(metadata.keys.contains_key(&keyset.id));
     }
 
     #[tokio::test]
