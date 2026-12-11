@@ -1,0 +1,1 @@
+ALTER TABLE keyset ALTER COLUMN valid_to TYPE BIGINT;
