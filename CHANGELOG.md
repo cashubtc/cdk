@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+## [0.18.8](https://github.com/cashubtc/cdk/releases/tag/v0.18.8)
+
+### Summary
+
+Version 0.18.8 limits the work a WebSocket client can cause on the mint: incoming messages are capped in size, repeated subscription filters are deduplicated, and subscription backfill is bounded and stops when the client goes away. It also updates the LDK crates to 0.2.9.
+
+### Added
+
+- cdk-common: `Subscriber::is_closed` and `Subscriber::closed` report when the subscription has been cancelled or its channel closed, so backfill work can stop early ([thesimplekid]).
+
+### Changed
+
+- cdk-ldk-node: Updates `ldk-node` to 0.7.1, `lightning` to 0.2.9, `lightning-invoice` to 0.34.9, `lightning-types` to 0.3.9, `lightning-liquidity` to 0.2.9, and `lightning-persister` and `lightning-transaction-sync` to 0.2.8 (#3128) ([thesimplekid]).
+
+### Fixed
+
+- cdk-axum: WebSocket messages and frames larger than 512 KiB are rejected and the connection is closed. Requests are parsed without building an intermediate `serde_json::Value` or copying the incoming text frame ([thesimplekid]).
+- cdk-common: Repeated filters in a subscription request are deduplicated, keeping their original order; invalid filters are still rejected ([thesimplekid]).
+- cdk: Subscription backfill stops when the client unsubscribes or disconnects, apart from payment checks already in flight, and the mint runs at most 32 backfills concurrently ([thesimplekid]).
+
 ## [0.18.7](https://github.com/cashubtc/cdk/releases/tag/v0.18.7)
 
 ### Summary
