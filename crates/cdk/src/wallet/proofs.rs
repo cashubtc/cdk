@@ -74,8 +74,9 @@ impl Wallet {
 
     /// Get this wallet's [Proofs] that match the args
     ///
-    /// Proofs on expired keysets are excluded because the mint rejects them as
-    /// inputs.
+    /// CDK excludes proofs on expired keysets because the mint is no longer
+    /// obliged to redeem them. Use [`get_all_proofs_with`](Self::get_all_proofs_with)
+    /// to see them.
     pub async fn get_proofs_with(
         &self,
         state: Option<Vec<State>>,
@@ -95,8 +96,8 @@ impl Wallet {
     /// Unspent proofs eligible for input selection, with each proof's
     /// derivation index when known.
     ///
-    /// Excludes proofs on expired keysets because the mint rejects them as
-    /// inputs.
+    /// Excludes proofs on expired keysets because the mint is no longer
+    /// obliged to redeem them.
     pub(crate) async fn selectable_proofs(
         &self,
         spending_conditions: Option<Vec<SpendingConditions>>,
@@ -119,6 +120,25 @@ impl Wallet {
         }
 
         Ok((proofs, derivation_indices))
+    }
+
+    /// Get this wallet's [Proofs] that match the args, expired keysets included
+    ///
+    /// CDK excludes expired-keyset proofs from [`get_proofs_with`](Self::get_proofs_with).
+    /// [`total_expired_balance`](Self::total_expired_balance) sums expired proofs
+    /// in the unspent, pending and reserved states. Passing `(None, None)`
+    /// returns every stored proof for this mint and unit.
+    pub async fn get_all_proofs_with(
+        &self,
+        state: Option<Vec<State>>,
+        spending_conditions: Option<Vec<SpendingConditions>>,
+    ) -> Result<Proofs, Error> {
+        Ok(self
+            .proof_infos_with(state, spending_conditions)
+            .await?
+            .into_iter()
+            .map(|p| p.proof)
+            .collect())
     }
 
     /// Return proofs to unspent allowing them to be selected and spent

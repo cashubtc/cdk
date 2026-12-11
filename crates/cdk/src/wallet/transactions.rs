@@ -184,10 +184,9 @@ impl Wallet {
             // We don't attempt to swap for legacy transactions to avoid
             // interfering with any potential in-flight operations
             let pending_spent_proofs: Proofs = self
-                .proof_infos_with(Some(vec![State::PendingSpent]), None)
+                .get_all_proofs_with(Some(vec![State::PendingSpent]), None)
                 .await?
                 .into_iter()
-                .map(|p| p.proof)
                 .filter(|p| match p.y() {
                     Ok(y) => tx.ys.contains(&y),
                     Err(_) => false,
