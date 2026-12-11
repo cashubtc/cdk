@@ -171,16 +171,29 @@ where
         match err {
             HttpError::Status { status, message } => {
                 match serde_json::from_str::<ErrorResponse>(&message) {
-                    Ok(err_response) => err_response.into(),
+                    Ok(err_response) => {
+                        if status >= 500
+                            && matches!(err_response.code, cdk_common::error::ErrorCode::Unknown(_))
+                        {
+                            Error::HttpErrorWithCode {
+                                status,
+                                code: err_response.code.to_code(),
+                                detail: err_response.detail,
+                            }
+                        } else {
+                            err_response.into()
+                        }
+                    }
                     Err(_) => Error::HttpError(Some(status), message),
                 }
             }
             HttpError::Timeout => Error::Timeout,
+            HttpError::Connection(message) | HttpError::Proxy(message) => {
+                Error::Connection(message)
+            }
             error @ HttpError::ResponseTooLarge { .. } => Error::HttpError(None, error.to_string()),
             HttpError::Redirect(message)
-            | HttpError::Connection(message)
             | HttpError::Serialization(message)
-            | HttpError::Proxy(message)
             | HttpError::Build(message)
             | HttpError::Other(message) => Error::HttpError(None, message),
         }
@@ -1892,7 +1905,7 @@ mod tests {
             .await
             .expect_err("delivery should fail");
 
-        assert!(matches!(error, Error::HttpError(None, _)), "{error:?}");
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
         assert_eq!(transport.calls().len(), 1);
     }
 
@@ -2137,7 +2150,7 @@ mod tests {
             )
             .await;
 
-        assert!(matches!(result, Err(Error::HttpError(None, _))));
+        assert!(matches!(result, Err(Error::Connection(_))));
         assert_eq!(post_urls.lock().expect("lock").len(), 1);
     }
 

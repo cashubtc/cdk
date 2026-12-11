@@ -55,6 +55,10 @@ impl Wallet {
             _ => return Err(Error::InvalidPaymentMethod),
         };
 
+        if quote_res.fee_options.is_empty() {
+            return Err(Error::OnchainFeeOptionsEmpty);
+        }
+
         let mut filtered_quotes = Vec::new();
 
         for fee_option in quote_res.fee_options.clone() {
@@ -85,5 +89,77 @@ impl Wallet {
         self.localstore.add_melt_quote(quote.clone()).await?;
 
         Ok(quote)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
+    use cdk_common::nuts::{CurrencyUnit, MeltQuoteOnchainResponse, MeltQuoteState};
+    use cdk_common::{MeltQuoteCreateResponse, PaymentMethod};
+
+    use crate::wallet::test_utils::{
+        create_test_db, create_test_wallet_with_mock, MockMintConnector,
+    };
+    use crate::{Amount, Error};
+
+    fn onchain_create_response(
+        fee_options: Vec<MeltQuoteOnchainFeeOption>,
+    ) -> MeltQuoteCreateResponse<String> {
+        MeltQuoteCreateResponse::Onchain(MeltQuoteOnchainResponse {
+            quote: "onchain-melt-quote".to_string(),
+            amount: Amount::from(50_000),
+            state: MeltQuoteState::Unpaid,
+            expiry: u64::MAX,
+            request: "bc1qexample".to_string(),
+            unit: CurrencyUnit::Sat,
+            method: PaymentMethod::from("onchain"),
+            fee_options,
+            selected_fee_index: None,
+            outpoint: None,
+            change: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn quote_onchain_melt_options_empty_returns_onchain_fee_options_empty() {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.push_post_melt_quote_response(Ok(onchain_create_response(vec![])));
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let err = wallet
+            .quote_onchain_melt_options("bc1qexample", Amount::from(50_000), None)
+            .await
+            .expect_err("empty fee options must error");
+
+        assert!(matches!(err, Error::OnchainFeeOptionsEmpty), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn quote_onchain_melt_options_filtered_out_returns_max_fee_exceeded() {
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.push_post_melt_quote_response(Ok(onchain_create_response(vec![
+            MeltQuoteOnchainFeeOption {
+                fee_index: 0,
+                estimated_blocks: 1,
+                fee_reserve: Amount::from(500),
+            },
+        ])));
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let err = wallet
+            .quote_onchain_melt_options(
+                "bc1qexample",
+                Amount::from(50_000),
+                Some(Amount::from(100)),
+            )
+            .await
+            .expect_err("all fee options above max_fee must error");
+
+        assert!(matches!(err, Error::MaxFeeExceeded), "{err:?}");
     }
 }

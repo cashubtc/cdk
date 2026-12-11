@@ -3913,7 +3913,7 @@ async fn test_p2pk_unsignable_proof_only_gives_insufficient_funds() {
         .expect_err("prepare_send should fail when no signable proofs exist");
 
     assert!(
-        matches!(err, cdk::Error::InsufficientFunds),
+        matches!(err, cdk::Error::InsufficientFunds { .. }),
         "expected InsufficientFunds, got: {err:?}"
     );
 }
@@ -4007,7 +4007,7 @@ async fn test_p2pk_partially_signable_proof_only_gives_insufficient_funds() {
         .expect_err("prepare_send should fail when P2PK requirements cannot be satisfied");
 
     assert!(
-        matches!(err, cdk::Error::InsufficientFunds),
+        matches!(err, cdk::Error::InsufficientFunds { .. }),
         "expected InsufficientFunds, got: {err:?}"
     );
 }

@@ -603,7 +603,10 @@ impl MeltSaga<SetupComplete> {
                 );
                 tx.rollback().await?;
                 self.compensate_all().await?;
-                return Err(Error::InsufficientFunds);
+                return Err(Error::InsufficientFunds {
+                    available: Some(Amount::from(inputs_amount_quote_unit.to_u64())),
+                    needed: Some(Amount::from(amount.clone().to_u64())),
+                });
             }
         }
 

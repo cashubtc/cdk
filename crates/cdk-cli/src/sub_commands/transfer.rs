@@ -208,7 +208,7 @@ pub async fn transfer(
                 .await
             {
                 Ok(quote) => quote,
-                Err(cdk::Error::InsufficientFunds) if completed_transfers > 0 => break,
+                Err(cdk::Error::InsufficientFunds { .. }) if completed_transfers > 0 => break,
                 Err(error) => return Err(error.into()),
             };
             let source_proofs = source_wallet.get_unspent_proofs().await?;
@@ -320,7 +320,7 @@ pub async fn transfer(
             .await
         {
             Ok(prepared) => prepared,
-            Err(cdk::Error::InsufficientFunds) => {
+            Err(cdk::Error::InsufficientFunds { .. }) => {
                 return Err(fixed_transfer_fee_error(
                     source_balance,
                     amount,
