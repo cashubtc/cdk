@@ -102,18 +102,22 @@ impl TryFrom<Proof> for cdk::nuts::Proof {
         Ok(Self {
             amount: proof.amount.into(),
             secret: cdk::secret::Secret::from_str(&proof.secret)
-                .map_err(|e| FfiError::internal(format!("Invalid secret: {}", e)))?,
-            c: cdk::nuts::PublicKey::from_str(&proof.c)
-                .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))?,
-            keyset_id: Id::from_str(&proof.keyset_id)
-                .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?,
+                .map_err(|e| FfiError::parse_error("secret", format!("Invalid secret: {}", e)))?,
+            c: cdk::nuts::PublicKey::from_str(&proof.c).map_err(|e| {
+                FfiError::parse_error("public_key", format!("Invalid public key: {}", e))
+            })?,
+            keyset_id: Id::from_str(&proof.keyset_id).map_err(|e| {
+                FfiError::parse_error("keyset_id", format!("Invalid keyset ID: {}", e))
+            })?,
             witness: proof.witness.map(|w| w.into()),
             dleq: proof.dleq.map(TryInto::try_into).transpose()?,
             p2pk_e: proof
                 .p2pk_e
                 .map(|p| cdk::nuts::PublicKey::from_str(&p))
                 .transpose()
-                .map_err(|e| FfiError::internal(format!("Invalid p2pk_e: {}", e)))?,
+                .map_err(|e| {
+                    FfiError::parse_error("public_key", format!("Invalid p2pk_e: {}", e))
+                })?,
         })
     }
 }
@@ -153,7 +157,14 @@ pub fn proof_has_dleq(proof: &Proof) -> bool {
 #[uniffi::export]
 pub fn proof_verify_htlc(proof: &Proof) -> Result<(), FfiError> {
     let cdk_proof: cdk::nuts::Proof = proof.clone().try_into()?;
-    cdk_proof.verify_htlc().map_err(FfiError::internal)
+    cdk_proof
+        .verify_htlc()
+        .map_err(|e| FfiError::ProofVerificationFailed {
+            code: Some(u32::from(
+                cdk_common::error::ErrorCode::WitnessMissingOrInvalid.to_code(),
+            )),
+            error_message: e.to_string(),
+        })
 }
 
 /// Verify DLEQ proof on a proof
@@ -250,11 +261,11 @@ impl TryFrom<ProofDleq> for cdk::nuts::ProofDleq {
     fn try_from(dleq: ProofDleq) -> Result<Self, Self::Error> {
         Ok(Self {
             e: cdk::nuts::SecretKey::from_hex(&dleq.e)
-                .map_err(|e| FfiError::internal(format!("Invalid dleq e: {}", e)))?,
+                .map_err(|e| FfiError::parse_error("dleq", format!("Invalid dleq e: {}", e)))?,
             s: cdk::nuts::SecretKey::from_hex(&dleq.s)
-                .map_err(|e| FfiError::internal(format!("Invalid dleq s: {}", e)))?,
+                .map_err(|e| FfiError::parse_error("dleq", format!("Invalid dleq s: {}", e)))?,
             r: cdk::nuts::SecretKey::from_hex(&dleq.r)
-                .map_err(|e| FfiError::internal(format!("Invalid dleq r: {}", e)))?,
+                .map_err(|e| FfiError::parse_error("dleq", format!("Invalid dleq r: {}", e)))?,
         })
     }
 }
@@ -274,10 +285,10 @@ impl TryFrom<BlindSignatureDleq> for cdk::nuts::BlindSignatureDleq {
     fn try_from(dleq: BlindSignatureDleq) -> Result<Self, Self::Error> {
         Ok(Self {
             e: cdk::nuts::SecretKey::from_hex(&dleq.e).map_err(|e| {
-                FfiError::internal(format!("Invalid blind signature dleq e: {}", e))
+                FfiError::parse_error("dleq", format!("Invalid blind signature dleq e: {}", e))
             })?,
             s: cdk::nuts::SecretKey::from_hex(&dleq.s).map_err(|e| {
-                FfiError::internal(format!("Invalid blind signature dleq s: {}", e))
+                FfiError::parse_error("dleq", format!("Invalid blind signature dleq s: {}", e))
             })?,
         })
     }
@@ -596,12 +607,12 @@ impl TryFrom<ProofInfo> for cdk::types::ProofInfo {
                 .used_by_operation
                 .map(|id| uuid::Uuid::parse_str(&id))
                 .transpose()
-                .map_err(FfiError::internal)?,
+                .map_err(|e| FfiError::parse_error("operation_id", e))?,
             created_by_operation: info
                 .created_by_operation
                 .map(|id| uuid::Uuid::parse_str(&id))
                 .transpose()
-                .map_err(FfiError::internal)?,
+                .map_err(|e| FfiError::parse_error("operation_id", e))?,
         })
     }
 }

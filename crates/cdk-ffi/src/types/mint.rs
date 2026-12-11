@@ -18,7 +18,8 @@ pub struct MintUrl {
 impl MintUrl {
     pub fn new(url: String) -> Result<Self, FfiError> {
         // Validate URL format
-        url::Url::parse(&url).map_err(|e| FfiError::internal(format!("Invalid URL: {}", e)))?;
+        url::Url::parse(&url)
+            .map_err(|e| FfiError::parse_error("url", format!("Invalid URL: {}", e)))?;
 
         Ok(Self { url })
     }
@@ -37,7 +38,7 @@ impl TryFrom<MintUrl> for cdk::mint_url::MintUrl {
 
     fn try_from(mint_url: MintUrl) -> Result<Self, Self::Error> {
         cdk::mint_url::MintUrl::from_str(&mint_url.url)
-            .map_err(|e| FfiError::internal(format!("Invalid URL: {}", e)))
+            .map_err(|e| FfiError::parse_error("url", format!("Invalid URL: {}", e)))
     }
 }
 

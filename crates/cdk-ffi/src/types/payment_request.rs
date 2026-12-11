@@ -122,7 +122,8 @@ impl PaymentRequest {
     #[uniffi::constructor]
     pub fn from_string(encoded: String) -> Result<Arc<Self>, FfiError> {
         use std::str::FromStr;
-        let inner = cdk::nuts::PaymentRequest::from_str(&encoded).map_err(FfiError::internal)?;
+        let inner = cdk::nuts::PaymentRequest::from_str(&encoded)
+            .map_err(FfiError::invalid_payment_request)?;
         Ok(Arc::new(Self { inner }))
     }
 

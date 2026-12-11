@@ -131,6 +131,84 @@ class WalletTest {
     }
 
     @Test
+    fun `typed errors expose structured fields`(): Unit = runBlocking {
+        val db = WalletSqliteDatabase.newInMemory()
+        val mintUrl = MintUrl(url = "https://mint.example.com")
+        val keysetId = "00357f5c7c28549f"
+        val pubkey = "02a1633cafcc01ebfb6d78e39f687a1f0995c62fc95f51ead10a02ee0be551b5dc"
+
+        db.addMint(mintUrl = mintUrl, mintInfo = null)
+        db.addMintKeysets(
+            mintUrl = mintUrl,
+            keysets = listOf(
+                KeySetInfo(
+                    id = keysetId,
+                    unit = CurrencyUnit.Sat,
+                    active = true,
+                    inputFeePpk = 0UL,
+                    finalExpiry = null,
+                )
+            ),
+        )
+        db.addKeys(
+            keyset = KeySet(
+                id = keysetId,
+                unit = CurrencyUnit.Sat,
+                active = true,
+                inputFeePpk = 0UL,
+                keys = mapOf(1UL to pubkey),
+                finalExpiry = null,
+            )
+        )
+
+        val offlineWallet = Wallet(
+            mintUrl = mintUrl.url,
+            unit = CurrencyUnit.Sat,
+            mnemonic = generateMnemonic(),
+            store = WalletStore.Custom(db = db),
+            config = WalletConfig(targetProofCount = null),
+        )
+
+        try {
+            val sendOptions = SendOptions(
+                memo = null,
+                conditions = null,
+                amountSplitTarget = SplitTarget.None,
+                sendKind = SendKind.OnlineExact,
+                includeFee = false,
+                useP2bk = false,
+                maxProofs = null,
+                metadata = emptyMap(),
+                p2pkSigningKeys = emptyList(),
+                p2pkLockedProofSendMode = P2pkLockedProofSendMode.SWAP,
+            )
+
+            val insufficient = try {
+                offlineWallet.prepareSend(amount = Amount(value = 100UL), options = sendOptions)
+                fail<FfiException.InsufficientFunds>("Expected FfiException.InsufficientFunds")
+            } catch (e: FfiException.InsufficientFunds) {
+                e
+            }
+            assertEquals(0UL, insufficient.available)
+            assertEquals(100UL, insufficient.needed)
+            assertTrue(insufficient.errorMessage.isNotEmpty())
+
+            val invalidToken = assertThrows(FfiException.InvalidToken::class.java) {
+                Token.decode("not-a-valid-token")
+            }
+            assertTrue(invalidToken.errorMessage.isNotEmpty())
+
+            val parseError = assertThrows(FfiException.Parse::class.java) {
+                mnemonicToEntropy("not a valid mnemonic")
+            }
+            assertEquals("mnemonic", parseError.target)
+            assertTrue(parseError.errorMessage.isNotEmpty())
+        } finally {
+            offlineWallet.close()
+        }
+    }
+
+    @Test
     fun `mint flow`() = runBlocking {
         val quote = wallet.mintQuote(
             paymentMethod = PaymentMethod.Bolt11,
