@@ -76,12 +76,14 @@ pub trait WalletDatabase: Send + Sync {
     /// Get proofs by Y values
     async fn get_proofs_by_ys(&self, ys: Vec<PublicKey>) -> Result<Vec<ProofInfo>, FfiError>;
 
-    /// Get balance efficiently using SQL aggregation
+    /// Get balance efficiently using SQL aggregation, optionally filtered by
+    /// keyset IDs
     async fn get_balance(
         &self,
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<ProofState>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, FfiError>;
 
     /// Get transaction from storage
@@ -574,13 +576,15 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         mint_url: Option<cdk::mint_url::MintUrl>,
         unit: Option<cdk::nuts::CurrencyUnit>,
         state: Option<Vec<cdk::nuts::State>>,
+        keyset_filter: Option<cdk::cdk_database::KeysetFilter>,
     ) -> Result<u64, cdk::cdk_database::Error> {
         let ffi_mint_url = mint_url.map(Into::into);
         let ffi_unit = unit.map(Into::into);
         let ffi_state = state.map(|s| s.into_iter().map(Into::into).collect());
+        let ffi_keyset_filter = keyset_filter.map(Into::into);
 
         self.ffi_db
-            .get_balance(ffi_mint_url, ffi_unit, ffi_state)
+            .get_balance(ffi_mint_url, ffi_unit, ffi_state, ffi_keyset_filter)
             .await
             .map_err(into_database_error)
     }
@@ -1283,13 +1287,15 @@ where
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<ProofState>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, FfiError> {
         let cdk_mint_url = mint_url.map(|u| u.try_into()).transpose()?;
         let cdk_unit = unit.map(Into::into);
         let cdk_state = state.map(|s| s.into_iter().map(Into::into).collect());
+        let cdk_keyset_filter = keyset_filter.map(TryInto::try_into).transpose()?;
 
         self.inner
-            .get_balance(cdk_mint_url, cdk_unit, cdk_state)
+            .get_balance(cdk_mint_url, cdk_unit, cdk_state, cdk_keyset_filter)
             .compat()
             .await
             .map_err(FfiError::internal)
@@ -1870,8 +1876,11 @@ macro_rules! impl_ffi_wallet_database {
                 mint_url: Option<MintUrl>,
                 unit: Option<CurrencyUnit>,
                 state: Option<Vec<ProofState>>,
+                keyset_filter: Option<KeysetFilter>,
             ) -> Result<u64, FfiError> {
-                self.inner.get_balance(mint_url, unit, state).await
+                self.inner
+                    .get_balance(mint_url, unit, state, keyset_filter)
+                    .await
             }
 
             async fn get_transaction(

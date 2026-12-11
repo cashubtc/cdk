@@ -1,12 +1,12 @@
 //! SQLite Wallet Database
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Write as _};
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use bitcoin::bip32::DerivationPath;
-use cdk_common::database::{ConversionError, Error, WalletDatabase};
+use cdk_common::database::{ConversionError, Error, KeysetFilter, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{MeltQuoteState, MintQuoteState};
 use cdk_common::secret::Secret;
@@ -138,6 +138,69 @@ where
         }
 
         Ok(())
+    }
+
+    async fn query_balance_sum<E>(
+        conn: &E,
+        mint_url: Option<&str>,
+        unit: Option<&str>,
+        states: &[String],
+        keyset_clause: Option<(&str, &[String])>,
+    ) -> Result<u64, database::Error>
+    where
+        E: DatabaseExecutor,
+    {
+        let mut query_str =
+            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
+        let mut where_clauses = Vec::new();
+
+        if mint_url.is_some() {
+            where_clauses.push("mint_url = :mint_url");
+        }
+        if unit.is_some() {
+            where_clauses.push("unit = :unit");
+        }
+        if !states.is_empty() {
+            where_clauses.push("state IN (:states)");
+        }
+        if let Some((clause, _)) = keyset_clause {
+            where_clauses.push(clause);
+        }
+
+        if !where_clauses.is_empty() {
+            query_str.push_str(" WHERE ");
+            query_str.push_str(&where_clauses.join(" AND "));
+        }
+
+        let mut q = query(&query_str)?;
+
+        if let Some(mint_url) = mint_url {
+            q = q.bind("mint_url", mint_url.to_owned());
+        }
+        if let Some(unit) = unit {
+            q = q.bind("unit", unit.to_owned());
+        }
+        if !states.is_empty() {
+            q = q.bind_vec("states", states.to_vec())?;
+        }
+        if let Some((_, keyset_ids)) = keyset_clause {
+            q = q.bind_vec("keyset_ids", keyset_ids.to_vec())?;
+        }
+
+        let balance = q
+            .pluck(conn)
+            .await?
+            .map(|n| match n {
+                crate::stmt::Column::Integer(i) => Ok(u64::try_from(i)?),
+                _ => Err(Error::Database(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid balance type",
+                )))),
+            })
+            .transpose()?
+            .unwrap_or(0);
+
+        Ok(balance)
     }
 }
 
@@ -599,61 +662,90 @@ where
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         states: Option<Vec<State>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, database::Error> {
-        let conn = self.pool.acquire().await?;
+        // Stay comfortably below SQLite's legacy 999 bind-parameter limit.
+        const KEYSET_BATCH_SIZE: usize = 500;
 
-        let mut query_str =
-            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
-        let mut where_clauses = Vec::new();
+        let mint_url_str = mint_url.map(|u| u.to_string());
+        let unit_str = unit.map(|u| u.to_string());
         let states = states
             .unwrap_or_default()
             .into_iter()
             .map(|x| x.to_string())
             .collect::<Vec<_>>();
 
-        if mint_url.is_some() {
-            where_clauses.push("mint_url = :mint_url");
-        }
-        if unit.is_some() {
-            where_clauses.push("unit = :unit");
-        }
-        if !states.is_empty() {
-            where_clauses.push("state IN (:states)");
+        let (include, ids) = match keyset_filter {
+            Some(KeysetFilter::Include(ids)) if ids.is_empty() => return Ok(0),
+            Some(KeysetFilter::Include(ids)) => (true, ids),
+            Some(KeysetFilter::Exclude(ids)) if !ids.is_empty() => (false, ids),
+            None | Some(KeysetFilter::Exclude(_)) => {
+                let conn = self.pool.acquire().await?;
+                return Self::query_balance_sum(
+                    &conn,
+                    mint_url_str.as_deref(),
+                    unit_str.as_deref(),
+                    &states,
+                    None,
+                )
+                .await;
+            }
+        };
+
+        let keyset_ids: Vec<String> = ids
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+
+        if keyset_ids.len() <= KEYSET_BATCH_SIZE {
+            let conn = self.pool.acquire().await?;
+            let clause = if include {
+                "keyset_id IN (:keyset_ids)"
+            } else {
+                "keyset_id NOT IN (:keyset_ids)"
+            };
+            return Self::query_balance_sum(
+                &conn,
+                mint_url_str.as_deref(),
+                unit_str.as_deref(),
+                &states,
+                Some((clause, &keyset_ids)),
+            )
+            .await;
         }
 
-        if !where_clauses.is_empty() {
-            query_str.push_str(" WHERE ");
-            query_str.push_str(&where_clauses.join(" AND "));
+        let tx = self.pool.begin_transaction().await?;
+        let mut matched_sum: u64 = 0;
+        for chunk in keyset_ids.chunks(KEYSET_BATCH_SIZE) {
+            let chunk_sum = Self::query_balance_sum(
+                &tx,
+                mint_url_str.as_deref(),
+                unit_str.as_deref(),
+                &states,
+                Some(("keyset_id IN (:keyset_ids)", chunk)),
+            )
+            .await?;
+            matched_sum = matched_sum
+                .checked_add(chunk_sum)
+                .ok_or(database::Error::AmountOverflow)?;
         }
 
-        let mut q = query(&query_str)?;
-
-        if let Some(ref mint_url) = mint_url {
-            q = q.bind("mint_url", mint_url.to_string());
-        }
-        if let Some(ref unit) = unit {
-            q = q.bind("unit", unit.to_string());
-        }
-
-        if !states.is_empty() {
-            q = q.bind_vec("states", states)?;
-        }
-
-        let balance = q
-            .pluck(&conn)
-            .await?
-            .map(|n| {
-                // SQLite SUM returns INTEGER which we need to convert to u64
-                match n {
-                    crate::stmt::Column::Integer(i) => Ok(u64::try_from(i)?),
-                    _ => Err(Error::Database(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid balance type",
-                    )))),
-                }
-            })
-            .transpose()?
-            .unwrap_or(0);
+        let balance = if include {
+            matched_sum
+        } else {
+            let total = Self::query_balance_sum(
+                &tx,
+                mint_url_str.as_deref(),
+                unit_str.as_deref(),
+                &states,
+                None,
+            )
+            .await?;
+            total.saturating_sub(matched_sum)
+        };
+        tx.commit().await?;
 
         Ok(balance)
     }
