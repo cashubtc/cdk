@@ -17,7 +17,7 @@ sqlcipher = ["cdk-sqlite/sqlcipher"]
 redb = ["dep:cdk-redb"]
 tor = ["cdk/tor"]
 npubcash = ["cdk/npubcash"]
-federation = ["cdk/federation", "cdk-common/federation", "cdk-sqlite/federation"]
+federation = ["cdk/federation-wallet", "cdk-common/federation-wallet"]
 iroh = ["cdk/iroh"]
 
 [dependencies]
@@ -45,7 +45,7 @@ url.workspace = true
 lightning.workspace = true
 
 [dev-dependencies]
-cdk-common = { workspace = true, features = ["test"] }
+cdk-common = { workspace = true, features = ["test", "federation"] }
 async-trait.workspace = true
 
 [lints]

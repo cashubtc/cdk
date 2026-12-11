@@ -21,7 +21,7 @@
 //!
 //! Both mints use the same amounts (powers of two up to 128 sat), the same
 //! input fee (`INPUT_FEE_PPK`) and the same scripted payment backend
-//! ([`ParityPaymentProcessor`]). A vector is a description (amounts, faults);
+//! ([`MockMintPayment`]). A vector is a description (amounts, faults);
 //! each side materializes it against its own keysets.
 //!
 //! # What is compared
@@ -70,13 +70,11 @@
 //!   unless NUT-29 is configured.
 
 use std::mem::Discriminant;
-use std::sync::Mutex as StdMutex;
 
 use cdk_common::amount::SplitTarget;
 use cdk_common::dhke::construct_proofs;
 use cdk_common::mint::OperationKind;
 use cdk_common::nuts::{Keys, PreMintSecrets};
-use cdk_common::payment::Bolt11OutgoingPaymentOptions;
 use cdk_common::Proofs;
 
 use super::super::helpers::mint_request_from_input;
@@ -94,164 +92,12 @@ const MELT_ROUTING_FEE: u64 = 1;
 /// Payment proof the scripted backend reports for every paid melt.
 const MELT_PAYMENT_PROOF: &str = "parity-payment-proof";
 
-/// A payment backend whose answers the test scripts.
-///
-/// Incoming payments are reported only after [`Self::mark_paid`]. Outgoing
-/// payments always succeed with [`MELT_ROUTING_FEE`].
-#[derive(Debug, Default)]
-struct ParityPaymentProcessor {
-    incoming: StdMutex<HashMap<String, WaitPaymentResponse>>,
-    outgoing: StdMutex<HashMap<String, MakePaymentResponse>>,
-}
-
-impl ParityPaymentProcessor {
-    fn mark_paid(&self, lookup_id: &PaymentIdentifier, amount: u64) {
-        self.incoming
-            .lock()
-            .expect("incoming payments lock")
-            .insert(
-                lookup_id.to_string(),
-                WaitPaymentResponse {
-                    payment_identifier: lookup_id.clone(),
-                    payment_amount: Amount::new(amount, CurrencyUnit::Sat),
-                    payment_id: format!("parity-payment-{lookup_id}"),
-                },
-            );
-    }
-
-    fn bolt11_amount(
-        options: &Bolt11OutgoingPaymentOptions,
-        unit: &CurrencyUnit,
-    ) -> Result<Amount<CurrencyUnit>, payment::Error> {
-        let amount_msat = options.bolt11.amount_milli_satoshis().ok_or_else(|| {
-            payment::Error::Custom("parity backend requires an amount".to_string())
-        })?;
-        Ok(Amount::new(amount_msat, CurrencyUnit::Msat).convert_to(unit)?)
-    }
-}
-
-#[async_trait]
-impl MintPayment for ParityPaymentProcessor {
-    type Err = payment::Error;
-
-    async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
-        Ok(SettingsResponse {
-            unit: CurrencyUnit::Sat.to_string(),
-            bolt11: Some(Bolt11Settings {
-                mpp: false,
-                amountless: false,
-                invoice_description: false,
-            }),
-            bolt12: None,
-            onchain: None,
-            custom: HashMap::new(),
-        })
-    }
-
-    async fn create_incoming_payment_request(
-        &self,
-        options: IncomingPaymentOptions,
-    ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        let IncomingPaymentOptions::Bolt11(options) = options else {
-            return Err(payment::Error::UnsupportedPaymentOption);
-        };
-        let amount_msat = options.amount.convert_to(&CurrencyUnit::Msat)?.value();
-        let invoice = cdk_fake_wallet::create_fake_invoice(amount_msat, "parity".to_string());
-        Ok(CreateIncomingPaymentResponse {
-            request_lookup_id: PaymentIdentifier::PaymentHash(*invoice.payment_hash().as_ref()),
-            request: invoice.to_string(),
-            expiry: None,
-            extra_json: None,
-        })
-    }
-
-    async fn get_payment_quote(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<PaymentQuoteResponse, Self::Err> {
-        let OutgoingPaymentOptions::Bolt11(options) = options else {
-            return Err(payment::Error::UnsupportedPaymentOption);
-        };
-        Ok(PaymentQuoteResponse {
-            request_lookup_id: Some(PaymentIdentifier::PaymentHash(
-                *options.bolt11.payment_hash().as_ref(),
-            )),
-            amount: Self::bolt11_amount(&options, unit)?,
-            fee: Amount::new(MELT_FEE_RESERVE, unit.clone()),
-            state: MeltQuoteState::Unpaid,
-            extra_json: None,
-            estimated_blocks: None,
-            fee_options: None,
-        })
-    }
-
-    async fn make_payment(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        let OutgoingPaymentOptions::Bolt11(options) = options else {
-            return Err(payment::Error::UnsupportedPaymentOption);
-        };
-        let amount = Self::bolt11_amount(&options, unit)?;
-        let lookup_id = PaymentIdentifier::PaymentHash(*options.bolt11.payment_hash().as_ref());
-        let response = MakePaymentResponse {
-            payment_lookup_id: lookup_id.clone(),
-            payment_proof: Some(MELT_PAYMENT_PROOF.to_string()),
-            status: MeltQuoteState::Paid,
-            total_spent: Amount::new(amount.value() + MELT_ROUTING_FEE, unit.clone()),
-        };
-        self.outgoing
-            .lock()
-            .expect("outgoing payments lock")
-            .insert(lookup_id.to_string(), response.clone());
-        Ok(response)
-    }
-
-    async fn wait_payment_event(
-        &self,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Event> + Send>>, Self::Err> {
-        Ok(Box::pin(futures::stream::pending()))
-    }
-
-    fn is_payment_event_stream_active(&self) -> bool {
-        false
-    }
-
-    fn cancel_payment_event_stream(&self) {}
-
-    async fn check_incoming_payment_status(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        Ok(self
-            .incoming
-            .lock()
-            .expect("incoming payments lock")
-            .get(&payment_identifier.to_string())
-            .cloned()
-            .into_iter()
-            .collect())
-    }
-
-    async fn check_outgoing_payment(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        Ok(self
-            .outgoing
-            .lock()
-            .expect("outgoing payments lock")
-            .get(&payment_identifier.to_string())
-            .cloned()
-            .unwrap_or_else(|| MakePaymentResponse {
-                payment_lookup_id: payment_identifier.clone(),
-                payment_proof: None,
-                status: MeltQuoteState::Unpaid,
-                total_spent: Amount::new(0, CurrencyUnit::Sat),
-            }))
-    }
+fn parity_payment_processor() -> Arc<MockMintPayment> {
+    Arc::new(MockMintPayment::scripted_parity(
+        MELT_FEE_RESERVE,
+        MELT_ROUTING_FEE,
+        MELT_PAYMENT_PROOF,
+    ))
 }
 
 /// A federated keyset over [`AMOUNTS`] with one coefficient per amount, so
@@ -392,7 +238,7 @@ struct Driver {
     path: Path,
     mint: Mint,
     localstore: Arc<MintSqliteDatabase>,
-    processor: Arc<ParityPaymentProcessor>,
+    processor: Arc<MockMintPayment>,
     /// Keysets in activation order.
     keysets: Vec<Id>,
 }
@@ -408,7 +254,7 @@ struct ParityMintQuote {
 impl Driver {
     async fn standalone() -> Self {
         let localstore = Arc::new(memory::empty().await.expect("mint db"));
-        let processor = Arc::new(ParityPaymentProcessor::default());
+        let processor = parity_payment_processor();
         let mut builder = MintBuilder::new(localstore.clone());
         builder
             .configure_unit(
@@ -438,7 +284,7 @@ impl Driver {
     async fn federated() -> Self {
         let config = parity_runtime_config();
         let localstore = Arc::new(memory::empty().await.expect("mint db"));
-        let processor = Arc::new(ParityPaymentProcessor::default());
+        let processor = parity_payment_processor();
         let mut builder =
             MintBuilder::new(localstore.clone()).with_federation_config(config.clone());
         #[cfg(feature = "federation-bark")]
@@ -472,7 +318,7 @@ impl Driver {
         path: Path,
         mint: Mint,
         localstore: Arc<MintSqliteDatabase>,
-        processor: Arc<ParityPaymentProcessor>,
+        processor: Arc<MockMintPayment>,
     ) -> Self {
         let mut driver = Self {
             path,

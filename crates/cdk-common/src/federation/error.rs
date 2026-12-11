@@ -2,12 +2,16 @@
 
 use thiserror::Error;
 
+#[cfg(feature = "federation")]
 use super::{
     FederationAddressKeychain, FederationAlephBftError, FederationCheckpointError,
-    FederationConfigDigest, FederationDkgError, FederationId, FederationJournalDigest,
-    FederationOperationId, FederationOperationKind, FederationOperationStatus,
-    FederationPaymentObservationContext, FederationRestBodyHash, FederationRestMessageKind,
-    FederationSetupId, MemberId,
+    FederationJournalDigest, FederationOperationId, FederationOperationKind,
+    FederationOperationStatus, FederationRestBodyHash, FederationRestMessageKind,
+    FederationSetupId,
+};
+use super::{
+    FederationConfigDigest, FederationDkgError, FederationId, FederationPaymentObservationContext,
+    MemberId,
 };
 use crate::nuts::{CurrencyUnit, Id};
 use crate::Amount;
@@ -64,6 +68,7 @@ pub enum FederationError {
         quote: String,
     },
     /// A descriptor branch exhausted its non-hardened BIP32 range.
+    #[cfg(feature = "federation")]
     #[error("Federation {keychain} address derivation index is exhausted")]
     AddressDerivationExhausted {
         /// Exhausted external or internal branch.
@@ -93,10 +98,12 @@ pub enum FederationError {
         /// Stable validation reason without backend database, endpoint, or secret details.
         reason: &'static str,
     },
-    /// A federated Bark application state transition failed deterministic validation.
-    #[error("invalid federated Bark state: {reason}")]
-    BarkStateInvalid {
-        /// Stable deterministic Bark validation reason.
+    /// A typed federation application state transition failed deterministic validation.
+    #[error("invalid federated {application} state: {reason}")]
+    ApplicationStateInvalid {
+        /// Owning federation application label (e.g. `"Bark"`).
+        application: &'static str,
+        /// Stable deterministic validation reason.
         reason: String,
     },
     /// An application operation is invalid within one named context.
@@ -143,9 +150,11 @@ pub enum FederationError {
         reason: &'static str,
     },
     /// FROST rejected wallet key material.
+    #[cfg(feature = "federation")]
     #[error("Invalid federation FROST wallet configuration: {0}")]
     FrostConfiguration(#[source] cdk_frost::Error),
     /// FROST BIP32 derivation failed.
+    #[cfg(feature = "federation")]
     #[error("Invalid federation FROST wallet configuration: {0}")]
     FrostDerivation(#[source] cdk_frost::bip32::Error),
     /// An application-aware FROST signing transport message failed validation.
@@ -155,6 +164,7 @@ pub enum FederationError {
         reason: &'static str,
     },
     /// FROST rejected a signing message.
+    #[cfg(feature = "federation")]
     #[error("Federation FROST signing request is invalid: {0}")]
     FrostSigning(#[source] cdk_frost::Error),
     /// Deterministic wallet proposer or signing-coordinator scheduling is invalid.
@@ -163,13 +173,21 @@ pub enum FederationError {
         /// Stable validation reason without local timing or endpoint data.
         reason: &'static str,
     },
+    /// Scheduled-checkpoint interval policy is invalid.
+    #[error("Federation checkpoint policy is invalid: {reason}")]
+    InvalidCheckpointPolicy {
+        /// Which policy invariant failed.
+        reason: &'static str,
+    },
     /// Checkpoint construction, verification or catch-up failed.
+    #[cfg(feature = "federation")]
     #[error(transparent)]
     Checkpoint(#[from] FederationCheckpointError),
     /// The dealer-free DKG failed validation.
     #[error(transparent)]
     Dkg(#[from] FederationDkgError),
     /// AlephBFT unit, session, network or recovery validation failed.
+    #[cfg(feature = "federation")]
     #[error(transparent)]
     AlephBft(#[from] FederationAlephBftError),
     /// A checkpoint-bound database backup manifest failed validation.
@@ -263,6 +281,7 @@ pub enum FederationError {
     },
     /// A custody backend failed while processing an accepted operation or local recovery.
     /// Diagnostic text must already be redacted by the backend boundary.
+    #[cfg(feature = "federation")]
     #[error(
         "Federation {backend} backend failed during {phase} (operation {operation}): {reason}",
         operation = .operation_id.map_or_else(|| "unbound".to_string(), |id| id.to_string())
@@ -326,6 +345,7 @@ pub enum FederationError {
         max: usize,
     },
     /// A submitted operation is still pending consensus finalization.
+    #[cfg(feature = "federation")]
     #[error(
         "Federation operation {operation_id} is pending AlephBFT finalization after {timeout_ms}ms; retry the exact same request"
     )]
@@ -336,6 +356,7 @@ pub enum FederationError {
         timeout_ms: u64,
     },
     /// A submitted operation was finalized but rejected by consensus validation.
+    #[cfg(feature = "federation")]
     #[error("Federation operation {operation_id} finalized with terminal status {status}")]
     RejectedOperation {
         /// Rejected federation operation ID.
@@ -344,6 +365,7 @@ pub enum FederationError {
         status: FederationOperationStatus,
     },
     /// A peer returned a submit-operation response for a different operation.
+    #[cfg(feature = "federation")]
     #[error("Federation submit-operation response mismatch: expected={expected}, found={found}")]
     SubmitOperationResponseMismatch {
         /// Expected submitted operation ID.
@@ -622,6 +644,7 @@ pub enum FederationError {
         amount: Amount,
     },
     /// Signature-share provenance referenced a different accepted operation.
+    #[cfg(feature = "federation")]
     #[error("Federation signature-share operation mismatch: expected={expected}, found={found}")]
     SignatureShareOperationMismatch {
         /// Operation ID from the accepted journal entry or provenance.
@@ -630,18 +653,21 @@ pub enum FederationError {
         found: FederationOperationId,
     },
     /// Signature creation requires a non-rejected consensus journal entry.
+    #[cfg(feature = "federation")]
     #[error("Federation signing requires an accepted journal entry; status={status}")]
     SigningRequiresAcceptedEntry {
         /// Local application status carried by the entry.
         status: FederationOperationStatus,
     },
     /// The accepted operation does not authorize blinded-output signing.
+    #[cfg(feature = "federation")]
     #[error("Federation operation {operation_kind} does not authorize blinded-output signing")]
     SigningOperationUnsupported {
         /// Accepted operation kind.
         operation_kind: FederationOperationKind,
     },
     /// Candidate signing outputs do not match the accepted operation.
+    #[cfg(feature = "federation")]
     #[error("Federation signing outputs do not match accepted {operation_kind} operation")]
     SigningOutputsMismatch {
         /// Accepted operation kind.
@@ -668,6 +694,7 @@ pub enum FederationError {
         attempted_operation_id: String,
     },
     /// Operation-local balance audit found more liabilities than assets.
+    #[cfg(feature = "federation")]
     #[error(
         "Federation operation balance audit failed for {operation_kind}: assets={assets}, liabilities={liabilities}"
     )]
@@ -680,6 +707,7 @@ pub enum FederationError {
         liabilities: Amount,
     },
     /// Operation-local balance audit overflowed while summing amounts.
+    #[cfg(feature = "federation")]
     #[error("Federation operation balance audit amount overflow for {operation_kind}")]
     BalanceAuditAmountOverflow {
         /// Operation kind being audited.
@@ -719,6 +747,7 @@ pub enum FederationError {
         found: u64,
     },
     /// Catch-up response did not match the expected journal digest.
+    #[cfg(feature = "federation")]
     #[error(
         "Federation catch-up digest mismatch at index {index}: expected={expected}, found={found}"
     )]
@@ -731,6 +760,7 @@ pub enum FederationError {
         found: FederationJournalDigest,
     },
     /// Catch-up entry operation ID did not match its envelope.
+    #[cfg(feature = "federation")]
     #[error("Federation catch-up operation id mismatch at index {index}: expected={expected}, found={found}")]
     CatchUpOperationIdMismatch {
         /// Journal index whose operation ID did not match.
@@ -773,6 +803,7 @@ pub enum FederationError {
         found: MemberId,
     },
     /// Signed REST request body did not match its advertised hash.
+    #[cfg(feature = "federation")]
     #[error("Federation REST body hash mismatch: expected={expected}, found={found}")]
     RestBodyHashMismatch {
         /// Advertised body hash.
@@ -787,6 +818,7 @@ pub enum FederationError {
         member_id: MemberId,
     },
     /// Signed REST request was sent to an endpoint for a different message kind.
+    #[cfg(feature = "federation")]
     #[error("Federation REST message kind mismatch: expected={expected:?}, found={found:?}")]
     RestMessageKindMismatch {
         /// Expected message kind for the endpoint.
@@ -849,6 +881,7 @@ pub enum FederationError {
         found: String,
     },
     /// Durable setup state conflicted with an immutable record or CAS expectation.
+    #[cfg(feature = "federation")]
     #[error(
         "Federation setup persistence conflict for {artifact} in setup {setup_id}: {coordinate}"
     )]

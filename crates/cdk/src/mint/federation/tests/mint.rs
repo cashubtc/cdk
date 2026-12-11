@@ -1939,7 +1939,8 @@ async fn deterministic_apply_errors_record_rejected_without_halting_consensus() 
         cdk_common::Error::from(FederationError::OperationStateInvalid {
             reason: "on-chain payment observation does not match accepted wallet outputs",
         }),
-        cdk_common::Error::from(FederationError::BarkStateInvalid {
+        cdk_common::Error::from(FederationError::ApplicationStateInvalid {
+            application: "Bark",
             reason: "invalid transition".to_string(),
         }),
     ] {

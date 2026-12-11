@@ -238,9 +238,9 @@ impl FederationWalletLivenessWorker {
         let timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Wallet,
             correlation_id,
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::FederationLatencyPhase::BdkLivenessRound,
+            crate::latency::BDK_LIVENESS_ROUND,
         );
         let result = self.run_round_inner(state, client, now_epoch_millis).await;
         let outcome = match &result {
@@ -344,9 +344,9 @@ impl FederationWalletLivenessWorker {
                 let proposal_timer = crate::latency::FederationLatencyTimer::start(
                     crate::latency::FederationLatencyCorrelation::Batch,
                     batch.batch_id.to_string(),
-                    crate::latency::FederationLatencyBackend::Bdk,
+                    crate::latency::BDK_BACKEND,
                     crate::latency::FederationLatencyDirection::Outgoing,
-                    crate::latency::FederationLatencyPhase::BdkProposalPreparation,
+                    crate::latency::BDK_PROPOSAL_PREPARATION,
                 );
                 let proposal_result = self
                     .propose_transaction(state, runtime, &chain_state, &transaction_state, &batch)
@@ -461,9 +461,9 @@ impl FederationWalletLivenessWorker {
             let signing_timer = crate::latency::FederationLatencyTimer::start(
                 crate::latency::FederationLatencyCorrelation::Proposal,
                 proposal_id.to_string(),
-                crate::latency::FederationLatencyBackend::Bdk,
+                crate::latency::BDK_BACKEND,
                 crate::latency::FederationLatencyDirection::Outgoing,
-                crate::latency::FederationLatencyPhase::BdkTransactionFinalization,
+                crate::latency::BDK_TRANSACTION_FINALIZATION,
             );
             let signing_result = self
                 .sign_transaction(state, client, accepted, attempt, plan.signer_set)
@@ -591,9 +591,9 @@ impl FederationWalletLivenessWorker {
         let fee_timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Batch,
             batch.batch_id.to_string(),
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::FederationLatencyPhase::BdkFeeEstimation,
+            crate::latency::BDK_FEE_ESTIMATION,
         );
         let fee_rate_sat_per_vb =
             bounded_fee_rate(policy, wallet.fetch_fee_rate_sat_per_vb(target_blocks)).await;
@@ -610,9 +610,9 @@ impl FederationWalletLivenessWorker {
         let psbt_timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Batch,
             batch.batch_id.to_string(),
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::FederationLatencyPhase::BdkPsbtBuild,
+            crate::latency::BDK_PSBT_BUILD,
         );
         let psbt_result = wallet
             .engine()
@@ -861,9 +861,9 @@ impl FederationWalletLivenessWorker {
         let fee_timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Proposal,
             original_id.to_string(),
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::FederationLatencyPhase::BdkFeeEstimation,
+            crate::latency::BDK_FEE_ESTIMATION,
         );
         let estimated_sat_per_vb =
             current_fee_rate(policy, wallet.fetch_fee_rate_sat_per_vb(target_blocks)).await;
@@ -1285,9 +1285,9 @@ pub fn spawn_federation_onchain_sync(state: &FederationNode) {
                     let sync_timer = crate::latency::FederationLatencyTimer::start(
                         crate::latency::FederationLatencyCorrelation::Wallet,
                         sync_correlation_id.clone(),
-                        crate::latency::FederationLatencyBackend::Bdk,
+                        crate::latency::BDK_BACKEND,
                         crate::latency::FederationLatencyDirection::Internal,
-                        crate::latency::FederationLatencyPhase::OnchainWalletSync,
+                        crate::latency::FederationLatencyPhase::ONCHAIN_WALLET_SYNC,
                     );
                     let sync_result = sync_wallet.sync_once().await;
                     sync_timer.finish(

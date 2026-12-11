@@ -117,11 +117,7 @@ setup_hash_type!(
     FederationSetupProposalHash,
     "setup proposal hash"
 );
-setup_hash_type!(
-    /// Authorization value carried into DKG and final configuration.
-    FederationSetupAuthorizationHash,
-    "setup authorization hash"
-);
+pub use super::config::FederationSetupAuthorizationHash;
 setup_hash_type!(
     /// Canonical hash of one complete manifest approval certificate.
     FederationSetupManifestHash,

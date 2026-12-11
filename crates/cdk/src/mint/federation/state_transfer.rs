@@ -21,13 +21,18 @@ use cdk_common::federation::{
     sort_federation_state_snapshot_rows, FederatedKeyset, FederationAddressAllocationState,
     FederationChainObservationState, FederationCheckpoint, FederationCheckpointError,
     FederationError, FederationMaterializedStateKey, FederationMaterializedStateRow,
-    FederationMaterializedStateSnapshot, FederationOperationId, FederationSignatureShareRecord,
+    FederationMaterializedStateSnapshot, FederationOperationId,
+    FederationPaymentObservationContext, FederationSignatureShareRecord,
     FederationStateSnapshotRow, FederationStateTable, FederationTransactionState, MemberId,
 };
-use cdk_common::mint::{MeltQuote, Operation};
-use cdk_common::{Amount, CurrencyUnit};
+use cdk_common::mint::{MeltPaymentRequest, MeltQuote, Operation, OperationKind};
+use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
+use cdk_common::nuts::{MeltOptions, MeltQuoteState, MintQuoteState, PaymentMethod, State};
+use cdk_common::payment::PaymentIdentifier;
+use cdk_common::{Amount, CurrencyUnit, Id, Proof, PublicKey};
 #[cfg(feature = "federation-bark")]
 use cdk_federation_bark::{federation_bark_application, FederationBarkRecoveryState};
+use serde::{Deserialize, Serialize};
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -44,9 +49,141 @@ pub(super) const PAYMENT_OBSERVATIONS: &str = "payment_observations";
 pub(super) const FROST_ROOT_PUBLIC_CONFIG: &str = "federation_frost_root_public_config";
 pub(super) const FROST_APPLICATION_CONFIG: &str = "federation_frost_application_config";
 pub(super) const BARK_TABLE_PREFIX: &str = "federation_bark_";
+pub(super) const PAYLOAD_JSON_FIELD: &str = "payload_json";
 
 pub(super) fn transfer_invalid(reason: &'static str) -> Error {
     FederationError::from(FederationCheckpointError::StateTransferInvalid { reason }).into()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompletedOperationRowRecord {
+    pub(super) federation_operation_id: FederationOperationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) details: Option<CompletedOperationDetails>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompletedOperationDetails {
+    pub(super) kind: OperationKind,
+    pub(super) total_issued: u64,
+    pub(super) total_redeemed: u64,
+    pub(super) fee_collected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) completed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payment_method: Option<PaymentMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payment_amount: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payment_fee: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct KeysetRowRecord {
+    pub(super) operation_index: u64,
+    pub(super) operation_id: FederationOperationId,
+    pub(super) keyset: FederatedKeyset,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MintQuoteRowRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) amount: Option<u64>,
+    pub(super) unit: CurrencyUnit,
+    pub(super) request: String,
+    pub(super) expiry: u64,
+    pub(super) amount_paid: u64,
+    pub(super) amount_issued: u64,
+    pub(super) state: MintQuoteState,
+    pub(super) payment_method: PaymentMethod,
+    pub(super) request_lookup_id: PaymentIdentifier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pubkey: Option<PublicKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) internal_settlements: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MeltQuoteRowRecord {
+    pub(super) amount: u64,
+    pub(super) fee_reserve: u64,
+    pub(super) unit: CurrencyUnit,
+    pub(super) request: MeltPaymentRequest,
+    pub(super) state: MeltQuoteState,
+    pub(super) payment_method: PaymentMethod,
+    pub(super) expiry: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) options: Option<MeltOptions>,
+    pub(super) created_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) extra_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) fee_options: Vec<MeltQuoteOnchainFeeOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) estimated_blocks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) selected_fee_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payment_proof: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PaymentObservationRowRecord {
+    pub(super) context: FederationPaymentObservationContext,
+    pub(super) quote: String,
+    pub(super) operation_index: u64,
+    pub(super) operation_id: FederationOperationId,
+    pub(super) observer: MemberId,
+    pub(super) state: String,
+    pub(super) evidence_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) terminal_operation_index: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProofRowRecord {
+    pub(super) state: State,
+    pub(super) proof: Proof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) operation_kind: Option<OperationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) operation_uuid: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BlindSignatureRowRecord {
+    pub(super) amount: Amount,
+    pub(super) keyset_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) operation_id: Option<FederationOperationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) accepted_operation_index: Option<u64>,
+}
+
+fn encoded_row<T>(
+    table: &str,
+    key: impl Into<String>,
+    record: &T,
+) -> Result<FederationMaterializedStateRow, Error>
+where
+    T: Serialize + ?Sized,
+{
+    Ok(FederationMaterializedStateRow::new(table, key)
+        .with_field(PAYLOAD_JSON_FIELD, canonical_json_field(record)?))
 }
 
 /// Where the builder reads the key-value projections from.
@@ -86,10 +223,6 @@ impl Mint {
 
     /// The materialized-state floor of the latest scheduled checkpoint, or
     /// zero before the first one.
-    ///
-    /// A member deletes terminal entities only below a floor at or below
-    /// this one, so members in the same state compute the same digest at it
-    /// whatever each of them already deleted.
     pub async fn federation_current_materialized_state_floor(&self) -> Result<u64, Error> {
         let db = self.localstore();
         match db
@@ -134,8 +267,6 @@ impl Mint {
 
     /// The current materialized state as frozen snapshot rows for a
     /// checkpoint whose retention floor is `floor`.
-    ///
-    /// Their digest is the materialized-state digest that checkpoint signs.
     #[instrument(skip_all)]
     pub async fn federation_state_snapshot_rows_at(
         &self,
@@ -190,7 +321,7 @@ impl Mint {
                     FROST_ROOT_PUBLIC_CONFIG,
                     root.root_key_epoch.to_string(),
                 )
-                .with_field("payload_json", serde_json::to_string(root)?),
+                .with_field(PAYLOAD_JSON_FIELD, serde_json::to_string(root)?),
             ));
         }
         for application in &source.frost_application_configs {
@@ -202,7 +333,7 @@ impl Mint {
                         application.application_id, application.application_key_epoch
                     ),
                 )
-                .with_field("payload_json", serde_json::to_string(application)?),
+                .with_field(PAYLOAD_JSON_FIELD, serde_json::to_string(application)?),
             ));
         }
         let mut projection_rows = reader
@@ -258,7 +389,7 @@ fn bark_rows_at_floor(
     {
         let json = row
             .fields
-            .get("payload_json")
+            .get(PAYLOAD_JSON_FIELD)
             .ok_or_else(|| transfer_invalid("Bark row has no payload"))?;
         serde_json::from_str(json).map_err(|_| transfer_invalid("Bark row payload does not decode"))
     }
@@ -341,23 +472,29 @@ fn materialized_entity_rows(
         .collect::<HashMap<_, _>>();
     for operation_id in completed_operations {
         let operation_uuid = operation_id.mint_operation_uuid();
-        let row = match operations_by_id.remove(&operation_uuid) {
-            Some(operation) => completed_operation_row(operation_id, operation_uuid, operation),
-            None => FederationMaterializedStateRow::new(
-                COMPLETED_OPERATIONS,
-                operation_uuid.to_string(),
-            )
-            .with_field("federation_operation_id", operation_id.to_string())
-            .with_field("missing", "true"),
+        let record = CompletedOperationRowRecord {
+            federation_operation_id: operation_id,
+            details: operations_by_id
+                .remove(&operation_uuid)
+                .map(completed_operation_details),
         };
-        rows.push(FederationStateSnapshotRow::new(row));
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            COMPLETED_OPERATIONS,
+            operation_uuid.to_string(),
+            &record,
+        )?));
     }
 
     for (operation_index, operation_id, keyset) in keyset_rotations {
-        rows.push(FederationStateSnapshotRow::new(keyset_row(
+        let record = KeysetRowRecord {
             operation_index,
             operation_id,
-            keyset,
+            keyset: keyset.clone(),
+        };
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            FEDERATION_KEYSETS,
+            keyset.id.to_string(),
+            &record,
         )?));
     }
 
@@ -373,26 +510,26 @@ fn materialized_entity_rows(
         .map(|quote| (quote.id.to_string(), quote))
         .collect::<HashMap<_, _>>();
     for quote in mint_quotes {
-        let row = match stored_mint_quotes.remove(&quote) {
-            Some(stored) => mint_quote_row(stored, &stored_melt_quotes_index)?,
-            None => FederationMaterializedStateRow::new(MINT_QUOTES, quote)
-                .with_field("missing", "true"),
-        };
-        rows.push(FederationStateSnapshotRow::new(row));
+        let record = stored_mint_quotes
+            .remove(&quote)
+            .map(|stored| mint_quote_record(stored, &stored_melt_quotes_index));
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            MINT_QUOTES,
+            quote,
+            &record,
+        )?));
     }
 
     let mut stored_melt_quotes = stored_melt_quotes_index;
     for quote in melt_quotes {
-        let row = match stored_melt_quotes.remove(&quote) {
-            Some(stored) => melt_quote_row(stored)?,
-            None => FederationMaterializedStateRow::new(MELT_QUOTES, quote)
-                .with_field("missing", "true"),
-        };
-        rows.push(FederationStateSnapshotRow::new(row));
+        let record = stored_melt_quotes.remove(&quote).map(melt_quote_record);
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            MELT_QUOTES,
+            quote,
+            &record,
+        )?));
     }
 
-    // Observations retired below the floor are left out: their quote was
-    // already terminal there.
     for stored in source.payment_observations.iter().filter(|stored| {
         stored
             .terminal_operation_index
@@ -410,12 +547,12 @@ fn materialized_entity_rows(
         .map(|proof| (proof.y, proof))
         .collect::<HashMap<_, _>>();
     for y in proof_ys {
-        let row = match stored_proofs.remove(&y) {
-            Some(stored) => proof_row(stored)?,
-            None => FederationMaterializedStateRow::new(PROOF_STATES, y.to_hex())
-                .with_field("missing", "true"),
-        };
-        rows.push(FederationStateSnapshotRow::new(row));
+        let record = stored_proofs.remove(&y).map(proof_record).transpose()?;
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            PROOF_STATES,
+            y.to_hex(),
+            &record,
+        )?));
     }
 
     let mut stored_signatures = source
@@ -430,100 +567,35 @@ fn materialized_entity_rows(
         .map(|share| (share.blinded_secret, share))
         .collect::<HashMap<_, _>>();
     for blinded_message in blinded_messages {
-        let row = match stored_signatures.remove(&blinded_message) {
-            Some(stored) => blind_signature_row(stored, own_shares.get(&blinded_message).copied()),
-            None => FederationMaterializedStateRow::new(BLIND_SIGNATURES, blinded_message.to_hex())
-                .with_field("missing", "true"),
-        };
-        rows.push(FederationStateSnapshotRow::new(row));
+        let record = stored_signatures.remove(&blinded_message).map(|stored| {
+            blind_signature_record(stored, own_shares.get(&blinded_message).copied())
+        });
+        rows.push(FederationStateSnapshotRow::new(encoded_row(
+            BLIND_SIGNATURES,
+            blinded_message.to_hex(),
+            &record,
+        )?));
     }
     Ok(rows)
 }
 
-fn completed_operation_row(
-    operation_id: FederationOperationId,
-    operation_uuid: Uuid,
-    operation: &Operation,
-) -> FederationMaterializedStateRow {
-    FederationMaterializedStateRow::new(COMPLETED_OPERATIONS, operation_uuid.to_string())
-        .with_field("federation_operation_id", operation_id.to_string())
-        .with_field("kind", operation.kind().to_string())
-        .with_field(
-            "total_issued",
-            operation.total_issued().to_u64().to_string(),
-        )
-        .with_field(
-            "total_redeemed",
-            operation.total_redeemed().to_u64().to_string(),
-        )
-        .with_field(
-            "fee_collected",
-            operation.fee_collected().to_u64().to_string(),
-        )
-        .with_field(
-            "completed_at",
-            operation
-                .completed_at()
-                .map(|completed_at| completed_at.to_string())
-                .unwrap_or_default(),
-        )
-        .with_field(
-            "payment_method",
-            operation
-                .payment_method()
-                .map(|method| method.to_string())
-                .unwrap_or_default(),
-        )
-        .with_field(
-            "payment_amount",
-            operation
-                .payment_amount()
-                .map(|amount| amount.to_u64().to_string())
-                .unwrap_or_default(),
-        )
-        .with_field(
-            "payment_fee",
-            operation
-                .payment_fee()
-                .map(|amount| amount.to_u64().to_string())
-                .unwrap_or_default(),
-        )
+fn completed_operation_details(operation: &Operation) -> CompletedOperationDetails {
+    CompletedOperationDetails {
+        kind: operation.kind(),
+        total_issued: operation.total_issued().to_u64(),
+        total_redeemed: operation.total_redeemed().to_u64(),
+        fee_collected: operation.fee_collected().to_u64(),
+        completed_at: *operation.completed_at(),
+        payment_method: operation.payment_method(),
+        payment_amount: operation.payment_amount().map(|amount| amount.to_u64()),
+        payment_fee: operation.payment_fee().map(|amount| amount.to_u64()),
+    }
 }
 
-fn keyset_row(
-    operation_index: u64,
-    operation_id: FederationOperationId,
-    keyset: &FederatedKeyset,
-) -> Result<FederationMaterializedStateRow, Error> {
-    Ok(
-        FederationMaterializedStateRow::new(FEDERATION_KEYSETS, keyset.id.to_string())
-            .with_field("operation_index", operation_index.to_string())
-            .with_field("operation_id", operation_id.to_string())
-            .with_field("unit", keyset.unit.to_string())
-            .with_field("active", keyset.active.to_string())
-            .with_field("input_fee_ppk", keyset.input_fee_ppk.to_string())
-            .with_field(
-                "final_expiry",
-                keyset
-                    .final_expiry
-                    .map(|expiry| expiry.to_string())
-                    .unwrap_or_default(),
-            )
-            .with_field(
-                "aggregate_keys",
-                serde_json::to_string(&keyset.aggregate_keys)?,
-            )
-            .with_field(
-                "public_shares",
-                serde_json::to_string(&keyset.public_shares)?,
-            ),
-    )
-}
-
-fn mint_quote_row(
+fn mint_quote_record(
     quote: &FederationMintQuoteState,
     melt_quotes: &HashMap<String, &MeltQuote>,
-) -> Result<FederationMaterializedStateRow, Error> {
+) -> MintQuoteRowRecord {
     let mut internal_settlements = quote
         .payments
         .iter()
@@ -540,69 +612,38 @@ fn mint_quote_row(
     internal_settlements.sort();
     internal_settlements.dedup();
 
-    let mut row = FederationMaterializedStateRow::new(MINT_QUOTES, quote.id.to_string())
-        .with_field("amount", optional_amount_value(quote.amount.as_ref()))
-        .with_field("unit", quote.unit.to_string())
-        .with_field("request", quote.request.clone())
-        .with_field("expiry", quote.expiry.to_string())
-        .with_field("amount_paid", quote.amount_paid.value().to_string())
-        .with_field("amount_issued", quote.amount_issued.value().to_string())
-        .with_field("state", quote.state.to_string())
-        .with_field("payment_method", quote.payment_method.to_string())
-        .with_field(
-            "request_lookup_id",
-            canonical_json_field(&quote.request_lookup_id)?,
-        )
-        .with_field(
-            "pubkey",
-            quote
-                .pubkey
-                .map(|pubkey| pubkey.to_hex())
-                .unwrap_or_default(),
-        );
-    if !internal_settlements.is_empty() {
-        row = row.with_field(
-            "internal_settlements",
-            canonical_json_field(&internal_settlements)?,
-        );
+    MintQuoteRowRecord {
+        amount: quote.amount.as_ref().map(|amount| amount.value()),
+        unit: quote.unit.clone(),
+        request: quote.request.clone(),
+        expiry: quote.expiry,
+        amount_paid: quote.amount_paid.value(),
+        amount_issued: quote.amount_issued.value(),
+        state: quote.state,
+        payment_method: quote.payment_method.clone(),
+        request_lookup_id: quote.request_lookup_id.clone(),
+        pubkey: quote.pubkey,
+        internal_settlements,
     }
-    Ok(row)
 }
 
-fn melt_quote_row(quote: &MeltQuote) -> Result<FederationMaterializedStateRow, Error> {
-    Ok(
-        FederationMaterializedStateRow::new(MELT_QUOTES, quote.id.to_string())
-            .with_field("amount", quote.amount().value().to_string())
-            .with_field("fee_reserve", quote.fee_reserve().value().to_string())
-            .with_field("unit", quote.unit.to_string())
-            .with_field("request", quote.request.to_string())
-            .with_field("request_json", canonical_json_field(&quote.request)?)
-            .with_field("state", quote.state.to_string())
-            .with_field("payment_method", quote.payment_method.to_string())
-            .with_field("expiry", quote.expiry.to_string())
-            .with_field("options", canonical_json_field(&quote.options)?)
-            .with_field("created_time", quote.created_time.to_string())
-            .with_field("extra_json", canonical_json_field(&quote.extra_json)?)
-            .with_field("fee_options", canonical_json_field(quote.fee_options())?)
-            .with_field(
-                "estimated_blocks",
-                quote
-                    .estimated_blocks
-                    .map(|blocks| blocks.to_string())
-                    .unwrap_or_default(),
-            )
-            .with_field(
-                "selected_fee_index",
-                quote
-                    .selected_fee_index
-                    .map(|index| index.to_string())
-                    .unwrap_or_default(),
-            )
-            .with_field(
-                "payment_proof",
-                quote.payment_proof.clone().unwrap_or_default(),
-            ),
-    )
+fn melt_quote_record(quote: &MeltQuote) -> MeltQuoteRowRecord {
+    MeltQuoteRowRecord {
+        amount: quote.amount().value(),
+        fee_reserve: quote.fee_reserve().value(),
+        unit: quote.unit.clone(),
+        request: quote.request.clone(),
+        state: quote.state,
+        payment_method: quote.payment_method.clone(),
+        expiry: quote.expiry,
+        options: quote.options,
+        created_time: quote.created_time,
+        extra_json: quote.extra_json.clone(),
+        fee_options: quote.fee_options().to_vec(),
+        estimated_blocks: quote.estimated_blocks,
+        selected_fee_index: quote.selected_fee_index,
+        payment_proof: quote.payment_proof.clone(),
+    }
 }
 
 pub(super) fn payment_observation_row(
@@ -617,88 +658,65 @@ pub(super) fn payment_observation_row(
         record.operation_id
     );
     let canonical = serde_json::to_vec(&record.observation)?;
-    Ok(
-        FederationMaterializedStateRow::new(PAYMENT_OBSERVATIONS, key)
-            .with_field("context", record.observation.context().to_string())
-            .with_field("quote", record.observation.quote().to_string())
-            .with_field("operation_index", record.operation_index.to_string())
-            .with_field("operation_id", record.operation_id.to_string())
-            .with_field("observer", record.observation.observer().to_string())
-            .with_field("state", record.observation.state_label())
-            .with_field("evidence_hash", sha256::Hash::hash(&canonical).to_string())
-            .with_field(
-                "terminal_operation_index",
-                stored
-                    .terminal_operation_index
-                    .map(|index| index.to_string())
-                    .unwrap_or_default(),
-            ),
-    )
+    let payload = PaymentObservationRowRecord {
+        context: record.observation.context(),
+        quote: record.observation.quote().to_string(),
+        operation_index: record.operation_index,
+        operation_id: record.operation_id,
+        observer: record.observation.observer(),
+        state: record.observation.state_label().to_string(),
+        evidence_hash: sha256::Hash::hash(&canonical).to_string(),
+        terminal_operation_index: stored.terminal_operation_index,
+    };
+    encoded_row(PAYMENT_OBSERVATIONS, key, &payload)
 }
 
-// The stored proof comes from the accepted operation's inputs, so every
-// member stores the same bytes and a state transfer can install it.
-fn proof_row(stored: &FederationStoredProof) -> Result<FederationMaterializedStateRow, Error> {
-    Ok(
-        FederationMaterializedStateRow::new(PROOF_STATES, stored.y.to_hex())
-            .with_field("state", stored.state.to_string())
-            .with_field("proof", canonical_json_field(&stored.proof)?)
-            .with_field("quote_id", stored.quote_id.clone().unwrap_or_default())
-            .with_field(
-                "operation_kind",
-                stored.operation_kind.clone().unwrap_or_default(),
-            )
-            .with_field(
-                "operation_uuid",
-                stored.operation_id.clone().unwrap_or_default(),
-            ),
-    )
+fn proof_record(stored: &FederationStoredProof) -> Result<ProofRowRecord, Error> {
+    let operation_kind = stored
+        .operation_kind
+        .as_deref()
+        .map(|kind| {
+            kind.parse::<OperationKind>()
+                .map_err(|_| transfer_invalid("stored proof has an invalid operation kind"))
+        })
+        .transpose()?;
+    let operation_uuid = stored
+        .operation_id
+        .as_deref()
+        .map(|id| {
+            Uuid::parse_str(id)
+                .map_err(|_| transfer_invalid("stored proof has an invalid operation id"))
+        })
+        .transpose()?;
+    Ok(ProofRowRecord {
+        state: stored.state,
+        proof: stored.proof.clone(),
+        quote_id: stored.quote_id.clone(),
+        operation_kind,
+        operation_uuid,
+    })
 }
 
-// Each member stores its own BLS share, so the signature itself stays out.
-// The share's operation and position are consensus-fixed: they let an
-// installer recompute its own share from its key share.
-fn blind_signature_row(
+fn blind_signature_record(
     stored: &FederationStoredBlindSignature,
     own_share: Option<&FederationSignatureShareRecord>,
-) -> FederationMaterializedStateRow {
-    FederationMaterializedStateRow::new(BLIND_SIGNATURES, stored.blinded_message.to_hex())
-        .with_field("amount", stored.signature.amount.to_string())
-        .with_field("keyset_id", stored.signature.keyset_id.to_string())
-        .with_field("quote_id", stored.quote_id.clone().unwrap_or_default())
-        .with_field(
-            "operation_id",
-            own_share
-                .map(|share| share.operation_id.to_string())
-                .unwrap_or_default(),
-        )
-        .with_field(
-            "output_index",
-            own_share
-                .map(|share| share.output_index.to_string())
-                .unwrap_or_default(),
-        )
-        .with_field(
-            "accepted_operation_index",
-            own_share
-                .and_then(|share| share.accepted_operation_index)
-                .map(|index| index.to_string())
-                .unwrap_or_default(),
-        )
+) -> BlindSignatureRowRecord {
+    BlindSignatureRowRecord {
+        amount: stored.signature.amount,
+        keyset_id: stored.signature.keyset_id,
+        quote_id: stored.quote_id.clone(),
+        operation_id: own_share.map(|share| share.operation_id),
+        output_index: own_share.map(|share| share.output_index),
+        accepted_operation_index: own_share.and_then(|share| share.accepted_operation_index),
+    }
 }
 
 /// Canonical JSON of a field set once from the accepted operation, so every
 /// member encodes it to the same bytes.
 fn canonical_json_field<T>(value: &T) -> Result<String, Error>
 where
-    T: serde::Serialize + ?Sized,
+    T: Serialize + ?Sized,
 {
     let bytes = cdk_common::federation::canonical::canonical_json_bytes(value)?;
     String::from_utf8(bytes).map_err(|_| Error::Internal)
-}
-
-fn optional_amount_value(amount: Option<&Amount<CurrencyUnit>>) -> String {
-    amount
-        .map(|amount| amount.value().to_string())
-        .unwrap_or_default()
 }

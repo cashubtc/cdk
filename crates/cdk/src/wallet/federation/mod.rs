@@ -17,16 +17,16 @@ pub use self::registry::{
     FEDERATION_REGISTRY_ENTRY_VERSION, FEDERATION_REGISTRY_KV_NAMESPACE,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 use self::connector::FEDERATION_MAX_RETAINED_MELT_CHANGE_QUOTES;
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 use self::keysets::member_websocket_url;
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 use self::quorum::FEDERATION_CATCH_UP_MAX_RETRIES;
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 use self::quotes::select_threshold_mint_quote_status;
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 use self::shares::{RequestShareVerification, ShareAmountValidation};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "federation"))]
 mod tests;

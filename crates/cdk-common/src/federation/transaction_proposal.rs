@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use super::canonical::canonical_json_bytes;
 use super::state_table::{
-    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from, KvRead,
+    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from,
+    write_index_row_kv, write_state_row_kv, KvRead,
 };
 use super::{
     decode_row, digest_row_key, hex_row_key, insert_row, outpoint_row_key, row_kind,
@@ -1701,32 +1702,26 @@ impl FederationTransactionState {
         &mut self,
         record: FederationOnchainPaymentIntentRecord,
     ) -> Result<FederationTransactionStateOutcome> {
-        record.validate()?;
-        if record.state != FederationOnchainPaymentIntentState::Pending {
-            return Err(invalid("new on-chain payment intent is not pending"));
+        let existing_for_quote = match self.quote_intents.get(&record.intent.quote) {
+            Some(existing_id) => Some(
+                self.intents
+                    .get(existing_id)
+                    .ok_or_else(|| invalid("on-chain quote index is corrupt"))?,
+            ),
+            None => None,
+        };
+        let outcome = validate_pending_intent_insert(
+            existing_for_quote,
+            self.intents.contains_key(&record.intent_id),
+            &record,
+        )?;
+        if outcome == FederationTransactionStateOutcome::Updated {
+            self.quote_intents
+                .insert(record.intent.quote.clone(), record.intent_id);
+            self.intents.insert(record.intent_id, record);
+            self.validate()?;
         }
-        if let Some(existing_id) = self.quote_intents.get(&record.intent.quote) {
-            let existing = self
-                .intents
-                .get(existing_id)
-                .ok_or_else(|| invalid("on-chain quote index is corrupt"))?;
-            if existing == &record {
-                return Ok(FederationTransactionStateOutcome::Existing);
-            }
-            return Err(invalid(
-                "on-chain melt quote already authorizes a different payment intent",
-            ));
-        }
-        if self.intents.contains_key(&record.intent_id) {
-            return Err(invalid(
-                "on-chain payment intent identity is already assigned to another quote",
-            ));
-        }
-        self.quote_intents
-            .insert(record.intent.quote.clone(), record.intent_id);
-        self.intents.insert(record.intent_id, record);
-        self.validate()?;
-        Ok(FederationTransactionStateOutcome::Updated)
+        Ok(outcome)
     }
 
     /// Accept an independently validated transaction and reserve all its scopes.
@@ -1921,29 +1916,11 @@ impl FederationTransactionState {
             .accepted_transactions
             .get_mut(&proposal_id)
             .ok_or_else(|| invalid("cannot sign an unknown accepted transaction"))?;
-        if let Some(existing) = &accepted.signed {
-            if existing == &signed {
-                return Ok(FederationTransactionStateOutcome::Existing);
-            }
-            return Err(invalid(
-                "signed transaction replay conflicts with durable bytes",
-            ));
+        let outcome = apply_signed_to_accepted(accepted, signed)?;
+        if outcome == FederationTransactionStateOutcome::Updated {
+            self.validate()?;
         }
-        if accepted.state != FederationAcceptedTransactionState::Accepted {
-            return Err(invalid(
-                "transaction is not eligible for signed persistence",
-            ));
-        }
-        if signed.policy_audit != accepted.policy_audit {
-            return Err(invalid(
-                "signed transaction policy audit differs from accepted state",
-            ));
-        }
-        signed.validate(&accepted.proposal)?;
-        accepted.signed = Some(signed);
-        accepted.state = FederationAcceptedTransactionState::Signed;
-        self.validate()?;
-        Ok(FederationTransactionStateOutcome::Updated)
+        Ok(outcome)
     }
 
     /// Persist broadcast authorization before any member performs a network request.
@@ -1961,42 +1938,16 @@ impl FederationTransactionState {
             .accepted_transactions
             .get_mut(&intent.proposal_id)
             .ok_or_else(|| invalid("cannot broadcast an unknown accepted transaction"))?;
-        let signed = accepted
-            .signed
-            .as_ref()
-            .ok_or_else(|| invalid("cannot broadcast a transaction before signed persistence"))?;
-        if signed.txid != intent.txid {
-            return Err(invalid(
-                "broadcast intent txid differs from signed transaction",
-            ));
+        let outcome = apply_broadcast_authorization_to_accepted(
+            accepted,
+            &intent,
+            operation_id,
+            operation_index,
+        )?;
+        if outcome == FederationTransactionStateOutcome::Updated {
+            self.validate()?;
         }
-        if let Some(existing) = &accepted.broadcast {
-            if existing.settlement_policy != intent.settlement_policy {
-                return Err(invalid(
-                    "broadcast intent conflicts with durable settlement policy",
-                ));
-            }
-            // The authorization is already durable. This also holds once the
-            // transaction was replaced or abandoned, where an intent
-            // re-ordered after its validity window must change nothing.
-            return Ok(FederationTransactionStateOutcome::Existing);
-        }
-        if accepted.state != FederationAcceptedTransactionState::Signed {
-            return Err(invalid(
-                "transaction is not eligible for broadcast authorization",
-            ));
-        }
-        accepted.broadcast = Some(FederationTransactionBroadcastState {
-            intent_operation_id: operation_id,
-            intent_operation_index: operation_index,
-            settlement_policy: intent.settlement_policy,
-            observations: Vec::new(),
-            first_success: None,
-            settlement: None,
-        });
-        accepted.state = FederationAcceptedTransactionState::BroadcastPending;
-        self.validate()?;
-        Ok(FederationTransactionStateOutcome::Updated)
+        Ok(outcome)
     }
 
     /// Record one authenticated member result without changing transaction bytes.
@@ -3314,6 +3265,99 @@ pub async fn add_pending_federation_onchain_intent_in_tx(
     add_pending_federation_onchain_intent_kv(&mut **transaction, record).await
 }
 
+fn validate_pending_intent_insert(
+    existing_for_quote: Option<&FederationOnchainPaymentIntentRecord>,
+    intent_id_exists: bool,
+    record: &FederationOnchainPaymentIntentRecord,
+) -> Result<FederationTransactionStateOutcome> {
+    record.validate()?;
+    if record.state != FederationOnchainPaymentIntentState::Pending {
+        return Err(invalid("new on-chain payment intent is not pending"));
+    }
+    if let Some(existing) = existing_for_quote {
+        if existing == record {
+            return Ok(FederationTransactionStateOutcome::Existing);
+        }
+        return Err(invalid(
+            "on-chain melt quote already authorizes a different payment intent",
+        ));
+    }
+    if intent_id_exists {
+        return Err(invalid(
+            "on-chain payment intent identity is already assigned to another quote",
+        ));
+    }
+    Ok(FederationTransactionStateOutcome::Updated)
+}
+
+fn apply_signed_to_accepted(
+    accepted: &mut FederationAcceptedTransaction,
+    signed: FederationSignedTransaction,
+) -> Result<FederationTransactionStateOutcome> {
+    if let Some(existing) = &accepted.signed {
+        if existing == &signed {
+            return Ok(FederationTransactionStateOutcome::Existing);
+        }
+        return Err(invalid(
+            "signed transaction replay conflicts with durable bytes",
+        ));
+    }
+    if accepted.state != FederationAcceptedTransactionState::Accepted {
+        return Err(invalid(
+            "transaction is not eligible for signed persistence",
+        ));
+    }
+    if signed.policy_audit != accepted.policy_audit {
+        return Err(invalid(
+            "signed transaction policy audit differs from accepted state",
+        ));
+    }
+    signed.validate(&accepted.proposal)?;
+    accepted.signed = Some(signed);
+    accepted.state = FederationAcceptedTransactionState::Signed;
+    Ok(FederationTransactionStateOutcome::Updated)
+}
+
+fn apply_broadcast_authorization_to_accepted(
+    accepted: &mut FederationAcceptedTransaction,
+    intent: &FederationTransactionBroadcastIntent,
+    operation_id: FederationOperationId,
+    operation_index: u64,
+) -> Result<FederationTransactionStateOutcome> {
+    let signed = accepted
+        .signed
+        .as_ref()
+        .ok_or_else(|| invalid("cannot broadcast a transaction before signed persistence"))?;
+    if signed.txid != intent.txid {
+        return Err(invalid(
+            "broadcast intent txid differs from signed transaction",
+        ));
+    }
+    if let Some(existing) = &accepted.broadcast {
+        if existing.settlement_policy != intent.settlement_policy {
+            return Err(invalid(
+                "broadcast intent conflicts with durable settlement policy",
+            ));
+        }
+        return Ok(FederationTransactionStateOutcome::Existing);
+    }
+    if accepted.state != FederationAcceptedTransactionState::Signed {
+        return Err(invalid(
+            "transaction is not eligible for broadcast authorization",
+        ));
+    }
+    accepted.broadcast = Some(FederationTransactionBroadcastState {
+        intent_operation_id: operation_id,
+        intent_operation_index: operation_index,
+        settlement_policy: intent.settlement_policy,
+        observations: Vec::new(),
+        first_success: None,
+        settlement: None,
+    });
+    accepted.state = FederationAcceptedTransactionState::BroadcastPending;
+    Ok(FederationTransactionStateOutcome::Updated)
+}
+
 pub(crate) async fn add_pending_federation_onchain_intent_kv<T>(
     transaction: &mut T,
     record: FederationOnchainPaymentIntentRecord,
@@ -3329,7 +3373,7 @@ where
         .await?;
 
     let quote_key = quote_index_key(&record.intent.quote);
-    if let Some(existing_id_bytes) = transaction
+    let existing_for_quote = match transaction
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FEDERATION_TRANSACTION_INDEX_NAMESPACE,
@@ -3337,49 +3381,38 @@ where
         )
         .await?
     {
-        let existing_id: FederationOnchainPaymentIntentId =
-            serde_json::from_slice(&existing_id_bytes).map_err(FederationError::from)?;
-        let existing = read_federation_onchain_intent_from(&mut kv_tx(transaction), existing_id)
-            .await?
-            .ok_or_else(|| invalid("on-chain quote index is corrupt"))?;
-        if existing == record {
-            return Ok(FederationTransactionStateOutcome::Existing);
+        Some(existing_id_bytes) => {
+            let existing_id: FederationOnchainPaymentIntentId =
+                serde_json::from_slice(&existing_id_bytes).map_err(FederationError::from)?;
+            Some(
+                read_federation_onchain_intent_from(&mut kv_tx(transaction), existing_id)
+                    .await?
+                    .ok_or_else(|| invalid("on-chain quote index is corrupt"))?,
+            )
         }
-        return Err(
-            invalid("on-chain melt quote already authorizes a different payment intent").into(),
-        );
-    }
-
-    if read_federation_onchain_intent_from(&mut kv_tx(transaction), record.intent_id)
-        .await?
-        .is_some()
-    {
-        return Err(invalid(
-            "on-chain payment intent identity is already assigned to another quote",
-        )
-        .into());
-    }
-
-    let intent_key = hex_row_key(INTENT_ROW, &record.intent_id.to_hex());
-    let encoded_record = canonical_json_bytes(&record)?;
-    let encoded_id = canonical_json_bytes(&record.intent_id)?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationTransactionState::SECONDARY_NAMESPACE,
-            &intent_key,
-            &encoded_record,
-        )
-        .await?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_TRANSACTION_INDEX_NAMESPACE,
+        None => None,
+    };
+    let intent_id_exists = if existing_for_quote.is_some() {
+        false
+    } else {
+        read_federation_onchain_intent_from(&mut kv_tx(transaction), record.intent_id)
+            .await?
+            .is_some()
+    };
+    let outcome =
+        validate_pending_intent_insert(existing_for_quote.as_ref(), intent_id_exists, &record)?;
+    if outcome == FederationTransactionStateOutcome::Updated {
+        let intent_key = hex_row_key(INTENT_ROW, &record.intent_id.to_hex());
+        write_state_row_kv::<FederationTransactionState, _, _>(transaction, &intent_key, &record)
+            .await?;
+        write_index_row_kv::<FederationTransactionState, _, _>(
+            transaction,
             &quote_key,
-            &encoded_id,
+            &record.intent_id,
         )
         .await?;
-    Ok(FederationTransactionStateOutcome::Updated)
+    }
+    Ok(outcome)
 }
 
 /// Persist a finalized signed transaction idempotently inside `transaction` in
@@ -3404,34 +3437,14 @@ where
         read_federation_accepted_transaction_from(&mut kv_tx(transaction), proposal_id)
             .await?
             .ok_or_else(|| invalid("cannot sign an unknown accepted transaction"))?;
-    if let Some(existing) = &accepted.signed {
-        if existing == &signed {
-            return Ok(FederationTransactionStateOutcome::Existing);
-        }
-        return Err(invalid("signed transaction replay conflicts with durable bytes").into());
+    let outcome = apply_signed_to_accepted(&mut accepted, signed)?;
+    if outcome == FederationTransactionStateOutcome::Updated {
+        validate_accepted_transaction_self(proposal_id, &accepted)?;
+        let key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
+        write_state_row_kv::<FederationTransactionState, _, _>(transaction, &key, &accepted)
+            .await?;
     }
-    if accepted.state != FederationAcceptedTransactionState::Accepted {
-        return Err(invalid("transaction is not eligible for signed persistence").into());
-    }
-    if signed.policy_audit != accepted.policy_audit {
-        return Err(invalid("signed transaction policy audit differs from accepted state").into());
-    }
-    signed.validate(&accepted.proposal)?;
-    accepted.signed = Some(signed);
-    accepted.state = FederationAcceptedTransactionState::Signed;
-    validate_accepted_transaction_self(proposal_id, &accepted)?;
-
-    let key = hex_row_key(TRANSACTION_ROW, &proposal_id.to_hex());
-    let encoded = canonical_json_bytes(&accepted)?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationTransactionState::SECONDARY_NAMESPACE,
-            &key,
-            &encoded,
-        )
-        .await?;
-    Ok(FederationTransactionStateOutcome::Updated)
+    Ok(outcome)
 }
 
 /// Persist broadcast authorization inside `transaction` in O(1) (1 point read,
@@ -3468,46 +3481,19 @@ where
         read_federation_accepted_transaction_from(&mut kv_tx(transaction), intent.proposal_id)
             .await?
             .ok_or_else(|| invalid("cannot broadcast an unknown accepted transaction"))?;
-    let signed = accepted
-        .signed
-        .as_ref()
-        .ok_or_else(|| invalid("cannot broadcast a transaction before signed persistence"))?;
-    if signed.txid != intent.txid {
-        return Err(invalid("broadcast intent txid differs from signed transaction").into());
+    let outcome = apply_broadcast_authorization_to_accepted(
+        &mut accepted,
+        &intent,
+        operation_id,
+        operation_index,
+    )?;
+    if outcome == FederationTransactionStateOutcome::Updated {
+        validate_accepted_transaction_self(intent.proposal_id, &accepted)?;
+        let key = hex_row_key(TRANSACTION_ROW, &intent.proposal_id.to_hex());
+        write_state_row_kv::<FederationTransactionState, _, _>(transaction, &key, &accepted)
+            .await?;
     }
-    if let Some(existing) = &accepted.broadcast {
-        if existing.settlement_policy != intent.settlement_policy {
-            return Err(
-                invalid("broadcast intent conflicts with durable settlement policy").into(),
-            );
-        }
-        return Ok(FederationTransactionStateOutcome::Existing);
-    }
-    if accepted.state != FederationAcceptedTransactionState::Signed {
-        return Err(invalid("transaction is not eligible for broadcast authorization").into());
-    }
-    accepted.broadcast = Some(FederationTransactionBroadcastState {
-        intent_operation_id: operation_id,
-        intent_operation_index: operation_index,
-        settlement_policy: intent.settlement_policy,
-        observations: Vec::new(),
-        first_success: None,
-        settlement: None,
-    });
-    accepted.state = FederationAcceptedTransactionState::BroadcastPending;
-    validate_accepted_transaction_self(intent.proposal_id, &accepted)?;
-
-    let key = hex_row_key(TRANSACTION_ROW, &intent.proposal_id.to_hex());
-    let encoded = canonical_json_bytes(&accepted)?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationTransactionState::SECONDARY_NAMESPACE,
-            &key,
-            &encoded,
-        )
-        .await?;
-    Ok(FederationTransactionStateOutcome::Updated)
+    Ok(outcome)
 }
 
 /// Record one authenticated member broadcast observation inside `transaction`

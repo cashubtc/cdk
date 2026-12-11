@@ -25,7 +25,7 @@ pub mod grpc;
 pub mod common;
 pub mod database;
 pub mod error;
-#[cfg(feature = "federation")]
+#[cfg(feature = "federation-wallet")]
 pub mod federation;
 pub mod melt;
 #[cfg(feature = "mint")]

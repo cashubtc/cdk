@@ -86,48 +86,19 @@ fn runtime_configs_for_members(
     member_count: u16,
     signature_threshold: u16,
 ) -> Vec<FederationRuntimeConfig> {
-    let members = (1..=member_count)
-        .map(|id| {
-            TrustedDealerMember::new(
-                cdk_common::federation::MemberId::new(id).expect("member id"),
-                MintUrl::from_str(&format!("https://mint{id}.example.com"))
-                    .expect("public mint url"),
-                MintUrl::from_str(&format!("https://fed{id}.example.com"))
-                    .expect("federation api url"),
-                SecretKey::from_slice(&[id as u8; 32]).expect("identity secret"),
+    let (public_config, private_configs) =
+        cdk_common::federation::test_support::TestFederationBuilder::new(member_count)
+            .with_threshold(
+                ThresholdParams::with_bft_consensus(member_count, signature_threshold)
+                    .expect("params"),
             )
-        })
-        .collect();
-    let keyset = TrustedDealerKeysetSpec::new(
-        CurrencyUnit::Sat,
-        true,
-        0,
-        None,
-        BTreeMap::from([(
-            Amount::from(1),
-            (0..signature_threshold)
-                .map(|offset| {
-                    BlsSecretKey::from_reduced_bytes(
-                        &[u8::try_from(offset)
-                            .expect("test signature threshold fits u8")
-                            .saturating_add(2); 32],
-                    )
-                })
-                .collect(),
-        )]),
-    );
-    let bundle = generate_trusted_dealer_configs(
-        ThresholdParams::with_bft_consensus(member_count, signature_threshold).expect("params"),
-        members,
-        vec![keyset],
-    )
-    .expect("trusted dealer bundle");
-    bundle
-        .private_configs
-        .values()
-        .cloned()
+            .with_api_url_suffix("")
+            .with_coefficient_seed(2)
+            .build();
+    private_configs
+        .into_iter()
         .map(|private_config| {
-            FederationRuntimeConfig::new(bundle.public_config.clone(), private_config)
+            FederationRuntimeConfig::new(public_config.clone(), private_config)
                 .expect("runtime config")
         })
         .collect()
@@ -327,10 +298,197 @@ async fn federated_test_mint_with_payment_processor(
     (mint, localstore)
 }
 
-struct BackendAgnosticPaymentProcessor;
+#[derive(Debug, Clone)]
+struct ExpectedMeltReserve {
+    quote: QuoteId,
+    input_ys: Vec<PublicKey>,
+}
+
+#[derive(Debug)]
+enum MockIncomingMode {
+    Unsupported,
+    Fixed(Vec<WaitPaymentResponse>),
+    Scripted(std::sync::Mutex<HashMap<String, WaitPaymentResponse>>),
+}
+
+#[derive(Debug)]
+enum MockOutgoingMode {
+    Fixed {
+        state: MeltQuoteState,
+        total_spent: u64,
+    },
+    ScriptedPaid {
+        routing_fee: u64,
+        proof: &'static str,
+        outgoing: std::sync::Mutex<HashMap<String, MakePaymentResponse>>,
+    },
+}
+
+#[derive(Debug)]
+struct MockReserveCheck {
+    localstore: Arc<MintSqliteDatabase>,
+    expected: Arc<Mutex<Option<ExpectedMeltReserve>>>,
+}
+
+/// Configurable Bolt11 `MintPayment` double shared across federation tests.
+#[derive(Debug)]
+struct MockMintPayment {
+    fee_reserve: u64,
+    quote_calls: Option<Arc<AtomicUsize>>,
+    make_payment_calls: Option<Arc<AtomicUsize>>,
+    first_payment_gate: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
+    reserve_check: Option<MockReserveCheck>,
+    incoming: MockIncomingMode,
+    outgoing: MockOutgoingMode,
+}
+
+impl Default for MockMintPayment {
+    fn default() -> Self {
+        Self {
+            fee_reserve: 1,
+            quote_calls: None,
+            make_payment_calls: None,
+            first_payment_gate: None,
+            reserve_check: None,
+            incoming: MockIncomingMode::Unsupported,
+            outgoing: MockOutgoingMode::Fixed {
+                state: MeltQuoteState::Pending,
+                total_spent: 0,
+            },
+        }
+    }
+}
+
+impl MockMintPayment {
+    fn with_quote_calls(mut self, quote_calls: Arc<AtomicUsize>) -> Self {
+        self.quote_calls = Some(quote_calls);
+        self
+    }
+
+    fn with_make_payment_calls(mut self, make_payment_calls: Arc<AtomicUsize>) -> Self {
+        self.make_payment_calls = Some(make_payment_calls);
+        self
+    }
+
+    fn with_first_payment_gate(mut self, started: Arc<Semaphore>, release: Arc<Semaphore>) -> Self {
+        self.first_payment_gate = Some((started, release));
+        self
+    }
+
+    fn with_reserve_check(
+        mut self,
+        localstore: Arc<MintSqliteDatabase>,
+        expected: Arc<Mutex<Option<ExpectedMeltReserve>>>,
+        state: MeltQuoteState,
+        total_spent: u64,
+    ) -> Self {
+        self.reserve_check = Some(MockReserveCheck {
+            localstore,
+            expected,
+        });
+        self.outgoing = MockOutgoingMode::Fixed { state, total_spent };
+        self
+    }
+
+    fn with_fixed_incoming(payments: Vec<WaitPaymentResponse>) -> Self {
+        Self {
+            incoming: MockIncomingMode::Fixed(payments),
+            ..Self::default()
+        }
+    }
+
+    fn scripted_parity(fee_reserve: u64, routing_fee: u64, proof: &'static str) -> Self {
+        Self {
+            fee_reserve,
+            incoming: MockIncomingMode::Scripted(std::sync::Mutex::new(HashMap::new())),
+            outgoing: MockOutgoingMode::ScriptedPaid {
+                routing_fee,
+                proof,
+                outgoing: std::sync::Mutex::new(HashMap::new()),
+            },
+            ..Self::default()
+        }
+    }
+
+    fn mark_paid(&self, lookup_id: &PaymentIdentifier, amount: u64) {
+        let MockIncomingMode::Scripted(incoming) = &self.incoming else {
+            panic!("mark_paid requires scripted incoming mode");
+        };
+        incoming.lock().expect("incoming payments lock").insert(
+            lookup_id.to_string(),
+            WaitPaymentResponse {
+                payment_identifier: lookup_id.clone(),
+                payment_amount: Amount::new(amount, CurrencyUnit::Sat),
+                payment_id: format!("parity-payment-{lookup_id}"),
+            },
+        );
+    }
+
+    fn bolt11_amount(
+        options: &cdk_common::payment::Bolt11OutgoingPaymentOptions,
+        unit: &CurrencyUnit,
+    ) -> Result<Amount<CurrencyUnit>, payment::Error> {
+        let amount_msat = options.bolt11.amount_milli_satoshis().ok_or_else(|| {
+            payment::Error::Custom(
+                "test backend requires amount-bearing Bolt11 invoices".to_string(),
+            )
+        })?;
+        Ok(Amount::new(amount_msat, CurrencyUnit::Msat).convert_to(unit)?)
+    }
+
+    async fn assert_reserve_persisted_before_payment(&self) -> Result<(), payment::Error> {
+        let Some(MockReserveCheck {
+            localstore,
+            expected: expected_slot,
+        }) = &self.reserve_check
+        else {
+            return Ok(());
+        };
+        let expected = expected_slot.lock().await.clone().ok_or_else(|| {
+            payment::Error::Custom("missing melt reserve expectation".to_string())
+        })?;
+
+        let quote = localstore
+            .get_melt_quote(&expected.quote)
+            .await
+            .map_err(|err| payment::Error::Custom(format!("melt quote lookup failed: {err}")))?
+            .ok_or_else(|| payment::Error::Custom("melt quote missing".to_string()))?;
+        if quote.state != MeltQuoteState::Pending {
+            return Err(payment::Error::Custom(format!(
+                "melt quote was not pending before payment attempt: {}",
+                quote.state
+            )));
+        }
+
+        let saga = localstore
+            .get_melt_saga_by_quote_id(&expected.quote)
+            .await
+            .map_err(|err| payment::Error::Custom(format!("melt saga lookup failed: {err}")))?
+            .ok_or_else(|| payment::Error::Custom("melt saga missing".to_string()))?;
+        if saga.state != SagaStateEnum::Melt(MeltSagaState::PaymentAttempted) {
+            return Err(payment::Error::Custom(format!(
+                "melt saga did not record payment attempt before backend call: {}",
+                saga.state.state()
+            )));
+        }
+
+        let proof_states = localstore
+            .get_proofs_states(&expected.input_ys)
+            .await
+            .map_err(|err| payment::Error::Custom(format!("proof state lookup failed: {err}")))?;
+        let expected_states = vec![Some(State::Pending); expected.input_ys.len()];
+        if proof_states != expected_states {
+            return Err(payment::Error::Custom(format!(
+                "proofs were not pending before payment attempt: {proof_states:?}"
+            )));
+        }
+
+        Ok(())
+    }
+}
 
 #[async_trait]
-impl MintPayment for BackendAgnosticPaymentProcessor {
+impl MintPayment for MockMintPayment {
     type Err = payment::Error;
 
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
@@ -349,9 +507,24 @@ impl MintPayment for BackendAgnosticPaymentProcessor {
 
     async fn create_incoming_payment_request(
         &self,
-        _options: IncomingPaymentOptions,
+        options: IncomingPaymentOptions,
     ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        Err(payment::Error::UnsupportedPaymentOption)
+        match (&self.incoming, options) {
+            (MockIncomingMode::Scripted(_), IncomingPaymentOptions::Bolt11(options)) => {
+                let amount_msat = options.amount.convert_to(&CurrencyUnit::Msat)?.value();
+                let invoice =
+                    cdk_fake_wallet::create_fake_invoice(amount_msat, "parity".to_string());
+                Ok(CreateIncomingPaymentResponse {
+                    request_lookup_id: PaymentIdentifier::PaymentHash(
+                        *invoice.payment_hash().as_ref(),
+                    ),
+                    request: invoice.to_string(),
+                    expiry: None,
+                    extra_json: None,
+                })
+            }
+            _ => Err(payment::Error::UnsupportedPaymentOption),
+        }
     }
 
     async fn get_payment_quote(
@@ -359,26 +532,21 @@ impl MintPayment for BackendAgnosticPaymentProcessor {
         unit: &CurrencyUnit,
         options: OutgoingPaymentOptions,
     ) -> Result<PaymentQuoteResponse, Self::Err> {
+        if let Some(quote_calls) = &self.quote_calls {
+            quote_calls.fetch_add(1, Ordering::Relaxed);
+        }
         match options {
-            OutgoingPaymentOptions::Bolt11(options) => {
-                let amount_msat = options.bolt11.amount_milli_satoshis().ok_or_else(|| {
-                    payment::Error::Custom(
-                        "test backend requires amount-bearing Bolt11 invoices".to_string(),
-                    )
-                })?;
-                let amount = Amount::new(amount_msat, CurrencyUnit::Msat).convert_to(unit)?;
-                Ok(PaymentQuoteResponse {
-                    request_lookup_id: Some(PaymentIdentifier::PaymentHash(
-                        *options.bolt11.payment_hash().as_ref(),
-                    )),
-                    amount,
-                    fee: Amount::new(1, unit.clone()),
-                    state: MeltQuoteState::Unpaid,
-                    extra_json: None,
-                    estimated_blocks: None,
-                    fee_options: None,
-                })
-            }
+            OutgoingPaymentOptions::Bolt11(options) => Ok(PaymentQuoteResponse {
+                request_lookup_id: Some(PaymentIdentifier::PaymentHash(
+                    *options.bolt11.payment_hash().as_ref(),
+                )),
+                amount: Self::bolt11_amount(&options, unit)?,
+                fee: Amount::new(self.fee_reserve, unit.clone()),
+                state: MeltQuoteState::Unpaid,
+                extra_json: None,
+                estimated_blocks: None,
+                fee_options: None,
+            }),
             _ => Err(payment::Error::UnsupportedPaymentOption),
         }
     }
@@ -388,16 +556,51 @@ impl MintPayment for BackendAgnosticPaymentProcessor {
         unit: &CurrencyUnit,
         options: OutgoingPaymentOptions,
     ) -> Result<MakePaymentResponse, Self::Err> {
-        match options {
-            OutgoingPaymentOptions::Bolt11(options) => Ok(MakePaymentResponse {
-                payment_lookup_id: PaymentIdentifier::PaymentHash(
-                    *options.bolt11.payment_hash().as_ref(),
-                ),
+        self.assert_reserve_persisted_before_payment().await?;
+        let call_index = self
+            .make_payment_calls
+            .as_ref()
+            .map(|calls| calls.fetch_add(1, Ordering::Relaxed))
+            .unwrap_or(0);
+        if call_index == 0 {
+            if let Some((started, release)) = &self.first_payment_gate {
+                started.add_permits(1);
+                release
+                    .acquire()
+                    .await
+                    .map_err(|_| payment::Error::Custom("payment release closed".to_string()))?
+                    .forget();
+            }
+        }
+        let OutgoingPaymentOptions::Bolt11(options) = options else {
+            return Err(payment::Error::UnsupportedPaymentOption);
+        };
+        let lookup_id = PaymentIdentifier::PaymentHash(*options.bolt11.payment_hash().as_ref());
+        match &self.outgoing {
+            MockOutgoingMode::Fixed { state, total_spent } => Ok(MakePaymentResponse {
+                payment_lookup_id: lookup_id,
                 payment_proof: None,
-                status: MeltQuoteState::Pending,
-                total_spent: Amount::new(0, unit.clone()),
+                status: *state,
+                total_spent: Amount::new(*total_spent, unit.clone()),
             }),
-            _ => Err(payment::Error::UnsupportedPaymentOption),
+            MockOutgoingMode::ScriptedPaid {
+                routing_fee,
+                proof,
+                outgoing,
+            } => {
+                let amount = Self::bolt11_amount(&options, unit)?;
+                let response = MakePaymentResponse {
+                    payment_lookup_id: lookup_id.clone(),
+                    payment_proof: Some((*proof).to_string()),
+                    status: MeltQuoteState::Paid,
+                    total_spent: Amount::new(amount.value() + routing_fee, unit.clone()),
+                };
+                outgoing
+                    .lock()
+                    .expect("outgoing payments lock")
+                    .insert(lookup_id.to_string(), response.clone());
+                Ok(response)
+            }
         }
     }
 
@@ -415,196 +618,52 @@ impl MintPayment for BackendAgnosticPaymentProcessor {
 
     async fn check_incoming_payment_status(
         &self,
-        _payment_identifier: &PaymentIdentifier,
-    ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        Err(payment::Error::UnsupportedPaymentOption)
-    }
-
-    async fn check_outgoing_payment(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        Ok(MakePaymentResponse {
-            payment_lookup_id: payment_identifier.clone(),
-            payment_proof: None,
-            status: MeltQuoteState::Pending,
-            total_spent: Amount::new(0, CurrencyUnit::Sat),
-        })
-    }
-}
-
-struct CountingBackendAgnosticPaymentProcessor {
-    make_payment_calls: Arc<AtomicUsize>,
-    first_payment_started: Option<Arc<Semaphore>>,
-    release_first_payment: Option<Arc<Semaphore>>,
-}
-
-struct QuoteCountingBackendAgnosticPaymentProcessor {
-    quote_calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl MintPayment for QuoteCountingBackendAgnosticPaymentProcessor {
-    type Err = payment::Error;
-
-    async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor.get_settings().await
-    }
-
-    async fn create_incoming_payment_request(
-        &self,
-        options: IncomingPaymentOptions,
-    ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .create_incoming_payment_request(options)
-            .await
-    }
-
-    async fn get_payment_quote(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<PaymentQuoteResponse, Self::Err> {
-        self.quote_calls.fetch_add(1, Ordering::Relaxed);
-        BackendAgnosticPaymentProcessor
-            .get_payment_quote(unit, options)
-            .await
-    }
-
-    async fn make_payment(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .make_payment(unit, options)
-            .await
-    }
-
-    async fn wait_payment_event(
-        &self,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Event> + Send>>, Self::Err> {
-        BackendAgnosticPaymentProcessor.wait_payment_event().await
-    }
-
-    fn is_payment_event_stream_active(&self) -> bool {
-        BackendAgnosticPaymentProcessor.is_payment_event_stream_active()
-    }
-
-    fn cancel_payment_event_stream(&self) {
-        BackendAgnosticPaymentProcessor.cancel_payment_event_stream();
-    }
-
-    async fn check_incoming_payment_status(
-        &self,
         payment_identifier: &PaymentIdentifier,
     ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_incoming_payment_status(payment_identifier)
-            .await
-    }
-
-    async fn check_outgoing_payment(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_outgoing_payment(payment_identifier)
-            .await
-    }
-}
-
-#[async_trait]
-impl MintPayment for CountingBackendAgnosticPaymentProcessor {
-    type Err = payment::Error;
-
-    async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor.get_settings().await
-    }
-
-    async fn create_incoming_payment_request(
-        &self,
-        options: IncomingPaymentOptions,
-    ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .create_incoming_payment_request(options)
-            .await
-    }
-
-    async fn get_payment_quote(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<PaymentQuoteResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .get_payment_quote(unit, options)
-            .await
-    }
-
-    async fn make_payment(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        let call_index = self.make_payment_calls.fetch_add(1, Ordering::Relaxed);
-        if call_index == 0 {
-            if let (Some(started), Some(release)) =
-                (&self.first_payment_started, &self.release_first_payment)
-            {
-                started.add_permits(1);
-                release
-                    .acquire()
-                    .await
-                    .map_err(|_| payment::Error::Custom("payment release closed".to_string()))?
-                    .forget();
-            }
+        match &self.incoming {
+            MockIncomingMode::Unsupported => Err(payment::Error::UnsupportedPaymentOption),
+            MockIncomingMode::Fixed(payments) => Ok(payments.clone()),
+            MockIncomingMode::Scripted(incoming) => Ok(incoming
+                .lock()
+                .expect("incoming payments lock")
+                .get(&payment_identifier.to_string())
+                .cloned()
+                .into_iter()
+                .collect()),
         }
-        BackendAgnosticPaymentProcessor
-            .make_payment(unit, options)
-            .await
-    }
-
-    async fn wait_payment_event(
-        &self,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Event> + Send>>, Self::Err> {
-        BackendAgnosticPaymentProcessor.wait_payment_event().await
-    }
-
-    fn is_payment_event_stream_active(&self) -> bool {
-        BackendAgnosticPaymentProcessor.is_payment_event_stream_active()
-    }
-
-    fn cancel_payment_event_stream(&self) {
-        BackendAgnosticPaymentProcessor.cancel_payment_event_stream();
-    }
-
-    async fn check_incoming_payment_status(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_incoming_payment_status(payment_identifier)
-            .await
     }
 
     async fn check_outgoing_payment(
         &self,
         payment_identifier: &PaymentIdentifier,
     ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_outgoing_payment(payment_identifier)
-            .await
+        match &self.outgoing {
+            MockOutgoingMode::Fixed { .. } => Ok(MakePaymentResponse {
+                payment_lookup_id: payment_identifier.clone(),
+                payment_proof: None,
+                status: MeltQuoteState::Pending,
+                total_spent: Amount::new(0, CurrencyUnit::Sat),
+            }),
+            MockOutgoingMode::ScriptedPaid { outgoing, .. } => Ok(outgoing
+                .lock()
+                .expect("outgoing payments lock")
+                .get(&payment_identifier.to_string())
+                .cloned()
+                .unwrap_or_else(|| MakePaymentResponse {
+                    payment_lookup_id: payment_identifier.clone(),
+                    payment_proof: None,
+                    status: MeltQuoteState::Unpaid,
+                    total_spent: Amount::new(0, CurrencyUnit::Sat),
+                })),
+        }
     }
 }
 
 async fn federated_test_mint_with_backend_agnostic_payment(
     runtime_config: FederationRuntimeConfig,
 ) -> (Mint, Arc<MintSqliteDatabase>) {
-    federated_test_mint_with_payment_processor(
-        runtime_config,
-        Arc::new(BackendAgnosticPaymentProcessor),
-    )
-    .await
+    federated_test_mint_with_payment_processor(runtime_config, Arc::new(MockMintPayment::default()))
+        .await
 }
 
 async fn standalone_test_mint_with_backend_agnostic_payment() -> (Mint, Arc<MintSqliteDatabase>) {
@@ -615,7 +674,7 @@ async fn standalone_test_mint_with_backend_agnostic_payment() -> (Mint, Arc<Mint
             CurrencyUnit::Sat,
             PaymentMethod::Known(KnownMethod::Bolt11),
             MintMeltLimits::new(1, 10_000),
-            Arc::new(BackendAgnosticPaymentProcessor),
+            Arc::new(MockMintPayment::default()),
         )
         .await
         .expect("payment processor");
@@ -630,11 +689,9 @@ async fn federated_test_mint_with_counting_payment_processor(
     runtime_config: FederationRuntimeConfig,
 ) -> (Mint, Arc<MintSqliteDatabase>, Arc<AtomicUsize>) {
     let make_payment_calls = Arc::new(AtomicUsize::new(0));
-    let payment_processor = Arc::new(CountingBackendAgnosticPaymentProcessor {
-        make_payment_calls: Arc::clone(&make_payment_calls),
-        first_payment_started: None,
-        release_first_payment: None,
-    });
+    let payment_processor = Arc::new(
+        MockMintPayment::default().with_make_payment_calls(Arc::clone(&make_payment_calls)),
+    );
     let (mint, localstore) =
         federated_test_mint_with_payment_processor(runtime_config, payment_processor).await;
 
@@ -653,11 +710,14 @@ async fn federated_test_mint_with_blocking_payment_processor(
     let make_payment_calls = Arc::new(AtomicUsize::new(0));
     let first_payment_started = Arc::new(Semaphore::new(0));
     let release_first_payment = Arc::new(Semaphore::new(0));
-    let payment_processor = Arc::new(CountingBackendAgnosticPaymentProcessor {
-        make_payment_calls: Arc::clone(&make_payment_calls),
-        first_payment_started: Some(Arc::clone(&first_payment_started)),
-        release_first_payment: Some(Arc::clone(&release_first_payment)),
-    });
+    let payment_processor = Arc::new(
+        MockMintPayment::default()
+            .with_make_payment_calls(Arc::clone(&make_payment_calls))
+            .with_first_payment_gate(
+                Arc::clone(&first_payment_started),
+                Arc::clone(&release_first_payment),
+            ),
+    );
     let (mint, localstore) =
         federated_test_mint_with_payment_processor(runtime_config, payment_processor).await;
 
@@ -668,143 +728,6 @@ async fn federated_test_mint_with_blocking_payment_processor(
         first_payment_started,
         release_first_payment,
     )
-}
-
-#[derive(Debug, Clone)]
-struct ExpectedMeltReserve {
-    quote: QuoteId,
-    input_ys: Vec<PublicKey>,
-}
-
-struct ReserveCheckingPaymentProcessor {
-    localstore: Arc<MintSqliteDatabase>,
-    expected: Arc<Mutex<Option<ExpectedMeltReserve>>>,
-    make_payment_calls: Arc<AtomicUsize>,
-    payment_state: MeltQuoteState,
-    payment_total_spent: u64,
-}
-
-impl ReserveCheckingPaymentProcessor {
-    async fn assert_reserve_persisted_before_payment(&self) -> Result<(), payment::Error> {
-        let expected = self.expected.lock().await.clone().ok_or_else(|| {
-            payment::Error::Custom("missing melt reserve expectation".to_string())
-        })?;
-
-        let quote = self
-            .localstore
-            .get_melt_quote(&expected.quote)
-            .await
-            .map_err(|err| payment::Error::Custom(format!("melt quote lookup failed: {err}")))?
-            .ok_or_else(|| payment::Error::Custom("melt quote missing".to_string()))?;
-        if quote.state != MeltQuoteState::Pending {
-            return Err(payment::Error::Custom(format!(
-                "melt quote was not pending before payment attempt: {}",
-                quote.state
-            )));
-        }
-
-        let saga = self
-            .localstore
-            .get_melt_saga_by_quote_id(&expected.quote)
-            .await
-            .map_err(|err| payment::Error::Custom(format!("melt saga lookup failed: {err}")))?
-            .ok_or_else(|| payment::Error::Custom("melt saga missing".to_string()))?;
-        if saga.state != SagaStateEnum::Melt(MeltSagaState::PaymentAttempted) {
-            return Err(payment::Error::Custom(format!(
-                "melt saga did not record payment attempt before backend call: {}",
-                saga.state.state()
-            )));
-        }
-
-        let proof_states = self
-            .localstore
-            .get_proofs_states(&expected.input_ys)
-            .await
-            .map_err(|err| payment::Error::Custom(format!("proof state lookup failed: {err}")))?;
-        let expected_states = vec![Some(State::Pending); expected.input_ys.len()];
-        if proof_states != expected_states {
-            return Err(payment::Error::Custom(format!(
-                "proofs were not pending before payment attempt: {proof_states:?}"
-            )));
-        }
-
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl MintPayment for ReserveCheckingPaymentProcessor {
-    type Err = payment::Error;
-
-    async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor.get_settings().await
-    }
-
-    async fn create_incoming_payment_request(
-        &self,
-        options: IncomingPaymentOptions,
-    ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .create_incoming_payment_request(options)
-            .await
-    }
-
-    async fn get_payment_quote(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<PaymentQuoteResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .get_payment_quote(unit, options)
-            .await
-    }
-
-    async fn make_payment(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        self.assert_reserve_persisted_before_payment().await?;
-        self.make_payment_calls.fetch_add(1, Ordering::Relaxed);
-        let mut response = BackendAgnosticPaymentProcessor
-            .make_payment(unit, options)
-            .await?;
-        response.status = self.payment_state;
-        response.total_spent = Amount::new(self.payment_total_spent, unit.clone());
-        Ok(response)
-    }
-
-    async fn wait_payment_event(
-        &self,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Event> + Send>>, Self::Err> {
-        BackendAgnosticPaymentProcessor.wait_payment_event().await
-    }
-
-    fn is_payment_event_stream_active(&self) -> bool {
-        BackendAgnosticPaymentProcessor.is_payment_event_stream_active()
-    }
-
-    fn cancel_payment_event_stream(&self) {
-        BackendAgnosticPaymentProcessor.cancel_payment_event_stream();
-    }
-
-    async fn check_incoming_payment_status(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_incoming_payment_status(payment_identifier)
-            .await
-    }
-
-    async fn check_outgoing_payment(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_outgoing_payment(payment_identifier)
-            .await
-    }
 }
 
 async fn federated_test_mint_with_reserve_checking_payment_processor(
@@ -836,13 +759,16 @@ async fn federated_test_mint_with_reserve_checking_payment_response(
     let localstore = Arc::new(memory::empty().await.expect("mint db"));
     let expected = Arc::new(Mutex::new(None));
     let make_payment_calls = Arc::new(AtomicUsize::new(0));
-    let payment_processor = Arc::new(ReserveCheckingPaymentProcessor {
-        localstore: Arc::clone(&localstore),
-        expected: Arc::clone(&expected),
-        make_payment_calls: Arc::clone(&make_payment_calls),
-        payment_state,
-        payment_total_spent,
-    });
+    let payment_processor = Arc::new(
+        MockMintPayment::default()
+            .with_make_payment_calls(Arc::clone(&make_payment_calls))
+            .with_reserve_check(
+                Arc::clone(&localstore),
+                Arc::clone(&expected),
+                payment_state,
+                payment_total_spent,
+            ),
+    );
     let mut builder = MintBuilder::new(localstore.clone()).with_federation_config(runtime_config);
     #[cfg(feature = "federation-bark")]
     builder.set_federation_bark_store(localstore.clone());

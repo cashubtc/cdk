@@ -361,9 +361,10 @@ fn validate_coefficient_count(
 mod tests {
     use std::str::FromStr;
 
+    #[cfg(feature = "federation")]
+    use crate::federation::FederationKeysetRotationOperation;
     use crate::federation::{
         FederationDkgError, FederationDkgSetupMethod, FederationDkgTranscriptHash, FederationId,
-        FederationKeysetRotationOperation,
     };
 
     use super::*;
@@ -408,6 +409,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "federation")]
     fn rotation_keyset_spec() -> TrustedDealerKeysetSpec {
         TrustedDealerKeysetSpec::new(
             CurrencyUnit::Sat,
@@ -660,6 +662,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "federation")]
     #[test]
     fn trusted_dealer_setup_transcript_survives_consensus_keyset_rotation() {
         let params = ThresholdParams::with_bft_consensus(3, 2).expect("params");

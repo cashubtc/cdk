@@ -155,23 +155,9 @@ impl FederatedBarkRuntime {
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: None,
-            kind: FederationBarkActionKind::Refresh,
             actor,
             predecessor_operation_id,
-            payment_hash: None,
             inputs,
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: output_locator,
-                amount: cdk_common::Amount::from(preview.output_amount.to_sat()),
-                artifact_hash: FederationBarkDigest::from_bytes([1; 32])
-                    .map_err(|_| Error::MaintenancePlanInvalid)?,
-            }],
-            revocation_locator: None,
-            external_amount: cdk_common::Amount::ZERO,
-            fee_amount: fee,
-            fee_bound,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::derive_refresh(
                 action_id,
@@ -182,6 +168,16 @@ impl FederatedBarkRuntime {
             signer_set,
             attempt: 1,
             expires_at: u64::from(emergency_height),
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::Refresh {
+                output: FederationBarkVtxoOutput {
+                    locator: output_locator,
+                    amount: cdk_common::Amount::from(preview.output_amount.to_sat()),
+                    artifact_hash: FederationBarkDigest::from_bytes([1; 32])
+                        .map_err(|_| Error::MaintenancePlanInvalid)?,
+                },
+                fee_amount: fee,
+                fee_bound,
+            },
         };
         plan.bind_refresh_artifacts(
             trigger_height,
@@ -209,7 +205,7 @@ impl FederatedBarkRuntime {
         let Some(FederationBarkOperation::ActionPlan(plan)) = bark_operation(plan_entry) else {
             return Err(Error::MaintenancePlanInvalid);
         };
-        let (tip_height, trigger_height, amount) = match plan.kind {
+        let (tip_height, trigger_height, amount) = match plan.kind() {
             FederationBarkActionKind::Refresh => {
                 let bark_plan = self.bark_refresh_plan(projection, &plan)?;
                 let observation = self
@@ -236,7 +232,7 @@ impl FederatedBarkRuntime {
                 (
                     observation.tip_height,
                     observation.trigger_height,
-                    plan.external_amount,
+                    plan.external_amount(),
                 )
             }
             _ => return Err(Error::MaintenancePlanInvalid),
@@ -258,7 +254,7 @@ impl FederatedBarkRuntime {
             payment_hash: None,
             status: FederationBarkObservationStatus::Accepted,
             amount,
-            fee: plan.fee_amount,
+            fee: plan.fee_amount(),
             result_hash: commitment,
         }))
     }
@@ -414,9 +410,14 @@ impl FederatedBarkRuntime {
         FederationBarkOperation::ActionPlan(plan.clone())
             .validate()
             .map_err(|_| Error::MaintenancePlanInvalid)?;
-        if plan.kind != FederationBarkActionKind::Refresh || plan.outputs.len() != 1 {
+        let cdk_federation_bark::FederationBarkActionPlanPayload::Refresh {
+            output,
+            fee_amount,
+            ..
+        } = &plan.payload
+        else {
             return Err(Error::MaintenancePlanInvalid);
-        }
+        };
         let request = plan
             .refresh_request()
             .map_err(|_| Error::MaintenancePlanInvalid)?;
@@ -444,7 +445,6 @@ impl FederatedBarkRuntime {
         }
         records.sort_by_key(|record| record.vtxo_id);
         let inputs = self.maintenance_inputs_from_records(&records)?;
-        let output = plan.outputs.first().ok_or(Error::MaintenancePlanInvalid)?;
         let output_key = self
             .custody
             .derive_public_key(VtxoKeyLocator {
@@ -469,7 +469,7 @@ impl FederatedBarkRuntime {
             ),
             output_key,
             output_amount: bitcoin::Amount::from_sat(u64::from(output.amount)),
-            fee: bitcoin::Amount::from_sat(u64::from(plan.fee_amount)),
+            fee: bitcoin::Amount::from_sat(u64::from(*fee_amount)),
             trigger_height: request.trigger_height,
             emergency_height: request.emergency_height,
             minimum_expiry: request.minimum_expiry,
@@ -587,18 +587,9 @@ impl FederatedBarkRuntime {
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: refresh.action_id,
-            quote: None,
-            kind: FederationBarkActionKind::EmergencyExit,
             actor: action.actor,
             predecessor_operation_id: action.latest_operation_id,
-            payment_hash: None,
             inputs: refresh.inputs.clone(),
-            outputs: Vec::new(),
-            revocation_locator: None,
-            external_amount: minimum_recovered,
-            fee_amount: fee_bound,
-            fee_bound,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::derive_emergency_exit(
                 refresh.action_id,
@@ -609,6 +600,10 @@ impl FederatedBarkRuntime {
             signer_set,
             attempt: action.attempt,
             expires_at: u64::from(minimum_expiry),
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::EmergencyExit {
+                minimum_recovered,
+                fee_bound,
+            },
         };
         plan.bind_emergency_exit_artifacts(
             destination,
@@ -911,8 +906,8 @@ impl FederatedBarkRuntime {
                 .map_err(|_| Error::MaintenanceReconciliationFailed)?,
             payment_hash: None,
             status: FederationBarkObservationStatus::Succeeded,
-            amount: plan.external_amount,
-            fee: plan.fee_amount,
+            amount: plan.external_amount(),
+            fee: plan.fee_amount(),
             result_hash,
         }))
     }
@@ -988,7 +983,7 @@ impl FederatedBarkRuntime {
         FederationBarkOperation::ActionPlan(plan.clone())
             .validate()
             .map_err(|_| Error::MaintenancePlanInvalid)?;
-        if plan.kind != FederationBarkActionKind::EmergencyExit {
+        if plan.kind() != FederationBarkActionKind::EmergencyExit {
             return Err(Error::MaintenancePlanInvalid);
         }
         let request = plan

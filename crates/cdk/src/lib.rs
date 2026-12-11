@@ -40,7 +40,7 @@ mod lightning_address;
 
 #[cfg(any(feature = "wallet", feature = "mint"))]
 pub use cdk_common::auth::oidc::OidcClient;
-#[cfg(feature = "federation")]
+#[cfg(feature = "federation-wallet")]
 pub mod federation {
     //! Generic federation types plus enabled application protocols.
 

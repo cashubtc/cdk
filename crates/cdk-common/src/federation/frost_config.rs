@@ -1,5 +1,6 @@
 //! Versioned public and participant-local configuration for federated FROST wallets.
 
+#[cfg(feature = "federation")]
 use core::fmt;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,10 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::Network;
+#[cfg(feature = "federation")]
 use cdk_frost::bip32::{
     application_chain_code, application_registration_for_epoch, derive_taproot_script, FrostBip32,
     WalletBranch, WalletIndex, APPLICATION_DERIVATION_VERSION,
 };
+#[cfg(feature = "federation")]
 use cdk_frost::{
     derive_application_public, ApplicationAuthorization, ApplicationId, ApplicationKeyEpoch,
     ApplicationRegistration, AuthorizationRequest, AuthorizedSigningRequest,
@@ -20,22 +23,29 @@ use cdk_frost::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    append_bytes, FederationAddressKeychain, FederationCdkOnchainFrostAuthorization,
-    FederationConfig, FederationDkgCeremonyId, FederationError, FederationFrostRootRecord,
-    FederationId, FederationSetupAuthorizationHash, MemberId, Result,
+    append_bytes, FederationConfig, FederationDkgCeremonyId, FederationError, FederationId,
+    FederationSetupAuthorizationHash, MemberId, Result,
+};
+#[cfg(feature = "federation")]
+use super::{
+    FederationAddressKeychain, FederationCdkOnchainFrostAuthorization, FederationFrostRootRecord,
 };
 
 const ROOT_CONFIG_VERSION: u16 = 2;
+#[cfg(feature = "federation")]
 const ROOT_PRIVATE_CONFIG_VERSION: u16 = 1;
 const APPLICATION_CONFIG_VERSION: u16 = 1;
 const WALLET_CONFIG_VERSION: u16 = 3;
 const EXTENSION_APPLICATION_CONFIG_VERSION: u16 = 1;
 const CONFIRMATION_POLICY_VERSION: u16 = 1;
+#[cfg(feature = "federation")]
 const SEALED_STORAGE_VERSION: u16 = 1;
 const ROOT_CONFIG_DIGEST_DOMAIN: &[u8] = b"cdk/federation/frost-root-config/v1";
+#[cfg(feature = "federation")]
 const DESCRIPTOR_COMMITMENT_DOMAIN: &[u8] = b"cdk/federation/frost-descriptors/v1";
 const WALLET_CONFIG_DIGEST_DOMAIN: &[u8] = b"cdk/federation/frost-wallet-config/v1";
 /// Current participant-local sealed storage provider used by the DKG boundary.
+#[cfg(feature = "federation")]
 pub const MEMBER_IDENTITY_DERIVED_STORAGE_PROVIDER: &str = "member_identity_derived_v1";
 
 /// Stable public identifier for a registered FROST application.
@@ -45,7 +55,12 @@ pub struct FederationFrostApplicationId([u8; 32]);
 impl FederationFrostApplicationId {
     /// Construct from canonical non-zero bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self> {
+        #[cfg(feature = "federation")]
         ApplicationId::from_bytes(bytes).map_err(frost_error)?;
+        #[cfg(not(feature = "federation"))]
+        if bytes == [0; 32] {
+            return Err(invalid_config("FROST application id must be non-zero"));
+        }
         Ok(Self(bytes))
     }
 
@@ -61,6 +76,7 @@ impl FederationFrostApplicationId {
         crate::util::hex::encode(self.0)
     }
 
+    #[cfg(feature = "federation")]
     fn to_frost(self) -> Result<ApplicationId> {
         ApplicationId::from_bytes(self.0).map_err(frost_error)
     }
@@ -121,6 +137,7 @@ pub struct FederationFrostRootPublicConfig {
 
 impl FederationFrostRootPublicConfig {
     /// Construct from one independently validated local DKG root record.
+    #[cfg(feature = "federation")]
     pub fn from_dkg_record(
         federation: &FederationConfig,
         record: &FederationFrostRootRecord,
@@ -155,6 +172,7 @@ impl FederationFrostRootPublicConfig {
     }
 
     /// Decode and validate the canonical root package against every explicit field.
+    #[cfg(feature = "federation")]
     pub fn root_public_package(&self, federation: &FederationConfig) -> Result<RootPublicPackage> {
         self.validate_metadata(federation)?;
         let public =
@@ -181,7 +199,14 @@ impl FederationFrostRootPublicConfig {
 
     /// Validate this public root against the federation roster and threshold.
     pub fn validate(&self, federation: &FederationConfig) -> Result<()> {
-        self.root_public_package(federation).map(|_| ())
+        #[cfg(feature = "federation")]
+        {
+            self.root_public_package(federation).map(|_| ())
+        }
+        #[cfg(not(feature = "federation"))]
+        {
+            self.validate_metadata(federation)
+        }
     }
 
     /// Canonical digest used by private bindings and materialized state.
@@ -235,6 +260,7 @@ impl FederationFrostRootPublicConfig {
 }
 
 /// Metadata identifying how a local root share is sealed without containing a key.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationFrostSealedStorageMetadata {
@@ -246,6 +272,7 @@ pub struct FederationFrostSealedStorageMetadata {
     pub key_id: [u8; 32],
 }
 
+#[cfg(feature = "federation")]
 impl FederationFrostSealedStorageMetadata {
     /// Metadata for the current participant identity-derived local provider.
     #[must_use]
@@ -279,6 +306,7 @@ impl FederationFrostSealedStorageMetadata {
 }
 
 /// Participant-local sealed root configuration.
+#[cfg(feature = "federation")]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationFrostRootPrivateConfig {
@@ -301,6 +329,7 @@ pub struct FederationFrostRootPrivateConfig {
     pub sealed_storage: FederationFrostSealedStorageMetadata,
 }
 
+#[cfg(feature = "federation")]
 impl fmt::Debug for FederationFrostRootPrivateConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -317,6 +346,7 @@ impl fmt::Debug for FederationFrostRootPrivateConfig {
     }
 }
 
+#[cfg(feature = "federation")]
 impl FederationFrostRootPrivateConfig {
     /// Construct a local private config from the DKG root record.
     pub fn from_dkg_record(
@@ -501,6 +531,7 @@ pub struct FederationFrostExtensionApplicationConfig {
 
 impl FederationFrostExtensionApplicationConfig {
     /// Derive one generic application registration from the reusable root.
+    #[cfg(feature = "federation")]
     pub fn new<T>(
         federation: &FederationConfig,
         root: &FederationFrostRootPublicConfig,
@@ -537,6 +568,7 @@ impl FederationFrostExtensionApplicationConfig {
     }
 
     /// Validate the generic registration and reconstruct its derived public package.
+    #[cfg(feature = "federation")]
     pub fn derived_public_package(
         &self,
         federation: &FederationConfig,
@@ -567,6 +599,7 @@ impl FederationFrostExtensionApplicationConfig {
                 "extension application config version, epoch, or payload is invalid",
             ));
         }
+        #[cfg(feature = "federation")]
         verify_derived_against_root(
             federation,
             root,
@@ -576,10 +609,13 @@ impl FederationFrostExtensionApplicationConfig {
             self.derived_group_key,
             "extension application derivation differs from root",
         )?;
+        #[cfg(not(feature = "federation"))]
+        let _ = federation;
         Ok(())
     }
 
     /// Reconstruct the canonical application registration.
+    #[cfg(feature = "federation")]
     pub fn registration(&self) -> Result<ApplicationRegistration> {
         build_application_registration(
             self.application_id,
@@ -591,11 +627,13 @@ impl FederationFrostExtensionApplicationConfig {
 }
 
 /// Reviewed CDK on-chain application adapter for the generic FROST key manager.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FederationCdkOnchainFrostAuthorizationAdapter {
     registration: ApplicationRegistration,
 }
 
+#[cfg(feature = "federation")]
 impl FederationCdkOnchainFrostAuthorizationAdapter {
     /// Construct an adapter only from a validated application registration.
     pub fn new(application: &FederationFrostApplicationConfig) -> Result<Self> {
@@ -605,6 +643,7 @@ impl FederationCdkOnchainFrostAuthorizationAdapter {
     }
 }
 
+#[cfg(feature = "federation")]
 impl ApplicationAuthorization for FederationCdkOnchainFrostAuthorizationAdapter {
     fn registration(&self) -> ApplicationRegistration {
         self.registration
@@ -636,6 +675,7 @@ impl ApplicationAuthorization for FederationCdkOnchainFrostAuthorizationAdapter 
 
 impl FederationFrostApplicationConfig {
     /// Derive a complete CDK on-chain public application config from a root.
+    #[cfg(feature = "federation")]
     pub fn new_cdk_onchain(
         federation: &FederationConfig,
         root: &FederationFrostRootPublicConfig,
@@ -685,6 +725,7 @@ impl FederationFrostApplicationConfig {
     }
 
     /// Reconstruct the public application package after full validation.
+    #[cfg(feature = "federation")]
     pub fn derived_public_package(
         &self,
         federation: &FederationConfig,
@@ -716,49 +757,56 @@ impl FederationFrostApplicationConfig {
             ));
         }
         self.confirmation_policy.validate()?;
-        let registration = self.registration()?;
-        let expected_registration =
-            application_registration_for_epoch(self.application_key_epoch).map_err(bip32_error)?;
-        if registration != expected_registration
-            || self.derivation_version != APPLICATION_DERIVATION_VERSION
+        #[cfg(feature = "federation")]
         {
-            return Err(invalid_config(
-                "unregistered or unsupported CDK application",
-            ));
+            let registration = self.registration()?;
+            let expected_registration =
+                application_registration_for_epoch(self.application_key_epoch)
+                    .map_err(bip32_error)?;
+            if registration != expected_registration
+                || self.derivation_version != APPLICATION_DERIVATION_VERSION
+            {
+                return Err(invalid_config(
+                    "unregistered or unsupported CDK application",
+                ));
+            }
+            let expected = verify_derived_against_root(
+                federation,
+                root,
+                registration,
+                self.threshold,
+                &self.verification_shares,
+                self.derived_group_key,
+                "application derivation differs from root",
+            )?;
+            if self.chain_code != application_chain_code(&expected) {
+                return Err(invalid_config("application derivation differs from root"));
+            }
+            let adapter = FrostBip32::new(expected, self.network).map_err(bip32_error)?;
+            let descriptors = adapter.descriptors();
+            let commitment = descriptor_commitment(
+                self.application_id,
+                self.application_key_epoch,
+                self.root_key_epoch,
+                self.network,
+                &descriptors.external,
+                &descriptors.internal,
+            );
+            if self.external_descriptor != descriptors.external
+                || self.internal_descriptor != descriptors.internal
+                || self.descriptor_commitment != commitment
+            {
+                return Err(invalid_config(
+                    "BDK descriptor or network commitment mismatch",
+                ));
+            }
         }
-        let expected = verify_derived_against_root(
-            federation,
-            root,
-            registration,
-            self.threshold,
-            &self.verification_shares,
-            self.derived_group_key,
-            "application derivation differs from root",
-        )?;
-        if self.chain_code != application_chain_code(&expected) {
-            return Err(invalid_config("application derivation differs from root"));
-        }
-        let adapter = FrostBip32::new(expected, self.network).map_err(bip32_error)?;
-        let descriptors = adapter.descriptors();
-        let commitment = descriptor_commitment(
-            self.application_id,
-            self.application_key_epoch,
-            self.root_key_epoch,
-            self.network,
-            &descriptors.external,
-            &descriptors.internal,
-        );
-        if self.external_descriptor != descriptors.external
-            || self.internal_descriptor != descriptors.internal
-            || self.descriptor_commitment != commitment
-        {
-            return Err(invalid_config(
-                "BDK descriptor or network commitment mismatch",
-            ));
-        }
+        #[cfg(not(feature = "federation"))]
+        let _ = federation;
         Ok(())
     }
 
+    #[cfg(feature = "federation")]
     fn registration(&self) -> Result<ApplicationRegistration> {
         build_application_registration(
             self.application_id,
@@ -865,6 +913,7 @@ impl FederationFrostWalletConfig {
     }
 
     /// Derive the exact accepted P2TR script for one CDK application address.
+    #[cfg(feature = "federation")]
     pub fn derive_cdk_onchain_script(
         &self,
         federation: &FederationConfig,
@@ -915,6 +964,7 @@ impl FederationFrostWalletConfig {
     }
 }
 
+#[cfg(feature = "federation")]
 fn build_application_registration(
     application_id: FederationFrostApplicationId,
     application_key_epoch: u64,
@@ -930,6 +980,7 @@ fn build_application_registration(
     .map_err(frost_error)
 }
 
+#[cfg(feature = "federation")]
 fn common_verifying_shares(
     shares: &BTreeMap<cdk_frost::MemberId, [u8; 33]>,
 ) -> Result<BTreeMap<MemberId, [u8; 33]>> {
@@ -939,6 +990,7 @@ fn common_verifying_shares(
         .collect()
 }
 
+#[cfg(feature = "federation")]
 fn build_derived_public_package(
     root_key_epoch: u64,
     registration: ApplicationRegistration,
@@ -960,6 +1012,7 @@ fn build_derived_public_package(
     .map_err(frost_error)
 }
 
+#[cfg(feature = "federation")]
 fn verify_derived_against_root(
     federation: &FederationConfig,
     root: &FederationFrostRootPublicConfig,
@@ -982,6 +1035,7 @@ fn verify_derived_against_root(
     Ok(expected)
 }
 
+#[cfg(feature = "federation")]
 fn descriptor_commitment(
     application_id: FederationFrostApplicationId,
     application_key_epoch: u64,
@@ -1007,16 +1061,19 @@ fn domain_hash(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     Sha256Hash::hash(&transcript).to_byte_array()
 }
 
+#[cfg(feature = "federation")]
 fn ciphersuite_version(ciphersuite: FrostCiphersuite) -> u16 {
     match ciphersuite {
         FrostCiphersuite::Secp256k1Sha256TrV1 => 1,
     }
 }
 
+#[cfg(feature = "federation")]
 fn frost_member(member: MemberId) -> Result<cdk_frost::MemberId> {
     cdk_frost::MemberId::new(member.get()).map_err(frost_error)
 }
 
+#[cfg(feature = "federation")]
 fn common_member(member: cdk_frost::MemberId) -> Result<MemberId> {
     MemberId::new(member.get())
 }
@@ -1025,10 +1082,12 @@ fn invalid_config(reason: &'static str) -> FederationError {
     FederationError::FrostConfigurationInvalid { reason }
 }
 
+#[cfg(feature = "federation")]
 fn frost_error(error: cdk_frost::Error) -> FederationError {
     FederationError::FrostConfiguration(error)
 }
 
+#[cfg(feature = "federation")]
 fn bip32_error(error: cdk_frost::bip32::Error) -> FederationError {
     FederationError::FrostDerivation(error)
 }

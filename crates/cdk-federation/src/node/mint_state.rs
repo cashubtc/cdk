@@ -200,9 +200,9 @@ impl FederationNode {
         let timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Quote,
             quote.to_owned(),
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Internal,
-            crate::latency::FederationLatencyPhase::BdkAddressAllocation,
+            crate::latency::BDK_ADDRESS_ALLOCATION,
         );
         let result = self
             .allocate_federation_onchain_address_inner(

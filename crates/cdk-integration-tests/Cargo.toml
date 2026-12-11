@@ -12,6 +12,45 @@ repository = "https://github.com/cashubtc/cdk.git"
 [features]
 http_subscription = ["cdk/http_subscription"]
 bdk = ["cdk-mintd/bdk"]
+federation = [
+    "cdk/federation",
+    "cdk-common/federation",
+    "cdk-common/test",
+    "cdk-axum/federation",
+    "cdk-axum/integration-tests",
+    "cdk-sqlite/federation",
+    "dep:cdk-federation",
+]
+federation-bdk = [
+    "federation",
+    "cdk-axum/federation-bdk",
+    "cdk-federation/federation-bdk",
+]
+federation-bark = [
+    "federation",
+    "cdk-axum/federation-bark",
+    "cdk-federation/federation-bark",
+    "cdk/federation-bark",
+    "cdk-sqlite/federation-bark",
+]
+iroh = ["federation", "cdk-axum/iroh", "cdk-federation/iroh", "dep:cdk-iroh"]
+prometheus = [
+    "federation",
+    "cdk-axum/prometheus",
+    "cdk-federation/prometheus",
+    "dep:cdk-prometheus",
+]
+federation-all = [
+    "federation",
+    "federation-bdk",
+    "federation-bark",
+    "iroh",
+    "prometheus",
+]
+
+[[test]]
+name = "federation"
+required-features = ["federation"]
 
 [dependencies]
 async-trait.workspace = true
@@ -23,6 +62,9 @@ cdk-cln = { workspace = true }
 cdk-lnd = { workspace = true }
 cdk-ldk-node = { workspace = true }
 cdk-axum = { workspace = true }
+cdk-federation = { workspace = true, optional = true, features = ["test-utils"] }
+cdk-iroh = { workspace = true, optional = true }
+cdk-prometheus = { workspace = true, optional = true }
 cdk-sqlite = { workspace = true }
 cdk-redb = { workspace = true }
 cdk-fake-wallet = { workspace = true }
@@ -62,6 +104,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+axum.workspace = true
 bip39 = { workspace = true, features = ["rand"] }
 anyhow.workspace = true
 cdk-axum = { workspace = true }
@@ -69,7 +112,10 @@ cdk-fake-wallet = { workspace = true }
 cdk-signatory = { workspace = true }
 cdk-postgres = { workspace = true }
 cdk-ffi = { workspace = true, features = ["npubcash", "bip353"] }
+tempfile = "3"
+tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["cors"] }
+url.workspace = true
 nwc = { version = "0.45.0", default-features = false }
 
 [lints.rust]

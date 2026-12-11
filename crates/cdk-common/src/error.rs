@@ -530,7 +530,7 @@ pub enum Error {
     #[error("Subscription error: {0}")]
     SubscriptionError(String),
     /// Federation configuration error
-    #[cfg(feature = "federation")]
+    #[cfg(feature = "federation-wallet")]
     #[error(transparent)]
     Federation(#[from] crate::federation::FederationError),
     /// Custom Error
@@ -998,26 +998,30 @@ impl Error {
             | Self::OnchainFeeOptionsDuplicateIndex { .. }
             | Self::OnchainFeeIndexNotFound { .. } => true,
 
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             Self::Federation(
                 crate::federation::FederationError::InactiveFederatedKeyset { .. }
                 | crate::federation::FederationError::UnknownFederatedKeyset { .. }
                 | crate::federation::FederationError::UnknownFederatedKeysetAmount { .. }
                 | crate::federation::FederationError::InvalidFederatedKeysetVersion { .. }
                 | crate::federation::FederationError::InvalidFederationBlindedSecret { .. }
-                | crate::federation::FederationError::RejectedOperation { .. }
                 | crate::federation::FederationError::OperationStateInvalid { .. }
                 | crate::federation::FederationError::ChainObservationInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationInvalid { .. }
                 | crate::federation::FederationError::AddressAllocationConflict { .. }
-                | crate::federation::FederationError::AddressDerivationExhausted { .. }
                 | crate::federation::FederationError::TransactionProposalInvalid { .. }
                 | crate::federation::FederationError::ApplicationOperationInvalid { .. }
-                | crate::federation::FederationError::BarkStateInvalid { .. }
+                | crate::federation::FederationError::ApplicationStateInvalid { .. }
                 | crate::federation::FederationError::ApplicationInvalid { .. }
                 | crate::federation::FederationError::ApplicationFieldInvalid { .. }
                 | crate::federation::FederationError::ApplicationLabelInvalid { .. }
                 | crate::federation::FederationError::UnknownMember { .. },
+            ) => true,
+
+            #[cfg(feature = "federation")]
+            Self::Federation(
+                crate::federation::FederationError::RejectedOperation { .. }
+                | crate::federation::FederationError::AddressDerivationExhausted { .. },
             ) => true,
 
             Self::MintErrorResponse(response) => {
@@ -1120,7 +1124,7 @@ impl Error {
         match self {
             Self::FederationCatchUp { .. } => true,
             Self::MintErrorResponse(response) => response.code == ErrorCode::FederationCatchUp,
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             Self::Federation(
                 crate::federation::FederationError::NodeAwaitingQuorum { .. }
                 | crate::federation::FederationError::NodeLagging { .. }
@@ -1138,7 +1142,7 @@ impl From<crate::federation::FederationCheckpointError> for Error {
     }
 }
 
-#[cfg(feature = "federation")]
+#[cfg(feature = "federation-wallet")]
 impl From<crate::federation::FederationDkgError> for Error {
     fn from(err: crate::federation::FederationDkgError) -> Self {
         Self::Federation(err.into())
@@ -1281,7 +1285,7 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::QuotePending,
                 detail: federation_error.to_string(),
             },
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             Error::Federation(
                 federation_error @ (crate::federation::FederationError::NodeAwaitingQuorum { .. }
                 | crate::federation::FederationError::NodeLagging { .. }
@@ -1365,7 +1369,7 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::KeysetInactive,
                 detail: err.to_string(),
             },
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             Error::Federation(
                 federation_error @ crate::federation::FederationError::InactiveFederatedKeyset {
                     ..
@@ -1546,7 +1550,7 @@ impl From<crate::database::Error> for Error {
                 state => Self::Database(crate::database::Error::InvalidStateTransition(state)),
             },
             crate::database::Error::ConcurrentUpdate => Self::ConcurrentUpdate,
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             crate::database::Error::Federation(error) => Self::Federation(error),
             db_error => Self::Database(db_error),
         }
@@ -1558,7 +1562,7 @@ impl From<crate::database::Error> for Error {
     fn from(db_error: crate::database::Error) -> Self {
         match db_error {
             crate::database::Error::ConcurrentUpdate => Self::ConcurrentUpdate,
-            #[cfg(feature = "federation")]
+            #[cfg(feature = "federation-wallet")]
             crate::database::Error::Federation(error) => Self::Federation(error),
             db_error => Self::Database(db_error),
         }

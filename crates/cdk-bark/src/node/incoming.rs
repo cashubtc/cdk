@@ -207,9 +207,9 @@ pub async fn advance_federated_bark_mint_quote(
             let wait_timer = super::latency::FederationLatencyTimer::start(
                 super::latency::FederationLatencyCorrelation::Action,
                 wait_target.action_id.to_string(),
-                super::latency::FederationLatencyBackend::Bark,
+                super::latency::BARK_BACKEND,
                 super::latency::FederationLatencyDirection::Incoming,
-                super::latency::FederationLatencyPhase::BarkReceiveServerWait,
+                super::latency::BARK_RECEIVE_SERVER_WAIT,
             );
             let wait_result = runtime
                 .wait_for_receive_update(&wait_target.intent, &wait_target.prepared)
@@ -309,9 +309,9 @@ async fn advance_federated_bark_mint_quote_inner(
     let projection_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Quote,
         quote_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Incoming,
-        super::latency::FederationLatencyPhase::BarkProjectionReady,
+        super::latency::BARK_PROJECTION_READY,
     );
     let projection_result =
         super::projection::federation_bark_ready_indexed_projection(state.mint(), runtime).await;
@@ -505,9 +505,9 @@ async fn advance_receive_prepared(
             let observation_timer = super::latency::FederationLatencyTimer::start(
                 super::latency::FederationLatencyCorrelation::Action,
                 action.action_id.to_string(),
-                super::latency::FederationLatencyBackend::Bark,
+                super::latency::BARK_BACKEND,
                 super::latency::FederationLatencyDirection::Incoming,
-                super::latency::FederationLatencyPhase::BarkReceiveHtlcObservation,
+                super::latency::BARK_RECEIVE_HTLC_OBSERVATION,
             );
             let observation_result = runtime
                 .observe_receive_htlcs(
@@ -629,9 +629,9 @@ async fn advance_receive_claim_execution(
     let claim_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         action.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Incoming,
-        super::latency::FederationLatencyPhase::BarkReceiveClaim,
+        super::latency::BARK_RECEIVE_CLAIM,
     );
     let claim_result = runtime
         .execute_receive_claim(intent, prepared, plan_entry.clone(), authorization_entry)
@@ -768,9 +768,9 @@ async fn advance_receive_claim_execution(
             let acknowledge_timer = super::latency::FederationLatencyTimer::start(
                 super::latency::FederationLatencyCorrelation::Action,
                 action.action_id.to_string(),
-                super::latency::FederationLatencyBackend::Bark,
+                super::latency::BARK_BACKEND,
                 super::latency::FederationLatencyDirection::Incoming,
-                super::latency::FederationLatencyPhase::BarkReceiveAcknowledge,
+                super::latency::BARK_RECEIVE_ACKNOWLEDGE,
             );
             let acknowledge_result = runtime.acknowledge_receive_claim(intent, prepared).await;
             acknowledge_timer.finish(super::latency::FederationLatencyOutcome::from_success(
@@ -947,9 +947,9 @@ pub async fn advance_federated_bark_receive_intent(
     let projection_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Incoming,
-        super::latency::FederationLatencyPhase::BarkProjectionReady,
+        super::latency::BARK_PROJECTION_READY,
     );
     let projection_result =
         super::projection::federation_bark_ready_indexed_projection(state.mint(), runtime).await;
@@ -1162,9 +1162,9 @@ async fn accepted_invoice(
     let secret_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         intent.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Incoming,
-        super::latency::FederationLatencyPhase::BarkSecretReplication,
+        super::latency::BARK_SECRET_REPLICATION,
     );
     let secret_result = FederationBarkReceiveSecretCoordinator::new(peer_client.as_ref())
         .distribute(
@@ -1359,9 +1359,9 @@ async fn prepare_invoice_for_intent(
     let invoice_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         intent.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Incoming,
-        super::latency::FederationLatencyPhase::BarkInvoicePreparation,
+        super::latency::BARK_INVOICE_PREPARATION,
     );
     let prepared_result = runtime
         .prepare_receive_invoice(execution_actor, intent_operation_id, intent)

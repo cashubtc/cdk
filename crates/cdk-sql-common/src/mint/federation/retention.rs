@@ -197,28 +197,28 @@ where
 /// A melt saga finalizes against its operation's entry, and a Bark action
 /// reads its plan entries until it is retired (a final phase, and its bound
 /// quote settled): observations of a finished payment still read the plan
-/// until the quote is paid. A retired action is never read again. The table
-/// exists whether or not Bark is built.
+/// Smallest journal index still needed by live local state or registered SQL extensions.
 pub(super) async fn federation_live_state_retention_pin<C>(
     connection: &C,
 ) -> Result<Option<u64>, Error>
 where
     C: DatabaseExecutor,
 {
-    let mut pins = Vec::with_capacity(2);
-    for sql in [
+    let mut pins = Vec::new();
+    let mut pin_queries: Vec<&'static str> = vec![
         r#"
         SELECT MIN(j.operation_index)
         FROM saga_state AS s
         INNER JOIN federation_journal_entries AS j
             ON j.operation_id = s.federation_operation_id
         "#,
-        r#"
-        SELECT MIN(origin_operation_index)
-        FROM federation_bark_actions
-        WHERE retired_operation_index IS NULL
-        "#,
-    ] {
+    ];
+    for extension in super::extensions::FEDERATION_SQL_EXTENSIONS {
+        if let Some(sql) = extension.live_state_pin_sql {
+            pin_queries.push(sql);
+        }
+    }
+    for sql in pin_queries {
         let pin = query(sql)?
             .fetch_one(connection)
             .await?
@@ -234,8 +234,8 @@ where
     Ok(pins.into_iter().min())
 }
 
-/// Tables a member reset empties, children before the rows they reference.
-/// Every table exists whether or not Bark is built.
+/// Core federation and mint tables a member reset empties, children before parents.
+/// Extension tables are contributed via [`super::extensions::FEDERATION_SQL_EXTENSIONS`].
 const FEDERATION_MEMBER_RESET_TABLES: &[&str] = &[
     // Federation consensus history and checkpoints.
     "federation_journal_conflict_keys",
@@ -254,12 +254,6 @@ const FEDERATION_MEMBER_RESET_TABLES: &[&str] = &[
     "federation_materialized_state_keys",
     "federation_payment_observations",
     "federation_signature_shares",
-    "federation_bark_transitions",
-    "federation_bark_observations",
-    "federation_bark_reservations",
-    "federation_bark_derivation_allocations",
-    "federation_bark_vtxos",
-    "federation_bark_actions",
     // Mint business rows.
     "mint_quote_payments",
     "mint_quote_issued",
@@ -273,30 +267,38 @@ const FEDERATION_MEMBER_RESET_TABLES: &[&str] = &[
     "mint_quote",
 ];
 
-/// Key-value namespaces a member reset empties: the consensus projections,
-/// the federation payment schedule and the Bark replay markers.
-const FEDERATION_MEMBER_RESET_KV_NAMESPACES: &[&str] =
-    &["federation", "cdk_federation", "cdk_bark"];
+/// Core key-value namespaces a member reset empties.
+/// Extension KV namespaces are contributed via [`super::extensions::FEDERATION_SQL_EXTENSIONS`].
+const FEDERATION_MEMBER_RESET_KV_NAMESPACES: &[&str] = &["federation", "cdk_federation"];
 
 pub(super) async fn reset_federation_member_state_rows<C>(connection: &C) -> Result<u64, Error>
 where
     C: DatabaseExecutor,
 {
     let mut deleted = 0_u64;
-    for table in FEDERATION_MEMBER_RESET_TABLES {
+    let mut tables: Vec<&'static str> = Vec::new();
+    for extension in super::extensions::FEDERATION_SQL_EXTENSIONS {
+        tables.extend_from_slice(extension.reset_tables);
+    }
+    tables.extend_from_slice(FEDERATION_MEMBER_RESET_TABLES);
+    for table in tables {
         let rows = query(&format!("DELETE FROM {table}"))?
             .execute(connection)
             .await?;
         deleted = deleted.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
     }
-    for namespace in FEDERATION_MEMBER_RESET_KV_NAMESPACES {
+    let mut namespaces: Vec<&'static str> = FEDERATION_MEMBER_RESET_KV_NAMESPACES.to_vec();
+    for extension in super::extensions::FEDERATION_SQL_EXTENSIONS {
+        namespaces.extend_from_slice(extension.reset_kv_namespaces);
+    }
+    for namespace in namespaces {
         let rows = query(
             r#"
             DELETE FROM kv_store
             WHERE primary_namespace = :primary_namespace
             "#,
         )?
-        .bind("primary_namespace", *namespace)
+        .bind("primary_namespace", namespace)
         .execute(connection)
         .await?;
         deleted = deleted.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
@@ -335,33 +337,15 @@ where
     .execute(connection)
     .await?;
     let mut deleted = u64::try_from(rows).unwrap_or(u64::MAX);
-    // Transitions and observations of Bark actions retired below the floor;
-    // the action row stays as the guard against replays. The tables exist
-    // whether or not Bark is built.
-    for table in [
-        "federation_bark_transitions",
-        "federation_bark_observations",
-    ] {
-        let sql = format!(
-            r#"
-            DELETE FROM {table}
-            WHERE operation_id IN (
-                SELECT r.operation_id
-                FROM {table} AS r
-                INNER JOIN federation_bark_actions AS a
-                    ON a.action_id = r.action_id
-                WHERE a.retired_operation_index < :floor
-                ORDER BY r.operation_index ASC
-                LIMIT :limit
-            )
-            "#
-        );
-        let rows = query(&sql)?
-            .bind("floor", floor as i64)
-            .bind("limit", limit)
-            .execute(connection)
-            .await?;
-        deleted = deleted.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+    for extension in super::extensions::FEDERATION_SQL_EXTENSIONS {
+        for hook in extension.terminal_prune_hooks {
+            let rows = query(hook.delete_sql)?
+                .bind("floor", floor as i64)
+                .bind("limit", limit)
+                .execute(connection)
+                .await?;
+            deleted = deleted.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+        }
     }
     Ok(deleted)
 }

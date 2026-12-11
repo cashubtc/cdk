@@ -47,13 +47,13 @@ fn validate_transition_header_common(
     reason: &'static str,
 ) -> Result<()> {
     let expected_signers = action_custody_signers(action, plan)?;
-    if plan.kind != expected_kind
+    if plan.kind() != expected_kind
         || action.action_id != plan.action_id
-        || action.quote != plan.quote
-        || action.payment_hash != plan.payment_hash
+        || action.quote.as_deref() != plan.quote()
+        || action.payment_hash != plan.payment_hash()
         || transition.action_id != plan.action_id
-        || transition.quote != plan.quote
-        || transition.payment_hash != plan.payment_hash
+        || transition.quote.as_deref() != plan.quote()
+        || transition.payment_hash != plan.payment_hash()
         || transition.plan_operation_id != plan_operation_id
         || transition.actor != action.actor
         || transition.attempt != action.attempt
@@ -143,8 +143,8 @@ pub fn validate_maintenance_transition_header(
         expected_kind,
         "maintenance transition differs from its accepted plan",
     )?;
-    if plan.quote.is_some()
-        || plan.payment_hash.is_some()
+    if plan.quote().is_some()
+        || plan.payment_hash().is_some()
         || transition.external_id != plan.external_id
         || transition.request_hash
             != FederationBarkOperation::ActionPlan(plan.clone()).commitment()?
@@ -163,13 +163,13 @@ pub fn validate_maintenance_trigger_quorum(
     plan: &FederationBarkActionPlan,
 ) -> Result<()> {
     let commitment = FederationBarkOperation::ActionPlan(plan.clone()).commitment()?;
-    let amount = if plan.kind == FederationBarkActionKind::Refresh {
+    let amount = if plan.kind() == FederationBarkActionKind::Refresh {
         plan.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
             sum.checked_add(input.amount)
                 .ok_or_else(|| invalid_state("maintenance quorum amount overflow"))
         })?
     } else {
-        plan.external_amount
+        plan.external_amount()
     };
     let observers = observations
         .iter()
@@ -178,7 +178,7 @@ pub fn validate_maintenance_trigger_quorum(
                 if observation.action_id == plan.action_id
                     && observation.status == FederationBarkObservationStatus::Accepted
                     && observation.amount == amount
-                    && observation.fee == plan.fee_amount
+                    && observation.fee == plan.fee_amount()
                     && observation.result_hash == commitment =>
             {
                 Some(observation.observer)
@@ -218,8 +218,7 @@ pub fn validate_refresh_completed_result(
         },
     )?;
     let output = plan
-        .outputs
-        .first()
+        .output()
         .ok_or_else(|| invalid_state("refresh output allocation is missing"))?;
     let output_amount = transition
         .vtxo_transitions
@@ -455,8 +454,7 @@ pub fn validate_revocation_completed_result(
         },
     )?;
     let output = plan
-        .outputs
-        .first()
+        .output()
         .ok_or_else(|| invalid_state("revocation output allocation is missing"))?;
     let outputs = transition
         .vtxo_transitions
@@ -505,7 +503,7 @@ pub fn validate_revocation_completed_result(
         action_id: plan.action_id,
         request_commitment: FederationBarkOperation::ActionPlan(plan.clone()).commitment()?,
         payment_hash: plan
-            .payment_hash
+            .payment_hash()
             .ok_or_else(|| invalid_state("revocation payment hash is missing"))?,
         input_vtxo_ids: plan.inputs.iter().map(|input| input.vtxo_id).collect(),
         output_vtxos,

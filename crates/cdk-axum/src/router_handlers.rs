@@ -245,9 +245,9 @@ async fn process_federation_swap(
     let timer = cdk::federation::latency::FederationLatencyTimer::start(
         cdk::federation::latency::FederationLatencyCorrelation::Operation,
         operation_id.to_string(),
-        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyBackend::CASHU,
         cdk::federation::latency::FederationLatencyDirection::Internal,
-        cdk::federation::latency::FederationLatencyPhase::CashuSwap,
+        cdk::federation::latency::FederationLatencyPhase::CASHU_SWAP,
     );
     let result = async {
         let response = state.submit_federation_envelope(envelope).await?;

@@ -11,6 +11,7 @@ mod encoding;
 mod operation;
 mod operator_status;
 mod projection;
+mod projection_engine;
 mod recovery;
 mod recovery_config;
 mod secret;
@@ -51,22 +52,22 @@ pub use self::operation::{
     federation_bark_signer_set_for_attempt, validate_federation_bark_application_operation,
     validate_federation_bark_lightning_send_expiry, validate_federation_bark_operation,
     FederationBarkActionId, FederationBarkActionKind, FederationBarkActionPlan,
-    FederationBarkActionTransition, FederationBarkArtifact, FederationBarkArtifactKind,
-    FederationBarkAuthorizationReference, FederationBarkCertifiedReceiveHtlcs,
-    FederationBarkConflictKey, FederationBarkCustodyProtocol, FederationBarkDigest,
-    FederationBarkExitRequest, FederationBarkExternalId, FederationBarkFrostAuthorization,
-    FederationBarkMemberObservation, FederationBarkObservationStatus, FederationBarkOperation,
-    FederationBarkOperationKind, FederationBarkOperationRecord, FederationBarkReceiveIntent,
-    FederationBarkReceivePrepared, FederationBarkReceiveProof,
-    FederationBarkReceiveSecretAcknowledgement, FederationBarkRefreshRequest,
-    FederationBarkSemanticPhase, FederationBarkUnit, FederationBarkVtxoId, FederationBarkVtxoInput,
-    FederationBarkVtxoLocator, FederationBarkVtxoOutput, FederationBarkVtxoState,
-    FederationBarkVtxoTransition, FEDERATION_BARK_AUTHORIZATION_VERSION,
-    FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU, FEDERATION_BARK_OPERATION_VERSION,
-    FEDERATION_MAX_BARK_ARTIFACT_AGGREGATE_BYTES, FEDERATION_MAX_BARK_ARTIFACT_BYTES,
-    FEDERATION_MAX_BARK_AUTHORIZATION_BYTES, FEDERATION_MAX_BARK_COLLECTION_ENTRIES,
-    FEDERATION_MAX_BARK_DESCRIPTION_BYTES, FEDERATION_MAX_BARK_INVOICE_BYTES,
-    FEDERATION_MAX_BARK_LIGHTNING_SEND_EXPIRY_EXTENSION_BLOCKS,
+    FederationBarkActionPlanPayload, FederationBarkActionTransition, FederationBarkArtifact,
+    FederationBarkArtifactKind, FederationBarkAuthorizationReference,
+    FederationBarkCertifiedReceiveHtlcs, FederationBarkConflictKey, FederationBarkCustodyProtocol,
+    FederationBarkDigest, FederationBarkExitRequest, FederationBarkExternalId,
+    FederationBarkFrostAuthorization, FederationBarkMemberObservation,
+    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkOperationKind,
+    FederationBarkOperationRecord, FederationBarkReceiveIntent, FederationBarkReceivePrepared,
+    FederationBarkReceiveProof, FederationBarkReceiveSecretAcknowledgement,
+    FederationBarkRefreshRequest, FederationBarkSemanticPhase, FederationBarkUnit,
+    FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoLocator,
+    FederationBarkVtxoOutput, FederationBarkVtxoState, FederationBarkVtxoTransition,
+    FEDERATION_BARK_AUTHORIZATION_VERSION, FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
+    FEDERATION_BARK_OPERATION_VERSION, FEDERATION_MAX_BARK_ARTIFACT_AGGREGATE_BYTES,
+    FEDERATION_MAX_BARK_ARTIFACT_BYTES, FEDERATION_MAX_BARK_AUTHORIZATION_BYTES,
+    FEDERATION_MAX_BARK_COLLECTION_ENTRIES, FEDERATION_MAX_BARK_DESCRIPTION_BYTES,
+    FEDERATION_MAX_BARK_INVOICE_BYTES, FEDERATION_MAX_BARK_LIGHTNING_SEND_EXPIRY_EXTENSION_BLOCKS,
     FEDERATION_MAX_BARK_OPERATION_BYTES, FEDERATION_MAX_BARK_REFRESH_INPUTS,
     FEDERATION_MAX_BARK_REFRESH_INPUT_ARTIFACT_BYTES,
 };
@@ -82,6 +83,9 @@ pub use self::projection::{
     FederationBarkDerivationAllocationRecord, FederationBarkObservationRecord,
     FederationBarkProjectionSnapshot, FederationBarkReservationRecord,
     FederationBarkTransitionRecord, FederationBarkVtxoRecord,
+};
+pub use self::projection_engine::{
+    apply_bark_projection_operation, install_bark_projection_rows, FederationBarkProjectionStorage,
 };
 pub use self::recovery::{
     FederationBarkCpfpPackage, FederationBarkCpfpPackageSet, FederationBarkCpfpPublication,

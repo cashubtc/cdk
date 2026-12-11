@@ -25,9 +25,8 @@ use cdk_common::federation::{
     FederationStateTable, FederationStateTransferWindow, FederationTransactionState,
     FEDERATION_STATE_PRIMARY_NAMESPACE,
 };
-use cdk_common::mint::{MeltPaymentRequest, MeltQuote, MintQuote, Operation, OperationKind};
-use cdk_common::nuts::{BlindedMessage, MeltQuoteState, PaymentMethod, State};
-use cdk_common::payment::PaymentIdentifier;
+use cdk_common::mint::{MeltQuote, MintQuote, Operation};
+use cdk_common::nuts::{BlindedMessage, MeltQuoteState, State};
 use cdk_common::{Amount, CurrencyUnit, Id, Proof, PublicKey};
 #[cfg(feature = "federation-bark")]
 use cdk_federation_bark::FederationBarkRecoveryState;
@@ -35,9 +34,11 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::state_transfer::{
-    payment_observation_row, transfer_invalid, BARK_TABLE_PREFIX, BLIND_SIGNATURES,
+    payment_observation_row, transfer_invalid, BlindSignatureRowRecord,
+    CompletedOperationRowRecord, KeysetRowRecord, MeltQuoteRowRecord, MintQuoteRowRecord,
+    PaymentObservationRowRecord, ProofRowRecord, BARK_TABLE_PREFIX, BLIND_SIGNATURES,
     COMPLETED_OPERATIONS, FEDERATION_KEYSETS, FROST_APPLICATION_CONFIG, FROST_ROOT_PUBLIC_CONFIG,
-    MELT_QUOTES, MINT_QUOTES, PAYMENT_OBSERVATIONS, PROOF_STATES,
+    MELT_QUOTES, MINT_QUOTES, PAYLOAD_JSON_FIELD, PAYMENT_OBSERVATIONS, PROOF_STATES,
 };
 use super::FederationRuntimeConfig;
 use crate::mint::{Mint, QuoteId};
@@ -86,48 +87,12 @@ fn field<'a>(row: &'a FederationMaterializedStateRow, name: &str) -> Result<&'a 
         .ok_or_else(|| transfer_invalid("snapshot row lacks a field"))
 }
 
-fn parsed<T>(row: &FederationMaterializedStateRow, name: &str) -> Result<T, Error>
-where
-    T: FromStr,
-{
-    field(row, name)?
-        .parse()
-        .map_err(|_| transfer_invalid("snapshot row field does not parse"))
-}
-
-fn optional_parsed<T>(row: &FederationMaterializedStateRow, name: &str) -> Result<Option<T>, Error>
-where
-    T: FromStr,
-{
-    match field(row, name)? {
-        "" => Ok(None),
-        value => value
-            .parse()
-            .map(Some)
-            .map_err(|_| transfer_invalid("snapshot row field does not parse")),
-    }
-}
-
-fn optional_string(
-    row: &FederationMaterializedStateRow,
-    name: &str,
-) -> Result<Option<String>, Error> {
-    Ok(match field(row, name)? {
-        "" => None,
-        value => Some(value.to_string()),
-    })
-}
-
-fn json_field<T>(row: &FederationMaterializedStateRow, name: &str) -> Result<T, Error>
+fn decode_payload<T>(row: &FederationMaterializedStateRow) -> Result<T, Error>
 where
     T: serde::de::DeserializeOwned,
 {
-    serde_json::from_str(field(row, name)?)
-        .map_err(|_| transfer_invalid("snapshot row JSON field does not decode"))
-}
-
-fn is_missing(row: &FederationMaterializedStateRow) -> bool {
-    row.fields.get("missing").map(String::as_str) == Some("true")
+    serde_json::from_str(field(row, PAYLOAD_JSON_FIELD)?)
+        .map_err(|_| transfer_invalid("snapshot row JSON payload does not decode"))
 }
 
 fn quote_id(value: &str) -> Result<QuoteId, Error> {
@@ -145,12 +110,12 @@ impl InstallPlan {
                 ));
             }
             match row.table.as_str() {
-                FROST_ROOT_PUBLIC_CONFIG => plan
-                    .frost_root_public_configs
-                    .push(json_field(row, "payload_json")?),
-                FROST_APPLICATION_CONFIG => plan
-                    .frost_application_configs
-                    .push(json_field(row, "payload_json")?),
+                FROST_ROOT_PUBLIC_CONFIG => {
+                    plan.frost_root_public_configs.push(decode_payload(row)?)
+                }
+                FROST_APPLICATION_CONFIG => {
+                    plan.frost_application_configs.push(decode_payload(row)?)
+                }
                 table
                     if table == FederationAddressAllocationState::SECONDARY_NAMESPACE
                         || table == FederationChainObservationState::SECONDARY_NAMESPACE
@@ -216,29 +181,26 @@ fn validate_projection_rows(namespace: &str, rows: &FederationStateRows) -> Resu
 fn completed_operation(
     row: &FederationMaterializedStateRow,
 ) -> Result<(FederationOperationId, Option<Operation>), Error> {
-    let operation_id: FederationOperationId = parsed(row, "federation_operation_id")?;
-    let operation_uuid = operation_id.mint_operation_uuid();
+    let record: CompletedOperationRowRecord = decode_payload(row)?;
+    let operation_uuid = record.federation_operation_id.mint_operation_uuid();
     if row.key != operation_uuid.to_string() {
         return Err(transfer_invalid(
             "completed operation key does not match its operation",
         ));
     }
-    if is_missing(row) {
-        return Ok((operation_id, None));
-    }
+    let Some(details) = record.details else {
+        return Ok((record.federation_operation_id, None));
+    };
     let mut operation = Operation::new(
         operation_uuid,
-        parsed::<OperationKind>(row, "kind")?,
-        Amount::from(parsed::<u64>(row, "total_issued")?),
-        Amount::from(parsed::<u64>(row, "total_redeemed")?),
-        Amount::from(parsed::<u64>(row, "fee_collected")?),
-        optional_parsed(row, "completed_at")?,
-        optional_parsed::<PaymentMethod>(row, "payment_method")?,
+        details.kind,
+        Amount::from(details.total_issued),
+        Amount::from(details.total_redeemed),
+        Amount::from(details.fee_collected),
+        details.completed_at,
+        details.payment_method,
     );
-    match (
-        optional_parsed::<u64>(row, "payment_amount")?,
-        optional_parsed::<u64>(row, "payment_fee")?,
-    ) {
+    match (details.payment_amount, details.payment_fee) {
         (Some(amount), Some(fee)) => {
             operation.set_payment_details(Amount::from(amount), Amount::from(fee))
         }
@@ -249,47 +211,41 @@ fn completed_operation(
             ))
         }
     }
-    Ok((operation_id, Some(operation)))
+    Ok((record.federation_operation_id, Some(operation)))
 }
 
 fn keyset(
     row: &FederationMaterializedStateRow,
 ) -> Result<(u64, FederationOperationId, FederatedKeyset), Error> {
-    let keyset = FederatedKeyset {
-        id: Id::from_str(&row.key).map_err(|_| transfer_invalid("keyset row has an invalid id"))?,
-        unit: parsed(row, "unit")?,
-        active: parsed(row, "active")?,
-        input_fee_ppk: parsed(row, "input_fee_ppk")?,
-        final_expiry: optional_parsed(row, "final_expiry")?,
-        aggregate_keys: json_field(row, "aggregate_keys")?,
-        public_shares: json_field(row, "public_shares")?,
-    };
-    Ok((
-        parsed(row, "operation_index")?,
-        parsed(row, "operation_id")?,
-        keyset,
-    ))
+    let record: KeysetRowRecord = decode_payload(row)?;
+    let key_id =
+        Id::from_str(&row.key).map_err(|_| transfer_invalid("keyset row has an invalid id"))?;
+    if record.keyset.id != key_id {
+        return Err(transfer_invalid("keyset row key does not match its id"));
+    }
+    Ok((record.operation_index, record.operation_id, record.keyset))
 }
 
 fn mint_quote(
     row: &FederationMaterializedStateRow,
 ) -> Result<(String, Option<MintQuoteInstall>), Error> {
-    if is_missing(row) {
+    let Some(record): Option<MintQuoteRowRecord> = decode_payload(row)? else {
         return Ok((row.key.clone(), None));
-    }
-    let unit: CurrencyUnit = parsed(row, "unit")?;
-    let request_lookup_id: PaymentIdentifier = json_field(row, "request_lookup_id")?;
+    };
+    let unit = record.unit;
     let quote = MintQuote::new(
         Some(quote_id(&row.key)?),
-        field(row, "request")?.to_string(),
+        record.request,
         unit.clone(),
-        optional_parsed::<u64>(row, "amount")?.map(|amount| Amount::new(amount, unit.clone())),
-        parsed(row, "expiry")?,
-        request_lookup_id,
-        optional_parsed::<PublicKey>(row, "pubkey")?,
+        record
+            .amount
+            .map(|amount| Amount::new(amount, unit.clone())),
+        record.expiry,
+        record.request_lookup_id,
+        record.pubkey,
         Amount::new(0, unit.clone()),
         Amount::new(0, unit.clone()),
-        parsed(row, "payment_method")?,
+        record.payment_method,
         // Creation time and extra fields can differ on the member that
         // created the quote, so they are not part of the signed state.
         0,
@@ -298,55 +254,46 @@ fn mint_quote(
         Vec::new(),
         None,
     );
-    let amount_paid = Amount::new(parsed(row, "amount_paid")?, unit.clone());
-    let amount_issued = Amount::new(parsed(row, "amount_issued")?, unit);
-    let internal_settlements = match row.fields.get("internal_settlements") {
-        Some(raw) => serde_json::from_str::<Vec<(String, u64)>>(raw)
-            .map_err(|_| transfer_invalid("snapshot row internal_settlements does not decode"))?,
-        None => Vec::new(),
-    };
     Ok((
         row.key.clone(),
         Some(MintQuoteInstall {
             quote,
-            amount_paid,
-            amount_issued,
-            internal_settlements,
+            amount_paid: Amount::new(record.amount_paid, unit.clone()),
+            amount_issued: Amount::new(record.amount_issued, unit),
+            internal_settlements: record.internal_settlements,
         }),
     ))
 }
 
 fn melt_quote(row: &FederationMaterializedStateRow) -> Result<(String, Option<MeltQuote>), Error> {
-    if is_missing(row) {
+    let Some(record): Option<MeltQuoteRowRecord> = decode_payload(row)? else {
         return Ok((row.key.clone(), None));
-    }
-    let state: MeltQuoteState = parsed(row, "state")?;
-    if state == MeltQuoteState::Pending {
+    };
+    if record.state == MeltQuoteState::Pending {
         return Err(transfer_invalid(
             "snapshot holds an in-flight melt, which a state transfer cannot install yet",
         ));
     }
-    let request: MeltPaymentRequest = json_field(row, "request_json")?;
     let quote = MeltQuote::from_db(
         quote_id(&row.key)?,
-        parsed(row, "unit")?,
-        request,
-        parsed(row, "amount")?,
-        parsed(row, "fee_reserve")?,
-        state,
-        parsed(row, "expiry")?,
-        optional_string(row, "payment_proof")?,
+        record.unit,
+        record.request,
+        record.amount,
+        record.fee_reserve,
+        record.state,
+        record.expiry,
+        record.payment_proof,
         // The paying member's processor rewrites the lookup id, so it is not
         // part of the signed state.
         None,
-        json_field(row, "options")?,
-        parsed(row, "created_time")?,
+        record.options,
+        record.created_time,
         None,
-        parsed(row, "payment_method")?,
-        json_field(row, "extra_json")?,
-        optional_parsed(row, "estimated_blocks")?,
-        json_field(row, "fee_options")?,
-        optional_parsed(row, "selected_fee_index")?,
+        record.payment_method,
+        record.extra_json,
+        record.estimated_blocks,
+        record.fee_options,
+        record.selected_fee_index,
     )?;
     Ok((row.key.clone(), Some(quote)))
 }
@@ -360,13 +307,14 @@ fn payment_observation(
         .ok_or_else(|| transfer_invalid("payment observation row has no observation"))?;
     let observation: FederationPaymentObservation = serde_json::from_str(attachment)
         .map_err(|_| transfer_invalid("payment observation attachment does not decode"))?;
+    let record: PaymentObservationRowRecord = decode_payload(&snapshot_row.row)?;
     let stored = FederationStoredPaymentObservation {
         record: FederationPaymentObservationRecord {
-            operation_id: parsed(&snapshot_row.row, "operation_id")?,
-            operation_index: parsed(&snapshot_row.row, "operation_index")?,
+            operation_id: record.operation_id,
+            operation_index: record.operation_index,
             observation,
         },
-        terminal_operation_index: optional_parsed(&snapshot_row.row, "terminal_operation_index")?,
+        terminal_operation_index: record.terminal_operation_index,
     };
     // Re-encoding checks the attachment against the row's evidence hash and
     // every other field the row carries.
@@ -381,24 +329,26 @@ fn payment_observation(
 fn proof(row: &FederationMaterializedStateRow) -> Result<(PublicKey, Option<ProofInstall>), Error> {
     let y = PublicKey::from_hex(&row.key)
         .map_err(|_| transfer_invalid("proof row has an invalid Y"))?;
-    if is_missing(row) {
+    let Some(record): Option<ProofRowRecord> = decode_payload(row)? else {
         return Ok((y, None));
-    }
-    let state: State = parsed(row, "state")?;
-    if state != State::Spent {
+    };
+    if record.state != State::Spent {
         return Err(transfer_invalid(
             "snapshot holds a proof that is not spent, which a state transfer cannot install yet",
         ));
     }
-    let proof: Proof = json_field(row, "proof")?;
-    if proof.y()? != y {
+    if record.proof.y()? != y {
         return Err(transfer_invalid("proof row key is not the proof's Y"));
     }
-    let operation_uuid = Uuid::from_str(field(row, "operation_uuid")?)
-        .map_err(|_| transfer_invalid("proof row has an invalid operation"))?;
+    let operation_uuid = record
+        .operation_uuid
+        .ok_or_else(|| transfer_invalid("proof row has an invalid operation"))?;
+    let operation_kind = record
+        .operation_kind
+        .ok_or_else(|| transfer_invalid("proof row has an invalid operation kind"))?;
     let operation = Operation::new(
         operation_uuid,
-        parsed(row, "operation_kind")?,
+        operation_kind,
         Amount::ZERO,
         Amount::ZERO,
         Amount::ZERO,
@@ -408,10 +358,8 @@ fn proof(row: &FederationMaterializedStateRow) -> Result<(PublicKey, Option<Proo
     Ok((
         y,
         Some(ProofInstall {
-            proof,
-            quote_id: optional_string(row, "quote_id")?
-                .map(|quote| quote_id(&quote))
-                .transpose()?,
+            proof: record.proof,
+            quote_id: record.quote_id.map(|quote| quote_id(&quote)).transpose()?,
             operation,
         }),
     ))
@@ -422,23 +370,23 @@ fn blind_signature(
 ) -> Result<(PublicKey, Option<BlindSignatureInstall>), Error> {
     let blinded_message = PublicKey::from_hex(&row.key)
         .map_err(|_| transfer_invalid("blind signature row has an invalid blinded message"))?;
-    if is_missing(row) {
+    let Some(record): Option<BlindSignatureRowRecord> = decode_payload(row)? else {
         return Ok((blinded_message, None));
-    }
+    };
+    let operation_id = record
+        .operation_id
+        .ok_or_else(|| transfer_invalid("blind signature row lacks operation id"))?;
+    let output_index = record
+        .output_index
+        .ok_or_else(|| transfer_invalid("blind signature row lacks output index"))?;
     Ok((
         blinded_message,
         Some(BlindSignatureInstall {
-            output: BlindedMessage::new(
-                parsed(row, "amount")?,
-                parsed(row, "keyset_id")?,
-                blinded_message,
-            ),
-            quote_id: optional_string(row, "quote_id")?
-                .map(|quote| quote_id(&quote))
-                .transpose()?,
-            operation_id: parsed(row, "operation_id")?,
-            output_index: parsed(row, "output_index")?,
-            accepted_operation_index: optional_parsed(row, "accepted_operation_index")?,
+            output: BlindedMessage::new(record.amount, record.keyset_id, blinded_message),
+            quote_id: record.quote_id.map(|quote| quote_id(&quote)).transpose()?,
+            operation_id,
+            output_index,
+            accepted_operation_index: record.accepted_operation_index,
         }),
     ))
 }

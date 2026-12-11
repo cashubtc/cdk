@@ -165,7 +165,7 @@ impl FederatedBarkRecoveryDriver {
                     }
                 }
                 FederationBarkOperation::ActionPlan(plan)
-                    if plan.kind == FederationBarkActionKind::IncomingClaim =>
+                    if plan.kind() == FederationBarkActionKind::IncomingClaim =>
                 {
                     let Some((intent, _, prepared)) = self
                         .receive_replay_context(source, &projection, plan.action_id)
@@ -188,10 +188,10 @@ impl FederatedBarkRecoveryDriver {
                     }
                 }
                 FederationBarkOperation::ActionPlan(plan)
-                    if plan.kind == FederationBarkActionKind::LightningSend =>
+                    if plan.kind() == FederationBarkActionKind::LightningSend =>
                 {
                     let quote = source
-                        .replay_melt_quote(plan.quote.as_deref().ok_or(Error::SendPlanInvalid)?)
+                        .replay_melt_quote(plan.quote().ok_or(Error::SendPlanInvalid)?)
                         .await?;
                     if self
                         .runtime
@@ -293,11 +293,7 @@ impl FederatedBarkRecoveryDriver {
             Error::SendReconciliationFailed,
         )?;
         let quote = source
-            .replay_melt_quote(
-                plan.quote
-                    .as_deref()
-                    .ok_or(Error::SendReconciliationFailed)?,
-            )
+            .replay_melt_quote(plan.quote().ok_or(Error::SendReconciliationFailed)?)
             .await?;
         let snapshot = projection.snapshot();
         let replay = match transition.phase {

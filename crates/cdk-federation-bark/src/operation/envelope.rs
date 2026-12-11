@@ -127,10 +127,10 @@ fn bark_state_keys(
                 push("bark_vtxo", input.vtxo_id.to_string())?;
                 push("bark_reservation", input.vtxo_id.to_string())?;
             }
-            for output in &plan.outputs {
+            for output in plan.outputs() {
                 push("bark_derivation_allocation", output.locator.to_string())?;
             }
-            if let Some(locator) = plan.revocation_locator {
+            if let Some(locator) = plan.revocation_locator() {
                 push("bark_derivation_allocation", locator.to_string())?;
             }
         }

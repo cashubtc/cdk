@@ -17,11 +17,11 @@ path = "src/main.rs"
 anyhow.workspace = true
 arboard = { version = "3.6.1", default-features = false }
 bip39.workspace = true
-cdk = { workspace = true, features = ["wallet", "federation", "iroh"] }
-cdk-common = { workspace = true, features = ["wallet", "federation"] }
+cdk = { workspace = true, default-features = false, features = ["wallet", "federation-wallet", "iroh"] }
+cdk-common = { workspace = true, default-features = false, features = ["wallet", "federation-wallet"] }
 cdk-http-client = { workspace = true, features = ["bitreq"] }
 cdk-iroh.workspace = true
-cdk-sqlite = { workspace = true, features = ["wallet", "federation"] }
+cdk-sqlite = { workspace = true, features = ["wallet"] }
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
 home.workspace = true

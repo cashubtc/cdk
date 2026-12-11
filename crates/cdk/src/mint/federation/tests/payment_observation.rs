@@ -304,81 +304,6 @@ fn bark_result_records_materialize_only_after_distinct_inner_quorum() {
     .is_empty());
 }
 
-/// Payment backend double whose incoming status returns one fixed,
-/// deliberately ordered payment list, to reproduce backend return-order
-/// dependence in settlement identity selection.
-struct OrderedIncomingPaymentProcessor {
-    payments: Vec<WaitPaymentResponse>,
-}
-
-#[async_trait]
-impl MintPayment for OrderedIncomingPaymentProcessor {
-    type Err = payment::Error;
-
-    async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor.get_settings().await
-    }
-
-    async fn create_incoming_payment_request(
-        &self,
-        options: IncomingPaymentOptions,
-    ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .create_incoming_payment_request(options)
-            .await
-    }
-
-    async fn get_payment_quote(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<PaymentQuoteResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .get_payment_quote(unit, options)
-            .await
-    }
-
-    async fn make_payment(
-        &self,
-        unit: &CurrencyUnit,
-        options: OutgoingPaymentOptions,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .make_payment(unit, options)
-            .await
-    }
-
-    async fn wait_payment_event(
-        &self,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Event> + Send>>, Self::Err> {
-        BackendAgnosticPaymentProcessor.wait_payment_event().await
-    }
-
-    fn is_payment_event_stream_active(&self) -> bool {
-        BackendAgnosticPaymentProcessor.is_payment_event_stream_active()
-    }
-
-    fn cancel_payment_event_stream(&self) {
-        BackendAgnosticPaymentProcessor.cancel_payment_event_stream();
-    }
-
-    async fn check_incoming_payment_status(
-        &self,
-        _payment_identifier: &PaymentIdentifier,
-    ) -> Result<Vec<WaitPaymentResponse>, Self::Err> {
-        Ok(self.payments.clone())
-    }
-
-    async fn check_outgoing_payment(
-        &self,
-        payment_identifier: &PaymentIdentifier,
-    ) -> Result<MakePaymentResponse, Self::Err> {
-        BackendAgnosticPaymentProcessor
-            .check_outgoing_payment(payment_identifier)
-            .await
-    }
-}
-
 fn ordered_payment(payment_id: &str, amount_sat: u64) -> WaitPaymentResponse {
     WaitPaymentResponse {
         payment_identifier: PaymentIdentifier::CustomId("shared-invoice".to_string()),
@@ -394,22 +319,18 @@ async fn mint_payment_observation_identity_is_canonical_across_backend_orderings
     let second_config = configs.remove(0);
     let (first_mint, _first_store) = federated_test_mint_with_payment_processor(
         first_config.clone(),
-        Arc::new(OrderedIncomingPaymentProcessor {
-            payments: vec![
-                ordered_payment("payment-a", 60),
-                ordered_payment("payment-b", 60),
-            ],
-        }),
+        Arc::new(MockMintPayment::with_fixed_incoming(vec![
+            ordered_payment("payment-a", 60),
+            ordered_payment("payment-b", 60),
+        ])),
     )
     .await;
     let (second_mint, _second_store) = federated_test_mint_with_payment_processor(
         second_config.clone(),
-        Arc::new(OrderedIncomingPaymentProcessor {
-            payments: vec![
-                ordered_payment("payment-b", 60),
-                ordered_payment("payment-a", 60),
-            ],
-        }),
+        Arc::new(MockMintPayment::with_fixed_incoming(vec![
+            ordered_payment("payment-b", 60),
+            ordered_payment("payment-a", 60),
+        ])),
     )
     .await;
 

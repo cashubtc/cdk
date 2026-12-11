@@ -11,7 +11,7 @@ license.workspace = true
 
 [features]
 default = []
-test-util = []
+test-util = ["cdk-common/test"]
 
 [dependencies]
 async-trait.workspace = true

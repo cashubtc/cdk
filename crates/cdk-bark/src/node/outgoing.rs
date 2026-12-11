@@ -141,9 +141,9 @@ async fn advance_federated_bark_melt_quote_inner(
     let projection_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Quote,
         quote_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Outgoing,
-        super::latency::FederationLatencyPhase::BarkProjectionReady,
+        super::latency::BARK_PROJECTION_READY,
     );
     // Accepted actions must remain recoverable when an earlier external action
     // requires recovery. The recovery gate still requires complete local replay.
@@ -334,9 +334,9 @@ async fn advance_send_planned(
     let htlc_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         ctx.action.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Outgoing,
-        super::latency::FederationLatencyPhase::BarkHtlcCosigning,
+        super::latency::BARK_HTLC_COSIGNING,
     );
     let htlc_result = ctx
         .runtime
@@ -388,12 +388,12 @@ async fn observe_send_terminal_timed(
     let terminal_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         ctx.action.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Outgoing,
         if wait_for_backend_update {
-            super::latency::FederationLatencyPhase::BarkLightningServerWait
+            super::latency::BARK_LIGHTNING_SERVER_WAIT
         } else {
-            super::latency::FederationLatencyPhase::BarkLightningTerminalPoll
+            super::latency::BARK_LIGHTNING_TERMINAL_POLL
         },
     );
     let status_result = ctx
@@ -521,9 +521,9 @@ async fn advance_send_htlcs_cosigned(
         let initiation_timer = super::latency::FederationLatencyTimer::start(
             super::latency::FederationLatencyCorrelation::Action,
             ctx.action.action_id.to_string(),
-            super::latency::FederationLatencyBackend::Bark,
+            super::latency::BARK_BACKEND,
             super::latency::FederationLatencyDirection::Outgoing,
-            super::latency::FederationLatencyPhase::BarkLightningInitiation,
+            super::latency::BARK_LIGHTNING_INITIATION,
         );
         let initiation_result = ctx
             .runtime
@@ -557,9 +557,9 @@ async fn advance_send_htlcs_cosigned(
             let validation_timer = super::latency::FederationLatencyTimer::start(
                 super::latency::FederationLatencyCorrelation::Action,
                 ctx.action.action_id.to_string(),
-                super::latency::FederationLatencyBackend::Bark,
+                super::latency::BARK_BACKEND,
                 super::latency::FederationLatencyDirection::Outgoing,
-                super::latency::FederationLatencyPhase::BarkResultValidation,
+                super::latency::BARK_RESULT_VALIDATION,
             );
             let observation_result = ctx
                 .runtime
@@ -651,9 +651,9 @@ async fn advance_payment_succeeded(
     let validation_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Action,
         ctx.action.action_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Outgoing,
-        super::latency::FederationLatencyPhase::BarkResultValidation,
+        super::latency::BARK_RESULT_VALIDATION,
     );
     let apply_result = ctx
         .runtime
@@ -908,9 +908,9 @@ async fn propose_new_lightning_send(
     let plan_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Quote,
         quote_id.to_string(),
-        super::latency::FederationLatencyBackend::Bark,
+        super::latency::BARK_BACKEND,
         super::latency::FederationLatencyDirection::Outgoing,
-        super::latency::FederationLatencyPhase::BarkSendPlanPreparation,
+        super::latency::BARK_SEND_PLAN_PREPARATION,
     );
     let expires_at = match runtime.lightning_send_expiry_height().await {
         Ok(expires_at) => expires_at,
@@ -936,7 +936,7 @@ async fn propose_new_lightning_send(
         plan_result.is_ok(),
     ));
     let plan = plan_result?;
-    if plan.kind != FederationBarkActionKind::LightningSend {
+    if plan.kind() != FederationBarkActionKind::LightningSend {
         return Err(cdk::Error::Internal);
     }
     let envelope = federation.operation_envelope(super::bark_federation_operation(

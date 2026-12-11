@@ -51,6 +51,7 @@ mod bark_projection;
 mod bark_store;
 mod checkpoint;
 mod dkg;
+mod extensions;
 mod frost_wallet;
 mod journal;
 mod retention;
@@ -68,8 +69,6 @@ use cdk_common::database::mint::{
     FederationSetupTransaction, FederationSignatureShareKey, FederationStoredPaymentObservation,
 };
 use cdk_common::database::Error;
-#[cfg(feature = "federation-bark")]
-use cdk_common::federation::FederationOperation;
 use cdk_common::federation::{
     federation_state_snapshot_digest, FederationAlephBftFinalizedItem,
     FederationAlephBftOrderedOperationGroup, FederationAlephBftPendingOperationRecord,

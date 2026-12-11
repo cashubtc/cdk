@@ -21,7 +21,7 @@ pub use cdk_bitcoin_wallet::FederatedBdkLocalConfig;
 pub use cdk_frost::rand_core::OsRng;
 
 #[doc(hidden)]
-pub use cdk::federation::latency;
+pub mod latency;
 
 #[doc(hidden)]
 pub mod consensus;

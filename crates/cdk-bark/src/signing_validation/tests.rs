@@ -19,14 +19,13 @@ use cdk_common::federation::{
 };
 use cdk_common::{Amount, SecretKey as CdkSecretKey};
 use cdk_federation_bark::{
-    federation_bark_frost_applications, FederationBarkActionId, FederationBarkActionKind,
-    FederationBarkActionPlan, FederationBarkArtifact, FederationBarkArtifactKind,
-    FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExternalId,
-    FederationBarkFrostApplicationConfig, FederationBarkFrostAuthorization,
-    FederationBarkOperation, FederationBarkPolicyConfig, FederationBarkReceiveAntiDosPolicy,
-    FederationBarkRecoveryApplicationConfig, FederationBarkRecoverySetupConfig,
-    FederationBarkSemanticPhase, FederationBarkVtxoId, FederationBarkVtxoInput,
-    FederationBarkVtxoLocator, FEDERATION_BARK_AUTHORIZATION_VERSION,
+    federation_bark_frost_applications, FederationBarkActionId, FederationBarkActionPlan,
+    FederationBarkArtifact, FederationBarkArtifactKind, FederationBarkCustodyProtocol,
+    FederationBarkDigest, FederationBarkExternalId, FederationBarkFrostApplicationConfig,
+    FederationBarkFrostAuthorization, FederationBarkOperation, FederationBarkPolicyConfig,
+    FederationBarkReceiveAntiDosPolicy, FederationBarkRecoveryApplicationConfig,
+    FederationBarkRecoverySetupConfig, FederationBarkSemanticPhase, FederationBarkVtxoId,
+    FederationBarkVtxoInput, FederationBarkVtxoLocator, FEDERATION_BARK_AUTHORIZATION_VERSION,
     FEDERATION_BARK_OPERATION_VERSION,
 };
 use cdk_frost::bark::{BarkKeyLocator, FrostBark};
@@ -213,23 +212,18 @@ fn build_exit_plan(
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: None,
-        kind: FederationBarkActionKind::EmergencyExit,
         actor: m1,
         predecessor_operation_id: pred_id,
-        payment_hash: None,
         inputs,
-        outputs: Vec::new(),
-        revocation_locator: None,
-        external_amount: Amount::from(minimum_recovered),
-        fee_amount: Amount::from(fee_bound),
-        fee_bound: Amount::from(fee_bound),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id,
         signer_set: vec![m1, m2],
         attempt: 1,
         expires_at: 1_000,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::EmergencyExit {
+            minimum_recovered: Amount::from(minimum_recovered),
+            fee_bound: Amount::from(fee_bound),
+        },
     };
     let vtxo_artifacts = vtxos
         .iter()
@@ -837,27 +831,27 @@ fn build_lightning_send_plan(
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some("test-send-quote".to_string()),
-        kind: FederationBarkActionKind::LightningSend,
         actor: m1,
         predecessor_operation_id: pred_id,
-        payment_hash: Some(payment_hash),
         inputs,
-        outputs: vec![cdk_federation_bark::FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(10),
-            amount: Amount::from(change_sat),
-            artifact_hash: FederationBarkDigest::from_bytes([0x63; 32]).expect("ah"),
-        }],
-        revocation_locator: Some(FederationBarkVtxoLocator::vtxo_custody(11)),
-        external_amount: Amount::from(external_sat),
-        fee_amount: Amount::from(fee_sat),
-        fee_bound: Amount::from(fee_sat),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id,
         signer_set: vec![m1, m2],
         attempt: 1,
         expires_at: u64::from(htlc_expiry),
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+            quote: "test-send-quote".to_string(),
+            payment_hash,
+            output: cdk_federation_bark::FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(10),
+                amount: Amount::from(change_sat),
+                artifact_hash: FederationBarkDigest::from_bytes([0x63; 32]).expect("ah"),
+            },
+            revocation_locator: FederationBarkVtxoLocator::vtxo_custody(11),
+            external_amount: Amount::from(external_sat),
+            fee_amount: Amount::from(fee_sat),
+            fee_bound: Amount::from(fee_sat),
+        },
     };
     let invoice_sk = SecretKey::from_slice(&[0x53; 32]).expect("inv sk");
     let secp = Secp256k1::new();
@@ -910,15 +904,17 @@ fn lightning_send_enforces_deterministic_per_input_split_and_htlc_expiry() {
         payment_hash,
     );
     let htlc_key = adapter
-        .derive(BarkKeyLocator::vtxo(plan.outputs[0].locator.index))
+        .derive(BarkKeyLocator::vtxo(
+            plan.output().expect("out").locator.index,
+        ))
         .expect("hk")
         .public_key();
     let bark_ph = bark::ark::lightning::PaymentHash::from(payment_hash.to_bytes());
     let mut prefix = plan_commitment.to_bytes().to_vec();
     prefix.extend_from_slice(LIGHTNING_SEND_DOMAIN);
     prefix.extend_from_slice(&payment_hash.to_bytes());
-    prefix.extend_from_slice(&u64::from(plan.external_amount).to_be_bytes());
-    prefix.extend_from_slice(&u64::from(plan.fee_amount).to_be_bytes());
+    prefix.extend_from_slice(&u64::from(plan.external_amount()).to_be_bytes());
+    prefix.extend_from_slice(&u64::from(plan.fee_amount()).to_be_bytes());
     for input in &plan.inputs {
         prefix.extend_from_slice(&input.vtxo_id.to_bytes());
     }
@@ -1119,31 +1115,27 @@ fn refresh_forfeit_requires_verified_round_output_leaf_matching_unlock_hash() {
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: None,
-        kind: FederationBarkActionKind::Refresh,
         actor: m1,
         predecessor_operation_id: pred_id,
-        payment_hash: None,
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: FederationBarkVtxoId::from_bytes(vtxo0.id().to_bytes()).expect("id"),
             locator: loc0,
             amount: Amount::from(20_000),
         }],
-        outputs: vec![cdk_federation_bark::FederationBarkVtxoOutput {
-            locator: out_loc,
-            amount: Amount::from(20_000),
-            artifact_hash: FederationBarkDigest::from_bytes([0x67; 32]).expect("ah"),
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: FederationBarkExternalId::derive_refresh(action_id, pred_id, 1).expect("ext"),
         signer_set: vec![m1, m2],
         attempt: 1,
         expires_at: 900,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::Refresh {
+            output: cdk_federation_bark::FederationBarkVtxoOutput {
+                locator: out_loc,
+                amount: Amount::from(20_000),
+                artifact_hash: FederationBarkDigest::from_bytes([0x67; 32]).expect("ah"),
+            },
+            fee_amount: Amount::ZERO,
+            fee_bound: Amount::ZERO,
+        },
     };
     plan.bind_refresh_artifacts(800, 1_000, [vtxo_artifact])
         .expect("bind refresh");
@@ -1456,7 +1448,9 @@ fn lightning_send_retry_attempt_accepts_plan_custody_session_on_attempt_advance(
         payment_hash,
     );
     let htlc_key = adapter
-        .derive(BarkKeyLocator::vtxo(plan.outputs[0].locator.index))
+        .derive(BarkKeyLocator::vtxo(
+            plan.output().expect("out").locator.index,
+        ))
         .expect("hk")
         .public_key();
     let bark_ph = bark::ark::lightning::PaymentHash::from(payment_hash.to_bytes());
@@ -1477,8 +1471,8 @@ fn lightning_send_retry_attempt_accepts_plan_custody_session_on_attempt_advance(
     let mut inner_auth = plan_commitment.to_bytes().to_vec();
     inner_auth.extend_from_slice(LIGHTNING_SEND_DOMAIN);
     inner_auth.extend_from_slice(&payment_hash.to_bytes());
-    inner_auth.extend_from_slice(&u64::from(plan.external_amount).to_be_bytes());
-    inner_auth.extend_from_slice(&u64::from(plan.fee_amount).to_be_bytes());
+    inner_auth.extend_from_slice(&u64::from(plan.external_amount()).to_be_bytes());
+    inner_auth.extend_from_slice(&u64::from(plan.fee_amount()).to_be_bytes());
     for input in &plan.inputs {
         inner_auth.extend_from_slice(&input.vtxo_id.to_bytes());
     }

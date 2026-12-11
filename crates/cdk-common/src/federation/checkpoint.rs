@@ -34,18 +34,14 @@ const FEDERATION_CHECKPOINT_SIGNATURE_DOMAIN: &[u8] = b"cdk-federation-checkpoin
 
 /// Canonical checkpoint payload version supported by this build.
 pub const FEDERATION_CHECKPOINT_VERSION: u16 = 1;
-/// Default accepted-operation interval between scheduled checkpoints.
-pub const DEFAULT_CHECKPOINT_INTERVAL_JOURNAL_OPERATIONS: u64 = 10_000;
-/// Default finalized-item interval between scheduled checkpoints.
-pub const DEFAULT_CHECKPOINT_INTERVAL_FINALIZED_ITEMS: u64 = 10_000;
-/// Default canonical finalized-history bytes between scheduled checkpoints.
-pub const DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES: u64 = 32 * 1024 * 1024;
-/// Protocol maximum canonical finalized-history bytes in one checkpoint batch.
-pub const FEDERATION_MAX_CHECKPOINT_BATCH_CANONICAL_BYTES: u64 = 64 * 1024 * 1024;
-/// Protocol maximum accepted operations in one checkpoint batch.
-pub const FEDERATION_MAX_CHECKPOINT_BATCH_JOURNAL_OPERATIONS: u64 = 20_000;
-/// Protocol maximum finalized consensus items in one checkpoint batch.
-pub const FEDERATION_MAX_CHECKPOINT_BATCH_FINALIZED_ITEMS: u64 = 20_000;
+pub use super::config::{
+    FederationCheckpointPolicy, FEDERATION_MAX_CHECKPOINT_BATCH_FINALIZED_ITEMS,
+    FEDERATION_MAX_CHECKPOINT_BATCH_JOURNAL_OPERATIONS,
+};
+#[cfg(test)]
+use super::config::{
+    DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES, FEDERATION_MAX_CHECKPOINT_BATCH_CANONICAL_BYTES,
+};
 /// Protocol maximum encoded bytes in one checkpoint catch-up response page.
 pub const FEDERATION_MAX_CHECKPOINT_CATCH_UP_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Protocol maximum encoded bytes in one checkpoint catch-up request.
@@ -365,85 +361,6 @@ impl FederationCheckpointKind {
         match self {
             Self::Scheduled => "scheduled",
             Self::Recovery => "recovery",
-        }
-    }
-}
-
-/// Consensus-configured scheduled-checkpoint interval policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FederationCheckpointPolicy {
-    /// Accepted operations since the preceding scheduled checkpoint.
-    pub checkpoint_interval_journal_operations: u64,
-    /// Finalized consensus items since the preceding scheduled checkpoint.
-    pub checkpoint_interval_finalized_items: u64,
-    /// Canonical finalized-history bytes since the preceding scheduled checkpoint.
-    pub checkpoint_interval_canonical_bytes: u64,
-}
-
-impl FederationCheckpointPolicy {
-    /// Create and validate a scheduled-checkpoint policy.
-    pub fn new(
-        checkpoint_interval_journal_operations: u64,
-        checkpoint_interval_finalized_items: u64,
-    ) -> Result<Self> {
-        let policy = Self {
-            checkpoint_interval_journal_operations,
-            checkpoint_interval_finalized_items,
-            checkpoint_interval_canonical_bytes: DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES,
-        };
-        policy.validate()?;
-        Ok(policy)
-    }
-
-    /// Validate that both progress dimensions have a non-zero interval.
-    pub fn validate(self) -> Result<()> {
-        if self.checkpoint_interval_journal_operations == 0 {
-            return Err(checkpoint_invalid(
-                "journal-operation checkpoint interval must be non-zero",
-            ));
-        }
-        if self.checkpoint_interval_finalized_items == 0 {
-            return Err(checkpoint_invalid(
-                "finalized-item checkpoint interval must be non-zero",
-            ));
-        }
-        if self.checkpoint_interval_journal_operations
-            > FEDERATION_MAX_CHECKPOINT_BATCH_JOURNAL_OPERATIONS
-        {
-            return Err(checkpoint_invalid(
-                "journal-operation checkpoint interval exceeds the protocol batch maximum",
-            ));
-        }
-        if self.checkpoint_interval_finalized_items
-            > FEDERATION_MAX_CHECKPOINT_BATCH_FINALIZED_ITEMS
-        {
-            return Err(checkpoint_invalid(
-                "finalized-item checkpoint interval exceeds the protocol batch maximum",
-            ));
-        }
-        if self.checkpoint_interval_canonical_bytes == 0 {
-            return Err(checkpoint_invalid(
-                "canonical-byte checkpoint interval must be non-zero",
-            ));
-        }
-        if self.checkpoint_interval_canonical_bytes
-            > FEDERATION_MAX_CHECKPOINT_BATCH_CANONICAL_BYTES
-        {
-            return Err(checkpoint_invalid(
-                "canonical-byte checkpoint interval exceeds the protocol batch maximum",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl Default for FederationCheckpointPolicy {
-    fn default() -> Self {
-        Self {
-            checkpoint_interval_journal_operations: DEFAULT_CHECKPOINT_INTERVAL_JOURNAL_OPERATIONS,
-            checkpoint_interval_finalized_items: DEFAULT_CHECKPOINT_INTERVAL_FINALIZED_ITEMS,
-            checkpoint_interval_canonical_bytes: DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES,
         }
     }
 }

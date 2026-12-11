@@ -59,7 +59,7 @@ pub(in crate::runtime) fn send_htlc_transition(
             artifact_hash: record.artifact.hash,
         });
     }
-    let output = plan.outputs.first().ok_or(Error::SendExecutionFailed)?;
+    let output = plan.output().ok_or(Error::SendExecutionFailed)?;
     for (vtxos, new_state) in [
         (&evidence.htlc_vtxos, FederationBarkVtxoState::PendingSpend),
         (&evidence.change_vtxos, FederationBarkVtxoState::Spendable),
@@ -91,12 +91,12 @@ pub(in crate::runtime) fn send_htlc_transition(
     Ok(FederationBarkActionTransition {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: plan.action_id,
-        quote: plan.quote.clone(),
+        quote: plan.quote().map(str::to_string),
         phase: FederationBarkSemanticPhase::SendHtlcsCosigned,
         actor,
         plan_operation_id: accepted_plan.operation_id,
         predecessor_operation_id: custody_attempt.entry.operation_id,
-        payment_hash: plan.payment_hash,
+        payment_hash: plan.payment_hash(),
         attempt: custody_attempt.attempt,
         signer_set: custody_attempt.signer_set.clone(),
         request_hash: plan_commitment,
@@ -160,8 +160,8 @@ pub(in crate::runtime) fn payment_succeeded_transition(
     }
     if pending_amount
         != plan
-            .external_amount
-            .checked_add(plan.fee_amount)
+            .external_amount()
+            .checked_add(plan.fee_amount())
             .ok_or(Error::SendExecutionFailed)?
     {
         return Err(Error::SendExecutionFailed);
@@ -172,12 +172,12 @@ pub(in crate::runtime) fn payment_succeeded_transition(
     Ok(FederationBarkActionTransition {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: plan.action_id,
-        quote: plan.quote.clone(),
+        quote: plan.quote().map(str::to_string),
         phase: FederationBarkSemanticPhase::PaymentSucceeded,
         actor,
         plan_operation_id: accepted_plan.operation_id,
         predecessor_operation_id: accepted_htlcs.operation_id,
-        payment_hash: plan.payment_hash,
+        payment_hash: plan.payment_hash(),
         attempt: htlcs.attempt,
         signer_set: htlcs.signer_set.clone(),
         request_hash: htlcs.result_hash,
@@ -216,7 +216,7 @@ pub(in crate::runtime) fn revocation_completed_transition(
         || expected_commitment != plan_commitment
         || evidence.payment_hash.to_vec()
             != plan
-                .payment_hash
+                .payment_hash()
                 .ok_or(Error::SendExecutionFailed)?
                 .to_bytes()
         || evidence_inputs != expected_inputs
@@ -250,7 +250,7 @@ pub(in crate::runtime) fn revocation_completed_transition(
             artifact_hash: record.artifact.hash,
         });
     }
-    let output = plan.outputs.first().ok_or(Error::SendExecutionFailed)?;
+    let output = plan.output().ok_or(Error::SendExecutionFailed)?;
     let mut recovered = cdk_common::Amount::ZERO;
     for vtxo in &evidence.output_vtxos {
         let artifact = bark_artifact(FederationBarkArtifactKind::Vtxo, vtxo.serialize())?;
@@ -285,12 +285,12 @@ pub(in crate::runtime) fn revocation_completed_transition(
     Ok(FederationBarkActionTransition {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: plan.action_id,
-        quote: plan.quote.clone(),
+        quote: plan.quote().map(str::to_string),
         phase: FederationBarkSemanticPhase::RevocationCompleted,
         actor,
         plan_operation_id: accepted_plan.operation_id,
         predecessor_operation_id: custody_attempt.entry.operation_id,
-        payment_hash: plan.payment_hash,
+        payment_hash: plan.payment_hash(),
         attempt: custody_attempt.attempt,
         signer_set: custody_attempt.signer_set.clone(),
         request_hash: plan_commitment,
@@ -385,7 +385,7 @@ pub(in crate::runtime) fn revocation_evidence_from_transition(
     if decoded.action_id != plan.action_id
         || decoded.request_commitment != expected_commitment
         || decoded.request_commitment != transition.request_hash
-        || Some(decoded.payment_hash) != plan.payment_hash
+        || Some(decoded.payment_hash) != plan.payment_hash()
         || decoded.input_vtxo_ids != expected_inputs
         || output_vtxos.is_empty()
     {
@@ -403,10 +403,7 @@ pub(in crate::runtime) fn revocation_evidence_from_transition(
     if input_mutations != expected_inputs {
         return Err(Error::SendReconciliationFailed);
     }
-    let output = plan
-        .outputs
-        .first()
-        .ok_or(Error::SendReconciliationFailed)?;
+    let output = plan.output().ok_or(Error::SendReconciliationFailed)?;
     let output_mutations = transition
         .vtxo_transitions
         .iter()
@@ -516,7 +513,7 @@ pub(in crate::runtime) fn send_htlc_evidence_from_transition(
                 .commitment()
                 .map_err(|_| err)?
                 .to_bytes()
-        || payment_hash != plan.payment_hash.ok_or(err)?.to_bytes()
+        || payment_hash != plan.payment_hash().ok_or(err)?.to_bytes()
     {
         return Err(err);
     }

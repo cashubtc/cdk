@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::FederationBarkEvidencePhase;
 
 use super::{
-    bounded_bark_artifact, checked_sum, ensure_count, ensure_members_sorted_unique,
-    ensure_optional_quote, ensure_quote, ensure_strictly_sorted, ensure_version,
-    federation_bark_exit_allocation_quote, federation_bark_receive_htlc_package_hash, invalid_bark,
-    validate_artifacts, FederationBarkActionId, FederationBarkActionKind, FederationBarkArtifact,
+    bounded_bark_artifact, checked_sum, ensure_count, ensure_members_sorted_unique, ensure_quote,
+    ensure_strictly_sorted, ensure_version, federation_bark_exit_allocation_quote,
+    federation_bark_receive_htlc_package_hash, invalid_bark, validate_artifacts,
+    FederationBarkActionId, FederationBarkActionKind, FederationBarkArtifact,
     FederationBarkArtifactKind, FederationBarkCertifiedReceiveHtlcs, FederationBarkDigest,
     FederationBarkExternalId, FederationBarkObservationStatus, FederationBarkVtxoInput,
     FederationBarkVtxoLocator, FederationBarkVtxoOutput, FederationBarkVtxoState,
@@ -24,6 +24,68 @@ use super::{
     FEDERATION_MAX_BARK_INVOICE_BYTES, FEDERATION_MAX_BARK_REFRESH_INPUTS,
     FEDERATION_MAX_BARK_REFRESH_INPUT_ARTIFACT_BYTES,
 };
+
+/// Kind-specific payload of a side-effecting [`FederationBarkActionPlan`].
+///
+/// Each variant carries only the fields meaningful for that action kind so
+/// cross-kind optionals and contradictory combinations cannot be represented.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FederationBarkActionPlanPayload {
+    /// Claim certified incoming Lightning HTLCs into one federation VTXO output.
+    IncomingClaim {
+        /// Cashu mint quote authorizing this receive claim.
+        quote: String,
+        /// Lightning payment hash bound to the receive quote.
+        payment_hash: FederationBarkDigest,
+        /// Exact destination allocation for the claimed VTXO.
+        output: FederationBarkVtxoOutput,
+        /// Certified HTLC evidence combined with the claim authorization.
+        certified_receive_htlcs: Box<FederationBarkCertifiedReceiveHtlcs>,
+    },
+    /// Send an outgoing Lightning payment from reserved VTXOs.
+    LightningSend {
+        /// Cashu melt quote authorizing this outgoing payment.
+        quote: String,
+        /// Lightning payment hash of the target invoice.
+        payment_hash: FederationBarkDigest,
+        /// Exact HTLC/change key allocation.
+        output: FederationBarkVtxoOutput,
+        /// Exact revocation key allocation reserved for failed-send recovery.
+        revocation_locator: FederationBarkVtxoLocator,
+        /// Value leaving Bark custody as an external Lightning payment.
+        external_amount: Amount,
+        /// Exact planned fee.
+        fee_amount: Amount,
+        /// Maximum accepted fee under Cashu and Bark policy.
+        fee_bound: Amount,
+    },
+    /// Recover pending-spend HTLCs after a failed outgoing Lightning payment.
+    FailedSendRevocation {
+        /// Cashu melt quote of the failed outgoing send.
+        quote: String,
+        /// Lightning payment hash of the failed send.
+        payment_hash: FederationBarkDigest,
+        /// Exact recovery output allocation (matching the send's revocation locator).
+        output: FederationBarkVtxoOutput,
+    },
+    /// Refresh expiring spendable VTXOs through an Ark round.
+    Refresh {
+        /// Exact replacement output allocation.
+        output: FederationBarkVtxoOutput,
+        /// Exact planned refresh fee.
+        fee_amount: Amount,
+        /// Maximum accepted refresh fee under Bark policy.
+        fee_bound: Amount,
+    },
+    /// Unilaterally exit expiring VTXOs into a Bark recovery on-chain address.
+    EmergencyExit {
+        /// Minimum net value that must arrive under Bark recovery custody.
+        minimum_recovered: Amount,
+        /// Maximum fee accepted for the final drain (also the budgeted fee).
+        fee_bound: Amount,
+    },
+}
 
 /// Exact side-effecting plan accepted before Bark or Ark execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,38 +95,14 @@ pub struct FederationBarkActionPlan {
     pub version: u16,
     /// Stable economic action lineage.
     pub action_id: FederationBarkActionId,
-    /// Cashu quote authorizing a receive/send/revocation action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
-    /// Plan category.
-    pub kind: FederationBarkActionKind,
     /// Member selected to execute the first attempt.
     pub actor: MemberId,
     /// Accepted predecessor operation or quote observation.
     pub predecessor_operation_id: FederationOperationId,
-    /// Payment hash for send and claim actions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payment_hash: Option<FederationBarkDigest>,
     /// Exact sorted input reservation set.
     pub inputs: Vec<FederationBarkVtxoInput>,
-    /// Exact sorted output allocation set.
-    pub outputs: Vec<FederationBarkVtxoOutput>,
-    /// Exact revocation key allocation for an outgoing Lightning send.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revocation_locator: Option<FederationBarkVtxoLocator>,
-    /// Value leaving Bark custody as an external Lightning payment.
-    pub external_amount: Amount,
-    /// Exact planned fee.
-    pub fee_amount: Amount,
-    /// Maximum accepted fee under Cashu and Bark policy.
-    pub fee_bound: Amount,
     /// Exact sorted canonical artifacts needed by the plan.
     pub artifacts: Vec<FederationBarkArtifact>,
-    /// Certified HTLC evidence combined with an incoming claim authorization.
-    ///
-    /// Required for incoming claims; absent for other action kinds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certified_receive_htlcs: Option<Box<FederationBarkCertifiedReceiveHtlcs>>,
     /// Stable accepted execution identity; never sent as a custom Ark field.
     pub external_id: FederationBarkExternalId,
     /// Initial deterministic signer set, sorted by member.
@@ -73,6 +111,8 @@ pub struct FederationBarkActionPlan {
     pub attempt: u32,
     /// Consensus-visible action expiry or chain-height bound.
     pub expires_at: u64,
+    /// Kind-specific plan fields.
+    pub payload: FederationBarkActionPlanPayload,
 }
 
 #[derive(Serialize)]
@@ -169,21 +209,145 @@ pub struct FederationBarkExitRequest {
 }
 
 impl FederationBarkActionPlan {
-    fn validate_certified_receive_htlcs(&self) -> Result<()> {
-        let Some(certified) = self.certified_receive_htlcs.as_deref() else {
-            return if self.kind == FederationBarkActionKind::IncomingClaim {
-                Err(invalid_bark(
-                    "incoming claim requires certified HTLC evidence",
-                ))
-            } else {
-                Ok(())
-            };
-        };
-        if self.kind != FederationBarkActionKind::IncomingClaim {
-            return Err(invalid_bark(
-                "only an incoming claim may carry certified HTLC evidence",
-            ));
+    /// Action kind selected by this plan's typed payload.
+    #[must_use]
+    pub const fn kind(&self) -> FederationBarkActionKind {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim { .. } => {
+                FederationBarkActionKind::IncomingClaim
+            }
+            FederationBarkActionPlanPayload::LightningSend { .. } => {
+                FederationBarkActionKind::LightningSend
+            }
+            FederationBarkActionPlanPayload::FailedSendRevocation { .. } => {
+                FederationBarkActionKind::FailedSendRevocation
+            }
+            FederationBarkActionPlanPayload::Refresh { .. } => FederationBarkActionKind::Refresh,
+            FederationBarkActionPlanPayload::EmergencyExit { .. } => {
+                FederationBarkActionKind::EmergencyExit
+            }
         }
+    }
+
+    /// Cashu quote authorizing this plan, when present.
+    #[must_use]
+    pub fn quote(&self) -> Option<&str> {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim { quote, .. }
+            | FederationBarkActionPlanPayload::LightningSend { quote, .. }
+            | FederationBarkActionPlanPayload::FailedSendRevocation { quote, .. } => {
+                Some(quote.as_str())
+            }
+            FederationBarkActionPlanPayload::Refresh { .. }
+            | FederationBarkActionPlanPayload::EmergencyExit { .. } => None,
+        }
+    }
+
+    /// Payment hash bound to this plan, when present.
+    #[must_use]
+    pub const fn payment_hash(&self) -> Option<FederationBarkDigest> {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim { payment_hash, .. }
+            | FederationBarkActionPlanPayload::LightningSend { payment_hash, .. }
+            | FederationBarkActionPlanPayload::FailedSendRevocation { payment_hash, .. } => {
+                Some(*payment_hash)
+            }
+            FederationBarkActionPlanPayload::Refresh { .. }
+            | FederationBarkActionPlanPayload::EmergencyExit { .. } => None,
+        }
+    }
+
+    /// Output allocations declared by this plan (one for Ark/Lightning plans, empty for exit).
+    #[must_use]
+    pub fn outputs(&self) -> &[FederationBarkVtxoOutput] {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim { output, .. }
+            | FederationBarkActionPlanPayload::LightningSend { output, .. }
+            | FederationBarkActionPlanPayload::FailedSendRevocation { output, .. }
+            | FederationBarkActionPlanPayload::Refresh { output, .. } => {
+                std::slice::from_ref(output)
+            }
+            FederationBarkActionPlanPayload::EmergencyExit { .. } => &[],
+        }
+    }
+
+    /// Single output allocation for non-exit plans.
+    #[must_use]
+    pub const fn output(&self) -> Option<&FederationBarkVtxoOutput> {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim { output, .. }
+            | FederationBarkActionPlanPayload::LightningSend { output, .. }
+            | FederationBarkActionPlanPayload::FailedSendRevocation { output, .. }
+            | FederationBarkActionPlanPayload::Refresh { output, .. } => Some(output),
+            FederationBarkActionPlanPayload::EmergencyExit { .. } => None,
+        }
+    }
+
+    /// Revocation key allocation for outgoing Lightning sends.
+    #[must_use]
+    pub const fn revocation_locator(&self) -> Option<FederationBarkVtxoLocator> {
+        match &self.payload {
+            FederationBarkActionPlanPayload::LightningSend {
+                revocation_locator, ..
+            } => Some(*revocation_locator),
+            _ => None,
+        }
+    }
+
+    /// Value leaving Bark custody (Lightning send amount or emergency-exit minimum recovered).
+    #[must_use]
+    pub const fn external_amount(&self) -> Amount {
+        match &self.payload {
+            FederationBarkActionPlanPayload::LightningSend {
+                external_amount, ..
+            } => *external_amount,
+            FederationBarkActionPlanPayload::EmergencyExit {
+                minimum_recovered, ..
+            } => *minimum_recovered,
+            _ => Amount::ZERO,
+        }
+    }
+
+    /// Planned fee amount.
+    #[must_use]
+    pub const fn fee_amount(&self) -> Amount {
+        match &self.payload {
+            FederationBarkActionPlanPayload::LightningSend { fee_amount, .. }
+            | FederationBarkActionPlanPayload::Refresh { fee_amount, .. } => *fee_amount,
+            FederationBarkActionPlanPayload::EmergencyExit { fee_bound, .. } => *fee_bound,
+            _ => Amount::ZERO,
+        }
+    }
+
+    /// Maximum accepted fee bound.
+    #[must_use]
+    pub const fn fee_bound(&self) -> Amount {
+        match &self.payload {
+            FederationBarkActionPlanPayload::LightningSend { fee_bound, .. }
+            | FederationBarkActionPlanPayload::Refresh { fee_bound, .. }
+            | FederationBarkActionPlanPayload::EmergencyExit { fee_bound, .. } => *fee_bound,
+            _ => Amount::ZERO,
+        }
+    }
+
+    /// Certified incoming HTLC evidence for incoming claims.
+    #[must_use]
+    pub fn certified_receive_htlcs(&self) -> Option<&FederationBarkCertifiedReceiveHtlcs> {
+        match &self.payload {
+            FederationBarkActionPlanPayload::IncomingClaim {
+                certified_receive_htlcs,
+                ..
+            } => Some(certified_receive_htlcs),
+            _ => None,
+        }
+    }
+
+    fn validate_certified_receive_htlcs(
+        &self,
+        quote: &str,
+        payment_hash: FederationBarkDigest,
+        certified: &FederationBarkCertifiedReceiveHtlcs,
+    ) -> Result<()> {
         ensure_version(certified.version)?;
         ensure_count(
             "certified receive HTLC transitions",
@@ -230,9 +394,9 @@ impl FederationBarkActionPlan {
         }
         if binding.phase != FederationBarkEvidencePhase::ReceiveHtlcsReady
             || binding.action_id != self.action_id
-            || binding.quote != self.quote.as_deref().unwrap_or_default()
+            || binding.quote != quote
             || binding.evidence_operation_id != self.predecessor_operation_id
-            || Some(binding.payment_hash) != self.payment_hash
+            || binding.payment_hash != payment_hash
             || binding.status != FederationBarkObservationStatus::Accepted
         {
             return Err(invalid_bark(
@@ -261,7 +425,10 @@ impl FederationBarkActionPlan {
 
     /// Decode the exact canonical invoice bound to an outgoing plan.
     pub fn lightning_send_invoice(&self) -> Result<Bolt11Invoice> {
-        if self.kind != FederationBarkActionKind::LightningSend {
+        if !matches!(
+            self.payload,
+            FederationBarkActionPlanPayload::LightningSend { .. }
+        ) {
             return Err(invalid_bark("Bark action is not a Lightning send"));
         }
         let invoice = self
@@ -281,14 +448,8 @@ impl FederationBarkActionPlan {
     }
 
     /// Bind the exact canonical BOLT11 invoice and Ark request transcript to
-    /// an outgoing plan. The request transcript excludes only its own artifact
-    /// hash, avoiding a circular commitment.
+    /// an outgoing plan.
     pub fn bind_lightning_send_artifacts(&mut self, invoice: &Bolt11Invoice) -> Result<()> {
-        if self.kind != FederationBarkActionKind::LightningSend {
-            return Err(invalid_bark(
-                "only a Lightning send may bind send artifacts",
-            ));
-        }
         let invoice_bytes = invoice.to_string().into_bytes();
         if invoice_bytes.is_empty() || invoice_bytes.len() > FEDERATION_MAX_BARK_INVOICE_BYTES {
             return Err(invalid_bark("Bark send invoice is empty or oversized"));
@@ -296,10 +457,12 @@ impl FederationBarkActionPlan {
         let request_bytes = self.lightning_send_request_bytes()?;
         let request = bounded_bark_artifact(FederationBarkArtifactKind::ArkRequest, request_bytes)?;
         let invoice = bounded_bark_artifact(FederationBarkArtifactKind::Invoice, invoice_bytes)?;
-        let output = self
-            .outputs
-            .first_mut()
-            .ok_or_else(|| invalid_bark("Bark Lightning send has no HTLC/change allocation"))?;
+        let FederationBarkActionPlanPayload::LightningSend { output, .. } = &mut self.payload
+        else {
+            return Err(invalid_bark(
+                "only a Lightning send may bind send artifacts",
+            ));
+        };
         output.artifact_hash = request.hash;
         self.artifacts = vec![request, invoice];
         self.artifacts.sort();
@@ -307,21 +470,18 @@ impl FederationBarkActionPlan {
     }
 
     fn lightning_send_request_bytes(&self) -> Result<Vec<u8>> {
-        let quote = self
-            .quote
-            .as_deref()
-            .ok_or_else(|| invalid_bark("Bark Lightning send has no quote"))?;
-        let payment_hash = self
-            .payment_hash
-            .ok_or_else(|| invalid_bark("Bark Lightning send has no payment hash"))?;
-        let output = self
-            .outputs
-            .first()
-            .filter(|_| self.outputs.len() == 1)
-            .ok_or_else(|| invalid_bark("Bark Lightning send must allocate one HTLC/change key"))?;
-        let revocation_locator = self
-            .revocation_locator
-            .ok_or_else(|| invalid_bark("Bark Lightning send has no revocation locator"))?;
+        let FederationBarkActionPlanPayload::LightningSend {
+            quote,
+            payment_hash,
+            output,
+            revocation_locator,
+            external_amount,
+            fee_amount,
+            fee_bound,
+        } = &self.payload
+        else {
+            return Err(invalid_bark("Bark action is not a Lightning send"));
+        };
         canonical_json_bytes(&FederationBarkLightningSendRequestBinding {
             domain: BARK_SEND_REQUEST_DOMAIN,
             version: self.version,
@@ -329,14 +489,14 @@ impl FederationBarkActionPlan {
             quote,
             actor: self.actor,
             predecessor_operation_id: self.predecessor_operation_id,
-            payment_hash,
+            payment_hash: *payment_hash,
             inputs: &self.inputs,
             output_locator: output.locator,
             output_amount: output.amount,
-            revocation_locator,
-            external_amount: self.external_amount,
-            fee_amount: self.fee_amount,
-            fee_bound: self.fee_bound,
+            revocation_locator: *revocation_locator,
+            external_amount: *external_amount,
+            fee_amount: *fee_amount,
+            fee_bound: *fee_bound,
             external_id: self.external_id,
             signer_set: &self.signer_set,
             attempt: self.attempt,
@@ -344,7 +504,12 @@ impl FederationBarkActionPlan {
         })
     }
 
-    fn validate_lightning_send_artifacts(&self) -> Result<()> {
+    fn validate_lightning_send_artifacts(
+        &self,
+        payment_hash: FederationBarkDigest,
+        output: &FederationBarkVtxoOutput,
+        external_amount: Amount,
+    ) -> Result<()> {
         if self.artifacts.len() != 2 {
             return Err(invalid_bark(
                 "Bark Lightning send must bind one request and one invoice artifact",
@@ -357,7 +522,7 @@ impl FederationBarkActionPlan {
             .ok_or_else(|| invalid_bark("Bark Lightning send request artifact is missing"))?;
         let invoice = self.lightning_send_invoice()?;
         if request.bytes != self.lightning_send_request_bytes()?
-            || self.outputs[0].artifact_hash != request.hash
+            || output.artifact_hash != request.hash
         {
             return Err(invalid_bark(
                 "Bark Lightning send request artifact differs from its plan",
@@ -366,14 +531,10 @@ impl FederationBarkActionPlan {
         invoice
             .check_signature()
             .map_err(|_| invalid_bark("Bark Lightning send invoice signature is invalid"))?;
-        let expected_msat = u64::from(self.external_amount)
+        let expected_msat = u64::from(external_amount)
             .checked_mul(1_000)
             .ok_or_else(|| invalid_bark("Bark Lightning send amount overflow"))?;
-        if invoice.payment_hash().to_byte_array()
-            != self
-                .payment_hash
-                .ok_or_else(|| invalid_bark("Bark Lightning send has no payment hash"))?
-                .to_bytes()
+        if invoice.payment_hash().to_byte_array() != payment_hash.to_bytes()
             || invoice.amount_milli_satoshis() != Some(expected_msat)
         {
             return Err(invalid_bark(
@@ -383,22 +544,19 @@ impl FederationBarkActionPlan {
         Ok(())
     }
 
-    /// Bind the exact round request and immutable input VTXOs to a refresh
-    /// plan. The output allocation points at the request commitment.
+    /// Bind the exact round request and immutable input VTXOs to a refresh plan.
     pub fn bind_refresh_artifacts(
         &mut self,
         trigger_height: u32,
         minimum_expiry: u32,
         input_vtxos: impl IntoIterator<Item = FederationBarkArtifact>,
     ) -> Result<()> {
-        if self.kind != FederationBarkActionKind::Refresh {
+        let FederationBarkActionPlanPayload::Refresh {
+            output, fee_amount, ..
+        } = &mut self.payload
+        else {
             return Err(invalid_bark("only a refresh may bind a round request"));
-        }
-        let output = self
-            .outputs
-            .first()
-            .filter(|_| self.outputs.len() == 1)
-            .ok_or_else(|| invalid_bark("Bark refresh must allocate one output"))?;
+        };
         let emergency_height = u32::try_from(self.expires_at)
             .map_err(|_| invalid_bark("Bark refresh deadline exceeds u32"))?;
         let request = FederationBarkRefreshRequest {
@@ -409,7 +567,7 @@ impl FederationBarkActionPlan {
             inputs: self.inputs.clone(),
             output_locator: output.locator,
             output_amount: output.amount,
-            fee: self.fee_amount,
+            fee: *fee_amount,
             trigger_height,
             emergency_height,
             minimum_expiry,
@@ -421,7 +579,7 @@ impl FederationBarkActionPlan {
             FederationBarkArtifactKind::ArkRequest,
             canonical_json_bytes(&request)?,
         )?;
-        self.outputs[0].artifact_hash = request.hash;
+        output.artifact_hash = request.hash;
         self.artifacts = input_vtxos.into_iter().collect();
         self.artifacts.push(request);
         self.artifacts.sort();
@@ -431,7 +589,10 @@ impl FederationBarkActionPlan {
 
     /// Decode and canonically verify the exact refresh request artifact.
     pub fn refresh_request(&self) -> Result<FederationBarkRefreshRequest> {
-        if self.kind != FederationBarkActionKind::Refresh {
+        if !matches!(
+            self.payload,
+            FederationBarkActionPlanPayload::Refresh { .. }
+        ) {
             return Err(invalid_bark("Bark action is not a refresh"));
         }
         let artifact = self
@@ -462,11 +623,15 @@ impl FederationBarkActionPlan {
         input_vtxos: impl IntoIterator<Item = FederationBarkArtifact>,
         exit_transactions: impl IntoIterator<Item = Vec<u8>>,
     ) -> Result<()> {
-        if self.kind != FederationBarkActionKind::EmergencyExit {
+        let FederationBarkActionPlanPayload::EmergencyExit {
+            minimum_recovered,
+            fee_bound,
+        } = &self.payload
+        else {
             return Err(invalid_bark(
                 "only an emergency exit may bind a recovery destination",
             ));
-        }
+        };
         let minimum_expiry = u32::try_from(self.expires_at)
             .map_err(|_| invalid_bark("Bark exit expiry exceeds u32"))?;
         let request = FederationBarkExitRequest {
@@ -479,8 +644,8 @@ impl FederationBarkActionPlan {
             destination_script,
             network,
             fee_rate_sat_per_kwu,
-            fee_bound: self.fee_bound,
-            minimum_recovered: self.external_amount,
+            fee_bound: *fee_bound,
+            minimum_recovered: *minimum_recovered,
             trigger_height,
             minimum_expiry,
             minimum_confirmations,
@@ -507,7 +672,10 @@ impl FederationBarkActionPlan {
 
     /// Decode and canonically verify the exact emergency-exit request.
     pub fn emergency_exit_request(&self) -> Result<FederationBarkExitRequest> {
-        if self.kind != FederationBarkActionKind::EmergencyExit {
+        if !matches!(
+            self.payload,
+            FederationBarkActionPlanPayload::EmergencyExit { .. }
+        ) {
             return Err(invalid_bark("Bark action is not an emergency exit"));
         }
         let artifact = self
@@ -526,21 +694,17 @@ impl FederationBarkActionPlan {
 
     pub(crate) fn validate(&self) -> Result<()> {
         ensure_version(self.version)?;
-        ensure_optional_quote(self.quote.as_deref())?;
         ensure_count("Bark inputs", self.inputs.len(), false)?;
-        ensure_count(
-            "Bark outputs",
-            self.outputs.len(),
-            self.kind == FederationBarkActionKind::EmergencyExit,
-        )?;
         ensure_count("Bark signer set", self.signer_set.len(), false)?;
         ensure_count("Bark artifacts", self.artifacts.len(), true)?;
         ensure_strictly_sorted("Bark inputs", &self.inputs)?;
-        ensure_strictly_sorted("Bark outputs", &self.outputs)?;
         ensure_strictly_sorted("Bark artifacts", &self.artifacts)?;
         ensure_members_sorted_unique(&self.signer_set)?;
         for input in &self.inputs {
             input.locator.validate()?;
+            if input.amount == Amount::ZERO {
+                return Err(invalid_bark("Bark action input must be non-zero"));
+            }
         }
         if self
             .inputs
@@ -549,9 +713,13 @@ impl FederationBarkActionPlan {
         {
             return Err(invalid_bark("duplicate Bark action input VTXO"));
         }
-        for output in &self.outputs {
+        if let Some(output) = self.output() {
             output.locator.validate()?;
-            if output.amount == Amount::ZERO && self.kind != FederationBarkActionKind::LightningSend
+            if output.amount == Amount::ZERO
+                && !matches!(
+                    self.payload,
+                    FederationBarkActionPlanPayload::LightningSend { .. }
+                )
             {
                 return Err(invalid_bark("Bark action output must be non-zero"));
             }
@@ -565,37 +733,31 @@ impl FederationBarkActionPlan {
                 ));
             }
         }
-        if self.inputs.iter().any(|input| input.amount == Amount::ZERO) {
-            return Err(invalid_bark("Bark action input must be non-zero"));
-        }
         validate_artifacts(&self.artifacts)?;
-        self.validate_certified_receive_htlcs()?;
-        if self.attempt == 0 || self.expires_at == 0 || self.fee_amount > self.fee_bound {
+        if self.attempt == 0 || self.expires_at == 0 || self.fee_amount() > self.fee_bound() {
             return Err(invalid_bark("invalid Bark attempt, expiry, or fee bound"));
         }
-        let quote_and_payment_required = matches!(
-            self.kind,
-            FederationBarkActionKind::LightningSend
-                | FederationBarkActionKind::IncomingClaim
-                | FederationBarkActionKind::FailedSendRevocation
-        );
-        if quote_and_payment_required && (self.quote.is_none() || self.payment_hash.is_none()) {
-            return Err(invalid_bark(
-                "payment action is missing its Cashu quote or payment hash",
-            ));
-        }
-        match self.kind {
-            FederationBarkActionKind::LightningSend => {
-                let revocation_locator = self
-                    .revocation_locator
-                    .ok_or_else(|| invalid_bark("Lightning send has no revocation locator"))?;
+        let vtxo_artifact_count = self
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
+            .count();
+
+        match &self.payload {
+            FederationBarkActionPlanPayload::LightningSend {
+                quote,
+                payment_hash,
+                output,
+                revocation_locator,
+                external_amount,
+                ..
+            } => {
+                ensure_quote(quote)?;
                 revocation_locator.validate()?;
-                if self.external_amount == Amount::ZERO
-                    || self.outputs.len() != 1
-                    || self.outputs[0].locator == revocation_locator
+                if *external_amount == Amount::ZERO
+                    || output.locator == *revocation_locator
                     || self.inputs.iter().any(|input| {
-                        input.locator == self.outputs[0].locator
-                            || input.locator == revocation_locator
+                        input.locator == output.locator || input.locator == *revocation_locator
                     })
                 {
                     return Err(invalid_bark(
@@ -613,30 +775,21 @@ impl FederationBarkActionPlan {
                         "Lightning send external id differs from its accepted action",
                     ));
                 }
-                self.validate_lightning_send_artifacts()?;
+                self.validate_lightning_send_artifacts(*payment_hash, output, *external_amount)?;
             }
-            FederationBarkActionKind::FailedSendRevocation => {
-                if self.outputs.len() != 1
-                    || self.external_amount != Amount::ZERO
-                    || self.fee_amount != Amount::ZERO
-                    || self.fee_bound != Amount::ZERO
-                    || self.revocation_locator.is_some()
-                    || self
-                        .inputs
-                        .iter()
-                        .any(|input| input.locator == self.outputs[0].locator)
+            FederationBarkActionPlanPayload::FailedSendRevocation { quote, output, .. } => {
+                ensure_quote(quote)?;
+                if self
+                    .inputs
+                    .iter()
+                    .any(|input| input.locator == output.locator)
                     || self
                         .artifacts
                         .iter()
                         .filter(|artifact| artifact.kind == FederationBarkArtifactKind::ArkRequest)
                         .count()
                         != 1
-                    || self
-                        .artifacts
-                        .iter()
-                        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
-                        .count()
-                        < self.inputs.len()
+                    || vtxo_artifact_count < self.inputs.len()
                     || self.external_id
                         != FederationBarkExternalId::derive_failed_send_revocation(
                             self.action_id,
@@ -649,52 +802,39 @@ impl FederationBarkActionPlan {
                     ));
                 }
             }
-            FederationBarkActionKind::IncomingClaim => {
-                if self.external_amount != Amount::ZERO || self.revocation_locator.is_some() {
-                    return Err(invalid_bark(
-                        "only Lightning send may move value outside Bark outputs or reserve a revocation key",
-                    ));
-                }
-                if self.outputs.len() != 1
-                    || self.fee_amount != Amount::ZERO
-                    || self.fee_bound != Amount::ZERO
-                    || self
-                        .artifacts
-                        .iter()
-                        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
-                        .count()
-                        < self.inputs.len()
-                {
+            FederationBarkActionPlanPayload::IncomingClaim {
+                quote,
+                payment_hash,
+                certified_receive_htlcs,
+                ..
+            } => {
+                ensure_quote(quote)?;
+                self.validate_certified_receive_htlcs(
+                    quote,
+                    *payment_hash,
+                    certified_receive_htlcs,
+                )?;
+                if vtxo_artifact_count < self.inputs.len() {
                     return Err(invalid_bark(
                         "incoming claim must bind every input, one output allocation, and zero claim fee",
                     ));
                 }
             }
-            FederationBarkActionKind::Refresh => {
-                if self.external_amount != Amount::ZERO || self.revocation_locator.is_some() {
-                    return Err(invalid_bark(
-                        "only Lightning send may move value outside Bark outputs or reserve a revocation key",
-                    ));
-                }
+            FederationBarkActionPlanPayload::Refresh {
+                output, fee_amount, ..
+            } => {
                 let request = self.refresh_request()?;
                 let request_artifact = self
                     .artifacts
                     .iter()
                     .find(|artifact| artifact.kind == FederationBarkArtifactKind::ArkRequest)
                     .ok_or_else(|| invalid_bark("refresh request artifact is missing"))?;
-                let output = self
-                    .outputs
-                    .first()
-                    .filter(|_| self.outputs.len() == 1)
-                    .ok_or_else(|| invalid_bark("refresh must allocate one output"))?;
-                if self.quote.is_some()
-                    || self.payment_hash.is_some()
-                    || request.action_id != self.action_id
+                if request.action_id != self.action_id
                     || request.predecessor_operation_id != self.predecessor_operation_id
                     || request.inputs != self.inputs
                     || request.output_locator != output.locator
                     || request.output_amount != output.amount
-                    || request.fee != self.fee_amount
+                    || request.fee != *fee_amount
                     || request.emergency_height
                         != u32::try_from(self.expires_at).unwrap_or(u32::MAX)
                     || request.external_id != self.external_id
@@ -706,31 +846,24 @@ impl FederationBarkActionPlan {
                             self.predecessor_operation_id,
                             self.attempt,
                         )?
-                    || self
-                        .artifacts
-                        .iter()
-                        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
-                        .count()
-                        < self.inputs.len()
+                    || vtxo_artifact_count < self.inputs.len()
                 {
                     return Err(invalid_bark(
                         "refresh must bind exact inputs, timing, fee, and one round output",
                     ));
                 }
             }
-            FederationBarkActionKind::EmergencyExit => {
+            FederationBarkActionPlanPayload::EmergencyExit {
+                minimum_recovered,
+                fee_bound,
+            } => {
                 let request = self.emergency_exit_request()?;
-                if self.quote.is_some()
-                    || self.payment_hash.is_some()
-                    || self.revocation_locator.is_some()
-                    || !self.outputs.is_empty()
-                    || self.external_amount == Amount::ZERO
-                    || self.fee_amount != self.fee_bound
+                if *minimum_recovered == Amount::ZERO
                     || request.action_id != self.action_id
                     || request.predecessor_operation_id != self.predecessor_operation_id
                     || request.inputs != self.inputs
-                    || request.fee_bound != self.fee_bound
-                    || request.minimum_recovered != self.external_amount
+                    || request.fee_bound != *fee_bound
+                    || request.minimum_recovered != *minimum_recovered
                     || request.minimum_expiry != u32::try_from(self.expires_at).unwrap_or(u32::MAX)
                     || request.external_id != self.external_id
                     || request.attempt != self.attempt
@@ -740,18 +873,11 @@ impl FederationBarkActionPlan {
                             self.predecessor_operation_id,
                             self.attempt,
                         )?
-                    || self
+                    || vtxo_artifact_count < self.inputs.len()
+                    || !self
                         .artifacts
                         .iter()
-                        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
-                        .count()
-                        < self.inputs.len()
-                    || self
-                        .artifacts
-                        .iter()
-                        .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Transaction)
-                        .count()
-                        == 0
+                        .any(|artifact| artifact.kind == FederationBarkArtifactKind::Transaction)
                 {
                     return Err(invalid_bark(
                         "emergency exit must bind exact inputs, BDK destination, transactions, and fee policy",
@@ -760,10 +886,10 @@ impl FederationBarkActionPlan {
             }
         }
         let inputs = checked_sum(self.inputs.iter().map(|input| input.amount))?;
-        let outputs = checked_sum(self.outputs.iter().map(|output| output.amount))?;
+        let outputs = checked_sum(self.outputs().iter().map(|output| output.amount))?;
         let accounted = outputs
-            .checked_add(self.external_amount)
-            .and_then(|amount| amount.checked_add(self.fee_amount))
+            .checked_add(self.external_amount())
+            .and_then(|amount| amount.checked_add(self.fee_amount()))
             .ok_or_else(|| invalid_bark("Bark action accounting overflow"))?;
         if inputs != accounted {
             return Err(invalid_bark(
@@ -776,13 +902,12 @@ impl FederationBarkActionPlan {
 
 /// Return whether an accepted refresh cannot fit the fixed FROST
 /// authorization budget and must retain its reservations for emergency exit.
-///
-/// This is deliberately separate from historical operation validation so a
-/// previously accepted oversized plan remains replayable and recoverable.
 #[must_use]
 pub fn federation_bark_refresh_requires_recovery(plan: &FederationBarkActionPlan) -> bool {
-    if plan.kind != FederationBarkActionKind::Refresh
-        || plan.inputs.len() > FEDERATION_MAX_BARK_REFRESH_INPUTS
+    if !matches!(
+        plan.payload,
+        FederationBarkActionPlanPayload::Refresh { .. }
+    ) || plan.inputs.len() > FEDERATION_MAX_BARK_REFRESH_INPUTS
     {
         return true;
     }

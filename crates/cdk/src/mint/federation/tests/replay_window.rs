@@ -1208,16 +1208,51 @@ async fn bark_intent_and_observation_replayed_after_their_window_are_already_app
 }
 
 #[cfg(feature = "federation-bark")]
-#[tokio::test]
-async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_consensus_apply() {
+struct BarkForgedCertFixture {
+    members: Vec<FederationRuntimeConfig>,
+    mint: Mint,
+    localstore: Arc<MintSqliteDatabase>,
+    quote_id: QuoteId,
+    saga_id: uuid::Uuid,
+    htlc_vtxo_id: cdk_federation_bark::FederationBarkVtxoId,
+    cosigned_entry: FederationJournalEntry,
+    binding: cdk_federation_bark::FederationBarkEvidenceBinding,
+    base_succeeded: cdk_federation_bark::FederationBarkActionTransition,
+}
+
+#[cfg(feature = "federation-bark")]
+fn make_signed_bark_test_invoice(
+    secret_byte: u8,
+    preimage: &[u8; 32],
+    payment_secret_byte: u8,
+    amount_msat: u64,
+    description: &str,
+    min_cltv_delta: u64,
+) -> lightning_invoice::Bolt11Invoice {
     use cdk_common::bitcoin::hashes::{sha256, Hash};
-    use cdk_common::federation::FederationOperationSignature;
+    let invoice_sk =
+        cdk_common::bitcoin::secp256k1::SecretKey::from_slice(&[secret_byte; 32]).expect("sk");
+    let secp = cdk_common::bitcoin::secp256k1::Secp256k1::new();
+    lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description(description.to_string())
+        .payment_hash(sha256::Hash::hash(preimage))
+        .payment_secret(lightning_invoice::PaymentSecret([payment_secret_byte; 32]))
+        .amount_milli_satoshis(amount_msat)
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(min_cltv_delta)
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &invoice_sk))
+        .expect("signed invoice")
+}
+
+#[cfg(feature = "federation-bark")]
+async fn seed_bark_spendable_and_cosigned_send() -> BarkForgedCertFixture {
+    use cdk_common::bitcoin::hashes::{sha256, Hash};
     use cdk_common::nuts::{MeltQuoteState, PaymentMethod};
     use cdk_federation_bark::{
         ark_server_commitment, federation_bark_application, federation_bark_application_operation,
-        FederationBarkActionId, FederationBarkActionKind, FederationBarkActionPlan,
-        FederationBarkActionTransition, FederationBarkArtifact, FederationBarkArtifactKind,
-        FederationBarkDigest, FederationBarkEvidenceAttestation, FederationBarkEvidenceBinding,
+        FederationBarkActionId, FederationBarkActionPlan, FederationBarkActionTransition,
+        FederationBarkArtifact, FederationBarkArtifactKind, FederationBarkDigest,
+        FederationBarkEvidenceAttestation, FederationBarkEvidenceBinding,
         FederationBarkEvidenceCertificate, FederationBarkEvidencePhase, FederationBarkExternalId,
         FederationBarkObservationStatus, FederationBarkOperation, FederationBarkSemanticPhase,
         FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoLocator,
@@ -1243,20 +1278,8 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
     let payment_hash =
         FederationBarkDigest::from_bytes(sha256::Hash::hash(&preimage).to_byte_array())
             .expect("payment hash");
-    let invoice = {
-        let invoice_sk =
-            cdk_common::bitcoin::secp256k1::SecretKey::from_slice(&[0x51; 32]).expect("invoice sk");
-        let secp = cdk_common::bitcoin::secp256k1::Secp256k1::new();
-        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-            .description("bark-forged-cert".to_string())
-            .payment_hash(sha256::Hash::hash(&preimage))
-            .payment_secret(lightning_invoice::PaymentSecret([42u8; 32]))
-            .amount_milli_satoshis(100_000)
-            .current_timestamp()
-            .min_final_cltv_expiry_delta(144)
-            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &invoice_sk))
-            .expect("signed invoice")
-    };
+    let invoice =
+        make_signed_bark_test_invoice(0x51, &preimage, 42, 100_000, "bark-forged-cert", 144);
     let mut melt_quote = cdk_common::mint::MeltQuote::new(
         Some(quote_id.clone()),
         cdk_common::mint::MeltPaymentRequest::Bolt11 {
@@ -1323,32 +1346,32 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
     let mut send_plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some(quote_id.to_string()),
-        kind: FederationBarkActionKind::LightningSend,
         actor: actor.member_id(),
         predecessor_operation_id: pred_op_id,
-        payment_hash: Some(payment_hash),
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: input_vtxo_id,
             locator: FederationBarkVtxoLocator::vtxo_custody(0),
             amount: Amount::from(110),
         }],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(1),
-            amount: Amount::ZERO,
-            artifact_hash: vtxo_hash,
-        }],
-        revocation_locator: Some(FederationBarkVtxoLocator::vtxo_custody(2)),
-        external_amount: Amount::from(100),
-        fee_amount: Amount::from(10),
-        fee_bound: Amount::from(10),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: FederationBarkExternalId::derive_lightning_send(action_id, pred_op_id, 1)
             .expect("ext id"),
         signer_set: vec![members[0].member_id(), members[1].member_id()],
         attempt: 1,
         expires_at: 2_000,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+            quote: quote_id.to_string(),
+            payment_hash,
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                amount: Amount::ZERO,
+                artifact_hash: vtxo_hash,
+            },
+            revocation_locator: FederationBarkVtxoLocator::vtxo_custody(2),
+            external_amount: Amount::from(100),
+            fee_amount: Amount::from(10),
+            fee_bound: Amount::from(10),
+        },
     };
     send_plan
         .bind_lightning_send_artifacts(&invoice)
@@ -1423,8 +1446,8 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
     let cosigned_op = FederationBarkOperation::ActionTransition(cosigned);
     let cosigned_app = federation_bark_application_operation(cosigned_op).expect("cosigned app");
     let cosigned_env = actor.operation_envelope(cosigned_app.clone());
-    // Seed a spendable input VTXO in the Bark projection via the normal receive lifecycle
-    // (ClaimPlanned with certified HTLC -> ReceivePreimageDisclosed -> ReceiveClaimed).
+
+    // Seed a spendable input VTXO via the normal receive lifecycle.
     let seed_action_id = FederationBarkActionId::from_bytes([0x09; 32]).expect("seed action id");
     let seed_htlc_vtxo_id = FederationBarkVtxoId::from_bytes([0x08; 36]).expect("seed htlc id");
     let seed_htlc_bytes = vec![0x99; 32];
@@ -1435,22 +1458,14 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
     let seed_payment_hash =
         FederationBarkDigest::from_bytes(sha256::Hash::hash(&seed_preimage).to_byte_array())
             .expect("seed ph");
-    let seed_invoice = {
-        let invoice_sk = cdk_common::bitcoin::secp256k1::SecretKey::from_slice(&[0x52; 32])
-            .expect("seed invoice sk");
-        let secp = cdk_common::bitcoin::secp256k1::Secp256k1::new();
-        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-            .description(String::new())
-            .payment_hash(sha256::Hash::hash(&seed_preimage))
-            .payment_secret(lightning_invoice::PaymentSecret([43u8; 32]))
-            .amount_milli_satoshis(110_000)
-            .current_timestamp()
-            .min_final_cltv_expiry_delta(u64::from(
-                application.policy().minimum_incoming_cltv_delta,
-            ))
-            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &invoice_sk))
-            .expect("seed invoice")
-    };
+    let seed_invoice = make_signed_bark_test_invoice(
+        0x52,
+        &seed_preimage,
+        43,
+        110_000,
+        "",
+        u64::from(application.policy().minimum_incoming_cltv_delta),
+    );
     let seed_expires_at = seed_invoice.expires_at().expect("seed expiry").as_secs();
     let seed_mailbox_id = [
         0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
@@ -1565,58 +1580,52 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         attempt: 1,
     };
     let seed_ready_cert = FederationBarkEvidenceCertificate {
-        attestations: vec![
-            FederationBarkEvidenceAttestation::new_signed(
-                &seed_ready_binding,
-                public,
-                members[0].private_config(),
-            )
-            .expect("sign 0"),
-            FederationBarkEvidenceAttestation::new_signed(
-                &seed_ready_binding,
-                public,
-                members[1].private_config(),
-            )
-            .expect("sign 1"),
-        ],
+        attestations: [0usize, 1]
+            .into_iter()
+            .map(|i| {
+                FederationBarkEvidenceAttestation::new_signed(
+                    &seed_ready_binding,
+                    public,
+                    members[i].private_config(),
+                )
+                .expect("sign seed ready")
+            })
+            .collect(),
         binding: seed_ready_binding,
     };
     let seed_claim_plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: seed_action_id,
-        quote: Some("seed-bark-receive".to_string()),
-        kind: FederationBarkActionKind::IncomingClaim,
         actor: actor.member_id(),
         predecessor_operation_id: seed_pred_op_id,
-        payment_hash: Some(seed_payment_hash),
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: seed_htlc_vtxo_id,
             locator: FederationBarkVtxoLocator::vtxo_custody(9),
             amount: Amount::from(110),
         }],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(0),
-            amount: Amount::from(110),
-            artifact_hash: seed_htlc_hash,
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
-        certified_receive_htlcs: Some(Box::new(
-            cdk_federation_bark::FederationBarkCertifiedReceiveHtlcs {
-                version: FEDERATION_BARK_OPERATION_VERSION,
-                minimum_expiry: 2_000,
-                request_hash: seed_req_hash,
-                vtxo_transitions: seed_obs_transitions,
-                certificate: seed_ready_cert,
-            },
-        )),
         artifacts: seed_plan_artifacts,
         external_id: FederationBarkExternalId::from_bytes([0x0e; 32]).expect("seed ext"),
         signer_set: send_plan.signer_set.clone(),
         attempt: 1,
         expires_at: 2_000,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::IncomingClaim {
+            quote: "seed-bark-receive".to_string(),
+            payment_hash: seed_payment_hash,
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(0),
+                amount: Amount::from(110),
+                artifact_hash: seed_htlc_hash,
+            },
+            certified_receive_htlcs: Box::new(
+                cdk_federation_bark::FederationBarkCertifiedReceiveHtlcs {
+                    version: FEDERATION_BARK_OPERATION_VERSION,
+                    minimum_expiry: 2_000,
+                    request_hash: seed_req_hash,
+                    vtxo_transitions: seed_obs_transitions,
+                    certificate: seed_ready_cert,
+                },
+            ),
+        },
     };
     let seed_claim_plan_app =
         federation_bark_application_operation(FederationBarkOperation::ActionPlan(seed_claim_plan))
@@ -1762,8 +1771,6 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         tx.commit().await.expect("commit setup");
     }
 
-    // 2. Construct a PaymentSucceeded transition carrying a FORGED EvidenceCertificate
-    //    (matching every binding field, but with forged invalid signatures `[1; 64]`).
     let mut result_bytes = b"cdk/bark/send-payment-succeeded/v1".to_vec();
     result_bytes.extend_from_slice(&action_id.to_bytes());
     result_bytes.extend_from_slice(&htlc_result_hash.to_bytes());
@@ -1786,23 +1793,10 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         payment_hash,
         source_scope,
         status: FederationBarkObservationStatus::Succeeded,
-        amount: send_plan.external_amount,
-        fee: send_plan.fee_amount,
+        amount: send_plan.external_amount(),
+        fee: send_plan.fee_amount(),
         evidence_digest: result_hash,
         attempt: 1,
-    };
-    let forged_cert = FederationBarkEvidenceCertificate {
-        binding: binding.clone(),
-        attestations: vec![
-            FederationBarkEvidenceAttestation {
-                signer: members[0].member_id(),
-                signature: FederationOperationSignature::from_bytes([1; 64]),
-            },
-            FederationBarkEvidenceAttestation {
-                signer: members[1].member_id(),
-                signature: FederationOperationSignature::from_bytes([2; 64]),
-            },
-        ],
     };
     let mut forged_artifacts = vec![
         FederationBarkArtifact {
@@ -1843,117 +1837,149 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
             artifact_hash: htlc_hash,
         }],
     };
-    let make_next_entry = |prev: &FederationJournalEntry,
-                           transition: FederationBarkActionTransition|
-     -> FederationJournalEntry {
-        let env = actor.operation_envelope(
-            federation_bark_application_operation(FederationBarkOperation::ActionTransition(
-                transition,
-            ))
-            .expect("transition app op"),
-        );
-        let operation_id = env.operation_id().expect("op id");
-        let index = prev.index + 1;
-        let order_digest = FederationJournalDigest::from_bytes([index as u8; 32]);
-        FederationJournalEntry {
-            index,
-            operation_id,
-            conflict_keys: env.operation.conflict_keys(),
-            envelope: env,
-            previous_order_digest: prev.order_digest,
-            order_digest,
-            consensus_evidence: None,
-            application: FederationApplicationState::Accepted {},
-        }
-    };
 
-    // 3. Apply a PaymentSucceeded with forged signatures directly through consensus apply
-    //    (simulating a Byzantine AlephBFT peer unit bypassing local HTTP admission).
-    let mut forged_succeeded = base_succeeded.clone();
-    forged_succeeded.evidence_certificate = Some(Box::new(forged_cert));
-    let forged_entry = make_next_entry(&cosigned_entry, forged_succeeded);
-    {
-        let mut tx = localstore.begin_transaction().await.expect("begin tx");
-        tx.add_federation_journal_entry(&forged_entry)
-            .await
-            .expect("add forged entry");
-        tx.commit().await.expect("commit forged entry");
+    BarkForgedCertFixture {
+        members,
+        mint,
+        localstore,
+        quote_id,
+        saga_id,
+        htlc_vtxo_id,
+        cosigned_entry,
+        binding,
+        base_succeeded,
     }
-    mint.apply_federation_journal_entries_batch(std::slice::from_ref(&forged_entry), true)
+}
+
+#[cfg(feature = "federation-bark")]
+async fn apply_bark_payment_succeeded_with_cert(
+    fixture: &BarkForgedCertFixture,
+    prev: &FederationJournalEntry,
+    certificate: cdk_federation_bark::FederationBarkEvidenceCertificate,
+) -> (FederationJournalEntry, FederationJournalEntry) {
+    let mut transition = fixture.base_succeeded.clone();
+    transition.evidence_certificate = Some(Box::new(certificate));
+    let env = fixture.members[0].operation_envelope(
+        cdk_federation_bark::federation_bark_application_operation(
+            cdk_federation_bark::FederationBarkOperation::ActionTransition(transition),
+        )
+        .expect("transition app op"),
+    );
+    let operation_id = env.operation_id().expect("op id");
+    let index = prev.index + 1;
+    let entry = FederationJournalEntry {
+        index,
+        operation_id,
+        conflict_keys: env.operation.conflict_keys(),
+        envelope: env,
+        previous_order_digest: prev.order_digest,
+        order_digest: FederationJournalDigest::from_bytes([index as u8; 32]),
+        consensus_evidence: None,
+        application: FederationApplicationState::Accepted {},
+    };
+    {
+        let mut tx = fixture
+            .localstore
+            .begin_transaction()
+            .await
+            .expect("begin tx");
+        tx.add_federation_journal_entry(&entry)
+            .await
+            .expect("add transition entry");
+        tx.commit().await.expect("commit transition entry");
+    }
+    fixture
+        .mint
+        .apply_federation_journal_entries_batch(std::slice::from_ref(&entry), true)
         .await
         .expect("journal apply must complete cleanly");
-
-    let stored = localstore
+    let stored = fixture
+        .localstore
         .get_federation_journal_entry(
-            FederationJournalEntryKey::Operation(forged_entry.operation_id),
+            FederationJournalEntryKey::Operation(entry.operation_id),
             None,
         )
         .await
-        .expect("read stored forged entry")
-        .expect("forged entry exists");
+        .expect("read stored entry")
+        .expect("stored entry exists");
+    (entry, stored)
+}
+
+#[cfg(feature = "federation-bark")]
+#[tokio::test]
+async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_consensus_apply() {
+    use cdk_common::federation::FederationOperationSignature;
+    use cdk_common::nuts::MeltQuoteState;
+    use cdk_federation_bark::{
+        FederationBarkEvidenceAttestation, FederationBarkEvidenceCertificate,
+        FederationBarkVtxoState,
+    };
+
+    let fixture = seed_bark_spendable_and_cosigned_send().await;
+    let public = fixture.members[0].public_config();
+
+    // 1. Forged signatures `[1; 64]` / `[2; 64]` are rejected during consensus apply
+    //    without settling the melt quote, HTLC VTXO, or saga.
+    let forged_cert = FederationBarkEvidenceCertificate {
+        binding: fixture.binding.clone(),
+        attestations: vec![
+            FederationBarkEvidenceAttestation {
+                signer: fixture.members[0].member_id(),
+                signature: FederationOperationSignature::from_bytes([1; 64]),
+            },
+            FederationBarkEvidenceAttestation {
+                signer: fixture.members[1].member_id(),
+                signature: FederationOperationSignature::from_bytes([2; 64]),
+            },
+        ],
+    };
+    let (forged_entry, stored_forged) =
+        apply_bark_payment_succeeded_with_cert(&fixture, &fixture.cosigned_entry, forged_cert)
+            .await;
     assert!(
-        matches!(stored.application, FederationApplicationState::Rejected { .. }),
-        "PaymentSucceeded with forged evidence certificate signatures must be rejected during consensus apply, got: {:?}",
-        stored.application
+        matches!(
+            stored_forged.application,
+            FederationApplicationState::Rejected { .. }
+        ),
+        "PaymentSucceeded with forged evidence certificate signatures must be rejected, got: {:?}",
+        stored_forged.application
     );
-    let stored_quote = localstore
-        .get_melt_quote(&quote_id)
+    let stored_quote = fixture
+        .localstore
+        .get_melt_quote(&fixture.quote_id)
         .await
         .expect("read melt quote")
         .expect("melt quote exists");
-    assert_eq!(
-        stored_quote.state,
-        MeltQuoteState::Pending,
-        "melt quote must NOT settle on forged PaymentSucceeded certificate"
-    );
-    let pending_htlc = mint
+    assert_eq!(stored_quote.state, MeltQuoteState::Pending);
+    let pending_htlc = fixture
+        .mint
         .federation_bark_store()
         .expect("bark store")
-        .bark_vtxos(&[htlc_vtxo_id])
+        .bark_vtxos(&[fixture.htlc_vtxo_id])
         .await
         .expect("read htlc vtxo");
     assert_eq!(pending_htlc.len(), 1);
     assert_eq!(pending_htlc[0].state, FederationBarkVtxoState::PendingSpend);
-    assert!(
-        localstore
-            .get_incomplete_sagas(cdk_common::mint::OperationKind::Melt)
-            .await
-            .expect("read sagas")
-            .iter()
-            .any(|saga| saga.operation_id == saga_id),
-        "melt saga must remain pending after forged certificate rejection"
-    );
+    assert!(fixture
+        .localstore
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Melt)
+        .await
+        .expect("read sagas")
+        .iter()
+        .any(|saga| saga.operation_id == fixture.saga_id));
 
-    // 4. Sub-threshold (1 valid signature when threshold is 2) is also rejected.
-    let mut sub_threshold = base_succeeded.clone();
-    sub_threshold.evidence_certificate = Some(Box::new(FederationBarkEvidenceCertificate {
-        binding: binding.clone(),
+    // 2. Sub-threshold (1 valid signature when threshold is 2) is also rejected.
+    let sub_cert = FederationBarkEvidenceCertificate {
+        binding: fixture.binding.clone(),
         attestations: vec![FederationBarkEvidenceAttestation::new_signed(
-            &binding,
+            &fixture.binding,
             public,
-            members[0].private_config(),
+            fixture.members[0].private_config(),
         )
         .expect("sign member 0")],
-    }));
-    let sub_entry = make_next_entry(&forged_entry, sub_threshold);
-    {
-        let mut tx = localstore.begin_transaction().await.expect("begin tx");
-        tx.add_federation_journal_entry(&sub_entry)
-            .await
-            .expect("add sub entry");
-        tx.commit().await.expect("commit sub entry");
-    }
-    mint.apply_federation_journal_entries_batch(std::slice::from_ref(&sub_entry), true)
-        .await
-        .expect("sub-threshold apply must complete cleanly");
-    let stored_sub = localstore
-        .get_federation_journal_entry(
-            FederationJournalEntryKey::Operation(sub_entry.operation_id),
-            None,
-        )
-        .await
-        .expect("read sub entry")
-        .expect("sub entry exists");
+    };
+    let (sub_entry, stored_sub) =
+        apply_bark_payment_succeeded_with_cert(&fixture, &forged_entry, sub_cert).await;
     assert!(
         matches!(
             stored_sub.application,
@@ -1963,44 +1989,23 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         stored_sub.application
     );
 
-    // 5. A legitimately threshold-signed (2-of-3) PaymentSucceeded certificate applies and settles.
-    let mut valid_succeeded = base_succeeded;
-    valid_succeeded.evidence_certificate = Some(Box::new(FederationBarkEvidenceCertificate {
-        binding: binding.clone(),
-        attestations: vec![
-            FederationBarkEvidenceAttestation::new_signed(
-                &binding,
-                public,
-                members[0].private_config(),
-            )
-            .expect("sign member 0"),
-            FederationBarkEvidenceAttestation::new_signed(
-                &binding,
-                public,
-                members[1].private_config(),
-            )
-            .expect("sign member 1"),
-        ],
-    }));
-    let valid_entry = make_next_entry(&sub_entry, valid_succeeded);
-    {
-        let mut tx = localstore.begin_transaction().await.expect("begin tx");
-        tx.add_federation_journal_entry(&valid_entry)
-            .await
-            .expect("add valid entry");
-        tx.commit().await.expect("commit valid entry");
-    }
-    mint.apply_federation_journal_entries_batch(std::slice::from_ref(&valid_entry), true)
-        .await
-        .expect("valid PaymentSucceeded apply must succeed");
-    let stored_valid = localstore
-        .get_federation_journal_entry(
-            FederationJournalEntryKey::Operation(valid_entry.operation_id),
-            None,
-        )
-        .await
-        .expect("read valid entry")
-        .expect("valid entry exists");
+    // 3. A legitimately threshold-signed (2-of-3) certificate applies and settles.
+    let valid_cert = FederationBarkEvidenceCertificate {
+        binding: fixture.binding.clone(),
+        attestations: [0usize, 1]
+            .into_iter()
+            .map(|i| {
+                FederationBarkEvidenceAttestation::new_signed(
+                    &fixture.binding,
+                    public,
+                    fixture.members[i].private_config(),
+                )
+                .expect("sign member")
+            })
+            .collect(),
+    };
+    let (_valid_entry, stored_valid) =
+        apply_bark_payment_succeeded_with_cert(&fixture, &sub_entry, valid_cert).await;
     assert!(
         matches!(
             stored_valid.application,
@@ -2009,19 +2014,18 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         "valid threshold-signed PaymentSucceeded certificate must apply, got: {:?}",
         stored_valid.application
     );
-    assert!(
-        !localstore
-            .get_incomplete_sagas(cdk_common::mint::OperationKind::Melt)
-            .await
-            .expect("read settled sagas")
-            .iter()
-            .any(|saga| saga.operation_id == saga_id),
-        "melt saga must finalize on valid threshold-signed PaymentSucceeded certificate"
-    );
-    let settled_htlc = mint
+    assert!(!fixture
+        .localstore
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Melt)
+        .await
+        .expect("read settled sagas")
+        .iter()
+        .any(|saga| saga.operation_id == fixture.saga_id));
+    let settled_htlc = fixture
+        .mint
         .federation_bark_store()
         .expect("bark store")
-        .bark_vtxos(&[htlc_vtxo_id])
+        .bark_vtxos(&[fixture.htlc_vtxo_id])
         .await
         .expect("read htlc vtxo");
     assert_eq!(settled_htlc.len(), 1);
@@ -2318,11 +2322,11 @@ async fn validate_bark_recovery_package_set_binds_parents_to_plan_artifacts() {
     };
     use cdk_federation_bark::{
         federation_bark_cpfp_allocation_quote, federation_bark_digest,
-        federation_bark_recovery_application, FederationBarkActionId, FederationBarkActionKind,
-        FederationBarkActionPlan, FederationBarkActionTransition, FederationBarkArtifact,
-        FederationBarkArtifactKind, FederationBarkCpfpPackage, FederationBarkCpfpPackageSet,
-        FederationBarkDigest, FederationBarkExternalId, FederationBarkRecoveryInput,
-        FederationBarkSemanticPhase, FEDERATION_BARK_OPERATION_VERSION,
+        federation_bark_recovery_application, FederationBarkActionId, FederationBarkActionPlan,
+        FederationBarkActionTransition, FederationBarkArtifact, FederationBarkArtifactKind,
+        FederationBarkCpfpPackage, FederationBarkCpfpPackageSet, FederationBarkDigest,
+        FederationBarkExternalId, FederationBarkRecoveryInput, FederationBarkSemanticPhase,
+        FEDERATION_BARK_OPERATION_VERSION,
     };
 
     let runtimes = runtimes_with_bark_application();
@@ -2495,23 +2499,18 @@ async fn validate_bark_recovery_package_set_binds_parents_to_plan_artifacts() {
     let plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: None,
-        kind: FederationBarkActionKind::EmergencyExit,
         actor: m1,
         predecessor_operation_id: FederationOperationId::from_bytes([40; 32]),
-        payment_hash: None,
         inputs: Vec::new(),
-        outputs: Vec::new(),
-        revocation_locator: None,
-        external_amount: Amount::from(50_000),
-        fee_amount: Amount::from(2_000),
-        fee_bound: Amount::from(2_000),
-        certified_receive_htlcs: None,
         artifacts: vec![real_parent_artifact],
         external_id: FederationBarkExternalId::from_bytes([43; 32]).expect("ext id"),
         signer_set: vec![m1, m2],
         attempt: 1,
         expires_at: 500,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::EmergencyExit {
+            minimum_recovered: Amount::from(50_000),
+            fee_bound: Amount::from(2_000),
+        },
     };
 
     let make_transition = |packages: Vec<FederationBarkCpfpPackage>| {

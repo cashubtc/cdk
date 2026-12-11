@@ -84,7 +84,7 @@ impl cdk_bark::FederatedBarkCustodyClient for FederatedBarkCustodyPeerClient {
             crate::latency::FederationLatencyCorrelation::Session,
             cdk::federation::FederationOperationId::from_bytes(context.session_id().to_bytes())
                 .to_string(),
-            crate::latency::FederationLatencyBackend::Bark,
+            crate::latency::BARK_BACKEND,
             crate::latency::FederationLatencyDirection::Internal,
         );
         crate::custody::frost_signing::FederationFrostSigningCoordinator::new(&self.client, public)

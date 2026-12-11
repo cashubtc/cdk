@@ -809,9 +809,9 @@ impl FederationPaymentObserver {
         let timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Wallet,
             correlation_id,
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Incoming,
-            crate::latency::FederationLatencyPhase::BdkWalletScan,
+            crate::latency::BDK_WALLET_SCAN,
         );
         let result = self.observe_onchain_wallets_inner(state).await;
         timer.finish(crate::latency::FederationLatencyOutcome::from_success(
@@ -877,9 +877,9 @@ impl FederationPaymentObserver {
                         scope.application_id.to_bytes(),
                     )
                     .to_string(),
-                    crate::latency::FederationLatencyBackend::Bark,
+                    crate::latency::BARK_BACKEND,
                     crate::latency::FederationLatencyDirection::Internal,
-                    crate::latency::FederationLatencyPhase::OnchainWalletSync,
+                    crate::latency::FederationLatencyPhase::ONCHAIN_WALLET_SYNC,
                 );
                 let sync_result = wallet.sync_once().await;
                 sync_timer.finish(crate::latency::FederationLatencyOutcome::from_success(
@@ -1364,13 +1364,11 @@ impl FederationPaymentObserver {
             };
             let backend = match lane {
                 FederationPaymentScheduleLane::Direct => {
-                    crate::latency::FederationLatencyBackend::Cashu
+                    crate::latency::FederationLatencyBackend::CASHU
                 }
                 FederationPaymentScheduleLane::IncomingWait
                 | FederationPaymentScheduleLane::IncomingClaim
-                | FederationPaymentScheduleLane::OutgoingMelt => {
-                    crate::latency::FederationLatencyBackend::Bark
-                }
+                | FederationPaymentScheduleLane::OutgoingMelt => crate::latency::BARK_BACKEND,
             };
             let tasks = state.federation.tasks.clone();
             tasks.spawn("payment quote", false, async move {
@@ -1380,7 +1378,7 @@ impl FederationPaymentObserver {
                     &correlation_id,
                     backend,
                     direction,
-                    crate::latency::FederationLatencyPhase::PaymentCoordinatorDispatch,
+                    crate::latency::FederationLatencyPhase::PAYMENT_COORDINATOR_DISPATCH,
                     crate::latency::FederationLatencyOutcome::Success,
                     queued_at.elapsed(),
                 );
@@ -1517,9 +1515,9 @@ impl FederationPaymentObserver {
         let round_timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Quote,
             quote.id.to_string(),
-            crate::latency::FederationLatencyBackend::Cashu,
+            crate::latency::FederationLatencyBackend::CASHU,
             direction,
-            crate::latency::FederationLatencyPhase::PaymentObservationRound,
+            crate::latency::FederationLatencyPhase::PAYMENT_OBSERVATION_ROUND,
         );
         for completed_steps in 0..FEDERATION_PAYMENT_MAX_ADVANCEMENTS_PER_WAKE {
             let before_operation_index = last_processed_operation_index;
@@ -1745,9 +1743,9 @@ impl FederationPaymentObserver {
         }
 
         let probe_backend = if payment_method.is_onchain() {
-            crate::latency::FederationLatencyBackend::Bdk
+            crate::latency::BDK_BACKEND
         } else {
-            crate::latency::FederationLatencyBackend::Cashu
+            crate::latency::FederationLatencyBackend::CASHU
         };
         let (direction, quote_kind, probe): (_, _, FederationPaymentProbeFuture<'_>) = match kind {
             FederationPaymentQuoteKind::Mint => (
@@ -1797,7 +1795,7 @@ impl FederationPaymentObserver {
                 quote_id.to_string(),
                 probe_backend,
                 direction,
-                crate::latency::FederationLatencyPhase::BackendPaymentProbe,
+                crate::latency::FederationLatencyPhase::BACKEND_PAYMENT_PROBE,
             );
             let probe = Box::pin(std::panic::AssertUnwindSafe(probe).catch_unwind());
             let observation =
@@ -2481,7 +2479,7 @@ fn payment_wakes_for_entry(
                 | cdk::federation::FederationBarkOperation::ReceivePrepared(_) => {
                     vec![wake(FederationPaymentQuote::mint(quote_id), false)]
                 }
-                cdk::federation::FederationBarkOperation::ActionPlan(plan) => match plan.kind {
+                cdk::federation::FederationBarkOperation::ActionPlan(plan) => match plan.kind() {
                     cdk::federation::FederationBarkActionKind::IncomingClaim => {
                         vec![wake(FederationPaymentQuote::mint(quote_id), true)]
                     }

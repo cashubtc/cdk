@@ -494,9 +494,9 @@ async fn process_federation_mint_input(
     let timer = cdk::federation::latency::FederationLatencyTimer::start(
         cdk::federation::latency::FederationLatencyCorrelation::Quote,
         correlation_id,
-        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyBackend::CASHU,
         cdk::federation::latency::FederationLatencyDirection::Incoming,
-        cdk::federation::latency::FederationLatencyPhase::CashuMint,
+        cdk::federation::latency::FederationLatencyPhase::CASHU_MINT,
     );
     let result = async {
         state.ensure_federation_ready_for_public_submit().await?;
@@ -539,9 +539,9 @@ async fn ensure_federation_mint_quotes_paid_for_signing(
             .first()
             .map(ToString::to_string)
             .unwrap_or_else(|| "quote-less-mint".to_string()),
-        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyBackend::CASHU,
         cdk::federation::latency::FederationLatencyDirection::Incoming,
-        cdk::federation::latency::FederationLatencyPhase::MintPaymentWait,
+        cdk::federation::latency::FederationLatencyPhase::MINT_PAYMENT_WAIT,
     );
     let result = async {
         Box::pin(
@@ -1433,9 +1433,9 @@ async fn process_federation_melt_request(
     let timer = cdk::federation::latency::FederationLatencyTimer::start(
         cdk::federation::latency::FederationLatencyCorrelation::Quote,
         payload.quote().to_string(),
-        cdk::federation::latency::FederationLatencyBackend::Cashu,
+        cdk::federation::latency::FederationLatencyBackend::CASHU,
         cdk::federation::latency::FederationLatencyDirection::Outgoing,
-        cdk::federation::latency::FederationLatencyPhase::CashuMelt,
+        cdk::federation::latency::FederationLatencyPhase::CASHU_MELT,
     );
     let result = async {
         #[cfg(feature = "federation-bark")]

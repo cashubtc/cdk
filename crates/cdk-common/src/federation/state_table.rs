@@ -232,6 +232,56 @@ where
     TxKvReader(tx)
 }
 
+/// Encode `value` as canonical JSON and write it into `S::SECONDARY_NAMESPACE`.
+pub(crate) async fn write_state_row_kv<S, T, V>(
+    transaction: &mut T,
+    key: &str,
+    value: &V,
+) -> std::result::Result<(), Error>
+where
+    S: FederationStateTable,
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    V: Serialize + ?Sized,
+{
+    let encoded = canonical_json_bytes(value)?;
+    transaction
+        .kv_write(
+            FEDERATION_STATE_PRIMARY_NAMESPACE,
+            S::SECONDARY_NAMESPACE,
+            key,
+            &encoded,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Encode `value` as canonical JSON and write it into `S::INDEX_SECONDARY_NAMESPACE`.
+pub(crate) async fn write_index_row_kv<S, T, V>(
+    transaction: &mut T,
+    key: &str,
+    value: &V,
+) -> std::result::Result<(), Error>
+where
+    S: FederationStateTable,
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    V: Serialize + ?Sized,
+{
+    let index_namespace =
+        S::INDEX_SECONDARY_NAMESPACE.ok_or(FederationError::StateRowsInvalid {
+            reason: "projection table has no index namespace",
+        })?;
+    let encoded = canonical_json_bytes(value)?;
+    transaction
+        .kv_write(
+            FEDERATION_STATE_PRIMARY_NAMESPACE,
+            index_namespace,
+            key,
+            &encoded,
+        )
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl<D> KvRead for DbKvReader<'_, D>
 where

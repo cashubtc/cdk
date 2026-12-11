@@ -437,7 +437,7 @@ impl CdkFrostVtxoCustody {
             anyhow::bail!("Bark custody requires an accepted action plan");
         };
         anyhow::ensure!(
-            plan.kind == expected_kind && !authorization_context.is_empty(),
+            plan.kind() == expected_kind && !authorization_context.is_empty(),
             "accepted Bark custody plan scope is invalid"
         );
         let (operation, authorized_locators) = match expected_kind {
@@ -445,7 +445,7 @@ impl CdkFrostVtxoCustody {
                 let locator = input_locator_override
                     .ok_or_else(|| anyhow::anyhow!("accepted Bark claim locator is missing"))?;
                 anyhow::ensure!(
-                    plan.outputs.len() == 1 && locator.role == 1 && locator.version == 1,
+                    plan.output().is_some() && locator.role == 1 && locator.version == 1,
                     "accepted Bark claim scope is invalid"
                 );
                 (
@@ -474,7 +474,7 @@ impl CdkFrostVtxoCustody {
                     plan.inputs
                         .iter()
                         .map(|input| input.locator)
-                        .chain(plan.outputs.iter().map(|output| output.locator))
+                        .chain(plan.outputs().iter().map(|output| output.locator))
                         .collect(),
                 )
             }
@@ -823,9 +823,9 @@ fn validate_authorization_entry(
             anyhow::ensure!(
                 transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
                     && transition.action_id == plan.action_id
-                    && transition.quote == plan.quote
+                    && transition.quote.as_deref() == plan.quote()
                     && transition.plan_operation_id == plan_entry.operation_id
-                    && transition.payment_hash == plan.payment_hash
+                    && transition.payment_hash == plan.payment_hash()
                     && transition.attempt > plan.attempt
                     && !transition.signer_set.is_empty()
                     && transition.request_hash == plan_commitment
@@ -1161,12 +1161,11 @@ mod tests {
     };
     use cdk_common::Amount;
     use cdk_federation_bark::{
-        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionKind,
-        FederationBarkActionPlan, FederationBarkActionTransition, FederationBarkArtifact,
-        FederationBarkArtifactKind, FederationBarkDigest, FederationBarkExternalId,
-        FederationBarkOperation, FederationBarkSemanticPhase, FederationBarkVtxoId,
-        FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoOutput,
-        FEDERATION_BARK_OPERATION_VERSION,
+        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionPlan,
+        FederationBarkActionTransition, FederationBarkArtifact, FederationBarkArtifactKind,
+        FederationBarkDigest, FederationBarkExternalId, FederationBarkOperation,
+        FederationBarkSemanticPhase, FederationBarkVtxoId, FederationBarkVtxoInput,
+        FederationBarkVtxoLocator, FederationBarkVtxoOutput, FEDERATION_BARK_OPERATION_VERSION,
     };
 
     use super::{signing_operation_is_authorized, validate_authorization_entry};
@@ -1210,32 +1209,28 @@ mod tests {
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: None,
-            kind: FederationBarkActionKind::Refresh,
             actor: member_1,
             predecessor_operation_id: pred_id,
-            payment_hash: None,
             inputs: vec![FederationBarkVtxoInput {
                 vtxo_id: FederationBarkVtxoId::from_bytes([1; 36]).expect("vtxo id"),
                 locator: FederationBarkVtxoLocator::vtxo_custody(0),
                 amount: Amount::from(5_000),
             }],
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: FederationBarkVtxoLocator::vtxo_custody(1),
-                amount: Amount::from(5_000),
-                artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
-            }],
-            revocation_locator: None,
-            external_amount: Amount::ZERO,
-            fee_amount: Amount::ZERO,
-            fee_bound: Amount::ZERO,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::derive_refresh(action_id, pred_id, 1)
                 .expect("external id"),
             signer_set: vec![member_1, member_2],
             attempt: 1,
             expires_at: 880,
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::Refresh {
+                output: FederationBarkVtxoOutput {
+                    locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                    amount: Amount::from(5_000),
+                    artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
+                },
+                fee_amount: Amount::ZERO,
+                fee_bound: Amount::ZERO,
+            },
         };
         plan.bind_refresh_artifacts(800, 900, [input_artifact])
             .expect("bind refresh artifacts");
@@ -1261,12 +1256,12 @@ mod tests {
         let retry = FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
             actor: member_2,
             plan_operation_id: plan_entry.operation_id,
             predecessor_operation_id: plan_entry.operation_id,
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             request_hash: plan_commitment,
             result_hash: FederationBarkDigest::from_bytes([9; 32]).expect("digest"),
             external_id: plan.external_id,

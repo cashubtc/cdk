@@ -77,10 +77,7 @@ pub(in crate::runtime) fn refresh_completed_transition(
             artifact_hash: record.artifact.hash,
         });
     }
-    let output = plan
-        .outputs
-        .first()
-        .ok_or(Error::MaintenanceExecutionFailed)?;
+    let output = plan.output().ok_or(Error::MaintenanceExecutionFailed)?;
     let mut output_amount = cdk_common::Amount::ZERO;
     for vtxo in &evidence.output_vtxos {
         let encoded = vtxo.serialize();

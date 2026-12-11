@@ -1531,10 +1531,10 @@ fn applied_revocation_plan_entry(
         FederationApplicationState, FederationJournalEntry, FederationOperationEnvelope,
     };
     use cdk_federation_bark::{
-        federation_bark_application_operation, federation_bark_digest, FederationBarkActionKind,
-        FederationBarkActionPlan, FederationBarkArtifact, FederationBarkArtifactKind,
-        FederationBarkDigest, FederationBarkExternalId, FederationBarkOperation,
-        FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoOutput,
+        federation_bark_application_operation, federation_bark_digest, FederationBarkActionPlan,
+        FederationBarkArtifact, FederationBarkArtifactKind, FederationBarkDigest,
+        FederationBarkExternalId, FederationBarkOperation, FederationBarkVtxoId,
+        FederationBarkVtxoInput, FederationBarkVtxoOutput,
     };
 
     let action_id = FederationBarkActionId::from_bytes([seed; 32]).expect("action id");
@@ -1566,33 +1566,28 @@ fn applied_revocation_plan_entry(
     let plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some(format!("melt-quote-{seed}")),
-        kind: FederationBarkActionKind::FailedSendRevocation,
         actor: member(1),
         predecessor_operation_id,
-        payment_hash: Some(
-            FederationBarkDigest::from_bytes([seed.saturating_add(10); 32]).expect("payment hash"),
-        ),
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id,
             locator: FederationBarkVtxoLocator::vtxo_custody(locator_index),
             amount: Amount::from(1_000),
         }],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(locator_index + 100),
-            amount: Amount::from(1_000),
-            artifact_hash: request_hash,
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
-        certified_receive_htlcs: None,
         artifacts,
         external_id,
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 500_000,
+        payload: cdk_federation_bark::FederationBarkActionPlanPayload::FailedSendRevocation {
+            quote: format!("melt-quote-{seed}"),
+            payment_hash: FederationBarkDigest::from_bytes([seed.saturating_add(10); 32])
+                .expect("payment hash"),
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(locator_index + 100),
+                amount: Amount::from(1_000),
+                artifact_hash: request_hash,
+            },
+        },
     };
     let bark_op = FederationBarkOperation::ActionPlan(plan);
     let commitment = bark_op.commitment().expect("plan commitment");

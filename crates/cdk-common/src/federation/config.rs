@@ -15,11 +15,11 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use super::canonical::impl_fixed_bytes;
 use super::dkg::{FederationDkgTranscript, FederationDkgTranscriptHash};
 use super::frost_config::FederationFrostWalletConfig;
+#[cfg(feature = "federation")]
 use super::operation::{FederationKeysetRotationOperation, FederationPaymentObservationQuorum};
-use super::setup::FederationSetupAuthorizationHash;
 use super::{
-    append_bytes, append_str, FederationCheckpointPolicy, FederationDkgError, FederationError,
-    Result, FEDERATION_CONFIG_DIGEST_VERSION, FEDERATION_INVITE_PREFIX, FEDERATION_INVITE_VERSION,
+    append_bytes, append_str, FederationDkgError, FederationError, Result,
+    FEDERATION_CONFIG_DIGEST_VERSION, FEDERATION_INVITE_PREFIX, FEDERATION_INVITE_VERSION,
     FEDERATION_KEYSET_ROTATION_PROOF_VERSION, FEDERATION_MIN_MEMBERS,
     FEDERATION_ROSTER_HASH_VERSION, FEDERATION_WALLET_PROTOCOL_VERSION,
 };
@@ -32,6 +32,109 @@ use crate::nuts::nut06::FederationInfo;
 use crate::{
     mint_url::MintUrl, Amount, BlindedMessage, CurrencyUnit, Id, Keys, PublicKey, SecretKey,
 };
+
+/// Default accepted-operation interval between scheduled checkpoints.
+pub const DEFAULT_CHECKPOINT_INTERVAL_JOURNAL_OPERATIONS: u64 = 10_000;
+/// Default finalized-item interval between scheduled checkpoints.
+pub const DEFAULT_CHECKPOINT_INTERVAL_FINALIZED_ITEMS: u64 = 10_000;
+/// Default canonical finalized-history bytes between scheduled checkpoints.
+pub const DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES: u64 = 32 * 1024 * 1024;
+/// Protocol maximum canonical finalized-history bytes in one checkpoint batch.
+pub const FEDERATION_MAX_CHECKPOINT_BATCH_CANONICAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Protocol maximum accepted operations in one checkpoint batch.
+pub const FEDERATION_MAX_CHECKPOINT_BATCH_JOURNAL_OPERATIONS: u64 = 20_000;
+/// Protocol maximum finalized consensus items in one checkpoint batch.
+pub const FEDERATION_MAX_CHECKPOINT_BATCH_FINALIZED_ITEMS: u64 = 20_000;
+
+/// Authorization value carried into DKG and final configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FederationSetupAuthorizationHash([u8; 32]);
+
+impl_fixed_bytes!(
+    FederationSetupAuthorizationHash,
+    32,
+    "setup authorization hash"
+);
+
+/// Consensus-configured scheduled-checkpoint interval policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationCheckpointPolicy {
+    /// Accepted operations since the preceding scheduled checkpoint.
+    pub checkpoint_interval_journal_operations: u64,
+    /// Finalized consensus items since the preceding scheduled checkpoint.
+    pub checkpoint_interval_finalized_items: u64,
+    /// Canonical finalized-history bytes since the preceding scheduled checkpoint.
+    pub checkpoint_interval_canonical_bytes: u64,
+}
+
+impl FederationCheckpointPolicy {
+    /// Create and validate a scheduled-checkpoint policy.
+    pub fn new(
+        checkpoint_interval_journal_operations: u64,
+        checkpoint_interval_finalized_items: u64,
+    ) -> Result<Self> {
+        let policy = Self {
+            checkpoint_interval_journal_operations,
+            checkpoint_interval_finalized_items,
+            checkpoint_interval_canonical_bytes: DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validate that all progress dimensions have bounded non-zero intervals.
+    pub fn validate(self) -> Result<()> {
+        let invalid = |reason: &'static str| FederationError::InvalidCheckpointPolicy { reason };
+        if self.checkpoint_interval_journal_operations == 0 {
+            return Err(invalid(
+                "journal-operation checkpoint interval must be non-zero",
+            ));
+        }
+        if self.checkpoint_interval_finalized_items == 0 {
+            return Err(invalid(
+                "finalized-item checkpoint interval must be non-zero",
+            ));
+        }
+        if self.checkpoint_interval_journal_operations
+            > FEDERATION_MAX_CHECKPOINT_BATCH_JOURNAL_OPERATIONS
+        {
+            return Err(invalid(
+                "journal-operation checkpoint interval exceeds the protocol batch maximum",
+            ));
+        }
+        if self.checkpoint_interval_finalized_items
+            > FEDERATION_MAX_CHECKPOINT_BATCH_FINALIZED_ITEMS
+        {
+            return Err(invalid(
+                "finalized-item checkpoint interval exceeds the protocol batch maximum",
+            ));
+        }
+        if self.checkpoint_interval_canonical_bytes == 0 {
+            return Err(invalid(
+                "canonical-byte checkpoint interval must be non-zero",
+            ));
+        }
+        if self.checkpoint_interval_canonical_bytes
+            > FEDERATION_MAX_CHECKPOINT_BATCH_CANONICAL_BYTES
+        {
+            return Err(invalid(
+                "canonical-byte checkpoint interval exceeds the protocol batch maximum",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for FederationCheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            checkpoint_interval_journal_operations: DEFAULT_CHECKPOINT_INTERVAL_JOURNAL_OPERATIONS,
+            checkpoint_interval_finalized_items: DEFAULT_CHECKPOINT_INTERVAL_FINALIZED_ITEMS,
+            checkpoint_interval_canonical_bytes: DEFAULT_CHECKPOINT_INTERVAL_CANONICAL_BYTES,
+        }
+    }
+}
 
 /// Stable identifier for a federation roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -380,6 +483,7 @@ impl FederationPaymentVerificationPolicy {
     }
 
     /// Validate an accumulated observation quorum against this policy.
+    #[cfg(feature = "federation")]
     pub fn evaluate_quorum(self, quorum: &FederationPaymentObservationQuorum) -> Result<()> {
         let required = self.required_matching_observations();
         if quorum.matching_count() < required {
@@ -1178,6 +1282,7 @@ impl FederationConfig {
     }
 
     /// Return a validated config view after applying an accepted keyset rotation.
+    #[cfg(feature = "federation")]
     pub fn apply_keyset_rotation(
         &self,
         operation: &FederationKeysetRotationOperation,

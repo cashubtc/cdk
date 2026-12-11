@@ -148,20 +148,19 @@ pub(in crate::runtime) fn certified_receive_htlc_transition(
     plan: &FederationBarkActionPlan,
 ) -> Result<FederationBarkActionTransition, Error> {
     let certified = plan
-        .certified_receive_htlcs
-        .as_deref()
+        .certified_receive_htlcs()
         .ok_or(Error::receive_claim_invalid(
             "missing certified receive HTLCs on plan",
         ))?;
     let transition = FederationBarkActionTransition {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: plan.action_id,
-        quote: plan.quote.clone(),
+        quote: plan.quote().map(str::to_string),
         phase: FederationBarkSemanticPhase::ReceiveHtlcsReady,
         actor: plan.actor,
         plan_operation_id: plan.predecessor_operation_id,
         predecessor_operation_id: plan.predecessor_operation_id,
-        payment_hash: plan.payment_hash,
+        payment_hash: plan.payment_hash(),
         attempt: plan.attempt,
         signer_set: Vec::new(),
         request_hash: certified.request_hash,
@@ -331,7 +330,7 @@ pub(in crate::runtime) fn receive_claim_result(
     plan_commitment: FederationBarkDigest,
     custody_attempt: &AcceptedCustodyAttempt,
 ) -> Result<FederatedBarkReceiveClaimResult, Error> {
-    let output = plan.outputs.first().ok_or(Error::receive_claim_invalid(
+    let output = plan.output().ok_or(Error::receive_claim_invalid(
         "claim plan has no declared output",
     ))?;
     let mut artifacts = Vec::new();

@@ -277,7 +277,7 @@ where
             (
                 crate::latency::FederationLatencyCorrelation::Operation,
                 default_correlation_id.as_str(),
-                crate::latency::FederationLatencyBackend::Consensus,
+                crate::latency::FederationLatencyBackend::CONSENSUS,
                 crate::latency::FederationLatencyDirection::Internal,
             ),
             |latency| {
@@ -294,7 +294,7 @@ where
             correlation_id.to_owned(),
             backend,
             direction,
-            crate::latency::FederationLatencyPhase::FrostCommitmentRound,
+            crate::latency::FederationLatencyPhase::FROST_COMMITMENT_ROUND,
         );
         let commitments = fan_out(
             signer_members
@@ -357,7 +357,7 @@ where
             correlation_id.to_owned(),
             backend,
             direction,
-            crate::latency::FederationLatencyPhase::FrostSignatureRound,
+            crate::latency::FederationLatencyPhase::FROST_SIGNATURE_ROUND,
         );
         let shares = fan_out(
             signing_packages
@@ -490,7 +490,7 @@ where
             (
                 crate::latency::FederationLatencyCorrelation::Operation,
                 default_correlation_id.as_str(),
-                crate::latency::FederationLatencyBackend::Consensus,
+                crate::latency::FederationLatencyBackend::CONSENSUS,
                 crate::latency::FederationLatencyDirection::Internal,
             ),
             |latency| {
@@ -532,7 +532,7 @@ where
             correlation_id.to_owned(),
             backend,
             direction,
-            crate::latency::FederationLatencyPhase::FrostCommitmentRound,
+            crate::latency::FederationLatencyPhase::FROST_COMMITMENT_ROUND,
         );
         let commitments_by_signer = fan_out(
             signer_members
@@ -617,7 +617,7 @@ where
             correlation_id.to_owned(),
             backend,
             direction,
-            crate::latency::FederationLatencyPhase::FrostSignatureRound,
+            crate::latency::FederationLatencyPhase::FROST_SIGNATURE_ROUND,
         );
         let shares_by_signer = fan_out(
             signing_packages
@@ -757,7 +757,7 @@ where
         let latency = FrostLatencyContext::new(
             crate::latency::FederationLatencyCorrelation::Proposal,
             proposal_id.to_string(),
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
         );
         let runtime = state
@@ -2299,7 +2299,7 @@ async fn validate_bark_authorization(
         }
     }
     if !matches!(
-        plan.kind,
+        plan.kind(),
         cdk::federation::FederationBarkActionKind::IncomingClaim
             | cdk::federation::FederationBarkActionKind::LightningSend
             | cdk::federation::FederationBarkActionKind::FailedSendRevocation
@@ -2318,9 +2318,9 @@ async fn validate_bark_authorization(
         .inputs
         .iter()
         .any(|input| input.locator == typed.reference.locator);
-    let locator_is_authorized_output = bark_action_authorizes_output_locator(plan.kind)
+    let locator_is_authorized_output = bark_action_authorizes_output_locator(plan.kind())
         && plan
-            .outputs
+            .outputs()
             .iter()
             .any(|output| output.locator == typed.reference.locator);
     if !locator_is_input && !locator_is_authorized_output {
@@ -2328,25 +2328,27 @@ async fn validate_bark_authorization(
             frost_invalid("Bark custody locator is not authorized by the accepted action").into(),
         );
     }
-    let action_authorization = match plan.kind {
-        cdk::federation::FederationBarkActionKind::LightningSend => {
-            let payment_hash = plan
-                .payment_hash
-                .ok_or_else(|| frost_invalid("accepted Bark send payment hash is missing"))?;
+    let action_authorization = match &plan.payload {
+        cdk::federation::FederationBarkActionPlanPayload::LightningSend {
+            payment_hash,
+            external_amount,
+            fee_amount,
+            ..
+        } => {
             let mut authorization = plan_commitment.to_bytes().to_vec();
             authorization.extend_from_slice(b"bark/lightning-send-authorization/v1");
             authorization.extend_from_slice(&payment_hash.to_bytes());
-            authorization.extend_from_slice(&u64::from(plan.external_amount).to_be_bytes());
-            authorization.extend_from_slice(&u64::from(plan.fee_amount).to_be_bytes());
+            authorization.extend_from_slice(&u64::from(*external_amount).to_be_bytes());
+            authorization.extend_from_slice(&u64::from(*fee_amount).to_be_bytes());
             for input in &plan.inputs {
                 authorization.extend_from_slice(&input.vtxo_id.to_bytes());
             }
             Some(authorization)
         }
-        cdk::federation::FederationBarkActionKind::FailedSendRevocation => {
-            let payment_hash = plan
-                .payment_hash
-                .ok_or_else(|| frost_invalid("accepted Bark revocation payment hash is missing"))?;
+        cdk::federation::FederationBarkActionPlanPayload::FailedSendRevocation {
+            payment_hash,
+            ..
+        } => {
             let mut authorization = plan_commitment.to_bytes().to_vec();
             authorization.extend_from_slice(b"bark/lightning-revocation-authorization/v1");
             authorization.extend_from_slice(&payment_hash.to_bytes());
@@ -2355,9 +2357,9 @@ async fn validate_bark_authorization(
             }
             Some(authorization)
         }
-        cdk::federation::FederationBarkActionKind::IncomingClaim
-        | cdk::federation::FederationBarkActionKind::Refresh
-        | cdk::federation::FederationBarkActionKind::EmergencyExit => None,
+        cdk::federation::FederationBarkActionPlanPayload::IncomingClaim { .. }
+        | cdk::federation::FederationBarkActionPlanPayload::Refresh { .. }
+        | cdk::federation::FederationBarkActionPlanPayload::EmergencyExit { .. } => None,
     };
     if action_authorization
         .as_ref()
@@ -2463,7 +2465,7 @@ async fn wait_for_bark_custody_projection(
     applied_frontier: tokio::sync::watch::Receiver<u64>,
 ) -> Result<(), cdk::Error> {
     let trigger_quorum = matches!(
-        plan.kind,
+        plan.kind(),
         FederationBarkActionKind::Refresh | FederationBarkActionKind::EmergencyExit
     )
     .then_some((plan_commitment, public_config));
@@ -2507,7 +2509,7 @@ async fn wait_for_bark_custody_projection_inner(
         let authorization_is_current = match mint.federation_bark_action(plan.action_id).await? {
             Some(action)
                 if cdk::federation::federation_bark_custody_attempt_is_current(
-                    plan.kind,
+                    plan.kind(),
                     action.phase,
                     action.signing_retry_phase,
                     action.attempt,
@@ -2604,11 +2606,11 @@ fn bark_custody_inputs_are_authorized(
                     // Disclosure retains the exact claim reservation while
                     // recovery finishes spending the already authorized input.
                     cdk::federation::FederationBarkVtxoState::PendingSpend => {
-                        plan.kind == FederationBarkActionKind::IncomingClaim
+                        plan.kind() == FederationBarkActionKind::IncomingClaim
                             && phase == FederationBarkSemanticPhase::ReceivePreimageDisclosed
                     }
                     cdk::federation::FederationBarkVtxoState::Exiting => {
-                        plan.kind == FederationBarkActionKind::EmergencyExit
+                        plan.kind() == FederationBarkActionKind::EmergencyExit
                     }
                     _ => false,
                 }

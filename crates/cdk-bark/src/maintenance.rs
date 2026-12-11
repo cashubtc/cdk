@@ -910,12 +910,12 @@ mod tests {
     };
     use cdk_common::Amount;
     use cdk_federation_bark::{
-        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionKind,
-        FederationBarkActionPlan, FederationBarkActionRecord, FederationBarkActionTransition,
-        FederationBarkArtifact, FederationBarkArtifactKind, FederationBarkDigest,
-        FederationBarkExternalId, FederationBarkOperation, FederationBarkSemanticPhase,
-        FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoLocator,
-        FederationBarkVtxoOutput, FEDERATION_BARK_OPERATION_VERSION,
+        federation_bark_application_operation, FederationBarkActionId, FederationBarkActionPlan,
+        FederationBarkActionRecord, FederationBarkActionTransition, FederationBarkArtifact,
+        FederationBarkArtifactKind, FederationBarkDigest, FederationBarkExternalId,
+        FederationBarkOperation, FederationBarkSemanticPhase, FederationBarkVtxoId,
+        FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoOutput,
+        FEDERATION_BARK_OPERATION_VERSION,
     };
 
     use super::should_auto_escalate_refresh_to_exit;
@@ -941,32 +941,28 @@ mod tests {
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: None,
-            kind: FederationBarkActionKind::Refresh,
             actor: member_1,
             predecessor_operation_id: pred_id,
-            payment_hash: None,
             inputs: vec![FederationBarkVtxoInput {
                 vtxo_id: FederationBarkVtxoId::from_bytes([1; 36]).expect("vtxo id"),
                 locator: FederationBarkVtxoLocator::vtxo_custody(0),
                 amount: Amount::from(5_000),
             }],
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: FederationBarkVtxoLocator::vtxo_custody(1),
-                amount: Amount::from(5_000),
-                artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
-            }],
-            revocation_locator: None,
-            external_amount: Amount::ZERO,
-            fee_amount: Amount::ZERO,
-            fee_bound: Amount::ZERO,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::derive_refresh(action_id, pred_id, 1)
                 .expect("external id"),
             signer_set: vec![member_1, member_2],
             attempt: 1,
             expires_at: 880,
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::Refresh {
+                output: FederationBarkVtxoOutput {
+                    locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                    amount: Amount::from(5_000),
+                    artifact_hash: FederationBarkDigest::from_bytes([2; 32]).expect("digest"),
+                },
+                fee_amount: Amount::ZERO,
+                fee_bound: Amount::ZERO,
+            },
         };
         plan.bind_refresh_artifacts(800, 900, [input_artifact])
             .expect("bind refresh artifacts");

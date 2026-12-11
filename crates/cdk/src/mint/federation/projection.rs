@@ -23,13 +23,13 @@ use cdk_federation_bark::{
     federation_bark_send_revocation_request_bytes, federation_bark_signer_set_for_attempt,
     validate_federation_bark_operation, validate_federation_bark_send_failed_result,
     validate_federation_bark_send_succeeded_result, DynFederationBarkStore,
-    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionRecord,
-    FederationBarkActionTransition, FederationBarkArtifactKind, FederationBarkCpfpPackageSet,
-    FederationBarkCpfpPublication, FederationBarkEvidencePhase, FederationBarkObservationStatus,
-    FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkReceiveIntent,
-    FederationBarkSemanticPhase, FederationBarkTransitionRecord, FederationBarkVtxoInput,
-    FederationBarkVtxoLocator, FederationBarkVtxoRecord, FederationBarkVtxoState,
-    FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
+    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionPlanPayload,
+    FederationBarkActionRecord, FederationBarkActionTransition, FederationBarkArtifactKind,
+    FederationBarkCpfpPackageSet, FederationBarkCpfpPublication, FederationBarkEvidencePhase,
+    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkProjectionSnapshot,
+    FederationBarkReceiveIntent, FederationBarkSemanticPhase, FederationBarkTransitionRecord,
+    FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoRecord,
+    FederationBarkVtxoState, FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
 };
 use tracing::instrument;
 
@@ -47,7 +47,8 @@ use cdk_federation_bark::validation::{
 
 #[cfg(feature = "federation-bark")]
 fn bark_state_error(reason: &str) -> Error {
-    cdk_common::federation::FederationError::BarkStateInvalid {
+    cdk_common::federation::FederationError::ApplicationStateInvalid {
+        application: "Bark",
         reason: reason.to_string(),
     }
     .into()
@@ -408,10 +409,10 @@ impl Mint {
                         )
                         .await?;
                     validate_federation_bark_send_succeeded_result(&plan, transition)?;
-                    if plan.kind != FederationBarkActionKind::LightningSend
+                    if plan.kind() != FederationBarkActionKind::LightningSend
                         || observation.result_hash != transition.result_hash
-                        || observation.amount != plan.external_amount
-                        || observation.fee != plan.fee_amount
+                        || observation.amount != plan.external_amount()
+                        || observation.fee != plan.fee_amount()
                     {
                         return Err(bark_state_error(
                             "successful observation differs from the accepted payment result",
@@ -426,9 +427,9 @@ impl Mint {
                             "exit publication references a non-plan",
                         )
                         .await?;
-                    if plan.kind != FederationBarkActionKind::EmergencyExit
-                        || observation.amount != plan.external_amount
-                        || observation.fee != plan.fee_amount
+                    if plan.kind() != FederationBarkActionKind::EmergencyExit
+                        || observation.amount != plan.external_amount()
+                        || observation.fee != plan.fee_amount()
                     {
                         return Err(bark_state_error(
                             "exit confirmation observation differs from its accepted plan",
@@ -456,7 +457,7 @@ impl Mint {
                             "outgoing HTLC result references a non-plan",
                         )
                         .await?;
-                    if plan.kind != FederationBarkActionKind::LightningSend {
+                    if plan.kind() != FederationBarkActionKind::LightningSend {
                         return Err(bark_state_error(
                             "outgoing HTLC result references a non-send plan",
                         ));
@@ -484,8 +485,8 @@ impl Mint {
                             .ok_or_else(|| bark_state_error("accepted HTLC result is missing"))?
                     };
                     (
-                        plan.external_amount,
-                        plan.fee_amount,
+                        plan.external_amount(),
+                        plan.fee_amount(),
                         federation_bark_send_failed_result(&plan, cosigned_result_hash)?.hash,
                     )
                 }
@@ -533,14 +534,14 @@ impl Mint {
                     else {
                         return Err(bark_state_error("payment failure references a non-plan"));
                     };
-                    if send.kind != FederationBarkActionKind::LightningSend {
+                    if send.kind() != FederationBarkActionKind::LightningSend {
                         return Err(bark_state_error(
                             "payment failure references a non-send plan",
                         ));
                     }
                     (
-                        send.external_amount,
-                        send.fee_amount,
+                        send.external_amount(),
+                        send.fee_amount(),
                         transition.result_hash,
                     )
                 }
@@ -593,19 +594,19 @@ impl Mint {
                     ));
                 }
             };
-            let amount = if plan.kind == FederationBarkActionKind::Refresh {
+            let amount = if plan.kind() == FederationBarkActionKind::Refresh {
                 plan.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
                     sum.checked_add(input.amount)
                         .ok_or_else(|| bark_state_error("maintenance observation amount overflow"))
                 })?
             } else {
-                plan.external_amount
+                plan.external_amount()
             };
             if !matches!(
-                plan.kind,
+                plan.kind(),
                 FederationBarkActionKind::Refresh | FederationBarkActionKind::EmergencyExit
             ) || observation.amount != amount
-                || observation.fee != plan.fee_amount
+                || observation.fee != plan.fee_amount()
                 || observation.result_hash
                     != FederationBarkOperation::ActionPlan(plan.clone()).commitment()?
             {
@@ -673,8 +674,8 @@ impl Mint {
         plan: &FederationBarkActionPlan,
         accepted_operation_index: Option<u64>,
     ) -> Result<(), Error> {
-        match plan.kind {
-            FederationBarkActionKind::Refresh => {
+        match &plan.payload {
+            FederationBarkActionPlanPayload::Refresh { .. } => {
                 let spendable = store
                     .bark_vtxos_in_state(FederationBarkVtxoState::Spendable)
                     .await?;
@@ -688,7 +689,7 @@ impl Mint {
                     plan,
                 )?;
             }
-            FederationBarkActionKind::EmergencyExit => {
+            FederationBarkActionPlanPayload::EmergencyExit { .. } => {
                 let allocations = self.federation_address_allocation_state().await?;
                 self.validate_federation_bark_exit_plan_submission(
                     config,
@@ -699,16 +700,17 @@ impl Mint {
                 )
                 .await?;
             }
-            FederationBarkActionKind::IncomingClaim => {
+            FederationBarkActionPlanPayload::IncomingClaim {
+                quote,
+                payment_hash,
+                certified_receive_htlcs: certified,
+                ..
+            } => {
                 let action = action.ok_or_else(|| bark_state_error("claim plan has no action"))?;
                 let intent = self
                     .federation_bark_receive_intent(action.origin_operation_id)
                     .await?
                     .ok_or_else(|| bark_state_error("receive intent is missing"))?;
-                let certified = plan
-                    .certified_receive_htlcs
-                    .as_deref()
-                    .ok_or_else(|| bark_state_error("claim plan lacks certified HTLC evidence"))?;
                 if action.phase != FederationBarkSemanticPhase::ReceivePrepared
                     || plan.predecessor_operation_id != action.latest_operation_id
                     || plan.actor != action.actor
@@ -744,9 +746,9 @@ impl Mint {
                     let binding = &certificate.binding;
                     if binding.phase != FederationBarkEvidencePhase::ReceiveHtlcsReady
                         || binding.action_id != plan.action_id
-                        || plan.quote.as_deref() != Some(binding.quote.as_str())
+                        || quote.as_str() != binding.quote.as_str()
                         || binding.evidence_operation_id != plan.predecessor_operation_id
-                        || Some(binding.payment_hash) != plan.payment_hash
+                        || binding.payment_hash != *payment_hash
                         || binding.source_scope
                             != ark_server_commitment(&application.ark_server_public_key())?
                         || binding.amount != amount
@@ -760,7 +762,15 @@ impl Mint {
                     }
                 }
             }
-            FederationBarkActionKind::LightningSend => {
+            FederationBarkActionPlanPayload::LightningSend {
+                quote: quote_label,
+                output,
+                revocation_locator,
+                external_amount,
+                fee_amount,
+                fee_bound,
+                ..
+            } => {
                 if action.is_some() {
                     return Err(bark_state_error("Lightning send action already exists"));
                 }
@@ -782,11 +792,7 @@ impl Mint {
                         "Lightning send predecessor is not applied",
                     ));
                 }
-                let quote_label = plan
-                    .quote
-                    .as_deref()
-                    .ok_or_else(|| bark_state_error("Lightning send quote is missing"))?;
-                if melt.request.quote() != quote_label {
+                if melt.request.quote() != quote_label.as_str() {
                     return Err(bark_state_error(
                         "Lightning send quote differs from its melt",
                     ));
@@ -805,14 +811,14 @@ impl Mint {
                     || quote.unit != cdk_common::CurrencyUnit::Sat
                     || bolt11.network() != application.network()
                     || plan.lightning_send_invoice()? != *bolt11
-                    || u64::from(plan.external_amount) != quote.amount().value()
-                    || u64::from(plan.fee_bound) != quote.fee_reserve().value()
-                    || plan.fee_amount != plan.fee_bound
+                    || u64::from(*external_amount) != quote.amount().value()
+                    || u64::from(*fee_bound) != quote.fee_reserve().value()
+                    || *fee_amount != *fee_bound
                     || application
                         .policy()
-                        .maximum_outgoing_fee(plan.external_amount)
+                        .maximum_outgoing_fee(*external_amount)
                         .map_err(Error::from)?
-                        != plan.fee_bound
+                        != *fee_bound
                 {
                     return Err(bark_state_error(
                         "Lightning send differs from its accepted quote or fee policy",
@@ -855,9 +861,8 @@ impl Mint {
                     ));
                 }
 
-                let target = plan
-                    .external_amount
-                    .checked_add(plan.fee_amount)
+                let target = external_amount
+                    .checked_add(*fee_amount)
                     .ok_or_else(|| bark_state_error("Lightning send target amount overflow"))?;
                 let mut expected_inputs = Vec::new();
                 let mut selected_amount = Amount::ZERO;
@@ -905,24 +910,24 @@ impl Mint {
                     .checked_add(1)
                     .filter(|index| *index <= FEDERATION_MAX_DERIVATION_INDEX)
                     .ok_or_else(|| bark_state_error("Bark locator space is exhausted"))?;
-                let output = plan
-                    .outputs
-                    .first()
-                    .ok_or_else(|| bark_state_error("Lightning send output is missing"))?;
                 let expected_change = selected_amount
                     .checked_sub(target)
                     .ok_or_else(|| bark_state_error("Lightning send change underflow"))?;
                 if output.locator != FederationBarkVtxoLocator::vtxo_custody(output_index)
                     || output.amount != expected_change
-                    || plan.revocation_locator
-                        != Some(FederationBarkVtxoLocator::vtxo_custody(revocation_index))
+                    || *revocation_locator
+                        != FederationBarkVtxoLocator::vtxo_custody(revocation_index)
                 {
                     return Err(bark_state_error(
                         "Lightning send change or locators are not deterministic",
                     ));
                 }
             }
-            FederationBarkActionKind::FailedSendRevocation => {
+            FederationBarkActionPlanPayload::FailedSendRevocation {
+                quote,
+                payment_hash,
+                output,
+            } => {
                 let action =
                     action.ok_or_else(|| bark_state_error("revocation plan has no action"))?;
                 if action.phase != FederationBarkSemanticPhase::PaymentFailed
@@ -975,18 +980,13 @@ impl Mint {
                             sum.checked_add(input.amount)
                                 .ok_or_else(|| bark_state_error("revocation input amount overflow"))
                         })?;
-                let output = plan
-                    .outputs
-                    .first()
-                    .ok_or_else(|| bark_state_error("revocation output is missing"))?;
                 let expected_locator = send
-                    .revocation_locator
+                    .revocation_locator()
                     .ok_or_else(|| bark_state_error("send revocation locator is missing"))?;
                 let request_bytes = federation_bark_send_revocation_request_bytes(
                     plan.action_id,
                     plan.predecessor_operation_id,
-                    plan.payment_hash
-                        .ok_or_else(|| bark_state_error("revocation payment hash is missing"))?,
+                    *payment_hash,
                     output.locator,
                     &plan.inputs,
                 )?;
@@ -1001,11 +1001,11 @@ impl Mint {
                 expected_artifacts.push(request_artifact.clone());
                 expected_artifacts.sort();
                 expected_artifacts.dedup();
-                if send.kind != FederationBarkActionKind::LightningSend
+                if send.kind() != FederationBarkActionKind::LightningSend
                     || plan.action_id != send.action_id
-                    || plan.quote != send.quote
+                    || Some(quote.as_str()) != send.quote()
                     || plan.actor != action.actor
-                    || plan.payment_hash != send.payment_hash
+                    || Some(*payment_hash) != send.payment_hash()
                     || plan.signer_set != failed.signer_set
                     || plan.attempt != failed.attempt
                     || plan.expires_at != send.expires_at
@@ -1013,8 +1013,8 @@ impl Mint {
                     || expected_inputs.is_empty()
                     || expected_amount
                         != send
-                            .external_amount
-                            .checked_add(send.fee_amount)
+                            .external_amount()
+                            .checked_add(send.fee_amount())
                             .ok_or_else(|| bark_state_error("revocation amount overflow"))?
                     || output.locator != expected_locator
                     || output.amount != expected_amount
@@ -1104,8 +1104,7 @@ impl Mint {
                     }
                 }
                 let output = plan
-                    .outputs
-                    .first()
+                    .output()
                     .ok_or_else(|| bark_state_error("send change allocation is missing"))?;
                 let change_amount = transition
                     .vtxo_transitions
@@ -1140,8 +1139,8 @@ impl Mint {
                             .ok_or_else(|| bark_state_error("send HTLC amount overflow"))
                     })?;
                 let expected_htlc = plan
-                    .external_amount
-                    .checked_add(plan.fee_amount)
+                    .external_amount()
+                    .checked_add(plan.fee_amount())
                     .ok_or_else(|| bark_state_error("send HTLC amount overflow"))?;
                 if change_amount != output.amount
                     || htlc_amount != expected_htlc
@@ -1230,8 +1229,8 @@ impl Mint {
                 }
                 if pending_amount
                     != plan
-                        .external_amount
-                        .checked_add(plan.fee_amount)
+                        .external_amount()
+                        .checked_add(plan.fee_amount())
                         .ok_or_else(|| bark_state_error("payment success amount overflow"))?
                 {
                     return Err(bark_state_error(
@@ -1245,17 +1244,17 @@ impl Mint {
                 let binding = &certificate.binding;
                 if binding.phase != FederationBarkEvidencePhase::SendSucceeded
                     || binding.action_id != transition.action_id
-                    || binding.quote != plan.quote.as_deref().unwrap_or_default()
+                    || binding.quote != plan.quote().unwrap_or_default()
                     || binding.evidence_operation_id != action.latest_operation_id
                     || binding.payment_hash
-                        != plan.payment_hash.ok_or_else(|| {
+                        != plan.payment_hash().ok_or_else(|| {
                             bark_state_error("payment success plan has no payment hash")
                         })?
                     || binding.source_scope
                         != ark_server_commitment(&application.ark_server_public_key())?
                     || binding.status != FederationBarkObservationStatus::Succeeded
-                    || binding.amount != plan.external_amount
-                    || binding.fee != plan.fee_amount
+                    || binding.amount != plan.external_amount()
+                    || binding.fee != plan.fee_amount()
                     || binding.evidence_digest != transition.result_hash
                     || binding.attempt != transition.attempt
                 {
@@ -1301,8 +1300,8 @@ impl Mint {
                         && observation.payment_hash == transition.payment_hash
                         && observation.source_scope == source_scope
                         && observation.status == FederationBarkObservationStatus::Failed
-                        && observation.amount == plan.external_amount
-                        && observation.fee == plan.fee_amount
+                        && observation.amount == plan.external_amount()
+                        && observation.fee == plan.fee_amount()
                         && observation.result_hash == transition.result_hash
                     {
                         observers.insert(observation.observer);
@@ -1341,13 +1340,13 @@ impl Mint {
                     )
                     .await?;
                 let expected_signers = action_custody_signers(action, &plan)?;
-                if plan.kind != FederationBarkActionKind::FailedSendRevocation
+                if plan.kind() != FederationBarkActionKind::FailedSendRevocation
                     || action.effective_phase() != FederationBarkSemanticPhase::RevocationPlanned
                     || transition.action_id != plan.action_id
-                    || transition.quote != plan.quote
+                    || transition.quote.as_deref() != plan.quote()
                     || transition.plan_operation_id != plan_operation_id
                     || transition.predecessor_operation_id != action.latest_operation_id
-                    || transition.payment_hash != plan.payment_hash
+                    || transition.payment_hash != plan.payment_hash()
                     || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
@@ -1509,8 +1508,8 @@ impl Mint {
                                 && observation.source_scope == source_scope
                                 && observation.status
                                     == FederationBarkObservationStatus::Succeeded
-                                && observation.amount == plan.external_amount
-                                && observation.fee == plan.fee_amount
+                                && observation.amount == plan.external_amount()
+                                && observation.fee == plan.fee_amount()
                                 && observation.result_hash == transition.result_hash =>
                         {
                             Some(observation.observer)
@@ -1583,9 +1582,9 @@ impl Mint {
                 if action.effective_phase() != FederationBarkSemanticPhase::ClaimPlanned
                     || transition.predecessor_operation_id != action.latest_operation_id
                     || transition.action_id != plan.action_id
-                    || transition.quote != plan.quote
+                    || transition.quote.as_deref() != plan.quote()
                     || transition.plan_operation_id != plan_operation_id
-                    || transition.payment_hash != plan.payment_hash
+                    || transition.payment_hash != plan.payment_hash()
                     || transition.actor != action.actor
                     || transition.attempt != action.attempt
                     || transition.signer_set != expected_signers
@@ -1648,8 +1647,7 @@ impl Mint {
                     .map(|input| input.vtxo_id)
                     .collect::<BTreeSet<_>>();
                 let output = plan
-                    .outputs
-                    .first()
+                    .output()
                     .ok_or_else(|| bark_state_error("claim plan has no output allocation"))?;
                 let mut spendable_sat = 0_u64;
                 for mutation in transition.vtxo_transitions.iter().filter(|mutation| {
@@ -1743,9 +1741,7 @@ impl Mint {
             .ok_or(Error::Internal)?;
         let expected_signers = federation_bark_signer_set_for_attempt(config.public_config(), 1)?;
         let output = plan
-            .outputs
-            .first()
-            .filter(|_| plan.outputs.len() == 1)
+            .output()
             .ok_or_else(|| bark_state_error("refresh output is missing"))?;
         let request = plan.refresh_request()?;
         let request_artifact = plan
@@ -1771,15 +1767,15 @@ impl Mint {
             || plan.signer_set != expected_signers
             || plan.attempt != 1
             || plan.expires_at != u64::from(emergency_height)
-            || plan.fee_bound != fee_bound
-            || plan.fee_amount > fee_bound
+            || plan.fee_bound() != fee_bound
+            || plan.fee_amount() > fee_bound
             || output.locator != FederationBarkVtxoLocator::vtxo_custody(output_index)
             || request.action_id != plan.action_id
             || request.predecessor_operation_id != predecessor
             || request.inputs != expected_inputs
             || request.output_locator != output.locator
             || request.output_amount != output.amount
-            || request.fee != plan.fee_amount
+            || request.fee != plan.fee_amount()
             || request.trigger_height != trigger_height
             || request.emergency_height != emergency_height
             || request.minimum_expiry != minimum_expiry
@@ -1825,7 +1821,7 @@ impl Mint {
                     };
                     if action.effective_phase() != FederationBarkSemanticPhase::RefreshPlanned
                         || action.action_kind != Some(FederationBarkActionKind::Refresh)
-                        || refresh.kind != FederationBarkActionKind::Refresh
+                        || refresh.kind() != FederationBarkActionKind::Refresh
                         || plan.predecessor_operation_id != action.latest_operation_id
                     {
                         return Err(bark_state_error(
@@ -1982,9 +1978,9 @@ impl Mint {
             || plan.signer_set != expected_signers
             || plan.attempt != attempt
             || plan.expires_at != u64::from(minimum_expiry)
-            || plan.fee_amount != fee_bound
-            || plan.fee_bound != fee_bound
-            || plan.external_amount
+            || plan.fee_amount() != fee_bound
+            || plan.fee_bound() != fee_bound
+            || plan.external_amount()
                 != input_amount.checked_sub(fee_bound).ok_or_else(|| {
                     bark_state_error("exit fee bound consumes its accepted inputs")
                 })?
@@ -2001,7 +1997,7 @@ impl Mint {
             || request.network != application.network()
             || request.fee_rate_sat_per_kwu != FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU
             || request.fee_bound != fee_bound
-            || request.minimum_recovered != plan.external_amount
+            || request.minimum_recovered != plan.external_amount()
             || request.trigger_height != trigger_height
             || request.minimum_expiry != minimum_expiry
             || request.minimum_confirmations != recovery.minimum_confirmations()
@@ -2045,7 +2041,7 @@ pub(super) async fn validate_bark_recovery_package_set(
         || package_set
             .packages
             .iter()
-            .any(|package| package.fee_ceiling_sat != u64::from(plan.fee_bound))
+            .any(|package| package.fee_ceiling_sat != u64::from(plan.fee_bound()))
     {
         return Err(bark_state_error(
             "recovery package set differs from the accepted exit plan",
@@ -2252,34 +2248,79 @@ mod transition_tests {
         FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: FederationBarkActionId::from_bytes([1; 32]).expect("action id"),
-            quote: Some("outgoing-proof-test".to_string()),
-            kind: FederationBarkActionKind::LightningSend,
             actor: MemberId::new(1).expect("member"),
             predecessor_operation_id: FederationOperationId::from_bytes([2; 32]),
-            payment_hash: Some(payment_hash),
             inputs: Vec::new(),
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: FederationBarkVtxoLocator::vtxo_custody(1),
-                amount: Amount::ZERO,
-                artifact_hash: digest(3),
-            }],
-            revocation_locator: Some(FederationBarkVtxoLocator::vtxo_custody(2)),
-            external_amount: Amount::from(1),
-            fee_amount: Amount::from(2),
-            fee_bound: Amount::from(2),
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::from_bytes([4; 32]).expect("external id"),
             signer_set: vec![MemberId::new(1).expect("member")],
             attempt: 1,
             expires_at: 1,
+            payload: FederationBarkActionPlanPayload::LightningSend {
+                quote: "outgoing-proof-test".to_string(),
+                payment_hash,
+                output: FederationBarkVtxoOutput {
+                    locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                    amount: Amount::ZERO,
+                    artifact_hash: digest(3),
+                },
+                revocation_locator: FederationBarkVtxoLocator::vtxo_custody(2),
+                external_amount: Amount::from(1),
+                fee_amount: Amount::from(2),
+                fee_bound: Amount::from(2),
+            },
         }
     }
 
     #[test]
     fn receive_claim_retry_requires_the_current_disclosed_lineage() {
         let mut plan = send_plan(digest(7));
-        plan.kind = FederationBarkActionKind::IncomingClaim;
+        let (quote, payment_hash, output) = match plan.payload {
+            FederationBarkActionPlanPayload::LightningSend {
+                quote,
+                payment_hash,
+                output,
+                ..
+            } => (quote, payment_hash, output),
+            _ => unreachable!("send_plan builds LightningSend"),
+        };
+        plan.payload = FederationBarkActionPlanPayload::IncomingClaim {
+            quote,
+            payment_hash,
+            output,
+            certified_receive_htlcs: Box::new(
+                cdk_federation_bark::FederationBarkCertifiedReceiveHtlcs {
+                    version: FEDERATION_BARK_OPERATION_VERSION,
+                    minimum_expiry: 1,
+                    request_hash: digest(5),
+                    vtxo_transitions: Vec::new(),
+                    certificate: cdk_federation_bark::FederationBarkEvidenceCertificate {
+                        binding: cdk_federation_bark::FederationBarkEvidenceBinding {
+                            version:
+                                cdk_federation_bark::FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION,
+                            federation_id: cdk_common::federation::FederationId::from_bytes(
+                                [6; 32],
+                            ),
+                            config_digest:
+                                cdk_common::federation::FederationConfigDigest::from_bytes([7; 32]),
+                            application_key_epoch: 0,
+                            phase: FederationBarkEvidencePhase::ReceiveHtlcsReady,
+                            action_id: plan.action_id,
+                            quote: "outgoing-proof-test".to_string(),
+                            evidence_operation_id: plan.predecessor_operation_id,
+                            payment_hash,
+                            source_scope: digest(8),
+                            status: FederationBarkObservationStatus::Accepted,
+                            amount: Amount::from(1),
+                            fee: Amount::ZERO,
+                            evidence_digest: digest(9),
+                            attempt: 1,
+                        },
+                        attestations: Vec::new(),
+                    },
+                },
+            ),
+        };
         let plan_id = FederationOperationId::from_bytes([20; 32]);
         let disclosure_id = FederationOperationId::from_bytes([21; 32]);
         let retry_id = FederationOperationId::from_bytes([22; 32]);
@@ -2294,9 +2335,9 @@ mod transition_tests {
         .expect("retry transition");
         let action = FederationBarkActionRecord {
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
-            payment_hash: plan.payment_hash,
-            action_kind: Some(plan.kind),
+            quote: plan.quote().map(str::to_string),
+            payment_hash: plan.payment_hash(),
+            action_kind: Some(plan.kind()),
             phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
             signing_retry_phase: Some(FederationBarkSemanticPhase::ReceivePreimageDisclosed),
             actor: plan.actor,
@@ -2386,9 +2427,9 @@ mod transition_tests {
         .expect("retry transition");
         let action = FederationBarkActionRecord {
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
-            payment_hash: plan.payment_hash,
-            action_kind: Some(plan.kind),
+            quote: plan.quote().map(str::to_string),
+            payment_hash: plan.payment_hash(),
+            action_kind: Some(plan.kind()),
             phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
             signing_retry_phase: Some(FederationBarkSemanticPhase::SendPlanned),
             actor: rotated_actor,
@@ -2437,12 +2478,12 @@ mod transition_tests {
         let transition = FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::PaymentSucceeded,
             actor: plan.actor,
             plan_operation_id: FederationOperationId::from_bytes([9; 32]),
             predecessor_operation_id: FederationOperationId::from_bytes([10; 32]),
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             attempt: plan.attempt,
             signer_set: plan.signer_set.clone(),
             request_hash,
@@ -2478,12 +2519,12 @@ mod transition_tests {
         let transition = FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::PaymentFailed,
             actor: plan.actor,
             plan_operation_id: FederationOperationId::from_bytes([14; 32]),
             predecessor_operation_id: FederationOperationId::from_bytes([15; 32]),
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             attempt: plan.attempt,
             signer_set: plan.signer_set.clone(),
             request_hash: htlc_result,

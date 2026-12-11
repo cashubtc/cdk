@@ -51,7 +51,7 @@ pub use mint_connector::{
 };
 mod balance;
 mod builder;
-#[cfg(feature = "federation")]
+#[cfg(feature = "federation-wallet")]
 pub mod federation;
 mod issue;
 mod keysets;
@@ -93,7 +93,7 @@ pub use cdk_common::wallet::{
     MeltPrepareOptions, NUT13Options, P2PKLockedProofSendMode, ReceiveOptions, SendMemo,
     SendOptions,
 };
-#[cfg(feature = "federation")]
+#[cfg(feature = "federation-wallet")]
 pub use federation::{
     FederatedMintConnector, FederatedMintConnectorConfig, FederationConnectorPolicy,
     FederationImportOptions, FederationRegistry, FederationRegistryError, FederationSource,

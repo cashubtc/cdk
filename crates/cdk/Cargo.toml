@@ -35,7 +35,8 @@ iroh = [
     "dep:cdk-iroh",
 ]
 prometheus = ["dep:cdk-prometheus"]
-federation = ["cdk-common/federation"]
+federation-wallet = ["cdk-common/federation-wallet"]
+federation = ["federation-wallet", "cdk-common/federation"]
 federation-bark = ["federation", "dep:cdk-federation-bark"]
 
 [dependencies]

@@ -234,7 +234,7 @@ pub enum Error {
     ConcurrentUpdate,
 
     /// Deterministic federation projection validation error.
-    #[cfg(feature = "federation")]
+    #[cfg(feature = "federation-wallet")]
     #[error(transparent)]
     Federation(#[from] crate::federation::FederationError),
 }

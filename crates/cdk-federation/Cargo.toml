@@ -22,26 +22,37 @@ federation-bark = [
     "cdk-frost/bip32",
     "cdk/federation-bark",
     "cdk-bark/federation-bark",
+    "cdk-sqlite?/federation-bark",
 ]
 iroh = ["cdk/iroh", "dep:cdk-iroh", "dep:http", "dep:bytes"]
 prometheus = ["dep:cdk-prometheus", "cdk-common/prometheus"]
-# Test-only hooks and constructors used by cdk-axum's federation tests.
-test-utils = ["cdk-common/test", "dep:musig2"]
+# Test-only hooks, fixtures and constructors shared by federation unit and integration tests.
+test-utils = [
+    "cdk-common/test",
+    "dep:bip39",
+    "dep:cdk-fake-wallet",
+    "dep:cdk-sqlite",
+    "dep:musig2",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
 aleph-bft.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+bip39 = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 cdk = { workspace = true, features = ["mint", "federation"] }
 cdk-common = { workspace = true, features = ["federation"] }
 cdk-bitcoin-wallet = { workspace = true, optional = true, features = ["bitcoin-rpc", "esplora"] }
+cdk-fake-wallet = { workspace = true, optional = true }
 cdk-frost.workspace = true
 cdk-bark = { workspace = true, optional = true }
 cdk-federation-bark = { workspace = true, optional = true }
 cdk-http-client = { workspace = true, features = ["bitreq", "reqwest"] }
 cdk-iroh = { workspace = true, optional = true }
 cdk-prometheus = { workspace = true, optional = true }
+cdk-sqlite = { workspace = true, optional = true, features = ["mint", "federation"] }
 futures.workspace = true
 http = { version = "1", optional = true }
 musig2 = { workspace = true, optional = true }
@@ -52,6 +63,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true, features = ["fmt"] }
 url.workspace = true
 uuid.workspace = true
 sha2 = "0.11"
@@ -61,6 +73,7 @@ axum.workspace = true
 cdk = { workspace = true, features = ["mint", "wallet", "federation"] }
 cdk-common = { workspace = true, features = ["federation", "test"] }
 cdk-fake-wallet.workspace = true
+cdk-federation = { path = ".", features = ["test-utils"] }
 cdk-sqlite = { workspace = true, features = ["mint", "federation"] }
 cdk-signatory.workspace = true
 musig2.workspace = true

@@ -182,7 +182,7 @@ impl FederatedBarkRuntime {
             }
         }
 
-        let fee_ceiling_sat = u64::from(plan.fee_bound);
+        let fee_ceiling_sat = u64::from(plan.fee_bound());
         let fee_rate = FeeRate::from_sat_per_kwu(FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU);
         let mut candidate_offset = 0_usize;
         let mut aggregate_fee_sat = 0_u64;

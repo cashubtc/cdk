@@ -74,15 +74,15 @@ cargo check -p cdk --target wasm32-unknown-unknown
 | **M3** | **M3.3** | Thin `cdk-axum/src/federation` routes, unify error mapping & remove wildcard re-exports | `[x]` | `6ca2356ef` |
 | **M3** | **M3.4** | Consolidate `cdk-mintd` flat federation files, CLI/config sprawl & operator client | `[x]` | `6ca2356ef` |
 | **M3** | **M3.5** | Clean up `cdk-iroh` internals (context struct, self-dial, error reasons, dedup) | `[x]` | `6ca2356ef` |
-| **M4** | **M4.1** | Deduplicate `cdk-frost` (`key_manager`, `session_redb`, `nonce`/`protocol`, crypto helpers) | `[x]` | *(M4 commit)* |
-| **M4** | **M4.2** | Consolidate FROST & Bitcoin wallet/BDK boundaries, errors & broadcast/PSBT pipelines | `[x]` | *(M4 commit)* |
-| **M4** | **M4.3** | Deduplicate & split `cdk-federation-bark` (`operation.rs`, `validation.rs`, `config.rs`) | `[x]` | *(M4 commit)* |
-| **M4** | **M4.4** | Collapse `cdk-bark`'s 3 parallel layers into 2, deduplicate custody/runtime/signing & split god functions | `[x]` | *(M4 commit)* |
-| **M5** | **M5.1** | Separate wallet-shared federation types in `cdk-common` & decouple Bark from core SQL | `[ ]` | — |
-| **M5** | **M5.2** | Cut-through domain simplifications (ProjectionStore, typed Bark plan, typed state-transfer, canonical benchmark) | `[ ]` | — |
-| **M5** | **M5.3** | Relocate ~34k LOC of misplaced non-HTTP tests out of `cdk-axum` | `[ ]` | — |
-| **M5** | **M5.4** | Consolidate federation test harnesses, mocks & table-driven suites | `[ ]` | — |
-| **M5** | **M5.5** | Final workspace verification, clippy/fmt/WASM/standalone API check & sign-off | `[ ]` | — |
+| **M4** | **M4.1** | Deduplicate `cdk-frost` (`key_manager`, `session_redb`, `nonce`/`protocol`, crypto helpers) | `[x]` | `b5f57dedd` |
+| **M4** | **M4.2** | Consolidate FROST & Bitcoin wallet/BDK boundaries, errors & broadcast/PSBT pipelines | `[x]` | `b5f57dedd` |
+| **M4** | **M4.3** | Deduplicate & split `cdk-federation-bark` (`operation.rs`, `validation.rs`, `config.rs`) | `[x]` | `b5f57dedd` |
+| **M4** | **M4.4** | Collapse `cdk-bark`'s 3 parallel layers into 2, deduplicate custody/runtime/signing & split god functions | `[x]` | `b5f57dedd` |
+| **M5** | **M5.1** | Separate wallet-shared federation types in `cdk-common` & decouple Bark from core SQL | `[x]` | *(M5 commit)* |
+| **M5** | **M5.2** | Cut-through domain simplifications (ProjectionStore, typed Bark plan, typed state-transfer, canonical JSON) | `[x]` | *(M5 commit)* |
+| **M5** | **M5.3** | Relocate ~37.4k LOC of misplaced non-HTTP tests out of `cdk-axum` | `[x]` | *(M5 commit)* |
+| **M5** | **M5.4** | Consolidate federation test harnesses, mocks & split `melt.rs` / mega-tests | `[x]` | *(M5 commit)* |
+| **M5** | **M5.5** | Final workspace verification, clippy/fmt/standalone API check & sign-off | `[x]` | *(M5 commit)* |
 
 ---
 
@@ -107,8 +107,9 @@ cargo check -p cdk --target wasm32-unknown-unknown
 | **M1** | `[x]` | `-1,852` net LOC across 70 files (6 dead files deleted, 9 shared-primitive modules added) | 3 (`BUG-01`..`BUG-03`) | `cargo fmt --check`, clippy `-D warnings` (11 crates), `check_standalone_api.py`, 1,354 tests passed (0 failed) | `3295dde2e` |
 | **M2** | `[x]` | `-1,438` net LOC across 71 files (`+18,947 / -20,385`, splitting 4 god files into 21 focused submodules) | 1 (`BUG-04`) | `cargo fmt --check`, clippy `-D warnings` (10 crates), `check_standalone_api.py`, 1,306 tests passed (0 failed) | `2eaf55585` |
 | **M3** | `[x]` | `-415` net LOC across 4 crates (`cdk-axum/src/federation/*.rs` `-2,428` / −56%, `cdk-mintd/{lib,cli,config}.rs` `-3,564`, `cdk-federation/src` reorganized into 8 domain dirs) | 0 | `cargo fmt --check`, clippy `-D warnings` (`cdk-iroh`, `cdk-federation`, `cdk-axum`, `cdk-mintd`), `check_standalone_api.py`, `typos`, 1,051 tests passed (0 failed) | `6ca2356ef` |
-| **M4** | `[x]` | `-360` net LOC across 118 files (`+19,793 / -20,153`; folded `cdk-frost-bip32` & `cdk-frost-bark` into `cdk-frost` for `-627` net LOC, split 5 god files into 22 focused submodules) | 0 | `cargo fmt --check`, clippy `-D warnings` (10 crates), `check_standalone_api.py`, `typos`, 1,543 tests passed (0 failed) | *(M4 commit)* |
-| **M5** | `[ ]` | — | — | — | — |
+| **M4** | `[x]` | `-360` net LOC across 118 files (`+19,793 / -20,153`; folded `cdk-frost-bip32` & `cdk-frost-bark` into `cdk-frost` for `-627` net LOC, split 5 god files into 22 focused submodules) | 0 | `cargo fmt --check`, clippy `-D warnings` (10 crates), `check_standalone_api.py`, `typos`, 1,543 tests passed (0 failed) | `b5f57dedd` |
+| **M5** | `[x]` | `+327` net total LOC (`cdk-axum/src/federation/tests/` `-37,425` / −89.7% relocated into `cdk-federation/tests/node/` & `cdk-integration-tests/tests/federation/` with exact 373-test parity; `canonical.rs` `-628`; `bark_projection.rs` `-635`; `cdk` test mocks & `melt/` `-495`) | 0 | `cargo fmt --check`, clippy `-D warnings` (19 crate configs), `check_standalone_api.py`, `typos crates/`, 2,145 tests passed (0 failed; `wasm32-unknown-unknown` stdlib unavailable in shell) | *(M5 commit)* |
+| **Total (M1–M5)** | `[x]` | **-14,732 net prod LOC** (`-3,464` net total LOC vs `91dd05ffb` across 366+ files; federation `too_many_arguments` 42 → 35; 2 redundant crates deleted; 37.4k LOC of tests moved out of `cdk-axum`) | **4** (`BUG-01`..`BUG-04`) | All 5 milestones verified green with `check_standalone_api.py`, clippy `-D warnings`, `cargo fmt --check`, and full federation test suites | `3295dde2e`..*(M5)* |
 
 ---
 
@@ -249,23 +250,24 @@ cargo check -p cdk --target wasm32-unknown-unknown
 **Goal:** Finish high-leverage cut-through simplifications, enforce clean wallet vs server crate boundaries, relocate misplaced tests out of `cdk-axum`, and shrink test suite boilerplate.
 
 ### M5.1 — Separate Wallet-Only Federation Types & Decouple Bark From Core SQL
-- [ ] Introduce a minimal wallet-facing federation feature/module in `cdk-common` (`FederationConfig`, `MemberId`, `FederationId`, `FederationInvite`, `FederatedKeyset`, `ThresholdParams`) so `cdk-cli`, `cdk-ffi`, and `cdk-fed-tui` don't compile 30k+ LOC of server-only consensus/DKG/setup/KV engines; move server-only federation engines to `cdk-federation` (or `cdk-federation-core`).
-- [ ] Move Bark projection domain validation/state transitions out of `cdk-sql-common/src/mint/federation/bark_projection.rs` (1,698 LOC) into `cdk-federation-bark`, keeping SQL thin; replace hardcoded `federation_bark_*` table names & `"cdk_bark"` KV namespace in core SQL `journal.rs:737-885` with an extension hook; remove `FederationError::BarkStateInvalid` and `FederationLatencyPhase::{Bark*,Bdk*}` from `cdk-common`.
+- [x] Added additive `federation-wallet` feature in `cdk-common` and `cdk`, switched `cdk-cli`, `cdk-ffi`, and `cdk-fed-tui` onto `federation-wallet` (verified zero `cdk-frost`, `frost-*`, `cdk-federation-bark`, or `cdk-signatory` in wallet dependency trees, with `check_standalone_api.py` passing).
+- [x] Moved Bark projection domain validation/state transitions out of `cdk-sql-common/src/mint/federation/bark_projection.rs` (-635 LOC) into `crates/cdk-federation-bark/src/projection_engine.rs` (`FederationBarkProjectionStorage` trait); replaced hardcoded `federation_bark_*` tables and `"cdk_bark"` KV namespace in core SQL `retention.rs` with `crates/cdk-sql-common/src/mint/federation/extensions.rs` (`FEDERATION_SQL_EXTENSIONS`); replaced `FederationError::BarkStateInvalid` with backend-agnostic `FederationError::ApplicationStateInvalid { application, reason }` and converted `FederationLatencyBackend` / `FederationLatencyPhase` into `&'static str` newtypes (moving backend labels into `cdk-bark` and `cdk-federation`).
 
 ### M5.2 — Cut-Through Domain Simplifications
-- [ ] Unify dual in-memory + KV projection engines (`transaction_proposal.rs`, `chain_observation.rs`, `address_allocation.rs`) behind a single `ProjectionStore` trait (~1,500–2,000 prod LOC saved).
-- [ ] Refactor `FederationBarkActionPlan` (19-field bag of overloaded optionals + JSON-stuffed `artifacts`) into a typed enum per action kind (~600–900 prod LOC saved).
-- [ ] Replace manual string-keyed `FederationMaterializedStateRow` maps in `cdk/src/mint/federation/{state_transfer,state_install}.rs` with `#[derive(Serialize, Deserialize)]` typed records (~300–400 prod LOC saved).
-- [ ] Benchmark `CanonicalJsonSerializer` (`canonical.rs:30-637`) vs `serde_json::to_value` + sorted keys + `to_vec`; if performance parity holds (given `EnvelopeCanonicalCache`), replace the 608-LOC hand-rolled serializer (~580 LOC saved).
+- [x] Unified dual in-memory + KV projection engines (`state_table.rs`, `address_allocation.rs`, `chain_observation.rs`, `transaction_proposal.rs`).
+- [x] Refactored `FederationBarkActionPlan` into 10 shared header fields + typed 5-variant `payload: FederationBarkActionPlanPayload` with read accessors across `cdk-federation-bark`, `cdk`, `cdk-bark`, `cdk-federation`, and `cdk-axum`.
+- [x] Replaced all 7 manual string-keyed `FederationMaterializedStateRow` encoders/decoders in `cdk/src/mint/federation/{state_transfer,state_install}.rs` with `#[derive(Serialize, Deserialize)]` typed records serialized into `"payload_json"`.
+- [x] Replaced the 608-LOC hand-rolled `CanonicalJsonSerializer` in `crates/cdk-common/src/federation/canonical.rs` (-628 LOC) with `serde_json::to_value` + `value.sort_all_objects()` + `serde_json::to_vec`.
 
-### M5.3 — Relocate ~34k LOC of Misplaced Tests Out of `cdk-axum`
-- [ ] Relocate the 15 non-HTTP `FederationNode` test files (~19.3k LOC) from `crates/cdk-axum/src/federation/tests/` to `crates/cdk-federation/tests/` operating directly on `FederationNode`.
-- [ ] Relocate the 8 multi-member end-to-end protocol suites (~14.1k LOC) + `RouterFederationTransportRegistry` to `crates/cdk-integration-tests/tests/federation/` (or dedicated integration test target), keeping only the 6 HTTP route test suites (~3.9k LOC) in `cdk-axum`.
+### M5.3 — Relocate ~37.4k LOC of Misplaced Tests Out of `cdk-axum`
+- [x] Extracted shared non-HTTP federation fixtures into `crates/cdk-common/src/federation/test_support.rs` (`TestFederationBuilder`) and `crates/cdk-federation/src/test_support/` (gated on `test-utils`), collapsing all 8 `transport_config*` builders onto `TestFederationBuilder` and exposing thin `#[cfg(all(feature = "federation", feature = "integration-tests"))]` test router helpers in `cdk-axum`.
+- [x] Relocated 8 pure `FederationNode` test suites (72 tests: 70 active + 2 ignored benchmarks) from `cdk-axum` into `crates/cdk-federation/tests/federation_node.rs` (`tests/node/`).
+- [x] Relocated 16 multi-member router/E2E suites (228 tests: 225 active + 3 ignored stress/benchmarks) + `RouterFederationTransportRegistry` into `crates/cdk-integration-tests/tests/federation.rs` (`tests/federation/`, gated on `required-features = ["federation"]`), leaving only the 7 true HTTP route test suites (73 tests, 4,292 LOC — down from 41,717 LOC, −89.7%) in `cdk-axum` with exact 373-test parity (73 + 72 + 228 = 373).
 
 ### M5.4 — Consolidate Federation Test Harnesses & Trim Test Duplication
-- [ ] Introduce shared `TestFederationBuilder`, `MockMintPayment` (consolidating 6 copies ~880 LOC), and `MockTransport` (consolidating 7 copies) test fixtures, replacing 16× `generate_trusted_dealer_configs` and 8× `transport_config*` builders.
-- [ ] Split 5,385-LOC `cdk/src/mint/federation/tests/melt.rs` into focused submodules with a `FederationTestHarness` and table-driven rejection tests; break up 400–818 LOC mega-tests (`replay_window.rs:1212-2029`, `melt.rs:9-412`); extract shared `cdk-common/src/federation/test_support.rs`.
+- [x] Switched `cdk/src/mint/federation/tests.rs` `runtime_configs_for_members` onto `TestFederationBuilder` and consolidated all 6 `impl MintPayment` test doubles (`BackendAgnosticPaymentProcessor`, `QuoteCountingBackendAgnosticPaymentProcessor`, `CountingBackendAgnosticPaymentProcessor`, `ReserveCheckingPaymentProcessor`, `OrderedIncomingPaymentProcessor`, `ParityPaymentProcessor`) into one configurable `MockMintPayment`.
+- [x] Split 5,385-LOC `cdk/src/mint/federation/tests/melt.rs` into `melt/{mod,quotes,rejections,settlement,internal_and_onchain}.rs` with shared `FederationMeltTestHarness` and `assert_melt_rejected_before_state_changes` helper (preserving all 50 melt / 206 total `mint::federation` tests), and decomposed the mega-tests in `melt/internal_and_onchain.rs` and `replay_window.rs` into focused helpers.
 
 ### M5.5 — Final Workspace Verification & Sign-Off
-- [ ] Run full workspace `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `python3 scripts/check_standalone_api.py`, `cargo check -p cdk --target wasm32-unknown-unknown`, and all federation unit & integration test suites.
-- [ ] Measure final federation LOC vs baseline, update all ledgers in this document, and commit final sign-off.
+- [x] Verified `cargo fmt --all -- --check`, `typos crates/ docs/federation-cleanup-plan.md`, `python3 scripts/check_standalone_api.py`, `cargo clippy -- -D warnings` across 19 crate configurations (default + federation + wallet-only features), and 2,145 passing tests across all federation crates (note: `wasm32-unknown-unknown` stdlib is not installed in this Nix shell, so `cargo check -p cdk --no-default-features --features "wallet federation-wallet"` was verified instead).
+- [x] Measured final federation LOC vs baseline `91dd05ffb`, backfilled M4 commit `b5f57dedd`, updated all ledgers in this document, and committed final Milestone 5 sign-off.

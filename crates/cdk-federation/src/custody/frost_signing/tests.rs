@@ -2,6 +2,85 @@ use cdk::federation::FederationBarkActionKind;
 
 use super::{bark_action_authorizes_output_locator, bark_custody_inputs_are_authorized};
 
+fn sample_plan_payload(
+    kind: FederationBarkActionKind,
+    action_id: cdk::federation::FederationBarkActionId,
+    operation_id: cdk::federation::FederationOperationId,
+) -> cdk::federation::FederationBarkActionPlanPayload {
+    use cdk::federation::{
+        FederationBarkActionPlanPayload, FederationBarkCertifiedReceiveHtlcs, FederationBarkDigest,
+        FederationBarkEvidenceBinding, FederationBarkEvidenceCertificate,
+        FederationBarkEvidencePhase, FederationBarkObservationStatus, FederationBarkVtxoLocator,
+        FederationBarkVtxoOutput, FederationConfigDigest, FederationId,
+        FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION, FEDERATION_BARK_OPERATION_VERSION,
+    };
+
+    let payment_hash = FederationBarkDigest::from_bytes([4; 32]).expect("payment hash");
+    let output = FederationBarkVtxoOutput {
+        locator: FederationBarkVtxoLocator::vtxo_custody(8),
+        amount: 2_048.into(),
+        artifact_hash: FederationBarkDigest::from_bytes([6; 32]).expect("artifact hash"),
+    };
+    match kind {
+        FederationBarkActionKind::IncomingClaim => FederationBarkActionPlanPayload::IncomingClaim {
+            quote: "projection-claim".to_string(),
+            payment_hash,
+            output,
+            certified_receive_htlcs: Box::new(FederationBarkCertifiedReceiveHtlcs {
+                version: FEDERATION_BARK_OPERATION_VERSION,
+                minimum_expiry: 1_000,
+                request_hash: FederationBarkDigest::from_bytes([7; 32]).expect("req hash"),
+                vtxo_transitions: Vec::new(),
+                certificate: FederationBarkEvidenceCertificate {
+                    binding: FederationBarkEvidenceBinding {
+                        version: FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION,
+                        federation_id: FederationId::from_bytes([8; 32]),
+                        config_digest: FederationConfigDigest::from_bytes([9; 32]),
+                        application_key_epoch: 0,
+                        phase: FederationBarkEvidencePhase::ReceiveHtlcsReady,
+                        action_id,
+                        quote: "projection-claim".to_string(),
+                        evidence_operation_id: operation_id,
+                        payment_hash,
+                        source_scope: FederationBarkDigest::from_bytes([10; 32]).expect("scope"),
+                        status: FederationBarkObservationStatus::Accepted,
+                        amount: 2_048.into(),
+                        fee: 0.into(),
+                        evidence_digest: FederationBarkDigest::from_bytes([11; 32]).expect("dig"),
+                        attempt: 1,
+                    },
+                    attestations: Vec::new(),
+                },
+            }),
+        },
+        FederationBarkActionKind::LightningSend => FederationBarkActionPlanPayload::LightningSend {
+            quote: "projection-claim".to_string(),
+            payment_hash,
+            output,
+            revocation_locator: FederationBarkVtxoLocator::vtxo_custody(9),
+            external_amount: 0.into(),
+            fee_amount: 0.into(),
+            fee_bound: 0.into(),
+        },
+        FederationBarkActionKind::FailedSendRevocation => {
+            FederationBarkActionPlanPayload::FailedSendRevocation {
+                quote: "projection-claim".to_string(),
+                payment_hash,
+                output,
+            }
+        }
+        FederationBarkActionKind::Refresh => FederationBarkActionPlanPayload::Refresh {
+            output,
+            fee_amount: 0.into(),
+            fee_bound: 0.into(),
+        },
+        FederationBarkActionKind::EmergencyExit => FederationBarkActionPlanPayload::EmergencyExit {
+            minimum_recovered: 0.into(),
+            fee_bound: 0.into(),
+        },
+    }
+}
+
 fn pending_claim_input() -> (
     cdk::federation::FederationBarkActionPlan,
     cdk::federation::FederationBarkProjectionSnapshot,
@@ -27,23 +106,19 @@ fn pending_claim_input() -> (
     let plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some("projection-claim".to_string()),
-        kind: FederationBarkActionKind::IncomingClaim,
         actor: member,
         predecessor_operation_id: operation_id,
-        payment_hash: Some(FederationBarkDigest::from_bytes([4; 32]).expect("payment hash")),
         inputs: vec![input],
-        outputs: Vec::new(),
-        revocation_locator: None,
-        external_amount: 0.into(),
-        fee_amount: 0.into(),
-        fee_bound: 0.into(),
         artifacts: Vec::new(),
-        certified_receive_htlcs: None,
         external_id: FederationBarkExternalId::from_bytes([5; 32]).expect("external ID"),
         signer_set: vec![member],
         attempt: 1,
         expires_at: 1_000,
+        payload: sample_plan_payload(
+            FederationBarkActionKind::IncomingClaim,
+            action_id,
+            operation_id,
+        ),
     };
     let projection = FederationBarkProjectionSnapshot {
         vtxos: vec![FederationBarkVtxoRecord {
@@ -91,7 +166,7 @@ fn pending_claim_input_requires_the_disclosed_incoming_phase() {
         (Kind::Refresh, Phase::RefreshPlanned),
         (Kind::EmergencyExit, Phase::ExitRegistered),
     ] {
-        plan.kind = kind;
+        plan.payload = sample_plan_payload(kind, plan.action_id, plan.predecessor_operation_id);
         assert!(!bark_custody_inputs_are_authorized(
             &plan,
             phase,
@@ -164,7 +239,11 @@ fn custody_input_state_preserves_reservation_and_exit_boundaries() {
             &projection.vtxos
         ));
     }
-    plan.kind = Kind::EmergencyExit;
+    plan.payload = sample_plan_payload(
+        Kind::EmergencyExit,
+        plan.action_id,
+        plan.predecessor_operation_id,
+    );
     projection.vtxos[0].state = State::Exiting;
     assert!(bark_custody_inputs_are_authorized(
         &plan,
@@ -332,9 +411,9 @@ fn authorized_claim_fixture() -> (
     let operation = cdk::federation::FederationBarkOperation::ActionPlan(plan.clone());
     let action = cdk_federation_bark::FederationBarkActionRecord {
         action_id: plan.action_id,
-        quote: plan.quote.clone(),
-        payment_hash: plan.payment_hash,
-        action_kind: Some(plan.kind),
+        quote: plan.quote().map(str::to_string),
+        payment_hash: plan.payment_hash(),
+        action_kind: Some(plan.kind()),
         phase: cdk::federation::FederationBarkSemanticPhase::ClaimPlanned,
         signing_retry_phase: None,
         actor: plan.actor,

@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::canonical::canonical_json_bytes;
-use super::state_table::{ensure_federation_state_index_initialized_kv, kv_db, kv_tx, KvRead};
+use super::state_table::{
+    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, write_state_row_kv, KvRead,
+};
 use super::{
     decode_row, digest_row_key, insert_row, row_kind, unknown_row_kind, FederationError,
     FederationFrostApplicationId, FederationOperationId, FederationStateRows, FederationStateTable,
@@ -240,42 +241,28 @@ impl FederationAddressAllocationState {
         operation.validate()?;
         self.validate()?;
         let wallet = self.wallets.entry(operation.scope()).or_default();
-        if let Some(existing) = wallet.allocations.get(&operation.quote) {
-            if existing.keychain != operation.keychain {
-                return Err(FederationError::AddressAllocationConflict {
-                    quote: operation.quote.clone(),
-                });
-            }
-            return Ok(FederationAddressAllocationOutcome::Existing(
-                existing.clone(),
-            ));
-        }
-
         let next_index = match operation.keychain {
             FederationAddressKeychain::External => wallet.external_next_index,
             FederationAddressKeychain::Internal => wallet.internal_next_index,
         };
-        let derivation_index = checked_derivation_index(next_index, operation.keychain)?;
-        let allocation = FederationAddressAllocation {
-            quote: operation.quote.clone(),
-            keychain: operation.keychain,
-            derivation_index,
+        let outcome = apply_allocation_step(
+            wallet.allocations.get(&operation.quote).cloned(),
+            next_index,
+            operation,
             operation_id,
             operation_index,
-        };
-        wallet
-            .allocations
-            .insert(operation.quote.clone(), allocation.clone());
-        match operation.keychain {
-            FederationAddressKeychain::External => {
-                wallet.external_next_index = next_index + 1;
+        )?;
+        if let FederationAddressAllocationOutcome::Allocated(ref allocation) = outcome {
+            wallet
+                .allocations
+                .insert(operation.quote.clone(), allocation.clone());
+            match operation.keychain {
+                FederationAddressKeychain::External => wallet.external_next_index = next_index + 1,
+                FederationAddressKeychain::Internal => wallet.internal_next_index = next_index + 1,
             }
-            FederationAddressKeychain::Internal => {
-                wallet.internal_next_index = next_index + 1;
-            }
+            self.validate()?;
         }
-        self.validate()?;
-        Ok(FederationAddressAllocationOutcome::Allocated(allocation))
+        Ok(outcome)
     }
 
     /// Look up one accepted mapping by application epoch and quote.
@@ -504,6 +491,33 @@ pub async fn apply_federation_address_allocation_in_tx(
     .await
 }
 
+fn apply_allocation_step(
+    existing: Option<FederationAddressAllocation>,
+    next_index: u64,
+    operation: &FederationAddressAllocationOperation,
+    operation_id: FederationOperationId,
+    operation_index: u64,
+) -> Result<FederationAddressAllocationOutcome> {
+    if let Some(existing) = existing {
+        if existing.keychain != operation.keychain {
+            return Err(FederationError::AddressAllocationConflict {
+                quote: operation.quote.clone(),
+            });
+        }
+        return Ok(FederationAddressAllocationOutcome::Existing(existing));
+    }
+    let derivation_index = checked_derivation_index(next_index, operation.keychain)?;
+    let allocation = FederationAddressAllocation {
+        quote: operation.quote.clone(),
+        keychain: operation.keychain,
+        derivation_index,
+        operation_id,
+        operation_index,
+    };
+    validate_allocation_record(operation.scope(), &allocation.quote, &allocation)?;
+    Ok(FederationAddressAllocationOutcome::Allocated(allocation))
+}
+
 pub(crate) async fn apply_federation_address_allocation_kv<T>(
     transaction: &mut T,
     operation: &FederationAddressAllocationOperation,
@@ -521,7 +535,7 @@ where
 
     let scope = operation.scope();
     let key = allocation_row_key(scope, &operation.quote);
-    if let Some(bytes) = transaction
+    let existing = match transaction
         .kv_read(
             FEDERATION_STATE_PRIMARY_NAMESPACE,
             FederationAddressAllocationState::SECONDARY_NAMESPACE,
@@ -529,59 +543,55 @@ where
         )
         .await?
     {
-        let existing = decode_and_validate_allocation(&key, &bytes, scope, &operation.quote)?;
-        if existing.keychain != operation.keychain {
-            return Err(FederationError::AddressAllocationConflict {
-                quote: operation.quote.clone(),
-            }
-            .into());
-        }
-        return Ok(FederationAddressAllocationOutcome::Existing(existing));
-    }
-
-    let counter_key = counter_index_key(scope, operation.keychain);
-    let next_index = match transaction
-        .kv_read(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_ADDRESS_ALLOCATION_INDEX_NAMESPACE,
-            &counter_key,
-        )
-        .await?
-    {
-        Some(bytes) => decode_counter(&bytes)?,
-        None => 0,
+        Some(bytes) => Some(decode_and_validate_allocation(
+            &key,
+            &bytes,
+            scope,
+            &operation.quote,
+        )?),
+        None => None,
     };
-    let derivation_index = checked_derivation_index(next_index, operation.keychain)?;
-    let allocation = FederationAddressAllocation {
-        quote: operation.quote.clone(),
-        keychain: operation.keychain,
-        derivation_index,
+    let counter_key = counter_index_key(scope, operation.keychain);
+    let next_index = if existing.is_some() {
+        0
+    } else {
+        match transaction
+            .kv_read(
+                FEDERATION_STATE_PRIMARY_NAMESPACE,
+                FEDERATION_ADDRESS_ALLOCATION_INDEX_NAMESPACE,
+                &counter_key,
+            )
+            .await?
+        {
+            Some(bytes) => decode_counter(&bytes)?,
+            None => 0,
+        }
+    };
+
+    let outcome = apply_allocation_step(
+        existing,
+        next_index,
+        operation,
         operation_id,
         operation_index,
-    };
-    validate_allocation_record(scope, &allocation.quote, &allocation)?;
-
-    let encoded = canonical_json_bytes(&AllocationRowRef {
-        scope,
-        allocation: &allocation,
-    })?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FederationAddressAllocationState::SECONDARY_NAMESPACE,
+    )?;
+    if let FederationAddressAllocationOutcome::Allocated(ref allocation) = outcome {
+        write_state_row_kv::<FederationAddressAllocationState, _, _>(
+            transaction,
             &key,
-            &encoded,
+            &AllocationRowRef { scope, allocation },
         )
         .await?;
-    transaction
-        .kv_write(
-            FEDERATION_STATE_PRIMARY_NAMESPACE,
-            FEDERATION_ADDRESS_ALLOCATION_INDEX_NAMESPACE,
-            &counter_key,
-            &encode_counter(next_index + 1),
-        )
-        .await?;
-    Ok(FederationAddressAllocationOutcome::Allocated(allocation))
+        transaction
+            .kv_write(
+                FEDERATION_STATE_PRIMARY_NAMESPACE,
+                FEDERATION_ADDRESS_ALLOCATION_INDEX_NAMESPACE,
+                &counter_key,
+                &encode_counter(next_index + 1),
+            )
+            .await?;
+    }
+    Ok(outcome)
 }
 
 impl FederationStateTable for FederationAddressAllocationState {

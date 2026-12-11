@@ -7,8 +7,8 @@ use cdk::federation::{
 };
 
 use super::latency::{
-    FederationLatencyBackend, FederationLatencyCorrelation, FederationLatencyDirection,
-    FederationLatencyOutcome, FederationLatencyPhase, FederationLatencyTimer,
+    FederationLatencyCorrelation, FederationLatencyDirection, FederationLatencyOutcome,
+    FederationLatencyTimer, BARK_BACKEND, BARK_EVIDENCE_COLLECTION,
 };
 use super::FederatedBarkNode;
 
@@ -28,9 +28,9 @@ pub async fn collect_bark_evidence_certificate(
     let timer = FederationLatencyTimer::start(
         FederationLatencyCorrelation::Action,
         action_id.to_string(),
-        FederationLatencyBackend::Bark,
+        BARK_BACKEND,
         direction,
-        FederationLatencyPhase::BarkEvidenceCollection,
+        BARK_EVIDENCE_COLLECTION,
     );
     let result = collect_bark_evidence_certificate_inner(
         state,

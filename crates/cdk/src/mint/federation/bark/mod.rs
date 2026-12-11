@@ -468,7 +468,7 @@ impl Mint {
                 else {
                     return Err(Error::Internal);
                 };
-                if revocation.kind
+                if revocation.kind()
                     != cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation
                 {
                     return Err(Error::Internal);
@@ -519,10 +519,15 @@ impl Mint {
         state: cdk_common::MeltQuoteState,
         payment_proof: Option<String>,
     ) -> Result<FederationBarkPaymentObservationTemplate, Error> {
-        if plan.kind != cdk_federation_bark::FederationBarkActionKind::LightningSend {
+        let cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+            payment_hash,
+            external_amount,
+            fee_amount,
+            ..
+        } = &plan.payload
+        else {
             return Err(Error::Internal);
-        }
-        let payment_hash = plan.payment_hash.ok_or(Error::Internal)?;
+        };
         let quote_id =
             quote_id_from_federation(observation.quote.as_deref().ok_or(Error::Internal)?)?;
         let quote = self
@@ -532,9 +537,9 @@ impl Mint {
             .ok_or(Error::UnknownQuote)?;
         if !quote.payment_method.is_bolt11()
             || quote.unit != CurrencyUnit::Sat
-            || observation.payment_hash != Some(payment_hash)
-            || observation.amount != plan.external_amount
-            || observation.fee != plan.fee_amount
+            || observation.payment_hash != Some(*payment_hash)
+            || observation.amount != *external_amount
+            || observation.fee != *fee_amount
         {
             return Err(Error::InvalidPaymentRequest);
         }
@@ -548,8 +553,8 @@ impl Mint {
                 fee_reserve: quote.fee_reserve().into(),
                 total_spent: match state {
                     cdk_common::MeltQuoteState::Paid => Some(
-                        plan.external_amount
-                            .checked_add(plan.fee_amount)
+                        external_amount
+                            .checked_add(*fee_amount)
                             .ok_or(Error::AmountOverflow)?,
                     ),
                     _ => None,

@@ -541,7 +541,7 @@ fn operation_head_fields(
             (None, 0, None, Some(prepared.intent_operation_id))
         }
         FederationBarkOperation::ActionPlan(plan) => (
-            Some(plan.kind),
+            Some(plan.kind()),
             plan.attempt,
             Some(operation_id),
             Some(plan.predecessor_operation_id),

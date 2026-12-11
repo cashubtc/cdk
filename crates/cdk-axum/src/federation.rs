@@ -5,8 +5,6 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-#[cfg(test)]
-use cdk::federation::FederationLocalStatusResponse;
 use cdk::federation::{
     redact_federation_operator_message, FederationAlephBftError, FederationCheckpointError,
     FederationError, FederationRestMessageKind, FederationRestSequenceTracker,
@@ -14,10 +12,7 @@ use cdk::federation::{
     FederationVerifiedOperationAdmission, FEDERATION_MAX_DKG_REQUEST_BODY_BYTES,
 };
 #[cfg(test)]
-use cdk::federation::{
-    FederationJournalCatchUpResponse, FederationMaterializedStateDigest,
-    FEDERATION_REST_API_VERSION,
-};
+use cdk::federation::{FederationConfig, FEDERATION_REST_API_VERSION};
 use cdk_federation::FederationInvalidOperationSource;
 #[cfg(test)]
 use cdk_federation::FederationInvalidOperationSourceKind;
@@ -25,10 +20,6 @@ use serde::Serialize;
 use tracing::instrument;
 
 use crate::MintState;
-#[cfg(test)]
-use cdk::federation::{
-    FederationConfig, FederationMaterializedStateSnapshot, FederationPeerStatus,
-};
 
 mod aleph_bft_routes;
 mod backup_routes;
@@ -84,14 +75,9 @@ use self::state_transfer_routes::{post_state_transfer, post_state_transfer_windo
 use self::status_routes::{post_local_status, post_status};
 
 #[cfg(test)]
-use cdk::federation::{
-    FederationDkgCommitmentRequest, FederationDkgReadinessRequest, FederationDkgRevealRequest,
-    FederationDkgSecretShareRequest, FederationDkgSetupResponse,
-    FederationDkgTranscriptSignatureRequest, FederationId, FederationJournalCatchUpRequest,
-    FederationMaterializedStateRow, FederationPeerStatusRequest,
-};
+use cdk::federation::{FederationDkgTranscriptSignatureRequest, FederationJournalCatchUpRequest};
 #[cfg(test)]
-use tokio::time::{self, Duration};
+use tokio::time::Duration;
 
 type SequenceHandle = std::sync::Arc<tokio::sync::Mutex<FederationRestSequenceTracker>>;
 

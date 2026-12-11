@@ -32,15 +32,25 @@ use cdk_common::federation::{
 };
 use cdk_federation_bark::{
     federation_bark_receive_request_hash, federation_bark_signer_set_for_attempt,
-    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionTransition,
-    FederationBarkArtifactKind, FederationBarkCertifiedReceiveHtlcs,
-    FederationBarkMemberObservation, FederationBarkObservationStatus, FederationBarkOperation,
-    FederationBarkReceiveIntent, FederationBarkReceivePrepared, FederationBarkReceiveSecretBinding,
-    FederationBarkSemanticPhase, FederationBarkVtxoId, FederationBarkVtxoInput,
-    FederationBarkVtxoLocator, FederationBarkVtxoOutput, FederationBarkVtxoState,
-    FEDERATION_BARK_OPERATION_VERSION,
+    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionPlanPayload,
+    FederationBarkActionTransition, FederationBarkArtifactKind,
+    FederationBarkCertifiedReceiveHtlcs, FederationBarkMemberObservation,
+    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkReceiveIntent,
+    FederationBarkReceivePrepared, FederationBarkReceiveSecretBinding, FederationBarkSemanticPhase,
+    FederationBarkVtxoId, FederationBarkVtxoInput, FederationBarkVtxoLocator,
+    FederationBarkVtxoOutput, FederationBarkVtxoState, FEDERATION_BARK_OPERATION_VERSION,
 };
 use std::collections::BTreeSet;
+
+struct ClaimActionPlanParams<'a> {
+    intent: &'a FederationBarkReceiveIntent,
+    ready_operation_id: FederationOperationId,
+    actor: MemberId,
+    signer_set: Vec<MemberId>,
+    output_locator: FederationBarkVtxoLocator,
+    claim: &'a FederationLightningReceiveClaimPlan,
+    certified_receive_htlcs: Box<FederationBarkCertifiedReceiveHtlcs>,
+}
 
 impl FederatedBarkRuntime {
     /// Return the minimum safe CLTV delta for a new federated receive intent.
@@ -330,6 +340,7 @@ impl FederatedBarkRuntime {
         prepared: &FederationBarkReceivePrepared,
         ready_operation_id: FederationOperationId,
         proposal: FederatedBarkReceiveClaimProposal,
+        certified_receive_htlcs: Box<FederationBarkCertifiedReceiveHtlcs>,
     ) -> Result<FederationBarkActionPlan, Error> {
         let receive = self.receive_plan(intent, prepared)?;
         let evidence = self
@@ -361,14 +372,15 @@ impl FederatedBarkRuntime {
                 );
                 Error::receive_claim_invalid("failed to plan receive claim")
             })?;
-        self.claim_action_plan(
+        self.claim_action_plan(ClaimActionPlanParams {
             intent,
             ready_operation_id,
-            proposal.actor,
-            proposal.signer_set,
-            proposal.output_locator,
-            &claim,
-        )
+            actor: proposal.actor,
+            signer_set: proposal.signer_set,
+            output_locator: proposal.output_locator,
+            claim: &claim,
+            certified_receive_htlcs,
+        })
     }
 
     /// Combine threshold-certified HTLC evidence with the exact incoming
@@ -408,20 +420,28 @@ impl FederatedBarkRuntime {
             &certified_ready,
         )?;
         let predecessor_operation_id = certified_ready.predecessor_operation_id;
-        let mut plan = self
-            .receive_claim_plan_from_local_evidence(
-                intent,
-                prepared,
-                predecessor_operation_id,
-                proposal,
-            )
-            .await?;
         let ready_artifacts = certified_ready
             .artifacts
             .iter()
             .filter(|artifact| artifact.kind == FederationBarkArtifactKind::Vtxo)
             .cloned()
             .collect::<Vec<_>>();
+        let certified_receive_htlcs = Box::new(FederationBarkCertifiedReceiveHtlcs {
+            version: FEDERATION_BARK_OPERATION_VERSION,
+            minimum_expiry: certified_evidence.minimum_expiry,
+            request_hash: certified_ready.request_hash,
+            vtxo_transitions: certified_ready.vtxo_transitions,
+            certificate,
+        });
+        let plan = self
+            .receive_claim_plan_from_local_evidence(
+                intent,
+                prepared,
+                predecessor_operation_id,
+                proposal,
+                certified_receive_htlcs,
+            )
+            .await?;
         let plan_artifacts = plan
             .artifacts
             .iter()
@@ -433,13 +453,6 @@ impl FederatedBarkRuntime {
                 "certified receive HTLC artifacts differ from local claim plan",
             ));
         }
-        plan.certified_receive_htlcs = Some(Box::new(FederationBarkCertifiedReceiveHtlcs {
-            version: FEDERATION_BARK_OPERATION_VERSION,
-            minimum_expiry: certified_evidence.minimum_expiry,
-            request_hash: certified_ready.request_hash,
-            vtxo_transitions: certified_ready.vtxo_transitions,
-            certificate,
-        }));
         FederationBarkOperation::ActionPlan(plan.clone())
             .validate()
             .map_err(|_| Error::receive_claim_invalid("certified receive claim plan invalid"))?;
@@ -460,7 +473,7 @@ impl FederatedBarkRuntime {
             .prepare_lightning_receive_htlcs(&receive)
             .await
             .map_err(|_| Error::receive_claim_invalid("failed to load local HTLC evidence"))?;
-        let output = plan.outputs.first().ok_or(Error::receive_claim_invalid(
+        let output = plan.output().ok_or(Error::receive_claim_invalid(
             "claim plan missing declared output",
         ))?;
         let claim = self
@@ -495,11 +508,20 @@ impl FederatedBarkRuntime {
         ),
         Error,
     > {
-        if plan.kind != FederationBarkActionKind::IncomingClaim
-            || plan.action_id != intent.action_id
-            || plan.quote.as_deref() != Some(intent.quote.as_str())
-            || plan.payment_hash != Some(intent.payment_hash)
-            || plan.outputs.len() != 1
+        let FederationBarkActionPlanPayload::IncomingClaim {
+            quote,
+            payment_hash,
+            output,
+            certified_receive_htlcs,
+        } = &plan.payload
+        else {
+            return Err(Error::receive_claim_invalid(
+                "claim plan header does not match receive intent",
+            ));
+        };
+        if plan.action_id != intent.action_id
+            || quote.as_str() != intent.quote.as_str()
+            || *payment_hash != intent.payment_hash
         {
             return Err(Error::receive_claim_invalid(
                 "claim plan header does not match receive intent",
@@ -534,9 +556,6 @@ impl FederatedBarkRuntime {
                 "claim plan inputs do not match VTXO artifacts",
             ));
         }
-        let output = plan.outputs.first().ok_or(Error::receive_claim_invalid(
-            "claim plan missing declared output",
-        ))?;
         let destination_locator = VtxoKeyLocator {
             index: output.locator.index,
         };
@@ -567,15 +586,15 @@ impl FederatedBarkRuntime {
                 &certified_ready,
             )?;
         }
-        let mut expected = self.claim_action_plan(
+        let expected = self.claim_action_plan(ClaimActionPlanParams {
             intent,
-            plan.predecessor_operation_id,
-            plan.actor,
-            plan.signer_set.clone(),
-            output.locator,
-            &claim,
-        )?;
-        expected.certified_receive_htlcs = plan.certified_receive_htlcs.clone();
+            ready_operation_id: plan.predecessor_operation_id,
+            actor: plan.actor,
+            signer_set: plan.signer_set.clone(),
+            output_locator: output.locator,
+            claim: &claim,
+            certified_receive_htlcs: certified_receive_htlcs.clone(),
+        })?;
         if &expected != plan {
             return Err(Error::receive_claim_invalid(
                 "accepted claim plan differs from deterministic reconstruction",
@@ -654,9 +673,9 @@ impl FederatedBarkRuntime {
                 |_| Error::receive_claim_invalid("failed to derive expected signer set"),
             )?;
         if transition.action_id != plan.action_id
-            || transition.quote.as_deref() != plan.quote.as_deref()
+            || transition.quote.as_deref() != plan.quote()
             || transition.plan_operation_id != accepted_plan_entry.operation_id
-            || transition.payment_hash != plan.payment_hash
+            || transition.payment_hash != plan.payment_hash()
             || transition.attempt < plan.attempt
             || transition.signer_set != expected_signers
         {
@@ -967,13 +986,17 @@ impl FederatedBarkRuntime {
 
     fn claim_action_plan(
         &self,
-        intent: &FederationBarkReceiveIntent,
-        ready_operation_id: FederationOperationId,
-        actor: MemberId,
-        mut signer_set: Vec<MemberId>,
-        output_locator: FederationBarkVtxoLocator,
-        claim: &FederationLightningReceiveClaimPlan,
+        params: ClaimActionPlanParams<'_>,
     ) -> Result<FederationBarkActionPlan, Error> {
+        let ClaimActionPlanParams {
+            intent,
+            ready_operation_id,
+            actor,
+            mut signer_set,
+            output_locator,
+            claim,
+            certified_receive_htlcs,
+        } = params;
         if output_locator.role != 1 || output_locator.version != 1 {
             return Err(Error::receive_claim_invalid(
                 "invalid claim output locator role or version",
@@ -1012,22 +1035,9 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: intent.action_id,
-            quote: Some(intent.quote.clone()),
-            kind: FederationBarkActionKind::IncomingClaim,
             actor,
             predecessor_operation_id: ready_operation_id,
-            payment_hash: Some(intent.payment_hash),
             inputs,
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: output_locator,
-                amount: cdk_common::Amount::from(claim.amount.to_sat()),
-                artifact_hash: request_artifact.hash,
-            }],
-            revocation_locator: None,
-            external_amount: cdk_common::Amount::ZERO,
-            fee_amount: cdk_common::Amount::ZERO,
-            fee_bound: cdk_common::Amount::ZERO,
-            certified_receive_htlcs: None,
             artifacts,
             external_id: receive_external_id(
                 b"cdk/bark/receive-claim-external/v1",
@@ -1038,6 +1048,16 @@ impl FederatedBarkRuntime {
             signer_set,
             attempt: claim.custody_attempt,
             expires_at: u64::from(claim.minimum_expiry),
+            payload: FederationBarkActionPlanPayload::IncomingClaim {
+                quote: intent.quote.clone(),
+                payment_hash: intent.payment_hash,
+                output: FederationBarkVtxoOutput {
+                    locator: output_locator,
+                    amount: cdk_common::Amount::from(claim.amount.to_sat()),
+                    artifact_hash: request_artifact.hash,
+                },
+                certified_receive_htlcs,
+            },
         })
     }
 

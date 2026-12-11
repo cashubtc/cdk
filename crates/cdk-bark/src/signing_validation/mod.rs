@@ -32,9 +32,10 @@ use bitcoin::{
 };
 use cdk_common::federation::FederationError;
 use cdk_federation_bark::{
-    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkArtifactKind,
-    FederationBarkCustodyProtocol, FederationBarkDigest, FederationBarkExitRequest,
-    FederationBarkFrostAuthorization, FederationBarkVtxoId, FederationBarkVtxoInput,
+    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionPlanPayload,
+    FederationBarkArtifactKind, FederationBarkCustodyProtocol, FederationBarkDigest,
+    FederationBarkExitRequest, FederationBarkFrostAuthorization, FederationBarkVtxoId,
+    FederationBarkVtxoInput,
 };
 use cdk_frost::bark::{BarkKeyLocator, FrostBark};
 
@@ -96,7 +97,7 @@ pub fn validate_bark_signing_transcript(
     let max_ordinals = u32::try_from(
         plan.inputs
             .len()
-            .saturating_add(plan.outputs.len())
+            .saturating_add(plan.outputs().len())
             .saturating_mul(8)
             .saturating_add(16),
     )
@@ -145,14 +146,15 @@ pub fn validate_bark_signing_transcript(
     let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), attempt)
         .map_err(|_| invalid("Bark custody session context is invalid"))?;
 
-    if trailer.exit_drain_params().is_some() && plan.kind != FederationBarkActionKind::EmergencyExit
+    if trailer.exit_drain_params().is_some()
+        && plan.kind() != FederationBarkActionKind::EmergencyExit
     {
         return Err(invalid(
             "Bark non-exit action may not carry emergency exit drain parameters",
         ));
     }
     if trailer.forfeit_leaf().is_some()
-        && (plan.kind != FederationBarkActionKind::Refresh
+        && (plan.kind() != FederationBarkActionKind::Refresh
             || trailer.operation != VtxoSigningOperation::Forfeit)
     {
         return Err(invalid(
@@ -172,7 +174,7 @@ pub fn validate_bark_signing_transcript(
         session_ctx,
     };
 
-    match plan.kind {
+    match plan.kind() {
         FederationBarkActionKind::IncomingClaim => ctx.validate_htlc_arkoor_spend(true)?,
         FederationBarkActionKind::FailedSendRevocation => ctx.validate_htlc_arkoor_spend(false)?,
         FederationBarkActionKind::LightningSend => ctx.validate_lightning_send()?,
@@ -203,20 +205,20 @@ impl SigningValidationContext<'_> {
                 "Bark failed-send revocation uses an unauthorized signing operation"
             }));
         }
-        let payment_hash = self.plan.payment_hash.ok_or_else(|| {
+        let payment_hash = self.plan.payment_hash().ok_or_else(|| {
             invalid(if is_incoming_claim {
                 "accepted Bark claim payment hash is missing"
             } else {
                 "accepted Bark revocation payment hash is missing"
             })
         })?;
-        if self.plan.outputs.len() != 1 {
-            return Err(invalid(if is_incoming_claim {
+        let output = self.plan.output().ok_or_else(|| {
+            invalid(if is_incoming_claim {
                 "accepted Bark claim output count is invalid"
             } else {
                 "accepted Bark revocation output count is invalid"
-            }));
-        }
+            })
+        })?;
 
         let mut prefix = self.plan_commitment.to_bytes().to_vec();
         if !is_incoming_claim {
@@ -269,7 +271,7 @@ impl SigningValidationContext<'_> {
 
         let output_key = self
             .adapter
-            .derive(BarkKeyLocator::vtxo(self.plan.outputs[0].locator.index))
+            .derive(BarkKeyLocator::vtxo(output.locator.index))
             .map_err(|_| {
                 invalid(if is_incoming_claim {
                     "Bark claim output key derivation failed"
@@ -299,31 +301,31 @@ impl SigningValidationContext<'_> {
                 "Bark Lightning send uses an unauthorized signing operation",
             ));
         }
-        let payment_hash = self
-            .plan
-            .payment_hash
-            .ok_or_else(|| invalid("accepted Bark send payment hash is missing"))?;
-        if self.plan.revocation_locator.is_none() {
-            return Err(invalid("accepted Bark send revocation locator is missing"));
-        }
-        if self.plan.outputs.len() != 1 {
-            return Err(invalid("accepted Bark send output count is invalid"));
-        }
+        let FederationBarkActionPlanPayload::LightningSend {
+            payment_hash,
+            output,
+            external_amount,
+            fee_amount,
+            ..
+        } = &self.plan.payload
+        else {
+            return Err(invalid("accepted Bark send plan payload is invalid"));
+        };
         let expected_htlc_expiry = u32::try_from(self.plan.expires_at)
             .map_err(|_| invalid("accepted Bark send HTLC expiry exceeds u32"))?;
-        // Bark uses `plan.outputs[0].locator` as `htlc_key` for both the ServerHtlcSend
+        // Bark uses `output.locator` as `htlc_key` for both the ServerHtlcSend
         // policy and any Pubkey change output (`bark::actions::lightning::pay`).
         let htlc_key = self
             .adapter
-            .derive(BarkKeyLocator::vtxo(self.plan.outputs[0].locator.index))
+            .derive(BarkKeyLocator::vtxo(output.locator.index))
             .map_err(|_| invalid("Bark send HTLC key derivation failed"))?
             .public_key();
 
         let mut prefix = self.plan_commitment.to_bytes().to_vec();
         prefix.extend_from_slice(LIGHTNING_SEND_DOMAIN);
         prefix.extend_from_slice(&payment_hash.to_bytes());
-        prefix.extend_from_slice(&u64::from(self.plan.external_amount).to_be_bytes());
-        prefix.extend_from_slice(&u64::from(self.plan.fee_amount).to_be_bytes());
+        prefix.extend_from_slice(&u64::from(*external_amount).to_be_bytes());
+        prefix.extend_from_slice(&u64::from(*fee_amount).to_be_bytes());
         for input in &self.plan.inputs {
             prefix.extend_from_slice(&input.vtxo_id.to_bytes());
         }
@@ -341,8 +343,8 @@ impl SigningValidationContext<'_> {
         // Deterministically compute the exact `(htlc_sat, change_sat)` split allocated to
         // this input across `plan.inputs` in canonical order, matching
         // `ArkoorPackageBuilder::allocate_outputs_to_inputs`.
-        let total_htlc_sat = u64::from(self.plan.external_amount)
-            .checked_add(u64::from(self.plan.fee_amount))
+        let total_htlc_sat = u64::from(*external_amount)
+            .checked_add(u64::from(*fee_amount))
             .ok_or_else(|| invalid("Bark send HTLC amount overflow"))?;
         let target_vtxo_id = FederationBarkVtxoId::from_bytes(input_vtxo.id().to_bytes())
             .map_err(|_| invalid("Bark send input VTXO id is invalid"))?;
@@ -565,10 +567,10 @@ impl SigningValidationContext<'_> {
     }
 
     fn validate_refresh(&self) -> Result<(), FederationError> {
-        if self.plan.outputs.len() != 1 {
-            return Err(invalid("accepted Bark refresh output count is invalid"));
-        }
-        let output_spec = &self.plan.outputs[0];
+        let output_spec = self
+            .plan
+            .output()
+            .ok_or_else(|| invalid("accepted Bark refresh output count is invalid"))?;
         let output_key = self
             .adapter
             .derive(BarkKeyLocator::vtxo(output_spec.locator.index))

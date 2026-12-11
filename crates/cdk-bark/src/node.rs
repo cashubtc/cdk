@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cdk::federation::{
-    latency, FederationBarkEvidenceAttestationRequest, FederationBarkOperation,
+    FederationBarkEvidenceAttestationRequest, FederationBarkOperation,
     FederationBarkPrepareReceiveSecretRequest, FederationBarkReceiveSecretAcknowledgement,
     FederationConfig, FederationOperation, FederationOperationEnvelope, FederationOperationId,
     FederationSubmitOperationResponse, MemberConfigPublic,
@@ -23,6 +23,7 @@ use crate::{FederatedBarkReceiveSecretStore, FederatedBarkRuntime};
 mod custody_attempt;
 mod evidence;
 mod incoming;
+mod latency;
 mod maintenance;
 mod observer;
 mod outgoing;

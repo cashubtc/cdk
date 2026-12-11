@@ -38,8 +38,8 @@ pub use self::ids::{
     FederationBarkVtxoLocator,
 };
 pub use self::plan::{
-    federation_bark_refresh_requires_recovery, FederationBarkActionPlan, FederationBarkExitRequest,
-    FederationBarkRefreshRequest,
+    federation_bark_refresh_requires_recovery, FederationBarkActionPlan,
+    FederationBarkActionPlanPayload, FederationBarkExitRequest, FederationBarkRefreshRequest,
 };
 pub use self::receive::{
     federation_bark_description_hash, federation_bark_mailbox_scope,
@@ -782,7 +782,7 @@ impl FederationBarkOperation {
     pub(crate) fn preserves_action_actor(&self) -> bool {
         matches!(
             self,
-            Self::ActionPlan(plan) if plan.certified_receive_htlcs.is_some()
+            Self::ActionPlan(plan) if plan.certified_receive_htlcs().is_some()
         ) || matches!(
             self,
             Self::ActionTransition(transition)
@@ -797,8 +797,7 @@ impl FederationBarkOperation {
         match self {
             Self::ActionTransition(transition) => transition.evidence_certificate.as_deref(),
             Self::ActionPlan(plan) => plan
-                .certified_receive_htlcs
-                .as_deref()
+                .certified_receive_htlcs()
                 .map(|certified| &certified.certificate),
             Self::EvidenceCertificate(certificate) => Some(certificate),
             Self::ReceiveIntent(_) | Self::ReceivePrepared(_) | Self::MemberObservation(_) => None,
@@ -855,7 +854,7 @@ impl FederationBarkOperation {
         match self {
             Self::ReceiveIntent(operation) => Some(operation.quote.as_str()),
             Self::ReceivePrepared(operation) => Some(operation.quote.as_str()),
-            Self::ActionPlan(operation) => operation.quote.as_deref(),
+            Self::ActionPlan(operation) => operation.quote(),
             Self::ActionTransition(operation) => operation.quote.as_deref(),
             Self::MemberObservation(operation) => operation.quote.as_deref(),
             Self::EvidenceCertificate(certificate) => Some(certificate.binding.quote.as_str()),
@@ -868,7 +867,7 @@ impl FederationBarkOperation {
         match self {
             Self::ReceiveIntent(operation) => Some(operation.payment_hash),
             Self::ReceivePrepared(operation) => Some(operation.payment_hash),
-            Self::ActionPlan(operation) => operation.payment_hash,
+            Self::ActionPlan(operation) => operation.payment_hash(),
             Self::ActionTransition(operation) => operation.payment_hash,
             Self::MemberObservation(operation) => operation.payment_hash,
             Self::EvidenceCertificate(certificate) => Some(certificate.binding.payment_hash),
@@ -881,7 +880,7 @@ impl FederationBarkOperation {
         match self {
             Self::ReceiveIntent(_) => FederationBarkSemanticPhase::ReceiveIntent,
             Self::ReceivePrepared(_) => FederationBarkSemanticPhase::ReceivePrepared,
-            Self::ActionPlan(operation) => operation.kind.planned_phase(),
+            Self::ActionPlan(operation) => operation.kind().planned_phase(),
             Self::ActionTransition(operation) => operation.phase,
             Self::MemberObservation(_) => FederationBarkSemanticPhase::Observation,
             Self::EvidenceCertificate(_) => FederationBarkSemanticPhase::Observation,
@@ -933,14 +932,14 @@ impl FederationBarkOperation {
             Self::ActionPlan(operation) => {
                 let phase = self.phase();
                 let mut keys =
-                    Vec::with_capacity(operation.inputs.len() + operation.outputs.len() + 6);
-                if matches!(operation.kind, FederationBarkActionKind::LightningSend) {
-                    if let Some(quote) = &operation.quote {
+                    Vec::with_capacity(operation.inputs.len() + operation.outputs().len() + 6);
+                if matches!(operation.kind(), FederationBarkActionKind::LightningSend) {
+                    if let Some(quote) = operation.quote() {
                         keys.push(FederationBarkConflictKey::Quote {
-                            quote: quote.clone(),
+                            quote: quote.to_string(),
                         });
                     }
-                    if let Some(payment_hash) = operation.payment_hash {
+                    if let Some(payment_hash) = operation.payment_hash() {
                         keys.push(FederationBarkConflictKey::PaymentHash { payment_hash });
                     }
                 }
@@ -961,7 +960,7 @@ impl FederationBarkOperation {
                     phase,
                     attempt: operation.attempt,
                 });
-                if let Some(certified) = &operation.certified_receive_htlcs {
+                if let Some(certified) = operation.certified_receive_htlcs() {
                     keys.push(FederationBarkConflictKey::ActionPhase {
                         action_id: operation.action_id,
                         phase: FederationBarkSemanticPhase::ReceiveHtlcsReady,
@@ -973,7 +972,7 @@ impl FederationBarkOperation {
                     });
                 }
                 let reuses_existing_reservations = matches!(
-                    operation.kind,
+                    operation.kind(),
                     FederationBarkActionKind::FailedSendRevocation
                         | FederationBarkActionKind::EmergencyExit
                 );
@@ -984,14 +983,14 @@ impl FederationBarkOperation {
                         }
                     }));
                 }
-                if operation.kind != FederationBarkActionKind::FailedSendRevocation {
-                    keys.extend(operation.outputs.iter().map(|output| {
+                if operation.kind() != FederationBarkActionKind::FailedSendRevocation {
+                    keys.extend(operation.outputs().iter().map(|output| {
                         FederationBarkConflictKey::Locator {
                             locator: output.locator,
                         }
                     }));
                 }
-                if let Some(locator) = operation.revocation_locator {
+                if let Some(locator) = operation.revocation_locator() {
                     keys.push(FederationBarkConflictKey::Locator { locator });
                 }
                 keys

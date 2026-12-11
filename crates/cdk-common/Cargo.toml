@@ -27,7 +27,11 @@ grpc = ["dep:tonic"]
 # `Transport::resolve_dns_txt` gate (and the rate limiter's decorator of it)
 # lines up whenever the HTTP backend is present.
 bip353 = ["cdk-http-client?/bip353"]
+# Wallet-facing federation types (config, invite, roster, keysets, error)
+# without pulling in `mint`, `cdk-frost`, or server-only consensus/DKG/KV engines.
+federation-wallet = []
 federation = [
+    "federation-wallet",
     # Canonical operations use the shared mint quote and payment types.
     "mint",
     "dep:cdk-frost",

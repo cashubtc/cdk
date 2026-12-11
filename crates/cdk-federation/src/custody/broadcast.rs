@@ -78,9 +78,9 @@ impl FederationTransactionBroadcaster {
         let timer = crate::latency::FederationLatencyTimer::start(
             correlation,
             correlation_id,
-            crate::latency::FederationLatencyBackend::Bdk,
+            crate::latency::BDK_BACKEND,
             crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::FederationLatencyPhase::BdkBroadcastRound,
+            crate::latency::BDK_BROADCAST_ROUND,
         );
         let result = self
             .run_matching_inner(state, proposal_id, ignore_local_retry_delay)
@@ -179,9 +179,9 @@ impl FederationTransactionBroadcaster {
             let confirmation_timer = crate::latency::FederationLatencyTimer::start(
                 crate::latency::FederationLatencyCorrelation::Proposal,
                 signed.proposal_id.to_string(),
-                crate::latency::FederationLatencyBackend::Bdk,
+                crate::latency::BDK_BACKEND,
                 crate::latency::FederationLatencyDirection::Outgoing,
-                crate::latency::FederationLatencyPhase::BdkConfirmationPoll,
+                crate::latency::BDK_CONFIRMATION_POLL,
             );
             let confirmation = wallet.transaction_confirmation(signed.txid).await;
             confirmation_timer.finish(match confirmation {
@@ -227,9 +227,9 @@ impl FederationTransactionBroadcaster {
             let broadcast_timer = crate::latency::FederationLatencyTimer::start(
                 crate::latency::FederationLatencyCorrelation::Proposal,
                 signed.proposal_id.to_string(),
-                crate::latency::FederationLatencyBackend::Bdk,
+                crate::latency::BDK_BACKEND,
                 crate::latency::FederationLatencyDirection::Outgoing,
-                crate::latency::FederationLatencyPhase::BdkBroadcast,
+                crate::latency::BDK_BROADCAST,
             );
             let backend_result = wallet.engine().broadcast_classified(transaction).await;
             broadcast_timer.finish(crate::latency::FederationLatencyOutcome::from_success(

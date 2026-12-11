@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use super::canonical::canonical_json_bytes;
 use super::state_table::{
-    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from, KvRead,
+    ensure_federation_state_index_initialized_kv, kv_db, kv_tx, read_federation_state_from,
+    write_state_row_kv, KvRead,
 };
 use super::{
     decode_row, digest_row_key, insert_row, outpoint_row_key, row_kind, unknown_row_kind,
@@ -1655,6 +1656,40 @@ pub async fn apply_federation_deposit_observation_in_tx(
     .await
 }
 
+async fn write_utxo_kv<T>(
+    transaction: &mut T,
+    utxo: &FederationWalletUtxo,
+) -> std::result::Result<(), Error>
+where
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+{
+    let key = outpoint_row_key(UTXO_ROW, &utxo.outpoint);
+    write_state_row_kv::<FederationChainObservationState, _, _>(transaction, &key, utxo).await
+}
+
+async fn mutate_outpoints_kv<T, F>(
+    transaction: &mut T,
+    outpoints: &[OutPoint],
+    missing_reason: &'static str,
+    mutate: F,
+) -> std::result::Result<(), Error>
+where
+    T: KVStoreTransaction<database::Error> + ?Sized + Send,
+    F: FnOnce(&mut FederationChainObservationState) -> Result<()>,
+{
+    ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
+        .await?;
+    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), outpoints).await?;
+    mutate(&mut subset)?;
+    for outpoint in outpoints {
+        let utxo = subset
+            .utxo(*outpoint)
+            .ok_or_else(|| invalid_state(missing_reason))?;
+        write_utxo_kv(transaction, utxo).await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_federation_deposit_observation_kv<T>(
     transaction: &mut T,
@@ -1693,16 +1728,7 @@ where
         let updated = subset
             .utxo(observation.outpoint)
             .ok_or_else(|| invalid_state("updated deposit UTXO disappeared"))?;
-        let key = outpoint_row_key(UTXO_ROW, &updated.outpoint);
-        let encoded = canonical_json_bytes(updated)?;
-        transaction
-            .kv_write(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FederationChainObservationState::SECONDARY_NAMESPACE,
-                &key,
-                &encoded,
-            )
-            .await?;
+        write_utxo_kv(transaction, updated).await?;
         let new_quote = updated.allocation.quote.as_str();
         if previous_quote.as_deref() != Some(new_quote) {
             if let Some(prev_quote) = previous_quote.as_deref() {
@@ -1751,16 +1777,7 @@ where
         let updated = subset
             .utxo(observation.outpoint)
             .ok_or_else(|| invalid_state("updated reorg UTXO disappeared"))?;
-        let key = outpoint_row_key(UTXO_ROW, &updated.outpoint);
-        let encoded = canonical_json_bytes(updated)?;
-        transaction
-            .kv_write(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FederationChainObservationState::SECONDARY_NAMESPACE,
-                &key,
-                &encoded,
-            )
-            .await?;
+        write_utxo_kv(transaction, updated).await?;
     }
     Ok(outcome)
 }
@@ -1781,26 +1798,13 @@ pub(crate) async fn reserve_federation_chain_utxos_kv<T>(
 where
     T: KVStoreTransaction<database::Error> + ?Sized + Send,
 {
-    ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
-        .await?;
-    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), outpoints).await?;
-    subset.reserve_utxos(outpoints)?;
-    for outpoint in outpoints {
-        let utxo = subset
-            .utxo(*outpoint)
-            .ok_or_else(|| invalid_state("reserved wallet UTXO disappeared"))?;
-        let key = outpoint_row_key(UTXO_ROW, outpoint);
-        let encoded = canonical_json_bytes(utxo)?;
-        transaction
-            .kv_write(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FederationChainObservationState::SECONDARY_NAMESPACE,
-                &key,
-                &encoded,
-            )
-            .await?;
-    }
-    Ok(())
+    mutate_outpoints_kv(
+        transaction,
+        outpoints,
+        "reserved wallet UTXO disappeared",
+        |subset| subset.reserve_utxos(outpoints),
+    )
+    .await
 }
 
 /// Atomically mark an exact set of reserved UTXOs as spent inside `transaction`
@@ -1821,26 +1825,13 @@ pub(crate) async fn spend_reserved_federation_chain_utxos_kv<T>(
 where
     T: KVStoreTransaction<database::Error> + ?Sized + Send,
 {
-    ensure_federation_state_index_initialized_kv::<FederationChainObservationState, _>(transaction)
-        .await?;
-    let mut subset = read_federation_chain_utxos_from(&mut kv_tx(transaction), outpoints).await?;
-    subset.spend_reserved_utxos(outpoints, operation_index)?;
-    for outpoint in outpoints {
-        let utxo = subset
-            .utxo(*outpoint)
-            .ok_or_else(|| invalid_state("spent wallet UTXO disappeared"))?;
-        let key = outpoint_row_key(UTXO_ROW, outpoint);
-        let encoded = canonical_json_bytes(utxo)?;
-        transaction
-            .kv_write(
-                FEDERATION_STATE_PRIMARY_NAMESPACE,
-                FederationChainObservationState::SECONDARY_NAMESPACE,
-                &key,
-                &encoded,
-            )
-            .await?;
-    }
-    Ok(())
+    mutate_outpoints_kv(
+        transaction,
+        outpoints,
+        "spent wallet UTXO disappeared",
+        |subset| subset.spend_reserved_utxos(outpoints, operation_index),
+    )
+    .await
 }
 
 /// Compute the canonical cumulative on-chain payment for one quote outside a
@@ -1963,16 +1954,7 @@ where
     )?;
     for outpoint in &marked {
         if let Some(utxo) = subset.utxo(*outpoint) {
-            let key = outpoint_row_key(UTXO_ROW, outpoint);
-            let encoded = canonical_json_bytes(utxo)?;
-            transaction
-                .kv_write(
-                    FEDERATION_STATE_PRIMARY_NAMESPACE,
-                    FederationChainObservationState::SECONDARY_NAMESPACE,
-                    &key,
-                    &encoded,
-                )
-                .await?;
+            write_utxo_kv(transaction, utxo).await?;
         }
     }
     Ok(marked)

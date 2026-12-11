@@ -1114,7 +1114,7 @@ fn accepted_plan_entry(
     let Some(FederationBarkOperation::ActionPlan(plan)) = bark_operation(entry) else {
         return Err(error);
     };
-    if expected_kind.is_some_and(|kind| plan.kind != kind) {
+    if expected_kind.is_some_and(|kind| plan.kind() != kind) {
         return Err(error);
     }
     Ok(plan)
@@ -1176,9 +1176,9 @@ fn accepted_custody_attempt(
         FederationBarkOperation::ActionTransition(transition)
             if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
                 && transition.action_id == plan.action_id
-                && transition.quote == plan.quote
+                && transition.quote.as_deref() == plan.quote()
                 && transition.plan_operation_id == plan_entry.operation_id
-                && transition.payment_hash == plan.payment_hash
+                && transition.payment_hash == plan.payment_hash()
                 && transition.external_id == plan.external_id =>
         {
             (
@@ -1231,9 +1231,9 @@ fn validate_send_transition_binding(
     let expected_signers = federation_bark_signer_set_for_attempt(federation, transition.attempt)
         .map_err(|_| Error::SendReconciliationFailed)?;
     if transition.action_id != plan.action_id
-        || transition.quote != plan.quote
+        || transition.quote.as_deref() != plan.quote()
         || transition.plan_operation_id != accepted_plan.operation_id
-        || transition.payment_hash != plan.payment_hash
+        || transition.payment_hash != plan.payment_hash()
         || transition.attempt < plan.attempt
         || transition.signer_set != expected_signers
         || transition.external_id != plan.external_id

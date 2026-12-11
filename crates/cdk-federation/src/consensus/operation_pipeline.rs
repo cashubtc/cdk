@@ -698,9 +698,9 @@ impl FederationNodeRuntime {
         let timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Operation,
             operation_id.to_string(),
-            crate::latency::FederationLatencyBackend::Consensus,
+            crate::latency::FederationLatencyBackend::CONSENSUS,
             crate::latency::FederationLatencyDirection::Internal,
-            crate::latency::FederationLatencyPhase::ConsensusSubmission,
+            crate::latency::FederationLatencyPhase::CONSENSUS_SUBMISSION,
         );
         let result = self.submit_envelope_inner(envelope, operation_id).await;
         let outcome = match &result {

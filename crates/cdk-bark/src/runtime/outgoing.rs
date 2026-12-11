@@ -133,28 +133,28 @@ impl FederatedBarkRuntime {
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: Some(quote.id.to_string()),
-            kind: FederationBarkActionKind::LightningSend,
             actor: proposal.actor,
             predecessor_operation_id,
-            payment_hash: Some(payment_hash),
             inputs: selected,
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: output_locator,
-                amount: change,
-                artifact_hash: FederationBarkDigest::from_bytes([1; 32])
-                    .map_err(|_| Error::SendPlanInvalid)?,
-            }],
-            revocation_locator: Some(revocation_locator),
-            external_amount: amount,
-            fee_amount: fee,
-            fee_bound: fee,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id,
             signer_set: proposal.signer_set,
             attempt: proposal.attempt,
             expires_at: u64::from(proposal.expires_at),
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+                quote: quote.id.to_string(),
+                payment_hash,
+                output: FederationBarkVtxoOutput {
+                    locator: output_locator,
+                    amount: change,
+                    artifact_hash: FederationBarkDigest::from_bytes([1; 32])
+                        .map_err(|_| Error::SendPlanInvalid)?,
+                },
+                revocation_locator,
+                external_amount: amount,
+                fee_amount: fee,
+                fee_bound: fee,
+            },
         };
         plan.bind_lightning_send_artifacts(invoice)
             .map_err(|_| Error::SendPlanInvalid)?;
@@ -176,21 +176,29 @@ impl FederatedBarkRuntime {
         let (invoice, amount, fee) = self.validate_send_quote(quote)?;
         let operation = FederationBarkOperation::ActionPlan(plan.clone());
         operation.validate().map_err(|_| Error::SendPlanInvalid)?;
-        if plan.kind != FederationBarkActionKind::LightningSend
-            || plan.quote.as_deref() != Some(quote.id.to_string().as_str())
-            || plan.external_amount != amount
-            || plan.fee_amount != fee
-            || plan.fee_bound != fee
-            || plan.payment_hash
-                != Some(
-                    FederationBarkDigest::from_bytes(*invoice.payment_hash().as_byte_array())
-                        .map_err(|_| Error::SendPlanInvalid)?,
-                )
+        let cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+            quote: plan_quote,
+            payment_hash: plan_payment_hash,
+            output,
+            revocation_locator,
+            external_amount,
+            fee_amount,
+            fee_bound,
+        } = &plan.payload
+        else {
+            return Err(Error::SendPlanInvalid);
+        };
+        if plan_quote.as_str() != quote.id.to_string().as_str()
+            || *external_amount != amount
+            || *fee_amount != fee
+            || *fee_bound != fee
+            || *plan_payment_hash
+                != FederationBarkDigest::from_bytes(*invoice.payment_hash().as_byte_array())
+                    .map_err(|_| Error::SendPlanInvalid)?
         {
             return Err(Error::SendPlanInvalid);
         }
-        let output = plan.outputs.first().ok_or(Error::SendPlanInvalid)?;
-        let revocation_locator = plan.revocation_locator.ok_or(Error::SendPlanInvalid)?;
+        let revocation_locator = *revocation_locator;
         let mut inputs = Vec::with_capacity(plan.inputs.len());
         for input in &plan.inputs {
             let accepted = projection
@@ -522,15 +530,15 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkMemberObservation {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             observer: self.member_id,
             observation_epoch,
             source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             status: FederationBarkObservationStatus::Succeeded,
-            amount: plan.external_amount,
-            fee: plan.fee_amount,
+            amount: plan.external_amount(),
+            fee: plan.fee_amount(),
             result_hash: success.result_hash,
         })
     }
@@ -583,15 +591,15 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkMemberObservation {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             observer: self.member_id,
             observation_epoch,
             source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             status: FederationBarkObservationStatus::Succeeded,
-            amount: plan.external_amount,
-            fee: plan.fee_amount,
+            amount: plan.external_amount(),
+            fee: plan.fee_amount(),
             result_hash: success.result_hash,
         })
     }
@@ -608,15 +616,15 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkMemberObservation {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             observer: self.member_id,
             observation_epoch,
             source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             status: FederationBarkObservationStatus::Failed,
-            amount: plan.external_amount,
-            fee: plan.fee_amount,
+            amount: plan.external_amount(),
+            fee: plan.fee_amount(),
             result_hash,
         })
     }
@@ -648,12 +656,12 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: plan.action_id,
-            quote: plan.quote.clone(),
+            quote: plan.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::PaymentFailed,
             actor: self.member_id,
             plan_operation_id: accepted_plan_entry.operation_id,
             predecessor_operation_id: accepted_htlcs.operation_id,
-            payment_hash: plan.payment_hash,
+            payment_hash: plan.payment_hash(),
             attempt: htlcs.attempt,
             signer_set: htlcs.signer_set.clone(),
             request_hash: htlcs.result_hash,
@@ -744,19 +752,29 @@ impl FederatedBarkRuntime {
                 sum.checked_add(input.amount)
                     .ok_or(Error::SendExecutionFailed)
             })?;
+        let cdk_federation_bark::FederationBarkActionPlanPayload::LightningSend {
+            quote: send_quote,
+            payment_hash: send_payment_hash,
+            revocation_locator: output_locator,
+            external_amount,
+            fee_amount,
+            ..
+        } = &send.payload
+        else {
+            return Err(Error::SendExecutionFailed);
+        };
         if amount
-            != send
-                .external_amount
-                .checked_add(send.fee_amount)
+            != external_amount
+                .checked_add(*fee_amount)
                 .ok_or(Error::SendExecutionFailed)?
         {
             return Err(Error::SendExecutionFailed);
         }
-        let output_locator = send.revocation_locator.ok_or(Error::SendExecutionFailed)?;
+        let output_locator = *output_locator;
         let request_bytes = federation_bark_send_revocation_request_bytes(
             send.action_id,
             accepted_failed.operation_id,
-            send.payment_hash.ok_or(Error::SendExecutionFailed)?,
+            *send_payment_hash,
             output_locator,
             &inputs,
         )
@@ -773,22 +791,9 @@ impl FederatedBarkRuntime {
         let plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: send.action_id,
-            quote: send.quote.clone(),
-            kind: FederationBarkActionKind::FailedSendRevocation,
             actor: failed.actor,
             predecessor_operation_id: accepted_failed.operation_id,
-            payment_hash: send.payment_hash,
             inputs,
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: output_locator,
-                amount,
-                artifact_hash: request_artifact.hash,
-            }],
-            revocation_locator: None,
-            external_amount: cdk_common::Amount::ZERO,
-            fee_amount: cdk_common::Amount::ZERO,
-            fee_bound: cdk_common::Amount::ZERO,
-            certified_receive_htlcs: None,
             artifacts,
             external_id: FederationBarkExternalId::derive_failed_send_revocation(
                 send.action_id,
@@ -799,6 +804,15 @@ impl FederatedBarkRuntime {
             signer_set: failed.signer_set.clone(),
             attempt: failed.attempt,
             expires_at: send.expires_at,
+            payload: cdk_federation_bark::FederationBarkActionPlanPayload::FailedSendRevocation {
+                quote: send_quote.clone(),
+                payment_hash: *send_payment_hash,
+                output: FederationBarkVtxoOutput {
+                    locator: output_locator,
+                    amount,
+                    artifact_hash: request_artifact.hash,
+                },
+            },
         };
         FederationBarkOperation::ActionPlan(plan.clone())
             .validate()
@@ -914,15 +928,15 @@ impl FederatedBarkRuntime {
         Ok(FederationBarkMemberObservation {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: send.action_id,
-            quote: send.quote.clone(),
+            quote: send.quote().map(str::to_string),
             observer: self.member_id,
             observation_epoch,
             source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
-            payment_hash: send.payment_hash,
+            payment_hash: send.payment_hash(),
             status: FederationBarkObservationStatus::Failed,
-            amount: send.external_amount,
-            fee: send.fee_amount,
+            amount: send.external_amount(),
+            fee: send.fee_amount(),
             result_hash: completed.result_hash,
         })
     }
@@ -932,17 +946,19 @@ impl FederatedBarkRuntime {
         send_plan: &FederationLightningSendPlan,
         plan: &FederationBarkActionPlan,
     ) -> Result<FederationLightningSendRevocationPlan, Error> {
-        if plan.kind != FederationBarkActionKind::FailedSendRevocation
-            || plan.action_id.to_bytes() != send_plan.action_id.to_bytes()
-            || plan
-                .payment_hash
-                .map(|payment_hash| payment_hash.to_bytes().to_vec())
-                != Some(send_plan.invoice.payment_hash().to_vec())
-            || plan.outputs.len() != 1
+        let cdk_federation_bark::FederationBarkActionPlanPayload::FailedSendRevocation {
+            payment_hash,
+            output,
+            ..
+        } = &plan.payload
+        else {
+            return Err(Error::SendPlanInvalid);
+        };
+        if plan.action_id.to_bytes() != send_plan.action_id.to_bytes()
+            || payment_hash.to_bytes().to_vec() != send_plan.invoice.payment_hash().to_vec()
         {
             return Err(Error::SendPlanInvalid);
         }
-        let output = plan.outputs.first().ok_or(Error::SendPlanInvalid)?;
         if output.locator.index != send_plan.revocation_key.locator.index {
             return Err(Error::SendPlanInvalid);
         }
@@ -967,7 +983,7 @@ impl FederatedBarkRuntime {
         let expected_request = federation_bark_send_revocation_request_bytes(
             plan.action_id,
             plan.predecessor_operation_id,
-            plan.payment_hash.ok_or(Error::SendPlanInvalid)?,
+            *payment_hash,
             output.locator,
             &plan.inputs,
         )
@@ -1002,8 +1018,8 @@ fn validate_failed_send_revocation_completed_transition(
 ) -> Result<(), Error> {
     if completed.plan_operation_id != revocation_plan_entry.operation_id
         || completed.action_id != revocation.action_id
-        || completed.quote != revocation.quote
-        || completed.payment_hash != revocation.payment_hash
+        || completed.quote.as_deref() != revocation.quote()
+        || completed.payment_hash != revocation.payment_hash()
     {
         return Err(Error::SendReconciliationFailed);
     }
@@ -1036,7 +1052,7 @@ mod tests {
         FederationOperation, FederationOperationEnvelope, FederationOperationId, MemberId,
     };
     use cdk_federation_bark::{
-        FederationBarkActionId, FederationBarkActionKind, FederationBarkActionPlan,
+        FederationBarkActionId, FederationBarkActionPlan, FederationBarkActionPlanPayload,
         FederationBarkActionTransition, FederationBarkDigest, FederationBarkExternalId,
         FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkSemanticPhase,
         FederationBarkTransitionRecord, FederationBarkVtxoId, FederationBarkVtxoInput,
@@ -1087,26 +1103,13 @@ mod tests {
         let revocation = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: Some("melt-quote-p2-10".to_string()),
-            kind: FederationBarkActionKind::FailedSendRevocation,
             actor: member(1),
             predecessor_operation_id: send_failed_id,
-            payment_hash: Some(payment_hash),
             inputs: vec![FederationBarkVtxoInput {
                 vtxo_id: FederationBarkVtxoId::from_bytes([11; 36]).expect("vtxo id"),
                 locator: FederationBarkVtxoLocator::vtxo_custody(1),
                 amount: cdk_common::Amount::from(1_000),
             }],
-            outputs: vec![FederationBarkVtxoOutput {
-                locator: FederationBarkVtxoLocator::vtxo_custody(2),
-                amount: cdk_common::Amount::from(1_000),
-                artifact_hash: request_hash,
-            }],
-            revocation_locator: None,
-            external_amount: cdk_common::Amount::ZERO,
-            fee_amount: cdk_common::Amount::ZERO,
-            fee_bound: cdk_common::Amount::ZERO,
-            certified_receive_htlcs: None,
             artifacts: Vec::new(),
             external_id: FederationBarkExternalId::derive_failed_send_revocation(
                 action_id,
@@ -1117,18 +1120,27 @@ mod tests {
             signer_set: vec![member(1), member(2)],
             attempt: 1,
             expires_at: 500_000,
+            payload: FederationBarkActionPlanPayload::FailedSendRevocation {
+                quote: "melt-quote-p2-10".to_string(),
+                payment_hash,
+                output: FederationBarkVtxoOutput {
+                    locator: FederationBarkVtxoLocator::vtxo_custody(2),
+                    amount: cdk_common::Amount::from(1_000),
+                    artifact_hash: request_hash,
+                },
+            },
         };
 
         // Attempt 1 failed with CustodySignerUnavailable -> SigningAttemptAdvanced bumped to attempt 2 with [1, 3].
         let retry_transition = FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: revocation.quote.clone(),
+            quote: revocation.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
             actor: member(1),
             plan_operation_id: revocation_plan_entry.operation_id,
             predecessor_operation_id: revocation_plan_entry.operation_id,
-            payment_hash: revocation.payment_hash,
+            payment_hash: revocation.payment_hash(),
             attempt: 2,
             signer_set: vec![member(1), member(3)],
             request_hash,
@@ -1153,12 +1165,12 @@ mod tests {
         let completed = FederationBarkActionTransition {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
-            quote: revocation.quote.clone(),
+            quote: revocation.quote().map(str::to_string),
             phase: FederationBarkSemanticPhase::RevocationCompleted,
             actor: member(1),
             plan_operation_id: revocation_plan_entry.operation_id,
             predecessor_operation_id: retry_entry.operation_id,
-            payment_hash: revocation.payment_hash,
+            payment_hash: revocation.payment_hash(),
             attempt: 2,
             signer_set: vec![member(1), member(3)],
             request_hash,

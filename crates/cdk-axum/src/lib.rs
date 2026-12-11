@@ -157,7 +157,7 @@ enum FederationRouterStartup {
     /// A setup-only DKG node whose services start with the router.
     Setup,
     /// A member without peer synchronization, finalizing locally.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "integration-tests"))]
     LocalFinality,
 }
 
@@ -167,7 +167,7 @@ impl FederationRouterStartup {
         match self {
             Self::Automatic | Self::Prepared => FederationNodeMode::Member,
             Self::Setup => FederationNodeMode::SetupDkg,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "integration-tests"))]
             Self::LocalFinality => FederationNodeMode::LocalFinality,
         }
     }
@@ -260,8 +260,8 @@ pub async fn prepare_federation_router(
 }
 
 /// Build member routes without cross-member synchronization for isolated tests.
-#[cfg(all(test, feature = "federation"))]
-pub(crate) async fn create_mint_router_without_federation_peer_sync(
+#[cfg(all(feature = "federation", any(test, feature = "integration-tests")))]
+pub async fn create_mint_router_without_federation_peer_sync(
     mint: Arc<Mint>,
     custom_methods: Vec<String>,
 ) -> Result<Router> {
@@ -275,6 +275,35 @@ pub(crate) async fn create_mint_router_without_federation_peer_sync(
     )
     .await
     .map(|built| built.router)
+}
+
+/// Mount the `/federation/v1` peer router over an existing [`FederationNode`]
+/// for cross-crate federation integration tests.
+#[cfg(all(feature = "federation", feature = "integration-tests"))]
+pub fn create_federation_test_router(node: FederationNode) -> Router {
+    let state = MintState {
+        mint: Arc::clone(&node.mint),
+        cache: Arc::new(HttpCache::default()),
+        node,
+    };
+    Router::new()
+        .nest("/federation/v1", federation::create_federation_router())
+        .with_state(state)
+}
+
+/// Mount the full `/v1` + `/federation/v1` mint router over an existing
+/// [`FederationNode`] for cross-crate federation integration tests.
+#[cfg(all(feature = "federation", feature = "integration-tests"))]
+pub fn create_mint_test_router_for_node(
+    node: FederationNode,
+    custom_methods: Vec<String>,
+) -> Result<Router> {
+    let state = MintState {
+        mint: Arc::clone(&node.mint),
+        cache: Arc::new(HttpCache::default()),
+        node,
+    };
+    build_mint_router_from_state(state, custom_methods, false, true)
 }
 
 struct BuiltMintRouter {
@@ -324,6 +353,37 @@ async fn create_mint_router_with_custom_cache_inner(
         });
     }
 
+    let mut mint_router = build_mint_router_from_state(state, custom_methods, enable_info_page, {
+        #[cfg(feature = "federation")]
+        {
+            serves_peer_api
+        }
+        #[cfg(not(feature = "federation"))]
+        {
+            false
+        }
+    })?;
+
+    #[cfg(feature = "federation")]
+    if !matches!(startup, FederationRouterStartup::Prepared) {
+        if let Some(services) = federation_services.take() {
+            mint_router = mint_router.layer(axum::Extension(Arc::new(services.start().await?)));
+        }
+    }
+    Ok(BuiltMintRouter {
+        router: mint_router,
+        #[cfg(feature = "federation")]
+        services: federation_services,
+    })
+}
+
+#[allow(unused_variables)]
+fn build_mint_router_from_state(
+    state: MintState,
+    custom_methods: Vec<String>,
+    enable_info_page: bool,
+    serves_peer_api: bool,
+) -> Result<Router> {
     let v1_router = Router::new()
         .route("/keys", get(get_keys))
         .route("/keysets", get(get_keysets))
@@ -334,17 +394,21 @@ async fn create_mint_router_with_custom_cache_inner(
         .route("/info", get(get_mint_info))
         .route("/restore", post(post_restore));
 
-    let mut mint_router = Router::new().nest("/v1", v1_router);
+    let mint_router = Router::new().nest("/v1", v1_router);
 
     #[cfg(feature = "federation")]
-    if serves_peer_api {
-        mint_router = mint_router.nest("/federation/v1", federation::create_federation_router());
-    }
+    let mint_router = if serves_peer_api {
+        mint_router.nest("/federation/v1", federation::create_federation_router())
+    } else {
+        mint_router
+    };
 
     #[cfg(feature = "info-page")]
-    if enable_info_page {
-        mint_router = mint_router.route("/", get(get_index));
-    }
+    let mint_router = if enable_info_page {
+        mint_router.route("/", get(get_index))
+    } else {
+        mint_router
+    };
 
     let mint_router = {
         let auth_router = create_auth_router(state.clone());
@@ -381,19 +445,7 @@ async fn create_mint_router_with_custom_cache_inner(
         state.clone(),
         metrics::global_metrics_middleware,
     ));
-    let mut mint_router = mint_router
+    Ok(mint_router
         .layer(from_fn(cors_middleware))
-        .with_state(state);
-
-    #[cfg(feature = "federation")]
-    if !matches!(startup, FederationRouterStartup::Prepared) {
-        if let Some(services) = federation_services.take() {
-            mint_router = mint_router.layer(axum::Extension(Arc::new(services.start().await?)));
-        }
-    }
-    Ok(BuiltMintRouter {
-        router: mint_router,
-        #[cfg(feature = "federation")]
-        services: federation_services,
-    })
+        .with_state(state))
 }

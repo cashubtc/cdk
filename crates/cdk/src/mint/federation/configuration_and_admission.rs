@@ -920,8 +920,7 @@ impl FederationRuntimeConfig {
                         transition.evidence_certificate.as_deref()
                     }
                     FederationBarkOperation::ActionPlan(plan) => plan
-                        .certified_receive_htlcs
-                        .as_deref()
+                        .certified_receive_htlcs()
                         .map(|certified| &certified.certificate),
                     FederationBarkOperation::EvidenceCertificate(certificate) => Some(certificate),
                     FederationBarkOperation::ReceiveIntent(_)

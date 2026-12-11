@@ -1,5 +1,6 @@
 //! Dealer-free DKG ceremony, participant-state, and transcript types.
 
+#[cfg(feature = "federation")]
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "prometheus")]
@@ -15,21 +16,26 @@ use super::config::{
     FederatedKeyset, FederationConfig, FederationId, MemberConfigPrivate, MemberConfigPublic,
     MemberId, ThresholdParams,
 };
+#[cfg(feature = "federation")]
 use super::transport::{
     FederationDkgActivationRequest, FederationDkgCommitmentRequest, FederationDkgRevealRequest,
     FederationDkgSecretShareRequest, FederationDkgTranscriptSignatureRequest,
 };
+#[cfg(feature = "federation")]
+use super::FEDERATION_DKG_PARTICIPANT_STATE_VERSION;
 use super::{
     append_bytes, FederationError, FederationSetupAuthorizationHash, Result,
-    FEDERATION_DKG_COMMITMENT_HASH_VERSION, FEDERATION_DKG_PARTICIPANT_STATE_VERSION,
-    FEDERATION_DKG_PUBLIC_CEREMONY_VERSION, FEDERATION_DKG_TRANSCRIPT_HASH_VERSION,
-    FEDERATION_DKG_TRANSCRIPT_SIGNATURE_VERSION, FEDERATION_MAX_DKG_KEYSET_AMOUNTS,
-    FEDERATION_MAX_DKG_MEMBERS,
+    FEDERATION_DKG_COMMITMENT_HASH_VERSION, FEDERATION_DKG_PUBLIC_CEREMONY_VERSION,
+    FEDERATION_DKG_TRANSCRIPT_HASH_VERSION, FEDERATION_DKG_TRANSCRIPT_SIGNATURE_VERSION,
+    FEDERATION_MAX_DKG_KEYSET_AMOUNTS, FEDERATION_MAX_DKG_MEMBERS,
 };
 use crate::nuts::nut01::{
-    aggregate_public_key_commitments, aggregate_secret_key_shares, evaluate_public_key_commitments,
-    evaluate_secret_key_coefficients, BlsAggregatePublicKey, BlsPublicKeyShare, BlsSecretKey,
-    BlsSecretKeyShare,
+    aggregate_public_key_commitments, evaluate_public_key_commitments, BlsAggregatePublicKey,
+    BlsPublicKeyShare,
+};
+#[cfg(feature = "federation")]
+use crate::nuts::nut01::{
+    aggregate_secret_key_shares, evaluate_secret_key_coefficients, BlsSecretKey, BlsSecretKeyShare,
 };
 use crate::{Amount, CurrencyUnit, Id, PublicKey};
 
@@ -250,6 +256,7 @@ pub enum FederationDkgError {
         found: FederationDkgTranscriptHash,
     },
     /// FROST rejected the DKG material.
+    #[cfg(feature = "federation")]
     #[error("Federation DKG transcript mismatch: FROST DKG validation failed: {0}")]
     Frost(#[source] cdk_frost::Error),
     /// A finalized transcript still lacks one configured member's signature.
@@ -279,6 +286,7 @@ pub enum FederationDkgError {
 }
 
 /// Public DKG-derived keyset plus one member's local secret BLS shares.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationDkgMemberKeysetShare {
@@ -296,6 +304,7 @@ pub struct FederationDkgMemberKeysetShare {
     pub secret_shares: BTreeMap<Amount, BlsSecretKeyShare>,
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgMemberKeysetShare {
     /// Hash locally derived durable DKG output without reevaluating public polynomials.
     ///
@@ -493,6 +502,7 @@ impl FederationDkgKeysetSpec {
 }
 
 /// Durable lifecycle state for one dealer-free DKG ceremony.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FederationDkgCeremonyState {
@@ -504,6 +514,7 @@ pub enum FederationDkgCeremonyState {
     Complete,
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgCeremonyState {
     /// Whether a ceremony may move from `self` to `next`.
     ///
@@ -528,6 +539,7 @@ impl FederationDkgCeremonyState {
 }
 
 /// Durable operator and driver record for one dealer-free DKG ceremony.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationDkgCeremonyRecord {
@@ -549,6 +561,7 @@ pub struct FederationDkgCeremonyRecord {
     pub replacement_ceremony_id: Option<FederationDkgCeremonyId>,
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgCeremonyRecord {
     /// Create a new active ceremony record.
     #[must_use]
@@ -811,6 +824,7 @@ impl FederationDkgParticipantCommitmentReveal {
     }
 
     /// Verify one private contribution against this participant's revealed polynomial.
+    #[cfg(feature = "federation")]
     pub fn validate_secret_share_request(
         &self,
         public_config: &FederationConfig,
@@ -869,6 +883,7 @@ impl FederationDkgParticipantCommitmentReveal {
 /// evaluates it for every configured receiver. Only the public reveal and the
 /// already-evaluated per-recipient contributions remain in this state; the
 /// polynomial coefficients are dropped and zeroized before generation returns.
+#[cfg(feature = "federation")]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationDkgParticipantState {
@@ -881,6 +896,7 @@ pub struct FederationDkgParticipantState {
     pub(super) secret_share_requests: BTreeMap<MemberId, FederationDkgSecretShareRequest>,
 }
 
+#[cfg(feature = "federation")]
 impl fmt::Debug for FederationDkgParticipantState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FederationDkgParticipantState")
@@ -894,6 +910,7 @@ impl fmt::Debug for FederationDkgParticipantState {
     }
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgParticipantState {
     /// Generate private state for one cooperative dealer-free DKG participant.
     pub fn generate(
@@ -1375,6 +1392,7 @@ impl FederationDkgCommitmentRound {
     /// contribution received from each DKG participant. Each contribution is
     /// checked against that participant's revealed public polynomial
     /// commitments before the final local share is aggregated.
+    #[cfg(feature = "federation")]
     pub fn derive_member_keyset_share(
         &self,
         public_config: &FederationConfig,
@@ -1561,6 +1579,7 @@ fn dkg_reveal_amount_commitments(
     Ok(commitments)
 }
 
+#[cfg(feature = "federation")]
 fn dkg_participant_secret_share(
     participant_secret_shares: &BTreeMap<MemberId, FederationDkgSecretShareRequest>,
     member_id: MemberId,
@@ -1586,6 +1605,7 @@ fn dkg_participant_secret_share(
 }
 
 /// In-memory DKG setup state collected from authenticated member setup messages.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationDkgSetupState {
@@ -1603,6 +1623,7 @@ pub struct FederationDkgSetupState {
     pub reveals: BTreeMap<MemberId, FederationDkgParticipantCommitmentReveal>,
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgSetupState {
     /// Create an empty DKG setup state for a public federation config.
     #[must_use]
@@ -2393,6 +2414,7 @@ impl FederationDkgTranscript {
 }
 
 /// Final public and local-private member config material assembled from DKG records.
+#[cfg(feature = "federation")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederationDkgFinalizedMemberConfig {
     /// Public federation config with DKG-derived keysets and setup transcript.
@@ -2401,6 +2423,7 @@ pub struct FederationDkgFinalizedMemberConfig {
     pub private_config: MemberConfigPrivate,
 }
 
+#[cfg(feature = "federation")]
 impl FederationDkgFinalizedMemberConfig {
     /// Assemble final member config material from durable DKG completion records.
     pub fn from_records(

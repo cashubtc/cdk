@@ -1632,9 +1632,9 @@ where
             let probe_timer = crate::latency::FederationLatencyTimer::start(
                 crate::latency::FederationLatencyCorrelation::Session,
                 peer_status.aleph_bft_session.to_string(),
-                crate::latency::FederationLatencyBackend::AlephBft,
+                crate::latency::FederationLatencyBackend::ALEPH_BFT,
                 crate::latency::FederationLatencyDirection::Incoming,
-                crate::latency::FederationLatencyPhase::AlephBftBackupProbe,
+                crate::latency::FederationLatencyPhase::ALEPH_BFT_BACKUP_PROBE,
             );
             let probe = self
                 .aleph_bft_backup(
@@ -1661,9 +1661,9 @@ where
                 let recovery_timer = crate::latency::FederationLatencyTimer::start(
                     crate::latency::FederationLatencyCorrelation::Session,
                     peer_status.aleph_bft_session.to_string(),
-                    crate::latency::FederationLatencyBackend::AlephBft,
+                    crate::latency::FederationLatencyBackend::ALEPH_BFT,
                     crate::latency::FederationLatencyDirection::Incoming,
-                    crate::latency::FederationLatencyPhase::AlephBftBackupRecovery,
+                    crate::latency::FederationLatencyPhase::ALEPH_BFT_BACKUP_RECOVERY,
                 );
                 let recovered = self
                     .recover_aleph_bft_backup_from_member(

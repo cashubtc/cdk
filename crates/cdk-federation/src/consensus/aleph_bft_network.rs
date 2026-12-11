@@ -550,9 +550,9 @@ where
         let pump_timer = crate::latency::FederationLatencyTimer::start(
             crate::latency::FederationLatencyCorrelation::Session,
             config.session_id.to_string(),
-            crate::latency::FederationLatencyBackend::AlephBft,
+            crate::latency::FederationLatencyBackend::ALEPH_BFT,
             crate::latency::FederationLatencyDirection::Internal,
-            crate::latency::FederationLatencyPhase::AlephBftNetworkPump,
+            crate::latency::FederationLatencyPhase::ALEPH_BFT_NETWORK_PUMP,
         );
 
         let mut messages_drained = 0usize;

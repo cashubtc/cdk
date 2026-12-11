@@ -185,7 +185,7 @@ pub fn validate_federation_bark_send_succeeded_result(
         .try_into()
         .map_err(|_| invalid_result("payment success proof is not a 32-byte preimage"))?;
     let payment_hash = plan
-        .payment_hash
+        .payment_hash()
         .ok_or_else(|| invalid_result("send plan payment hash is missing"))?;
     if proofs.next().is_some()
         || proof.hash != federation_bark_digest(&proof.bytes)?
@@ -210,7 +210,7 @@ pub fn federation_bark_send_failed_result(
     htlc_result_hash: FederationBarkDigest,
 ) -> Result<FederationBarkArtifact> {
     let payment_hash = plan
-        .payment_hash
+        .payment_hash()
         .ok_or_else(|| invalid_result("send plan payment hash is missing"))?;
     let mut bytes = SEND_PAYMENT_FAILED_DOMAIN.to_vec();
     bytes.extend_from_slice(&plan.action_id.to_bytes());

@@ -45,10 +45,8 @@ default = ["npubcash", "nwc", "bip353"]
 bip353 = ["cdk/bip353"]
 federation = [
     "dep:cdk-iroh",
-    "cdk/federation",
-    "cdk-common/federation",
-    "cdk-sql-common/federation",
-    "cdk-sqlite/federation",
+    "cdk/federation-wallet",
+    "cdk-common/federation-wallet",
 ]
 # Enable Postgres-backed wallet database support in FFI
 postgres = ["cdk-postgres"]

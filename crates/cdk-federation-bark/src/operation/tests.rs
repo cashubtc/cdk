@@ -101,33 +101,30 @@ fn certified_receive_claim_plan() -> FederationBarkActionPlan {
     FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some("certified-receive".to_string()),
-        kind: FederationBarkActionKind::IncomingClaim,
         actor: member(1),
         predecessor_operation_id,
-        payment_hash: Some(payment_hash),
         inputs: vec![input],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(8),
-            amount: Amount::from(100),
-            artifact_hash: request_artifact.hash,
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
         artifacts,
-        certified_receive_htlcs: Some(Box::new(FederationBarkCertifiedReceiveHtlcs {
-            version: FEDERATION_BARK_OPERATION_VERSION,
-            minimum_expiry: 850_000,
-            request_hash,
-            vtxo_transitions: vec![transition],
-            certificate,
-        })),
         external_id: external(89),
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 850_000,
+        payload: FederationBarkActionPlanPayload::IncomingClaim {
+            quote: "certified-receive".to_string(),
+            payment_hash,
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(8),
+                amount: Amount::from(100),
+                artifact_hash: request_artifact.hash,
+            },
+            certified_receive_htlcs: Box::new(FederationBarkCertifiedReceiveHtlcs {
+                version: FEDERATION_BARK_OPERATION_VERSION,
+                minimum_expiry: 850_000,
+                request_hash,
+                vtxo_transitions: vec![transition],
+                certificate,
+            }),
+        },
     }
 }
 
@@ -157,31 +154,34 @@ fn certified_receive_claim_mutations_fail_closed() {
     let base = certified_receive_claim_plan();
     let mut mutations = Vec::new();
     let mut changed = base.clone();
-    changed
-        .certified_receive_htlcs
-        .as_mut()
-        .expect("certified")
-        .certificate
-        .binding
-        .amount = Amount::from(99);
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut changed.payload
+    {
+        certified_receive_htlcs.certificate.binding.amount = Amount::from(99);
+    }
     mutations.push(changed);
     let mut changed = base.clone();
-    changed
-        .certified_receive_htlcs
-        .as_mut()
-        .expect("certified")
-        .minimum_expiry -= 1;
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut changed.payload
+    {
+        certified_receive_htlcs.minimum_expiry -= 1;
+    }
     mutations.push(changed);
     let mut changed = base.clone();
     changed.attempt += 1;
     mutations.push(changed);
     let mut changed = base.clone();
-    changed
-        .certified_receive_htlcs
-        .as_mut()
-        .expect("certified")
-        .vtxo_transitions[0]
-        .artifact_hash = digest(90);
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut changed.payload
+    {
+        certified_receive_htlcs.vtxo_transitions[0].artifact_hash = digest(90);
+    }
     mutations.push(changed);
     let mut changed = base.clone();
     let replacement = bark_artifact(FederationBarkArtifactKind::Vtxo, vec![91; 32])
@@ -191,21 +191,23 @@ fn certified_receive_claim_mutations_fail_closed() {
         .retain(|artifact| artifact.kind != FederationBarkArtifactKind::Vtxo);
     changed.artifacts.push(replacement.clone());
     changed.artifacts.sort();
-    changed
-        .certified_receive_htlcs
-        .as_mut()
-        .expect("certified")
-        .vtxo_transitions[0]
-        .artifact_hash = replacement.hash;
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut changed.payload
+    {
+        certified_receive_htlcs.vtxo_transitions[0].artifact_hash = replacement.hash;
+    }
     mutations.push(changed);
     let mut changed = base;
-    changed
-        .certified_receive_htlcs
-        .as_mut()
-        .expect("certified")
-        .certificate
-        .binding
-        .status = FederationBarkObservationStatus::Failed;
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut changed.payload
+    {
+        certified_receive_htlcs.certificate.binding.status =
+            FederationBarkObservationStatus::Failed;
+    }
     mutations.push(changed);
 
     for mutation in mutations {
@@ -220,23 +222,23 @@ fn signing_retry_transition_is_canonical_and_preserves_action_identity() {
     let plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: action(41),
-        quote: Some("retry-quote".to_string()),
-        kind: FederationBarkActionKind::IncomingClaim,
         actor: member(1),
         predecessor_operation_id: FederationOperationId::from_bytes([42; 32]),
-        payment_hash: Some(digest(43)),
         inputs: Vec::new(),
-        outputs: Vec::new(),
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: external(44),
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 1,
+        payload: FederationBarkActionPlanPayload::FailedSendRevocation {
+            quote: "retry-quote".to_string(),
+            payment_hash: digest(43),
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(1),
+                amount: Amount::from(1),
+                artifact_hash: digest(43),
+            },
+        },
     };
     let plan_operation_id = FederationOperationId::from_bytes([45; 32]);
     let predecessor = FederationOperationId::from_bytes([46; 32]);
@@ -403,26 +405,13 @@ fn send_plan() -> FederationBarkOperation {
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: Some("melt-quote-1".to_string()),
-        kind: FederationBarkActionKind::LightningSend,
         actor: member(1),
         predecessor_operation_id,
-        payment_hash: Some(digest(21)),
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: vtxo(22),
             locator: FederationBarkVtxoLocator::vtxo_custody(7),
             amount: Amount::from(110),
         }],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(8),
-            amount: Amount::from(5),
-            artifact_hash: digest(23),
-        }],
-        revocation_locator: Some(FederationBarkVtxoLocator::vtxo_custody(9)),
-        external_amount: Amount::from(100),
-        fee_amount: Amount::from(5),
-        fee_bound: Amount::from(8),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: FederationBarkExternalId::derive_lightning_send(
             action_id,
@@ -433,6 +422,19 @@ fn send_plan() -> FederationBarkOperation {
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 850_000,
+        payload: FederationBarkActionPlanPayload::LightningSend {
+            quote: "melt-quote-1".to_string(),
+            payment_hash: digest(21),
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(8),
+                amount: Amount::from(5),
+                artifact_hash: digest(23),
+            },
+            revocation_locator: FederationBarkVtxoLocator::vtxo_custody(9),
+            external_amount: Amount::from(100),
+            fee_amount: Amount::from(5),
+            fee_bound: Amount::from(8),
+        },
     };
     let invoice = signed_receive_invoice(
         Currency::Regtest,
@@ -460,26 +462,13 @@ fn refresh_plan() -> FederationBarkActionPlan {
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: None,
-        kind: FederationBarkActionKind::Refresh,
         actor: member(1),
         predecessor_operation_id,
-        payment_hash: None,
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: vtxo(61),
             locator: FederationBarkVtxoLocator::vtxo_custody(11),
             amount: Amount::from(100),
         }],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: FederationBarkVtxoLocator::vtxo_custody(12),
-            amount: Amount::from(98),
-            artifact_hash: digest(62),
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::from(2),
-        fee_bound: Amount::from(3),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: FederationBarkExternalId::derive_refresh(
             action_id,
@@ -490,6 +479,15 @@ fn refresh_plan() -> FederationBarkActionPlan {
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 880,
+        payload: FederationBarkActionPlanPayload::Refresh {
+            output: FederationBarkVtxoOutput {
+                locator: FederationBarkVtxoLocator::vtxo_custody(12),
+                amount: Amount::from(98),
+                artifact_hash: digest(62),
+            },
+            fee_amount: Amount::from(2),
+            fee_bound: Amount::from(3),
+        },
     };
     plan.bind_refresh_artifacts(800, 900, [input_artifact])
         .expect("bind refresh request");
@@ -505,22 +503,13 @@ fn emergency_exit_plan() -> FederationBarkActionPlan {
     let mut plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id,
-        quote: None,
-        kind: FederationBarkActionKind::EmergencyExit,
         actor: member(1),
         predecessor_operation_id,
-        payment_hash: None,
         inputs: vec![FederationBarkVtxoInput {
             vtxo_id: vtxo(61),
             locator: FederationBarkVtxoLocator::vtxo_custody(11),
             amount: Amount::from(100),
         }],
-        outputs: Vec::new(),
-        revocation_locator: None,
-        external_amount: Amount::from(95),
-        fee_amount: Amount::from(5),
-        fee_bound: Amount::from(5),
-        certified_receive_htlcs: None,
         artifacts: Vec::new(),
         external_id: FederationBarkExternalId::derive_emergency_exit(
             action_id,
@@ -531,6 +520,10 @@ fn emergency_exit_plan() -> FederationBarkActionPlan {
         signer_set: vec![member(1), member(2)],
         attempt: 1,
         expires_at: 900,
+        payload: FederationBarkActionPlanPayload::EmergencyExit {
+            minimum_recovered: Amount::from(95),
+            fee_bound: Amount::from(5),
+        },
     };
     plan.bind_emergency_exit_artifacts(
         FederationAllocatedAddressRef {
@@ -619,7 +612,11 @@ fn maintenance_plans_bind_exact_refresh_and_exit_requests() {
     );
 
     let mut changed_exit = exit;
-    changed_exit.fee_bound = Amount::from(6);
+    if let FederationBarkActionPlanPayload::EmergencyExit { fee_bound, .. } =
+        &mut changed_exit.payload
+    {
+        *fee_bound = Amount::from(6);
+    }
     assert!(FederationBarkOperation::ActionPlan(changed_exit)
         .validate()
         .is_err());
@@ -963,8 +960,12 @@ fn typed_conflicts_cover_quote_hash_vtxo_locator_phase_and_attempt() {
         .lightning_send_invoice()
         .expect("conflicting plan invoice");
     vtxo_conflict.action_id = action(40);
-    vtxo_conflict.quote = Some("melt-quote-2".to_string());
-    vtxo_conflict.outputs[0].locator = FederationBarkVtxoLocator::vtxo_custody(40);
+    if let FederationBarkActionPlanPayload::LightningSend { quote, output, .. } =
+        &mut vtxo_conflict.payload
+    {
+        *quote = "melt-quote-2".to_string();
+        output.locator = FederationBarkVtxoLocator::vtxo_custody(40);
+    }
     vtxo_conflict.predecessor_operation_id = operation_id(40);
     vtxo_conflict.external_id = FederationBarkExternalId::derive_lightning_send(
         vtxo_conflict.action_id,
@@ -980,7 +981,11 @@ fn typed_conflicts_cover_quote_hash_vtxo_locator_phase_and_attempt() {
         .is_err());
 
     let mut attempt_conflict = base;
-    attempt_conflict.fee_bound = Amount::from(9);
+    if let FederationBarkActionPlanPayload::LightningSend { fee_bound, .. } =
+        &mut attempt_conflict.payload
+    {
+        *fee_bound = Amount::from(9);
+    }
     let invoice = attempt_conflict
         .lightning_send_invoice()
         .expect("attempt-conflicting plan invoice");
@@ -1002,7 +1007,9 @@ fn predecessor_conflicts_are_scoped_to_the_action_lineage() {
     second.action_id = action(70);
     second.inputs[0].vtxo_id = vtxo(70);
     second.inputs[0].locator = FederationBarkVtxoLocator::vtxo_custody(20);
-    second.outputs[0].locator = FederationBarkVtxoLocator::vtxo_custody(21);
+    if let FederationBarkActionPlanPayload::Refresh { output, .. } = &mut second.payload {
+        output.locator = FederationBarkVtxoLocator::vtxo_custody(21);
+    }
     second.external_id =
         FederationBarkExternalId::derive_refresh(second.action_id, predecessor, second.attempt)
             .expect("second refresh external id");
@@ -1134,7 +1141,9 @@ fn author_and_balance_mutations_fail_closed() {
     let FederationBarkOperation::ActionPlan(mut plan) = send_plan() else {
         panic!("action plan")
     };
-    plan.fee_amount = Amount::from(6);
+    if let FederationBarkActionPlanPayload::LightningSend { fee_amount, .. } = &mut plan.payload {
+        *fee_amount = Amount::from(6);
+    }
     assert!(FederationBarkOperation::ActionPlan(plan)
         .validate()
         .is_err());
@@ -1182,13 +1191,22 @@ fn lightning_send_binds_inputs_keys_fee_expiry_and_invoice() {
     changed.inputs[0].locator = FederationBarkVtxoLocator::vtxo_custody(40);
     mutations.push(changed);
     let mut changed = base.clone();
-    changed.outputs[0].locator = FederationBarkVtxoLocator::vtxo_custody(41);
+    if let FederationBarkActionPlanPayload::LightningSend { output, .. } = &mut changed.payload {
+        output.locator = FederationBarkVtxoLocator::vtxo_custody(41);
+    }
     mutations.push(changed);
     let mut changed = base.clone();
-    changed.revocation_locator = Some(FederationBarkVtxoLocator::vtxo_custody(42));
+    if let FederationBarkActionPlanPayload::LightningSend {
+        revocation_locator, ..
+    } = &mut changed.payload
+    {
+        *revocation_locator = FederationBarkVtxoLocator::vtxo_custody(42);
+    }
     mutations.push(changed);
     let mut changed = base.clone();
-    changed.fee_bound = Amount::from(9);
+    if let FederationBarkActionPlanPayload::LightningSend { fee_bound, .. } = &mut changed.payload {
+        *fee_bound = Amount::from(9);
+    }
     mutations.push(changed);
     let mut changed = base.clone();
     changed.expires_at += 1;
@@ -1236,16 +1254,13 @@ fn failed_send_revocation_reuses_only_the_preallocated_recovery_locator() {
     let mut artifacts = input_artifacts;
     artifacts.push(request_artifact.clone());
     artifacts.sort();
-    let revocation_locator = send.revocation_locator.expect("revocation locator");
-    let htlc_locator = send.outputs[0].locator;
+    let revocation_locator = send.revocation_locator().expect("revocation locator");
+    let htlc_locator = send.outputs()[0].locator;
     let plan = FederationBarkActionPlan {
         version: FEDERATION_BARK_OPERATION_VERSION,
         action_id: send.action_id,
-        quote: send.quote,
-        kind: FederationBarkActionKind::FailedSendRevocation,
         actor: send.actor,
         predecessor_operation_id: predecessor,
-        payment_hash: send.payment_hash,
         inputs: vec![
             FederationBarkVtxoInput {
                 vtxo_id: vtxo(51),
@@ -1263,16 +1278,6 @@ fn failed_send_revocation_reuses_only_the_preallocated_recovery_locator() {
                 amount: Amount::from(574),
             },
         ],
-        outputs: vec![FederationBarkVtxoOutput {
-            locator: revocation_locator,
-            amount: Amount::from(1_025),
-            artifact_hash: request_artifact.hash,
-        }],
-        revocation_locator: None,
-        external_amount: Amount::ZERO,
-        fee_amount: Amount::ZERO,
-        fee_bound: Amount::ZERO,
-        certified_receive_htlcs: None,
         artifacts,
         external_id: FederationBarkExternalId::derive_failed_send_revocation(
             send.action_id,
@@ -1280,9 +1285,18 @@ fn failed_send_revocation_reuses_only_the_preallocated_recovery_locator() {
             send.attempt,
         )
         .expect("revocation external id"),
-        signer_set: send.signer_set,
+        signer_set: send.signer_set.clone(),
         attempt: send.attempt,
         expires_at: send.expires_at,
+        payload: FederationBarkActionPlanPayload::FailedSendRevocation {
+            quote: send.quote().expect("quote").to_string(),
+            payment_hash: send.payment_hash().expect("payment hash"),
+            output: FederationBarkVtxoOutput {
+                locator: revocation_locator,
+                amount: Amount::from(1_025),
+                artifact_hash: request_artifact.hash,
+            },
+        },
     };
     let operation = FederationBarkOperation::ActionPlan(plan.clone());
     operation.validate().expect("valid revocation plan");
@@ -1299,12 +1313,20 @@ fn failed_send_revocation_reuses_only_the_preallocated_recovery_locator() {
     }));
 
     let mut changed = plan.clone();
-    changed.outputs[0].locator = changed.inputs[0].locator;
+    if let FederationBarkActionPlanPayload::FailedSendRevocation { output, .. } =
+        &mut changed.payload
+    {
+        output.locator = changed.inputs[0].locator;
+    }
     assert!(FederationBarkOperation::ActionPlan(changed)
         .validate()
         .is_err());
     let mut changed = plan;
-    changed.outputs[0].amount = Amount::from(1_024);
+    if let FederationBarkActionPlanPayload::FailedSendRevocation { output, .. } =
+        &mut changed.payload
+    {
+        output.amount = Amount::from(1_024);
+    }
     assert!(FederationBarkOperation::ActionPlan(changed)
         .validate()
         .is_err());
@@ -1509,7 +1531,13 @@ fn action_id_derivation_has_a_fixed_vector() {
 #[test]
 fn incoming_claim_requires_current_certified_evidence() {
     let mut plan = certified_receive_claim_plan();
-    plan.certified_receive_htlcs = None;
+    if let FederationBarkActionPlanPayload::IncomingClaim {
+        certified_receive_htlcs,
+        ..
+    } = &mut plan.payload
+    {
+        certified_receive_htlcs.vtxo_transitions.clear();
+    }
     assert!(FederationBarkOperation::ActionPlan(plan)
         .validate()
         .is_err());

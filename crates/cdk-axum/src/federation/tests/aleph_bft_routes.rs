@@ -151,42 +151,6 @@ async fn private_aleph_bft_activity_route_wakes_live_session_and_preserves_rejec
 }
 
 #[tokio::test]
-async fn aleph_bft_activity_wake_finalizes_five_member_operation_after_idle() {
-    let latency_reservation = CdkAlephBftLatencyRecorder::reserve().await;
-    let pump_config = CdkAlephBftNetworkPumpConfig {
-        session_id: 0,
-        max_messages_per_tick: 256,
-        max_peer_deliveries_per_message: 256,
-    };
-    let session = start_five_member_aleph_bft_live_session(
-        FederationAlephBftLiveSessionOptions::new(pump_config).with_max_round(500),
-    )
-    .await
-    .expect("start five-member live session");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let latency = latency_reservation.install();
-
-    let operation_id = submit_latency_probe_mint_quote(&session.states[0]).await;
-    for state in &session.states {
-        wait_for_applied_operation(state, operation_id).await;
-    }
-
-    let events = latency.events_for_operation(operation_id);
-    assert_latency_stage_order(&events, LATENCY_EXPECTED_STAGES);
-    let submit_to_yield = latency_stage_delta(
-        &events,
-        CdkAlephBftLatencyStage::SubmitQueued,
-        CdkAlephBftLatencyStage::DataProviderYielded,
-    )
-    .expect("submit-to-provider-yield latency");
-    assert!(
-        submit_to_yield < Duration::from_secs(5),
-        "five-member idle wake took {submit_to_yield:?}: {}",
-        format_latency_events(&events)
-    );
-}
-
-#[tokio::test]
 async fn private_aleph_bft_network_message_route_accepts_signed_peer_request() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (mut network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
