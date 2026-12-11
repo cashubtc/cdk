@@ -470,31 +470,53 @@ impl PubSubManager {
                 let Some(quote) = self.spec.db.get_mint_quote(&id).await? else {
                     return Ok(None);
                 };
-                match quote.payment_method.clone() {
-                    PaymentMethod::Known(KnownMethod::Bolt11) => {
-                        let mut response = MintQuoteBolt11Response::from(quote);
-                        response.state = MintQuote::state_from_totals(amount_paid, amount_issued);
-                        response.amount_paid = amount_paid;
-                        response.amount_issued = amount_issued;
-                        response.into()
-                    }
-                    PaymentMethod::Known(KnownMethod::Bolt12) => {
-                        let mut response = MintQuoteBolt12Response::try_from(quote)?;
-                        response.amount_paid = amount_paid;
-                        response.amount_issued = amount_issued;
-                        response.into()
-                    }
-                    PaymentMethod::Known(KnownMethod::Onchain) => {
-                        let mut response = MintQuoteOnchainResponse::try_from(quote)?;
-                        response.amount_paid = amount_paid;
-                        response.amount_issued = amount_issued;
-                        response.into()
-                    }
-                    PaymentMethod::Custom(method) => {
-                        let mut response = MintQuoteCustomResponse::try_from(quote)?;
-                        response.amount_paid = amount_paid;
-                        response.amount_issued = amount_issued;
-                        NotificationPayload::CustomMintQuoteResponse(method, response).into()
+                let converted: Result<MintEvent<QuoteId>, String> =
+                    match quote.payment_method.clone() {
+                        PaymentMethod::Known(KnownMethod::Bolt11) => {
+                            let mut response = MintQuoteBolt11Response::from(quote);
+                            response.state =
+                                MintQuote::state_from_totals(amount_paid, amount_issued);
+                            response.amount_paid = amount_paid;
+                            response.amount_issued = amount_issued;
+                            Ok(response.into())
+                        }
+                        PaymentMethod::Known(KnownMethod::Bolt12) => {
+                            MintQuoteBolt12Response::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    response.into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                        PaymentMethod::Known(KnownMethod::Onchain) => {
+                            MintQuoteOnchainResponse::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    response.into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                        PaymentMethod::Custom(method) => {
+                            MintQuoteCustomResponse::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    NotificationPayload::CustomMintQuoteResponse(method, response)
+                                        .into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                    };
+                match converted {
+                    Ok(event) => event,
+                    Err(err) => {
+                        // The quote cannot be represented in a notification, and
+                        // reconnecting would not change that. Local publishing
+                        // skips such quotes too.
+                        tracing::warn!("Skipping notification for mint quote {}: {}", id, err);
+                        return Ok(None);
                     }
                 }
             }
