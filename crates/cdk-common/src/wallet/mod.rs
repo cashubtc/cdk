@@ -392,7 +392,7 @@ pub struct Restored {
     /// Next derivation index to scan for each keyset in this wallet.
     ///
     /// For a completed keyset scan, this is one past the highest recovered
-    /// signature index (or the keyset's starting index if nothing was
+    /// signature index in this call (or this call's starting index if nothing was
     /// recovered). When returned inside [`Error::RestoreInterrupted`], the
     /// interrupted keyset records the start of the failed batch while
     /// completed keysets record their final next index and unstarted keysets
@@ -411,7 +411,8 @@ pub enum RestoreStart {
     FromZero,
     /// Inclusive starting indices by keyset ID. Missing wallet keysets start
     /// at zero; unknown keyset IDs not belonging to this wallet are rejected.
-    /// Starting indices must be strictly less than `u32::MAX`.
+    /// Starting indices must be strictly less than `u32::MAX`. Empty batches
+    /// below the stored counter do not count toward the gap limit.
     ///
     /// Obtain per-keyset positions from [`Restored::next_keyset_indices`] after
     /// a completed restore or from [`Error::RestoreInterrupted`] after an

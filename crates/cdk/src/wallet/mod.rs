@@ -683,7 +683,7 @@ impl Wallet {
     /// inclusive indices per keyset, or a lookback from stored counters.
     /// `RestoreStart::KeysetIndices` rejects indices equal to `u32::MAX` and
     /// keyset IDs that do not belong to this wallet; missing wallet keysets
-    /// start at zero. Lookback batches starting before the stored counter do
+    /// start at zero. In both resume modes, batches starting before the stored counter do
     /// not count toward the gap limit, preserving the forward scan coverage.
     ///
     /// After each recovered batch, the stored next derivation index atomically
@@ -695,12 +695,12 @@ impl Wallet {
     ///
     /// On success, [`Restored::next_keyset_indices`] reports the next index to
     /// scan for each keyset in this wallet (one past the highest recovered
-    /// signature, or the keyset's starting index if nothing was recovered). If
+    /// signature in this call, or this call's starting index if it found none). If
     /// an error stops the scan after at least one batch has completed,
     /// [`Error::RestoreInterrupted`] returns the partial totals and
     /// `next_keyset_indices` (with the interrupted keyset positioned at the
     /// failed batch's start) so callers can resume via
-    /// [`RestoreStart::KeysetIndices`] without repeating completed batches.
+    /// [`RestoreStart::KeysetIndices`]. If the first batch fails, retry with the original options.
     ///
     /// Proofs the wallet already stores are left as they are, so restoring
     /// into a wallet in use does not release proofs held by a pending send or
@@ -751,7 +751,11 @@ impl Wallet {
                 RestoreStart::FromZero => (0, 0),
                 RestoreStart::KeysetIndices(indices) => {
                     let start = indices.get(&keyset.id).copied().unwrap_or_default();
-                    (start, start)
+                    let stored = self
+                        .localstore
+                        .increment_keyset_counter(&keyset.id, 0)
+                        .await?;
+                    (start, start.max(stored))
                 }
                 RestoreStart::Lookback(lookback) => {
                     let keyset_counter = self
@@ -2007,24 +2011,32 @@ mod tests {
         let opts = NUT13Options::default();
         let seed = [7; 64];
         let wallet = create_test_wallet_with_mock_seed(db.clone(), client.clone(), seed).await;
-        for (mode, starts, lookback_batches) in [
-            (RestoreStart::FromZero, [0, 0], 0),
-            (RestoreStart::Lookback(0), [1_000, 250], 0),
-            (RestoreStart::Lookback(100), [900, 150], 1),
+        for (mode, starts, gap_floors) in [
+            (RestoreStart::FromZero, [0, 0], [0, 0]),
+            (RestoreStart::Lookback(0), [1_000, 250], [1_000, 250]),
+            (RestoreStart::Lookback(100), [900, 150], [1_000, 250]),
             (
                 RestoreStart::KeysetIndices(HashMap::from([(first.id, 25), (second.id, 1_250)])),
                 [25, 1_250],
-                0,
+                [1_000, 250],
             ),
             (
                 RestoreStart::KeysetIndices(HashMap::from([(first.id, 1_000)])),
                 [1_000, 0],
-                0,
+                [1_000, 250],
             ),
-            (RestoreStart::KeysetIndices(HashMap::new()), [0, 0], 0),
+            (
+                RestoreStart::KeysetIndices(HashMap::new()),
+                [0, 0],
+                [1_000, 250],
+            ),
         ] {
-            let expected_batches = opts.max_gap + lookback_batches;
-            for _ in 0..2 * expected_batches {
+            let batches_for = |i: usize| {
+                let floor: u32 = gap_floors[i];
+                floor.saturating_sub(starts[i]).div_ceil(opts.batch_size) + opts.max_gap
+            };
+            let total = batches_for(0) + batches_for(1);
+            for _ in 0..total {
                 client
                     .restore_responses
                     .lock()
@@ -2040,8 +2052,10 @@ mod tests {
                 .unwrap();
             {
                 let requests = client.restore_requests.lock().unwrap();
-                assert_eq!(requests.len(), 2 * expected_batches as usize);
-                for (keyset_id, start) in [(first.id, starts[0]), (second.id, starts[1])] {
+                assert_eq!(requests.len(), total as usize);
+                for (i, keyset_id) in [first.id, second.id].into_iter().enumerate() {
+                    let start = starts[i];
+                    let expected_batches = batches_for(i);
                     let batches: Vec<_> = requests
                         .iter()
                         .filter(|request| request.outputs[0].keyset_id == keyset_id)
@@ -2126,10 +2140,17 @@ mod tests {
                 .unwrap();
             let seed = [7; 64];
             stage_restore_proof(&client, &seed, keyset_id, index);
-            client._set_restore_response(Ok(RestoreResponse {
-                outputs: vec![],
-                signatures: vec![],
-            }));
+            let empty_batches = counter.saturating_sub(start + 4).div_ceil(4) + 1;
+            for _ in 0..empty_batches {
+                client
+                    .restore_responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Ok(RestoreResponse {
+                        outputs: vec![],
+                        signatures: vec![],
+                    }));
+            }
             let wallet = create_test_wallet_with_mock_seed(db.clone(), client.clone(), seed).await;
             let opts = NUT13Options::new(4, 1)
                 .unwrap()
@@ -2147,8 +2168,66 @@ mod tests {
                 db.increment_keyset_counter(&keyset_id, 0).await.unwrap(),
                 counter.max(index + 1)
             );
-            assert_eq!(client.restore_requests.lock().unwrap().len(), 2);
+            assert_eq!(
+                client.restore_requests.lock().unwrap().len(),
+                1 + empty_batches as usize
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_lookback_resume_scans_through_the_saved_counter() {
+        use crate::nuts::RestoreResponse;
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock_seed, MockMintConnector,
+        };
+
+        let db = create_test_db().await;
+        let client = Arc::new(MockMintConnector::new());
+        client.enable_mint_signing();
+        let keyset_id = client.keysets.lock().unwrap()[0].id;
+        db.increment_keyset_counter(&keyset_id, 24).await.unwrap();
+        let seed = [7; 64];
+        let wallet = create_test_wallet_with_mock_seed(db, client.clone(), seed).await;
+        let opts = NUT13Options::new(4, 2).unwrap();
+        let empty = || {
+            Ok(RestoreResponse {
+                outputs: vec![],
+                signatures: vec![],
+            })
+        };
+        client
+            .restore_responses
+            .lock()
+            .unwrap()
+            .extend([empty(), empty(), Err(Error::Timeout)]);
+        let Err(Error::RestoreInterrupted { partial, .. }) = wallet
+            .restore_with_opts(opts.clone().with_start(RestoreStart::Lookback(24)))
+            .await
+        else {
+            panic!("expected an interrupted lookback");
+        };
+        assert_eq!(partial.next_keyset_indices[&keyset_id], 8);
+        // From index 8, three empty batches precede the proof at index 20.
+        client
+            .restore_responses
+            .lock()
+            .unwrap()
+            .extend([empty(), empty(), empty()]);
+        stage_restore_proof(&client, &seed, keyset_id, 20);
+        client
+            .restore_responses
+            .lock()
+            .unwrap()
+            .extend([empty(), empty()]);
+        let resumed = wallet
+            .restore_with_opts(
+                opts.with_start(RestoreStart::KeysetIndices(partial.next_keyset_indices)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.unspent, Amount::from(1));
+        assert_eq!(resumed.next_keyset_indices[&keyset_id], 21);
     }
 
     #[tokio::test]

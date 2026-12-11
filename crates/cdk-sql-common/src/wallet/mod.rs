@@ -1119,11 +1119,7 @@ where
         keyset_id: &Id,
         minimum_counter: u32,
     ) -> Result<u32, database::Error> {
-        let conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Error::Database(Box::new(e)))?;
+        let conn = self.pool.acquire().await?;
 
         let new_counter = query(
             r#"
@@ -1137,7 +1133,7 @@ where
         )?
         .bind("keyset_id", keyset_id.to_string())
         .bind("minimum_counter", minimum_counter)
-        .pluck(&*conn)
+        .pluck(&conn)
         .await?
         .map(|n| Ok::<_, Error>(column_as_number!(n)))
         .transpose()?

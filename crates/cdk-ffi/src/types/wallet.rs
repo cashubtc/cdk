@@ -517,6 +517,7 @@ pub enum RestoreStart {
     /// Missing wallet keysets start at zero; unknown or duplicate keyset IDs
     /// and indices equal to `u32::MAX` are rejected.
     ///
+    /// Empty batches below the stored counter do not count toward the gap limit.
     /// Obtain per-keyset positions from `Restored.next_keyset_indices` after a
     /// completed restore or from `FfiError::RestoreInterrupted` after an
     /// interrupted restore.

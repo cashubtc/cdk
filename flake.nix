@@ -868,6 +868,7 @@
               python3 crates/cdk-ffi/tests/test_transactions.py
               python3 crates/cdk-ffi/tests/test_kvstore.py
               python3 crates/cdk-ffi/tests/test_rate_limit.py
+              python3 crates/cdk-ffi/tests/test_restore.py
               python3 crates/cdk-ffi/tests/test_payment_request.py
               mkdir -p $out
             '';

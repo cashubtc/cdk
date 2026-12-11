@@ -398,6 +398,12 @@ jobs:
             docker compose -f misc/supabase/docker-compose.yml logs >&2 || true
             exit 1
           fi
+      - name: Check keyset counter migration on an empty database
+        run: |
+          compose=(docker compose -f misc/supabase/docker-compose.yml)
+          "${compose[@]}" cp crates/cdk-supabase/migrations db:/tmp/cdk-counter-migrations
+          "${compose[@]}" exec -T -e PGPASSWORD=supabase db createdb -U supabase_admin -T template0 counter_migration_test
+          "${compose[@]}" exec -T -e PGPASSWORD=supabase db psql -X -U supabase_admin -d counter_migration_test -f /tmp/cdk-counter-migrations/tests/advance_keyset_counter.sql
       - name: Apply CDK wallet schema
         env:
           SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRFA0NiK7kyqd6gq8zofHRnNe0pZzjJAVHf3nQzRoFk"

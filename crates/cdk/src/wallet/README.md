@@ -47,7 +47,10 @@ from zero by default, and accepts a `RestoreStart` mode through `NUT13Options`:
   keyset. Missing wallet keysets start at zero, unknown keyset IDs are rejected,
   and starting indices must be less than `u32::MAX`. Pass positions returned in
   `Restored::next_keyset_indices` (after a completed restore) or
-  `Error::RestoreInterrupted` (after an interrupted restore) to resume reliably.
+  `Error::RestoreInterrupted` (after an interrupted restore) to resume. Empty batches below the stored counter do not use the gap budget.
+  If the first batch fails, retry with the original options. When a resumed scan
+  finds no signatures for a keyset, it returns the starting index supplied for
+  that call, even if an earlier run found a proof below it.
 - `Lookback(u32)` starts at each keyset's stored next derivation index minus
   the lookback, clamped to zero. For example, a lookback of 100 starts keysets
   with counters of 1,000 and 250 at 900 and 150. Keysets without a stored counter
