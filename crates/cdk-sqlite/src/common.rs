@@ -119,12 +119,13 @@ impl DatabasePool for SqliteConnectionManager {
             pragma journal_mode = WAL;
             pragma synchronous = FULL;
             pragma temp_store = memory;
-            pragma mmap_size = 5242880;
+            pragma mmap_size = 67108864;
             pragma cache = shared;
             "#,
         )?;
 
         conn.busy_timeout(Duration::from_secs(10))?;
+        conn.set_prepared_statement_cache_capacity(256);
 
         if in_memory {
             config.in_memory_opened.store(true, Ordering::SeqCst);
