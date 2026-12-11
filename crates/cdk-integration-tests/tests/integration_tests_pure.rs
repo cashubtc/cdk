@@ -1592,6 +1592,81 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     );
 }
 
+/// Tests that the fee an `include_fee` send quotes is the fee the token it
+/// builds costs the receiver.
+///
+/// At 1000 ppk a 7 send takes [4, 2, 1], and the fee those denominations ask
+/// for is 3. The 10 token that buys holds [8, 2] and costs 2, so quoting the 3
+/// hands the receiver 8 against a 7 send and takes a sat more from the sender.
+/// The quote has to be the fee that prices its own token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_send_include_fee_quotes_the_fee_the_token_costs() {
+    setup_tracing();
+
+    let mint = create_mint_with_fee(1000)
+        .await
+        .expect("Failed to create test mint with fees");
+    let wallet_sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(&wallet_sender, 64, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(7);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                include_fee: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed with include_fee");
+
+    let swap_fee = prepared.swap_fee();
+    let send_fee = prepared.send_fee();
+    assert_eq!(
+        Amount::from(2),
+        send_fee,
+        "A 9 token holds [8, 1], which costs the receiver 2 to redeem"
+    );
+
+    let token = prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let keysets_info = to_keyset_infos(&wallet_sender.keysets(Default::default()).await.unwrap());
+    let token_proofs = token.proofs(&keysets_info).unwrap();
+    assert_eq!(
+        send_amount + send_fee,
+        token_proofs.total_amount().unwrap(),
+        "Token should contain send amount + redemption fee"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert_eq!(
+        send_amount, received_amount,
+        "Receiver should get exactly the requested amount after fees"
+    );
+
+    let expected_sender_balance = Amount::from(64) - send_amount - swap_fee - send_fee;
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should be reduced by amount + swap_fee + send_fee"
+    );
+}
+
 #[tokio::test]
 async fn test_batch_mint_two_quotes() {
     setup_tracing();

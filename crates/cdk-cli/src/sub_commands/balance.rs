@@ -1,68 +1,103 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use cdk::mint_url::MintUrl;
 use cdk::nuts::CurrencyUnit;
 use cdk::wallet::WalletRepository;
 use cdk::Amount;
-use cdk_common::wallet::WalletKey;
 
 use crate::terminal::escape_control;
+
+/// What one wallet holds, split by whether the mint still accepts the proofs
+///
+/// A wallet whose proofs all sit on expired keysets is spendable-zero, so the
+/// two amounts stay apart and such a wallet is still listed.
+pub struct MintBalance {
+    /// Unit of both amounts
+    pub unit: CurrencyUnit,
+    /// Unspent balance the mint still accepts as input
+    pub spendable: Amount,
+    /// Balance stranded on expired keysets
+    pub expired: Amount,
+}
 
 pub async fn balance(
     wallet_repository: &WalletRepository,
     unit: Option<&CurrencyUnit>,
 ) -> Result<()> {
-    // Show individual mint balances
     let mint_balances = mint_balances(wallet_repository, unit).await?;
 
-    if !mint_balances.is_empty() {
-        // Aggregate totals per currency unit
-        let mut unit_totals: BTreeMap<CurrencyUnit, Amount> = BTreeMap::new();
-        for (_, unit, amount) in &mint_balances {
-            *unit_totals.entry(unit.clone()).or_insert(Amount::ZERO) += *amount;
-        }
+    if mint_balances.is_empty() {
+        return Ok(());
+    }
 
-        println!();
-        if unit_totals.len() == 1 {
-            if let Some((unit, total)) = unit_totals.into_iter().next() {
-                println!(
-                    "Total balance across all wallets: {} {}",
-                    total,
-                    escape_control(&unit.to_string())
-                );
-            }
-        } else {
-            println!("Total balance across all wallets:");
-            for (unit, total) in &unit_totals {
-                println!("  {} {}", total, escape_control(&unit.to_string()));
-            }
-        }
+    let mut spendable: BTreeMap<CurrencyUnit, Amount> = BTreeMap::new();
+    let mut expired: BTreeMap<CurrencyUnit, Amount> = BTreeMap::new();
+    for balance in &mint_balances {
+        *spendable
+            .entry(balance.unit.clone())
+            .or_insert(Amount::ZERO) += balance.spendable;
+        *expired.entry(balance.unit.clone()).or_insert(Amount::ZERO) += balance.expired;
+    }
+    expired.retain(|_, amount| *amount > Amount::ZERO);
+
+    println!();
+    print_totals("Total balance across all wallets", &spendable);
+    if !expired.is_empty() {
+        print_totals("Unspendable on expired keysets", &expired);
     }
 
     Ok(())
 }
 
+fn print_totals(label: &str, totals: &BTreeMap<CurrencyUnit, Amount>) {
+    let entries: Vec<_> = totals.iter().collect();
+
+    if let [(unit, total)] = entries.as_slice() {
+        println!("{label}: {total} {}", escape_control(&unit.to_string()));
+        return;
+    }
+
+    println!("{label}:");
+    for (unit, total) in entries {
+        println!("  {total} {}", escape_control(&unit.to_string()));
+    }
+}
+
 pub async fn mint_balances(
     wallet_repository: &WalletRepository,
     target_unit: Option<&CurrencyUnit>,
-) -> Result<Vec<(MintUrl, CurrencyUnit, Amount)>> {
-    let wallets = wallet_repository.get_balances().await?;
+) -> Result<Vec<MintBalance>> {
+    let mut balances = Vec::new();
 
-    let mut wallets_vec = Vec::with_capacity(wallets.len());
+    for wallet in wallet_repository.get_wallets().await {
+        if target_unit.is_some_and(|unit| wallet.unit != *unit) {
+            continue;
+        }
 
-    for (i, (wallet_key, amount)) in wallets
-        .iter()
-        .filter(|(k, a)| a > &&Amount::ZERO && target_unit.is_none_or(|u| &k.unit == u))
-        .enumerate()
-    {
-        let WalletKey { mint_url, unit } = wallet_key.clone();
+        let spendable = wallet.total_balance().await?;
+        let expired = wallet.total_expired_balance().await?;
+        if spendable == Amount::ZERO && expired == Amount::ZERO {
+            continue;
+        }
+
+        let stranded = if expired > Amount::ZERO {
+            format!(" (+{expired} unspendable on expired keysets)")
+        } else {
+            String::new()
+        };
         println!(
-            "{i}: {} {amount} {}",
-            escape_control(&mint_url.to_string()),
-            escape_control(&unit.to_string())
+            "{}: {} {spendable} {}{stranded}",
+            balances.len(),
+            escape_control(&wallet.mint_url.to_string()),
+            escape_control(&wallet.unit.to_string())
         );
-        wallets_vec.push((mint_url, unit, *amount))
+
+        balances.push(MintBalance {
+            unit: wallet.unit.clone(),
+            spendable,
+            expired,
+        });
     }
-    Ok(wallets_vec)
+
+    Ok(balances)
 }
