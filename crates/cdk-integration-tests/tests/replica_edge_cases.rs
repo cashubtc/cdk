@@ -1,4 +1,6 @@
-//! Targeted local verification tests for PR #3003 replica edge cases:
+//! Manual verification tests for replicated mint edge cases. CI does not run
+//! them: some need Redis or live regtest CLN nodes, and one takes over a minute.
+//!
 //! 1. Melt lease lapse with an in-flight payment that actually settles
 //! 2. Upgrade from an existing populated single-mint PostgreSQL database
 //! 3. Concurrent duplicate retries across replicas when Redis times out
@@ -886,7 +888,7 @@ async fn upgrade_from_existing_single_mint_postgres_db() -> Result<()> {
     drop(single_mint);
     drop(single_db);
 
-    // Step 2: Roll schema back to exact pre-PR #3003 state (remove ONLY the new
+    // Step 2: Roll the schema back to its state before replica support (remove ONLY the new
     // 20261125000000_mint_state_notifications.sql triggers, functions, and ledger row,
     // and clear melt_lock so it matches a single-mint shutdown).
     run_psql(&format!(
