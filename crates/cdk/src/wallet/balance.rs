@@ -6,18 +6,26 @@ use crate::{Amount, Error, Wallet};
 
 impl Wallet {
     /// Total unspent balance of wallet
+    ///
+    /// Proofs on expired keysets are excluded because the mint rejects them as
+    /// inputs.
     #[instrument(skip(self))]
     pub async fn total_balance(&self) -> Result<Amount, Error> {
-        // Use the efficient balance query instead of fetching all proofs
-        let balance = self
-            .localstore
-            .get_balance(
-                Some(self.mint_url.clone()),
-                Some(self.unit.clone()),
-                Some(vec![State::Unspent]),
-            )
-            .await?;
-        Ok(Amount::from(balance))
+        let expired = self.expired_keyset_ids().await?;
+        if expired.is_empty() {
+            // Use the efficient balance query when no keyset has expired
+            let balance = self
+                .localstore
+                .get_balance(
+                    Some(self.mint_url.clone()),
+                    Some(self.unit.clone()),
+                    Some(vec![State::Unspent]),
+                )
+                .await?;
+            return Ok(Amount::from(balance));
+        }
+
+        Ok(self.get_unspent_proofs().await?.total_amount()?)
     }
 
     /// Total pending balance
