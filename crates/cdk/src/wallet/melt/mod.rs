@@ -2791,7 +2791,8 @@ mod tests {
             &expensive_keyset.unit,
             expensive_keyset.input_fee_ppk,
             expensive_keyset.final_expiry,
-        );
+        )
+        .expect("valid keyset unit");
         fixture.set_source_keysets(vec![default_keyset.clone(), expensive_keyset.clone()]);
         fixture
             .set_source_proofs(&[(default_keyset.id, 600), (expensive_keyset.id, 400)])

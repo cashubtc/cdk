@@ -98,12 +98,15 @@ fuzz_target!(|input: Input| {
 
     // --- NUT-02: V2 id derivation ---
     let unit = currency_unit_from(input.unit_tag, &input.custom_unit);
-    let id_v2 = Id::v2_from_data(&keys, &unit, input.input_fee_ppk, input.expiry);
+    let Ok(id_v2) = Id::v2_from_data(&keys, &unit, input.input_fee_ppk, input.expiry) else {
+        return;
+    };
     let v2_bytes = id_v2.to_bytes();
     let roundtrip = Id::from_bytes(&v2_bytes).expect("derived V2 id bytes must parse");
     assert_eq!(roundtrip, id_v2);
     // Deterministic: same inputs -> same id.
-    let id_v2_again = Id::v2_from_data(&keys, &unit, input.input_fee_ppk, input.expiry);
+    let id_v2_again = Id::v2_from_data(&keys, &unit, input.input_fee_ppk, input.expiry)
+        .expect("previously accepted unit");
     assert_eq!(id_v2, id_v2_again);
 
     // Fuzz raw parsers.

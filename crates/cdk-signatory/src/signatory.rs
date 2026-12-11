@@ -271,7 +271,8 @@ mod tests {
             0,
             Some(222),
             KeySetVersion::Version00,
-        );
+        )
+        .expect("valid keyset unit");
 
         let info = MintKeySetInfo {
             id: key.id,

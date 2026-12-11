@@ -595,7 +595,8 @@ mod tests {
             0,
             None,
             KeySetVersion::Version00,
-        );
+        )
+        .expect("valid keyset unit");
 
         KeySet {
             id: mint_keyset.id,
