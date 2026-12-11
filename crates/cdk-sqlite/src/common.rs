@@ -127,15 +127,18 @@ impl DatabasePool for SqliteConnectionManager {
             "#,
         )?;
 
+        let connection =
+            async_sqlite::AsyncSqlite::with_write_lock(conn, stale, config.write_lock.clone())
+                .map_err(|err| {
+                    pool::Error::Resource(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(ffi::SQLITE_CANTOPEN),
+                        Some(format!("Could not start SQLite connection worker: {err}")),
+                    ))
+                })?;
         if in_memory {
             config.in_memory_opened.store(true, Ordering::SeqCst);
         }
-
-        Ok(async_sqlite::AsyncSqlite::with_write_lock(
-            conn,
-            stale,
-            config.write_lock.clone(),
-        ))
+        Ok(connection)
     }
 }
 

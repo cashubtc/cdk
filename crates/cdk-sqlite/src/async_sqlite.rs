@@ -1,43 +1,70 @@
 //! Simple SQLite
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use cdk_common::database::Error;
 use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, DatabaseTransaction};
 use cdk_sql_common::run_db_operation_sync;
 use cdk_sql_common::stmt::{query, Column, SqlPart, Statement};
 use rusqlite::{ffi, CachedStatement, Connection, Error as SqliteError, ErrorCode};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 use crate::common::{from_sqlite, to_sqlite};
 
-/// Async Sqlite wrapper
-#[derive(Debug)]
+type JobFn = Box<dyn FnOnce(&Connection) + Send + 'static>;
+
+enum WorkerCommand {
+    Job(JobFn),
+    Drain(mpsc::Sender<()>),
+}
+
+/// Async Sqlite wrapper backed by a dedicated per-connection worker thread.
+///
+/// Running each connection on a dedicated worker preserves strict FIFO ordering
+/// across cancelled futures, never blocks Tokio executor threads, and avoids
+/// Tokio blocking-pool futex wakeups between consecutive statements in a transaction.
 pub struct AsyncSqlite {
-    inner: Arc<Mutex<Connection>>,
+    sender: Option<mpsc::Sender<WorkerCommand>>,
+    worker: Option<JoinHandle<()>>,
     stale: Arc<AtomicBool>,
     write_lock: Arc<Mutex<()>>,
-    // The pooled handle also owns rollback after cancellation. Keep its permit
-    // until SQLite has finished the transaction or discarded the connection.
     write_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     #[cfg(test)]
     hooks: Arc<tests::Hooks>,
 }
 
+impl fmt::Debug for AsyncSqlite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncSqlite")
+            .field("stale", &self.stale)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AsyncSqlite {
     /// Finish any detached statement before closing the connection.
     /// Called by the pool on a blocking worker, or outside Tokio during teardown.
-    pub(crate) fn close(self) {
-        let connection = self.inner.clone().blocking_lock_owned();
+    pub(crate) fn close(mut self) {
+        if let Some(sender) = self.sender.as_ref() {
+            let (tx, rx) = mpsc::channel();
+            if sender.send(WorkerCommand::Drain(tx)).is_ok() {
+                let _ = rx.recv();
+            }
+        }
         #[cfg(test)]
         self.hooks
             .wait("close", tests::Phase::Before)
             .expect("close test gate");
-        drop(connection);
-        drop(self);
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 
-    pub fn new(inner: Connection, stale: Arc<AtomicBool>) -> Self {
+    pub fn new(inner: Connection, stale: Arc<AtomicBool>) -> std::io::Result<Self> {
         Self::with_write_lock(inner, stale, Default::default())
     }
 
@@ -45,15 +72,31 @@ impl AsyncSqlite {
         inner: Connection,
         stale: Arc<AtomicBool>,
         write_lock: Arc<Mutex<()>>,
-    ) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(inner)),
+    ) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let worker_stale = stale.clone();
+        let worker = thread::Builder::new()
+            .name("cdk-sqlite-conn".to_owned())
+            .spawn(move || {
+                let _panic_guard = PanicGuard(worker_stale);
+                for command in receiver {
+                    match command {
+                        WorkerCommand::Job(job) => job(&inner),
+                        WorkerCommand::Drain(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
             stale,
             write_lock,
             write_guard: None,
             #[cfg(test)]
             hooks: Arc::default(),
-        }
+        })
     }
 
     async fn run<T, F>(
@@ -66,34 +109,46 @@ impl AsyncSqlite {
         T: Send + 'static,
         F: FnOnce(&Connection, Statement) -> Result<T, Error> + Send + 'static,
     {
-        let runtime = tokio::runtime::Handle::try_current()
+        let _runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Internal("SQLite operations require a Tokio runtime".to_owned()))?;
-        // Lock before dispatch: a cancelled caller cannot return its pooled
-        // handle and let the next borrower overtake its already-issued SQL.
-        let conn = self.inner.clone().lock_owned().await;
         if !allow_stale && self.stale.load(Ordering::SeqCst) {
             return Err(Error::Internal("Discarded SQLite connection".to_owned()));
         }
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| Error::Internal("Closed SQLite connection".to_owned()))?;
+
+        let (tx, rx) = oneshot::channel();
         let stale = self.stale.clone();
         #[cfg(test)]
         let hooks = self.hooks.clone();
         let span = tracing::Span::current();
-        runtime
-            .spawn_blocking(move || {
-                span.in_scope(move || {
-                    let _panic_guard = PanicGuard(stale);
-                    #[cfg(test)]
-                    let sql = statement.clone().to_sql()?.0;
-                    #[cfg(test)]
-                    hooks.wait(&sql, tests::Phase::Before)?;
-                    let result = operation(&conn, statement);
-                    #[cfg(test)]
-                    hooks.wait(&sql, tests::Phase::After)?;
-                    result
-                })
-            })
-            .await
-            .map_err(|error| Error::Database(Box::new(error)))?
+
+        let job: JobFn = Box::new(move |conn: &Connection| {
+            let result = span.in_scope(move || {
+                if !allow_stale && stale.load(Ordering::SeqCst) {
+                    return Err(Error::Internal("Discarded SQLite connection".to_owned()));
+                }
+                #[cfg(test)]
+                let sql = statement.clone().to_sql()?.0;
+                #[cfg(test)]
+                hooks.wait(&sql, tests::Phase::Before)?;
+                let result = operation(conn, statement);
+                #[cfg(test)]
+                hooks.wait(&sql, tests::Phase::After)?;
+                result
+            });
+            let _ = tx.send(result);
+        });
+
+        sender
+            .send(WorkerCommand::Job(job))
+            .map_err(|_| Error::Internal("SQLite worker thread exited".to_owned()))?;
+
+        rx.await.map_err(|_| {
+            Error::Internal("SQLite worker thread terminated unexpectedly".to_owned())
+        })?
     }
 
     fn run_stmt<T>(

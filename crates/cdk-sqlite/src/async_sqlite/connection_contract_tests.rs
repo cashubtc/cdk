@@ -17,6 +17,7 @@ fn in_memory() -> AsyncSqlite {
         Connection::open_in_memory().expect("in memory database"),
         Arc::new(AtomicBool::new(false)),
     )
+    .expect("connection worker")
 }
 
 fn config_for(path: &str) -> Config {
