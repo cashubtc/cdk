@@ -593,13 +593,25 @@ async fn concurrent_boot_rotates_mismatched_keyset_once() -> Result<()> {
         let mut tx = KeysDatabase::begin_transaction(seed_db.as_ref()).await?;
         let infos = tx.get_keyset_infos().await?;
         tx.rollback().await?;
-        let sat_keysets = infos
+        let sat_keysets: Vec<_> = infos
             .into_iter()
             .filter(|info| info.unit == CurrencyUnit::Sat)
-            .count();
-        if sat_keysets > 2 {
+            .collect();
+        if sat_keysets.len() > 2 {
             double_rotations += 1;
         }
+        // One of the replicas must still have replaced the mismatched keyset.
+        let active: Vec<_> = sat_keysets.iter().filter(|info| info.active).collect();
+        ensure!(
+            sat_keysets.len() >= 2 && active.len() == 1,
+            "expected one rotation to a single active sat keyset, found {} keysets with {} active",
+            sat_keysets.len(),
+            active.len()
+        );
+        ensure!(
+            active[0].input_fee_ppk == 100 && active[0].amounts.len() == 32,
+            "the active sat keyset does not match the configured fee and amounts"
+        );
     }
     ensure!(
         double_rotations == 0,
@@ -717,8 +729,26 @@ async fn database_notifications_deliver_each_swap_transition_once() -> Result<()
             })?,
         ));
     }
-    // Let the initial snapshots arrive before the swap.
-    sleep(Duration::from_millis(300)).await;
+    // Wait for every initial snapshot before the swap, so a late snapshot
+    // cannot report the swapped state a second time.
+    let mut seen: Vec<HashMap<(String, State), usize>> = vec![HashMap::new(); subscriptions.len()];
+    for ((name, subscription), seen) in subscriptions.iter_mut().zip(seen.iter_mut()) {
+        timeout(Duration::from_secs(10), async {
+            while !ys
+                .iter()
+                .all(|y| seen.contains_key(&(y.clone(), State::Unspent)))
+            {
+                let Some(message) = subscription.recv().await else {
+                    break;
+                };
+                if let cashu::NotificationPayload::ProofState(state) = message.into_inner() {
+                    *seen.entry((state.y.to_string(), state.state)).or_default() += 1;
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("replica {name} sent no initial snapshot"))?;
+    }
 
     let keyset_id = *mint_a
         .get_active_keysets()
@@ -729,26 +759,41 @@ async fn database_notifications_deliver_each_swap_transition_once() -> Result<()
     mint_a
         .process_swap_request(SwapRequest::new(proofs, outputs.blinded_messages()))
         .await?;
-    sleep(Duration::from_secs(1)).await;
 
-    for (name, subscription) in subscriptions.iter_mut() {
-        let mut seen: HashMap<(String, State), usize> = HashMap::new();
-        while let Some(message) = subscription.try_recv() {
+    for ((name, subscription), seen) in subscriptions.iter_mut().zip(seen.iter_mut()) {
+        timeout(Duration::from_secs(10), async {
+            while !ys
+                .iter()
+                .all(|y| seen.contains_key(&(y.clone(), State::Spent)))
+            {
+                let Some(message) = subscription.recv().await else {
+                    break;
+                };
+                if let cashu::NotificationPayload::ProofState(state) = message.into_inner() {
+                    *seen.entry((state.y.to_string(), state.state)).or_default() += 1;
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("replica {name} missed a Spent transition"))?;
+        // Give a duplicate delivery time to arrive after the last transition.
+        while let Ok(Some(message)) = timeout(Duration::from_millis(500), subscription.recv()).await
+        {
             if let cashu::NotificationPayload::ProofState(state) = message.into_inner() {
                 *seen.entry((state.y.to_string(), state.state)).or_default() += 1;
             }
         }
-        let duplicated: Vec<_> = seen.iter().filter(|(_, count)| **count > 1).collect();
-        ensure!(
-            duplicated.is_empty(),
-            "replica {name} delivered duplicate transitions: {duplicated:?}"
-        );
         for y in &ys {
             ensure!(
                 seen.contains_key(&(y.clone(), State::Spent)),
                 "replica {name} missed the Spent transition of {y}"
             );
         }
+        let duplicated: Vec<_> = seen.iter().filter(|(_, count)| **count > 1).collect();
+        ensure!(
+            duplicated.is_empty(),
+            "replica {name} delivered duplicate transitions: {duplicated:?}"
+        );
     }
     mint_a.stop().await?;
     mint_b.stop().await?;

@@ -596,7 +596,8 @@ async fn committed_rollback_unlocks_quote_after_release() {
     }
 }
 
-#[tokio::test]
+// Paused time keeps the deadline check independent of scheduler delays.
+#[tokio::test(start_paused = true)]
 async fn lease_is_given_up_before_it_can_lapse_in_the_database() {
     let mint = create_test_mint().await.unwrap();
     let db = mint.localstore();
