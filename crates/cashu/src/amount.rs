@@ -368,8 +368,8 @@ impl Amount<()> {
     /// [`MAX_SPLIT_WITH_FEE_STEPS`], is exact on a dense keyset and is the only
     /// one that reaches a total of mixed denominations. It also inflates by at
     /// least the fee on every step, so on a sparse keyset it steps over the
-    /// one-part total that
-    /// [`Self::smallest_covering_denomination_multiple`] solves for.
+    /// one-part total that `smallest_covering_denomination_multiple` solves
+    /// for.
     ///
     /// A candidate total is a probe and not an answer, so the walk steps past
     /// one it cannot use: over [`MAX_SPLIT_PARTS`], or with a fee too large to

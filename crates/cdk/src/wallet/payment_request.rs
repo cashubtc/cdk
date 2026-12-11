@@ -361,11 +361,11 @@ impl Wallet {
                 return Err(Error::AmountOverflow);
             }
         };
-        let total_amount = match payment_amount.checked_add(input_fee) {
-            Some(total_amount) => total_amount,
-            None => {
+        let total_amount = match prepared_send.debit_amount() {
+            Ok(total_amount) => total_amount,
+            Err(err) => {
                 prepared_send.cancel().await?;
-                return Err(Error::AmountOverflow);
+                return Err(err);
             }
         };
 

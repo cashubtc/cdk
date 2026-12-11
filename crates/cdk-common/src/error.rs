@@ -440,6 +440,15 @@ pub enum Error {
     /// Max Fee Ecxeded
     #[error("Max fee exceeded")]
     MaxFeeExceeded,
+    /// A sparse keyset can leave a send with no total near the amount, so the
+    /// wallet refuses the excess instead of paying it to the receiver.
+    #[error("Send would debit {debit}, over the authorized {authorized}")]
+    SendOverpayment {
+        /// The send amount plus the fees the caller agreed to.
+        authorized: Amount,
+        /// What the wallet would spend.
+        debit: Amount,
+    },
     /// Invalid NUT-13 restore options
     #[error("Invalid NUT-13 restore options: `{field}` {reason}")]
     InvalidNut13Options {
@@ -830,6 +839,7 @@ impl Error {
             | Self::InvalidSpendConditions(_)
             | Self::IncorrectWallet(_)
             | Self::MaxFeeExceeded
+            | Self::SendOverpayment { .. }
             | Self::InvalidNut13Options { .. }
             | Self::DleqProofNotProvided
             | Self::IncorrectMint

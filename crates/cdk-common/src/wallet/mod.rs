@@ -605,6 +605,14 @@ impl SendKind {
     pub fn has_tolerance(&self) -> bool {
         matches!(self, Self::OnlineTolerance(_) | Self::OfflineTolerance(_))
     }
+
+    /// Overpayment the caller accepts above the send amount and its fees.
+    pub fn tolerance(&self) -> Amount {
+        match self {
+            Self::OnlineTolerance(tolerance) | Self::OfflineTolerance(tolerance) => *tolerance,
+            Self::OnlineExact | Self::OfflineExact => Amount::ZERO,
+        }
+    }
 }
 
 /// Wallet Transaction

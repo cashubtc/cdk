@@ -73,7 +73,10 @@ use cdk_common::Id;
 use tracing::instrument;
 
 use self::state::{Initial, Prepared, TokenCreated};
-use super::{split_proofs_for_send, SendMemo, SendOptions};
+use super::{
+    check_send_debit, partition_direct_send_proofs, sends_without_swap, split_proofs_for_send,
+    SendMemo, SendOptions,
+};
 use crate::amount::SplitTarget;
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
@@ -250,24 +253,17 @@ fn split_proofs_for_send_respecting_p2pk_locks(
         } else if context.is_exact_or_offline {
             proofs_to_send = rest;
         } else {
-            let mut remaining_send_amounts: Vec<Amount> = context.send_amounts.to_vec();
-            for proof in rest {
-                if let Some(idx) = remaining_send_amounts
-                    .iter()
-                    .position(|a| a == &proof.amount)
-                {
-                    proofs_to_send.push(proof);
-                    remaining_send_amounts.remove(idx);
-                } else {
-                    proofs_to_swap.push(proof);
-                }
-            }
+            let authorized_total = context
+                .amount
+                .checked_add(context.send_fee)
+                .ok_or(Error::AmountOverflow)?;
+            let (direct, to_swap) =
+                partition_direct_send_proofs(rest, context.send_amounts, authorized_total)?;
+            proofs_to_send = direct;
+            proofs_to_swap.extend(to_swap);
 
             if !proofs_to_swap.is_empty() {
-                let swap_output_needed = context
-                    .amount
-                    .checked_add(context.send_fee)
-                    .ok_or(Error::AmountOverflow)?
+                let swap_output_needed = authorized_total
                     .checked_sub(proofs_to_send.total_amount()?)
                     .unwrap_or(Amount::ZERO);
 
@@ -552,9 +548,13 @@ impl<'a> SendSaga<'a, Initial> {
         let amount_with_fee = amount.checked_add(send_fee).ok_or(Error::AmountOverflow)?;
 
         if let Some(proof_pool) = proof_pool {
-            let is_exact_or_offline = selected_proofs.total_amount()? == amount_with_fee
-                || opts.send_kind.is_offline()
-                || opts.send_kind.has_tolerance();
+            let selected_total = selected_proofs.total_amount()?;
+            let is_exact_or_offline = sends_without_swap(
+                selected_total == amount_with_fee,
+                selected_total,
+                amount_with_fee,
+                &opts.send_kind,
+            )?;
             selected_proofs = ensure_selected_proofs_cover_input_fees(
                 selected_proofs,
                 proof_pool,
@@ -645,16 +645,17 @@ impl<'a> SendSaga<'a, Initial> {
             (send_split, send_fee)
         };
 
-        let mut exact_proofs = proofs.total_amount()?
-            == amount
-                .checked_add(send_fee.total)
-                .ok_or(Error::AmountOverflow)?;
+        let token_total = amount
+            .checked_add(send_fee.total)
+            .ok_or(Error::AmountOverflow)?;
+        let selected_total = proofs.total_amount()?;
+        let mut exact_proofs = selected_total == token_total;
         if let Some(max_proofs) = opts.max_proofs {
             exact_proofs &= proofs.len() <= max_proofs;
         }
 
         let is_exact_or_offline =
-            exact_proofs || opts.send_kind.is_offline() || opts.send_kind.has_tolerance();
+            sends_without_swap(exact_proofs, selected_total, token_total, &opts.send_kind)?;
 
         let split_result = split_proofs_for_send_respecting_p2pk_locks(
             proofs,
@@ -667,6 +668,13 @@ impl<'a> SendSaga<'a, Initial> {
                 force_swap,
                 is_exact_or_offline,
             },
+        )?;
+
+        check_send_debit(
+            split_result.proofs_to_send.total_amount()?,
+            token_total,
+            split_result.swap_fee,
+            opts.send_kind.tolerance(),
         )?;
 
         let mut proof_ys = split_result.proofs_to_swap.ys()?;
@@ -915,9 +923,16 @@ impl<'a> SendSaga<'a, Prepared> {
                 );
             }
 
-            if amount > final_proofs_to_send.total_amount()? {
+            let final_send_amount = final_proofs_to_send.total_amount()?;
+            if amount > final_send_amount {
                 return Err(Error::InsufficientFunds);
             }
+            check_send_debit(
+                final_send_amount,
+                total_send_amount,
+                swap_fee,
+                options.send_kind.tolerance(),
+            )?;
 
             let sent_ys = final_proofs_to_send.ys()?;
             self.wallet
@@ -1212,7 +1227,10 @@ mod tests {
     };
     use cdk_common::{CurrencyUnit, ProofsMethods};
 
-    use super::{ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga};
+    use super::{
+        ensure_selected_proofs_cover_input_fees, split_proofs_for_send_respecting_p2pk_locks,
+        InputFeeCoverageContext, P2PKLockedProofSendMode, SendSaga, SendSplitContext,
+    };
     use crate::nuts::{Proof, SecretKey, SpendingConditions};
     use crate::wallet::send::SendOptions;
     use crate::wallet::test_utils::{
@@ -1242,6 +1260,34 @@ mod tests {
             (fee_ppk, (0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into(),
         );
         fees
+    }
+
+    /// The locked-proof path shares the direct-send bound: an unlocked proof
+    /// worth more than the authorized total joins the swap instead of paying
+    /// the receiver the whole denomination.
+    #[test]
+    fn test_p2pk_split_swaps_a_denomination_over_the_authorized_total() {
+        let keyset_id = test_keyset_id();
+        let proofs = vec![test_p2pk_proof(keyset_id, 1), test_proof(keyset_id, 1024)];
+        let keyset_fees: HashMap<crate::nuts::Id, u64> = [(keyset_id, 1u64)].into_iter().collect();
+        let send_amounts = vec![Amount::from(1024)];
+
+        let split = split_proofs_for_send_respecting_p2pk_locks(
+            proofs,
+            P2PKLockedProofSendMode::Swap,
+            SendSplitContext {
+                send_amounts: &send_amounts,
+                amount: Amount::from(1),
+                send_fee: Amount::from(1),
+                keyset_fees: &keyset_fees,
+                force_swap: false,
+                is_exact_or_offline: false,
+            },
+        )
+        .expect("the oversized proof can fund the swap");
+
+        assert!(split.proofs_to_send.is_empty());
+        assert_eq!(split.proofs_to_swap.len(), 2);
     }
 
     fn test_p2pk_proof(keyset_id: crate::nuts::Id, amount: u64) -> Proof {
