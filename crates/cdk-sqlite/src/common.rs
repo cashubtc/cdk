@@ -119,7 +119,7 @@ impl DatabasePool for SqliteConnectionManager {
             pragma journal_mode = WAL;
             pragma synchronous = FULL;
             pragma temp_store = memory;
-            pragma mmap_size = 5242880;
+            pragma mmap_size = 67108864;
             pragma cache = shared;
             "#,
         )?;
