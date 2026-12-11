@@ -1,6 +1,7 @@
 //! bitreq-based backend implementation
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitreq::RequestExt;
 use serde::de::DeserializeOwned;
@@ -65,6 +66,7 @@ pub struct HttpClient {
     inner: Arc<bitreq::Client>,
     proxy_config: Option<ProxyConfig>,
     no_redirects: bool,
+    timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -81,6 +83,7 @@ impl HttpClient {
             inner: Arc::new(bitreq::Client::new(10)),
             proxy_config: None,
             no_redirects: false,
+            timeout: None,
         }
     }
 
@@ -89,12 +92,14 @@ impl HttpClient {
         client: Arc<bitreq::Client>,
         proxy_config: Option<ProxyConfig>,
         no_redirects: bool,
+        timeout: Option<Duration>,
     ) -> Self {
         super::install_rustls_crypto_provider();
         Self {
             inner: client,
             proxy_config,
             no_redirects,
+            timeout,
         }
     }
 
@@ -151,6 +156,7 @@ impl HttpClient {
             self.inner.clone(),
             self.proxy_config.clone(),
             self.no_redirects,
+            self.timeout,
         )
     }
 
@@ -162,6 +168,7 @@ impl HttpClient {
             self.inner.clone(),
             self.proxy_config.clone(),
             self.no_redirects,
+            self.timeout,
         )
     }
 
@@ -173,6 +180,7 @@ impl HttpClient {
             self.inner.clone(),
             self.proxy_config.clone(),
             self.no_redirects,
+            self.timeout,
         )
     }
 
@@ -184,6 +192,7 @@ impl HttpClient {
             self.inner.clone(),
             self.proxy_config.clone(),
             self.no_redirects,
+            self.timeout,
         )
     }
 }
@@ -196,6 +205,7 @@ pub struct BitreqRequestBuilder {
     client: Arc<bitreq::Client>,
     proxy_config: Option<ProxyConfig>,
     no_redirects: bool,
+    timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for BitreqRequestBuilder {
@@ -215,6 +225,7 @@ impl BitreqRequestBuilder {
         client: Arc<bitreq::Client>,
         proxy_config: Option<ProxyConfig>,
         no_redirects: bool,
+        timeout: Option<Duration>,
     ) -> Self {
         Self {
             inner,
@@ -223,6 +234,7 @@ impl BitreqRequestBuilder {
             client,
             proxy_config,
             no_redirects,
+            timeout,
         }
     }
     /// Add a header to the request.
@@ -234,6 +246,7 @@ impl BitreqRequestBuilder {
             client: self.client,
             proxy_config: self.proxy_config,
             no_redirects: self.no_redirects,
+            timeout: self.timeout,
         }
     }
 
@@ -282,6 +295,10 @@ impl BitreqRequestBuilder {
         } else {
             request
         };
+        let request = match self.timeout {
+            Some(duration) => request.with_timeout(duration.as_secs().max(1)),
+            None => request,
+        };
         let response = request
             .with_max_body_size(crate::MAX_RESPONSE_BYTES)
             .send_async_with_client(&self.client)
@@ -308,9 +325,20 @@ pub struct HttpClientBuilder {
     proxy: Option<ProxyConfig>,
     accept_invalid_certs: bool,
     no_redirects: bool,
+    timeout: Option<Duration>,
 }
 
 impl HttpClientBuilder {
+    /// Set a request timeout.
+    ///
+    /// Note: the `bitreq` backend accepts whole seconds only. Sub-second
+    /// durations (including `Duration::ZERO`) are clamped up to 1 second so a
+    /// sub-second timeout never silently disables timeouts.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// Accept invalid TLS certificates
     pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.accept_invalid_certs = accept;
@@ -362,6 +390,7 @@ impl HttpClientBuilder {
             Arc::new(bitreq::Client::new(10)),
             self.proxy,
             self.no_redirects,
+            self.timeout,
         ))
     }
 }

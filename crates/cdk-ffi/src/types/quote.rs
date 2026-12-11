@@ -104,7 +104,9 @@ impl TryFrom<MintQuote> for cdk::wallet::MintQuote {
             .secret_key
             .map(|hex| cdk::nuts::SecretKey::from_hex(&hex))
             .transpose()
-            .map_err(|e| FfiError::internal(format!("Invalid secret key: {}", e)))?;
+            .map_err(|e| {
+                FfiError::parse_error("secret_key", format!("Invalid secret key: {}", e))
+            })?;
 
         Ok(Self {
             id: quote.id,

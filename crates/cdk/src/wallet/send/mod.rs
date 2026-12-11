@@ -426,7 +426,13 @@ pub(crate) fn split_proofs_for_send(
                         }
                         _ => {
                             if proofs_to_send.is_empty() {
-                                return Err(Error::InsufficientFunds);
+                                let needed = swap_output_needed
+                                    .checked_add(swap_input_fee)
+                                    .ok_or(Error::AmountOverflow)?;
+                                return Err(Error::InsufficientFunds {
+                                    available: Some(swap_total),
+                                    needed: Some(needed),
+                                });
                             }
 
                             // Move the smallest proof from send to swap

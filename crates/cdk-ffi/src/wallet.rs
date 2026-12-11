@@ -66,7 +66,7 @@ impl Wallet {
         let localstore = crate::database::create_cdk_database_from_ffi(db);
 
         let m = Mnemonic::parse(&mnemonic)
-            .map_err(|e| FfiError::internal(format!("Invalid mnemonic: {}", e)))?;
+            .map_err(|e| FfiError::parse_error("mnemonic", format!("Invalid mnemonic: {}", e)))?;
         let seed = m.to_seed_normalized("");
 
         let requested = config
@@ -79,7 +79,7 @@ impl Wallet {
 
         let mut builder = CdkWalletBuilder::new()
             .mint_url(mint_url.parse().map_err(|e: cdk::mint_url::Error| {
-                FfiError::internal(format!("Invalid URL: {}", e))
+                FfiError::parse_error("url", format!("Invalid URL: {}", e))
             })?)
             .unit(unit.into())
             .localstore(localstore)
@@ -270,16 +270,18 @@ impl Wallet {
 
     /// Revoke a pending send operation
     pub async fn revoke_send(&self, operation_id: String) -> Result<Amount, FfiError> {
-        let uuid = uuid::Uuid::parse_str(&operation_id)
-            .map_err(|e| FfiError::internal(format!("Invalid operation ID: {}", e)))?;
+        let uuid = uuid::Uuid::parse_str(&operation_id).map_err(|e| {
+            FfiError::parse_error("operation_id", format!("Invalid operation ID: {}", e))
+        })?;
         let amount = self.inner.revoke_send(uuid).await?;
         Ok(amount.into())
     }
 
     /// Check status of a pending send operation
     pub async fn check_send_status(&self, operation_id: String) -> Result<bool, FfiError> {
-        let uuid = uuid::Uuid::parse_str(&operation_id)
-            .map_err(|e| FfiError::internal(format!("Invalid operation ID: {}", e)))?;
+        let uuid = uuid::Uuid::parse_str(&operation_id).map_err(|e| {
+            FfiError::parse_error("operation_id", format!("Invalid operation ID: {}", e))
+        })?;
         let claimed = self.inner.check_send_status(uuid).await?;
         Ok(claimed)
     }
@@ -872,14 +874,16 @@ impl Wallet {
 
     /// Get a single keyset by ID
     pub async fn keyset(&self, keyset_id: String) -> Result<KeySet, FfiError> {
-        let id = cdk::nuts::Id::from_str(&keyset_id).map_err(FfiError::internal)?;
+        let id = cdk::nuts::Id::from_str(&keyset_id)
+            .map_err(|e| FfiError::parse_error("keyset_id", e))?;
         let keyset = self.inner.keyset(id).await?;
         Ok(keyset.into())
     }
 
     /// Get fees for a specific keyset ID
     pub async fn get_keyset_fees_by_id(&self, keyset_id: String) -> Result<u64, FfiError> {
-        let id = cdk::nuts::Id::from_str(&keyset_id).map_err(FfiError::internal)?;
+        let id = cdk::nuts::Id::from_str(&keyset_id)
+            .map_err(|e| FfiError::parse_error("keyset_id", e))?;
         Ok(self.inner.get_keyset_fees_by_id(id).await?)
     }
 
@@ -899,7 +903,8 @@ impl Wallet {
         &self,
         keyset_id: String,
     ) -> Result<FeeAndAmounts, FfiError> {
-        let id = cdk::nuts::Id::from_str(&keyset_id).map_err(FfiError::internal)?;
+        let id = cdk::nuts::Id::from_str(&keyset_id)
+            .map_err(|e| FfiError::parse_error("keyset_id", e))?;
         let fa = self.inner.get_keyset_fees_and_amounts_by_id(id).await?;
         Ok(fa.into())
     }
@@ -910,7 +915,8 @@ impl Wallet {
         keyset_id: String,
         count: u64,
     ) -> Result<Amount, FfiError> {
-        let id = cdk::nuts::Id::from_str(&keyset_id).map_err(FfiError::internal)?;
+        let id = cdk::nuts::Id::from_str(&keyset_id)
+            .map_err(|e| FfiError::parse_error("keyset_id", e))?;
         let fee = self.inner.get_keyset_count_fee(&id, count).await?;
         Ok(fee.into())
     }
@@ -946,7 +952,8 @@ impl Wallet {
         proof_count: u32,
         keyset_id: String,
     ) -> Result<Amount, FfiError> {
-        let id = cdk::nuts::Id::from_str(&keyset_id).map_err(FfiError::internal)?;
+        let id = cdk::nuts::Id::from_str(&keyset_id)
+            .map_err(|e| FfiError::parse_error("keyset_id", e))?;
         let fee = self.inner.calculate_fee(proof_count as u64, id).await?;
         Ok(fee.into())
     }
@@ -1231,7 +1238,7 @@ pub fn generate_mnemonic() -> Result<String, FfiError> {
 #[uniffi::export]
 pub fn mnemonic_to_entropy(mnemonic: String) -> Result<Vec<u8>, FfiError> {
     let m = Mnemonic::parse(&mnemonic)
-        .map_err(|e| FfiError::internal(format!("Invalid mnemonic: {}", e)))?;
+        .map_err(|e| FfiError::parse_error("mnemonic", format!("Invalid mnemonic: {}", e)))?;
     Ok(m.to_entropy())
 }
 

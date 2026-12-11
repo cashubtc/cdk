@@ -128,7 +128,7 @@ impl TryFrom<Transaction> for cdk::wallet::types::Transaction {
                 .saga_id
                 .map(|id| Uuid::from_str(&id))
                 .transpose()
-                .map_err(|e| FfiError::internal(format!("Invalid saga_id: {}", e)))?,
+                .map_err(|e| FfiError::parse_error("saga_id", format!("Invalid saga_id: {}", e)))?,
             status: tx.status.into(),
         })
     }
@@ -240,14 +240,16 @@ impl TransactionId {
     pub fn from_hex(hex: String) -> Result<Self, FfiError> {
         // Validate hex string length (should be 64 characters for 32 bytes)
         if hex.len() != 64 {
-            return Err(FfiError::internal(
+            return Err(FfiError::parse_error(
+                "transaction_id",
                 "Transaction ID hex must be exactly 64 characters (32 bytes)",
             ));
         }
 
         // Validate hex format
         if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(FfiError::internal(
+            return Err(FfiError::parse_error(
+                "transaction_id",
                 "Transaction ID hex contains invalid characters",
             ));
         }
@@ -268,8 +270,9 @@ impl TransactionId {
 
     /// Create a transaction ID from a wallet saga ID.
     pub fn from_saga_id(saga_id: String) -> Result<Self, FfiError> {
-        let saga_id = Uuid::parse_str(&saga_id)
-            .map_err(|error| FfiError::internal(format!("Invalid saga ID: {error}")))?;
+        let saga_id = Uuid::parse_str(&saga_id).map_err(|error| {
+            FfiError::parse_error("saga_id", format!("Invalid saga ID: {error}"))
+        })?;
         Ok(Self {
             hex: cdk::wallet::types::TransactionId::from_saga_id(saga_id).to_string(),
         })
@@ -288,8 +291,9 @@ impl TryFrom<TransactionId> for cdk::wallet::types::TransactionId {
     type Error = FfiError;
 
     fn try_from(id: TransactionId) -> Result<Self, Self::Error> {
-        cdk::wallet::types::TransactionId::from_hex(&id.hex)
-            .map_err(|e| FfiError::internal(format!("Invalid transaction ID: {}", e)))
+        cdk::wallet::types::TransactionId::from_hex(&id.hex).map_err(|e| {
+            FfiError::parse_error("transaction_id", format!("Invalid transaction ID: {}", e))
+        })
     }
 }
 
@@ -337,15 +341,18 @@ impl TryFrom<AuthProof> for cdk::nuts::AuthProof {
     fn try_from(auth_proof: AuthProof) -> Result<Self, Self::Error> {
         use std::str::FromStr;
         Ok(Self {
-            keyset_id: cdk::nuts::Id::from_str(&auth_proof.keyset_id)
-                .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?,
+            keyset_id: cdk::nuts::Id::from_str(&auth_proof.keyset_id).map_err(|e| {
+                FfiError::parse_error("keyset_id", format!("Invalid keyset ID: {}", e))
+            })?,
             secret: {
                 use std::str::FromStr;
-                cdk::secret::Secret::from_str(&auth_proof.secret)
-                    .map_err(|e| FfiError::internal(format!("Invalid secret: {}", e)))?
+                cdk::secret::Secret::from_str(&auth_proof.secret).map_err(|e| {
+                    FfiError::parse_error("secret", format!("Invalid secret: {}", e))
+                })?
             },
-            c: cdk::nuts::PublicKey::from_str(&auth_proof.c)
-                .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))?,
+            c: cdk::nuts::PublicKey::from_str(&auth_proof.c).map_err(|e| {
+                FfiError::parse_error("public_key", format!("Invalid public key: {}", e))
+            })?,
             dleq: None, // FFI doesn't expose DLEQ proofs for simplicity
         })
     }

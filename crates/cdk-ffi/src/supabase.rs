@@ -35,10 +35,10 @@ impl WalletSupabaseDatabase {
     /// set tokens, or use one of the other constructors for automatic refresh.
     #[uniffi::constructor]
     pub async fn new(url: String, api_key: String) -> Result<Arc<Self>, FfiError> {
-        let url = url::Url::parse(&url).map_err(FfiError::internal)?;
+        let url = url::Url::parse(&url).map_err(|e| FfiError::parse_error("url", e))?;
         let db = SupabaseWalletDatabase::new(url, api_key)
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::database)?;
         Ok(Arc::new(WalletSupabaseDatabase {
             inner: FfiWalletDatabaseWrapper::new(db),
         }))
@@ -52,10 +52,10 @@ impl WalletSupabaseDatabase {
     /// `/auth/v1/token` endpoint automatically.
     #[uniffi::constructor]
     pub async fn with_supabase_auth(url: String, api_key: String) -> Result<Arc<Self>, FfiError> {
-        let url = url::Url::parse(&url).map_err(FfiError::internal)?;
+        let url = url::Url::parse(&url).map_err(|e| FfiError::parse_error("url", e))?;
         let db = SupabaseWalletDatabase::with_supabase_auth(url, api_key)
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::database)?;
         Ok(Arc::new(WalletSupabaseDatabase {
             inner: FfiWalletDatabaseWrapper::new(db),
         }))
@@ -72,11 +72,11 @@ impl WalletSupabaseDatabase {
         openid_discovery: String,
         client_id: Option<String>,
     ) -> Result<Arc<Self>, FfiError> {
-        let url = url::Url::parse(&url).map_err(FfiError::internal)?;
+        let url = url::Url::parse(&url).map_err(|e| FfiError::parse_error("url", e))?;
         let oidc_client = OidcClient::new(openid_discovery, client_id);
         let db = SupabaseWalletDatabase::with_oidc(url, api_key, oidc_client)
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::database)?;
         Ok(Arc::new(WalletSupabaseDatabase {
             inner: FfiWalletDatabaseWrapper::new(db),
         }))

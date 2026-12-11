@@ -389,6 +389,9 @@ impl<'a> MintSaga<'a, Initial> {
     ) -> Result<Prepared, Error> {
         if amount == Amount::ZERO {
             tracing::debug!("Amount mintable 0.");
+            if quote_info.payment_method.is_onchain() {
+                return Err(Error::OnchainDepositNotCredited);
+            }
             return Err(Error::AmountUndefined);
         }
 
@@ -663,6 +666,9 @@ impl<'a> MintSaga<'a, Initial> {
         }
 
         if total_amount == Amount::ZERO {
+            if payment_method.is_onchain() {
+                return Err(Error::OnchainDepositNotCredited);
+            }
             return Err(Error::AmountUndefined);
         }
 
@@ -1751,5 +1757,60 @@ mod tests {
             .prepare_batch(&batch, SplitTarget::None, None, None)
             .await
             .expect("retry prepares the batch");
+    }
+
+    #[tokio::test]
+    async fn prepare_uncredited_onchain_quote_returns_onchain_deposit_not_credited_and_releases() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        let quote_id = "onchain-uncredited-quote".to_string();
+        let secret_key = SecretKey::generate();
+        let quote = MintQuote::new(
+            quote_id.clone(),
+            mint_url,
+            PaymentMethod::Known(KnownMethod::Onchain),
+            None,
+            cdk_common::CurrencyUnit::Sat,
+            "bc1qdeposit".to_string(),
+            4_000_000_000,
+            Some(secret_key.clone()),
+        );
+        db.add_mint_quote(quote).await.expect("add mint quote");
+        mock_client.set_mint_quote_status_response(
+            &quote_id,
+            cdk_common::MintQuoteResponse::Onchain(cdk_common::MintQuoteOnchainResponse {
+                quote: quote_id.clone(),
+                request: "bc1qdeposit".to_string(),
+                unit: cdk_common::CurrencyUnit::Sat,
+                amount_paid: Amount::ZERO,
+                amount_issued: Amount::ZERO,
+                expiry: None,
+                pubkey: secret_key.public_key(),
+                method: PaymentMethod::Known(KnownMethod::Onchain),
+                updated_at: 0,
+            }),
+        );
+
+        let err = match MintSaga::new(&wallet)
+            .prepare(&quote_id, SplitTarget::None, None)
+            .await
+        {
+            Ok(_) => panic!("uncredited on-chain quote must fail"),
+            Err(err) => err,
+        };
+
+        assert!(matches!(err, Error::OnchainDepositNotCredited), "{err:?}");
+
+        // Definitive failure must release the reservation so the caller can retry once confirmed.
+        let reloaded = db
+            .get_mint_quote(&quote_id)
+            .await
+            .expect("get mint quote")
+            .expect("mint quote exists");
+        assert!(reloaded.used_by_operation.is_none());
     }
 }

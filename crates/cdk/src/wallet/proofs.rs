@@ -282,7 +282,14 @@ impl Wallet {
         if amount == Amount::ZERO {
             return Ok(vec![]);
         }
-        ensure_cdk!(proofs.total_amount()? >= amount, Error::InsufficientFunds);
+        let total_available = proofs.total_amount()?;
+        ensure_cdk!(
+            total_available >= amount,
+            Error::InsufficientFunds {
+                available: Some(total_available),
+                needed: Some(amount),
+            }
+        );
 
         // Sort proofs in descending order
         let mut proofs = proofs;
@@ -435,7 +442,13 @@ impl Wallet {
                     }
                 }
             }
-            ensure_cdk!(selected_amount >= amount, Error::InsufficientFunds);
+            ensure_cdk!(
+                selected_amount >= amount,
+                Error::InsufficientFunds {
+                    available: Some(selected_amount),
+                    needed: Some(amount),
+                }
+            );
         }
 
         // Keep the fallback linear; only minimize the original heuristic selection.
@@ -467,7 +480,10 @@ impl Wallet {
     ) -> Result<Vec<Proof>, Error> {
         let total_amount = proofs.total_amount()?;
         if total_amount < amount {
-            return Err(Error::InsufficientFunds);
+            return Err(Error::InsufficientFunds {
+                available: Some(total_amount),
+                needed: Some(amount),
+            });
         }
         if proofs.len() == 1 {
             return Ok(proofs);
@@ -503,7 +519,12 @@ impl Wallet {
                     }
                     (Ok(left_proofs), Err(_)) => return Ok(left_proofs),
                     (Err(_), Ok(right_proofs)) => return Ok(right_proofs),
-                    (Err(_), Err(_)) => return Err(Error::InsufficientFunds),
+                    (Err(_), Err(_)) => {
+                        return Err(Error::InsufficientFunds {
+                            available: Some(total_amount),
+                            needed: Some(amount),
+                        });
+                    }
                 }
             } else if left_amount >= amount {
                 return Self::select_least_amount_over(left, amount, derivation_indices);
@@ -553,16 +574,24 @@ impl Wallet {
             }
 
             if remaining_proofs.is_empty() {
-                return Err(Error::InsufficientFunds);
+                let needed = amount.checked_add(fee).ok_or(Error::AmountOverflow)?;
+                return Err(Error::InsufficientFunds {
+                    available: Some(total),
+                    needed: Some(needed),
+                });
             }
 
+            let needed = amount.checked_add(fee).ok_or(Error::AmountOverflow)?;
             let shortfall = match net_amount {
                 Some(net) => amount.checked_sub(net),
                 None => fee
                     .checked_sub(total)
                     .and_then(|deficit| amount.checked_add(deficit)),
             }
-            .ok_or(Error::InsufficientFunds)?;
+            .ok_or(Error::InsufficientFunds {
+                available: Some(total),
+                needed: Some(needed),
+            })?;
             tracing::debug!("Net amount is less than required, shortfall={}", shortfall);
 
             let additional = Wallet::select_proofs_with_derivation_indices(
@@ -572,10 +601,27 @@ impl Wallet {
                 fees_and_keyset_amounts,
                 false,
                 derivation_indices,
-            )?;
+            )
+            .map_err(|err| match err {
+                Error::InsufficientFunds { .. } => {
+                    let total_pool = remaining_proofs
+                        .total_amount()
+                        .ok()
+                        .and_then(|rem| total.checked_add(rem))
+                        .unwrap_or(total);
+                    Error::InsufficientFunds {
+                        available: Some(total_pool),
+                        needed: Some(needed),
+                    }
+                }
+                other => other,
+            })?;
 
             if additional.is_empty() {
-                return Err(Error::InsufficientFunds);
+                return Err(Error::InsufficientFunds {
+                    available: Some(total),
+                    needed: Some(needed),
+                });
             }
 
             remaining_proofs.retain(|p| !additional.contains(p));
@@ -726,7 +772,10 @@ mod tests {
             &HashMap::from([(id(), (0, vec![1, 3, 5]).into())]),
             false,
         );
-        assert!(matches!(result, Err(crate::Error::InsufficientFunds)));
+        assert!(matches!(
+            result,
+            Err(crate::Error::InsufficientFunds { .. })
+        ));
     }
 
     #[test]
@@ -1893,7 +1942,10 @@ mod tests {
             true,
         );
 
-        assert!(matches!(result, Err(crate::Error::InsufficientFunds)));
+        assert!(matches!(
+            result,
+            Err(crate::Error::InsufficientFunds { .. })
+        ));
     }
 
     #[test]
@@ -1944,7 +1996,10 @@ mod tests {
             let result =
                 Wallet::select_proofs(1.into(), proofs, &vec![id()], &keyset_fee_and_amounts, true);
 
-            assert!(matches!(result, Err(crate::Error::InsufficientFunds)));
+            assert!(matches!(
+                result,
+                Err(crate::Error::InsufficientFunds { .. })
+            ));
         }
     }
 

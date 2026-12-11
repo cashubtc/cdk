@@ -161,7 +161,10 @@ impl<'a> SwapSaga<'a, Initial> {
         let counter_start = counter_end.saturating_sub(pre_swap.derived_secret_count);
         let output_amount = input_amount
             .checked_sub(fee)
-            .ok_or(Error::InsufficientFunds)?;
+            .ok_or(Error::InsufficientFunds {
+                available: Some(input_amount),
+                needed: Some(fee),
+            })?;
 
         let saga = WalletSaga::new(
             self.state_data.operation_id,

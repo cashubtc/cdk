@@ -191,7 +191,10 @@ fn ensure_selected_proofs_cover_input_fees(
         }
 
         if remaining_proofs.is_empty() {
-            return Err(Error::InsufficientFunds);
+            return Err(Error::InsufficientFunds {
+                available: Some(selected_net),
+                needed: Some(context.amount + context.send_fee),
+            });
         }
 
         let shortfall = (context.amount + context.send_fee)
@@ -207,7 +210,10 @@ fn ensure_selected_proofs_cover_input_fees(
         )?;
 
         if additional.is_empty() {
-            return Err(Error::InsufficientFunds);
+            return Err(Error::InsufficientFunds {
+                available: Some(selected_net),
+                needed: Some(context.amount + context.send_fee),
+            });
         }
 
         remaining_proofs.retain(|proof| !additional.contains(proof));
@@ -278,7 +284,13 @@ fn split_proofs_for_send_respecting_p2pk_locks(
                             }
                             _ => {
                                 if proofs_to_send.is_empty() {
-                                    return Err(Error::InsufficientFunds);
+                                    let needed = swap_output_needed
+                                        .checked_add(swap_input_fee)
+                                        .ok_or(Error::AmountOverflow)?;
+                                    return Err(Error::InsufficientFunds {
+                                        available: Some(swap_total),
+                                        needed: Some(needed),
+                                    });
                                 }
 
                                 proofs_to_send.sort_by_key(|a| a.amount);
@@ -468,7 +480,10 @@ impl<'a> SendSaga<'a, Initial> {
         let available_sum = available_proofs.total_amount()?;
         if available_sum < amount {
             if opts.conditions.is_none() || opts.send_kind.is_offline() {
-                return Err(Error::InsufficientFunds);
+                return Err(Error::InsufficientFunds {
+                    available: Some(available_sum),
+                    needed: Some(amount),
+                });
             } else {
                 tracing::debug!("Insufficient proofs matching conditions");
                 force_swap = true;
@@ -573,7 +588,11 @@ impl<'a> SendSaga<'a, Initial> {
                 )
                 .await;
         } else if opts.send_kind == SendKind::OfflineExact {
-            return Err(Error::InsufficientFunds);
+            // Total balance is sufficient, but exact denominations are unavailable without a swap.
+            return Err(Error::InsufficientFunds {
+                available: None,
+                needed: None,
+            });
         }
 
         let tolerance = match opts.send_kind {
@@ -583,7 +602,10 @@ impl<'a> SendSaga<'a, Initial> {
         };
         if let Some(tolerance) = tolerance {
             if selected_total - amount > tolerance && opts.send_kind.is_offline() {
-                return Err(Error::InsufficientFunds);
+                return Err(Error::InsufficientFunds {
+                    available: None,
+                    needed: None,
+                });
             }
         }
 
@@ -848,7 +870,10 @@ impl<'a> SendSaga<'a, Prepared> {
 
             if !proofs_to_swap.is_empty() {
                 if options.send_kind.is_offline() {
-                    return Err(Error::InsufficientFunds);
+                    return Err(Error::InsufficientFunds {
+                        available: None,
+                        needed: None,
+                    });
                 }
 
                 let swap_amount = total_send_amount
@@ -898,8 +923,12 @@ impl<'a> SendSaga<'a, Prepared> {
                 );
             }
 
-            if amount > final_proofs_to_send.total_amount()? {
-                return Err(Error::InsufficientFunds);
+            let final_send_total = final_proofs_to_send.total_amount()?;
+            if amount > final_send_total {
+                return Err(Error::InsufficientFunds {
+                    available: Some(final_send_total),
+                    needed: Some(amount),
+                });
             }
 
             let sent_ys = final_proofs_to_send.ys()?;
@@ -1460,7 +1489,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert!(matches!(err, crate::Error::InsufficientFunds));
+        assert!(matches!(err, crate::Error::InsufficientFunds { .. }));
     }
 
     #[tokio::test]
@@ -1498,7 +1527,7 @@ mod tests {
             .await
             .expect_err("offline send must not prepare a locked-proof swap by default");
 
-        assert!(matches!(err, crate::Error::InsufficientFunds));
+        assert!(matches!(err, crate::Error::InsufficientFunds { .. }));
     }
 
     /// Offline send with an empty keyset cache must fail because it uses
@@ -1671,7 +1700,7 @@ mod tests {
         )
         .expect_err("selected proofs cannot cover input fees without extra proofs");
 
-        assert!(matches!(err, crate::Error::InsufficientFunds));
+        assert!(matches!(err, crate::Error::InsufficientFunds { .. }));
     }
 
     #[test]
