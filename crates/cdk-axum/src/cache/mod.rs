@@ -158,10 +158,13 @@ impl HttpCache {
                                 // Same explicit timeouts as the cluster client.
                                 // Without them a stalled Redis holds every
                                 // cached request, even after its work has
-                                // committed.
+                                // committed. Reconnection attempts are at most
+                                // 2 s apart, so the cache resumes soon after
+                                // Redis returns.
                                 let manager_config = redis::aio::ConnectionManagerConfig::new()
                                     .set_connection_timeout(Duration::from_secs(5))
-                                    .set_response_timeout(Duration::from_secs(5));
+                                    .set_response_timeout(Duration::from_secs(5))
+                                    .set_max_delay(2_000);
                                 match redis::aio::ConnectionManager::new_with_config(
                                     single_client,
                                     manager_config,

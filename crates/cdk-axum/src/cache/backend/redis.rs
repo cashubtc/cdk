@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::{HttpCacheKey, HttpCacheStorage};
 
+/// Upper bound on one cache call, reconnection included.
+///
+/// The clients' response timeout covers a single attempt. After a dropped
+/// connection, calls wait on the client's reconnection with backoff, which can
+/// take minutes. A request whose cache call times out runs uncached.
+const REDIS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Redis client enum to handle both single-node and cluster Redis clients.
 ///
 /// Both variants store a connection manager that automatically handles
@@ -95,25 +102,24 @@ impl HttpCacheStorage for HttpCacheRedis {
         let mut db_key = self.prefix.clone().unwrap_or_default();
         db_key.extend(&**key);
 
-        match &self.client {
-            RedisClient::Single(conn) => conn
-                .clone()
-                .get(db_key)
-                .await
-                .map_err(|err| {
-                    tracing::error!("Failed to get value from redis: {}", err);
-                    err
-                })
-                .ok()?,
-            RedisClient::Cluster(conn) => conn
-                .clone()
-                .get(db_key)
-                .await
-                .map_err(|err| {
-                    tracing::error!("Failed to get value from redis cluster: {}", err);
-                    err
-                })
-                .ok()?,
+        let result = match &self.client {
+            RedisClient::Single(conn) => {
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().get(db_key)).await
+            }
+            RedisClient::Cluster(conn) => {
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().get(db_key)).await
+            }
+        };
+        match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                tracing::error!("Failed to get value from redis: {}", err);
+                None
+            }
+            Err(_) => {
+                tracing::error!("Timed out getting value from redis");
+                None
+            }
         }
     }
 
@@ -121,27 +127,21 @@ impl HttpCacheStorage for HttpCacheRedis {
         let mut db_key = self.prefix.clone().unwrap_or_default();
         db_key.extend(&*key);
 
-        match &self.client {
+        let ttl = self.cache_ttl.as_secs();
+        let result: Result<redis::RedisResult<()>, _> = match &self.client {
             RedisClient::Single(conn) => {
-                let _: Result<(), _> = conn
-                    .clone()
-                    .set_ex(db_key, value, self.cache_ttl.as_secs())
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(db_key, value, ttl))
                     .await
-                    .map_err(|err| {
-                        tracing::error!("Failed to set value in redis: {}", err);
-                        err
-                    });
             }
             RedisClient::Cluster(conn) => {
-                let _: Result<(), _> = conn
-                    .clone()
-                    .set_ex(db_key, value, self.cache_ttl.as_secs())
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(db_key, value, ttl))
                     .await
-                    .map_err(|err| {
-                        tracing::error!("Failed to set value in redis cluster: {}", err);
-                        err
-                    });
             }
+        };
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::error!("Failed to set value in redis: {}", err),
+            Err(_) => tracing::error!("Timed out setting value in redis"),
         }
     }
 }
