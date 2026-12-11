@@ -79,6 +79,7 @@ use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
+use crate::wallet::keysets::select_active_keyset;
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
     RevertProofReservation,
@@ -156,6 +157,13 @@ struct InputFeeCoverageContext<'a> {
     force_swap: bool,
     is_exact_or_offline: bool,
     derivation_indices: &'a HashMap<Proof, u32>,
+}
+
+/// The keyset a send prices its denominations and its recipient fee against.
+struct SplitBasis {
+    id: Id,
+    /// Why no keyset can sign outputs, when the basis is only a handover fallback.
+    unsignable: Option<Error>,
 }
 
 fn ensure_selected_proofs_cover_input_fees(
@@ -404,19 +412,31 @@ impl<'a> SendSaga<'a, Initial> {
 
         let active_keyset_ids: Vec<Id> = all_keysets
             .iter()
-            .filter(|k| k.active.unwrap_or(false))
+            .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
             .map(|k| k.id)
             .collect();
 
-        let active_keyset = all_keysets
-            .into_iter()
-            .filter(|k| k.active.unwrap_or(false))
-            .min_by_key(|k| k.input_fee_ppk)
-            .ok_or(Error::NoActiveKeyset)?;
+        let basis = match select_active_keyset(&all_keysets) {
+            Ok(keyset) => SplitBasis {
+                id: keyset.id,
+                unsignable: None,
+            },
+            Err(verdict) => {
+                let fallback_id = all_keysets
+                    .iter()
+                    .filter(|k| !k.is_expired())
+                    .min_by_key(|k| k.input_fee_ppk)
+                    .ok_or(Error::ExpiredKeyset)?
+                    .id;
+                SplitBasis {
+                    id: fallback_id,
+                    unsignable: Some(verdict),
+                }
+            }
+        };
 
-        let active_keyset_id = active_keyset.id;
         let fee_and_amounts = keyset_fees
-            .get(&active_keyset_id)
+            .get(&basis.id)
             .cloned()
             .ok_or(Error::UnknownKeySet)?;
         // Input fees need keyset information, not cached public keys.
@@ -430,25 +450,10 @@ impl<'a> SendSaga<'a, Initial> {
         // this snapshot and local storage, never a mint request.
         let _selection_guard = self.wallet.proof_selection_lock.lock().await;
 
-        let proof_infos = self
+        let (mut available_proofs, mut derivation_indices) = self
             .wallet
-            .localstore
-            .get_proofs(
-                Some(self.wallet.mint_url.clone()),
-                Some(self.wallet.unit.clone()),
-                Some(vec![State::Unspent]),
-                opts.conditions.clone().map(|c| vec![c]),
-            )
+            .selectable_proofs(opts.conditions.clone().map(|c| vec![c]))
             .await?;
-
-        let mut derivation_indices = HashMap::new();
-        let mut available_proofs = Vec::with_capacity(proof_infos.len());
-        for info in proof_infos {
-            if let Some(index) = info.derivation_index {
-                derivation_indices.insert(info.proof.clone(), index);
-            }
-            available_proofs.push(info.proof);
-        }
 
         // When passthrough is not opted in, exclude P2PK-locked proofs for which the wallet
         // holds no signing key (neither explicit nor in the keyring). Without a key, such proofs
@@ -472,24 +477,8 @@ impl<'a> SendSaga<'a, Initial> {
             } else {
                 tracing::debug!("Insufficient proofs matching conditions");
                 force_swap = true;
-                let fallback_infos = self
-                    .wallet
-                    .localstore
-                    .get_proofs(
-                        Some(self.wallet.mint_url.clone()),
-                        Some(self.wallet.unit.clone()),
-                        Some(vec![State::Unspent]),
-                        Some(vec![]),
-                    )
-                    .await?;
-                derivation_indices.clear();
-                available_proofs = Vec::with_capacity(fallback_infos.len());
-                for info in fallback_infos {
-                    if let Some(index) = info.derivation_index {
-                        derivation_indices.insert(info.proof.clone(), index);
-                    }
-                    available_proofs.push(info.proof);
-                }
+                (available_proofs, derivation_indices) =
+                    self.wallet.selectable_proofs(Some(vec![])).await?;
 
                 if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
                     available_proofs = filter_signable_proofs(
@@ -504,11 +493,8 @@ impl<'a> SendSaga<'a, Initial> {
 
         let send_amounts = if opts.include_fee {
             let send_split = amount.split_with_fee(&fee_and_amounts)?;
-            let send_fee = fee_metadata.proofs_fee(
-                &[(active_keyset_id, send_split.len() as u64)]
-                    .into_iter()
-                    .collect(),
-            )?;
+            let send_fee = fee_metadata
+                .proofs_fee(&[(basis.id, send_split.len() as u64)].into_iter().collect())?;
             (send_split, send_fee.total)
         } else {
             (amount.split(&fee_and_amounts)?, Amount::ZERO)
@@ -568,7 +554,7 @@ impl<'a> SendSaga<'a, Initial> {
                     opts,
                     selected_proofs,
                     force_swap,
-                    active_keyset_id,
+                    basis,
                     &keyset_fees,
                 )
                 .await;
@@ -592,23 +578,28 @@ impl<'a> SendSaga<'a, Initial> {
             opts,
             selected_proofs,
             force_swap,
-            active_keyset_id,
+            basis,
             &keyset_fees,
         )
         .await
     }
 
+    /// Split the selected proofs, reserve them, and persist the saga.
+    ///
+    /// Refuses a basis that no keyset can sign on only once the split shows the
+    /// send swaps, since a pure handover needs no signable keyset, and refuses
+    /// it before the proofs are reserved so nothing has to be compensated.
     async fn internal_prepare(
         mut self,
         amount: Amount,
         opts: SendOptions,
         proofs: Proofs,
         force_swap: bool,
-        active_keyset_id: Id,
+        basis: SplitBasis,
         keyset_fees_and_amounts: &KeysetFeeAndAmounts,
     ) -> Result<SendSaga<'a, Prepared>, Error> {
         let fee_and_amounts = keyset_fees_and_amounts
-            .get(&active_keyset_id)
+            .get(&basis.id)
             .ok_or(Error::UnknownKeySet)?;
         let keyset_fees: HashMap<Id, u64> = keyset_fees_and_amounts
             .iter()
@@ -618,9 +609,7 @@ impl<'a> SendSaga<'a, Initial> {
         let (send_amounts, send_fee) = if opts.include_fee {
             let send_split = amount.split_with_fee(fee_and_amounts)?;
             let send_fee = calculate_fee(
-                &[(active_keyset_id, send_split.len() as u64)]
-                    .into_iter()
-                    .collect(),
+                &[(basis.id, send_split.len() as u64)].into_iter().collect(),
                 &keyset_fees,
             )?;
             (send_split, send_fee)
@@ -653,6 +642,12 @@ impl<'a> SendSaga<'a, Initial> {
                 is_exact_or_offline,
             },
         )?;
+
+        if !split_result.proofs_to_swap.is_empty() {
+            if let Some(verdict) = basis.unsignable {
+                return Err(verdict);
+            }
+        }
 
         let mut proof_ys = split_result.proofs_to_swap.ys()?;
         proof_ys.extend(split_result.proofs_to_send.ys()?);
@@ -808,6 +803,17 @@ impl<'a> SendSaga<'a, Prepared> {
         let send_fee = self.state_data.send_fee;
 
         tracing::info!("Confirming prepared send for operation {}", operation_id);
+
+        if !proofs_to_send.is_empty() {
+            let expired = self.wallet.expired_keyset_ids().await?;
+            if proofs_to_send
+                .iter()
+                .any(|proof| expired.contains(&proof.keyset_id))
+            {
+                self.cancel().await?;
+                return Err(Error::ExpiredKeyset);
+            }
+        }
 
         let logic_res = async {
             let total_send_fee = swap_fee + send_fee;
@@ -993,13 +999,7 @@ impl<'a> SendSaga<'a, Prepared> {
         let operation_id = self.state_data.operation_id;
         tracing::info!("Cancelling prepared send for operation {}", operation_id);
 
-        let mut all_ys = self.state_data.proofs_to_swap.ys()?;
-        all_ys.extend(self.state_data.proofs_to_send.ys()?);
-
-        self.wallet
-            .localstore
-            .update_proofs_state(all_ys, State::Unspent)
-            .await?;
+        self.wallet.localstore.release_proofs(&operation_id).await?;
 
         if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await {
             tracing::warn!(
@@ -1195,12 +1195,14 @@ mod tests {
     };
     use cdk_common::{CurrencyUnit, ProofsMethods};
 
-    use super::{ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga};
+    use super::{
+        ensure_selected_proofs_cover_input_fees, InputFeeCoverageContext, SendSaga, SplitBasis,
+    };
     use crate::nuts::{Proof, SecretKey, SpendingConditions};
     use crate::wallet::send::SendOptions;
     use crate::wallet::test_utils::{
-        create_test_db, create_test_wallet_with_mock, test_keyset_id, test_mint_url, test_proof,
-        test_proof_info, MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
+        test_keyset, test_keyset_id, test_mint_url, test_proof, test_proof_info, MockMintConnector,
     };
     use crate::Amount;
 
@@ -1317,6 +1319,10 @@ mod tests {
         mock_client.reset_default_mint_state();
 
         let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let basis = SplitBasis {
+            id: wallet.active_keyset().await.unwrap().id,
+            unsignable: None,
+        };
         let saga = SendSaga::new(&wallet);
         let prepared = saga
             .internal_prepare(
@@ -1324,7 +1330,7 @@ mod tests {
                 SendOptions::default(),
                 vec![unused_proof, send_8_proof, send_2_proof],
                 false,
-                wallet.active_keyset().await.unwrap().id,
+                basis,
                 &wallet.get_keyset_fees_and_amounts().await.unwrap(),
             )
             .await
@@ -1704,5 +1710,167 @@ mod tests {
 
         assert_eq!(selected.total_amount().unwrap(), Amount::from(12));
         assert_eq!(selected.len(), 3);
+    }
+
+    async fn setup_send_wallet_with_proof(
+        keysets: Vec<crate::nuts::KeySet>,
+        proof_keyset_id: crate::nuts::Id,
+        amount: u64,
+    ) -> (
+        crate::Wallet,
+        Arc<dyn cdk_common::database::WalletDatabase<cdk_common::database::Error> + Send + Sync>,
+        Arc<MockMintConnector>,
+    ) {
+        let db = create_test_db().await;
+        db.update_proofs(
+            vec![test_proof_info(proof_keyset_id, amount, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_mint_keys_response(Ok(keysets));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+
+        (wallet, db, mock_client)
+    }
+
+    /// An offline send hands over proofs the wallet already holds, so it builds
+    /// no outputs and needs no keyset the mint will sign on.
+    #[tokio::test]
+    async fn test_offline_send_succeeds_when_every_active_keyset_is_expired() {
+        let inactive = make_inactive_keyset();
+        let (wallet, _db, _mock) = setup_send_wallet_with_proof(
+            vec![make_expired_keyset(), inactive.clone()],
+            inactive.id,
+            64,
+        )
+        .await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let prepared = SendSaga::new(&wallet)
+            .with_keyset_policy(KeysetLoadPolicy::CacheOnly)
+            .prepare(
+                Amount::from(64),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("offline send needs no signable keyset");
+
+        assert_eq!(prepared.state_data.proofs_to_swap, Vec::new());
+        let (token, _) = prepared.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(64));
+    }
+
+    #[tokio::test]
+    async fn offline_confirm_releases_proofs_that_expired_after_preparation() {
+        // A v1 ID stays the same when the mint updates the expiry metadata.
+        let mut keyset = test_keyset();
+        keyset.id = crate::nuts::Id::v1_from_keys(&keyset.keys);
+        let (wallet, db, mock) =
+            setup_send_wallet_with_proof(vec![keyset.clone()], keyset.id, 64).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+        let prepared = wallet
+            .prepare_send(
+                Amount::from(64),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let operation = prepared.operation_id();
+
+        keyset.final_expiry = Some(1);
+        mock.set_mint_keys_response(Ok(vec![keyset]));
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        assert!(matches!(
+            prepared.confirm(None).await,
+            Err(crate::Error::ExpiredKeyset)
+        ));
+        assert!(mock.captured_swap_requests().is_empty());
+        assert!(wallet.list_transactions(None).await.unwrap().is_empty());
+        assert!(db.get_saga(&operation).await.unwrap().is_none());
+        let proofs = db.get_proofs(None, None, None, None).await.unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].state, State::Unspent);
+        assert!(proofs[0].used_by_operation.is_none());
+    }
+
+    /// The same wallet still cannot complete an online send that has to swap,
+    /// because a swap does build outputs. Preparing reports that the keyset
+    /// expired rather than claiming the wallet has none, and does so before
+    /// reserving anything.
+    #[tokio::test]
+    async fn test_online_send_reports_expiry_when_every_active_keyset_is_expired() {
+        let inactive = make_inactive_keyset();
+        let (wallet, db, _mock) = setup_send_wallet_with_proof(
+            vec![make_expired_keyset(), inactive.clone()],
+            inactive.id,
+            64,
+        )
+        .await;
+
+        let err = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OnlineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a 32 send from a single 64 proof has to swap");
+
+        assert!(
+            matches!(err, crate::Error::ExpiredKeyset),
+            "expected ExpiredKeyset, got: {err:?}"
+        );
+
+        assert!(
+            db.get_incomplete_sagas().await.unwrap().is_empty(),
+            "a send refused at prepare leaves no saga behind"
+        );
+        let unspent = wallet
+            .get_proofs_with(Some(vec![State::Unspent]), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            unspent.total_amount().unwrap(),
+            Amount::from(64),
+            "a send refused at prepare reserves nothing"
+        );
+    }
+
+    /// With no unexpired keyset at all there is nothing to spend.
+    #[tokio::test]
+    async fn test_offline_send_fails_when_every_keyset_is_expired() {
+        let expired = make_expired_keyset();
+        let (wallet, _db, _mock) =
+            setup_send_wallet_with_proof(vec![expired.clone()], expired.id, 64).await;
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        let err = SendSaga::new(&wallet)
+            .with_keyset_policy(KeysetLoadPolicy::CacheOnly)
+            .prepare(
+                Amount::from(64),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("an expired keyset leaves nothing spendable");
+
+        assert!(
+            matches!(err, crate::Error::ExpiredKeyset),
+            "expected ExpiredKeyset, got: {err:?}"
+        );
     }
 }
