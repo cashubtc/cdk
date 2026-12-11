@@ -232,10 +232,11 @@
               ./crates/cdk-ffi/tests
             ]
           ))
-          # crates/cdk-integration-tests/Cargo.toml declares signatory_rotation
-          # explicitly via [[test]], so Cargo checks that path during manifest
-          # loading; postgres-tests also compiles this target.
+          # crates/cdk-integration-tests/Cargo.toml declares these PostgreSQL
+          # suites explicitly via [[test]], so Cargo checks their paths during
+          # manifest loading; postgres-tests also compiles and runs them.
           ./crates/cdk-integration-tests/tests/signatory_rotation.rs
+          ./crates/cdk-integration-tests/tests/replica_postgres.rs
         ];
 
         cleanRootFileset = lib.fileset.fromSource (lib.sources.cleanSource ./.);
@@ -645,6 +646,7 @@
               cargo clippy --profile ci -p cdk-postgres
               cargo test --profile ci -p cdk-postgres --no-run
               cargo test --profile ci -p cdk-integration-tests --test signatory_rotation --no-run
+              cargo test --profile ci -p cdk-integration-tests --test replica_postgres --no-run
             '';
             doc-tests = mkDepsCiLayer "doc-tests" ''
               cargo test --profile ci --lib --workspace --no-run
@@ -1984,6 +1986,8 @@
                   start-postgres
                   cargo test --profile ci -p cdk-postgres -- --test-threads 8
                   cargo test --profile ci -p cdk-integration-tests --test signatory_rotation
+                  # The replica suite needs a live server, so it is ignored by default.
+                  cargo test --profile ci -p cdk-integration-tests --test replica_postgres -- --ignored
                   stop-postgres
                 '';
                 # Unsandboxed builds would otherwise leave the server running.
