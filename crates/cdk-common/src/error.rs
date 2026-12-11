@@ -830,6 +830,7 @@ impl Error {
             | Self::DuplicateInputs
             | Self::DuplicateOutputs
             | Self::BlankOutputAmount
+            | Self::MixedOutputVersions
             | Self::MaxInputsExceeded { .. }
             | Self::MaxOutputsExceeded { .. }
             | Self::DuplicateQuoteIds

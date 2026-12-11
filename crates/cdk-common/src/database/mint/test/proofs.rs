@@ -235,7 +235,9 @@ where
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.add_input_digests(&[(y, digest)]).await.unwrap();
     tx.rollback().await.unwrap();
-    assert!(db.get_input_digests(&[y]).await.unwrap().is_empty());
+    let states = db.get_proof_states_with_witnesses(&[y]).await.unwrap();
+    assert_eq!(states[0].as_ref().unwrap().state, State::Unspent);
+    assert_eq!(states[0].as_ref().unwrap().input_digest, None);
 
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     let mut acquired = tx.get_proofs(&[y]).await.unwrap();
@@ -244,10 +246,11 @@ where
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(
-        db.get_input_digests(&[y]).await.unwrap().get(&y),
-        Some(&digest)
-    );
+    let states = db.get_proof_states_with_witnesses(&[y]).await.unwrap();
+    let ps = states[0].as_ref().unwrap();
+    assert_eq!(ps.state, State::Pending);
+    assert_eq!(ps.witness, proof.witness);
+    assert_eq!(ps.input_digest, Some(digest));
     assert_eq!(
         db.get_proofs_states(&[y]).await.unwrap(),
         vec![Some(State::Pending)]
@@ -261,14 +264,20 @@ where
     tx.remove_proofs(&[y], None).await.unwrap();
     tx.rollback().await.unwrap();
     assert_eq!(
-        db.get_input_digests(&[y]).await.unwrap().get(&y),
-        Some(&digest)
+        db.get_proof_states_with_witnesses(&[y]).await.unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .input_digest,
+        Some(digest)
     );
 
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     tx.remove_proofs(&[y], None).await.unwrap();
     tx.commit().await.unwrap();
-    assert!(db.get_input_digests(&[y]).await.unwrap().is_empty());
+    assert_eq!(
+        db.get_proof_states_with_witnesses(&[y]).await.unwrap(),
+        vec![None]
+    );
     assert_eq!(db.get_proofs_by_ys(&[y]).await.unwrap(), vec![None]);
 
     let mut tx = Database::begin_transaction(&db).await.unwrap();
@@ -290,12 +299,11 @@ where
         .unwrap();
     tx.commit().await.unwrap();
 
-    let states = db.get_proofs_states(&[y]).await.unwrap();
-    assert_eq!(states, vec![Some(State::Spent)]);
-    assert_eq!(
-        db.get_input_digests(&[y]).await.unwrap().get(&y),
-        Some(&digest)
-    );
+    let states = db.get_proof_states_with_witnesses(&[y]).await.unwrap();
+    let ps = states[0].as_ref().unwrap();
+    assert_eq!(ps.state, State::Spent);
+    assert_eq!(ps.witness, proof.witness);
+    assert_eq!(ps.input_digest, Some(digest));
     assert_eq!(db.get_proofs_by_ys(&[y]).await.unwrap(), vec![Some(proof)]);
 }
 
@@ -326,21 +334,27 @@ where
         .collect::<Vec<_>>();
 
     let mut tx = Database::begin_transaction(&db).await.unwrap();
-    tx.add_proofs(
-        proofs,
-        &ys,
-        None,
-        &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
-    )
-    .await
-    .unwrap();
+    let mut acquired = tx
+        .add_proofs(
+            proofs,
+            &ys,
+            None,
+            &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+        )
+        .await
+        .unwrap();
     tx.add_input_digests(&digests).await.unwrap();
+    tx.update_proofs_state(&mut acquired, State::Pending)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
-    let stored = db.get_input_digests(&ys).await.unwrap();
+    let stored = db.get_proof_states_with_witnesses(&ys).await.unwrap();
     assert_eq!(stored.len(), digests.len());
-    for (y, digest) in &digests {
-        assert_eq!(stored.get(y), Some(digest));
+    for (entry, (_, digest)) in stored.iter().zip(&digests) {
+        let ps = entry.as_ref().unwrap();
+        assert_eq!(ps.state, State::Pending);
+        assert_eq!(ps.input_digest, Some(*digest));
     }
 
     let unknown = BlsG1PublicKey::hash_to_curve(b"never stored");
@@ -362,10 +376,19 @@ where
         .await
         .is_err());
     tx.rollback().await.unwrap();
-    assert_eq!(
-        db.get_input_digests(&[ys[0]]).await.unwrap().get(&ys[0]),
-        Some(&digests[0].1)
-    );
+    let check = db
+        .get_proof_states_with_witnesses(&[ys[0], unknown_y, ys[0]])
+        .await
+        .unwrap();
+    assert_eq!(check.len(), 3);
+    assert_eq!(check[0].as_ref().unwrap().input_digest, Some(digests[0].1));
+    assert_eq!(check[1], None);
+    assert_eq!(check[2].as_ref().unwrap().input_digest, Some(digests[0].1));
+    assert!(db
+        .get_proof_states_with_witnesses(&[])
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// Test updating proofs states
@@ -1658,11 +1681,132 @@ where
         .iter()
         .any(|p| p.witness == Some(script_path_witness.clone())));
 
-    // Verify transactional get_proofs (uses sql_row_to_proof)
+    // Verify transactional get_proofs (uses sql_row_to_proof_with_state;
+    // rows are returned in `ORDER BY y`, not necessarily input `ys` order).
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     let in_tx = tx.get_proofs(&ys).await.unwrap();
     assert_eq!(in_tx.len(), 2);
-    assert_eq!(in_tx[0].witness, Some(key_path_witness));
-    assert_eq!(in_tx[1].witness, Some(script_path_witness));
+    assert!(in_tx
+        .iter()
+        .any(|p| p.witness == Some(key_path_witness.clone())));
+    assert!(in_tx
+        .iter()
+        .any(|p| p.witness == Some(script_path_witness.clone())));
     tx.rollback().await.unwrap();
+}
+
+/// Shared contract test for `ProofsDatabase::get_proof_states_with_witnesses`
+/// covering pre-v3 vs v3 witness/digest exposure across states, missing Ys,
+/// and duplicate Y ordering.
+pub async fn get_proof_states_with_witnesses_contract<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    use cashu::nuts::nut10::nutroot::RawNutrootWitness;
+    use cashu::nuts::{HTLCWitness, Witness};
+
+    let v1_keyset = setup_keyset(&db).await;
+    let v3_keyset = setup_bls_keyset(&db).await;
+
+    let v1_witness = Witness::HTLCWitness(HTLCWitness {
+        preimage: "deadbeef".to_string(),
+        signatures: None,
+    });
+    let v3_raw = r#"{"signatures":["8e78d060669184b2aad25d26dc7b332c3c75c4f669d3cfcb39c203e84ebaa8db61e8b28e161b2009b524c3bd8f554aaa498e7bf583b2870948b2c17bbca0dc7e"]}"#;
+    let v3_witness = Witness::Nutroot(RawNutrootWitness::new(v3_raw.to_string()).unwrap());
+
+    let v1_proof = Proof {
+        amount: Amount::from(16),
+        keyset_id: v1_keyset,
+        secret: Secret::generate(),
+        c: SecretKey::generate().public_key().into(),
+        witness: Some(v1_witness.clone()),
+        dleq: None,
+        p2pk_e: None,
+        spend_info: None,
+    };
+    let v3_proof = Proof {
+        amount: Amount::from(32),
+        keyset_id: v3_keyset,
+        secret: Secret::from_point(&SecretKey::generate().public_key()),
+        c: BlsG1PublicKey::hash_to_curve(b"contract_v3_proof").into(),
+        witness: Some(v3_witness.clone()),
+        dleq: None,
+        p2pk_e: None,
+        spend_info: None,
+    };
+    let v1_y = v1_proof.y().unwrap();
+    let v3_y = v3_proof.y().unwrap();
+    let missing_y = Proof {
+        amount: Amount::from(1),
+        keyset_id: v3_keyset,
+        secret: Secret::from_point(&SecretKey::generate().public_key()),
+        c: BlsG1PublicKey::hash_to_curve(b"missing_v3_proof").into(),
+        witness: None,
+        dleq: None,
+        p2pk_e: None,
+        spend_info: None,
+    }
+    .y()
+    .unwrap();
+    let digest = [0x42u8; 32];
+
+    // Insert both proofs as Pending (plus input_digest on v3).
+    {
+        let mut tx = Database::begin_transaction(&db).await.unwrap();
+        let mut acquired = tx
+            .add_proofs(
+                vec![v1_proof, v3_proof],
+                &[v1_y, v3_y],
+                None,
+                &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+            )
+            .await
+            .unwrap();
+        tx.add_input_digests(&[(v3_y, digest)]).await.unwrap();
+        tx.update_proofs_state(&mut acquired, State::Pending)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // While Pending: pre-v3 hides witness; v3 exposes witness and input_digest.
+    let pending = db
+        .get_proof_states_with_witnesses(&[v1_y, missing_y, v3_y, v3_y])
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 4);
+    let p_v1 = pending[0].as_ref().unwrap();
+    assert_eq!(p_v1.state, State::Pending);
+    assert_eq!(p_v1.witness, None);
+    assert_eq!(p_v1.input_digest, None);
+    assert_eq!(pending[1], None);
+    for p_v3 in [pending[2].as_ref().unwrap(), pending[3].as_ref().unwrap()] {
+        assert_eq!(p_v3.state, State::Pending);
+        assert_eq!(p_v3.witness, Some(v3_witness.clone()));
+        assert_eq!(p_v3.input_digest, Some(digest));
+    }
+
+    // Transition both to Spent: both expose their witnesses; only v3 has input_digest.
+    {
+        let mut tx = Database::begin_transaction(&db).await.unwrap();
+        let mut acquired = tx.get_proofs(&[v1_y, v3_y]).await.unwrap();
+        tx.update_proofs_state(&mut acquired, State::Spent)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let spent = db
+        .get_proof_states_with_witnesses(&[v1_y, v3_y])
+        .await
+        .unwrap();
+    let s_v1 = spent[0].as_ref().unwrap();
+    assert_eq!(s_v1.state, State::Spent);
+    assert_eq!(s_v1.witness, Some(v1_witness));
+    assert_eq!(s_v1.input_digest, None);
+    let s_v3 = spent[1].as_ref().unwrap();
+    assert_eq!(s_v3.state, State::Spent);
+    assert_eq!(s_v3.witness, Some(v3_witness));
+    assert_eq!(s_v3.input_digest, Some(digest));
 }

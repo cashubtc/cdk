@@ -559,19 +559,26 @@ where
         .collect::<Result<Vec<_>, _>>()?)
     }
 
-    async fn get_input_digests(
+    async fn get_proofs_states(&self, ys: &[ProofId]) -> Result<Vec<Option<State>>, Self::Err> {
+        let conn = self.pool.acquire().await?;
+        let current_states = get_current_states(&conn, ys, false).await?;
+
+        Ok(ys.iter().map(|y| current_states.get(y).copied()).collect())
+    }
+
+    async fn get_proof_states_with_witnesses(
         &self,
         ys: &[ProofId],
-    ) -> Result<HashMap<ProofId, [u8; 32]>, Self::Err> {
+    ) -> Result<Vec<Option<cdk_common::nuts::ProofState>>, Self::Err> {
         if ys.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let conn = self.pool.acquire().await?;
-        query(
+        let states: HashMap<ProofId, cdk_common::nuts::ProofState> = query(
             r#"
-            SELECT y, input_digest
+            SELECT y, keyset_id, state, witness, input_digest
             FROM proof
-            WHERE y IN (:ys) AND input_digest IS NOT NULL
+            WHERE y IN (:ys)
             "#,
         )?
         .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
@@ -579,22 +586,50 @@ where
         .await?
         .into_iter()
         .map(|row| {
-            let y = column_as_string!(&row[0], ProofId::from_hex, ProofId::from_slice);
-            let digest = column_as_string!(&row[1]);
-            let digest = cdk_common::util::hex::decode(&digest)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or_else(|| Error::Internal("Invalid stored input digest".to_string()))?;
-            Ok((y, digest))
+            unpack_into!(
+                let (y, keyset_id, state, witness, input_digest) = row
+            );
+            let y = sql_column_to_y(y)?;
+            let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+            let state = column_as_nullable_string!(state)
+                .and_then(|s| State::from_str(&s).ok())
+                .unwrap_or(State::Pending);
+            let exposes_witness = match state {
+                State::Spent => true,
+                State::Pending => y.is_v3(),
+                _ => false,
+            };
+            let (witness, input_digest) = match exposes_witness {
+                true => {
+                    let witness =
+                        parse_stored_witness(column_as_nullable_string!(witness), &keyset_id);
+                    let input_digest = column_as_nullable_string!(input_digest)
+                        .map(|hex| {
+                            cdk_common::util::hex::decode(&hex)
+                                .ok()
+                                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                                .ok_or_else(|| {
+                                    Error::Internal("Invalid stored input digest".to_string())
+                                })
+                        })
+                        .transpose()?;
+                    (witness, input_digest)
+                }
+                false => (None, None),
+            };
+            Ok((
+                y,
+                cdk_common::nuts::ProofState {
+                    y,
+                    state,
+                    witness,
+                    input_digest,
+                },
+            ))
         })
-        .collect()
-    }
+        .collect::<Result<HashMap<_, _>, Error>>()?;
 
-    async fn get_proofs_states(&self, ys: &[ProofId]) -> Result<Vec<Option<State>>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        let current_states = get_current_states(&conn, ys, false).await?;
-
-        Ok(ys.iter().map(|y| current_states.get(y).copied()).collect())
+        Ok(ys.iter().map(|y| states.get(y).cloned()).collect())
     }
 
     async fn get_proofs_by_keyset_id(

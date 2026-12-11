@@ -560,16 +560,22 @@ pub trait ProofsDatabase {
     /// ys that are not stored.
     async fn get_proofs_by_ys(&self, ys: &[ProofId]) -> Result<Vec<Option<Proof>>, Self::Err>;
 
-    /// Get the recorded input digests of v3 proofs, by y
-    async fn get_input_digests(
-        &self,
-        ys: &[ProofId],
-    ) -> Result<HashMap<ProofId, [u8; 32]>, Self::Err>;
     /// Get ys by quote id
     async fn get_proof_ys_by_quote_id(&self, quote_id: &QuoteId)
         -> Result<Vec<ProofId>, Self::Err>;
     /// Get [`Proofs`] state
     async fn get_proofs_states(&self, ys: &[ProofId]) -> Result<Vec<Option<State>>, Self::Err>;
+
+    /// Get each proof's stored NUT-07 state, witness, and input digest in one query.
+    ///
+    /// Returns one entry per requested `y`, in the same order, with `None` for
+    /// proofs that are not stored. Witnesses and input digests are populated
+    /// only when the stored state exposes them (`State::Spent`, or
+    /// `State::Pending` for v3 proofs).
+    async fn get_proof_states_with_witnesses(
+        &self,
+        ys: &[ProofId],
+    ) -> Result<Vec<Option<crate::nuts::ProofState>>, Self::Err>;
 
     /// Get [`Proofs`] by state
     async fn get_proofs_by_keyset_id(

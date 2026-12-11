@@ -17,11 +17,11 @@ use cdk_common::{
     Amount, BlindSignature, CurrencyUnit, MeltQuoteBolt11Response, MeltQuoteBolt12Response,
     MeltQuoteOnchainResponse, MeltQuoteResponse, MeltQuoteState, MintQuoteBolt11Response,
     MintQuoteBolt12Response, MintQuoteCustomResponse, MintQuoteOnchainResponse, MintQuoteState,
-    NotificationPayload, ProofId, ProofState, QuoteId, State,
+    NotificationPayload, ProofId, ProofState, QuoteId,
 };
 use cdk_signatory::signatory::Signatory;
 
-use super::check_spendable::{assemble_proof_states, exposes_witness};
+use super::check_spendable::{exposes_witness, load_proof_states};
 use super::Mint;
 use crate::event::MintEvent;
 
@@ -210,19 +210,9 @@ impl MintPubSubSpec {
         }
 
         if !public_keys.is_empty() {
-            // Use the same default for missing states as `check_state`.
-            let states: Vec<(ProofId, State)> = public_keys
-                .iter()
-                .zip(
-                    self.db
-                        .get_proofs_states(public_keys.as_slice())
-                        .await
-                        .map_err(|e| e.to_string())?,
-                )
-                .map(|(y, state)| (*y, state.unwrap_or(State::Unspent)))
-                .collect();
+            // Use the same single-query snapshot and Unspent default as `check_state`.
             to_return.extend(
-                assemble_proof_states(&self.db, &states)
+                load_proof_states(&self.db, public_keys.as_slice())
                     .await
                     .map_err(|e| e.to_string())?
                     .into_iter()
@@ -373,10 +363,42 @@ impl PubSubManager {
         if self.active_subscribers() == 0 {
             return;
         }
-        let states: Vec<(ProofId, cdk_common::State)> = ys.iter().map(|y| (*y, state)).collect();
-        match assemble_proof_states(&self.1, &states).await {
-            Ok(proof_states) => {
-                self.proof_states(proof_states);
+        let ys_needing_witness: Vec<ProofId> = ys
+            .iter()
+            .copied()
+            .filter(|y| exposes_witness(y, state))
+            .collect();
+        let plain: Vec<ProofState> = ys
+            .iter()
+            .filter(|y| !exposes_witness(y, state))
+            .map(|y| ProofState::from((*y, state)))
+            .collect();
+        if ys_needing_witness.is_empty() {
+            self.proof_states(plain);
+            return;
+        }
+        match self
+            .1
+            .get_proof_states_with_witnesses(&ys_needing_witness)
+            .await
+        {
+            Ok(stored) => {
+                let mut events = plain;
+                for proof_state in stored.into_iter().flatten() {
+                    // Skip rows whose state no longer exposes the witness (e.g.
+                    // a concurrent rollback/re-insert race) or v3 rows missing
+                    // either witness or input_digest.
+                    if !exposes_witness(&proof_state.y, proof_state.state) {
+                        continue;
+                    }
+                    if proof_state.is_v3()
+                        && (proof_state.witness.is_none() || proof_state.input_digest.is_none())
+                    {
+                        continue;
+                    }
+                    events.push(proof_state);
+                }
+                self.proof_states(events);
             }
             Err(err) => {
                 tracing::error!(
@@ -385,11 +407,7 @@ impl PubSubManager {
                     state,
                     err
                 );
-                self.proof_states(
-                    ys.iter()
-                        .filter(|y| !exposes_witness(y, state))
-                        .map(|y| (*y, state)),
-                );
+                self.proof_states(plain);
             }
         }
     }
@@ -570,7 +588,7 @@ mod tests {
         SettingsResponse, WaitPaymentResponse,
     };
     use cdk_common::subscription::Params;
-    use cdk_common::QuoteId;
+    use cdk_common::{QuoteId, State};
     use futures::Stream;
     use tokio::sync::Notify;
     use tokio::time::timeout;

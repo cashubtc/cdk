@@ -526,6 +526,7 @@ pub struct SupportedSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Nut10Settings {
     /// Setting supported
+    #[serde(default)]
     pub supported: bool,
     /// Nutroot leaf types understood
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -945,7 +946,6 @@ mod tests {
         assert!(supported_units.contains(&&CurrencyUnit::Eur));
         assert!(supported_units.contains(&&CurrencyUnit::Usd));
     }
-
     #[test]
     fn test_mint_info_ignores_unknown_top_level_and_method_options() {
         let mint_info_str = r#"{
@@ -990,5 +990,14 @@ mod tests {
         assert_eq!(info.nuts.nut04.methods[0].options, None);
         assert_eq!(info.nuts.nut05.methods[0].options, None);
         assert_eq!(info.nuts.nut05.methods[1].options, None);
+    }
+
+    #[test]
+    fn nut10_settings_deserializes_leaves_without_supported_flag() {
+        let settings: Nut10Settings =
+            serde_json::from_str(r#"{"leaves":["0001","0002","0003","0004"]}"#).unwrap();
+        assert!(!settings.supported);
+        assert!(settings.supports_leaf("0001"));
+        assert!(settings.supports_leaf("0004"));
     }
 }

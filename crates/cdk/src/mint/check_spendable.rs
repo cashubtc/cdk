@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use cdk_common::database::{self, DynMintDatabase};
 use cdk_common::ProofId;
 use tracing::instrument;
@@ -19,44 +17,23 @@ pub(crate) fn exposes_witness(y: &ProofId, state: State) -> bool {
     }
 }
 
-/// Build the NUT-07 state of each proof, with the witness and input digest
-/// its state exposes
+/// Load the NUT-07 state of each proof, with the witness and input digest
+/// its state exposes, in a single consistent database query.
 ///
-/// HTTP check-state, subscription backfill and live proof-state
-/// notifications all report states built here, so they agree.
-pub(crate) async fn assemble_proof_states(
+/// HTTP check-state and subscription backfill both report states loaded here,
+/// so they agree and cannot observe torn `(state, witness, input_digest)` rows.
+pub(crate) async fn load_proof_states(
     db: &DynMintDatabase,
-    states: &[(ProofId, State)],
+    ys: &[ProofId],
 ) -> Result<Vec<ProofState>, database::Error> {
-    let mut ys_needing_witness: Vec<ProofId> = states
+    if ys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored = db.get_proof_states_with_witnesses(ys).await?;
+    Ok(ys
         .iter()
-        .filter(|(y, state)| exposes_witness(y, *state))
-        .map(|(y, _)| *y)
-        .collect();
-    ys_needing_witness.sort();
-    ys_needing_witness.dedup();
-
-    let (witnesses, digests): (HashMap<_, _>, HashMap<_, _>) = match ys_needing_witness.is_empty() {
-        true => (HashMap::new(), HashMap::new()),
-        false => {
-            let witnesses = ys_needing_witness
-                .iter()
-                .zip(db.get_proofs_by_ys(&ys_needing_witness).await?)
-                .filter_map(|(y, proof)| proof.map(|proof| (*y, proof.witness)))
-                .collect();
-            let digests = db.get_input_digests(&ys_needing_witness).await?;
-            (witnesses, digests)
-        }
-    };
-
-    Ok(states
-        .iter()
-        .map(|(y, state)| ProofState {
-            y: *y,
-            state: *state,
-            witness: witnesses.get(y).cloned().flatten(),
-            input_digest: digests.get(y).copied(),
-        })
+        .zip(stored)
+        .map(|(y, state)| state.unwrap_or_else(|| ProofState::from((*y, State::Unspent))))
         .collect())
 }
 
@@ -88,20 +65,12 @@ impl Mint {
             });
         }
 
-        let states = self.localstore.get_proofs_states(&check_state.ys).await?;
+        let proof_states = load_proof_states(&self.localstore, &check_state.ys).await?;
 
-        if check_state.ys.len() != states.len() {
+        if check_state.ys.len() != proof_states.len() {
             tracing::error!("Database did not return states for all proofs");
             return Err(Error::UnknownPaymentState);
         }
-
-        let states: Vec<(ProofId, State)> = check_state
-            .ys
-            .iter()
-            .zip(states)
-            .map(|(y, state)| (*y, state.unwrap_or(State::Unspent)))
-            .collect();
-        let proof_states = assemble_proof_states(&self.localstore, &states).await?;
 
         Ok(CheckStateResponse {
             states: proof_states,

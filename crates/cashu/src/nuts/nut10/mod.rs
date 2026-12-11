@@ -429,6 +429,9 @@ pub trait SpendingConditionVerification {
             "verify_inputs_individually() called on SIG_ALL. This shouldn't happen"
         );
         for proof in self.inputs() {
+            if proof.keyset_id.get_version() == crate::nuts::nut02::KeySetVersion::Version02 {
+                continue;
+            }
             if !proof.secret.looks_like_nut10() {
                 continue;
             }
@@ -704,5 +707,21 @@ mod tests {
         };
 
         assert!(!request.has_at_least_one_sig_all().unwrap());
+    }
+
+    #[test]
+    fn test_verify_spending_conditions_skips_v3_inputs() {
+        let mut proof = p2pk_proof_with_sig_flag(SigFlag::SigAll);
+        proof.keyset_id =
+            Id::from_str("02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap();
+        let request = TestSpendRequest {
+            inputs: vec![proof].into_iter().collect(),
+        };
+
+        // Must skip v3 inputs in both SIG_ALL detection and individual verification
+        // without hitting the SIG_ALL debug assertion or running legacy P2PK checks.
+        assert!(!request.has_at_least_one_sig_all().unwrap());
+        assert!(request.verify_spending_conditions().is_ok());
     }
 }

@@ -6028,3 +6028,75 @@ async fn test_v3_internal_melt_spent_notification_carries_witness() {
         assert!(spent.contains(http), "input {index}");
     }
 }
+
+#[tokio::test]
+async fn test_v3_onchain_melt_binds_fee_index() {
+    use cdk_common::nuts::nut02::KeySetVersion;
+    use cdk_common::nuts::MeltRequest;
+
+    use crate::test_helpers::mint::{mint_v3_test_proofs, sign_v3_inputs};
+
+    let mint = create_test_mint().await.unwrap();
+    mint.rotate_keyset_by_version(
+        CurrencyUnit::Sat,
+        (0..32).map(|i| 2u64.pow(i)).collect(),
+        0,
+        KeySetVersion::Version02,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let quote = create_test_onchain_melt_quote(&mint).await;
+    let (proofs, keys) = mint_v3_test_proofs(&mint, Amount::from(9_500))
+        .await
+        .unwrap();
+
+    // Signed for fee_index = 1, submitted with fee_index = 0 -> rejected (20008).
+    let mut wrong_request = MeltRequest::new(quote.id.clone(), proofs.clone(), None).fee_index(0);
+    let wrong_tx = MeltRequest::new(quote.id.clone(), proofs.clone(), None)
+        .fee_index(1)
+        .transaction(Amount::from(9_500))
+        .unwrap();
+    sign_v3_inputs(&wrong_tx, wrong_request.inputs_mut(), &keys).unwrap();
+    let verification = mint.verify_inputs(wrong_request.inputs()).await.unwrap();
+    let saga = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    );
+    let err = saga
+        .setup_melt(
+            &wrong_request,
+            verification,
+            PaymentMethod::Known(KnownMethod::Onchain),
+        )
+        .await
+        .err()
+        .expect("mismatched fee_index must be rejected");
+    assert!(
+        matches!(err, cdk_common::Error::SignatureMissingOrInvalid),
+        "{err:?}"
+    );
+
+    // Signed for fee_index = 0 and amount + fee_reserve (9_000 + 500 = 9_500) -> accepted.
+    let mut request = MeltRequest::new(quote.id.clone(), proofs, None).fee_index(0);
+    let tx = request.transaction(Amount::from(9_500)).unwrap();
+    sign_v3_inputs(&tx, request.inputs_mut(), &keys).unwrap();
+    let verification = mint.verify_inputs(request.inputs()).await.unwrap();
+    let saga = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    );
+    let setup = saga
+        .setup_melt(
+            &request,
+            verification,
+            PaymentMethod::Known(KnownMethod::Onchain),
+        )
+        .await
+        .expect("v3 onchain melt with matching fee_index witness must succeed");
+    assert_eq!(setup.state_data.quote.selected_fee_index, Some(0));
+    assert_eq!(setup.state_data.quote.fee_reserve().value(), 500);
+}

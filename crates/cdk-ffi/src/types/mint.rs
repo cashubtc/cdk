@@ -502,6 +502,7 @@ pub struct Nuts {
     /// NUT10 Settings - Spending conditions
     pub nut10_supported: bool,
     /// NUT10 nutroot leaf types the mint understands (v3 keysets)
+    #[serde(default)]
     pub nut10_leaves: Vec<String>,
     /// NUT11 Settings - Pay to Public Key Hash
     pub nut11_supported: bool,
@@ -1137,5 +1138,29 @@ mod tests {
 
         let result = cdk::nuts::MintInfo::try_from(ffi_mint_info);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn decode_nuts_accepts_legacy_json_without_nut10_leaves() {
+        let legacy_json = r#"{
+            "nut04": {"methods": [], "disabled": false},
+            "nut05": {"methods": [], "disabled": false},
+            "nut07_supported": true,
+            "nut08_supported": false,
+            "nut09_supported": false,
+            "nut10_supported": true,
+            "nut11_supported": true,
+            "nut12_supported": true,
+            "nut14_supported": false,
+            "nut20_supported": false,
+            "nut21": null,
+            "nut22": null,
+            "nut29": {"max_batch_size": null, "methods": null},
+            "mint_units": [],
+            "melt_units": []
+        }"#;
+        let decoded = decode_nuts(legacy_json.to_string()).expect("legacy nuts json should decode");
+        assert!(decoded.nut10_supported);
+        assert!(decoded.nut10_leaves.is_empty());
     }
 }

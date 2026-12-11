@@ -162,10 +162,32 @@ where
         .collect()
 }
 
+/// Check every quote witness against [`MAX_V3_WITNESS_LEN`] before parsing.
+fn check_v3_quote_witness_lens(entries: &[QuoteEntry]) -> Result<(), Error> {
+    for entry in entries {
+        if let Some(sig) = entry.signature.as_deref() {
+            if sig.len() > crate::mint::nutroot::MAX_V3_WITNESS_LEN {
+                tracing::warn!(
+                    "v3 mint quote {} witness exceeds max length: {} > {}",
+                    entry.quote_id,
+                    sig.len(),
+                    crate::mint::nutroot::MAX_V3_WITNESS_LEN
+                );
+                return Err(Error::ProofContentTooLarge {
+                    actual: sig.len(),
+                    max: crate::mint::nutroot::MAX_V3_WITNESS_LEN,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify each quote input of a v3 mint transaction: the transcript binds
 /// every quote's `states` entry, and each quote's witness signs its input
 /// digest.
 fn verify_v3_quote_inputs(transaction: &Transaction, entries: &[QuoteEntry]) -> Result<(), Error> {
+    check_v3_quote_witness_lens(entries)?;
     let now = unix_time();
     for (index, entry) in entries.iter().enumerate() {
         verify_quote_input(transaction, index, entry.signature.as_deref(), now).map_err(|err| {
@@ -1105,6 +1127,7 @@ impl Mint {
             // lock that the quotes still bind what was verified here.
             let v3_quote_states = match v3_outputs {
                 true => {
+                    check_v3_quote_witness_lens(&quote_entries)?;
                     let states = v3_quote_input_states(
                         quote_ids.iter().map(|quote_id| quote_map.get(quote_id)),
                     )?;
