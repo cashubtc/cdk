@@ -319,3 +319,57 @@ fn quoted_or_escaped_schema_records_the_legacy_literal_name() {
         assert_eq!(config.legacy_schema.as_deref(), legacy, "{input}");
     }
 }
+
+#[test]
+fn dead_connections_are_detected_within_a_minute_by_default() {
+    let config = PgConfig::from("host=localhost user=cdk dbname=cdk");
+    let (driver, _) = config.driver_config().expect("valid configuration");
+    assert!(driver.get_keepalives());
+    assert_eq!(driver.get_keepalives_idle(), DEFAULT_KEEPALIVES_IDLE);
+    assert_eq!(
+        driver.get_tcp_user_timeout(),
+        Some(&DEFAULT_TCP_USER_TIMEOUT)
+    );
+}
+
+#[test]
+fn connection_string_overrides_keepalive_defaults() {
+    let config =
+        PgConfig::from("host=localhost user=cdk dbname=cdk keepalives_idle=90 tcp_user_timeout=5");
+    let (driver, _) = config.driver_config().expect("valid configuration");
+    assert_eq!(driver.get_keepalives_idle(), Duration::from_secs(90));
+    assert_eq!(driver.get_tcp_user_timeout(), Some(&Duration::from_secs(5)));
+}
+
+#[test]
+fn explicit_driver_default_keepalives_idle_is_preserved() {
+    for input in [
+        "host=localhost user=cdk dbname=cdk keepalives_idle=7200",
+        "postgres://cdk@localhost/cdk?keepalives_idle=7200",
+        "postgres://cdk@localhost/cdk?%6beepa%6cives_idle=7200",
+        "postgres://cdk@localhost/cdk?keepalives_idle=7200 schema=mint",
+    ] {
+        let config = PgConfig::from(input);
+        let (driver, _) = config.driver_config().expect("valid configuration");
+        assert_eq!(
+            driver.get_keepalives_idle(),
+            Duration::from_secs(7200),
+            "{input}"
+        );
+    }
+
+    // Text resembling `keepalives_idle=` inside credentials must not suppress
+    // the CDK default.
+    for input in [
+        "host=localhost user=cdk password='keepalives_idle=7200' dbname=cdk",
+        "postgres://cdk:keepalives_idle=7200@localhost/cdk",
+    ] {
+        let config = PgConfig::from(input);
+        let (driver, _) = config.driver_config().expect("valid configuration");
+        assert_eq!(
+            driver.get_keepalives_idle(),
+            DEFAULT_KEEPALIVES_IDLE,
+            "{input}"
+        );
+    }
+}

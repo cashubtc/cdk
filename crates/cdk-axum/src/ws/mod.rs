@@ -294,8 +294,21 @@ async fn serve_messages(
     context: &mut WsContext,
     subscriber: &mut mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>,
 ) {
-    loop {
+    let mut database_status = context
+        .state
+        .mint
+        .pubsub_manager()
+        .database_notification_status();
+    while *database_status.borrow() != Some(false) {
         tokio::select! {
+            Ok(()) = database_status.changed() => {
+                // Re-subscribe from the current database state after a listener gap.
+                let _ = socket.send(Message::Close(Some(CloseFrame {
+                    code: axum::extract::ws::close_code::RESTART,
+                    reason: "mint state subscription restarted".into(),
+                }))).await;
+                break;
+            }
             Some((sub_id, payload)) = subscriber.recv() => {
                 if !context.subscriptions.contains_key(&sub_id) {
                     // It may be possible an incoming message has come from a dropped Subscriptions that has not yet been

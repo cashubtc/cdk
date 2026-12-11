@@ -595,6 +595,25 @@ fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
 }
 
 fn validate_database_config(settings: &config::Settings) -> Result<()> {
+    if settings.info.postgres_state_notifications
+        && settings.database.engine != DatabaseEngine::Postgres
+    {
+        bail!("info.postgres_state_notifications requires the PostgreSQL database engine");
+    }
+    if settings.info.postgres_state_notifications
+        && matches!(
+            settings.info.http_cache.backend,
+            cdk_axum::cache::Backend::Memory
+        )
+    {
+        // Each replica would keep its own NUT-19 cache, so a retried swap,
+        // mint or melt that reaches another replica is executed again instead
+        // of answered from the cache, and fails as already spent or issued.
+        tracing::warn!(
+            "info.postgres_state_notifications is enabled with the in-memory HTTP cache; \
+             replicas do not share cached NUT-19 responses. Use the Redis cache backend."
+        );
+    }
     if settings.database.engine == DatabaseEngine::Postgres {
         let pg_config = settings.database.postgres.as_ref().ok_or_else(|| {
             anyhow!("PostgreSQL configuration is required when using PostgreSQL engine")
@@ -1954,9 +1973,10 @@ async fn reconcile_canonical_configuration(
         "cdk-mintd".to_string(),
         CARGO_PKG_VERSION.unwrap_or("Unknown").to_string(),
     );
-    let mut stored_mint_info = mint.mint_info().await?;
-    stored_mint_info.version = Some(mint_version);
-    mint.set_mint_info(stored_mint_info).await?;
+    // A peer may be applying an operator update to the same document, so only
+    // the version is changed, against the latest stored value.
+    mint.update_mint_info(|info| info.version = Some(mint_version.clone()))
+        .await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
 }
@@ -2756,6 +2776,10 @@ async fn run_mintd_with_database_and_shutdown(
     .await?;
 
     tracing::debug!("Mint built from builder.");
+
+    if settings.info.postgres_state_notifications {
+        mint.pubsub_manager().enable_database_notifications();
+    }
 
     start_services_with_shutdown(
         mint.clone(),

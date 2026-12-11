@@ -24,6 +24,24 @@ pub trait DatabaseExecutor: Debug + Sync + Send {
     /// Database driver name
     fn name() -> &'static str;
 
+    /// Whether several processes may share this database and coordinate through it.
+    ///
+    /// Backends that return true must provide a database clock shared by all
+    /// processes and transaction-scoped row locking. Mints then coordinate swap
+    /// recovery with leases written against that clock.
+    fn supports_shared_access() -> bool {
+        false
+    }
+
+    /// Statement that serializes migrations of the current schema across processes.
+    ///
+    /// It runs first inside the migration transaction, and its lock must be held
+    /// until that transaction ends. Backends whose transactions already exclude
+    /// concurrent writers return `None`.
+    fn migration_lock_statement() -> Option<&'static str> {
+        None
+    }
+
     /// Executes a query and returns the affected rows
     async fn execute(&self, statement: Statement) -> Result<usize, Error>;
 
@@ -97,6 +115,14 @@ pub trait SqlBackend: Clone + Debug + Send + Sync + 'static {
     /// Begin a transaction for bootstrap and migrations.
     async fn begin_migration(&self) -> Result<Self::Transaction, Error> {
         self.begin_transaction().await
+    }
+
+    /// Open the backend's stream of committed mint state changes, if it has one.
+    #[cfg(feature = "mint")]
+    async fn subscribe_to_mint_state(
+        &self,
+    ) -> Result<Option<cdk_common::database::mint::MintStateChanges>, Error> {
+        Ok(None)
     }
 }
 
@@ -252,6 +278,14 @@ where
 {
     fn name() -> &'static str {
         "Transaction"
+    }
+
+    fn supports_shared_access() -> bool {
+        DB::supports_shared_access()
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        DB::migration_lock_statement()
     }
 
     /// Executes a query and returns the affected rows

@@ -5,8 +5,10 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use cdk_common::common::PaymentProcessorKey;
+use cdk_common::database::mint::{MintStateChange, MintStateChanges};
 use cdk_common::database::DynMintDatabase;
 use cdk_common::mint::{MeltQuote, MintQuote};
 use cdk_common::nut17::NotificationId;
@@ -20,6 +22,9 @@ use cdk_common::{
     NotificationPayload, ProofState, PublicKey, QuoteId, State,
 };
 use cdk_signatory::signatory::Signatory;
+use futures::StreamExt;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use super::Mint;
 use crate::event::MintEvent;
@@ -72,18 +77,26 @@ impl MintPubSubSpec {
     async fn get_melt_quote_response(
         &self,
         quote_id: &QuoteId,
+        committed_state: Option<MeltQuoteState>,
     ) -> Result<Option<MeltQuoteResponse<QuoteId>>, String> {
-        let quote = match Mint::load_melt_quote_for_response(&self.db, quote_id)
+        let mut quote = match Mint::load_melt_quote_for_response(&self.db, quote_id)
             .await
             .map_err(|e| e.to_string())?
         {
             Some(quote) => quote,
             None => return Ok(None),
         };
-        let change = if matches!(
-            quote.state,
-            MeltQuoteState::Pending | MeltQuoteState::Unknown
-        ) {
+        if let Some(state) = committed_state {
+            quote.state = state;
+            if state != MeltQuoteState::Paid {
+                quote.payment_proof = None;
+            }
+        }
+        let change = if committed_state.is_some_and(|state| state != MeltQuoteState::Paid)
+            || matches!(
+                quote.state,
+                MeltQuoteState::Pending | MeltQuoteState::Unknown
+            ) {
             None
         } else {
             Mint::load_quote_change_with_dleq(&self.db, &self.signatory, quote_id)
@@ -122,7 +135,7 @@ impl MintPubSubSpec {
                 | NotificationId::MeltQuoteOnchain(uuid)
                 | NotificationId::MeltQuoteCustom(_, uuid) => {
                     // TODO: Check pending payments with the backend, as the HTTP handler does.
-                    if let Some(response) = self.get_melt_quote_response(uuid).await? {
+                    if let Some(response) = self.get_melt_quote_response(uuid, None).await? {
                         let event: MintEvent<QuoteId> = match (idx, response) {
                             (NotificationId::MeltQuoteBolt11(_), MeltQuoteResponse::Bolt11(r)) => {
                                 r.into()
@@ -297,7 +310,34 @@ impl Spec for MintPubSubSpec {
 
 /// PubsubManager
 #[allow(missing_debug_implementations)]
-pub struct PubSubManager(Pubsub<MintPubSubSpec>);
+pub struct PubSubManager {
+    local: Pubsub<MintPubSubSpec>,
+    spec: Arc<MintPubSubSpec>,
+    database_status: watch::Sender<Option<bool>>,
+}
+
+/// Database notification listener owned by a running mint.
+///
+/// Stopping or dropping it marks the notifications as unavailable, so open
+/// WebSocket connections close and a later `start()` listens again.
+pub(super) struct DatabaseNotificationTask {
+    handle: JoinHandle<()>,
+    status: watch::Sender<Option<bool>>,
+}
+
+impl DatabaseNotificationTask {
+    pub(super) async fn stop(mut self) {
+        self.handle.abort();
+        let _ = (&mut self.handle).await;
+    }
+}
+
+impl Drop for DatabaseNotificationTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+        self.status.send_replace(Some(false));
+    }
+}
 
 impl PubSubManager {
     /// Create a new instance
@@ -322,14 +362,210 @@ impl PubSubManager {
         connections: super::tasks::Operations,
     ) -> Arc<Self> {
         Arc::new_cyclic(|manager| {
-            Self(Pubsub::new(Arc::new(MintPubSubSpec {
+            let spec = Arc::new(MintPubSubSpec {
                 db: context.0,
                 payment_processors: context.1,
                 signatory: context.2,
                 pubsub_manager: manager.clone(),
                 connections,
-            })))
+            });
+            Self {
+                local: Pubsub::new(spec.clone()),
+                spec,
+                database_status: watch::channel(None).0,
+            }
         })
+    }
+
+    /// Deliver notifications from committed database state in a replicated mint.
+    ///
+    /// Configure this before starting the mint. The database must support
+    /// state subscriptions and use a session-capable connection.
+    pub fn enable_database_notifications(&self) {
+        self.database_status.send_replace(Some(false));
+    }
+
+    /// Monitor availability of database notifications, when enabled.
+    pub fn database_notification_status(&self) -> watch::Receiver<Option<bool>> {
+        self.database_status.subscribe()
+    }
+
+    pub(super) async fn start_database_notifications(
+        self: &Arc<Self>,
+    ) -> Result<Option<DatabaseNotificationTask>, cdk_common::Error> {
+        if self.database_status.borrow().is_none() {
+            return Ok(None);
+        }
+        let changes = self
+            .spec
+            .db
+            .subscribe_to_state_changes()
+            .await?
+            .ok_or(cdk_common::Error::Internal)?;
+        self.database_status.send_replace(Some(true));
+        let manager = Arc::downgrade(self);
+        let db = self.spec.db.clone();
+        let status = self.database_status.clone();
+        let task_status = status.clone();
+        let handle = tokio::spawn(async move {
+            let mut changes = changes;
+            loop {
+                if let Err(err) = Self::forward_changes(&manager, &mut changes).await {
+                    tracing::warn!("Mint state notification stream ended: {err}");
+                }
+                task_status.send_replace(Some(false));
+                let mut backoff = Duration::from_secs(1);
+                let max_backoff = Duration::from_secs(30);
+                loop {
+                    tokio::time::sleep(backoff).await;
+                    if manager.strong_count() == 0 {
+                        return;
+                    }
+                    match db.subscribe_to_state_changes().await {
+                        Ok(Some(stream)) => {
+                            changes = stream;
+                            task_status.send_replace(Some(true));
+                            break;
+                        }
+                        Ok(None) => return,
+                        Err(err) => {
+                            tracing::warn!("Could not reconnect mint state notifications: {err}");
+                            backoff = (backoff * 2).min(max_backoff);
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Some(DatabaseNotificationTask { handle, status }))
+    }
+
+    async fn forward_changes(
+        manager: &Weak<Self>,
+        changes: &mut MintStateChanges,
+    ) -> Result<(), cdk_common::Error> {
+        while let Some(change) = changes.next().await {
+            let Some(manager) = manager.upgrade() else {
+                break;
+            };
+            if let Some(event) = manager.event_from_change(change?).await? {
+                let _ = manager.local.publish_now(event);
+            }
+        }
+        Ok(())
+    }
+
+    async fn event_from_change(
+        &self,
+        change: MintStateChange,
+    ) -> Result<Option<MintEvent<QuoteId>>, cdk_common::Error> {
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::PaymentMethod;
+
+        if self.local.active_subscribers() == 0 {
+            return Ok(None);
+        }
+        let event = match change {
+            MintStateChange::Proof(key, state) => MintEvent::from(ProofState::from((key, state))),
+            MintStateChange::MintQuote(id, amount_paid, amount_issued) => {
+                let Some(quote) = self.spec.db.get_mint_quote(&id).await? else {
+                    return Ok(None);
+                };
+                let converted: Result<MintEvent<QuoteId>, String> =
+                    match quote.payment_method.clone() {
+                        PaymentMethod::Known(KnownMethod::Bolt11) => {
+                            let mut response = MintQuoteBolt11Response::from(quote);
+                            response.state =
+                                MintQuote::state_from_totals(amount_paid, amount_issued);
+                            response.amount_paid = amount_paid;
+                            response.amount_issued = amount_issued;
+                            Ok(response.into())
+                        }
+                        PaymentMethod::Known(KnownMethod::Bolt12) => {
+                            MintQuoteBolt12Response::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    response.into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                        PaymentMethod::Known(KnownMethod::Onchain) => {
+                            MintQuoteOnchainResponse::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    response.into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                        PaymentMethod::Custom(method) => {
+                            MintQuoteCustomResponse::<QuoteId>::try_from(quote)
+                                .map(|mut response| {
+                                    response.amount_paid = amount_paid;
+                                    response.amount_issued = amount_issued;
+                                    NotificationPayload::CustomMintQuoteResponse(method, response)
+                                        .into()
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                    };
+                match converted {
+                    Ok(event) => event,
+                    Err(err) => {
+                        // The quote cannot be represented in a notification, and
+                        // reconnecting would not change that. Local publishing
+                        // skips such quotes too.
+                        tracing::warn!("Skipping notification for mint quote {}: {}", id, err);
+                        return Ok(None);
+                    }
+                }
+            }
+            MintStateChange::MeltQuote(id, state) => {
+                let Some(response) = self
+                    .spec
+                    .get_melt_quote_response(&id, Some(state))
+                    .await
+                    .map_err(|err| {
+                        cdk_common::Error::Database(cdk_common::database::Error::Internal(err))
+                    })?
+                else {
+                    return Ok(None);
+                };
+                match response {
+                    MeltQuoteResponse::Bolt11(response) => response.into(),
+                    MeltQuoteResponse::Bolt12(response) => response.into(),
+                    MeltQuoteResponse::Onchain(response) => response.into(),
+                    MeltQuoteResponse::Custom((PaymentMethod::Custom(method), response)) => {
+                        NotificationPayload::CustomMeltQuoteResponse(method, response).into()
+                    }
+                    MeltQuoteResponse::Custom(_) => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(event))
+    }
+
+    /// Publish a local change when the mint is using process-local subscriptions.
+    pub fn publish<E: Into<MintEvent<QuoteId>>>(&self, event: E) {
+        if self.database_status.borrow().is_none() {
+            self.local.publish(event);
+        }
+    }
+
+    /// Publish a batch of local changes when the mint is using process-local
+    /// subscriptions.
+    ///
+    /// With database notifications enabled, the committed changes reach
+    /// subscribers through the database instead, so publishing them here
+    /// would deliver every event twice.
+    pub fn publish_many<I, E>(&self, events: I)
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<MintEvent<QuoteId>>,
+    {
+        if self.database_status.borrow().is_none() {
+            self.local.publish_many(events);
+        }
     }
 
     /// Helper function to emit a ProofState status
@@ -510,7 +746,7 @@ impl Deref for PubSubManager {
     type Target = Pubsub<MintPubSubSpec>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.local
     }
 }
 
@@ -718,7 +954,7 @@ mod tests {
             tx.commit().await.unwrap();
 
             let response = spec
-                .get_melt_quote_response(&quote.id)
+                .get_melt_quote_response(&quote.id, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -730,7 +966,7 @@ mod tests {
             tx.delete_melt_request(&quote.id).await.unwrap();
             tx.commit().await.unwrap();
             let response = spec
-                .get_melt_quote_response(&quote.id)
+                .get_melt_quote_response(&quote.id, None)
                 .await
                 .unwrap()
                 .unwrap();

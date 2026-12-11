@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cdk_common::database::DynMintDatabase;
 use cdk_common::mint::{Operation, Saga, SwapSagaState};
 use cdk_common::nuts::BlindedMessage;
 use cdk_common::{database, Error, Proofs, PublicKey, QuoteId, State};
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tracing::instrument;
 
 use self::compensation::{CompensatingAction, RemoveSwapSetup};
@@ -18,6 +21,9 @@ mod state;
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::mint) const SWAP_RECOVERY_LEASE: Duration = Duration::from_secs(60);
+pub(in crate::mint) const SWAP_RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Saga pattern implementation for atomic swap operations.
 ///
@@ -42,7 +48,7 @@ mod tests;
 ///   adds output blinded messages, and persists saga state for crash recovery
 /// - **Signing (sign_outputs)**: Non-transactional cryptographic operation
 /// - **TX2 (finalize)**: Atomically adds signatures to outputs, marks inputs as spent,
-///   and deletes saga state (best-effort, will be cleaned up on recovery if this fails)
+///   and deletes saga state
 ///
 /// Saga state persistence is atomic with swap state changes, ensuring consistency
 /// for crash recovery scenarios.
@@ -297,11 +303,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
         let compensations = self.compensations;
         let operation_id = self.operation_id;
 
-        // Inputs are already reserved by `setup_swap`, so wait for the signatory.
-        match mint
-            .blind_sign(blinded_messages, Admission::Unbounded)
-            .await
-        {
+        match sign_with_recovery_lease(mint, &db, &operation_id, blinded_messages).await {
             Ok(signatures) => {
                 // Transition to Signed state
                 // Note: We don't update saga state here because the "signed" state
@@ -338,6 +340,80 @@ impl<'a> SwapSaga<'a, SetupComplete> {
     }
 }
 
+async fn sign_with_recovery_lease(
+    mint: &Mint,
+    db: &DynMintDatabase,
+    operation_id: &uuid::Uuid,
+    blinded_messages: Vec<BlindedMessage>,
+) -> Result<Vec<cdk_common::BlindSignature>, Error> {
+    // Inputs are already reserved by `setup_swap`, so wait for the signatory.
+    let signing = mint.blind_sign(blinded_messages, Admission::Unbounded);
+    if !db.uses_swap_recovery_leases() {
+        return signing.await;
+    }
+
+    sign_while_renewing(signing, SWAP_RECOVERY_INTERVAL, || {
+        renew_swap_recovery_lease(db, operation_id)
+    })
+    .await
+}
+
+/// Renews the recovery lease on a swap saga.
+///
+/// Returns `Ok(false)` when the saga no longer exists, which means another
+/// replica has already recovered it.
+async fn renew_swap_recovery_lease(
+    db: &DynMintDatabase,
+    operation_id: &uuid::Uuid,
+) -> Result<bool, Error> {
+    #[cfg(test)]
+    if crate::test_helpers::mint::take_fail_for("SWAP_LEASE_RENEW") {
+        return Err(Error::Internal);
+    }
+    let mut tx = db.begin_transaction().await?;
+    let Some(mut saga) = tx.get_saga_for_update(operation_id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let state = saga.state.clone();
+    tx.update_acquired_saga(&mut saga, state).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Waits for `signing` while renewing the saga's recovery lease every `interval`.
+///
+/// A failed renewal is logged and retried on the next tick: the lease outlives
+/// several intervals, and finalize checks that the saga still exists under its
+/// row lock before committing. Signing is abandoned only once the saga is gone.
+async fn sign_while_renewing<S, R, F>(
+    signing: S,
+    interval: Duration,
+    mut renew: R,
+) -> Result<Vec<cdk_common::BlindSignature>, Error>
+where
+    S: Future<Output = Result<Vec<cdk_common::BlindSignature>, Error>>,
+    R: FnMut() -> F,
+    F: Future<Output = Result<bool, Error>>,
+{
+    tokio::pin!(signing);
+    let mut heartbeat = interval_at(Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut signing => return result,
+            _ = heartbeat.tick() => match renew().await {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::InvalidOperationState),
+                Err(err) => {
+                    tracing::warn!("Could not renew swap recovery lease: {}", err);
+                }
+            },
+        }
+    }
+}
+
 impl SwapSaga<'_, Signed> {
     /// Finalizes the swap by committing signatures and marking inputs as spent.
     ///
@@ -348,7 +424,7 @@ impl SwapSaga<'_, Signed> {
     /// Within a single database transaction:
     /// 1. Adds the blind signatures to the output blinded messages
     /// 2. Updates input proof states from Pending to Spent
-    /// 3. Deletes saga state (best-effort, won't fail swap if this fails)
+    /// 3. Deletes saga state
     /// 4. Publishes proof state changes via pubsub
     /// 5. Clears all registered compensations (swap successfully completed)
     ///
@@ -360,10 +436,7 @@ impl SwapSaga<'_, Signed> {
     ///
     /// # Success
     ///
-    /// On success, compensations are cleared and the swap is complete. The client
-    /// can now use the returned signatures to construct valid proofs. If saga state
-    /// deletion fails, a warning is logged but the swap still succeeds (orphaned
-    /// saga state will be cleaned up on next recovery).
+    /// On success, the client can use the returned signatures to construct proofs.
     ///
     /// # Errors
     ///
@@ -372,6 +445,10 @@ impl SwapSaga<'_, Signed> {
     #[instrument(skip_all)]
     pub async fn finalize(mut self) -> Result<cdk_common::nuts::SwapResponse, Error> {
         let mut tx = self.db.begin_transaction().await?;
+        if tx.get_saga_for_update(&self.operation_id).await?.is_none() {
+            tx.rollback().await?;
+            return Err(Error::InvalidOperationState);
+        }
 
         // Add blind signatures to outputs
         // TODO: WE should move the should fail to the db so the there is not this extra rollback.
@@ -441,17 +518,11 @@ impl SwapSaga<'_, Signed> {
             return Err(err.into());
         }
 
-        // Delete saga - swap completed successfully (best-effort, atomic with TX2)
-        // Don't fail the swap if saga deletion fails - orphaned saga will be
-        // cleaned up on next recovery
-        if let Err(e) = tx.delete_saga(&self.operation_id).await {
-            tracing::warn!(
-                "Failed to delete saga in finalize (will be cleaned up on recovery): {}",
-                e
-            );
-            // Don't rollback - swap succeeded, orphaned saga is harmless
+        if let Err(err) = tx.delete_saga(&self.operation_id).await {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(err.into());
         }
-
         tx.commit().await?;
         // Publish proof state changes
         self.pubsub

@@ -219,6 +219,24 @@ impl Wallet {
             .load(&self.localstore, &self.client)
             .await?;
 
+        match token.proofs(&self.unit_keysets(&metadata)?) {
+            // The token may use a keyset the mint rotated in after this
+            // wallet cached its keysets. Fetch them once before giving up.
+            Err(cdk_common::nut00::Error::NUT02(
+                cdk_common::nut02::Error::UnknownShortKeysetId,
+            )) => {
+                let metadata = self
+                    .metadata_cache
+                    .load_from_mint(&self.localstore, &self.client)
+                    .await?;
+                Ok(token.proofs(&self.unit_keysets(&metadata)?)?)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// Keysets of this wallet's unit in `metadata`
+    fn unit_keysets(&self, metadata: &MintMetadata) -> Result<Vec<KeySetInfo>, Error> {
         let keysets: Vec<KeySetInfo> = metadata
             .keysets
             .values()
@@ -229,8 +247,7 @@ impl Wallet {
         if keysets.is_empty() {
             return Err(Error::UnknownKeySet);
         }
-
-        Ok(token.proofs(&keysets)?)
+        Ok(keysets)
     }
 
     /// Get keyset fees and amounts for all keysets
@@ -323,6 +340,27 @@ mod tests {
         create_test_db, create_test_wallet_with_mock, make_inactive_keyset, test_keyset,
         test_mint_url, test_proof, MockMintConnector,
     };
+
+    #[tokio::test]
+    async fn auth_only_storage_still_loads_coin_keysets() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+        let auth = KeySetInfo {
+            id: make_inactive_keyset().id,
+            unit: CurrencyUnit::Auth,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        db.add_mint_keysets(mint_url, vec![auth]).await.unwrap();
+
+        let wallet = create_test_wallet_with_mock(db, Arc::new(MockMintConnector::new())).await;
+        let keysets = wallet.keysets(Default::default()).await.unwrap();
+        assert_eq!(keysets.len(), 1);
+        assert_eq!(keysets[0].id, test_keyset().id);
+        assert_eq!(keysets[0].unit, CurrencyUnit::Sat);
+    }
 
     #[tokio::test]
     async fn token_proofs_decodes_inactive_keyset_proofs() {

@@ -18,6 +18,8 @@ use tokio_postgres::{Client, Error as PgError, NoTls};
 
 mod config;
 mod db;
+#[cfg(feature = "mint")]
+mod notifications;
 mod tls;
 mod value;
 
@@ -60,6 +62,13 @@ impl DatabasePool for PgConnectionPool {
 
     type Error = PgError;
 
+    #[cfg(feature = "mint")]
+    async fn subscribe_to_mint_state(
+        config: &Self::Config,
+    ) -> Result<Option<cdk_common::database::mint::MintStateChanges>, Error> {
+        notifications::subscribe(config).await.map(Some)
+    }
+
     fn new_resource(
         config: &Self::Config,
         stale: Arc<AtomicBool>,
@@ -89,10 +98,11 @@ impl PostgresConnection {
         let notify_clone = notify.clone();
 
         async fn select_schema(
-            conn: &Client,
+            conn: &mut Client,
             schema: &str,
             legacy_schema: Option<&str>,
         ) -> Result<(), Error> {
+            let db_err = |e: PgError| Error::Database(Box::new(e));
             if let Some(legacy_schema) = legacy_schema {
                 // Never start against a new, empty schema while existing data
                 // remains under the name earlier releases used.
@@ -102,18 +112,48 @@ impl PostgresConnection {
                         &[&legacy_schema],
                     )
                     .await
-                    .map_err(|e| Error::Database(Box::new(e)))?
+                    .map_err(db_err)?
                     .get(0);
                 if exists {
                     return Err(ConfigError::LegacySchema.into());
                 }
             }
-            let identifier = format!("\"{}\"", schema.replace('"', "\"\""));
-            conn.batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {identifier}; SET search_path TO {identifier}"
-            ))
+            if conn
+                .query_opt(
+                    "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text",
+                    &[&schema],
+                )
+                .await
+                .map_err(db_err)?
+                .is_none()
+            {
+                let tx = conn.transaction().await.map_err(db_err)?;
+                tx.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(\
+                     pg_catalog.hashtextextended('cdk:schema:' || $1::text, 0))",
+                    &[&schema],
+                )
+                .await
+                .map_err(db_err)?;
+                let create: String = tx
+                    .query_one(
+                        "SELECT pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', $1::text)",
+                        &[&schema],
+                    )
+                    .await
+                    .map_err(db_err)?
+                    .try_get(0)
+                    .map_err(db_err)?;
+                tx.batch_execute(&create).await.map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+            }
+            conn.execute(
+                "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), false)",
+                &[&schema],
+            )
             .await
-            .map_err(|e| Error::Database(Box::new(e)))
+            .map_err(db_err)?;
+            Ok(())
         }
 
         tokio::spawn(async move {
@@ -128,7 +168,7 @@ impl PostgresConnection {
             };
             match tls {
                 SslMode::NoTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
+                    let (mut client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
                             *error_clone.lock().await =
@@ -147,7 +187,8 @@ impl PostgresConnection {
 
                     if let Some(schema) = config.schema.as_ref() {
                         if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
+                            select_schema(&mut client, schema, config.legacy_schema.as_deref())
+                                .await
                         {
                             *error_clone.lock().await = Some(err);
                             stale.store(true, std::sync::atomic::Ordering::Release);
@@ -160,7 +201,7 @@ impl PostgresConnection {
                     notify_clone.notify_waiters();
                 }
                 SslMode::NativeTls(tls) => {
-                    let (client, connection) = match connection_config.connect(tls).await {
+                    let (mut client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
                             *error_clone.lock().await =
@@ -179,7 +220,8 @@ impl PostgresConnection {
 
                     if let Some(schema) = config.schema.as_ref() {
                         if let Err(err) =
-                            select_schema(&client, schema, config.legacy_schema.as_deref()).await
+                            select_schema(&mut client, schema, config.legacy_schema.as_deref())
+                                .await
                         {
                             *error_clone.lock().await = Some(err);
                             stale.store(true, std::sync::atomic::Ordering::Release);
@@ -249,6 +291,17 @@ impl DatabaseExecutor for PostgresConnection {
         "postgres"
     }
 
+    fn supports_shared_access() -> bool {
+        true
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        Some(
+            "SELECT pg_catalog.pg_advisory_xact_lock(\
+             pg_catalog.hashtextextended('cdk:migrations:' || pg_catalog.current_schema(), 0))",
+        )
+    }
+
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         pg_execute(self.inner().await?, statement).await
     }
@@ -291,22 +344,32 @@ mod test {
 
     use super::*;
 
-    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+    fn test_db_config(schema: &str) -> String {
         let db_url = std::env::var("CDK_MINTD_DATABASE_URL")
             .or_else(|_| std::env::var("PG_DB_URL")) // Fallback for compatibility
-            .unwrap_or(
+            .unwrap_or_else(|_| {
                 "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
+        format!("{db_url} schema={schema}")
+    }
 
-        let db_url = format!("{db_url} schema={test_id}");
-
-        MintPgDatabase::new(db_url.as_str())
+    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+        MintPgDatabase::new(test_db_config(&test_id).as_str())
             .await
             .expect("database")
     }
 
     mint_db_test!(provide_mint_db);
+
+    /// The stores see the pooled connection, not the driver connection, so the
+    /// pool wrapper has to report the driver's shared-access support.
+    #[test]
+    fn pooled_connection_reports_shared_access() {
+        type Pooled = cdk_sql_common::pool::PooledResource<PgConnectionPool>;
+        assert!(<Pooled as DatabaseExecutor>::supports_shared_access());
+        assert!(<Pooled as DatabaseExecutor>::migration_lock_statement().is_some());
+    }
 
     #[tokio::test]
     async fn inner_does_not_lose_wakeup_during_initialization() {
@@ -342,6 +405,100 @@ mod test {
             ),
             "expected immediate wake-up without Timeout, got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_auth_database_initialization_shares_one_migration_ledger() {
+        let schema = format!("test_auth_bootstrap_{}", uuid::Uuid::new_v4().simple());
+        let config = test_db_config(&schema);
+        let (first, second, third, fourth) = tokio::join!(
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+        );
+        for res in [first, second, third, fourth] {
+            res.expect("auth database initialization");
+        }
+    }
+
+    #[tokio::test]
+    async fn mint_state_notifications_follow_committed_quote_changes() {
+        use cdk_common::database::mint::MintStateChange;
+        use cdk_common::database::MintDatabase;
+        use cdk_common::mint::MintQuote;
+        use cdk_common::payment::PaymentIdentifier;
+        use cdk_common::{Amount, CurrencyUnit, PaymentMethod};
+        use futures_util::StreamExt;
+
+        let schema = format!("test_mint_notifications_{}", uuid::Uuid::new_v4().simple());
+        let writer = provide_mint_db(schema.clone()).await;
+        let observer = provide_mint_db(schema).await;
+        let mut changes = observer
+            .subscribe_to_state_changes()
+            .await
+            .unwrap()
+            .unwrap();
+        let id = QuoteId::new();
+        let amount = Amount::new(100, CurrencyUnit::Sat);
+        let quote = MintQuote::new(
+            Some(id.clone()),
+            id.to_string(),
+            CurrencyUnit::Sat,
+            Some(amount.clone()),
+            0,
+            PaymentIdentifier::CustomId(id.to_string()),
+            None,
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::BOLT11,
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+        let mut tx = MintDatabase::begin_transaction(&writer).await.unwrap();
+        tx.add_mint_quote(quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = MintDatabase::begin_transaction(&writer).await.unwrap();
+        let mut quote = tx.get_mint_quote(&id).await.unwrap().unwrap();
+        quote
+            .add_payment(
+                Amount::new(50, CurrencyUnit::Sat),
+                "rolled-back".to_owned(),
+                None,
+            )
+            .unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        let mut tx = MintDatabase::begin_transaction(&writer).await.unwrap();
+        let mut quote = tx.get_mint_quote(&id).await.unwrap().unwrap();
+        quote
+            .add_payment(amount.clone(), "paid".to_owned(), None)
+            .unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = MintDatabase::begin_transaction(&writer).await.unwrap();
+        let mut quote = tx.get_mint_quote(&id).await.unwrap().unwrap();
+        quote.add_issuance(amount).unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        for issued in [Amount::ZERO, Amount::from(100)] {
+            let event = timeout(Duration::from_secs(3), changes.next())
+                .await
+                .expect("timely state notification")
+                .expect("open notification stream")
+                .expect("valid notification");
+            assert_eq!(
+                event,
+                MintStateChange::MintQuote(id.clone(), Amount::from(100), issued)
+            );
+        }
     }
 
     #[tokio::test]

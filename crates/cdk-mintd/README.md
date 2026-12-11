@@ -372,11 +372,46 @@ construction and keyset operations.
 
 Several mints can share one keys database (see the embedded signatory's periodic
 keyset reload). Set `[info].keyset_refresh_interval_ms` in the persisted
-document so each instance picks up a peer's rotation within one interval instead
-of at the next restart. It is off by default, which is correct for a single mint
-that owns its database. The key applies to the embedded signatory only: with
+document to enable shared keyset refresh. Each instance checks the database
+epoch before serving keyset endpoints or validating wallet transactions and
+reloads cached keys when the epoch changes. It is off by default for a single
+mint that owns its database. The key applies to the embedded signatory only: with
 `[signatory].enabled = true`, startup warns that it has no effect and the
 interval belongs on the signatory process's `--keyset-refresh-interval-ms`.
+
+### Replicated Deployments
+
+For replicas sharing a PostgreSQL mint database, set
+`[info].postgres_state_notifications = true` in the persisted configuration
+to deliver quote and proof updates to WebSocket clients on every replica.
+Use a direct PostgreSQL connection or a session-mode pooler so that each mint
+can keep a dedicated `LISTEN` connection. If that connection drops, WebSocket
+clients reconnect and read the current state when they re-subscribe. The mint
+probes the `LISTEN` connection after 30 seconds without traffic, so a
+connection that disappears without a reset is also noticed within a minute.
+PostgreSQL connections use a 30 second TCP keepalive idle time and, on Linux,
+a 30 second TCP user timeout unless the connection string sets
+`keepalives_idle` or `tcp_user_timeout` (in seconds).
+
+With PostgreSQL, mint replicas renew a recovery lease for swaps while the
+signatory is working. A surviving replica periodically recovers abandoned
+swaps after their leases expire. Use the same lease-aware build on every
+replica sharing the database.
+
+Use the same Redis HTTP cache on each replica when clients need to replay a
+cached NUT-19 request through a different replica. Redis calls time out after
+5 seconds. While Redis is unavailable, requests run without the cache, so a
+replayed request is answered by the database rather than from the cache. A
+replica cannot start while Redis is unreachable.
+
+Every replica must reach the same payment backend, such as one LND or CLN node
+or one gRPC payment processor. A replica may check or settle a payment another
+replica dispatched, so backends that keep their state inside the mintd process,
+`fakewallet` and `ldk-node`, cannot be shared between replicas.
+
+For on-chain payments with BDK, point all mintd replicas at one
+[BDK payment processor](../cdk-payment-processor/README.md#on-chain-bitcoin-bdk)
+with persistent wallet and withdrawal intent storage.
 
 ### Secret References
 
@@ -749,9 +784,9 @@ cdk-mint-cli get-info --addr https://127.0.0.1:8086 --tls-dir /path/to/tls
 - `CDK_MINTD_DATABASE_URL`: PostgreSQL connection string
 - `CDK_MINTD_POSTGRES_URL`: Canonical PostgreSQL connection variable.
 
-Only one active `cdk-mintd` process may use a database. PostgreSQL is supported,
-but it does not currently coordinate payment dispatch across multiple active
-mint replicas.
+A SQLite database serves one active `cdk-mintd` process. Several replicas may
+share a PostgreSQL database under the conditions in
+[Replicated deployments](#replicated-deployments).
 
 Other environment variables are read only when explicitly named by an
 `env:VARIABLE` secret reference in the persisted document. They do not act as

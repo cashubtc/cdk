@@ -12,8 +12,9 @@ use cdk_common::nut04::MintMethodOptions;
 use cdk_common::nut05::MeltMethodOptions;
 use cdk_common::payment::DynMintPayment;
 use cdk_common::{nut21, nut22};
-use cdk_signatory::signatory::{RotateKeyArguments, Signatory};
+use cdk_signatory::signatory::{RotateKeyArguments, Signatory, SignatoryKeySet};
 
+use super::keysets::SharedKeysets;
 use super::nut17::SupportedMethods;
 use super::nut19::{self, CachedEndpoint};
 use super::verification::validate_custom_payment_method;
@@ -632,7 +633,7 @@ impl MintBuilder {
         self,
         signatory: Arc<dyn Signatory + Send + Sync>,
     ) -> Result<Arc<Mint>, Error> {
-        self.build_mint_with_signatory(signatory)
+        self.build_mint_with_signatory(signatory, None)
             .await
             .map(Arc::new)
     }
@@ -640,6 +641,7 @@ impl MintBuilder {
     async fn build_mint_with_signatory(
         #[allow(unused_mut)] mut self,
         signatory: Arc<dyn Signatory + Send + Sync>,
+        embedded_signatory: Option<Arc<cdk_signatory::db_signatory::DbSignatory>>,
     ) -> Result<Mint, Error> {
         // Check active keysets and rotate if necessary
         let active_keysets = signatory.keysets().await?;
@@ -651,6 +653,7 @@ impl MintBuilder {
                 .or_insert((0, vec![1]));
         }
 
+        let explicit_version = self.explicit_keyset_version();
         for (unit, (fee, amounts)) in &self.supported_units {
             // Check if we have an active keyset for this unit
             let keyset = active_keysets
@@ -658,58 +661,44 @@ impl MintBuilder {
                 .iter()
                 .find(|k| k.active && k.unit == *unit);
 
-            let mut rotate = false;
+            if keyset.is_some_and(SignatoryKeySet::is_expired) {
+                tracing::warn!("Active keyset for unit {} has expired; not rotating", unit);
+                continue;
+            }
+            let Some(reason) = rotation_reason(keyset, *fee, amounts, explicit_version) else {
+                continue;
+            };
+            tracing::info!("Rotating keyset for unit {} ({})", unit, reason);
 
-            if let Some(keyset) = keyset {
-                if keyset.is_expired() {
-                    tracing::warn!("Active keyset for unit {} has expired; not rotating", unit);
-                    continue;
-                }
-                // Check if fee matches
-                if keyset.input_fee_ppk != *fee {
-                    tracing::info!(
-                        "Rotating keyset for unit {} due to fee mismatch (current: {}, expected: {})",
-                        unit,
-                        keyset.input_fee_ppk,
-                        fee
-                    );
-                    rotate = true;
-                }
-
-                // Check if amounts match
-                if keyset.amounts != *amounts {
-                    tracing::info!("Rotating keyset for unit {} due to amounts mismatch", unit);
-                    rotate = true;
-                }
-
-                // Check if version matches explicit preference
-                if let Some(desired_version) = self.explicit_keyset_version() {
-                    if keyset.id.get_version() != desired_version {
+            let args = RotateKeyArguments {
+                unit: unit.clone(),
+                amounts: amounts.clone(),
+                input_fee_ppk: *fee,
+                keyset_id_type: self.preferred_keyset_version(),
+                final_expiry: None,
+            };
+            match &embedded_signatory {
+                // Mints sharing the database may start at the same time with
+                // this configuration. Decide again under the database's
+                // keyset lock, so that only the first of them rotates.
+                Some(db_signatory) => {
+                    let rotated = db_signatory
+                        .rotate_keyset_unless(args, |current| {
+                            current.is_some_and(SignatoryKeySet::is_expired)
+                                || rotation_reason(current, *fee, amounts, explicit_version)
+                                    .is_none()
+                        })
+                        .await?;
+                    if rotated.is_none() {
                         tracing::info!(
-                            "Rotating keyset for unit {} due to explicit {} preference (current is {})",
-                            unit,
-                            desired_version,
-                            keyset.id.get_version()
+                            "Keyset for unit {} was already rotated by another mint",
+                            unit
                         );
-                        rotate = true;
                     }
                 }
-            } else {
-                // No active keyset for this unit
-                tracing::info!("Rotating keyset for unit {} (no active keyset found)", unit);
-                rotate = true;
-            }
-
-            if rotate {
-                signatory
-                    .rotate_keyset(RotateKeyArguments {
-                        unit: unit.clone(),
-                        amounts: amounts.clone(),
-                        input_fee_ppk: *fee,
-                        keyset_id_type: self.preferred_keyset_version(),
-                        final_expiry: None,
-                    })
-                    .await?;
+                None => {
+                    signatory.rotate_keyset(args).await?;
+                }
             }
         }
 
@@ -785,6 +774,9 @@ impl MintBuilder {
         seed: &[u8],
     ) -> Result<Arc<Mint>, Error> {
         let keyset_refresh_interval = self.keyset_refresh_interval;
+        let shared_keysets = keyset_refresh_interval
+            .filter(|interval| interval.as_millis() > 0)
+            .map(|_| SharedKeysets::new(keystore.clone()));
         let in_memory_signatory = Arc::new(
             cdk_signatory::db_signatory::DbSignatory::new(
                 keystore,
@@ -799,11 +791,46 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
-        let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
+        let embedded: Arc<dyn Signatory + Send + Sync> = in_memory_signatory.clone();
+        let signatory = Arc::new(cdk_signatory::embedded::Service::new(embedded));
 
-        let mut mint = self.build_mint_with_signatory(signatory).await?;
+        let mut mint = self
+            .build_mint_with_signatory(signatory, Some(in_memory_signatory))
+            .await?;
         mint.keyset_refresh = keyset_refresh;
+        mint.shared_keysets = shared_keysets;
         Ok(Arc::new(mint))
+    }
+}
+
+/// Why the active keyset of a unit has to be replaced, if it has to
+///
+/// `None` keeps `keyset`. A unit without an active keyset always rotates.
+fn rotation_reason(
+    keyset: Option<&SignatoryKeySet>,
+    fee: u64,
+    amounts: &[u64],
+    explicit_version: Option<KeySetVersion>,
+) -> Option<String> {
+    let Some(keyset) = keyset else {
+        return Some("no active keyset found".to_string());
+    };
+    if keyset.input_fee_ppk != fee {
+        return Some(format!(
+            "fee mismatch, current {} and expected {}",
+            keyset.input_fee_ppk, fee
+        ));
+    }
+    if keyset.amounts != amounts {
+        return Some("amounts mismatch".to_string());
+    }
+    match explicit_version {
+        Some(version) if keyset.id.get_version() != version => Some(format!(
+            "explicit {} preference, current is {}",
+            version,
+            keyset.id.get_version()
+        )),
+        _ => None,
     }
 }
 

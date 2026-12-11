@@ -176,6 +176,16 @@ impl<RM> MintDatabase<Error> for SQLMintDatabase<RM>
 where
     RM: SqlBackend + 'static,
 {
+    fn uses_swap_recovery_leases(&self) -> bool {
+        RM::Connection::supports_shared_access()
+    }
+
+    async fn subscribe_to_state_changes(
+        &self,
+    ) -> Result<Option<cdk_common::database::mint::MintStateChanges>, Error> {
+        self.pool.subscribe_to_mint_state().await
+    }
+
     async fn close(&self) -> Result<(), Error> {
         self.pool.close().await
     }

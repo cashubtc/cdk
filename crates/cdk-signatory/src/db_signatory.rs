@@ -1,9 +1,8 @@
 //! Main Signatory implementation
 //!
-//! It is named db_signatory because it uses a database to persist state. The
-//! database is a persistence layer only: it is read once on boot to hydrate the
-//! in-memory keysets and written only when rotating keys. Every other operation
-//! is served from and mutates in-memory state.
+//! The database persists rotations. Signing and proof verification use the
+//! in-memory keysets. In shared-keystore mode, the signatory reloads those keys
+//! periodically and when its owner calls [`DbSignatory::refresh_keysets`].
 //!
 //! Boot is strict: `new` attempts the initial keyset load from the database
 //! once and bubbles up any error, so a failed load fails construction rather
@@ -299,14 +298,9 @@ impl DbSignatory {
     /// derived in the current snapshot (a memory copy, no crypto); only a
     /// genuinely new keyset needs derivation.
     ///
-    /// Publishing is conditional on the database epoch rather than a process
-    /// lock. `keysets_epoch` is a counter bumped in every keyset-writing
-    /// transaction, so it only ever increases and totally orders changes. Two
-    /// reloads can race here (a periodic refresh against a rotation's
-    /// post-commit reload, or an under-lock reload against the following
-    /// post-commit reload); the compare-and-swap lets the newer database view
-    /// win regardless of arrival order, so an older snapshot can never overwrite
-    /// a newer one. Signing only reads the pointer, so it stays lock-free.
+    /// The watch channel's write lock publishes the signing keys and the public
+    /// snapshot together. The database epoch prevents a slower reload from
+    /// replacing a newer snapshot. Signing still reads the pointer lock-free.
     fn publish_snapshot(
         &self,
         epoch: u64,
@@ -335,36 +329,22 @@ impl DbSignatory {
             epoch: Some(epoch),
         });
 
-        loop {
+        self.keyset_updates.send_if_modified(|public| {
             let current = self.keysets.load();
             if current.epoch.is_some_and(|cur| epoch <= cur) {
-                // A concurrent reload already published an equal-or-newer view.
-                return Ok(());
+                return false;
             }
-            let prev = self.keysets.compare_and_swap(&current, snapshot.clone());
-            if Arc::ptr_eq(&prev, &current) {
-                break;
-            }
-            // Lost the swap: another reload replaced the pointer between our load
-            // and CAS. Retry to re-check its epoch against ours.
-        }
-        self.publish_latest();
-        Ok(())
-    }
 
-    /// Publish the latest stored keyset snapshot to watch subscribers.
-    ///
-    /// Reads the current `ArcSwap` snapshot inside the watch send closure, which
-    /// holds the channel's send lock, so concurrent reloads publish in the
-    /// pointer's epoch order and the subscriber view never regresses. This
-    /// mirrors the compare-and-swap that orders the stored snapshot; without it
-    /// two swap winners could still send stale-then-fresh out of order.
-    fn publish_latest(&self) {
-        self.keyset_updates.send_modify(|out| {
-            let latest = self.keysets.load();
-            out.pubkey = self.xpub;
-            out.keysets = latest.by_id.values().map(|k| k.into()).collect();
+            public.pubkey = self.xpub;
+            public.keysets = snapshot
+                .by_id
+                .values()
+                .map(|keyset| keyset.into())
+                .collect();
+            self.keysets.store(snapshot);
+            true
         });
+        Ok(())
     }
 
     fn generate_keyset(&self, keyset_info: &MintKeySetInfo) -> Result<MintKeySet, Error> {
@@ -424,7 +404,7 @@ impl Signatory for DbSignatory {
 
     #[tracing::instrument(skip_all)]
     async fn keysets(&self) -> Result<SignatoryKeysets, Error> {
-        Ok(self.keysets_snapshot())
+        Ok(self.keyset_updates.borrow().clone())
     }
 
     #[tracing::instrument(skip_all)]
@@ -436,6 +416,47 @@ impl Signatory for DbSignatory {
     /// Generate new keyset
     #[tracing::instrument(skip(self))]
     async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+        self.rotate_keyset_unless(args, |_| false)
+            .await?
+            .ok_or_else(|| Error::Custom("keyset rotation was skipped".to_string()))
+    }
+
+    /// Reconstruction re-signs every entry, so it runs on the work pool. Like
+    /// verification it only reads, so it waits for a slot only briefly, then
+    /// fails with [`Error::Busy`].
+    #[tracing::instrument(skip_all)]
+    async fn reconstruct_dleq(
+        &self,
+        args: Vec<ReconstructDleqArguments>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let keysets = self.keysets.load_full();
+        self.work_pool
+            .run(Admission::Bounded, move || {
+                reconstruct_dleq_with(&keysets, args)
+            })
+            .await?
+    }
+}
+
+impl DbSignatory {
+    /// Rotate the keyset of `args.unit` unless `keep` accepts its active keyset
+    ///
+    /// `keep` receives the unit's active keyset, or `None` when it has none,
+    /// as committed in the database. It runs under the database lock that
+    /// serializes keyset changes across processes, so mints sharing a
+    /// database that each decide to rotate at the same time rotate once: the
+    /// later ones see the earlier rotation and can keep it.
+    ///
+    /// Returns the new keyset, or `None` when `keep` accepted the current one.
+    #[tracing::instrument(skip(self, keep))]
+    pub async fn rotate_keyset_unless<F>(
+        &self,
+        args: RotateKeyArguments,
+        keep: F,
+    ) -> Result<Option<SignatoryKeySet>, Error>
+    where
+        F: FnOnce(Option<&SignatoryKeySet>) -> bool + Send,
+    {
         // Serialize local rotations. The standalone signatory gRPC server
         // invokes this directly (no embedded single-runner), so without this two
         // concurrent local rotations could open nested transactions on a
@@ -457,19 +478,26 @@ impl Signatory for DbSignatory {
         // committed rotations rather than a possibly-stale in-memory snapshot.
         self.reload_from_tx(&mut *tx).await?;
 
-        // Default amounts come from the in-memory active keyset and are only
-        // used when the caller does not specify any. The authoritative
-        // derivation index is allocated from the database above, not memory, so
-        // concurrent rotations across instances cannot pick the same index.
-        let default_amounts = {
+        // Decide against the committed keysets, under the lock a peer's
+        // rotation would also hold, so concurrent callers agree on one outcome.
+        let current = {
             let keysets = self.keysets.load();
             keysets
                 .active_by_unit
                 .get(&args.unit)
                 .and_then(|id| keysets.by_id.get(id))
-                .map(|(info, _)| info.amounts.clone())
-                .unwrap_or_default()
+                .map(SignatoryKeySet::from)
         };
+        if keep(current.as_ref()) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        // Default amounts come from the in-memory active keyset and are only
+        // used when the caller does not specify any. The authoritative
+        // derivation index is allocated from the database above, not memory, so
+        // concurrent rotations across instances cannot pick the same index.
+        let default_amounts = current.map(|keyset| keyset.amounts).unwrap_or_default();
 
         let derivation_path = match self.custom_paths.get(&args.unit) {
             Some(path) => path.clone(),
@@ -519,23 +547,7 @@ impl Signatory for DbSignatory {
         // instance has not loaded.)
         self.load_keys_from_db().await?;
 
-        Ok(signatory_keyset)
-    }
-
-    /// Reconstruction re-signs every entry, so it runs on the work pool. Like
-    /// verification it only reads, so it waits for a slot only briefly, then
-    /// fails with [`Error::Busy`].
-    #[tracing::instrument(skip_all)]
-    async fn reconstruct_dleq(
-        &self,
-        args: Vec<ReconstructDleqArguments>,
-    ) -> Result<Vec<BlindSignature>, Error> {
-        let keysets = self.keysets.load_full();
-        self.work_pool
-            .run(Admission::Bounded, move || {
-                reconstruct_dleq_with(&keysets, args)
-            })
-            .await?
+        Ok(Some(signatory_keyset))
     }
 }
 
@@ -1105,6 +1117,7 @@ mod test {
         // Only B reloads from the database; A drives the rotation. A short
         // interval keeps the test quick.
         instance_b.spawn_keyset_refresh(Some(Duration::from_millis(500)));
+        let mut updates = instance_b.subscribe_keysets().await.expect("keysets");
 
         let rotated = instance_a
             .rotate_keyset(RotateKeyArguments {
@@ -1118,22 +1131,16 @@ mod test {
             .expect("rotate_keyset");
 
         // B learns about it on its next periodic reload from the database.
-        let mut seen = false;
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let keysets = instance_b.keysets().await.expect("keysets");
-            if keysets
+        tokio::time::timeout(Duration::from_secs(5), updates.changed())
+            .await
+            .expect("periodic reload")
+            .expect("keyset update");
+        assert!(
+            updates
+                .borrow()
                 .keysets
                 .iter()
-                .any(|k| k.id == rotated.id && k.active)
-            {
-                seen = true;
-                break;
-            }
-        }
-
-        assert!(
-            seen,
+                .any(|k| k.id == rotated.id && k.active),
             "instance B should reconcile the peer rotation without a restart"
         );
     }
