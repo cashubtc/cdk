@@ -32,7 +32,9 @@ use cdk::nuts::nut00::ProofsMethods;
 use cdk::subscription::Params;
 use cdk::types::QuoteTTL;
 use cdk::wallet::types::{TransactionDirection, TransactionId, TransactionStatus};
-use cdk::wallet::{MintConnector, P2PKLockedProofSendMode, ReceiveOptions, SendMemo, SendOptions};
+use cdk::wallet::{
+    MintConnector, P2PKLockedProofSendMode, ReceiveOptions, SendKind, SendMemo, SendOptions,
+};
 use cdk::{Amount, StreamExt};
 use cdk_common::mint::{Operation, OperationKind};
 use cdk_common::payment::{
@@ -41,6 +43,7 @@ use cdk_common::payment::{
 use cdk_common::wallet::ProofInfo;
 use cdk_common::{MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse};
 use cdk_fake_wallet::create_fake_invoice;
+use cdk_ffi::types::PreparedSend as FfiPreparedSend;
 use cdk_integration_tests::init_pure_tests::*;
 use futures::Stream;
 use tokio::time::sleep;
@@ -1666,6 +1669,101 @@ async fn test_send_include_fee_funds_a_rounded_total() {
         expected_sender_balance,
         wallet_sender.total_balance().await.unwrap(),
         "Sender balance should fall by the debit that prepare reported"
+    );
+}
+
+/// Tests that a send kind with a tolerance reports the debit it overpays, both
+/// on the CDK getter and on the one the bindings call.
+///
+/// A wallet that holds one proof of 4 covers 3 with that proof and nothing
+/// smaller, so the tolerance authorizes a debit of 4 while the amount and the
+/// fees stop at 3. An FFI caller reads that debit only through
+/// `PreparedSend::debit_amount`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_tolerated_send_reports_the_overpaid_debit() {
+    setup_tracing();
+
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let wallet_sender = Arc::new(
+        create_test_wallet_for_mint(mint.clone())
+            .await
+            .expect("Failed to create sender wallet"),
+    );
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(
+        &wallet_sender,
+        4,
+        Some(SplitTarget::Values(vec![Amount::from(4)])),
+    )
+    .await
+    .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(3);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                send_kind: SendKind::OfflineTolerance(Amount::from(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should accept an overpayment inside the tolerance");
+
+    let debit = prepared
+        .debit_amount()
+        .expect("prepare should price the debit");
+    let authorized = prepared
+        .amount()
+        .checked_add(prepared.fee())
+        .expect("authorized total");
+    assert!(
+        debit > authorized,
+        "Debit {debit} should pass the authorized {authorized} that the tolerance lifts"
+    );
+
+    let ffi_prepared = Arc::new(FfiPreparedSend::new(Arc::clone(&wallet_sender), &prepared));
+    let ffi_debit = ffi_prepared
+        .debit_amount()
+        .expect("the FFI getter should price the debit");
+    assert_eq!(
+        u64::from(debit),
+        ffi_debit.value,
+        "FFI debit_amount should report the debit the CDK getter reports"
+    );
+    assert!(
+        ffi_debit.value > ffi_prepared.amount().value + ffi_prepared.fee().value,
+        "The FFI amount and fee cannot carry the overpayment on their own"
+    );
+
+    let token = ffi_prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed through the FFI object");
+
+    let expected_sender_balance = Amount::from(4).checked_sub(debit).expect("balance");
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should fall by the debit the getter reported"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert_eq!(
+        debit, received_amount,
+        "The overpayment the tolerance authorized reaches the receiver"
+    );
+    assert!(
+        received_amount > send_amount,
+        "Receiver redeemed {received_amount}, not over the requested {send_amount}"
     );
 }
 
