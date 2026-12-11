@@ -1272,11 +1272,11 @@ dependencies = [
  "nwc",
  "rand 0.9.5",
  "ring 0.17.14",
- "rusqlite",
  "rustls",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sqlite-thin",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1856,8 +1856,8 @@ dependencies = [
  "cdk-common",
  "cdk-prometheus",
  "cdk-sql-common",
- "rusqlite",
  "serde_json",
+ "sqlite-thin",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7200,6 +7200,15 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sqlite-thin"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe2b0166d4b5305d3f8bd2c0609a836224fc043c6fa636bbf79c7fc87441b4a"
+dependencies = [
+ "libsqlite3-sys",
 ]
 
 [[package]]
