@@ -94,7 +94,7 @@ impl FederationNode {
         &self,
         application_id: FederationFrostApplicationId,
         application_key_epoch: u64,
-    ) -> Option<(cdk_bitcoin_wallet::FederatedDescriptorWallet, bool)> {
+    ) -> Option<(cdk_bitcoin_wallet::FederatedBdkWallet, bool)> {
         #[cfg(feature = "federation-bdk")]
         if let Some(wallet) = self.federation.onchain_wallets().iter().find(|wallet| {
             let scope = wallet.scope();

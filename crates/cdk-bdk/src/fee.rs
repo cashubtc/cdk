@@ -227,11 +227,7 @@ pub(crate) fn apply_quote_fee_safety(estimated_fee_sat: u64, config: &FeeEstimat
 }
 
 fn target_blocks_for_tier(tier: PaymentTier) -> u16 {
-    match tier {
-        PaymentTier::Immediate => 1,
-        PaymentTier::Standard => 6,
-        PaymentTier::Economy => 144,
-    }
+    tier.estimated_blocks() as u16
 }
 
 impl CdkBdk {
@@ -356,7 +352,7 @@ impl CdkBdk {
                     error = %e,
                     "Failed to fetch fee rate from source"
                 );
-                return Err(e);
+                return Err(e.into());
             }
         };
 

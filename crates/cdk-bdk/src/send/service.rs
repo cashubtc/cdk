@@ -205,6 +205,79 @@ impl CdkBdk {
         }
     }
 
+    pub(crate) async fn apply_unconfirmed_tx_best_effort(
+        &self,
+        batch_id: Uuid,
+        context: &str,
+        tx: Transaction,
+        apply_time: u64,
+    ) {
+        let txid = tx.compute_txid();
+        if let Err(err) = self
+            .wallet_engine
+            .apply_accepted_transaction(tx, apply_time)
+            .await
+        {
+            tracing::warn!(
+                batch_id = %batch_id,
+                txid = %txid,
+                "{context}: could not persist BDK wallet after applying unconfirmed tx: {err}"
+            );
+        }
+    }
+
+    pub(crate) async fn transition_intents_to_awaiting(
+        &self,
+        batch_id: Uuid,
+        txid: bdk_wallet::bitcoin::Txid,
+        assignments: &[BatchOutputAssignment],
+        intents: Vec<SendIntent<intent_state::Batched>>,
+    ) -> Result<(), Error> {
+        let assignment_by_intent: std::collections::HashMap<Uuid, &BatchOutputAssignment> =
+            assignments.iter().map(|a| (a.intent_id, a)).collect();
+        let txid_string = txid.to_string();
+
+        for intent in intents {
+            let assignment = assignment_by_intent.get(&intent.intent_id).ok_or_else(|| {
+                Error::BatchAssignmentMissing {
+                    batch_id,
+                    intent_id: intent.intent_id,
+                }
+            })?;
+            let outpoint = OutPoint::new(txid, assignment.vout).to_string();
+            intent
+                .mark_broadcast(
+                    &self.storage,
+                    txid_string.clone(),
+                    outpoint,
+                    assignment.fee_contribution_sat,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn broadcast_batch_tx(
+        &self,
+        context: &str,
+        batch_id: Uuid,
+        tx: Transaction,
+    ) -> Result<BroadcastOutcome, BroadcastFailure> {
+        let txid = tx.compute_txid();
+        let txid_string = txid.to_string();
+        match self.broadcast_transaction_internal(tx).await {
+            Ok(BroadcastOutcome::Accepted) => Ok(BroadcastOutcome::Accepted),
+            Ok(BroadcastOutcome::AlreadyKnown) => {
+                tracing::info!(%batch_id, %txid, "{context}: transaction was already known to backend");
+                Ok(BroadcastOutcome::AlreadyKnown)
+            }
+            Err(failure) => {
+                self.log_broadcast_failure(context, batch_id, &txid_string, &failure);
+                Err(failure)
+            }
+        }
+    }
+
     pub(crate) async fn run_batch_processor(
         &self,
         cancel_token: tokio_util::sync::CancellationToken,
@@ -273,35 +346,10 @@ impl CdkBdk {
                         age_secs,
                         max_age.as_secs()
                     );
-                    if let Err(e) = self
-                        .storage
-                        .update_send_intent(
-                            &intent.intent_id,
-                            &crate::send::payment_intent::record::SendIntentState::Failed {
-                                reason: reason.clone(),
-                                created_at,
-                                failed_at: now,
-                            },
-                        )
-                        .await
+                    if let SendIntentAny::Pending(pending_intent) =
+                        payment_intent::from_record(intent)
                     {
-                        tracing::error!(
-                            "Failed to mark expired intent {} failed: {}",
-                            intent.intent_id,
-                            e
-                        );
-                    }
-                    if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {
-                        if let Err(err) = self
-                            .payment_sender
-                            .send(Event::PaymentFailed { quote_id, reason })
-                        {
-                            tracing::error!(
-                                "Could not send payment failed event for intent {}: {}",
-                                intent.intent_id,
-                                err
-                            );
-                        }
+                        self.fail_send_intents(&[pending_intent], &reason).await;
                     }
                     continue;
                 }
@@ -360,11 +408,8 @@ impl CdkBdk {
         let mut highest_tier = PaymentTier::Economy;
         let mut recipients = Vec::with_capacity(intents.len());
         for intent in &intents {
-            if intent.tier == PaymentTier::Immediate {
-                highest_tier = PaymentTier::Immediate;
-            } else if intent.tier == PaymentTier::Standard && highest_tier != PaymentTier::Immediate
-            {
-                highest_tier = PaymentTier::Standard;
+            if intent.tier.urgency_rank() > highest_tier.urgency_rank() {
+                highest_tier = intent.tier;
             }
 
             let address = match Address::from_str(&intent.address)
@@ -418,7 +463,7 @@ impl CdkBdk {
                 let error_text = e.to_string();
                 self.fail_send_intents(&intents, &error_text).await;
 
-                return Err(e);
+                return Err(e.into());
             }
         };
 
@@ -450,7 +495,7 @@ impl CdkBdk {
         if let Err(err) = self.wallet_engine.sign_psbt_locally(&mut psbt).await {
             let reason = err.to_string();
             self.fail_send_intents(&intents, &reason).await;
-            return Err(err);
+            return Err(err.into());
         }
 
         // Extract final transaction
@@ -465,20 +510,13 @@ impl CdkBdk {
         // concurrent melts each call `finish()` against the same UTXO view
         // and pick the same input, causing double-spends rejected by bitcoind.
         let apply_time = crate::util::unix_now();
-        let mut wallet_with_db = self.wallet_engine.wallet_with_db.lock().await;
-        wallet_with_db
-            .wallet
-            .apply_unconfirmed_txs([(tx.clone(), apply_time)]);
-        if let Err(e) = wallet_with_db.persist() {
-            tracing::warn!(
-                batch_id = %batch_id,
-                "Could not persist BDK wallet after applying unconfirmed tx: {}",
-                e
-            );
-        }
-
-        // Drop wallet lock before broadcasting
-        drop(wallet_with_db);
+        self.apply_unconfirmed_tx_best_effort(
+            batch_id,
+            "Initial batch build",
+            tx.clone(),
+            apply_time,
+        )
+        .await;
 
         // 3. Record per-intent vout + fee mapping once, at the only place we have
         // ground truth: the freshly built transaction plus the fee allocation
@@ -555,54 +593,20 @@ impl CdkBdk {
         };
 
         // 6. Transition intents to AwaitingConfirmation before network send.
-        //    Pair each intent with its assignment via intent_id rather than
-        //    positional index, so any future reordering of either list is safe.
-        let assignment_by_intent: std::collections::HashMap<Uuid, &BatchOutputAssignment> =
-            assignments.iter().map(|a| (a.intent_id, a)).collect();
-        let txid_string = txid.to_string();
-
-        for intent in broadcast_result.intents {
-            let assignment = assignment_by_intent.get(&intent.intent_id).ok_or_else(|| {
-                Error::BatchAssignmentMissing {
-                    batch_id,
-                    intent_id: intent.intent_id,
-                }
-            })?;
-            let outpoint = OutPoint::new(txid, assignment.vout).to_string();
-            intent
-                .mark_broadcast(
-                    &self.storage,
-                    txid_string.clone(),
-                    outpoint,
-                    assignment.fee_contribution_sat,
-                )
-                .await?;
-        }
+        self.transition_intents_to_awaiting(batch_id, txid, &assignments, broadcast_result.intents)
+            .await?;
 
         // 7. Broadcast
-        match self.broadcast_transaction_internal(tx.clone()).await {
-            Ok(BroadcastOutcome::Accepted) => {}
-            Ok(BroadcastOutcome::AlreadyKnown) => {
-                tracing::info!(
-                    "Batch {} txid {} was already known to backend",
-                    batch_id,
-                    txid
-                );
-            }
-            Err(failure) => {
-                self.log_broadcast_failure(
-                    "Initial broadcast failed",
-                    batch_id,
-                    &txid_string,
-                    &failure,
-                );
-                // Post-Broadcast-persist failure: the batch record and intents are
-                // already marked for reconciliation. Recovery will attempt rebroadcast.
-                return Err(Error::Wallet(format!(
-                    "Broadcast failed after signed batch persistence: {}",
-                    failure.message
-                )));
-            }
+        if let Err(failure) = self
+            .broadcast_batch_tx("Initial broadcast failed", batch_id, tx)
+            .await
+        {
+            // Post-Broadcast-persist failure: the batch record and intents are
+            // already marked for reconciliation. Recovery will attempt rebroadcast.
+            return Err(Error::Wallet(format!(
+                "Broadcast failed after signed batch persistence: {}",
+                failure.message
+            )));
         }
 
         tracing::info!(
@@ -747,32 +751,20 @@ impl CdkBdk {
 
         for (batch_id, txid, tx) in candidates {
             tracing::info!(%batch_id, %txid, "Rebroadcasting stuck batch");
-            match self.broadcast_transaction_internal(tx.clone()).await {
-                Ok(BroadcastOutcome::Accepted) => {
-                    tracing::info!(%batch_id, %txid, "Rebroadcast accepted");
-                    // Apply the now-broadcast tx to BDK's tx graph so the
-                    // next batch cycle doesn't reselect its inputs.
-                    let apply_time = crate::util::unix_now();
-                    let mut wallet_with_db = self.wallet_engine.wallet_with_db.lock().await;
-                    wallet_with_db
-                        .wallet
-                        .apply_unconfirmed_txs([(tx, apply_time)]);
-                    if let Err(e) = wallet_with_db.persist() {
-                        tracing::warn!(
-                            %batch_id,
-                            "Could not persist BDK wallet after applying rebroadcast tx: {}",
-                            e
-                        );
-                    }
-                    drop(wallet_with_db);
-                }
-                Ok(BroadcastOutcome::AlreadyKnown) => {
-                    tracing::info!(%batch_id, %txid, "Rebroadcast tx already known");
-                }
-                Err(failure) => {
-                    self.log_broadcast_failure("Rebroadcast failed", batch_id, &txid, &failure);
-                    // Swallow: next reconciliation tick will retry.
-                }
+            if let Ok(BroadcastOutcome::Accepted) = self
+                .broadcast_batch_tx("Rebroadcast failed", batch_id, tx.clone())
+                .await
+            {
+                tracing::info!(%batch_id, %txid, "Rebroadcast accepted");
+                // Apply the now-broadcast tx to BDK's tx graph so the
+                // next batch cycle doesn't reselect its inputs.
+                self.apply_unconfirmed_tx_best_effort(
+                    batch_id,
+                    "Rebroadcast",
+                    tx,
+                    crate::util::unix_now(),
+                )
+                .await;
             }
         }
 

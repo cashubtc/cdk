@@ -15,6 +15,7 @@ use cdk_common::federation::{
 };
 use cdk_common::Amount;
 
+use crate::operation::{domain_hash, validate_receive_core_fields, ReceiveCoreFields};
 use crate::{
     FederationBarkActionId, FederationBarkDigest, FederationBarkReceiveIntent,
     FederationBarkReceiveProof, FederationBarkReceiveSecretAcknowledgement, FederationBarkUnit,
@@ -135,47 +136,31 @@ impl FederationBarkReceiveSecretBinding {
                 found: self.federation_id,
             });
         }
-        if self.quote.is_empty() || self.quote.len() > 256 {
-            return Err(invalid_secret(
-                "Bark receive-secret quote is empty or too long",
-            ));
-        }
         if !config.members.contains_key(&self.actor) {
             return Err(FederationError::UnknownMember {
                 member_id: self.actor,
             });
         }
-        if self.cashu_amount == Amount::ZERO
-            || self.gross_amount != self.cashu_amount
-            || self.receive_fee != Amount::ZERO
-            || self.minimum_net_amount < self.cashu_amount
-            || self.unit != FederationBarkUnit::Sat
-        {
-            return Err(invalid_secret(
-                "Bark receive-secret amounts violate the v1 collateral invariant",
-            ));
-        }
-        if self.destination.role != 1
-            || self.destination.version != 1
-            || self.minimum_cltv_delta == 0
-            || self.fee_policy_version != 1
-            || self.anti_dos_policy_version != 1
-            || self.expires_at == 0
-        {
-            return Err(invalid_secret(
-                "Bark receive-secret locator, policy, or expiry is unsupported",
-            ));
-        }
-        if self.mailbox_scope != crate::federation_bark_mailbox_scope(&self.mailbox_id)? {
-            return Err(invalid_secret(
-                "Bark receive-secret mailbox differs from its scope commitment",
-            ));
-        }
+        validate_receive_core_fields(&ReceiveCoreFields {
+            quote: &self.quote,
+            cashu_amount: self.cashu_amount,
+            gross_amount: self.gross_amount,
+            receive_fee: self.receive_fee,
+            minimum_net_amount: self.minimum_net_amount,
+            unit: self.unit,
+            destination: self.destination,
+            mailbox_scope: self.mailbox_scope,
+            mailbox_id: &self.mailbox_id,
+            minimum_cltv_delta: self.minimum_cltv_delta,
+            fee_policy_version: self.fee_policy_version,
+            anti_dos_policy_version: self.anti_dos_policy_version,
+            expires_at: self.expires_at,
+        })?;
         let application = crate::federation_bark_application(config)?
             .ok_or_else(|| invalid_secret("accepted Bark application is missing"))?;
-        if self.network != application.network
-            || self.minimum_cltv_delta < application.policy.minimum_incoming_cltv_delta
-            || self.ark_server != ark_server_commitment(&application.ark_server_public_key)?
+        if self.network != application.network()
+            || self.minimum_cltv_delta < application.policy().minimum_incoming_cltv_delta
+            || self.ark_server != ark_server_commitment(&application.ark_server_public_key())?
         {
             return Err(invalid_secret(
                 "Bark receive-secret network, CLTV, or Ark server differs from accepted config",
@@ -447,11 +432,4 @@ fn acknowledgement_transcript(
     cdk_common::federation::append_hash_bytes(&mut transcript, &member.get().to_be_bytes());
     cdk_common::federation::append_hash_bytes(&mut transcript, &record_hash.to_bytes());
     transcript
-}
-
-fn domain_hash(domain: &[u8], value: &[u8]) -> Result<FederationBarkDigest> {
-    let mut transcript = Vec::new();
-    cdk_common::federation::append_hash_bytes(&mut transcript, domain);
-    cdk_common::federation::append_hash_bytes(&mut transcript, value);
-    FederationBarkDigest::from_bytes(Sha256Hash::hash(&transcript).to_byte_array())
 }

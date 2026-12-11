@@ -1,5 +1,6 @@
 //! Bark-owned FROST application configuration.
 
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
 use bitcoin::secp256k1::PublicKey;
@@ -9,15 +10,16 @@ use cdk_common::federation::{
     FederationFrostRootPublicConfig, FederationSetupFrostApplication, MemberId, Result,
 };
 use cdk_common::Amount;
-use cdk_frost::{
-    ApplicationAuthorization, ApplicationRegistration, AuthorizationRequest,
-    AuthorizedSigningRequest, DerivedPublicPackage,
-};
-use cdk_frost_bark::{
+use cdk_frost::bark::{
     application_registration_for_epoch, FrostBark,
     APPLICATION_DERIVATION_VERSION as BARK_APPLICATION_DERIVATION_VERSION,
     LOCATOR_DERIVATION_VERSION as BARK_LOCATOR_DERIVATION_VERSION,
 };
+use cdk_frost::{
+    ApplicationAuthorization, ApplicationRegistration, AuthorizationRequest,
+    AuthorizedSigningRequest, DerivedPublicPackage,
+};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -159,6 +161,55 @@ pub struct FederationBarkSetupConfig {
     pub policy: FederationBarkPolicyConfig,
 }
 
+pub(crate) fn encode_setup_extension<T>(
+    registration: &ApplicationRegistration,
+    configuration: &T,
+) -> Result<FederationSetupFrostApplication>
+where
+    T: Serialize,
+{
+    Ok(FederationSetupFrostApplication::Extension {
+        application_id: FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?,
+        application_key_epoch: registration.key_epoch().get(),
+        derivation_version: registration.derivation_version().get(),
+        authorization_policy: registration.authorization_policy(),
+        configuration: serde_json::to_value(configuration)?,
+    })
+}
+
+pub(crate) fn decode_setup_extension<T, F>(
+    application: &FederationSetupFrostApplication,
+    registration_for_epoch: F,
+    mismatch_reason: &'static str,
+) -> Result<Option<(u64, T)>>
+where
+    T: DeserializeOwned,
+    F: FnOnce(u64) -> Result<ApplicationRegistration>,
+{
+    let FederationSetupFrostApplication::Extension {
+        application_id,
+        application_key_epoch,
+        derivation_version,
+        authorization_policy,
+        configuration,
+    } = application
+    else {
+        return Ok(None);
+    };
+    let registration = registration_for_epoch(*application_key_epoch)?;
+    let expected_id = FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?;
+    if *application_id != expected_id {
+        return Ok(None);
+    }
+    if *derivation_version != registration.derivation_version().get()
+        || *authorization_policy != registration.authorization_policy()
+    {
+        return Err(invalid_bark(mismatch_reason));
+    }
+    let public: T = serde_json::from_value(configuration.clone())?;
+    Ok(Some((*application_key_epoch, public)))
+}
+
 /// Encode Bark setup parameters as a generic extension application.
 pub fn federation_bark_setup_application(
     setup: FederationBarkSetupConfig,
@@ -173,46 +224,28 @@ pub fn federation_bark_setup_application(
         locator_derivation_version: BARK_LOCATOR_DERIVATION_VERSION,
         policy: setup.policy,
     };
-    Ok(FederationSetupFrostApplication::Extension {
-        application_id: FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?,
-        application_key_epoch: setup.application_key_epoch,
-        derivation_version: registration.derivation_version().get(),
-        authorization_policy: registration.authorization_policy(),
-        configuration: serde_json::to_value(configuration)?,
-    })
+    encode_setup_extension(&registration, &configuration)
 }
 
 /// Decode a generic setup extension when it is Bark's registered application.
 pub fn federation_bark_setup_config(
     application: &FederationSetupFrostApplication,
 ) -> Result<Option<FederationBarkSetupConfig>> {
-    let FederationSetupFrostApplication::Extension {
-        application_id,
-        application_key_epoch,
-        derivation_version,
-        authorization_policy,
-        configuration,
-    } = application
+    let Some((application_key_epoch, public)) =
+        decode_setup_extension::<FederationBarkPublicConfiguration, _>(
+            application,
+            |epoch| {
+                application_registration_for_epoch(epoch)
+                    .map_err(|_| invalid_bark("Bark application key epoch is not registered"))
+            },
+            "Bark setup registration metadata is inconsistent",
+        )?
     else {
         return Ok(None);
     };
-    let registration = application_registration_for_epoch(*application_key_epoch)
-        .map_err(|_| invalid_bark("Bark application key epoch is not registered"))?;
-    let expected_id = FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?;
-    if *application_id != expected_id {
-        return Ok(None);
-    }
-    if *derivation_version != registration.derivation_version().get()
-        || *authorization_policy != registration.authorization_policy()
-    {
-        return Err(invalid_bark(
-            "Bark setup registration metadata is inconsistent",
-        ));
-    }
-    let public: FederationBarkPublicConfiguration = serde_json::from_value(configuration.clone())?;
     public.policy.validate()?;
     Ok(Some(FederationBarkSetupConfig {
-        application_key_epoch: *application_key_epoch,
+        application_key_epoch,
         network: public.network,
         ark_server_public_key: PublicKey::from_slice(&public.ark_server_public_key)
             .map_err(|_| invalid_bark("Ark server public key is invalid"))?,
@@ -220,39 +253,11 @@ pub fn federation_bark_setup_config(
     }))
 }
 
-/// Versioned public Bark application derived from the reusable federation root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Validated typed view of Bark's generic FROST application registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederationBarkFrostApplicationConfig {
-    /// Application config schema version.
-    pub version: u16,
-    /// Stable Bark application identifier.
-    pub application_id: FederationFrostApplicationId,
-    /// Bark application key epoch.
-    pub application_key_epoch: u64,
-    /// Referenced reusable-root epoch.
-    pub root_key_epoch: u64,
-    /// Additive application derivation contract version.
-    pub derivation_version: u16,
-    /// Commitment to the accepted typed Bark authorization policy.
-    pub authorization_policy: [u8; 32],
-    /// Derived Bark application signing threshold.
-    pub threshold: u16,
-    /// Derived Bark application verification shares.
-    #[serde(with = "cdk_common::federation::hex_serde::point_map")]
-    pub verification_shares: BTreeMap<MemberId, [u8; 33]>,
-    /// Derived Bark application aggregate key before locator derivation.
-    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
-    pub derived_group_key: [u8; 33],
-    /// Immutable Bitcoin network accepted for this application.
-    pub network: Network,
-    /// Exact compressed public key of the single accepted Ark server.
-    #[serde(with = "cdk_common::federation::hex_serde::fixed_array")]
-    pub ark_server_public_key: [u8; 33],
-    /// Version of the CDK-owned VTXO locator derivation.
-    pub locator_derivation_version: u16,
-    /// Accepted fee, CLTV, recovery, retention, and anti-DoS bounds.
-    pub policy: FederationBarkPolicyConfig,
+    extension: FederationFrostExtensionApplicationConfig,
+    public: FederationBarkPublicConfiguration,
 }
 
 impl FederationBarkFrostApplicationConfig {
@@ -291,51 +296,95 @@ impl FederationBarkFrostApplicationConfig {
     ) -> Result<Self> {
         extension.validate(federation, root)?;
         let public: FederationBarkPublicConfiguration = extension.decode_configuration()?;
-        let config = Self::from_parts(extension, public);
+        let config = Self {
+            extension: extension.clone(),
+            public,
+        };
         config.validate(federation, root)?;
         Ok(config)
     }
 
-    fn from_parts(
-        extension: &FederationFrostExtensionApplicationConfig,
-        public: FederationBarkPublicConfiguration,
-    ) -> Self {
-        Self {
-            version: public.version,
-            application_id: extension.application_id,
-            application_key_epoch: extension.application_key_epoch,
-            root_key_epoch: extension.root_key_epoch,
-            derivation_version: extension.derivation_version,
-            authorization_policy: extension.authorization_policy,
-            threshold: extension.threshold,
-            verification_shares: extension.verification_shares.clone(),
-            derived_group_key: extension.derived_group_key,
-            network: public.network,
-            ark_server_public_key: public.ark_server_public_key,
-            locator_derivation_version: public.locator_derivation_version,
-            policy: public.policy,
-        }
+    /// Generic registration stored in the federation wallet configuration.
+    #[must_use]
+    pub fn extension(&self) -> FederationFrostExtensionApplicationConfig {
+        self.extension.clone()
     }
 
-    /// Convert this typed config into its generic wallet registration.
-    pub fn extension(
-        &self,
-        federation: &FederationConfig,
-        root: &FederationFrostRootPublicConfig,
-    ) -> Result<FederationFrostExtensionApplicationConfig> {
-        self.validate(federation, root)?;
-        FederationFrostExtensionApplicationConfig::new(
-            federation,
-            root,
-            self.registration()?,
-            &FederationBarkPublicConfiguration {
-                version: self.version,
-                network: self.network,
-                ark_server_public_key: self.ark_server_public_key,
-                locator_derivation_version: self.locator_derivation_version,
-                policy: self.policy.clone(),
-            },
-        )
+    /// Stable Bark application identifier.
+    #[must_use]
+    pub const fn application_id(&self) -> FederationFrostApplicationId {
+        self.extension.application_id
+    }
+
+    /// Bark application key epoch.
+    #[must_use]
+    pub const fn application_key_epoch(&self) -> u64 {
+        self.extension.application_key_epoch
+    }
+
+    /// Referenced reusable-root epoch.
+    #[must_use]
+    pub const fn root_key_epoch(&self) -> u64 {
+        self.extension.root_key_epoch
+    }
+
+    /// Additive application derivation contract version.
+    #[must_use]
+    pub const fn derivation_version(&self) -> u16 {
+        self.extension.derivation_version
+    }
+
+    /// Commitment to the accepted typed Bark authorization policy.
+    #[must_use]
+    pub const fn authorization_policy(&self) -> [u8; 32] {
+        self.extension.authorization_policy
+    }
+
+    /// Derived Bark application signing threshold.
+    #[must_use]
+    pub const fn threshold(&self) -> u16 {
+        self.extension.threshold
+    }
+
+    /// Derived Bark application verification shares.
+    #[must_use]
+    pub fn verification_shares(&self) -> &BTreeMap<MemberId, [u8; 33]> {
+        &self.extension.verification_shares
+    }
+
+    /// Derived Bark application aggregate key before locator derivation.
+    #[must_use]
+    pub const fn derived_group_key(&self) -> [u8; 33] {
+        self.extension.derived_group_key
+    }
+
+    /// Immutable Bitcoin network accepted for this application.
+    #[must_use]
+    pub const fn network(&self) -> Network {
+        self.public.network
+    }
+
+    /// Exact compressed public key of the single accepted Ark server.
+    #[must_use]
+    pub const fn ark_server_public_key(&self) -> [u8; 33] {
+        self.public.ark_server_public_key
+    }
+
+    /// Version of the CDK-owned VTXO locator derivation.
+    #[must_use]
+    pub const fn locator_derivation_version(&self) -> u16 {
+        self.public.locator_derivation_version
+    }
+
+    /// Accepted fee, CLTV, recovery, retention, and anti-DoS bounds.
+    #[must_use]
+    pub const fn policy(&self) -> &FederationBarkPolicyConfig {
+        &self.public.policy
+    }
+
+    /// Canonical FROST registration used by participant authorization adapters.
+    pub fn registration(&self) -> Result<ApplicationRegistration> {
+        self.extension.registration()
     }
 
     /// Reconstruct the public Bark application package after full validation.
@@ -344,8 +393,8 @@ impl FederationBarkFrostApplicationConfig {
         federation: &FederationConfig,
         root: &FederationFrostRootPublicConfig,
     ) -> Result<DerivedPublicPackage> {
-        self.extension(federation, root)?
-            .derived_public_package(federation, root)
+        self.validate(federation, root)?;
+        self.extension.derived_public_package(federation, root)
     }
 
     /// Open the public locator adapter only for the exact accepted runtime scope.
@@ -358,10 +407,10 @@ impl FederationBarkFrostApplicationConfig {
         expected_root_epoch: u64,
         expected_application_key_epoch: u64,
     ) -> Result<FrostBark> {
-        if self.network != expected_network
-            || self.ark_server_public_key != expected_ark_server.serialize()
-            || self.root_key_epoch != expected_root_epoch
-            || self.application_key_epoch != expected_application_key_epoch
+        if self.network() != expected_network
+            || self.ark_server_public_key() != expected_ark_server.serialize()
+            || self.root_key_epoch() != expected_root_epoch
+            || self.application_key_epoch() != expected_application_key_epoch
         {
             return Err(invalid_bark(
                 "Bark runtime network, Ark server, or application epoch mismatch",
@@ -377,46 +426,20 @@ impl FederationBarkFrostApplicationConfig {
         federation: &FederationConfig,
         root: &FederationFrostRootPublicConfig,
     ) -> Result<()> {
-        self.policy.validate()?;
-        PublicKey::from_slice(&self.ark_server_public_key)
+        self.public.policy.validate()?;
+        PublicKey::from_slice(&self.public.ark_server_public_key)
             .map_err(|_| invalid_bark("Ark server public key is invalid"))?;
-        let expected = application_registration_for_epoch(self.application_key_epoch)
+        let expected = application_registration_for_epoch(self.application_key_epoch())
             .map_err(|_| invalid_bark("Bark application key epoch is not registered"))?;
-        if self.version != BARK_APPLICATION_CONFIG_VERSION
-            || self.root_key_epoch != root.root_key_epoch
-            || self.derivation_version != BARK_APPLICATION_DERIVATION_VERSION
-            || self.locator_derivation_version != BARK_LOCATOR_DERIVATION_VERSION
-            || self.registration()? != expected
+        if self.public.version != BARK_APPLICATION_CONFIG_VERSION
+            || self.root_key_epoch() != root.root_key_epoch
+            || self.derivation_version() != BARK_APPLICATION_DERIVATION_VERSION
+            || self.public.locator_derivation_version != BARK_LOCATOR_DERIVATION_VERSION
+            || self.extension.registration()? != expected
         {
             return Err(invalid_bark("unsupported Bark application registration"));
         }
-        let extension = self.extension_unchecked()?;
-        extension.validate(federation, root)
-    }
-
-    fn extension_unchecked(&self) -> Result<FederationFrostExtensionApplicationConfig> {
-        Ok(FederationFrostExtensionApplicationConfig {
-            version: 1,
-            application_id: self.application_id,
-            application_key_epoch: self.application_key_epoch,
-            root_key_epoch: self.root_key_epoch,
-            derivation_version: self.derivation_version,
-            authorization_policy: self.authorization_policy,
-            threshold: self.threshold,
-            verification_shares: self.verification_shares.clone(),
-            derived_group_key: self.derived_group_key,
-            configuration: serde_json::to_value(FederationBarkPublicConfiguration {
-                version: self.version,
-                network: self.network,
-                ark_server_public_key: self.ark_server_public_key,
-                locator_derivation_version: self.locator_derivation_version,
-                policy: self.policy.clone(),
-            })?,
-        })
-    }
-
-    fn registration(&self) -> Result<ApplicationRegistration> {
-        self.extension_unchecked()?.registration()
+        self.extension.validate(federation, root)
     }
 }
 
@@ -427,7 +450,8 @@ pub fn federation_bark_frost_applications(
     bark: FederationBarkFrostApplicationConfig,
     recovery: FederationBarkRecoveryApplicationConfig,
 ) -> Result<BTreeMap<FederationFrostApplicationId, FederationFrostExtensionApplicationConfig>> {
-    let bark = bark.extension(federation, root)?;
+    bark.validate(federation, root)?;
+    let bark = bark.extension();
     let recovery = recovery.extension();
     if bark.application_id == recovery.application_id {
         return Err(invalid_bark(
@@ -462,22 +486,52 @@ pub fn federation_bark_application(
         .transpose()
 }
 
-/// Bark adapter for a payload already revalidated against accepted state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FederationBarkFrostRegistrationAdapter {
-    registration: ApplicationRegistration,
+/// Typed FROST authorization payload decoded by [`FederationBarkAuthorizationAdapter`].
+pub trait FederationBarkAuthorizationPayload {
+    /// Error returned when the request's application, epoch, or derivation version mismatches.
+    const EPOCH_MISMATCH_ERROR: &'static str;
+
+    /// Decode and canonically validate one authorization payload into a signing request.
+    fn decode_authorized_request(bytes: &[u8]) -> Result<AuthorizedSigningRequest>;
 }
 
-impl FederationBarkFrostRegistrationAdapter {
-    /// Construct from a fully validated Bark application config.
-    pub fn new(application: &FederationBarkFrostApplicationConfig) -> Result<Self> {
-        Ok(Self {
-            registration: application.registration()?,
-        })
+/// Shared `cdk_frost::ApplicationAuthorization` adapter for Bark custody and recovery.
+#[derive(PartialEq, Eq)]
+pub struct FederationBarkAuthorizationAdapter<P> {
+    registration: ApplicationRegistration,
+    _payload: PhantomData<fn() -> P>,
+}
+
+impl<P> core::fmt::Debug for FederationBarkAuthorizationAdapter<P> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FederationBarkAuthorizationAdapter")
+            .field("registration", &self.registration)
+            .finish()
     }
 }
 
-impl ApplicationAuthorization for FederationBarkFrostRegistrationAdapter {
+impl<P> Clone for FederationBarkAuthorizationAdapter<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for FederationBarkAuthorizationAdapter<P> {}
+
+impl<P> FederationBarkAuthorizationAdapter<P> {
+    pub(crate) const fn from_registration(registration: ApplicationRegistration) -> Self {
+        Self {
+            registration,
+            _payload: PhantomData,
+        }
+    }
+}
+
+impl<P> ApplicationAuthorization for FederationBarkAuthorizationAdapter<P>
+where
+    P: FederationBarkAuthorizationPayload,
+{
     fn registration(&self) -> ApplicationRegistration {
         self.registration
     }
@@ -491,17 +545,35 @@ impl ApplicationAuthorization for FederationBarkFrostRegistrationAdapter {
             || request.derivation_version() != self.registration.derivation_version()
         {
             return Err(cdk_frost::Error::Application(
-                "Bark authorization uses an unregistered application epoch".to_string(),
+                P::EPOCH_MISMATCH_ERROR.to_string(),
             ));
         }
-        let authorization = FederationBarkFrostAuthorization::from_bytes(request.payload())
-            .map_err(|error| cdk_frost::Error::Application(error.to_string()))?;
-        let derivation = authorization
-            .signing_derivation()
-            .map_err(|error| cdk_frost::Error::Application(error.to_string()))?;
+        P::decode_authorized_request(request.payload())
+            .map_err(|error| cdk_frost::Error::Application(error.to_string()))
+    }
+}
+
+impl FederationBarkAuthorizationPayload for FederationBarkFrostAuthorization {
+    const EPOCH_MISMATCH_ERROR: &'static str =
+        "Bark authorization uses an unregistered application epoch";
+
+    fn decode_authorized_request(bytes: &[u8]) -> Result<AuthorizedSigningRequest> {
+        let authorization = Self::from_bytes(bytes)?;
+        let derivation = authorization.signing_derivation()?;
         Ok(AuthorizedSigningRequest::new(
             authorization.message,
             derivation,
         ))
+    }
+}
+
+/// Bark adapter for a payload already revalidated against accepted state.
+pub type FederationBarkFrostRegistrationAdapter =
+    FederationBarkAuthorizationAdapter<FederationBarkFrostAuthorization>;
+
+impl FederationBarkFrostRegistrationAdapter {
+    /// Construct from a fully validated Bark application config.
+    pub fn new(application: &FederationBarkFrostApplicationConfig) -> Result<Self> {
+        Ok(Self::from_registration(application.registration()?))
     }
 }

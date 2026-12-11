@@ -31,13 +31,15 @@ pub use self::certificate::{
 pub use self::config::{
     federation_bark_application, federation_bark_frost_applications,
     federation_bark_setup_application, federation_bark_setup_config,
+    FederationBarkAuthorizationAdapter, FederationBarkAuthorizationPayload,
     FederationBarkFrostApplicationConfig, FederationBarkFrostRegistrationAdapter,
     FederationBarkPolicyConfig, FederationBarkReceiveAntiDosPolicy, FederationBarkSetupConfig,
 };
 pub use self::encoding::{
-    federation_bark_digest, federation_bark_send_failed_result,
+    federation_bark_artifact, federation_bark_digest, federation_bark_send_failed_result,
     federation_bark_send_revocation_request_bytes, federation_bark_send_succeeded_result_hash,
     validate_federation_bark_send_failed_result, validate_federation_bark_send_succeeded_result,
+    FederationBarkSendRevocationResult,
 };
 pub use self::operation::{
     federation_bark_application_id, federation_bark_application_operation,

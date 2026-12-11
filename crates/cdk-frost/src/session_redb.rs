@@ -12,11 +12,12 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::session::{
     check_attempt, validate_nonce_commit_batch, validate_nonce_transition_batch,
-    validate_retryable_existing_nonce, validate_session_burn_batch, Failure, SessionRecord,
+    validate_retryable_existing_nonce, validate_session_burn_batch, Failure, Reservation,
+    SessionLifecycle, SessionRecord,
 };
 use crate::{
-    Error, NonceBurnReason, NonceLifecycle, NonceRecord, NonceReservation, NonceTransitionChain,
-    SigningSessionContext, SigningSessionId,
+    Error, NonceBurnReason, NonceRecord, NonceTransitionChain, SigningSessionContext,
+    SigningSessionId,
 };
 
 type BytesTable = TableDefinition<'static, &'static [u8], &'static [u8]>;
@@ -146,109 +147,23 @@ where
     /// Advance the attempt high-water mark, burning an older active record.
     pub(crate) fn activate_attempt(&self, context: &SigningSessionContext) -> Result<(), Error> {
         R::validate_activation(context)?;
-        let tables = R::TABLES;
         let transaction = self.begin_write()?;
-        let slot_key = context.slot_id().to_bytes();
-        let current = read_attempt(&transaction, &tables, &slot_key)?;
-        if check_attempt::<R>(current, context)? {
+        if !activate_in_tx::<R>(&transaction, context)? {
             return Ok(());
-        }
-
-        if let Some(active_key) = read_bytes(&transaction, tables.active_slots, &slot_key)? {
-            let existing = read_record::<R>(&transaction, &active_key)?
-                .ok_or_else(|| R::error(Failure::ActiveRecordMissing))?;
-            let burned = existing.burned_for_replacement()?;
-            R::validate_transition(&existing, &burned)?;
-            let bytes = burned.encode()?;
-            {
-                let mut records = transaction
-                    .open_table(tables.records)
-                    .map_err(persistence)?;
-                records
-                    .insert(active_key.as_slice(), bytes.as_slice())
-                    .map_err(persistence)?;
-                let mut slots = transaction
-                    .open_table(tables.active_slots)
-                    .map_err(persistence)?;
-                slots.remove(slot_key.as_slice()).map_err(persistence)?;
-            }
-            append_terminal(&transaction, &tables, &active_key)?;
-        }
-        let encoded = encode_attempt(context.attempt(), context.session_id());
-        {
-            let mut attempts = transaction
-                .open_table(tables.latest_attempts)
-                .map_err(persistence)?;
-            attempts
-                .insert(slot_key.as_slice(), encoded.as_slice())
-                .map_err(persistence)?;
         }
         transaction.commit().map_err(persistence)
     }
 
     /// Reserve a new record, or return the exact existing session.
-    pub(crate) fn reserve(&self, record: R) -> Result<R::Reservation, Error> {
+    pub(crate) fn reserve(&self, record: R) -> Result<Reservation<R>, Error> {
         record.validate_new()?;
-        let tables = R::TABLES;
         let transaction = self.begin_write()?;
-        let session_key = record.context().session_id().to_bytes();
-        let slot_key = record.context().slot_id().to_bytes();
-        let record_key = R::key_bytes(record.key());
-        match tables.sessions {
-            Some(sessions) => {
-                if let Some(existing_key) = read_bytes(&transaction, sessions, &session_key)? {
-                    return match read_record::<R>(&transaction, &existing_key)? {
-                        Some(existing) => Ok(R::existing(existing)),
-                        None => Err(R::error(Failure::SessionCompacted)),
-                    };
-                }
-            }
-            None => {
-                if let Some(existing) = read_record::<R>(&transaction, &record_key)? {
-                    return Ok(R::existing(existing));
-                }
-                if contains(&transaction, tables.tombstones, &record_key)? {
-                    return Err(R::error(Failure::SessionCompacted));
-                }
-            }
+        if let Some(existing) = find_existing_session_in_tx::<R>(&transaction, &record)? {
+            return Ok(Reservation::Existing(Box::new(existing)));
         }
-        if read_attempt(&transaction, &tables, &slot_key)?
-            != Some((record.context().attempt(), record.context().session_id()))
-        {
-            return Err(R::error(Failure::NotActivated));
-        }
-        if contains(&transaction, tables.active_slots, &slot_key)? {
-            return Err(R::error(Failure::SlotClaimed));
-        }
-        if !R::KEYED_BY_SESSION
-            && (contains(&transaction, tables.records, &record_key)?
-                || contains(&transaction, tables.tombstones, &record_key)?)
-        {
-            return Err(R::error(Failure::KeyClaimed));
-        }
-        let bytes = record.encode()?;
-        {
-            let mut records = transaction
-                .open_table(tables.records)
-                .map_err(persistence)?;
-            records
-                .insert(record_key.as_slice(), bytes.as_slice())
-                .map_err(persistence)?;
-            if let Some(sessions) = tables.sessions {
-                let mut sessions = transaction.open_table(sessions).map_err(persistence)?;
-                sessions
-                    .insert(session_key.as_slice(), record_key.as_slice())
-                    .map_err(persistence)?;
-            }
-            let mut slots = transaction
-                .open_table(tables.active_slots)
-                .map_err(persistence)?;
-            slots
-                .insert(slot_key.as_slice(), record_key.as_slice())
-                .map_err(persistence)?;
-        }
+        insert_record_in_tx::<R>(&transaction, &record)?;
         transaction.commit().map_err(persistence)?;
-        Ok(R::inserted())
+        Ok(Reservation::Inserted)
     }
 
     /// Load a detailed record by key, rejecting compacted keys.
@@ -299,33 +214,8 @@ where
     /// Replace one exact record revision.
     pub(crate) fn compare_and_swap(&self, expected: &R, replacement: R) -> Result<(), Error> {
         R::validate_transition(expected, &replacement)?;
-        let tables = R::TABLES;
         let transaction = self.begin_write()?;
-        let record_key = R::key_bytes(expected.key());
-        let current = read_record::<R>(&transaction, &record_key)?
-            .ok_or_else(|| R::error(Failure::RecordDisappeared))?;
-        if current != *expected {
-            return Err(R::error(Failure::ChangedConcurrently));
-        }
-        let bytes = replacement.encode()?;
-        {
-            let mut records = transaction
-                .open_table(tables.records)
-                .map_err(persistence)?;
-            records
-                .insert(record_key.as_slice(), bytes.as_slice())
-                .map_err(persistence)?;
-        }
-        if !expected.is_terminal() && replacement.is_terminal() {
-            let slot_key = expected.context().slot_id().to_bytes();
-            {
-                let mut slots = transaction
-                    .open_table(tables.active_slots)
-                    .map_err(persistence)?;
-                slots.remove(slot_key.as_slice()).map_err(persistence)?;
-            }
-            append_terminal(&transaction, &tables, &record_key)?;
-        }
+        cas_in_tx::<R>(&transaction, expected, &replacement)?;
         transaction.commit().map_err(persistence)
     }
 
@@ -428,103 +318,26 @@ impl RedbSessionTable<'_, NonceRecord> {
     pub(crate) fn commit_nonce_batch(
         &self,
         records: Vec<NonceRecord>,
-    ) -> Result<Vec<NonceReservation>, Error> {
+    ) -> Result<Vec<Reservation<NonceRecord>>, Error> {
         validate_nonce_commit_batch(&records)?;
-        let tables = NonceRecord::TABLES;
-        let sessions_table = tables
-            .sessions
-            .ok_or_else(|| Error::Internal("nonce session index table missing".to_string()))?;
         let transaction = self.begin_write()?;
         let mut reservations = Vec::with_capacity(records.len());
 
         for generated in records {
-            let context = generated.context();
-            let slot_key = context.slot_id().to_bytes();
-            let session_key = context.session_id().to_bytes();
-            let record_key = NonceRecord::key_bytes(generated.key());
-
-            let current = read_attempt(&transaction, &tables, &slot_key)?;
-            if !check_attempt::<NonceRecord>(current, context)? {
-                if let Some(active_key) = read_bytes(&transaction, tables.active_slots, &slot_key)?
-                {
-                    let existing = read_record::<NonceRecord>(&transaction, &active_key)?
-                        .ok_or_else(|| NonceRecord::error(Failure::ActiveRecordMissing))?;
-                    let burned = existing.burned_for_replacement()?;
-                    NonceRecord::validate_transition(&existing, &burned)?;
-                    let bytes = burned.encode()?;
-                    {
-                        let mut records_table = transaction
-                            .open_table(tables.records)
-                            .map_err(persistence)?;
-                        records_table
-                            .insert(active_key.as_slice(), bytes.as_slice())
-                            .map_err(persistence)?;
-                        let mut slots_table = transaction
-                            .open_table(tables.active_slots)
-                            .map_err(persistence)?;
-                        slots_table
-                            .remove(slot_key.as_slice())
-                            .map_err(persistence)?;
-                    }
-                    append_terminal(&transaction, &tables, &active_key)?;
-                }
-                let encoded = encode_attempt(context.attempt(), context.session_id());
-                {
-                    let mut attempts_table = transaction
-                        .open_table(tables.latest_attempts)
-                        .map_err(persistence)?;
-                    attempts_table
-                        .insert(slot_key.as_slice(), encoded.as_slice())
-                        .map_err(persistence)?;
-                }
-            }
-
-            if let Some(existing_key) = read_bytes(&transaction, sessions_table, &session_key)? {
-                let existing = read_record::<NonceRecord>(&transaction, &existing_key)?
-                    .ok_or_else(|| NonceRecord::error(Failure::SessionCompacted))?;
+            activate_in_tx::<NonceRecord>(&transaction, generated.context())?;
+            if let Some(existing) =
+                find_existing_session_in_tx::<NonceRecord>(&transaction, &generated)?
+            {
                 validate_retryable_existing_nonce(&existing, &generated)?;
-                reservations.push(NonceReservation::Existing(Box::new(existing)));
+                reservations.push(Reservation::Existing(Box::new(existing)));
                 continue;
             }
-            if read_attempt(&transaction, &tables, &slot_key)?
-                != Some((context.attempt(), context.session_id()))
-            {
-                return Err(NonceRecord::error(Failure::NotActivated));
-            }
-            if contains(&transaction, tables.active_slots, &slot_key)? {
-                return Err(NonceRecord::error(Failure::SlotClaimed));
-            }
-            if contains(&transaction, tables.records, &record_key)?
-                || contains(&transaction, tables.tombstones, &record_key)?
-            {
-                return Err(NonceRecord::error(Failure::KeyClaimed));
-            }
-            let reserved = generated.transition(NonceLifecycle::Reserved, true, None)?;
+            let reserved = generated.transition(SessionLifecycle::Reserved, true, None)?;
             NonceRecord::validate_transition(&generated, &reserved)?;
-            let sent = reserved.transition(NonceLifecycle::CommitmentSent, true, None)?;
+            let sent = reserved.transition(SessionLifecycle::CommitmentSent, true, None)?;
             NonceRecord::validate_transition(&reserved, &sent)?;
-            let bytes = sent.encode()?;
-            {
-                let mut records_table = transaction
-                    .open_table(tables.records)
-                    .map_err(persistence)?;
-                records_table
-                    .insert(record_key.as_slice(), bytes.as_slice())
-                    .map_err(persistence)?;
-                let mut sessions = transaction
-                    .open_table(sessions_table)
-                    .map_err(persistence)?;
-                sessions
-                    .insert(session_key.as_slice(), record_key.as_slice())
-                    .map_err(persistence)?;
-                let mut slots_table = transaction
-                    .open_table(tables.active_slots)
-                    .map_err(persistence)?;
-                slots_table
-                    .insert(slot_key.as_slice(), record_key.as_slice())
-                    .map_err(persistence)?;
-            }
-            reservations.push(NonceReservation::Inserted);
+            insert_record_in_tx::<NonceRecord>(&transaction, &sent)?;
+            reservations.push(Reservation::Inserted);
         }
 
         transaction.commit().map_err(persistence)?;
@@ -538,41 +351,10 @@ impl RedbSessionTable<'_, NonceRecord> {
         chains: Vec<NonceTransitionChain>,
     ) -> Result<(), Error> {
         validate_nonce_transition_batch(&chains)?;
-        let tables = NonceRecord::TABLES;
         let transaction = self.begin_write()?;
-
         for chain in chains {
-            let expected = chain.expected();
-            let replacement = chain.final_record();
-            let record_key = NonceRecord::key_bytes(expected.key());
-            let current = read_record::<NonceRecord>(&transaction, &record_key)?
-                .ok_or_else(|| NonceRecord::error(Failure::RecordDisappeared))?;
-            if current != *expected {
-                return Err(NonceRecord::error(Failure::ChangedConcurrently));
-            }
-            let bytes = replacement.encode()?;
-            {
-                let mut records_table = transaction
-                    .open_table(tables.records)
-                    .map_err(persistence)?;
-                records_table
-                    .insert(record_key.as_slice(), bytes.as_slice())
-                    .map_err(persistence)?;
-            }
-            if !expected.is_terminal() && replacement.is_terminal() {
-                let slot_key = expected.context().slot_id().to_bytes();
-                {
-                    let mut slots_table = transaction
-                        .open_table(tables.active_slots)
-                        .map_err(persistence)?;
-                    slots_table
-                        .remove(slot_key.as_slice())
-                        .map_err(persistence)?;
-                }
-                append_terminal(&transaction, &tables, &record_key)?;
-            }
+            cas_in_tx::<NonceRecord>(&transaction, chain.expected(), chain.final_record())?;
         }
-
         transaction.commit().map_err(persistence)
     }
 
@@ -584,8 +366,7 @@ impl RedbSessionTable<'_, NonceRecord> {
         reason: NonceBurnReason,
     ) -> Result<(), Error> {
         validate_session_burn_batch(sessions)?;
-        let tables = NonceRecord::TABLES;
-        let sessions_table = tables
+        let sessions_table = NonceRecord::TABLES
             .sessions
             .ok_or_else(|| Error::Internal("nonce session index table missing".to_string()))?;
         let transaction = self.begin_write()?;
@@ -601,29 +382,176 @@ impl RedbSessionTable<'_, NonceRecord> {
             if record.is_terminal() {
                 continue;
             }
-            let burned = record.transition(NonceLifecycle::Burned { reason }, false, None)?;
+            let burned = record.transition(SessionLifecycle::Burned { reason }, false, None)?;
             NonceRecord::validate_transition(&record, &burned)?;
-            let bytes = burned.encode()?;
-            let slot_key = record.context().slot_id().to_bytes();
-            {
-                let mut records_table = transaction
-                    .open_table(tables.records)
-                    .map_err(persistence)?;
-                records_table
-                    .insert(record_key.as_slice(), bytes.as_slice())
-                    .map_err(persistence)?;
-                let mut slots_table = transaction
-                    .open_table(tables.active_slots)
-                    .map_err(persistence)?;
-                slots_table
-                    .remove(slot_key.as_slice())
-                    .map_err(persistence)?;
-            }
-            append_terminal(&transaction, &tables, &record_key)?;
+            write_record_update_in_tx::<NonceRecord>(&transaction, &record_key, &record, &burned)?;
         }
 
         transaction.commit().map_err(persistence)
     }
+}
+
+/// Advance the slot attempt high-water mark inside an open write transaction.
+///
+/// Returns `Ok(false)` when the exact attempt is already active (no mutation
+/// performed) and `Ok(true)` when the transaction was updated.
+fn activate_in_tx<R>(
+    transaction: &redb::WriteTransaction,
+    context: &SigningSessionContext,
+) -> Result<bool, Error>
+where
+    R: RedbSessionRecord,
+{
+    let tables = R::TABLES;
+    let slot_key = context.slot_id().to_bytes();
+    let current = read_attempt(transaction, &tables, &slot_key)?;
+    if check_attempt::<R>(current, context)? {
+        return Ok(false);
+    }
+
+    if let Some(active_key) = read_bytes(transaction, tables.active_slots, &slot_key)? {
+        let existing = read_record::<R>(transaction, &active_key)?
+            .ok_or_else(|| R::error(Failure::ActiveRecordMissing))?;
+        let burned = existing.burned_for_replacement()?;
+        R::validate_transition(&existing, &burned)?;
+        write_record_update_in_tx::<R>(transaction, &active_key, &existing, &burned)?;
+    }
+    let encoded = encode_attempt(context.attempt(), context.session_id());
+    {
+        let mut attempts = transaction
+            .open_table(tables.latest_attempts)
+            .map_err(persistence)?;
+        attempts
+            .insert(slot_key.as_slice(), encoded.as_slice())
+            .map_err(persistence)?;
+    }
+    Ok(true)
+}
+
+fn find_existing_session_in_tx<R>(
+    transaction: &redb::WriteTransaction,
+    record: &R,
+) -> Result<Option<R>, Error>
+where
+    R: RedbSessionRecord,
+{
+    let tables = R::TABLES;
+    let session_key = record.context().session_id().to_bytes();
+    let record_key = R::key_bytes(record.key());
+    match tables.sessions {
+        Some(sessions) => {
+            if let Some(existing_key) = read_bytes(transaction, sessions, &session_key)? {
+                return match read_record::<R>(transaction, &existing_key)? {
+                    Some(existing) => Ok(Some(existing)),
+                    None => Err(R::error(Failure::SessionCompacted)),
+                };
+            }
+        }
+        None => {
+            if let Some(existing) = read_record::<R>(transaction, &record_key)? {
+                return Ok(Some(existing));
+            }
+            if contains(transaction, tables.tombstones, &record_key)? {
+                return Err(R::error(Failure::SessionCompacted));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn insert_record_in_tx<R>(transaction: &redb::WriteTransaction, record: &R) -> Result<(), Error>
+where
+    R: RedbSessionRecord,
+{
+    let tables = R::TABLES;
+    let session_key = record.context().session_id().to_bytes();
+    let slot_key = record.context().slot_id().to_bytes();
+    let record_key = R::key_bytes(record.key());
+    if read_attempt(transaction, &tables, &slot_key)?
+        != Some((record.context().attempt(), record.context().session_id()))
+    {
+        return Err(R::error(Failure::NotActivated));
+    }
+    if contains(transaction, tables.active_slots, &slot_key)? {
+        return Err(R::error(Failure::SlotClaimed));
+    }
+    if !R::KEYED_BY_SESSION
+        && (contains(transaction, tables.records, &record_key)?
+            || contains(transaction, tables.tombstones, &record_key)?)
+    {
+        return Err(R::error(Failure::KeyClaimed));
+    }
+    let bytes = record.encode()?;
+    {
+        let mut records = transaction
+            .open_table(tables.records)
+            .map_err(persistence)?;
+        records
+            .insert(record_key.as_slice(), bytes.as_slice())
+            .map_err(persistence)?;
+        if let Some(sessions) = tables.sessions {
+            let mut sessions = transaction.open_table(sessions).map_err(persistence)?;
+            sessions
+                .insert(session_key.as_slice(), record_key.as_slice())
+                .map_err(persistence)?;
+        }
+        let mut slots = transaction
+            .open_table(tables.active_slots)
+            .map_err(persistence)?;
+        slots
+            .insert(slot_key.as_slice(), record_key.as_slice())
+            .map_err(persistence)?;
+    }
+    Ok(())
+}
+
+fn cas_in_tx<R>(
+    transaction: &redb::WriteTransaction,
+    expected: &R,
+    replacement: &R,
+) -> Result<(), Error>
+where
+    R: RedbSessionRecord,
+{
+    let record_key = R::key_bytes(expected.key());
+    let current = read_record::<R>(transaction, &record_key)?
+        .ok_or_else(|| R::error(Failure::RecordDisappeared))?;
+    if current != *expected {
+        return Err(R::error(Failure::ChangedConcurrently));
+    }
+    write_record_update_in_tx::<R>(transaction, &record_key, expected, replacement)
+}
+
+fn write_record_update_in_tx<R>(
+    transaction: &redb::WriteTransaction,
+    record_key: &[u8],
+    expected: &R,
+    replacement: &R,
+) -> Result<(), Error>
+where
+    R: RedbSessionRecord,
+{
+    let tables = R::TABLES;
+    let bytes = replacement.encode()?;
+    {
+        let mut records = transaction
+            .open_table(tables.records)
+            .map_err(persistence)?;
+        records
+            .insert(record_key, bytes.as_slice())
+            .map_err(persistence)?;
+    }
+    if !expected.is_terminal() && replacement.is_terminal() {
+        let slot_key = expected.context().slot_id().to_bytes();
+        {
+            let mut slots = transaction
+                .open_table(tables.active_slots)
+                .map_err(persistence)?;
+            slots.remove(slot_key.as_slice()).map_err(persistence)?;
+        }
+        append_terminal(transaction, &tables, record_key)?;
+    }
+    Ok(())
 }
 
 fn read_record<R>(transaction: &redb::WriteTransaction, key: &[u8]) -> Result<Option<R>, Error>

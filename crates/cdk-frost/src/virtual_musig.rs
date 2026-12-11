@@ -3,13 +3,12 @@
 use std::collections::BTreeMap;
 
 use frost_secp256k1_tr::rand_core::{CryptoRng, RngCore};
-use k256::elliptic_curve::Field;
-use k256::Scalar as KScalar;
 use musig2::secp::{MaybeScalar, Point, Scalar, G};
 use musig2::{compute_challenge_hash_tweak, AggNonce, BinaryEncoding, KeyAggContext, PubNonce};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::canonical::{lagrange_coefficient, random_nonzero_scalar};
 use crate::{
     DerivedSigningPublicPackage, Error, MemberId, RootKeyEpoch, SignatureMode,
     SigningSessionContext, SigningSessionId,
@@ -362,38 +361,18 @@ pub(crate) fn create_partial_share(
     transcript: &VirtualMusigTranscript,
 ) -> Result<VirtualMusigPartialShare, Error> {
     validate_transcript(target, signer_set, commitment, transcript)?;
-    let context = outer_context(transcript)?;
+    let partial_ctx = PartialContext::new(transcript, participant, signer_set)?;
     let k1 = Scalar::try_from(&secret_nonce[..32])
         .map_err(|_| Error::InvalidCommitment("invalid first MuSig2 nonce".to_string()))?;
     let k2 = Scalar::try_from(&secret_nonce[32..])
         .map_err(|_| Error::InvalidCommitment("invalid second MuSig2 nonce".to_string()))?;
-    let nonce_coefficient: MaybeScalar = context.aggregated_nonce.nonce_coefficient(
-        context.key_agg.aggregated_pubkey::<Point>(),
-        transcript.message,
-    );
-    let mut nonce_term = k1 + nonce_coefficient * k2;
-    if context.final_nonce.has_odd_y() {
+    let mut nonce_term = k1 + partial_ctx.nonce_coefficient * k2;
+    if partial_ctx.negate_nonce {
         nonce_term = -nonce_term;
     }
-
     let participant_secret = Scalar::try_from(signing_share)
         .map_err(|_| Error::Internal("invalid derived signing share".to_string()))?;
-    let lagrange = Scalar::try_from(lagrange_coefficient(participant, signer_set)?.to_bytes())
-        .map_err(|_| Error::Internal("invalid Lagrange coefficient".to_string()))?;
-    let user = Point::try_from(&transcript.user_pubkey)
-        .map_err(|_| Error::InvalidCommitment("invalid virtual user key".to_string()))?;
-    let key_coefficient = context.key_agg.key_coefficient(user).ok_or_else(|| {
-        Error::InvalidCommitment("virtual user key is outside key aggregation".to_string())
-    })?;
-    let challenge: MaybeScalar = compute_challenge_hash_tweak(
-        &context.final_nonce.serialize_xonly(),
-        &context.key_agg.aggregated_pubkey::<Point>(),
-        transcript.message,
-    );
-    let mut key_term = challenge * key_coefficient * lagrange * participant_secret;
-    if context.challenge_negated {
-        key_term = -key_term;
-    }
+    let key_term = partial_ctx.key_weight * participant_secret;
     let partial = VirtualMusigPartialShare::from_parts(
         participant,
         transcript.session_id,
@@ -419,15 +398,11 @@ pub fn verify_partial_share(
     {
         return Err(Error::WrongSession);
     }
-    let context = outer_context(transcript)?;
+    let partial_ctx = PartialContext::new(transcript, share.participant, signer_set)?;
     let public_nonce = PubNonce::from_bytes(&commitment.public_nonce)
         .map_err(|error| Error::InvalidCommitment(error.to_string()))?;
-    let nonce_coefficient: MaybeScalar = context.aggregated_nonce.nonce_coefficient(
-        context.key_agg.aggregated_pubkey::<Point>(),
-        transcript.message,
-    );
-    let mut nonce_point = public_nonce.R1 + nonce_coefficient * public_nonce.R2;
-    if context.final_nonce.has_odd_y() {
+    let mut nonce_point = public_nonce.R1 + partial_ctx.nonce_coefficient * public_nonce.R2;
+    if partial_ctx.negate_nonce {
         nonce_point = -nonce_point;
     }
     let verification_bytes = target
@@ -439,23 +414,7 @@ pub fn verify_partial_share(
         })?;
     let verification = Point::try_from(verification_bytes)
         .map_err(|_| Error::InvalidShare("invalid derived verification share".to_string()))?;
-    let lagrange =
-        Scalar::try_from(lagrange_coefficient(share.participant, signer_set)?.to_bytes())
-            .map_err(|_| Error::Internal("invalid Lagrange coefficient".to_string()))?;
-    let user = Point::try_from(&transcript.user_pubkey)
-        .map_err(|_| Error::InvalidCommitment("invalid virtual user key".to_string()))?;
-    let key_coefficient = context.key_agg.key_coefficient(user).ok_or_else(|| {
-        Error::InvalidCommitment("virtual user key is outside key aggregation".to_string())
-    })?;
-    let challenge: MaybeScalar = compute_challenge_hash_tweak(
-        &context.final_nonce.serialize_xonly(),
-        &context.key_agg.aggregated_pubkey::<Point>(),
-        transcript.message,
-    );
-    let mut challenge_point = challenge * key_coefficient * lagrange * verification;
-    if context.challenge_negated {
-        challenge_point = -challenge_point;
-    }
+    let challenge_point = partial_ctx.key_weight * verification;
     let partial = MaybeScalar::try_from(share.share)
         .map_err(|_| Error::InvalidShare("invalid virtual MuSig2 scalar".to_string()))?;
     if partial * G != nonce_point + challenge_point {
@@ -535,6 +494,47 @@ fn validate_transcript(
     Ok(())
 }
 
+struct PartialContext {
+    nonce_coefficient: MaybeScalar,
+    negate_nonce: bool,
+    key_weight: MaybeScalar,
+}
+
+impl PartialContext {
+    fn new(
+        transcript: &VirtualMusigTranscript,
+        participant: MemberId,
+        signer_set: &[MemberId],
+    ) -> Result<Self, Error> {
+        let context = outer_context(transcript)?;
+        let aggregate_key = context.key_agg.aggregated_pubkey::<Point>();
+        let nonce_coefficient: MaybeScalar = context
+            .aggregated_nonce
+            .nonce_coefficient(aggregate_key, transcript.message);
+        let lagrange = Scalar::try_from(lagrange_coefficient(participant, signer_set)?.to_bytes())
+            .map_err(|_| Error::Internal("invalid Lagrange coefficient".to_string()))?;
+        let user = Point::try_from(&transcript.user_pubkey)
+            .map_err(|_| Error::InvalidCommitment("invalid virtual user key".to_string()))?;
+        let key_coefficient = context.key_agg.key_coefficient(user).ok_or_else(|| {
+            Error::InvalidCommitment("virtual user key is outside key aggregation".to_string())
+        })?;
+        let challenge: MaybeScalar = compute_challenge_hash_tweak(
+            &context.final_nonce.serialize_xonly(),
+            &aggregate_key,
+            transcript.message,
+        );
+        let mut key_weight = challenge * key_coefficient * lagrange;
+        if context.challenge_negated {
+            key_weight = -key_weight;
+        }
+        Ok(Self {
+            nonce_coefficient,
+            negate_nonce: context.final_nonce.has_odd_y(),
+            key_weight,
+        })
+    }
+}
+
 struct OuterContext {
     key_agg: KeyAggContext,
     aggregated_nonce: AggNonce,
@@ -580,41 +580,4 @@ fn outer_context(transcript: &VirtualMusigTranscript) -> Result<OuterContext, Er
         final_nonce,
         challenge_negated,
     })
-}
-
-fn lagrange_coefficient(participant: MemberId, signer_set: &[MemberId]) -> Result<KScalar, Error> {
-    if !signer_set.contains(&participant) {
-        return Err(Error::InvalidParticipant {
-            participant: participant.get(),
-            reason: "participant is absent from signer set".to_string(),
-        });
-    }
-    let own = KScalar::from(u64::from(participant.get()));
-    let mut numerator = KScalar::ONE;
-    let mut denominator = KScalar::ONE;
-    for other in signer_set
-        .iter()
-        .copied()
-        .filter(|member| *member != participant)
-    {
-        let other = KScalar::from(u64::from(other.get()));
-        numerator *= other;
-        denominator *= other - own;
-    }
-    let inverse = Option::<KScalar>::from(denominator.invert()).ok_or_else(|| {
-        Error::InvalidSigningSession("signer set has no Lagrange inverse".to_string())
-    })?;
-    Ok(numerator * inverse)
-}
-
-fn random_nonzero_scalar<R>(rng: &mut R) -> KScalar
-where
-    R: CryptoRng + RngCore,
-{
-    loop {
-        let scalar = KScalar::random(&mut *rng);
-        if !bool::from(scalar.is_zero()) {
-            return scalar;
-        }
-    }
 }

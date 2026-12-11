@@ -364,7 +364,7 @@ impl Mint {
         if action.quote.as_deref() != observation.quote.as_deref()
             || action.payment_hash != observation.payment_hash
             || observation.source_scope
-                != ark_server_commitment(&application.ark_server_public_key)?
+                != ark_server_commitment(&application.ark_server_public_key())?
         {
             return Err(bark_state_error(
                 "observation differs from its action or Ark source",
@@ -651,7 +651,7 @@ impl Mint {
                 != action
                     .payment_hash
                     .ok_or_else(|| bark_state_error("claim certificate has no payment hash"))?
-            || binding.source_scope != ark_server_commitment(&application.ark_server_public_key)?
+            || binding.source_scope != ark_server_commitment(&application.ark_server_public_key())?
             || binding.amount != amount
             || binding.fee != Amount::ZERO
             || binding.evidence_digest != transition.result_hash
@@ -712,7 +712,7 @@ impl Mint {
                 if action.phase != FederationBarkSemanticPhase::ReceivePrepared
                     || plan.predecessor_operation_id != action.latest_operation_id
                     || plan.actor != action.actor
-                    || plan.signer_set.len() < usize::from(application.threshold)
+                    || plan.signer_set.len() < usize::from(application.threshold())
                     || plan
                         .signer_set
                         .iter()
@@ -748,7 +748,7 @@ impl Mint {
                         || binding.evidence_operation_id != plan.predecessor_operation_id
                         || Some(binding.payment_hash) != plan.payment_hash
                         || binding.source_scope
-                            != ark_server_commitment(&application.ark_server_public_key)?
+                            != ark_server_commitment(&application.ark_server_public_key())?
                         || binding.amount != amount
                         || binding.fee != fee
                         || binding.status != FederationBarkObservationStatus::Accepted
@@ -803,13 +803,13 @@ impl Mint {
                 };
                 if quote.state != cdk_common::MeltQuoteState::Pending
                     || quote.unit != cdk_common::CurrencyUnit::Sat
-                    || bolt11.network() != application.network
+                    || bolt11.network() != application.network()
                     || plan.lightning_send_invoice()? != *bolt11
                     || u64::from(plan.external_amount) != quote.amount().value()
                     || u64::from(plan.fee_bound) != quote.fee_reserve().value()
                     || plan.fee_amount != plan.fee_bound
                     || application
-                        .policy
+                        .policy()
                         .maximum_outgoing_fee(plan.external_amount)
                         .map_err(Error::from)?
                         != plan.fee_bound
@@ -843,13 +843,8 @@ impl Mint {
                         .await?
                     }
                 };
-                let expected_signers = config
-                    .public_config()
-                    .members
-                    .keys()
-                    .copied()
-                    .take(usize::from(application.threshold))
-                    .collect::<Vec<_>>();
+                let expected_signers =
+                    federation_bark_signer_set_for_attempt(config.public_config(), 1)?;
                 if plan.action_id != expected_action
                     || plan.actor != expected_actor
                     || plan.signer_set != expected_signers
@@ -1257,7 +1252,7 @@ impl Mint {
                             bark_state_error("payment success plan has no payment hash")
                         })?
                     || binding.source_scope
-                        != ark_server_commitment(&application.ark_server_public_key)?
+                        != ark_server_commitment(&application.ark_server_public_key())?
                     || binding.status != FederationBarkObservationStatus::Succeeded
                     || binding.amount != plan.external_amount
                     || binding.fee != plan.fee_amount
@@ -1294,7 +1289,7 @@ impl Mint {
                     ));
                 }
                 validate_federation_bark_send_failed_result(&plan, transition)?;
-                let source_scope = ark_server_commitment(&application.ark_server_public_key)?;
+                let source_scope = ark_server_commitment(&application.ark_server_public_key())?;
                 let mut observers = BTreeSet::new();
                 for record in &store.bark_action_observations(transition.action_id).await? {
                     let FederationBarkOperation::MemberObservation(observation) = &record.operation
@@ -1504,7 +1499,7 @@ impl Mint {
                         "exit confirmation does not follow accepted publication",
                     ));
                 }
-                let source_scope = ark_server_commitment(&application.ark_server_public_key)?;
+                let source_scope = ark_server_commitment(&application.ark_server_public_key())?;
                 let observations = store.bark_action_observations(plan.action_id).await?;
                 let observers = observations
                     .iter()
@@ -1722,11 +1717,11 @@ impl Mint {
                     .ok_or_else(|| bark_state_error("refresh input amount overflow"))
             })?;
         let trigger_height = minimum_expiry
-            .checked_sub(application.policy.refresh_before_expiry_blocks)
+            .checked_sub(application.policy().refresh_before_expiry_blocks)
             .filter(|height| *height != 0)
             .ok_or_else(|| bark_state_error("refresh trigger is unsafe"))?;
         let emergency_height = minimum_expiry
-            .checked_sub(application.policy.emergency_exit_before_expiry_blocks)
+            .checked_sub(application.policy().emergency_exit_before_expiry_blocks)
             .filter(|height| *height > trigger_height)
             .ok_or_else(|| bark_state_error("refresh emergency height is unsafe"))?;
         let expected_action = cdk_federation_bark::FederationBarkActionId::derive(
@@ -1746,13 +1741,7 @@ impl Mint {
             .next()
             .copied()
             .ok_or(Error::Internal)?;
-        let expected_signers = config
-            .public_config()
-            .members
-            .keys()
-            .copied()
-            .take(usize::from(application.threshold))
-            .collect::<Vec<_>>();
+        let expected_signers = federation_bark_signer_set_for_attempt(config.public_config(), 1)?;
         let output = plan
             .outputs
             .first()
@@ -1772,7 +1761,7 @@ impl Mint {
         expected_artifacts.sort();
         expected_artifacts.dedup();
         let fee_bound = application
-            .policy
+            .policy()
             .maximum_outgoing_fee(input_amount)
             .map_err(Error::from)?;
         if plan.action_id != expected_action
@@ -1905,13 +1894,8 @@ impl Mint {
                         .next()
                         .copied()
                         .ok_or(Error::Internal)?;
-                    let signers = config
-                        .public_config()
-                        .members
-                        .keys()
-                        .copied()
-                        .take(usize::from(application.threshold))
-                        .collect::<Vec<_>>();
+                    let signers =
+                        federation_bark_signer_set_for_attempt(config.public_config(), 1)?;
                     (records, predecessor, action_id, actor, signers, 1)
                 }
             };
@@ -1937,11 +1921,11 @@ impl Mint {
             .min()
             .ok_or_else(|| bark_state_error("exit has no minimum expiry"))?;
         let trigger_height = minimum_expiry
-            .checked_sub(application.policy.emergency_exit_before_expiry_blocks)
+            .checked_sub(application.policy().emergency_exit_before_expiry_blocks)
             .filter(|height| *height != 0)
             .ok_or_else(|| bark_state_error("exit trigger is unsafe"))?;
         let fee_bound = application
-            .policy
+            .policy()
             .maximum_outgoing_fee(input_amount)
             .map_err(Error::from)?;
         let request = plan.emergency_exit_request()?;
@@ -2014,7 +1998,7 @@ impl Mint {
             || request.destination.derivation_index != allocation.derivation_index
             || request.destination_script != expected_script.as_bytes()
             || request.network != recovery.network()
-            || request.network != application.network
+            || request.network != application.network()
             || request.fee_rate_sat_per_kwu != FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU
             || request.fee_bound != fee_bound
             || request.minimum_recovered != plan.external_amount

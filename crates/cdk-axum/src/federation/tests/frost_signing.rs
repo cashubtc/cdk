@@ -2084,10 +2084,10 @@ async fn bark_custody_rejects_arbitrary_message_oracle() {
     let reference = FederationBarkAuthorizationReference {
         version: FEDERATION_BARK_AUTHORIZATION_VERSION,
         federation_id: public_config.federation_id,
-        application_id: bark_app.application_id,
-        root_key_epoch: bark_app.root_key_epoch,
-        application_key_epoch: bark_app.application_key_epoch,
-        application_derivation_version: bark_app.derivation_version,
+        application_id: bark_app.application_id(),
+        root_key_epoch: bark_app.root_key_epoch(),
+        application_key_epoch: bark_app.application_key_epoch(),
+        application_derivation_version: bark_app.derivation_version(),
         accepted_operation_id: entry.operation_id,
         accepted_operation_index: entry.index,
         action_id,
@@ -2100,7 +2100,7 @@ async fn bark_custody_rejects_arbitrary_message_oracle() {
         transcript_hash,
         signer_set: vec![member_id(1), member_id(2)],
         attempt: 1,
-        network: bark_app.network,
+        network: bark_app.network(),
         ark_server_public_key: server_pubkey.serialize(),
     };
     let typed_auth = FederationBarkFrostAuthorization::new(

@@ -4,7 +4,10 @@ use bdk_electrum::electrum_client::{Client, ConfigBuilder, ElectrumApi};
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::bitcoin::Transaction;
 
-use crate::chain::{BroadcastErrorKind, BroadcastFailure, BroadcastOutcome, ElectrumConfig};
+use crate::chain::{
+    classify_broadcast_error_message, is_already_known_broadcast_error, BroadcastErrorKind,
+    BroadcastFailure, BroadcastOutcome, ElectrumConfig,
+};
 use crate::error::Error;
 use crate::BdkWalletEngine;
 
@@ -48,51 +51,6 @@ pub(crate) async fn sync_electrum_once(
     Ok(())
 }
 
-pub(crate) fn classify_electrum_broadcast_error(message: &str) -> BroadcastErrorKind {
-    let message = message.to_ascii_lowercase();
-
-    if message.contains("dust")
-        || message.contains("min relay")
-        || message.contains("minrelay")
-        || message.contains("mandatory-script-verify-flag-failed")
-        || message.contains("non-mandatory-script-verify-flag")
-        || message.contains("bad-txns")
-        || message.contains("nonstandard")
-        || message.contains("non-standard")
-        || message.contains("insufficient fee")
-        || message.contains("fee too low")
-        || message.contains("mempool min fee")
-        || message.contains("missing inputs")
-        || message.contains("txn-mempool-conflict")
-    {
-        return BroadcastErrorKind::Rejected;
-    }
-
-    if message.contains("timeout")
-        || message.contains("timed out")
-        || message.contains("connection")
-        || message.contains("connect")
-        || message.contains("dns")
-        || message.contains("broken pipe")
-        || message.contains("refused")
-        || message.contains("reset")
-        || message.contains("temporarily unavailable")
-    {
-        return BroadcastErrorKind::Transient;
-    }
-
-    BroadcastErrorKind::Unknown
-}
-
-fn is_electrum_already_known(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("already in block chain")
-        || message.contains("already in blockchain")
-        || message.contains("already have transaction")
-        || message.contains("txn-already-in-mempool")
-        || message.contains("transaction already in mempool")
-}
-
 pub(crate) async fn broadcast_electrum(
     config: &ElectrumConfig,
     tx: Transaction,
@@ -113,12 +71,12 @@ pub(crate) async fn broadcast_electrum(
             Ok(_) => Ok(BroadcastOutcome::Accepted),
             Err(error) => {
                 let message = error.to_string();
-                if is_electrum_already_known(&message) {
+                if is_already_known_broadcast_error(&message) {
                     return Ok(BroadcastOutcome::AlreadyKnown);
                 }
 
                 Err(BroadcastFailure::new(
-                    classify_electrum_broadcast_error(&message),
+                    classify_broadcast_error_message(&message),
                     message,
                 ))
             }
@@ -169,23 +127,25 @@ mod tests {
     #[test]
     fn classifies_electrum_broadcast_errors() {
         assert_eq!(
-            classify_electrum_broadcast_error("sendrawtransaction RPC error: missing inputs"),
+            classify_broadcast_error_message("sendrawtransaction RPC error: missing inputs"),
             BroadcastErrorKind::Rejected
         );
         assert_eq!(
-            classify_electrum_broadcast_error("connection timeout"),
+            classify_broadcast_error_message("connection timeout"),
             BroadcastErrorKind::Transient
         );
         assert_eq!(
-            classify_electrum_broadcast_error("unexpected backend response"),
+            classify_broadcast_error_message("unexpected backend response"),
             BroadcastErrorKind::Unknown
         );
     }
 
     #[test]
     fn detects_already_known_transactions() {
-        assert!(is_electrum_already_known("transaction already in mempool"));
-        assert!(!is_electrum_already_known("missing inputs"));
+        assert!(is_already_known_broadcast_error(
+            "transaction already in mempool"
+        ));
+        assert!(!is_already_known_broadcast_error("missing inputs"));
     }
 
     #[test]

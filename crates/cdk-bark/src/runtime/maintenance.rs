@@ -1,10 +1,13 @@
 //! Maintenance operations.
 
+use super::codec::bark_digest;
+use super::codec::maintenance::{
+    exit_evidence_from_transition, exit_result_bytes, exit_transition,
+    refresh_completed_transition, refresh_evidence_from_transition,
+};
 use super::{
-    accepted_custody_attempt, accepted_maintenance_plan, accepted_send_transition, bark_digest,
-    bark_operation, classify_maintenance_execution_error, exit_evidence_from_transition,
-    exit_result_bytes, exit_transition, next_locator_index, refresh_completed_transition,
-    refresh_evidence_from_transition, validate_maintenance_transition_binding,
+    accepted_custody_attempt, accepted_plan, accepted_transition, bark_operation,
+    classify_custody_error, next_locator_index, validate_maintenance_transition_binding,
     ExitTransitionAuthorization, FederatedBarkExitOutcome, FederatedBarkRefreshOutcome,
     FederatedBarkRuntime,
 };
@@ -72,11 +75,11 @@ impl FederatedBarkRuntime {
             .latest_operation_id;
         let application = self.bark_application();
         let trigger_height = minimum_expiry
-            .checked_sub(application.policy.refresh_before_expiry_blocks)
+            .checked_sub(application.policy().refresh_before_expiry_blocks)
             .filter(|height| *height != 0)
             .ok_or(Error::MaintenancePlanInvalid)?;
         let emergency_height = minimum_expiry
-            .checked_sub(application.policy.emergency_exit_before_expiry_blocks)
+            .checked_sub(application.policy().emergency_exit_before_expiry_blocks)
             .filter(|height| *height > trigger_height)
             .ok_or(Error::MaintenancePlanInvalid)?;
         let action_id = FederationBarkActionId::derive(
@@ -134,7 +137,7 @@ impl FederatedBarkRuntime {
         let input_amount = cdk_common::Amount::from(preview.input_amount.to_sat());
         let fee = cdk_common::Amount::from(preview.fee.to_sat());
         let fee_bound = application
-            .policy
+            .policy()
             .maximum_outgoing_fee(input_amount)
             .map_err(|_| Error::MaintenancePlanInvalid)?;
         if fee > fee_bound {
@@ -147,13 +150,8 @@ impl FederatedBarkRuntime {
             .next()
             .copied()
             .ok_or(Error::MaintenancePlanInvalid)?;
-        let signer_set = self
-            .federation
-            .members
-            .keys()
-            .copied()
-            .take(usize::from(application.threshold))
-            .collect::<Vec<_>>();
+        let signer_set = federation_bark_signer_set_for_attempt(&self.federation, 1)
+            .map_err(|_| Error::MaintenancePlanInvalid)?;
         let mut plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id,
@@ -255,7 +253,7 @@ impl FederatedBarkRuntime {
             quote: None,
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::MaintenanceReconciliationFailed)?,
             payment_hash: None,
             status: FederationBarkObservationStatus::Accepted,
@@ -272,8 +270,11 @@ impl FederatedBarkRuntime {
         projection: &FederationBarkProjectionSnapshot,
         refresh_plan_entry: &FederationJournalEntry,
     ) -> Result<bool, Error> {
-        let plan =
-            accepted_maintenance_plan(refresh_plan_entry, FederationBarkActionKind::Refresh)?;
+        let plan = accepted_plan(
+            refresh_plan_entry,
+            Some(FederationBarkActionKind::Refresh),
+            Error::MaintenanceReconciliationFailed,
+        )?;
         let bark_plan = self.bark_refresh_plan(projection, &plan)?;
         let observation = self
             .wallet
@@ -323,11 +324,16 @@ impl FederatedBarkRuntime {
     pub async fn execute_refresh(
         &self,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_authorization: &FederationJournalEntry,
     ) -> Result<FederatedBarkRefreshOutcome, Error> {
-        let plan = accepted_maintenance_plan(accepted_plan, FederationBarkActionKind::Refresh)?;
-        let custody_attempt = accepted_custody_attempt(accepted_plan, accepted_authorization)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::Refresh),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        let custody_attempt =
+            accepted_custody_attempt(accepted_plan_entry, accepted_authorization)?;
         if custody_attempt.actor != self.member_id {
             return Err(Error::MaintenanceExecutionFailed);
         }
@@ -340,23 +346,29 @@ impl FederatedBarkRuntime {
             .map_err(|_| Error::MaintenanceExecutionFailed)?;
         let custody_guard = self
             .custody
-            .activate_refresh(
-                accepted_plan.clone(),
+            .activate_plan(
+                FederationBarkActionKind::Refresh,
+                accepted_plan_entry.clone(),
                 custody_attempt.entry.clone(),
+                None,
                 commitment.to_bytes().to_vec(),
             )
             .map_err(|_| Error::MaintenanceExecutionFailed)?;
         let execution = self.wallet.execute_refresh(&bark_plan).await;
         let signer_unavailable = custody_guard.take_signer_unavailable();
         custody_guard.deactivate();
-        match execution
-            .map_err(|error| classify_maintenance_execution_error(error, signer_unavailable))?
-        {
+        match execution.map_err(|error| {
+            classify_custody_error(
+                &error,
+                signer_unavailable,
+                Error::MaintenanceExecutionFailed,
+            )
+        })? {
             FederationRefreshExecution::Pending { .. } => Ok(FederatedBarkRefreshOutcome::Pending),
             FederationRefreshExecution::Completed(evidence) => {
                 let transition = refresh_completed_transition(
                     self.member_id,
-                    accepted_plan,
+                    accepted_plan_entry,
                     &plan,
                     projection,
                     &evidence,
@@ -375,10 +387,15 @@ impl FederatedBarkRuntime {
         plan_entry: &FederationJournalEntry,
         completed_entry: &FederationJournalEntry,
     ) -> Result<(), Error> {
-        let plan = accepted_maintenance_plan(plan_entry, FederationBarkActionKind::Refresh)?;
-        let transition = accepted_send_transition(
+        let plan = accepted_plan(
+            plan_entry,
+            Some(FederationBarkActionKind::Refresh),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        let transition = accepted_transition(
             completed_entry,
             FederationBarkSemanticPhase::RefreshCompleted,
+            Error::MaintenanceReconciliationFailed,
         )?;
         validate_maintenance_transition_binding(&self.federation, plan_entry, &plan, &transition)?;
         let bark_plan = self.bark_refresh_plan(projection, &plan)?;
@@ -471,8 +488,11 @@ impl FederatedBarkRuntime {
         destination_script: Vec<u8>,
         minimum_confirmations: u32,
     ) -> Result<FederationBarkActionPlan, Error> {
-        let refresh =
-            accepted_maintenance_plan(refresh_plan_entry, FederationBarkActionKind::Refresh)?;
+        let refresh = accepted_plan(
+            refresh_plan_entry,
+            Some(FederationBarkActionKind::Refresh),
+            Error::MaintenanceReconciliationFailed,
+        )?;
         let effective_phase = action.effective_phase();
         let signer_set = federation_bark_signer_set_for_attempt(&self.federation, action.attempt)
             .map_err(|_| Error::MaintenancePlanInvalid)?;
@@ -514,7 +534,7 @@ impl FederatedBarkRuntime {
                 })?;
         let fee_bound = self
             .bark_application()
-            .policy
+            .policy()
             .maximum_outgoing_fee(input_amount)
             .map_err(|_| Error::MaintenancePlanInvalid)?;
         let minimum_recovered = input_amount
@@ -528,7 +548,7 @@ impl FederatedBarkRuntime {
         let trigger_height = minimum_expiry
             .checked_sub(
                 self.bark_application()
-                    .policy
+                    .policy()
                     .emergency_exit_before_expiry_blocks,
             )
             .filter(|height| *height != 0)
@@ -637,14 +657,17 @@ impl FederatedBarkRuntime {
         &self,
         projection: &FederationBarkProjectionSnapshot,
         action: &FederationBarkActionRecord,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         package_set: &FederationBarkCpfpPackageSet,
     ) -> Result<FederationBarkActionTransition, Error> {
-        let plan =
-            accepted_maintenance_plan(accepted_plan, FederationBarkActionKind::EmergencyExit)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
         if action.action_id != plan.action_id
             || action.actor != self.member_id
-            || action.plan_operation_id != Some(accepted_plan.operation_id)
+            || action.plan_operation_id != Some(accepted_plan_entry.operation_id)
         {
             return Err(Error::MaintenanceExecutionFailed);
         }
@@ -669,7 +692,7 @@ impl FederatedBarkRuntime {
         evidence.drain_transaction = None;
         evidence.confirmed_in = None;
         if package_set.action_id != plan.action_id
-            || package_set.plan_operation_id != accepted_plan.operation_id
+            || package_set.plan_operation_id != accepted_plan_entry.operation_id
             || package_set.actor != action.actor
             || package_set.attempt != action.attempt
             || package_set.signer_set
@@ -680,7 +703,7 @@ impl FederatedBarkRuntime {
         }
         let mut transition = exit_transition(
             self.member_id,
-            accepted_plan,
+            accepted_plan_entry,
             action.latest_operation_id,
             &plan,
             projection,
@@ -712,10 +735,15 @@ impl FederatedBarkRuntime {
         plan_entry: &FederationJournalEntry,
         registered_entry: &FederationJournalEntry,
     ) -> Result<(), Error> {
-        let plan = accepted_maintenance_plan(plan_entry, FederationBarkActionKind::EmergencyExit)?;
-        let registered = accepted_send_transition(
+        let plan = accepted_plan(
+            plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        let registered = accepted_transition(
             registered_entry,
             FederationBarkSemanticPhase::ExitRegistered,
+            Error::MaintenanceReconciliationFailed,
         )?;
         validate_maintenance_transition_binding(&self.federation, plan_entry, &plan, &registered)?;
         self.apply_emergency_exit_plan(projection, &plan).await?;
@@ -732,37 +760,44 @@ impl FederatedBarkRuntime {
     pub async fn publish_emergency_exit(
         &self,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         registered_entry: &FederationJournalEntry,
         accepted_authorization: &FederationJournalEntry,
         package_set: &FederationBarkCpfpPackageSet,
         publication: &FederationBarkCpfpPublication,
     ) -> Result<FederatedBarkExitOutcome, Error> {
-        let plan =
-            accepted_maintenance_plan(accepted_plan, FederationBarkActionKind::EmergencyExit)?;
-        let custody_attempt = accepted_custody_attempt(accepted_plan, accepted_authorization)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        let custody_attempt =
+            accepted_custody_attempt(accepted_plan_entry, accepted_authorization)?;
         if custody_attempt.actor != self.member_id {
             return Err(Error::MaintenanceExecutionFailed);
         }
-        let registered = accepted_send_transition(
+        let registered = accepted_transition(
             registered_entry,
             FederationBarkSemanticPhase::ExitRegistered,
+            Error::MaintenanceReconciliationFailed,
         )?;
         validate_maintenance_transition_binding(
             &self.federation,
-            accepted_plan,
+            accepted_plan_entry,
             &plan,
             &registered,
         )?;
-        self.apply_emergency_exit_registered(projection, accepted_plan, registered_entry)
+        self.apply_emergency_exit_registered(projection, accepted_plan_entry, registered_entry)
             .await?;
         let mut bark_plan = self.bark_exit_plan(projection, &plan)?;
         bark_plan.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
-            .activate_exit(
-                accepted_plan.clone(),
+            .activate_plan(
+                FederationBarkActionKind::EmergencyExit,
+                accepted_plan_entry.clone(),
                 custody_attempt.entry.clone(),
+                None,
                 registered.request_hash.to_bytes().to_vec(),
             )
             .map_err(|_| Error::MaintenanceExecutionFailed)?;
@@ -787,8 +822,13 @@ impl FederatedBarkRuntime {
         .await;
         let signer_unavailable = custody_guard.take_signer_unavailable();
         custody_guard.deactivate();
-        let evidence = result
-            .map_err(|error| classify_maintenance_execution_error(error, signer_unavailable))?;
+        let evidence = result.map_err(|error| {
+            classify_custody_error(
+                &error,
+                signer_unavailable,
+                Error::MaintenanceExecutionFailed,
+            )
+        })?;
         if !matches!(
             evidence.phase,
             FederationExitPhase::DrainPublished | FederationExitPhase::Confirmed
@@ -797,7 +837,7 @@ impl FederatedBarkRuntime {
         }
         let mut transition = exit_transition(
             self.member_id,
-            accepted_plan,
+            accepted_plan_entry,
             exit_publish_predecessor_operation_id(&custody_attempt.entry, registered_entry),
             &plan,
             projection,
@@ -833,9 +873,16 @@ impl FederatedBarkRuntime {
         if observation_epoch == 0 {
             return Err(Error::MaintenanceReconciliationFailed);
         }
-        let plan = accepted_maintenance_plan(plan_entry, FederationBarkActionKind::EmergencyExit)?;
-        let published =
-            accepted_send_transition(published_entry, FederationBarkSemanticPhase::ExitPublished)?;
+        let plan = accepted_plan(
+            plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        let published = accepted_transition(
+            published_entry,
+            FederationBarkSemanticPhase::ExitPublished,
+            Error::MaintenanceReconciliationFailed,
+        )?;
         validate_maintenance_transition_binding(&self.federation, plan_entry, &plan, &published)?;
         let accepted_evidence = exit_evidence_from_transition(&plan, &published)?;
         let drain = accepted_evidence
@@ -860,7 +907,7 @@ impl FederatedBarkRuntime {
             quote: None,
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::MaintenanceReconciliationFailed)?,
             payment_hash: None,
             status: FederationBarkObservationStatus::Succeeded,
@@ -880,7 +927,11 @@ impl FederatedBarkRuntime {
         registered_entry: &FederationJournalEntry,
         published_entry: &FederationJournalEntry,
     ) -> Result<Option<FederationBarkActionTransition>, Error> {
-        let plan = accepted_maintenance_plan(plan_entry, FederationBarkActionKind::EmergencyExit)?;
+        let plan = accepted_plan(
+            plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
         if action.action_id != plan.action_id
             || action.actor != self.member_id
             || action.effective_phase() != FederationBarkSemanticPhase::ExitPublished
@@ -888,8 +939,11 @@ impl FederatedBarkRuntime {
         {
             return Err(Error::MaintenanceReconciliationFailed);
         }
-        let published =
-            accepted_send_transition(published_entry, FederationBarkSemanticPhase::ExitPublished)?;
+        let published = accepted_transition(
+            published_entry,
+            FederationBarkSemanticPhase::ExitPublished,
+            Error::MaintenanceReconciliationFailed,
+        )?;
         let accepted_evidence = exit_evidence_from_transition(&plan, &published)?;
         let drain = accepted_evidence
             .drain_transaction
@@ -1009,7 +1063,7 @@ impl FederatedBarkRuntime {
                     || vtxo.amount().to_sat() != u64::from(record.amount)
                     || vtxo.expiry_height() != record.expiry_height
                     || vtxo.server_pubkey().serialize()
-                        != self.bark_application().ark_server_public_key
+                        != self.bark_application().ark_server_public_key()
                 {
                     return Err(Error::MaintenancePlanInvalid);
                 }

@@ -1,11 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bdk_wallet::bitcoin::{OutPoint, Transaction};
 use uuid::Uuid;
 
-use crate::chain::BroadcastOutcome;
 use crate::error::Error;
-use crate::send::batch_transaction::record::{BatchOutputAssignment, SendBatchState};
+use crate::send::batch_transaction::record::SendBatchState;
 use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
 use crate::send::payment_intent::{self, SendIntentAny};
 use crate::storage::BdkStorage;
@@ -46,21 +45,13 @@ async fn load_batch_intents(
 
 impl CdkBdk {
     async fn apply_recovered_send_tx(&self, batch_id: Uuid, context: &str, tx: &Transaction) {
-        let txid = tx.compute_txid();
-        let apply_time = crate::util::unix_now();
-        let mut wallet_with_db = self.wallet_engine.wallet_with_db.lock().await;
-
-        wallet_with_db
-            .wallet
-            .apply_unconfirmed_txs([(tx.clone(), apply_time)]);
-
-        if let Err(err) = wallet_with_db.persist() {
-            tracing::warn!(
-                batch_id = %batch_id,
-                txid = %txid,
-                "{context}: could not persist BDK wallet after applying recovered tx: {err}"
-            );
-        }
+        self.apply_unconfirmed_tx_best_effort(
+            batch_id,
+            context,
+            tx.clone(),
+            crate::util::unix_now(),
+        )
+        .await;
     }
 
     fn log_batch_recovery_invariants(
@@ -379,48 +370,19 @@ impl CdkBdk {
                         }
                     };
 
-                    // Pair intents with their assignments by intent_id rather
-                    // than positional index to avoid any hidden coupling.
-                    let assignment_by_intent: HashMap<Uuid, &BatchOutputAssignment> =
-                        assignments.iter().map(|a| (a.intent_id, a)).collect();
-
-                    let mut all_intents_transitioned = true;
-                    for intent in broadcast_result.intents {
-                        let intent_id = intent.intent_id;
-                        let Some(assignment) = assignment_by_intent.get(&intent_id) else {
-                            tracing::error!(
-                                batch_id = %batch_record.batch_id,
-                                intent_id = %intent_id,
-                                "Signed batch intent has no output assignment during recovery"
-                            );
-                            all_intents_transitioned = false;
-                            break;
-                        };
-                        let outpoint = OutPoint::new(txid, assignment.vout).to_string();
-
-                        if let Err(err) = intent
-                            .mark_broadcast(
-                                &self.storage,
-                                txid_str.clone(),
-                                outpoint,
-                                assignment.fee_contribution_sat,
-                            )
-                            .await
-                        {
-                            tracing::error!(
-                                "Failed to transition signed batch intent {} to AwaitingConfirmation during recovery: {}",
-                                intent_id,
-                                err
-                            );
-                            all_intents_transitioned = false;
-                            break;
-                        }
-                    }
-
-                    if !all_intents_transitioned {
+                    if let Err(err) = self
+                        .transition_intents_to_awaiting(
+                            batch_record.batch_id,
+                            txid,
+                            &assignments,
+                            broadcast_result.intents,
+                        )
+                        .await
+                    {
                         tracing::error!(
-                            "Signed batch {} recovery aborted before broadcast because not all intents transitioned",
-                            batch_record.batch_id
+                            batch_id = %batch_record.batch_id,
+                            error = %err,
+                            "Signed batch recovery aborted before broadcast because not all intents transitioned"
                         );
                         continue;
                     }
@@ -438,24 +400,13 @@ impl CdkBdk {
                     )
                     .await;
 
-                    match self.broadcast_transaction_internal(tx).await {
-                        Ok(BroadcastOutcome::Accepted) => {}
-                        Ok(BroadcastOutcome::AlreadyKnown) => {
-                            tracing::info!(
-                                "Recovered signed batch {} txid {} was already known to backend",
-                                batch_record.batch_id,
-                                txid_str
-                            );
-                        }
-                        Err(failure) => {
-                            self.log_broadcast_failure(
-                                "Signed batch recovery broadcast failed",
-                                batch_record.batch_id,
-                                &txid_str,
-                                &failure,
-                            );
-                        }
-                    }
+                    let _ = self
+                        .broadcast_batch_tx(
+                            "Signed batch recovery broadcast failed",
+                            batch_record.batch_id,
+                            tx,
+                        )
+                        .await;
                 }
                 SendBatchState::Broadcast { txid, tx_bytes, .. } => {
                     if let Ok(tx) =
@@ -473,20 +424,13 @@ impl CdkBdk {
                         )
                         .await;
 
-                        match self.broadcast_transaction_internal(tx).await {
-                            Ok(BroadcastOutcome::Accepted) => {}
-                            Ok(BroadcastOutcome::AlreadyKnown) => {
-                                tracing::info!("Recovery rebroadcast tx {} already known", txid);
-                            }
-                            Err(failure) => {
-                                self.log_broadcast_failure(
-                                    "Broadcast batch recovery rebroadcast failed",
-                                    batch_record.batch_id,
-                                    &txid,
-                                    &failure,
-                                );
-                            }
-                        }
+                        let _ = self
+                            .broadcast_batch_tx(
+                                "Broadcast batch recovery rebroadcast failed",
+                                batch_record.batch_id,
+                                tx,
+                            )
+                            .await;
                     }
                 }
             }

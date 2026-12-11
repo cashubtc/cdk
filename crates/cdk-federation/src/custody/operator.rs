@@ -99,17 +99,12 @@ impl FederationNode {
         action_id: FederationBarkActionId,
     ) -> Result<FederationBarkRetryResponse, cdk::Error> {
         let runtime = self.federation.bark_runtime().ok_or(cdk::Error::Internal)?;
-        let projection = crate::federation_bark_recovery_projection(self, runtime).await?;
-        let action = projection
-            .actions
-            .iter()
-            .find(|action| action.action_id == action_id)
-            .cloned()
-            .ok_or_else(|| {
-                cdk::Error::Federation(FederationError::ApplicationOperationInvalid {
-                    reason: "operator retry target is not an accepted Bark action",
-                })
-            })?;
+        let projection = crate::federation_bark_recovery_indexed_projection(self, runtime).await?;
+        let action = projection.action(action_id).cloned().ok_or_else(|| {
+            cdk::Error::Federation(FederationError::ApplicationOperationInvalid {
+                reason: "operator retry target is not an accepted Bark action",
+            })
+        })?;
         let phase_before = action.phase;
         let advanced = self.retry_bark_action_inner(&action).await?;
         let phase_after = self

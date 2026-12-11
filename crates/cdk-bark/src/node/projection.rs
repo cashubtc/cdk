@@ -164,15 +164,6 @@ pub async fn federation_bark_ready_indexed_projection(
     Ok(projection)
 }
 
-/// Accepted Bark projection after the runtime has replayed up to its frontier.
-pub async fn federation_bark_ready_projection(
-    mint: &Mint,
-    runtime: &Arc<FederatedBarkRuntime>,
-) -> Result<FederationBarkProjectionSnapshot, cdk::Error> {
-    let indexed = federation_bark_ready_indexed_projection(mint, runtime).await?;
-    Ok((*indexed.snapshot_arc()).clone())
-}
-
 /// Return the indexed accepted projection for an ordinary ready runtime or an
 /// exact operator/maintenance recovery flow.
 ///
@@ -197,19 +188,6 @@ pub async fn federation_bark_recovery_indexed_projection(
             }
         }
     }
-}
-
-/// Return the accepted projection for an ordinary ready runtime or an exact
-/// operator/maintenance recovery flow.
-///
-/// Recovery remains fail-closed unless the member has replayed the complete
-/// accepted frontier and its only degradation is a recovery condition.
-pub async fn federation_bark_recovery_projection(
-    state: &dyn FederatedBarkNode,
-    runtime: &Arc<FederatedBarkRuntime>,
-) -> Result<FederationBarkProjectionSnapshot, cdk::Error> {
-    let indexed = federation_bark_recovery_indexed_projection(state, runtime).await?;
-    Ok((*indexed.snapshot_arc()).clone())
 }
 
 fn runtime_allows_recovery(status: FederatedBarkRuntimeStatus, required_frontier: u64) -> bool {

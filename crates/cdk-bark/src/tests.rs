@@ -222,16 +222,13 @@ fn replace_bark_application(
     config: &mut FederationConfig,
     application: FederationBarkFrostApplicationConfig,
 ) {
-    let root = config.frost_wallet.as_ref().expect("wallet").root.clone();
-    let extension = application
-        .extension(config, &root)
-        .expect("Bark extension");
+    let extension = application.extension();
     config
         .frost_wallet
         .as_mut()
         .expect("wallet")
         .extension_applications
-        .insert(application.application_id, extension);
+        .insert(application.application_id(), extension);
 }
 
 #[test]
@@ -269,24 +266,24 @@ fn local_config(config: &FederationConfig) -> FederatedBarkLocalConfig {
     let mut bark = BarkConfig::network_default(Network::Regtest);
     bark.server_address = "https://operator:credential@ark.example.invalid".to_string();
     bark.esplora_address = Some("https://chain-secret.example.invalid".to_string());
-    bark.vtxo_refresh_expiry_threshold = application.policy.refresh_before_expiry_blocks;
-    bark.vtxo_exit_margin = u16::try_from(application.policy.emergency_exit_before_expiry_blocks)
+    bark.vtxo_refresh_expiry_threshold = application.policy().refresh_before_expiry_blocks;
+    bark.vtxo_exit_margin = u16::try_from(application.policy().emergency_exit_before_expiry_blocks)
         .expect("test exit margin");
     bark.htlc_recv_claim_delta =
-        u16::try_from(application.policy.minimum_incoming_cltv_delta).expect("test CLTV");
+        u16::try_from(application.policy().minimum_incoming_cltv_delta).expect("test CLTV");
     FederatedBarkLocalConfig {
         enabled: true,
         bindings: FederatedBarkLocalBindings {
             federation_id: config.federation_id,
-            network: application.network,
-            ark_server_public_key: PublicKey::from_slice(&application.ark_server_public_key)
+            network: application.network(),
+            ark_server_public_key: PublicKey::from_slice(&application.ark_server_public_key())
                 .expect("server key"),
-            root_key_epoch: application.root_key_epoch,
-            application_id: application.application_id,
-            application_key_epoch: application.application_key_epoch,
-            threshold: application.threshold,
+            root_key_epoch: application.root_key_epoch(),
+            application_id: application.application_id(),
+            application_key_epoch: application.application_key_epoch(),
+            threshold: application.threshold(),
             members: config.members.keys().copied().collect(),
-            policy: application.policy.clone(),
+            policy: application.policy().clone(),
             unit: CurrencyUnit::Sat,
         },
         bark,
@@ -354,7 +351,7 @@ async fn accepted_scope_derives_bark_keys_and_custody_stays_fail_closed() {
         .expect("derived");
     let expected = validated
         .public_adapter()
-        .derive(cdk_frost_bark::BarkKeyLocator::vtxo(19))
+        .derive(cdk_frost::bark::BarkKeyLocator::vtxo(19))
         .expect("expected");
     assert_eq!(derived.public_key, expected.public_key());
     assert!(custody
@@ -475,10 +472,23 @@ fn production_v1_rejects_receive_fees_and_anti_dos_modes_it_does_not_implement()
     let baseline = federated_config();
 
     let mut config = baseline.clone();
-    let mut application = bark_application(&config);
-    application.policy.receive_base_fee_sat = 1;
+    let base_app = bark_application(&config);
+    let root = config.frost_wallet.as_ref().expect("wallet").root.clone();
+    let ark_server =
+        PublicKey::from_slice(&base_app.ark_server_public_key()).expect("server public key");
+    let mut policy = base_app.policy().clone();
+    policy.receive_base_fee_sat = 1;
+    let application = FederationBarkFrostApplicationConfig::new(
+        &config,
+        &root,
+        base_app.application_key_epoch(),
+        base_app.network(),
+        ark_server,
+        policy.clone(),
+    )
+    .expect("mutated policy app");
     let mut local = local_config(&baseline);
-    local.bindings.policy = application.policy.clone();
+    local.bindings.policy = policy;
     replace_bark_application(&mut config, application);
     assert!(matches!(
         validates(&config, &local),
@@ -486,10 +496,19 @@ fn production_v1_rejects_receive_fees_and_anti_dos_modes_it_does_not_implement()
     ));
 
     let mut config = baseline.clone();
-    let mut application = bark_application(&config);
-    application.policy.receive_anti_dos = FederationBarkReceiveAntiDosPolicy::ProtectedToken;
+    let mut policy = base_app.policy().clone();
+    policy.receive_anti_dos = FederationBarkReceiveAntiDosPolicy::ProtectedToken;
+    let application = FederationBarkFrostApplicationConfig::new(
+        &config,
+        &root,
+        base_app.application_key_epoch(),
+        base_app.network(),
+        ark_server,
+        policy.clone(),
+    )
+    .expect("mutated anti-dos app");
     let mut local = local_config(&baseline);
-    local.bindings.policy = application.policy.clone();
+    local.bindings.policy = policy;
     replace_bark_application(&mut config, application);
     assert!(matches!(
         validates(&config, &local),
@@ -573,7 +592,7 @@ fn persisted_wallet_properties_require_exact_frost_descriptor_and_operational_se
 fn missing_bark_application_and_invalid_limits_fail_closed() {
     let mut config = federated_config();
     let local = local_config(&config);
-    let application_id = bark_application(&config).application_id;
+    let application_id = bark_application(&config).application_id();
     config
         .frost_wallet
         .as_mut()
@@ -630,14 +649,14 @@ fn receive_binding(
         preimage_commitment: preimage_commitment(preimage).expect("preimage commitment"),
         destination: FederationBarkVtxoLocator::vtxo_custody(u32::from(action_seed)),
         mailbox_scope: cdk_federation_bark::federation_bark_mailbox_scope(
-            &application.ark_server_public_key,
+            &application.ark_server_public_key(),
         )
         .expect("mailbox commitment"),
-        mailbox_id: application.ark_server_public_key,
-        ark_server: ark_server_commitment(&application.ark_server_public_key)
+        mailbox_id: application.ark_server_public_key(),
+        ark_server: ark_server_commitment(&application.ark_server_public_key())
             .expect("Ark commitment"),
-        network: application.network,
-        minimum_cltv_delta: application.policy.minimum_incoming_cltv_delta,
+        network: application.network(),
+        minimum_cltv_delta: application.policy().minimum_incoming_cltv_delta,
         fee_policy_version: 1,
         anti_dos_policy_version: 1,
         receive_proof: FederationBarkReceiveProof::NoProof,
@@ -658,7 +677,8 @@ fn evidence_observation(
         quote: Some(format!("evidence-quote-{action_seed}")),
         observer,
         observation_epoch: 1,
-        source_scope: ark_server_commitment(&application.ark_server_public_key).expect("Ark scope"),
+        source_scope: ark_server_commitment(&application.ark_server_public_key())
+            .expect("Ark scope"),
         payment_hash: Some(
             cdk_federation_bark::FederationBarkDigest::from_bytes([61; 32]).expect("payment hash"),
         ),
@@ -1609,16 +1629,34 @@ async fn multi_session_custody_allows_disjoint_concurrent_actions_and_blocks_vtx
 
     // Activate two disjoint actions concurrently.
     let guard_a = custody
-        .activate_revocation(entry_a.clone(), entry_a.clone(), ctx_a.clone())
+        .activate_plan(
+            cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation,
+            entry_a.clone(),
+            entry_a.clone(),
+            None,
+            ctx_a.clone(),
+        )
         .expect("activate action a");
     let guard_b = custody
-        .activate_revocation(entry_b.clone(), entry_b.clone(), ctx_b.clone())
+        .activate_plan(
+            cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation,
+            entry_b.clone(),
+            entry_b.clone(),
+            None,
+            ctx_b.clone(),
+        )
         .expect("activate action b concurrently");
 
     // Duplicate action ID must be rejected.
     assert!(
         custody
-            .activate_revocation(entry_a.clone(), entry_a.clone(), ctx_a.clone())
+            .activate_plan(
+                cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation,
+                entry_a.clone(),
+                entry_a.clone(),
+                None,
+                ctx_a.clone(),
+            )
             .is_err(),
         "duplicate active action must fail closed"
     );
@@ -1626,10 +1664,12 @@ async fn multi_session_custody_allows_disjoint_concurrent_actions_and_blocks_vtx
     // Overlapping VTXO ID must be rejected even for a distinct action ID.
     assert!(
         custody
-            .activate_revocation(
+            .activate_plan(
+                cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation,
                 entry_overlap.clone(),
                 entry_overlap.clone(),
-                ctx_overlap.clone()
+                None,
+                ctx_overlap.clone(),
             )
             .is_err(),
         "overlapping VTXO reservation must fail closed"
@@ -1686,7 +1726,13 @@ async fn multi_session_custody_allows_disjoint_concurrent_actions_and_blocks_vtx
     // Dropping guard_a releases VTXO 10 while leaving guard_b active.
     drop(guard_a);
     let guard_overlap = custody
-        .activate_revocation(entry_overlap.clone(), entry_overlap, ctx_overlap)
+        .activate_plan(
+            cdk_federation_bark::FederationBarkActionKind::FailedSendRevocation,
+            entry_overlap.clone(),
+            entry_overlap,
+            None,
+            ctx_overlap,
+        )
         .expect("VTXO 10 must be free after guard_a dropped");
     drop(guard_overlap);
     guard_b.deactivate();
@@ -1707,7 +1753,7 @@ async fn virtual_musig_batch_preserves_order_and_aborts_on_partial_failure() {
     let make_input = |seed: u8| {
         let derived = validated
             .public_adapter()
-            .derive(cdk_frost_bark::BarkKeyLocator::vtxo(u32::from(seed)))
+            .derive(cdk_frost::bark::BarkKeyLocator::vtxo(u32::from(seed)))
             .expect("derived");
         let scope = cdk_frost::SigningAuthorizationScope::new(
             config.federation_id.to_bytes(),

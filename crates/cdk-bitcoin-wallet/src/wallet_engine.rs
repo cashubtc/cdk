@@ -263,20 +263,13 @@ impl BdkWalletEngine {
         chain_source: ChainSource,
         database_dir: impl AsRef<Path>,
     ) -> Result<Self, Error> {
-        chain_source.validate()?;
-        fs::create_dir_all(database_dir.as_ref())?;
-        let mut db = Connection::open(database_dir.as_ref().join("bdk_wallet.sqlite"))?;
-        ensure_wallet_namespace(&mut db, WATCH_ONLY_NAMESPACE, false)?;
-        let wallet = Self::load_or_create_watch_only(&config, &mut db)?;
-
-        Ok(Self {
-            wallet_with_db: Arc::new(Mutex::new(WalletWithDb::new(wallet, db))),
+        Self::open_watch_only_in_namespace(
+            config,
             chain_source,
-            network: config.network,
-            sync_config: SyncConfig::default(),
-            signing_mode: SigningMode::ExternalOnly,
-            signers: None,
-        })
+            database_dir,
+            WATCH_ONLY_NAMESPACE,
+            false,
+        )
     }
 
     /// Create or load a watch-only wallet in a mandatory federation namespace.
@@ -289,10 +282,20 @@ impl BdkWalletEngine {
         database_dir: impl AsRef<Path>,
         namespace: &str,
     ) -> Result<Self, Error> {
+        Self::open_watch_only_in_namespace(config, chain_source, database_dir, namespace, true)
+    }
+
+    fn open_watch_only_in_namespace(
+        config: DescriptorConfig,
+        chain_source: ChainSource,
+        database_dir: impl AsRef<Path>,
+        namespace: &str,
+        reject_unmarked_existing_wallet: bool,
+    ) -> Result<Self, Error> {
         chain_source.validate()?;
         fs::create_dir_all(database_dir.as_ref())?;
         let mut db = Connection::open(database_dir.as_ref().join("bdk_wallet.sqlite"))?;
-        ensure_wallet_namespace(&mut db, namespace, true)?;
+        ensure_wallet_namespace(&mut db, namespace, reject_unmarked_existing_wallet)?;
         let wallet = Self::load_or_create_watch_only(&config, &mut db)?;
 
         Ok(Self {
@@ -447,20 +450,7 @@ impl BdkWalletEngine {
                 "federated CPFP requires a fee, recovery inputs, and allocated change".to_string(),
             ));
         }
-        let anchors = parent
-            .output
-            .iter()
-            .enumerate()
-            .filter(|(_, output)| output.script_pubkey == ScriptBuf::new_p2a())
-            .collect::<Vec<_>>();
-        let [(anchor_index, anchor_output)] = anchors.as_slice() else {
-            return Err(Error::Wallet(
-                "federated CPFP parent must contain exactly one P2A anchor".to_string(),
-            ));
-        };
-        let anchor_index = u32::try_from(*anchor_index)
-            .map_err(|_| Error::Wallet("federated CPFP anchor index overflow".to_string()))?;
-        let anchor = OutPoint::new(parent.compute_txid(), anchor_index);
+        let (anchor, anchor_output) = find_single_p2a_anchor(parent, Error::Wallet)?;
         if allowed_outpoints
             .iter()
             .copied()
@@ -473,7 +463,7 @@ impl BdkWalletEngine {
             ));
         }
         let anchor_input = PsbtInput {
-            witness_utxo: Some((*anchor_output).clone()),
+            witness_utxo: Some(anchor_output.clone()),
             final_script_witness: Some(Witness::new()),
             ..Default::default()
         };
@@ -663,6 +653,12 @@ impl BdkWalletEngine {
             .collect::<Result<Vec<_>, _>>()?;
         let mut sighash_cache = SighashCache::new(&psbt.unsigned_tx);
 
+        let mut taproot_ctx = TaprootVerifyCtx {
+            secp: &secp,
+            sighash_cache: &mut sighash_cache,
+            prevouts: &prevouts,
+        };
+
         for (index, input) in psbt.inputs.iter().enumerate() {
             if !input.tap_scripts.is_empty() || !input.tap_script_sigs.is_empty() {
                 return Err(Error::ExternalSignature(
@@ -682,28 +678,13 @@ impl BdkWalletEngine {
             let internal_key = input.tap_internal_key.ok_or_else(|| {
                 Error::ExternalSignature(format!("missing Taproot internal key for input {index}"))
             })?;
-            let (output_key, _) = internal_key.tap_tweak(&secp, input.tap_merkle_root);
-            let expected_script = ScriptBuf::new_p2tr_tweaked(output_key);
-            if prevouts[index].script_pubkey != expected_script {
-                return Err(Error::ExternalSignature(format!(
-                    "Taproot key does not match spent output for input {index}"
-                )));
-            }
-
-            let sighash = sighash_cache
-                .taproot_key_spend_signature_hash(
-                    index,
-                    &Prevouts::All(&prevouts),
-                    signature.sighash_type,
-                )
-                .map_err(|err| Error::ExternalSignature(err.to_string()))?;
-            let message = Message::from(sighash);
-            secp.verify_schnorr(
+            taproot_ctx.verify_key_spend(
+                index,
+                internal_key,
+                input.tap_merkle_root,
                 &signature.signature,
-                &message,
-                output_key.as_x_only_public_key(),
-            )
-            .map_err(|err| Error::ExternalSignature(err.to_string()))?;
+                &format!("input {index}"),
+            )?;
         }
 
         let wallet_with_db = self.wallet_with_db.lock().await;
@@ -780,16 +761,11 @@ impl BdkWalletEngine {
             });
         }
         let transaction = self.finalize_external_psbt(&mut psbt).await?;
-        let mut unsigned = transaction.clone();
-        for input in &mut unsigned.input {
-            input.script_sig = ScriptBuf::new();
-            input.witness.clear();
-        }
-        if unsigned != *unsigned_transaction {
-            return Err(Error::ExternalSignature(
-                "final transaction differs from accepted non-witness bytes".to_string(),
-            ));
-        }
+        ensure_unsigned_tx_matches(
+            &transaction,
+            unsigned_transaction,
+            "final transaction differs from accepted non-witness bytes",
+        )?;
         Ok(transaction)
     }
 
@@ -815,20 +791,7 @@ impl BdkWalletEngine {
                 "accepted federation CPFP child is not eligible for finalization".to_string(),
             ));
         }
-        let anchors = parent
-            .output
-            .iter()
-            .enumerate()
-            .filter(|(_, output)| output.script_pubkey == ScriptBuf::new_p2a())
-            .collect::<Vec<_>>();
-        let [(anchor_index, anchor_output)] = anchors.as_slice() else {
-            return Err(Error::ExternalSignature(
-                "accepted federation CPFP parent must contain exactly one P2A anchor".to_string(),
-            ));
-        };
-        let anchor_index = u32::try_from(*anchor_index)
-            .map_err(|_| Error::ExternalSignature("P2A anchor index overflow".to_string()))?;
-        let anchor = OutPoint::new(parent.compute_txid(), anchor_index);
+        let (anchor, anchor_output) = find_single_p2a_anchor(parent, Error::ExternalSignature)?;
         if unsigned_child.input[0].previous_output != anchor {
             return Err(Error::ExternalSignature(
                 "accepted federation CPFP child spends a different anchor".to_string(),
@@ -837,7 +800,7 @@ impl BdkWalletEngine {
 
         let mut psbt = Psbt::from_unsigned_tx(unsigned_child.clone())
             .map_err(|error| Error::ExternalSignature(error.to_string()))?;
-        psbt.inputs[0].witness_utxo = Some((*anchor_output).clone());
+        psbt.inputs[0].witness_utxo = Some(anchor_output.clone());
         psbt.inputs[0].final_script_witness = Some(Witness::new());
         {
             let wallet_with_db = self.wallet_with_db.lock().await;
@@ -874,11 +837,16 @@ impl BdkWalletEngine {
             }
         }
 
-        let prevouts = std::iter::once((*anchor_output).clone())
+        let prevouts = std::iter::once(anchor_output.clone())
             .chain(selected_inputs.iter().map(|(_, output)| output.clone()))
             .collect::<Vec<_>>();
         let secp = Secp256k1::verification_only();
         let mut sighash_cache = SighashCache::new(unsigned_child);
+        let mut taproot_ctx = TaprootVerifyCtx {
+            secp: &secp,
+            sighash_cache: &mut sighash_cache,
+            prevouts: &prevouts,
+        };
         for (offset, signature) in signatures.iter().enumerate() {
             let input_index = offset + 1;
             let signature = schnorr::Signature::from_slice(signature)
@@ -888,25 +856,13 @@ impl BdkWalletEngine {
                     "missing Taproot internal key for recovery input {offset}"
                 ))
             })?;
-            let (output_key, _) = internal_key.tap_tweak(&secp, None);
-            if prevouts[input_index].script_pubkey != ScriptBuf::new_p2tr_tweaked(output_key) {
-                return Err(Error::ExternalSignature(format!(
-                    "Taproot key does not match recovery input {offset}"
-                )));
-            }
-            let sighash = sighash_cache
-                .taproot_key_spend_signature_hash(
-                    input_index,
-                    &Prevouts::All(&prevouts),
-                    TapSighashType::Default,
-                )
-                .map_err(|error| Error::ExternalSignature(error.to_string()))?;
-            secp.verify_schnorr(
+            taproot_ctx.verify_key_spend(
+                input_index,
+                internal_key,
+                None,
                 &signature,
-                &Message::from(sighash),
-                output_key.as_x_only_public_key(),
-            )
-            .map_err(|error| Error::ExternalSignature(error.to_string()))?;
+                &format!("recovery input {offset}"),
+            )?;
             psbt.inputs[input_index].tap_key_sig = Some(bdk_wallet::bitcoin::taproot::Signature {
                 signature,
                 sighash_type: TapSighashType::Default,
@@ -926,12 +882,12 @@ impl BdkWalletEngine {
         let transaction = psbt
             .extract_tx()
             .map_err(|error| Error::ExternalSignature(error.to_string()))?;
-        let mut unsigned = transaction.clone();
-        for input in &mut unsigned.input {
-            input.script_sig = ScriptBuf::new();
-            input.witness.clear();
-        }
-        if unsigned != *unsigned_child || !transaction.input[0].witness.is_empty() {
+        ensure_unsigned_tx_matches(
+            &transaction,
+            unsigned_child,
+            "final CPFP child differs from accepted non-witness bytes",
+        )?;
+        if !transaction.input[0].witness.is_empty() {
             return Err(Error::ExternalSignature(
                 "final CPFP child differs from accepted non-witness bytes".to_string(),
             ));
@@ -969,6 +925,84 @@ impl BdkWalletEngine {
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         self.chain_source.broadcast(transaction).await
     }
+}
+
+fn find_single_p2a_anchor(
+    parent: &Transaction,
+    map_err: fn(String) -> Error,
+) -> Result<(OutPoint, &TxOut), Error> {
+    let anchors = parent
+        .output
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| output.script_pubkey == ScriptBuf::new_p2a())
+        .collect::<Vec<_>>();
+    let [(anchor_index, anchor_output)] = anchors.as_slice() else {
+        return Err(map_err(
+            "federated CPFP parent must contain exactly one P2A anchor".to_string(),
+        ));
+    };
+    let anchor_index = u32::try_from(*anchor_index)
+        .map_err(|_| map_err("P2A anchor index overflow".to_string()))?;
+    Ok((
+        OutPoint::new(parent.compute_txid(), anchor_index),
+        anchor_output,
+    ))
+}
+
+struct TaprootVerifyCtx<'a> {
+    secp: &'a Secp256k1<bdk_wallet::bitcoin::secp256k1::VerifyOnly>,
+    sighash_cache: &'a mut SighashCache<&'a Transaction>,
+    prevouts: &'a [TxOut],
+}
+
+impl TaprootVerifyCtx<'_> {
+    fn verify_key_spend(
+        &mut self,
+        input_index: usize,
+        internal_key: bdk_wallet::bitcoin::XOnlyPublicKey,
+        merkle_root: Option<bdk_wallet::bitcoin::TapNodeHash>,
+        signature: &schnorr::Signature,
+        label: &str,
+    ) -> Result<(), Error> {
+        let (output_key, _) = internal_key.tap_tweak(self.secp, merkle_root);
+        if self.prevouts[input_index].script_pubkey != ScriptBuf::new_p2tr_tweaked(output_key) {
+            return Err(Error::ExternalSignature(format!(
+                "Taproot key does not match spent output for {label}"
+            )));
+        }
+        let sighash = self
+            .sighash_cache
+            .taproot_key_spend_signature_hash(
+                input_index,
+                &Prevouts::All(self.prevouts),
+                TapSighashType::Default,
+            )
+            .map_err(|err| Error::ExternalSignature(err.to_string()))?;
+        self.secp
+            .verify_schnorr(
+                signature,
+                &Message::from(sighash),
+                output_key.as_x_only_public_key(),
+            )
+            .map_err(|err| Error::ExternalSignature(err.to_string()))
+    }
+}
+
+fn ensure_unsigned_tx_matches(
+    signed: &Transaction,
+    expected_unsigned: &Transaction,
+    mismatch_message: &str,
+) -> Result<(), Error> {
+    let mut unsigned = signed.clone();
+    for input in &mut unsigned.input {
+        input.script_sig = ScriptBuf::new();
+        input.witness.clear();
+    }
+    if unsigned != *expected_unsigned {
+        return Err(Error::ExternalSignature(mismatch_message.to_string()));
+    }
+    Ok(())
 }
 
 fn ensure_wallet_namespace(

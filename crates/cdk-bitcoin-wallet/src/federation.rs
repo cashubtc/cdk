@@ -61,20 +61,32 @@ impl FederatedChainSourceDescriptor {
     }
 }
 
-/// Public descriptor branch used after a consensus allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FederatedWalletKeychain {
+/// Public descriptor branch for external/receive or internal/change addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WalletKeychain {
     /// Incoming/deposit branch.
     External,
     /// Change/internal branch.
     Internal,
 }
 
-impl From<FederatedWalletKeychain> for KeychainKind {
-    fn from(keychain: FederatedWalletKeychain) -> Self {
+/// Alias for [`WalletKeychain`] in federated descriptor-wallet contexts.
+pub type FederatedWalletKeychain = WalletKeychain;
+
+impl From<WalletKeychain> for KeychainKind {
+    fn from(keychain: WalletKeychain) -> Self {
         match keychain {
-            FederatedWalletKeychain::External => Self::External,
-            FederatedWalletKeychain::Internal => Self::Internal,
+            WalletKeychain::External => Self::External,
+            WalletKeychain::Internal => Self::Internal,
+        }
+    }
+}
+
+impl From<KeychainKind> for WalletKeychain {
+    fn from(keychain: KeychainKind) -> Self {
+        match keychain {
+            KeychainKind::External => Self::External,
+            KeychainKind::Internal => Self::Internal,
         }
     }
 }
@@ -276,17 +288,6 @@ pub struct FederatedWalletSyncStatus {
     pub consecutive_failures: u32,
 }
 
-/// Confirmed block evidence from one member's local BDK graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FederatedWalletOutputConfirmation {
-    /// Block containing the output transaction.
-    pub block_hash: BlockHash,
-    /// Height of the containing block.
-    pub block_height: u32,
-    /// Confirmation depth relative to the local persisted tip.
-    pub confirmation_depth: u32,
-}
-
 /// Local persisted-chain evidence for one exact block anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FederatedBlockMembership {
@@ -298,10 +299,10 @@ pub enum FederatedBlockMembership {
     Unknown,
 }
 
-/// Confirmed location of one exact federated wallet transaction.
+/// Confirmed block evidence from one member's local BDK graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FederatedTransactionConfirmation {
-    /// Block containing the transaction.
+    /// Block containing the transaction or output.
     pub block_hash: BlockHash,
     /// Height of the containing block.
     pub block_height: u32,
@@ -321,7 +322,7 @@ pub struct FederatedWalletOutput {
     /// Exact value and script.
     pub txout: TxOut,
     /// Block evidence, or `None` while unconfirmed.
-    pub confirmation: Option<FederatedWalletOutputConfirmation>,
+    pub confirmation: Option<FederatedTransactionConfirmation>,
 }
 
 /// One member's isolated watch-only BDK wallet.
@@ -545,7 +546,7 @@ impl FederatedBdkWallet {
             .map(|output| {
                 let confirmation = match output.chain_position {
                     bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => {
-                        Some(FederatedWalletOutputConfirmation {
+                        Some(FederatedTransactionConfirmation {
                             block_hash: anchor.block_id.hash,
                             block_height: anchor.block_id.height,
                             confirmation_depth: tip_height
@@ -556,10 +557,7 @@ impl FederatedBdkWallet {
                     bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => None,
                 };
                 FederatedWalletOutput {
-                    keychain: match output.keychain {
-                        KeychainKind::External => FederatedWalletKeychain::External,
-                        KeychainKind::Internal => FederatedWalletKeychain::Internal,
-                    },
+                    keychain: WalletKeychain::from(output.keychain),
                     derivation_index: output.derivation_index,
                     outpoint: output.outpoint,
                     txout: output.txout,

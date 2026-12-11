@@ -4,14 +4,15 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use cdk::federation::{
-    FederationAlephBftError, FederationBarkActionKind, FederationBarkDigest,
-    FederationBarkEvidencePhase, FederationBarkMemberObservation, FederationBarkObservationStatus,
-    FederationBarkOperation, FederationBarkSemanticPhase, FederationError,
-    FederationJournalAppendOutcome, FederationOperationEnvelope, FederationOperationId,
+    federation_bark_signer_set_for_attempt, FederationAlephBftError, FederationBarkActionKind,
+    FederationBarkActionRecord, FederationBarkDigest, FederationBarkEvidencePhase,
+    FederationBarkMemberObservation, FederationBarkObservationStatus, FederationBarkOperation,
+    FederationBarkSemanticPhase, FederationError, FederationJournalAppendOutcome,
+    FederationJournalEntry, FederationOperationEnvelope, FederationOperationId,
     FederationOperationStatus, FederationPaymentAdvancement, FederationPaymentObservationContext,
     FederationSubmitOperationResponse, MemberId,
 };
-use cdk::mint::QuoteId;
+use cdk::mint::{MeltQuote, QuoteId};
 use cdk::nuts::MeltQuoteState;
 use cdk_common::database::mint::FederationJournalEntryKey;
 
@@ -111,6 +112,15 @@ pub async fn advance_federated_bark_melt_quote(
     .await
 }
 
+struct OutgoingSendContext<'a> {
+    state: &'a dyn FederatedBarkNode,
+    runtime: &'a crate::FederatedBarkRuntime,
+    quote: &'a MeltQuote,
+    projection: &'a IndexedBarkProjection,
+    action: &'a FederationBarkActionRecord,
+    plan_entry: &'a FederationJournalEntry,
+}
+
 async fn advance_federated_bark_melt_quote_inner(
     state: &dyn FederatedBarkNode,
     quote_id: &QuoteId,
@@ -118,10 +128,6 @@ async fn advance_federated_bark_melt_quote_inner(
     collector_fallback_round_override: Option<u32>,
     wait_for_backend_update: bool,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
-    let federation = state
-        .mint()
-        .federation_config()
-        .ok_or(cdk::Error::Internal)?;
     let runtime = state.bark_runtime().ok_or(cdk::Error::Internal)?;
     let quote = state
         .mint()
@@ -147,7 +153,6 @@ async fn advance_federated_bark_melt_quote_inner(
         projection_result.is_ok(),
     ));
     let projection = projection_result.map_err(super::projection::projection_error)?;
-    let snapshot = projection.snapshot();
     let quote_label = quote_id.to_string();
     let existing_action = projection.actions_for_quote(&quote_label).find(|action| {
         matches!(
@@ -163,6 +168,7 @@ async fn advance_federated_bark_melt_quote_inner(
     });
 
     if let Some(action) = existing_action {
+        let snapshot = projection.snapshot();
         let effective_phase = action.effective_phase();
         let plan_entry = send_transition_entry(
             state,
@@ -191,21 +197,15 @@ async fn advance_federated_bark_melt_quote_inner(
                 | FederationBarkSemanticPhase::RevocationPlanned
                 | FederationBarkSemanticPhase::RevocationCompleted
         ) {
-            Some(
-                send_transition_entry(
-                    state,
-                    &projection,
-                    action.action_id,
-                    FederationBarkSemanticPhase::SendHtlcsCosigned,
-                )
-                .await?,
+            let entry = send_transition_entry(
+                state,
+                &projection,
+                action.action_id,
+                FederationBarkSemanticPhase::SendHtlcsCosigned,
             )
-        } else {
-            None
-        };
-        if let Some(htlcs) = &htlc_entry {
+            .await?;
             runtime
-                .apply_lightning_send_htlcs(&quote, snapshot, &plan_entry, htlcs)
+                .apply_lightning_send_htlcs(&quote, snapshot, &plan_entry, &entry)
                 .await
                 .map_err(|error| {
                     error.into_federation_error(
@@ -213,7 +213,10 @@ async fn advance_federated_bark_melt_quote_inner(
                         Some(plan_entry.operation_id),
                     )
                 })?;
-        }
+            Some(entry)
+        } else {
+            None
+        };
 
         let failed_entry = if matches!(
             effective_phase,
@@ -221,24 +224,18 @@ async fn advance_federated_bark_melt_quote_inner(
                 | FederationBarkSemanticPhase::RevocationPlanned
                 | FederationBarkSemanticPhase::RevocationCompleted
         ) {
-            Some(
-                send_transition_entry(
-                    state,
-                    &projection,
-                    action.action_id,
-                    FederationBarkSemanticPhase::PaymentFailed,
-                )
-                .await?,
+            let entry = send_transition_entry(
+                state,
+                &projection,
+                action.action_id,
+                FederationBarkSemanticPhase::PaymentFailed,
             )
-        } else {
-            None
-        };
-        if let Some(failed) = &failed_entry {
+            .await?;
             // `PaymentFailed` is the input to the accepted revocation flow, not
             // itself a runtime failure. Degrading here would make the readiness
             // gate reject the projection needed to propose that revocation.
             runtime
-                .apply_lightning_send_failed(&quote, snapshot, &plan_entry, failed)
+                .apply_lightning_send_failed(&quote, snapshot, &plan_entry, &entry)
                 .await
                 .map_err(|error| {
                     error.into_federation_error(
@@ -246,7 +243,10 @@ async fn advance_federated_bark_melt_quote_inner(
                         Some(plan_entry.operation_id),
                     )
                 })?;
-        }
+            Some(entry)
+        } else {
+            None
+        };
 
         let revocation_plan_entry = if matches!(
             effective_phase,
@@ -266,555 +266,43 @@ async fn advance_federated_bark_melt_quote_inner(
             None
         };
 
+        let ctx = OutgoingSendContext {
+            state,
+            runtime,
+            quote: &quote,
+            projection: &projection,
+            action,
+            plan_entry: &plan_entry,
+        };
         return match effective_phase {
-            FederationBarkSemanticPhase::SendPlanned => {
-                if action.actor != federation.member_id() {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                let authorization_entry =
-                    super::custody_attempt::accepted_bark_custody_authorization(
-                        state.mint(),
-                        &projection,
-                        action,
-                        &plan_entry,
-                    )
-                    .await?;
-                let htlc_timer = super::latency::FederationLatencyTimer::start(
-                    super::latency::FederationLatencyCorrelation::Action,
-                    action.action_id.to_string(),
-                    super::latency::FederationLatencyBackend::Bark,
-                    super::latency::FederationLatencyDirection::Outgoing,
-                    super::latency::FederationLatencyPhase::BarkHtlcCosigning,
-                );
-                let htlc_result = runtime
-                    .execute_lightning_send_htlcs(
-                        &quote,
-                        snapshot,
-                        &plan_entry,
-                        &authorization_entry,
-                    )
-                    .await;
-                htlc_timer.finish(super::latency::FederationLatencyOutcome::from_success(
-                    htlc_result.is_ok(),
-                ));
-                let transition = match htlc_result {
-                    Ok(transition) => transition,
-                    Err(crate::Error::CustodySignerUnavailable) => {
-                        let retry = runtime
-                            .advance_signing_attempt(action, &plan_entry)
-                            .map_err(|error| {
-                                error.into_federation_error(
-                                    "advance outgoing signing attempt",
-                                    Some(plan_entry.operation_id),
-                                )
-                            })?;
-                        return submit_bark_operation(
-                            state,
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(retry),
-                            )?),
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        return Err(error
-                            .into_federation_error(
-                                "execute outgoing HTLCs",
-                                Some(plan_entry.operation_id),
-                            )
-                            .into())
-                    }
-                };
-                let advancement = submit_bark_operation(
-                    state,
-                    federation.operation_envelope(super::bark_federation_operation(
-                        FederationBarkOperation::ActionTransition(transition),
-                    )?),
-                )
-                .await?;
-                runtime.mark_send_htlcs_freshly_cosigned(action.action_id);
-                Ok(advancement)
-            }
+            FederationBarkSemanticPhase::SendPlanned => advance_send_planned(&ctx).await,
             FederationBarkSemanticPhase::SendHtlcsCosigned => {
-                let htlcs = htlc_entry.as_ref().ok_or(cdk::Error::Internal)?;
-                let threshold = usize::from(
-                    federation
-                        .public_config()
-                        .threshold_params
-                        .signature_threshold,
-                );
-                let public_config = federation.public_config();
-                let success_required = required_bark_result_observers(
-                    public_config.threshold_params.signature_threshold,
-                    public_config
-                        .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
-                        .required_matching_observations(),
-                );
-                let failed_observer_count = matching_observer_count(
-                    &projection,
-                    action.action_id,
-                    FederationBarkObservationStatus::Failed,
-                    None,
-                );
-                if failed_observer_count >= threshold {
-                    if action.actor != federation.member_id() {
-                        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                    }
-                    let transition = runtime
-                        .finalize_lightning_send_failure(&plan_entry, htlcs)
-                        .map_err(|error| {
-                            error.into_federation_error(
-                                "finalize outgoing failure",
-                                Some(plan_entry.operation_id),
-                            )
-                        })?;
-                    return submit_bark_operation(
-                        state,
-                        federation.operation_envelope(super::bark_federation_operation(
-                            FederationBarkOperation::ActionTransition(transition),
-                        )?),
-                    )
-                    .await;
-                }
-                let already_reported_failure = projection
-                    .observations_for_action(action.action_id)
-                    .any(|record| {
-                        matches!(
-                            &record.operation,
-                            FederationBarkOperation::MemberObservation(observation)
-                                if observation.action_id == action.action_id
-                                    && observation.observer == federation.member_id()
-                                    && observation.status
-                                        == FederationBarkObservationStatus::Failed
-                        )
-                    });
-                if already_reported_failure {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                if !is_selected_bark_observer(
-                    federation.public_config().members.keys().copied(),
-                    action.actor,
-                    federation.member_id(),
-                    success_required,
+                advance_send_htlcs_cosigned(
+                    &ctx,
+                    htlc_entry.as_ref().ok_or(cdk::Error::Internal)?,
                     observer_fallback_round,
-                ) {
-                    return Ok(FederationPaymentAdvancement::AwaitingObserverFallback);
-                }
-                let next_epoch =
-                    next_observation_epoch(&projection, action.action_id, federation.member_id())?;
-                let skip_initial_probe = should_skip_initial_send_probe(
-                    observer_fallback_round,
-                    action.actor,
-                    federation.member_id(),
-                    next_epoch,
-                    runtime.take_send_htlcs_freshly_cosigned(action.action_id),
-                );
-                let mut status = if skip_initial_probe {
-                    crate::FederatedBarkSendTerminalStatus::Missing
-                } else {
-                    // A peer may have initiated this exact accepted payment while
-                    // the actor still has an HTLC-only local checkpoint. Observe
-                    // terminal state before retrying initiation, including on actor
-                    // after a restart or fallback.
-                    let terminal_timer = super::latency::FederationLatencyTimer::start(
-                        super::latency::FederationLatencyCorrelation::Action,
-                        action.action_id.to_string(),
-                        super::latency::FederationLatencyBackend::Bark,
-                        super::latency::FederationLatencyDirection::Outgoing,
-                        if wait_for_backend_update {
-                            super::latency::FederationLatencyPhase::BarkLightningServerWait
-                        } else {
-                            super::latency::FederationLatencyPhase::BarkLightningTerminalPoll
-                        },
-                    );
-                    let status_result = runtime
-                        .observe_lightning_send_terminal(
-                            &quote,
-                            snapshot,
-                            &plan_entry,
-                            htlcs,
-                            next_epoch,
-                            wait_for_backend_update,
-                        )
-                        .await;
-                    let terminal_outcome = match &status_result {
-                        Ok(crate::FederatedBarkSendTerminalStatus::Pending)
-                        | Ok(crate::FederatedBarkSendTerminalStatus::Missing) => {
-                            super::latency::FederationLatencyOutcome::Pending
-                        }
-                        Ok(_) => super::latency::FederationLatencyOutcome::Success,
-                        Err(_) => super::latency::FederationLatencyOutcome::Error,
-                    };
-                    terminal_timer.finish(terminal_outcome);
-                    status_result.map_err(|error| {
-                        error.into_federation_error(
-                            "observe outgoing payment",
-                            Some(plan_entry.operation_id),
-                        )
-                    })?
-                };
-                if send_needs_initiation(&status) {
-                    let initiation_timer = super::latency::FederationLatencyTimer::start(
-                        super::latency::FederationLatencyCorrelation::Action,
-                        action.action_id.to_string(),
-                        super::latency::FederationLatencyBackend::Bark,
-                        super::latency::FederationLatencyDirection::Outgoing,
-                        super::latency::FederationLatencyPhase::BarkLightningInitiation,
-                    );
-                    let initiation_result = runtime
-                        .initiate_lightning_send(&quote, snapshot, &plan_entry, htlcs)
-                        .await;
-                    initiation_timer.finish(
-                        super::latency::FederationLatencyOutcome::from_success(
-                            initiation_result.is_ok(),
-                        ),
-                    );
-                    initiation_result.map_err(|error| {
-                        error.into_federation_error(
-                            "initiate outgoing payment",
-                            Some(plan_entry.operation_id),
-                        )
-                    })?;
-                    let terminal_timer = super::latency::FederationLatencyTimer::start(
-                        super::latency::FederationLatencyCorrelation::Action,
-                        action.action_id.to_string(),
-                        super::latency::FederationLatencyBackend::Bark,
-                        super::latency::FederationLatencyDirection::Outgoing,
-                        if wait_for_backend_update {
-                            super::latency::FederationLatencyPhase::BarkLightningServerWait
-                        } else {
-                            super::latency::FederationLatencyPhase::BarkLightningTerminalPoll
-                        },
-                    );
-                    let status_result = runtime
-                        .observe_lightning_send_terminal(
-                            &quote,
-                            snapshot,
-                            &plan_entry,
-                            htlcs,
-                            next_epoch,
-                            wait_for_backend_update,
-                        )
-                        .await;
-                    let terminal_outcome = match &status_result {
-                        Ok(crate::FederatedBarkSendTerminalStatus::Pending)
-                        | Ok(crate::FederatedBarkSendTerminalStatus::Missing) => {
-                            super::latency::FederationLatencyOutcome::Pending
-                        }
-                        Ok(_) => super::latency::FederationLatencyOutcome::Success,
-                        Err(_) => super::latency::FederationLatencyOutcome::Error,
-                    };
-                    terminal_timer.finish(terminal_outcome);
-                    status = status_result.map_err(|error| {
-                        error.into_federation_error(
-                            "observe outgoing payment",
-                            Some(plan_entry.operation_id),
-                        )
-                    })?;
-                }
-                match status {
-                    crate::FederatedBarkSendTerminalStatus::Pending
-                    | crate::FederatedBarkSendTerminalStatus::Missing => {
-                        Ok(if wait_for_backend_update {
-                            FederationPaymentAdvancement::AwaitingBackendNotification
-                        } else {
-                            bark_outgoing_terminal_pending_wait(
-                                action.actor,
-                                federation.member_id(),
-                                failed_observer_count,
-                                observer_fallback_round,
-                            )
-                        })
-                    }
-                    crate::FederatedBarkSendTerminalStatus::Succeeded(mut transition) => {
-                        let validation_timer = super::latency::FederationLatencyTimer::start(
-                            super::latency::FederationLatencyCorrelation::Action,
-                            action.action_id.to_string(),
-                            super::latency::FederationLatencyBackend::Bark,
-                            super::latency::FederationLatencyDirection::Outgoing,
-                            super::latency::FederationLatencyPhase::BarkResultValidation,
-                        );
-                        let observation_result = runtime
-                            .attest_lightning_send_succeeded_candidate(
-                                &quote,
-                                snapshot,
-                                &plan_entry,
-                                htlcs,
-                                &transition,
-                                next_epoch,
-                            )
-                            .await;
-                        validation_timer.finish(
-                            super::latency::FederationLatencyOutcome::from_success(
-                                observation_result.is_ok(),
-                            ),
-                        );
-                        let observation = observation_result.map_err(|error| {
-                            error.into_federation_error(
-                                "validate outgoing success",
-                                Some(plan_entry.operation_id),
-                            )
-                        })?;
-                        let required =
-                            u16::try_from(success_required).map_err(|_| cdk::Error::Internal)?;
-                        let collector_fallback_round = outgoing_evidence_collector_round(
-                            observer_fallback_round,
-                            collector_fallback_round_override,
-                            required,
-                        );
-                        let certificate = collect_bark_evidence_certificate(
-                            state,
-                            action.action_id,
-                            action.actor,
-                            FederationBarkEvidencePhase::SendSucceeded,
-                            htlcs.operation_id,
-                            transition.attempt,
-                            &observation,
-                            required,
-                            collector_fallback_round,
-                            super::latency::FederationLatencyDirection::Outgoing,
-                        )
-                        .await?;
-                        let Some(certificate) = certificate else {
-                            return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                        };
-                        transition.evidence_certificate = Some(Box::new(certificate));
-                        submit_bark_operation(
-                            state,
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(*transition),
-                            )?),
-                        )
-                        .await
-                    }
-                    crate::FederatedBarkSendTerminalStatus::Failed(observation) => {
-                        submit_bark_operation(
-                            state,
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::MemberObservation(observation),
-                            )?),
-                        )
-                        .await
-                    }
-                }
-            }
-            FederationBarkSemanticPhase::PaymentSucceeded => {
-                let success_entry = send_transition_entry(
-                    state,
-                    &projection,
-                    action.action_id,
-                    FederationBarkSemanticPhase::PaymentSucceeded,
-                )
-                .await?;
-                let FederationBarkOperation::ActionTransition(_) =
-                    super::bark_operation(&success_entry.envelope.operation)?
-                else {
-                    return Err(cdk::Error::Internal);
-                };
-                let next_epoch =
-                    next_observation_epoch(&projection, action.action_id, federation.member_id())?;
-                let validation_timer = super::latency::FederationLatencyTimer::start(
-                    super::latency::FederationLatencyCorrelation::Action,
-                    action.action_id.to_string(),
-                    super::latency::FederationLatencyBackend::Bark,
-                    super::latency::FederationLatencyDirection::Outgoing,
-                    super::latency::FederationLatencyPhase::BarkResultValidation,
-                );
-                let apply_result = runtime
-                    .apply_lightning_send_succeeded(
-                        &quote,
-                        snapshot,
-                        &plan_entry,
-                        &success_entry,
-                        next_epoch,
-                    )
-                    .await;
-                validation_timer.finish(super::latency::FederationLatencyOutcome::from_success(
-                    apply_result.is_ok(),
-                ));
-                apply_result.map_err(|error| {
-                    error.into_federation_error(
-                        "apply outgoing success",
-                        Some(success_entry.operation_id),
-                    )
-                })?;
-                Ok(FederationPaymentAdvancement::Complete)
-            }
-            FederationBarkSemanticPhase::PaymentFailed => {
-                if action.actor != federation.member_id() {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                let revocation = runtime
-                    .propose_failed_send_revocation(
-                        snapshot,
-                        &plan_entry,
-                        failed_entry.as_ref().ok_or(cdk::Error::Internal)?,
-                    )
-                    .map_err(|error| {
-                        error.into_federation_error(
-                            "plan outgoing revocation",
-                            Some(plan_entry.operation_id),
-                        )
-                    })?;
-                submit_bark_operation(
-                    state,
-                    federation.operation_envelope(super::bark_federation_operation(
-                        FederationBarkOperation::ActionPlan(revocation),
-                    )?),
+                    collector_fallback_round_override,
+                    wait_for_backend_update,
                 )
                 .await
             }
-            FederationBarkSemanticPhase::RevocationPlanned => {
-                if action.actor != federation.member_id() {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                let revocation_plan_entry =
-                    revocation_plan_entry.as_ref().ok_or(cdk::Error::Internal)?;
-                let authorization_entry =
-                    super::custody_attempt::accepted_bark_custody_authorization(
-                        state.mint(),
-                        &projection,
-                        action,
-                        revocation_plan_entry,
-                    )
-                    .await?;
-                let transition = match runtime
-                    .execute_failed_send_revocation(
-                        &quote,
-                        snapshot,
-                        &plan_entry,
-                        revocation_plan_entry,
-                        &authorization_entry,
-                    )
+            FederationBarkSemanticPhase::PaymentSucceeded => advance_payment_succeeded(&ctx).await,
+            FederationBarkSemanticPhase::PaymentFailed => {
+                advance_payment_failed(&ctx, failed_entry.as_ref().ok_or(cdk::Error::Internal)?)
                     .await
-                {
-                    Ok(transition) => transition,
-                    Err(crate::Error::CustodySignerUnavailable) => {
-                        let retry = runtime
-                            .advance_signing_attempt(action, revocation_plan_entry)
-                            .map_err(|error| {
-                                error.into_federation_error(
-                                    "advance revocation signing attempt",
-                                    Some(revocation_plan_entry.operation_id),
-                                )
-                            })?;
-                        return submit_bark_operation(
-                            state,
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(retry),
-                            )?),
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        runtime
-                            .mark_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
-                            .await;
-                        tracing::warn!(
-                            action_id = %action.action_id,
-                            error = %error,
-                            "accepted Bark revocation remains recovery-required"
-                        );
-                        return Ok(FederationPaymentAdvancement::AwaitingExternalEvidence);
-                    }
-                };
-                submit_bark_operation(
-                    state,
-                    federation.operation_envelope(super::bark_federation_operation(
-                        FederationBarkOperation::ActionTransition(transition),
-                    )?),
+            }
+            FederationBarkSemanticPhase::RevocationPlanned => {
+                advance_revocation_planned(
+                    &ctx,
+                    revocation_plan_entry.as_ref().ok_or(cdk::Error::Internal)?,
                 )
                 .await
             }
             FederationBarkSemanticPhase::RevocationCompleted => {
-                let completed_entry = send_transition_entry(
-                    state,
-                    &projection,
-                    action.action_id,
-                    FederationBarkSemanticPhase::RevocationCompleted,
-                )
-                .await?;
-                let FederationBarkOperation::ActionTransition(completed) =
-                    super::bark_operation(&completed_entry.envelope.operation)?
-                else {
-                    return Err(cdk::Error::Internal);
-                };
-                let already_observed =
-                    projection
-                        .observations_for_action(action.action_id)
-                        .any(|record| {
-                            matches!(
-                                &record.operation,
-                                FederationBarkOperation::MemberObservation(observation)
-                                    if observation.action_id == action.action_id
-                                        && observation.observer == federation.member_id()
-                                        && observation.status
-                                            == FederationBarkObservationStatus::Failed
-                                        && observation.result_hash == completed.result_hash
-                            )
-                        });
-                if already_observed {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                let public_config = federation.public_config();
-                let required = required_bark_result_observers(
-                    public_config.threshold_params.signature_threshold,
-                    public_config
-                        .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
-                        .required_matching_observations(),
-                );
-                let matching_observers = matching_observer_count(
-                    &projection,
-                    action.action_id,
-                    FederationBarkObservationStatus::Failed,
-                    Some(completed.result_hash),
-                );
-                if matching_observers >= required {
-                    return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-                }
-                if !is_selected_bark_observer(
-                    public_config.members.keys().copied(),
-                    action.actor,
-                    federation.member_id(),
-                    required,
+                advance_revocation_completed(
+                    &ctx,
+                    revocation_plan_entry.as_ref().ok_or(cdk::Error::Internal)?,
                     observer_fallback_round,
-                ) {
-                    return Ok(unselected_bark_observer_wait(matching_observers > 0));
-                }
-                let next_epoch =
-                    next_observation_epoch(&projection, action.action_id, federation.member_id())?;
-                let observation = match runtime
-                    .apply_failed_send_revocation(
-                        &quote,
-                        snapshot,
-                        &plan_entry,
-                        revocation_plan_entry.as_ref().ok_or(cdk::Error::Internal)?,
-                        &completed_entry,
-                        next_epoch,
-                    )
-                    .await
-                {
-                    Ok(observation) => observation,
-                    Err(error) => {
-                        runtime
-                            .mark_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
-                            .await;
-                        tracing::error!(
-                            action_id = %action.action_id,
-                            error = %error,
-                            "accepted Bark revocation result could not be validated locally"
-                        );
-                        return Ok(FederationPaymentAdvancement::AwaitingExternalEvidence);
-                    }
-                };
-                runtime
-                    .clear_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
-                    .await;
-                submit_bark_operation(
-                    state,
-                    federation.operation_envelope(super::bark_federation_operation(
-                        FederationBarkOperation::MemberObservation(observation),
-                    )?),
                 )
                 .await
             }
@@ -822,6 +310,576 @@ async fn advance_federated_bark_melt_quote_inner(
         };
     }
 
+    propose_new_lightning_send(state, runtime, quote_id, &quote, &projection).await
+}
+
+async fn advance_send_planned(
+    ctx: &OutgoingSendContext<'_>,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    if ctx.action.actor != federation.member_id() {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
+        ctx.state.mint(),
+        ctx.projection,
+        ctx.action,
+        ctx.plan_entry,
+    )
+    .await?;
+    let htlc_timer = super::latency::FederationLatencyTimer::start(
+        super::latency::FederationLatencyCorrelation::Action,
+        ctx.action.action_id.to_string(),
+        super::latency::FederationLatencyBackend::Bark,
+        super::latency::FederationLatencyDirection::Outgoing,
+        super::latency::FederationLatencyPhase::BarkHtlcCosigning,
+    );
+    let htlc_result = ctx
+        .runtime
+        .execute_lightning_send_htlcs(
+            ctx.quote,
+            ctx.projection.snapshot(),
+            ctx.plan_entry,
+            &authorization_entry,
+        )
+        .await;
+    htlc_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+        htlc_result.is_ok(),
+    ));
+    let transition = match htlc_result {
+        Ok(transition) => transition,
+        Err(crate::Error::CustodySignerUnavailable) => {
+            return super::custody_attempt::submit_bark_signing_retry(
+                ctx.state,
+                ctx.action,
+                ctx.plan_entry,
+                "advance outgoing signing attempt",
+            )
+            .await;
+        }
+        Err(error) => {
+            return Err(error
+                .into_federation_error("execute outgoing HTLCs", Some(ctx.plan_entry.operation_id))
+                .into())
+        }
+    };
+    let advancement = submit_bark_operation(
+        ctx.state,
+        federation.operation_envelope(super::bark_federation_operation(
+            FederationBarkOperation::ActionTransition(transition),
+        )?),
+    )
+    .await?;
+    ctx.runtime
+        .mark_send_htlcs_freshly_cosigned(ctx.action.action_id);
+    Ok(advancement)
+}
+
+async fn observe_send_terminal_timed(
+    ctx: &OutgoingSendContext<'_>,
+    htlcs: &FederationJournalEntry,
+    next_epoch: u64,
+    wait_for_backend_update: bool,
+) -> Result<crate::FederatedBarkSendTerminalStatus, cdk::Error> {
+    let terminal_timer = super::latency::FederationLatencyTimer::start(
+        super::latency::FederationLatencyCorrelation::Action,
+        ctx.action.action_id.to_string(),
+        super::latency::FederationLatencyBackend::Bark,
+        super::latency::FederationLatencyDirection::Outgoing,
+        if wait_for_backend_update {
+            super::latency::FederationLatencyPhase::BarkLightningServerWait
+        } else {
+            super::latency::FederationLatencyPhase::BarkLightningTerminalPoll
+        },
+    );
+    let status_result = ctx
+        .runtime
+        .observe_lightning_send_terminal(
+            ctx.quote,
+            ctx.projection.snapshot(),
+            ctx.plan_entry,
+            htlcs,
+            next_epoch,
+            wait_for_backend_update,
+        )
+        .await;
+    let terminal_outcome = match &status_result {
+        Ok(crate::FederatedBarkSendTerminalStatus::Pending)
+        | Ok(crate::FederatedBarkSendTerminalStatus::Missing) => {
+            super::latency::FederationLatencyOutcome::Pending
+        }
+        Ok(_) => super::latency::FederationLatencyOutcome::Success,
+        Err(_) => super::latency::FederationLatencyOutcome::Error,
+    };
+    terminal_timer.finish(terminal_outcome);
+    status_result.map_err(|error| {
+        error
+            .into_federation_error(
+                "observe outgoing payment",
+                Some(ctx.plan_entry.operation_id),
+            )
+            .into()
+    })
+}
+
+async fn advance_send_htlcs_cosigned(
+    ctx: &OutgoingSendContext<'_>,
+    htlcs: &FederationJournalEntry,
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
+    wait_for_backend_update: bool,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    let public_config = federation.public_config();
+    let threshold = usize::from(public_config.threshold_params.signature_threshold);
+    let success_required = required_bark_result_observers(
+        public_config.threshold_params.signature_threshold,
+        public_config
+            .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
+            .required_matching_observations(),
+    );
+    let failed_observer_count = matching_observer_count(
+        ctx.projection,
+        ctx.action.action_id,
+        FederationBarkObservationStatus::Failed,
+        None,
+    );
+    if failed_observer_count >= threshold {
+        if ctx.action.actor != federation.member_id() {
+            return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        }
+        let transition = ctx
+            .runtime
+            .finalize_lightning_send_failure(ctx.plan_entry, htlcs)
+            .map_err(|error| {
+                error.into_federation_error(
+                    "finalize outgoing failure",
+                    Some(ctx.plan_entry.operation_id),
+                )
+            })?;
+        return submit_bark_operation(
+            ctx.state,
+            federation.operation_envelope(super::bark_federation_operation(
+                FederationBarkOperation::ActionTransition(transition),
+            )?),
+        )
+        .await;
+    }
+    let already_reported_failure = ctx
+        .projection
+        .observations_for_action(ctx.action.action_id)
+        .any(|record| {
+            matches!(
+                &record.operation,
+                FederationBarkOperation::MemberObservation(observation)
+                    if observation.action_id == ctx.action.action_id
+                        && observation.observer == federation.member_id()
+                        && observation.status == FederationBarkObservationStatus::Failed
+            )
+        });
+    if already_reported_failure {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    if !is_selected_bark_observer(
+        public_config.members.keys().copied(),
+        ctx.action.actor,
+        federation.member_id(),
+        success_required,
+        observer_fallback_round,
+    ) {
+        return Ok(FederationPaymentAdvancement::AwaitingObserverFallback);
+    }
+    let next_epoch = ctx
+        .projection
+        .next_observation_epoch(ctx.action.action_id, federation.member_id())
+        .ok_or(cdk::Error::Internal)?;
+    let skip_initial_probe = should_skip_initial_send_probe(
+        observer_fallback_round,
+        ctx.action.actor,
+        federation.member_id(),
+        next_epoch,
+        ctx.runtime
+            .take_send_htlcs_freshly_cosigned(ctx.action.action_id),
+    );
+    let mut status = if skip_initial_probe {
+        crate::FederatedBarkSendTerminalStatus::Missing
+    } else {
+        // A peer may have initiated this exact accepted payment while the actor
+        // still has an HTLC-only local checkpoint. Observe terminal state before
+        // retrying initiation, including on actor after a restart or fallback.
+        observe_send_terminal_timed(ctx, htlcs, next_epoch, wait_for_backend_update).await?
+    };
+    if send_needs_initiation(&status) {
+        let initiation_timer = super::latency::FederationLatencyTimer::start(
+            super::latency::FederationLatencyCorrelation::Action,
+            ctx.action.action_id.to_string(),
+            super::latency::FederationLatencyBackend::Bark,
+            super::latency::FederationLatencyDirection::Outgoing,
+            super::latency::FederationLatencyPhase::BarkLightningInitiation,
+        );
+        let initiation_result = ctx
+            .runtime
+            .initiate_lightning_send(ctx.quote, ctx.projection.snapshot(), ctx.plan_entry, htlcs)
+            .await;
+        initiation_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+            initiation_result.is_ok(),
+        ));
+        initiation_result.map_err(|error| {
+            error.into_federation_error(
+                "initiate outgoing payment",
+                Some(ctx.plan_entry.operation_id),
+            )
+        })?;
+        status =
+            observe_send_terminal_timed(ctx, htlcs, next_epoch, wait_for_backend_update).await?;
+    }
+    match status {
+        crate::FederatedBarkSendTerminalStatus::Pending
+        | crate::FederatedBarkSendTerminalStatus::Missing => Ok(if wait_for_backend_update {
+            FederationPaymentAdvancement::AwaitingBackendNotification
+        } else {
+            bark_outgoing_terminal_pending_wait(
+                ctx.action.actor,
+                federation.member_id(),
+                failed_observer_count,
+                observer_fallback_round,
+            )
+        }),
+        crate::FederatedBarkSendTerminalStatus::Succeeded(mut transition) => {
+            let validation_timer = super::latency::FederationLatencyTimer::start(
+                super::latency::FederationLatencyCorrelation::Action,
+                ctx.action.action_id.to_string(),
+                super::latency::FederationLatencyBackend::Bark,
+                super::latency::FederationLatencyDirection::Outgoing,
+                super::latency::FederationLatencyPhase::BarkResultValidation,
+            );
+            let observation_result = ctx
+                .runtime
+                .attest_lightning_send_succeeded_candidate(
+                    ctx.quote,
+                    ctx.projection.snapshot(),
+                    ctx.plan_entry,
+                    htlcs,
+                    &transition,
+                    next_epoch,
+                )
+                .await;
+            validation_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+                observation_result.is_ok(),
+            ));
+            let observation = observation_result.map_err(|error| {
+                error.into_federation_error(
+                    "validate outgoing success",
+                    Some(ctx.plan_entry.operation_id),
+                )
+            })?;
+            let required = u16::try_from(success_required).map_err(|_| cdk::Error::Internal)?;
+            let collector_fallback_round = outgoing_evidence_collector_round(
+                observer_fallback_round,
+                collector_fallback_round_override,
+                required,
+            );
+            let certificate = collect_bark_evidence_certificate(
+                ctx.state,
+                ctx.action.action_id,
+                ctx.action.actor,
+                FederationBarkEvidencePhase::SendSucceeded,
+                htlcs.operation_id,
+                transition.attempt,
+                &observation,
+                required,
+                collector_fallback_round,
+                super::latency::FederationLatencyDirection::Outgoing,
+            )
+            .await?;
+            let Some(certificate) = certificate else {
+                return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+            };
+            transition.evidence_certificate = Some(Box::new(certificate));
+            submit_bark_operation(
+                ctx.state,
+                federation.operation_envelope(super::bark_federation_operation(
+                    FederationBarkOperation::ActionTransition(*transition),
+                )?),
+            )
+            .await
+        }
+        crate::FederatedBarkSendTerminalStatus::Failed(observation) => {
+            submit_bark_operation(
+                ctx.state,
+                federation.operation_envelope(super::bark_federation_operation(
+                    FederationBarkOperation::MemberObservation(observation),
+                )?),
+            )
+            .await
+        }
+    }
+}
+
+async fn advance_payment_succeeded(
+    ctx: &OutgoingSendContext<'_>,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    let success_entry = send_transition_entry(
+        ctx.state,
+        ctx.projection,
+        ctx.action.action_id,
+        FederationBarkSemanticPhase::PaymentSucceeded,
+    )
+    .await?;
+    let FederationBarkOperation::ActionTransition(_) =
+        super::bark_operation(&success_entry.envelope.operation)?
+    else {
+        return Err(cdk::Error::Internal);
+    };
+    let next_epoch = ctx
+        .projection
+        .next_observation_epoch(ctx.action.action_id, federation.member_id())
+        .ok_or(cdk::Error::Internal)?;
+    let validation_timer = super::latency::FederationLatencyTimer::start(
+        super::latency::FederationLatencyCorrelation::Action,
+        ctx.action.action_id.to_string(),
+        super::latency::FederationLatencyBackend::Bark,
+        super::latency::FederationLatencyDirection::Outgoing,
+        super::latency::FederationLatencyPhase::BarkResultValidation,
+    );
+    let apply_result = ctx
+        .runtime
+        .apply_lightning_send_succeeded(
+            ctx.quote,
+            ctx.projection.snapshot(),
+            ctx.plan_entry,
+            &success_entry,
+            next_epoch,
+        )
+        .await;
+    validation_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+        apply_result.is_ok(),
+    ));
+    apply_result.map_err(|error| {
+        error.into_federation_error("apply outgoing success", Some(success_entry.operation_id))
+    })?;
+    Ok(FederationPaymentAdvancement::Complete)
+}
+
+async fn advance_payment_failed(
+    ctx: &OutgoingSendContext<'_>,
+    failed_entry: &FederationJournalEntry,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    if ctx.action.actor != federation.member_id() {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let revocation = ctx
+        .runtime
+        .propose_failed_send_revocation(ctx.projection.snapshot(), ctx.plan_entry, failed_entry)
+        .map_err(|error| {
+            error.into_federation_error(
+                "plan outgoing revocation",
+                Some(ctx.plan_entry.operation_id),
+            )
+        })?;
+    submit_bark_operation(
+        ctx.state,
+        federation.operation_envelope(super::bark_federation_operation(
+            FederationBarkOperation::ActionPlan(revocation),
+        )?),
+    )
+    .await
+}
+
+async fn advance_revocation_planned(
+    ctx: &OutgoingSendContext<'_>,
+    revocation_plan_entry: &FederationJournalEntry,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    if ctx.action.actor != federation.member_id() {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
+        ctx.state.mint(),
+        ctx.projection,
+        ctx.action,
+        revocation_plan_entry,
+    )
+    .await?;
+    let transition = match ctx
+        .runtime
+        .execute_failed_send_revocation(
+            ctx.quote,
+            ctx.projection.snapshot(),
+            ctx.plan_entry,
+            revocation_plan_entry,
+            &authorization_entry,
+        )
+        .await
+    {
+        Ok(transition) => transition,
+        Err(crate::Error::CustodySignerUnavailable) => {
+            return super::custody_attempt::submit_bark_signing_retry(
+                ctx.state,
+                ctx.action,
+                revocation_plan_entry,
+                "advance revocation signing attempt",
+            )
+            .await;
+        }
+        Err(error) => {
+            ctx.runtime
+                .mark_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
+                .await;
+            tracing::warn!(
+                action_id = %ctx.action.action_id,
+                error = %error,
+                "accepted Bark revocation remains recovery-required"
+            );
+            return Ok(FederationPaymentAdvancement::AwaitingExternalEvidence);
+        }
+    };
+    submit_bark_operation(
+        ctx.state,
+        federation.operation_envelope(super::bark_federation_operation(
+            FederationBarkOperation::ActionTransition(transition),
+        )?),
+    )
+    .await
+}
+
+async fn advance_revocation_completed(
+    ctx: &OutgoingSendContext<'_>,
+    revocation_plan_entry: &FederationJournalEntry,
+    observer_fallback_round: u32,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = ctx
+        .state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    let completed_entry = send_transition_entry(
+        ctx.state,
+        ctx.projection,
+        ctx.action.action_id,
+        FederationBarkSemanticPhase::RevocationCompleted,
+    )
+    .await?;
+    let FederationBarkOperation::ActionTransition(completed) =
+        super::bark_operation(&completed_entry.envelope.operation)?
+    else {
+        return Err(cdk::Error::Internal);
+    };
+    let already_observed = ctx
+        .projection
+        .observations_for_action(ctx.action.action_id)
+        .any(|record| {
+            matches!(
+                &record.operation,
+                FederationBarkOperation::MemberObservation(observation)
+                    if observation.action_id == ctx.action.action_id
+                        && observation.observer == federation.member_id()
+                        && observation.status == FederationBarkObservationStatus::Failed
+                        && observation.result_hash == completed.result_hash
+            )
+        });
+    if already_observed {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let public_config = federation.public_config();
+    let required = required_bark_result_observers(
+        public_config.threshold_params.signature_threshold,
+        public_config
+            .payment_verification_policy(FederationPaymentObservationContext::MeltQuote)
+            .required_matching_observations(),
+    );
+    let matching_observers = matching_observer_count(
+        ctx.projection,
+        ctx.action.action_id,
+        FederationBarkObservationStatus::Failed,
+        Some(completed.result_hash),
+    );
+    if matching_observers >= required {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    if !is_selected_bark_observer(
+        public_config.members.keys().copied(),
+        ctx.action.actor,
+        federation.member_id(),
+        required,
+        observer_fallback_round,
+    ) {
+        return Ok(unselected_bark_observer_wait(matching_observers > 0));
+    }
+    let next_epoch = ctx
+        .projection
+        .next_observation_epoch(ctx.action.action_id, federation.member_id())
+        .ok_or(cdk::Error::Internal)?;
+    let observation = match ctx
+        .runtime
+        .apply_failed_send_revocation(
+            ctx.quote,
+            ctx.projection.snapshot(),
+            ctx.plan_entry,
+            revocation_plan_entry,
+            &completed_entry,
+            next_epoch,
+        )
+        .await
+    {
+        Ok(observation) => observation,
+        Err(error) => {
+            ctx.runtime
+                .mark_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
+                .await;
+            tracing::error!(
+                action_id = %ctx.action.action_id,
+                error = %error,
+                "accepted Bark revocation result could not be validated locally"
+            );
+            return Ok(FederationPaymentAdvancement::AwaitingExternalEvidence);
+        }
+    };
+    ctx.runtime
+        .clear_degraded(crate::FederatedBarkDegradedReason::RecoveryRequired)
+        .await;
+    submit_bark_operation(
+        ctx.state,
+        federation.operation_envelope(super::bark_federation_operation(
+            FederationBarkOperation::MemberObservation(observation),
+        )?),
+    )
+    .await
+}
+
+async fn propose_new_lightning_send(
+    state: &dyn FederatedBarkNode,
+    runtime: &std::sync::Arc<crate::FederatedBarkRuntime>,
+    quote_id: &QuoteId,
+    quote: &MeltQuote,
+    projection: &IndexedBarkProjection,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
     // Recovery permission never authorizes planning a new external payment.
     runtime
         .ensure_ready(projection.frontier().unwrap_or(0))
@@ -846,14 +904,7 @@ async fn advance_federated_bark_melt_quote_inner(
     if actor != federation.member_id() {
         return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
     }
-    let application = super::bark_application(federation.public_config())?;
-    let signer_set = federation
-        .public_config()
-        .members
-        .keys()
-        .copied()
-        .take(usize::from(application.threshold))
-        .collect::<Vec<_>>();
+    let signer_set = federation_bark_signer_set_for_attempt(federation.public_config(), 1)?;
     let plan_timer = super::latency::FederationLatencyTimer::start(
         super::latency::FederationLatencyCorrelation::Quote,
         quote_id.to_string(),
@@ -861,8 +912,7 @@ async fn advance_federated_bark_melt_quote_inner(
         super::latency::FederationLatencyDirection::Outgoing,
         super::latency::FederationLatencyPhase::BarkSendPlanPreparation,
     );
-    let expires_at_result = runtime.lightning_send_expiry_height().await;
-    let expires_at = match expires_at_result {
+    let expires_at = match runtime.lightning_send_expiry_height().await {
         Ok(expires_at) => expires_at,
         Err(_) => {
             plan_timer.finish(super::latency::FederationLatencyOutcome::Error);
@@ -871,9 +921,9 @@ async fn advance_federated_bark_melt_quote_inner(
     };
     let plan_result = runtime
         .propose_lightning_send(
-            &quote,
+            quote,
             predecessor_operation_id,
-            snapshot,
+            projection.snapshot(),
             crate::FederatedBarkSendProposal {
                 actor,
                 signer_set,
@@ -899,7 +949,7 @@ async fn advance_federated_bark_melt_quote_inner(
             .await
             .map_err(super::projection::projection_error)?;
     if let Err(error) = runtime
-        .apply_lightning_send_plan(&quote, accepted_projection.snapshot(), &plan)
+        .apply_lightning_send_plan(quote, accepted_projection.snapshot(), &plan)
         .await
     {
         runtime
@@ -1031,14 +1081,7 @@ pub async fn submit_federated_bark_melt_with_plan(
         super::projection::federation_bark_ready_indexed_projection(state.mint(), runtime)
             .await
             .map_err(super::projection::projection_error)?;
-    let application = super::bark_application(federation.public_config())?;
-    let signer_set = federation
-        .public_config()
-        .members
-        .keys()
-        .copied()
-        .take(usize::from(application.threshold))
-        .collect::<Vec<_>>();
+    let signer_set = federation_bark_signer_set_for_attempt(federation.public_config(), 1)?;
     let plan_envelope = match runtime.lightning_send_expiry_height().await {
         Ok(expires_at) => match runtime.propose_lightning_send(
             &quote,
@@ -1112,27 +1155,6 @@ async fn send_transition_entry(
         .localstore()
         .get_federation_journal_entry(FederationJournalEntryKey::Operation(operation_id), None)
         .await?
-        .ok_or(cdk::Error::Internal)
-}
-
-fn next_observation_epoch(
-    projection: &IndexedBarkProjection,
-    action_id: cdk::federation::FederationBarkActionId,
-    member_id: MemberId,
-) -> Result<u64, cdk::Error> {
-    projection
-        .observations_for_action(action_id)
-        .filter_map(|record| match &record.operation {
-            FederationBarkOperation::MemberObservation(observation)
-                if observation.action_id == action_id && observation.observer == member_id =>
-            {
-                Some(observation.observation_epoch)
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
         .ok_or(cdk::Error::Internal)
 }
 

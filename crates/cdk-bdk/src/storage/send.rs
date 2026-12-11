@@ -20,11 +20,7 @@ impl BdkStorage {
         &self,
         intent: &SendIntentRecord,
     ) -> Result<(), Error> {
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
 
         let active = tx
             .kv_read(
@@ -32,11 +28,10 @@ impl BdkStorage {
                 SEND_INTENT_QUOTE_ID_NAMESPACE,
                 &intent.quote_id,
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
 
         if active.is_some() {
-            tx.rollback().await.map_err(Error::from)?;
+            tx.rollback().await?;
             return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
         }
 
@@ -46,11 +41,10 @@ impl BdkStorage {
                 FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE,
                 &intent.quote_id,
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
 
         if finalized.is_some() {
-            tx.rollback().await.map_err(Error::from)?;
+            tx.rollback().await?;
             return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
         }
 
@@ -61,8 +55,7 @@ impl BdkStorage {
             &intent.intent_id.to_string(),
             &serialized,
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         // Reserve the quote id atomically with the record write.
         let reserved = tx
             .kv_write_if_absent(
@@ -71,10 +64,9 @@ impl BdkStorage {
                 &intent.quote_id,
                 intent.intent_id.to_string().as_bytes(),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         if !reserved {
-            tx.rollback().await.map_err(Error::from)?;
+            tx.rollback().await?;
             return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
         }
         if let SendIntentState::AwaitingConfirmation { outpoint, .. } = &intent.state {
@@ -84,10 +76,9 @@ impl BdkStorage {
                 &outpoint_to_key(outpoint),
                 intent.quote_id.as_bytes(),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
-        tx.commit().await.map_err(Error::from)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -97,11 +88,7 @@ impl BdkStorage {
         &self,
         intent: &SendIntentRecord,
     ) -> Result<SendIntentRecord, Error> {
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
 
         let finalized = tx
             .kv_read(
@@ -109,11 +96,10 @@ impl BdkStorage {
                 FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE,
                 &intent.quote_id,
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
 
         if finalized.is_some() {
-            tx.rollback().await.map_err(Error::from)?;
+            tx.rollback().await?;
             return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
         }
 
@@ -123,8 +109,7 @@ impl BdkStorage {
                 SEND_INTENT_QUOTE_ID_NAMESPACE,
                 &intent.quote_id,
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
 
         let record = if let Some(intent_id_bytes) = active {
             let intent_id_str = std::str::from_utf8(&intent_id_bytes)
@@ -133,13 +118,12 @@ impl BdkStorage {
                 .map_err(|e| Error::Wallet(format!("Invalid indexed intent id: {}", e)))?;
             let intent_bytes = tx
                 .kv_read(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &intent_id.to_string())
-                .await
-                .map_err(Error::from)?
+                .await?
                 .ok_or(Error::SendIntentNotFound(intent_id))?;
             let existing: SendIntentRecord = serde_json::from_slice(&intent_bytes)?;
 
             if !matches!(existing.state, SendIntentState::Failed { .. }) {
-                tx.rollback().await.map_err(Error::from)?;
+                tx.rollback().await?;
                 return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
             }
 
@@ -162,10 +146,9 @@ impl BdkStorage {
                     &intent.quote_id,
                     intent.intent_id.to_string().as_bytes(),
                 )
-                .await
-                .map_err(Error::from)?;
+                .await?;
             if !reserved {
-                tx.rollback().await.map_err(Error::from)?;
+                tx.rollback().await?;
                 return Err(Error::DuplicateQuoteId(intent.quote_id.clone()));
             }
             intent.clone()
@@ -178,8 +161,7 @@ impl BdkStorage {
             &record.intent_id.to_string(),
             &serialized,
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         if let SendIntentState::AwaitingConfirmation { outpoint, .. } = &record.state {
             tx.kv_write(
                 BDK_NAMESPACE,
@@ -187,10 +169,9 @@ impl BdkStorage {
                 &outpoint_to_key(outpoint),
                 record.quote_id.as_bytes(),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
-        tx.commit().await.map_err(Error::from)?;
+        tx.commit().await?;
         Ok(record)
     }
 
@@ -223,19 +204,14 @@ impl BdkStorage {
         intent.state = new_state.clone();
 
         let serialized = serde_json::to_vec(&intent)?;
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
         tx.kv_write(
             BDK_NAMESPACE,
             SEND_INTENT_NAMESPACE,
             &intent_id.to_string(),
             &serialized,
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         if let Some(outpoint) =
             previous_outpoint.filter(|outpoint| Some(outpoint) != new_outpoint.as_ref())
         {
@@ -244,8 +220,7 @@ impl BdkStorage {
                 SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
                 &outpoint_to_key(&outpoint),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
         if let Some(outpoint) = new_outpoint {
             tx.kv_write(
@@ -254,8 +229,7 @@ impl BdkStorage {
                 &outpoint_to_key(&outpoint),
                 intent.quote_id.as_bytes(),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
         tx.commit().await.map_err(Error::from)
     }
@@ -266,31 +240,24 @@ impl BdkStorage {
             return Ok(());
         };
 
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
         tx.kv_remove(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &intent_id.to_string())
-            .await
-            .map_err(Error::from)?;
+            .await?;
         tx.kv_remove(
             BDK_NAMESPACE,
             SEND_INTENT_QUOTE_ID_NAMESPACE,
             &intent.quote_id,
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         if let SendIntentState::AwaitingConfirmation { outpoint, .. } = intent.state {
             tx.kv_remove(
                 BDK_NAMESPACE,
                 SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
                 &outpoint_to_key(&outpoint),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
-        tx.commit().await.map_err(Error::from)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -397,8 +364,7 @@ impl BdkStorage {
                 SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
                 &outpoint_to_key(outpoint),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
 
         match quote_id_bytes {
             Some(quote_id_bytes) => String::from_utf8(quote_id_bytes)
@@ -417,8 +383,7 @@ impl BdkStorage {
                 STORAGE_MIGRATION_NAMESPACE,
                 SEND_OUTPOINT_QUOTE_ID_BACKFILL_KEY,
             )
-            .await
-            .map_err(Error::from)?
+            .await?
             .is_some()
         {
             return Ok(());
@@ -428,11 +393,7 @@ impl BdkStorage {
             self.get_all_send_intents(),
             self.get_all_finalized_send_intents(),
         )?;
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
 
         for intent in send_intents {
             if let SendIntentState::AwaitingConfirmation { outpoint, .. } = intent.state {
@@ -442,8 +403,7 @@ impl BdkStorage {
                     &outpoint_to_key(&outpoint),
                     intent.quote_id.as_bytes(),
                 )
-                .await
-                .map_err(Error::from)?;
+                .await?;
             }
         }
         for intent in finalized_send_intents {
@@ -453,8 +413,7 @@ impl BdkStorage {
                 &outpoint_to_key(&intent.outpoint),
                 intent.quote_id.as_bytes(),
             )
-            .await
-            .map_err(Error::from)?;
+            .await?;
         }
         tx.kv_write(
             BDK_NAMESPACE,
@@ -462,8 +421,7 @@ impl BdkStorage {
             SEND_OUTPOINT_QUOTE_ID_BACKFILL_KEY,
             b"complete",
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         tx.commit().await.map_err(Error::from)
     }
 
@@ -479,8 +437,7 @@ impl BdkStorage {
                 FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE,
                 quote_id,
             )
-            .await
-            .map_err(Error::from)?
+            .await?
         else {
             return Ok(None);
         };
@@ -504,8 +461,7 @@ impl BdkStorage {
         let Some(intent_id_bytes) = self
             .kv_store
             .kv_read(BDK_NAMESPACE, SEND_INTENT_QUOTE_ID_NAMESPACE, quote_id)
-            .await
-            .map_err(Error::from)?
+            .await?
         else {
             return Ok(None);
         };
@@ -529,46 +485,37 @@ impl BdkStorage {
         };
 
         let serialized = serde_json::to_vec(record)?;
-        let mut tx = self
-            .kv_store
-            .begin_transaction()
-            .await
-            .map_err(Error::from)?;
+        let mut tx = self.kv_store.begin_transaction().await?;
         tx.kv_write(
             BDK_NAMESPACE,
             FINALIZED_INTENT_NAMESPACE,
             &record.intent_id.to_string(),
             &serialized,
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         tx.kv_write(
             BDK_NAMESPACE,
             FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE,
             &intent.quote_id,
             record.intent_id.to_string().as_bytes(),
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         tx.kv_write(
             BDK_NAMESPACE,
             SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
             &outpoint_to_key(&record.outpoint),
             record.quote_id.as_bytes(),
         )
-        .await
-        .map_err(Error::from)?;
+        .await?;
         tx.kv_remove(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &intent_id.to_string())
-            .await
-            .map_err(Error::from)?;
+            .await?;
         tx.kv_remove(
             BDK_NAMESPACE,
             SEND_INTENT_QUOTE_ID_NAMESPACE,
             &intent.quote_id,
         )
-        .await
-        .map_err(Error::from)?;
-        tx.commit().await.map_err(Error::from)?;
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

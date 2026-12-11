@@ -185,9 +185,9 @@ pub(crate) fn validate_federated_bark_startup(
     }
     let application = cdk_federation_bark::federation_bark_application(public_config)?
         .ok_or_else(|| anyhow!("federated Bark requires an accepted Bark FROST application"))?;
-    if application.policy.receive_base_fee_sat != 0
-        || application.policy.receive_fee_ppm != 0
-        || application.policy.receive_anti_dos != FederationBarkReceiveAntiDosPolicy::NoProof
+    if application.policy().receive_base_fee_sat != 0
+        || application.policy().receive_fee_ppm != 0
+        || application.policy().receive_anti_dos != FederationBarkReceiveAntiDosPolicy::NoProof
     {
         bail!("federated Bark production v1 requires zero receive fees and no anti-DoS proof");
     }
@@ -599,17 +599,17 @@ pub(crate) fn federation_bark_local_config(
     };
     let bindings = cdk_bark::FederatedBarkLocalBindings {
         federation_id: runtime.federation_id(),
-        network: application.network,
+        network: application.network(),
         ark_server_public_key: cdk::secp256k1::PublicKey::from_slice(
-            &application.ark_server_public_key,
+            &application.ark_server_public_key(),
         )
         .context("invalid accepted Ark server key")?,
-        root_key_epoch: application.root_key_epoch,
-        application_id: application.application_id,
-        application_key_epoch: application.application_key_epoch,
-        threshold: application.threshold,
+        root_key_epoch: application.root_key_epoch(),
+        application_id: application.application_id(),
+        application_key_epoch: application.application_key_epoch(),
+        threshold: application.threshold(),
         members: runtime.public_config().members.keys().copied().collect(),
-        policy: application.policy.clone(),
+        policy: application.policy().clone(),
         unit: cdk::nuts::CurrencyUnit::Sat,
     };
     let connection = cdk_bark::FederatedBarkConnectionConfig {

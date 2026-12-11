@@ -21,9 +21,9 @@ federation-bark = [
     "dep:cdk-common",
     "dep:cdk-bitcoin-wallet",
     "dep:cdk-federation-bark",
-    "dep:cdk-frost-bark",
-    "dep:cdk-frost-bip32",
     "dep:cdk-frost",
+    "cdk-frost/bark",
+    "cdk-frost/bip32",
     "dep:futures",
     "dep:redb",
     "dep:serde",
@@ -49,8 +49,6 @@ cdk = { workspace = true, features = ["mint", "federation-bark"], optional = tru
 cdk-common = { workspace = true, features = ["federation", "mint"], optional = true }
 cdk-bitcoin-wallet = { workspace = true, features = ["bitcoin-rpc", "esplora"], optional = true }
 cdk-federation-bark = { workspace = true, optional = true }
-cdk-frost-bark = { workspace = true, optional = true }
-cdk-frost-bip32 = { workspace = true, optional = true }
 cdk-frost = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

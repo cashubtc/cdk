@@ -13,9 +13,9 @@ use cdk_common::federation::{
     FederationOnchainConfirmationPolicy, MemberConfigPublic, MemberId, ThresholdParams,
 };
 use cdk_common::SecretKey;
+use cdk_frost::bip32::{FrostBip32, WalletBranch, WalletIndex};
 use cdk_frost::rand_core::{OsRng, SeedableRng};
 use cdk_frost::{advance_dkg, finish_dkg, start_dkg, SecretEncryptionKey};
-use cdk_frost_bip32::{FrostBip32, WalletBranch, WalletIndex};
 use rand_chacha::ChaCha20Rng;
 
 fn member(id: u16) -> MemberId {

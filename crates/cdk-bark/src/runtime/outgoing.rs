@@ -2,13 +2,16 @@
 
 use bitcoin::hashes::Hash;
 
-use super::{
-    accepted_custody_attempt, accepted_revocation_plan, accepted_send_plan,
-    accepted_send_transition, bark_artifact, bark_digest, classify_send_execution_error,
+use super::codec::send::{
     payment_succeeded_transition, revocation_completed_transition,
     revocation_evidence_from_transition, send_htlc_evidence_from_transition, send_htlc_transition,
-    send_success_preimage, validate_send_transition_binding, FederatedBarkRuntime,
-    FederatedBarkSendProposal, FederatedBarkSendTerminalStatus, BARK_PAYMENT_UPDATE_WAIT,
+    send_success_preimage,
+};
+use super::codec::{bark_artifact, bark_digest};
+use super::{
+    accepted_custody_attempt, accepted_plan, accepted_transition, classify_custody_error,
+    validate_send_transition_binding, FederatedBarkRuntime, FederatedBarkSendProposal,
+    FederatedBarkSendTerminalStatus, BARK_PAYMENT_UPDATE_WAIT,
 };
 use crate::Error;
 use bark::ark::lightning::Invoice;
@@ -57,7 +60,7 @@ impl FederatedBarkRuntime {
         proposal.signer_set.sort();
         proposal.signer_set.dedup();
         let application = self.bark_application();
-        if proposal.signer_set.len() < usize::from(application.threshold)
+        if proposal.signer_set.len() < usize::from(application.threshold())
             || proposal
                 .signer_set
                 .iter()
@@ -282,7 +285,8 @@ impl FederatedBarkRuntime {
                 || vtxo.id().to_bytes() != accepted.vtxo_id.to_bytes()
                 || vtxo.amount().to_sat() != u64::from(accepted.amount)
                 || vtxo.expiry_height() != accepted.expiry_height
-                || vtxo.server_pubkey().serialize() != self.bark_application().ark_server_public_key
+                || vtxo.server_pubkey().serialize()
+                    != self.bark_application().ark_server_public_key()
             {
                 return Err(Error::SendProjectionFailed);
             }
@@ -313,11 +317,16 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_authorization: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
-        let plan = accepted_send_plan(accepted_plan)?;
-        let custody_attempt = accepted_custody_attempt(accepted_plan, accepted_authorization)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let custody_attempt =
+            accepted_custody_attempt(accepted_plan_entry, accepted_authorization)?;
         if custody_attempt.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
@@ -328,20 +337,23 @@ impl FederatedBarkRuntime {
             .map_err(|_| Error::SendExecutionFailed)?;
         let custody_guard = self
             .custody
-            .activate_send(
-                accepted_plan.clone(),
+            .activate_plan(
+                FederationBarkActionKind::LightningSend,
+                accepted_plan_entry.clone(),
                 custody_attempt.entry.clone(),
+                None,
                 plan_commitment.to_bytes().to_vec(),
             )
             .map_err(|_| Error::SendExecutionFailed)?;
         let result = self.wallet.execute_lightning_send_htlcs(&bark_plan).await;
         let signer_unavailable = custody_guard.take_signer_unavailable();
         custody_guard.deactivate();
-        let evidence =
-            result.map_err(|error| classify_send_execution_error(error, signer_unavailable))?;
+        let evidence = result.map_err(|error| {
+            classify_custody_error(&error, signer_unavailable, Error::SendExecutionFailed)
+        })?;
         send_htlc_transition(
             self.member_id,
-            accepted_plan,
+            accepted_plan_entry,
             &plan,
             projection,
             &evidence,
@@ -356,15 +368,25 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_htlcs: &FederationJournalEntry,
     ) -> Result<(), Error> {
-        let plan = accepted_send_plan(accepted_plan)?;
-        let transition = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let transition = accepted_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
+            Error::SendReconciliationFailed,
         )?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &transition)?;
+        validate_send_transition_binding(
+            &self.federation,
+            accepted_plan_entry,
+            &plan,
+            &transition,
+        )?;
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
         let evidence = send_htlc_evidence_from_transition(&plan, &transition)?;
         self.wallet
@@ -381,15 +403,20 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_htlcs: &FederationJournalEntry,
     ) -> Result<(), Error> {
-        let plan = accepted_send_plan(accepted_plan)?;
-        let htlcs = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let htlcs = accepted_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
+            Error::SendReconciliationFailed,
         )?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &htlcs)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &htlcs)?;
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
         self.wallet
             .initiate_lightning_send(&bark_plan)
@@ -408,7 +435,7 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_htlcs: &FederationJournalEntry,
         observation_epoch: u64,
         wait_for_update: bool,
@@ -416,12 +443,17 @@ impl FederatedBarkRuntime {
         if observation_epoch == 0 {
             return Err(Error::SendReconciliationFailed);
         }
-        let plan = accepted_send_plan(accepted_plan)?;
-        let htlcs = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let htlcs = accepted_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
+            Error::SendReconciliationFailed,
         )?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &htlcs)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &htlcs)?;
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
         let status = if wait_for_update {
             match tokio::time::timeout(
@@ -443,7 +475,7 @@ impl FederatedBarkRuntime {
             FederationLightningSendStatus::Succeeded(preimage) => Ok(
                 FederatedBarkSendTerminalStatus::Succeeded(Box::new(payment_succeeded_transition(
                     htlcs.actor,
-                    accepted_plan,
+                    accepted_plan_entry,
                     accepted_htlcs,
                     &plan,
                     &htlcs,
@@ -463,19 +495,24 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_success: &FederationJournalEntry,
         observation_epoch: u64,
     ) -> Result<FederationBarkMemberObservation, Error> {
         if observation_epoch == 0 {
             return Err(Error::SendReconciliationFailed);
         }
-        let plan = accepted_send_plan(accepted_plan)?;
-        let success = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let success = accepted_transition(
             accepted_success,
             FederationBarkSemanticPhase::PaymentSucceeded,
+            Error::SendReconciliationFailed,
         )?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &success)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &success)?;
         let preimage = send_success_preimage(&plan, &success)?;
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
         self.wallet
@@ -488,7 +525,7 @@ impl FederatedBarkRuntime {
             quote: plan.quote.clone(),
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
             payment_hash: plan.payment_hash,
             status: FederationBarkObservationStatus::Succeeded,
@@ -506,7 +543,7 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_htlcs: &FederationJournalEntry,
         success: &FederationBarkActionTransition,
         observation_epoch: u64,
@@ -517,13 +554,18 @@ impl FederatedBarkRuntime {
         {
             return Err(Error::SendReconciliationFailed);
         }
-        let plan = accepted_send_plan(accepted_plan)?;
-        let htlcs = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let htlcs = accepted_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
+            Error::SendReconciliationFailed,
         )?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &htlcs)?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, success)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &htlcs)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, success)?;
         if success.predecessor_operation_id != accepted_htlcs.operation_id
             || success.request_hash != htlcs.result_hash
         {
@@ -544,7 +586,7 @@ impl FederatedBarkRuntime {
             quote: plan.quote.clone(),
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
             payment_hash: plan.payment_hash,
             status: FederationBarkObservationStatus::Succeeded,
@@ -569,7 +611,7 @@ impl FederatedBarkRuntime {
             quote: plan.quote.clone(),
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
             payment_hash: plan.payment_hash,
             status: FederationBarkObservationStatus::Failed,
@@ -583,18 +625,23 @@ impl FederatedBarkRuntime {
     /// distinct-member evidence threshold is present.
     pub fn finalize_lightning_send_failure(
         &self,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_htlcs: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
-        let plan = accepted_send_plan(accepted_plan)?;
-        let htlcs = accepted_send_transition(
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let htlcs = accepted_transition(
             accepted_htlcs,
             FederationBarkSemanticPhase::SendHtlcsCosigned,
+            Error::SendReconciliationFailed,
         )?;
         if htlcs.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &htlcs)?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &htlcs)?;
         let artifact = federation_bark_send_failed_result(&plan, htlcs.result_hash)
             .map_err(|_| Error::SendExecutionFailed)?;
         let result_hash = artifact.hash;
@@ -604,7 +651,7 @@ impl FederatedBarkRuntime {
             quote: plan.quote.clone(),
             phase: FederationBarkSemanticPhase::PaymentFailed,
             actor: self.member_id,
-            plan_operation_id: accepted_plan.operation_id,
+            plan_operation_id: accepted_plan_entry.operation_id,
             predecessor_operation_id: accepted_htlcs.operation_id,
             payment_hash: plan.payment_hash,
             attempt: htlcs.attempt,
@@ -624,13 +671,20 @@ impl FederatedBarkRuntime {
         &self,
         quote: &MeltQuote,
         projection: &FederationBarkProjectionSnapshot,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         accepted_failed: &FederationJournalEntry,
     ) -> Result<(), Error> {
-        let plan = accepted_send_plan(accepted_plan)?;
-        let failed =
-            accepted_send_transition(accepted_failed, FederationBarkSemanticPhase::PaymentFailed)?;
-        validate_send_transition_binding(&self.federation, accepted_plan, &plan, &failed)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let failed = accepted_transition(
+            accepted_failed,
+            FederationBarkSemanticPhase::PaymentFailed,
+            Error::SendReconciliationFailed,
+        )?;
+        validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &failed)?;
         validate_federation_bark_send_failed_result(&plan, &failed)
             .map_err(|_| Error::SendReconciliationFailed)?;
         let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
@@ -648,9 +702,16 @@ impl FederatedBarkRuntime {
         send_plan_entry: &FederationJournalEntry,
         accepted_failed: &FederationJournalEntry,
     ) -> Result<FederationBarkActionPlan, Error> {
-        let send = accepted_send_plan(send_plan_entry)?;
-        let failed =
-            accepted_send_transition(accepted_failed, FederationBarkSemanticPhase::PaymentFailed)?;
+        let send = accepted_plan(
+            send_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let failed = accepted_transition(
+            accepted_failed,
+            FederationBarkSemanticPhase::PaymentFailed,
+            Error::SendReconciliationFailed,
+        )?;
         if failed.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
@@ -755,8 +816,16 @@ impl FederatedBarkRuntime {
         revocation_plan_entry: &FederationJournalEntry,
         accepted_authorization: &FederationJournalEntry,
     ) -> Result<FederationBarkActionTransition, Error> {
-        let send = accepted_send_plan(send_plan_entry)?;
-        let revocation = accepted_revocation_plan(revocation_plan_entry)?;
+        let send = accepted_plan(
+            send_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let revocation = accepted_plan(
+            revocation_plan_entry,
+            Some(FederationBarkActionKind::FailedSendRevocation),
+            Error::SendReconciliationFailed,
+        )?;
         let custody_attempt =
             accepted_custody_attempt(revocation_plan_entry, accepted_authorization)?;
         if custody_attempt.actor != self.member_id {
@@ -771,9 +840,11 @@ impl FederatedBarkRuntime {
         bark_revocation.custody_attempt = custody_attempt.attempt;
         let custody_guard = self
             .custody
-            .activate_revocation(
+            .activate_plan(
+                FederationBarkActionKind::FailedSendRevocation,
                 revocation_plan_entry.clone(),
                 custody_attempt.entry.clone(),
+                None,
                 commitment.to_bytes().to_vec(),
             )
             .map_err(|_| Error::SendExecutionFailed)?;
@@ -783,8 +854,9 @@ impl FederatedBarkRuntime {
             .await;
         let signer_unavailable = custody_guard.take_signer_unavailable();
         custody_guard.deactivate();
-        let evidence =
-            result.map_err(|error| classify_send_execution_error(error, signer_unavailable))?;
+        let evidence = result.map_err(|error| {
+            classify_custody_error(&error, signer_unavailable, Error::SendExecutionFailed)
+        })?;
         revocation_completed_transition(
             self.member_id,
             revocation_plan_entry,
@@ -810,11 +882,20 @@ impl FederatedBarkRuntime {
         if observation_epoch == 0 {
             return Err(Error::SendReconciliationFailed);
         }
-        let send = accepted_send_plan(send_plan_entry)?;
-        let revocation = accepted_revocation_plan(revocation_plan_entry)?;
-        let completed = accepted_send_transition(
+        let send = accepted_plan(
+            send_plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
+        let revocation = accepted_plan(
+            revocation_plan_entry,
+            Some(FederationBarkActionKind::FailedSendRevocation),
+            Error::SendReconciliationFailed,
+        )?;
+        let completed = accepted_transition(
             accepted_completed,
             FederationBarkSemanticPhase::RevocationCompleted,
+            Error::SendReconciliationFailed,
         )?;
         validate_failed_send_revocation_completed_transition(
             projection,
@@ -836,7 +917,7 @@ impl FederatedBarkRuntime {
             quote: send.quote.clone(),
             observer: self.member_id,
             observation_epoch,
-            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key)
+            source_scope: ark_server_commitment(&self.bark_application().ark_server_public_key())
                 .map_err(|_| Error::SendReconciliationFailed)?,
             payment_hash: send.payment_hash,
             status: FederationBarkObservationStatus::Failed,

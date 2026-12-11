@@ -12,14 +12,14 @@ readme = "README.md"
 [features]
 federation-bdk = [
     "dep:cdk-bitcoin-wallet",
-    "dep:cdk-frost-bip32",
+    "cdk-frost/bip32",
 ]
 federation-bark = [
     "dep:cdk-bitcoin-wallet",
     "dep:cdk-bark",
     "dep:cdk-federation-bark",
-    "dep:cdk-frost-bark",
-    "dep:cdk-frost-bip32",
+    "cdk-frost/bark",
+    "cdk-frost/bip32",
     "cdk/federation-bark",
     "cdk-bark/federation-bark",
 ]
@@ -37,8 +37,6 @@ cdk = { workspace = true, features = ["mint", "federation"] }
 cdk-common = { workspace = true, features = ["federation"] }
 cdk-bitcoin-wallet = { workspace = true, optional = true, features = ["bitcoin-rpc", "esplora"] }
 cdk-frost.workspace = true
-cdk-frost-bark = { workspace = true, optional = true }
-cdk-frost-bip32 = { workspace = true, optional = true }
 cdk-bark = { workspace = true, optional = true }
 cdk-federation-bark = { workspace = true, optional = true }
 cdk-http-client = { workspace = true, features = ["bitreq", "reqwest"] }

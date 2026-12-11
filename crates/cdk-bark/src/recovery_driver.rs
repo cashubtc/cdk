@@ -19,7 +19,7 @@ use crate::{
     maintenance::execute_recovery_step, Error, FederatedBarkDegradedReason,
     FederatedBarkMaintenanceControls, FederatedBarkReceiveSecretAcceptedRef,
     FederatedBarkRecoveryDriverError, FederatedBarkRecoveryHost, FederatedBarkRecoveryStep,
-    FederatedBarkRuntime,
+    FederatedBarkRuntime, IndexedBarkProjection,
 };
 
 const DRIVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -119,7 +119,7 @@ impl FederatedBarkRecoveryDriver {
     {
         let secret_store = self.runtime.receive_secret_store();
         let replayed_until = replayed_until_index(base_next_index, entries);
-        let projection = source.replay_projection().await?;
+        let projection = IndexedBarkProjection::from_snapshot(source.replay_projection().await?);
         for entry in entries.iter().filter(|entry| {
             entry.index < replayed_until && entry.status() == FederationOperationStatus::Applied
         }) {
@@ -195,7 +195,7 @@ impl FederatedBarkRecoveryDriver {
                         .await?;
                     if self
                         .runtime
-                        .apply_lightning_send_plan(&quote, &projection, plan)
+                        .apply_lightning_send_plan(&quote, projection.snapshot(), plan)
                         .await
                         .is_err()
                     {
@@ -256,9 +256,11 @@ impl FederatedBarkRecoveryDriver {
             }
         }
         self.reconcile_maintenance(source, &projection).await?;
-        if let Some(frontier) =
-            compute_frontier_after_reconcile_from_projection(&projection, base_next_index, entries)
-        {
+        if let Some(frontier) = compute_frontier_after_reconcile_from_projection(
+            projection.snapshot(),
+            base_next_index,
+            entries,
+        ) {
             self.runtime.record_projection_frontier(frontier).await;
         }
         self.runtime
@@ -270,7 +272,7 @@ impl FederatedBarkRecoveryDriver {
     async fn replay_send_transition<S>(
         &self,
         source: &S,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
         entry: &FederationJournalEntry,
         transition: &cdk_federation_bark::FederationBarkActionTransition,
     ) -> Result<(), Error>
@@ -278,21 +280,18 @@ impl FederatedBarkRecoveryDriver {
         S: FederatedBarkReplaySource,
     {
         let send_plan_operation_id = projection
-            .transitions
-            .iter()
-            .find(|record| {
-                record.action_id == transition.action_id
-                    && record.phase == FederationBarkSemanticPhase::SendPlanned
-            })
+            .first_transition_for_phase(
+                transition.action_id,
+                FederationBarkSemanticPhase::SendPlanned,
+            )
             .map(|record| record.operation_id)
             .ok_or(Error::SendReconciliationFailed)?;
         let plan_entry = source.replay_entry(send_plan_operation_id).await?;
-        let FederationBarkOperation::ActionPlan(plan) =
-            validate_federation_bark_operation(&plan_entry.envelope.operation)
-                .map_err(|_| Error::SendReconciliationFailed)?
-        else {
-            return Err(Error::SendReconciliationFailed);
-        };
+        let plan = crate::runtime::accepted_plan(
+            &plan_entry,
+            Some(FederationBarkActionKind::LightningSend),
+            Error::SendReconciliationFailed,
+        )?;
         let quote = source
             .replay_melt_quote(
                 plan.quote
@@ -300,20 +299,21 @@ impl FederatedBarkRecoveryDriver {
                     .ok_or(Error::SendReconciliationFailed)?,
             )
             .await?;
+        let snapshot = projection.snapshot();
         let replay = match transition.phase {
             FederationBarkSemanticPhase::SendHtlcsCosigned => {
                 self.runtime
-                    .apply_lightning_send_htlcs(&quote, projection, &plan_entry, entry)
+                    .apply_lightning_send_htlcs(&quote, snapshot, &plan_entry, entry)
                     .await
             }
             FederationBarkSemanticPhase::PaymentSucceeded => self
                 .runtime
-                .apply_lightning_send_succeeded(&quote, projection, &plan_entry, entry, 1)
+                .apply_lightning_send_succeeded(&quote, snapshot, &plan_entry, entry, 1)
                 .await
                 .map(|_| ()),
             FederationBarkSemanticPhase::PaymentFailed => {
                 self.runtime
-                    .apply_lightning_send_failed(&quote, projection, &plan_entry, entry)
+                    .apply_lightning_send_failed(&quote, snapshot, &plan_entry, entry)
                     .await
             }
             FederationBarkSemanticPhase::RevocationCompleted => {
@@ -323,7 +323,7 @@ impl FederatedBarkRecoveryDriver {
                     .runtime
                     .apply_failed_send_revocation(
                         &quote,
-                        projection,
+                        snapshot,
                         &plan_entry,
                         &revocation_plan_entry,
                         entry,
@@ -358,7 +358,7 @@ impl FederatedBarkRecoveryDriver {
     async fn receive_replay_context<S>(
         &self,
         source: &S,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
         action_id: FederationBarkActionId,
     ) -> Result<
         Option<(
@@ -372,9 +372,7 @@ impl FederatedBarkRecoveryDriver {
         S: FederatedBarkReplaySource,
     {
         let action = projection
-            .actions
-            .iter()
-            .find(|action| action.action_id == action_id)
+            .action(action_id)
             .ok_or(Error::ReceiveProjectionFailed)?;
         let intent = source
             .replay_receive_intent(action.origin_operation_id)
@@ -399,50 +397,39 @@ impl FederatedBarkRecoveryDriver {
             }
             return Ok(None);
         }
-        let prepared = projection
-            .transitions
-            .iter()
-            .find_map(|record| {
-                if record.action_id != action_id
-                    || record.phase != FederationBarkSemanticPhase::ReceivePrepared
-                {
-                    return None;
-                }
-                match &record.operation {
-                    FederationBarkOperation::ReceivePrepared(prepared) => {
-                        Some((record.operation_id, prepared.clone()))
-                    }
-                    _ => None,
-                }
-            })
+        let prepared_record = projection
+            .first_transition_for_phase(action_id, FederationBarkSemanticPhase::ReceivePrepared)
             .ok_or(Error::ReceiveProjectionFailed)?;
-        Ok(Some((intent, prepared.0, prepared.1)))
+        let FederationBarkOperation::ReceivePrepared(prepared) = &prepared_record.operation else {
+            return Err(Error::ReceiveProjectionFailed);
+        };
+        Ok(Some((
+            intent,
+            prepared_record.operation_id,
+            prepared.clone(),
+        )))
     }
 
     async fn reconcile_maintenance<S>(
         &self,
         source: &S,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
     ) -> Result<(), Error>
     where
         S: FederatedBarkReplaySource,
     {
-        for action in &projection.actions {
+        let snapshot = projection.snapshot();
+        for action in &snapshot.actions {
             match action.effective_phase() {
                 FederationBarkSemanticPhase::RefreshPlanned => {
-                    let plan_entry = self
+                    let (plan_entry, plan) = self
                         .maintenance_plan_entry(source, action, FederationBarkActionKind::Refresh)
                         .await?;
-                    let FederationBarkOperation::ActionPlan(plan) =
-                        validate_federation_bark_operation(&plan_entry.envelope.operation)
-                            .map_err(|_| Error::MaintenanceReconciliationFailed)?
-                    else {
-                        return Err(Error::MaintenanceReconciliationFailed);
-                    };
-                    self.runtime.apply_refresh_plan(projection, &plan).await?;
+                    let _ = plan_entry;
+                    self.runtime.apply_refresh_plan(snapshot, &plan).await?;
                 }
                 FederationBarkSemanticPhase::RefreshCompleted => {
-                    let plan_entry = self
+                    let (plan_entry, plan) = self
                         .maintenance_plan_entry(source, action, FederationBarkActionKind::Refresh)
                         .await?;
                     let completed_entry = self
@@ -453,39 +440,27 @@ impl FederatedBarkRecoveryDriver {
                             FederationBarkSemanticPhase::RefreshCompleted,
                         )
                         .await?;
-                    let FederationBarkOperation::ActionPlan(plan) =
-                        validate_federation_bark_operation(&plan_entry.envelope.operation)
-                            .map_err(|_| Error::MaintenanceReconciliationFailed)?
-                    else {
-                        return Err(Error::MaintenanceReconciliationFailed);
-                    };
-                    self.runtime.apply_refresh_plan(projection, &plan).await?;
+                    self.runtime.apply_refresh_plan(snapshot, &plan).await?;
                     self.runtime
-                        .apply_refresh_completed(projection, &plan_entry, &completed_entry)
+                        .apply_refresh_completed(snapshot, &plan_entry, &completed_entry)
                         .await?;
                 }
                 FederationBarkSemanticPhase::ExitPlanned => {
-                    let plan_entry = self
+                    let (_, plan) = self
                         .maintenance_plan_entry(
                             source,
                             action,
                             FederationBarkActionKind::EmergencyExit,
                         )
                         .await?;
-                    let FederationBarkOperation::ActionPlan(plan) =
-                        validate_federation_bark_operation(&plan_entry.envelope.operation)
-                            .map_err(|_| Error::MaintenanceReconciliationFailed)?
-                    else {
-                        return Err(Error::MaintenanceReconciliationFailed);
-                    };
                     self.runtime
-                        .apply_emergency_exit_plan(projection, &plan)
+                        .apply_emergency_exit_plan(snapshot, &plan)
                         .await?;
                 }
                 FederationBarkSemanticPhase::ExitRegistered
                 | FederationBarkSemanticPhase::ExitPublished
                 | FederationBarkSemanticPhase::ExitConfirmed => {
-                    let plan_entry = self
+                    let (plan_entry, _) = self
                         .maintenance_plan_entry(
                             source,
                             action,
@@ -501,7 +476,7 @@ impl FederatedBarkRecoveryDriver {
                         )
                         .await?;
                     self.runtime
-                        .apply_emergency_exit_registered(projection, &plan_entry, &registered_entry)
+                        .apply_emergency_exit_registered(snapshot, &plan_entry, &registered_entry)
                         .await?;
                 }
                 _ => {}
@@ -515,7 +490,13 @@ impl FederatedBarkRecoveryDriver {
         source: &S,
         action: &cdk_federation_bark::FederationBarkActionRecord,
         kind: FederationBarkActionKind,
-    ) -> Result<FederationJournalEntry, Error>
+    ) -> Result<
+        (
+            FederationJournalEntry,
+            cdk_federation_bark::FederationBarkActionPlan,
+        ),
+        Error,
+    >
     where
         S: FederatedBarkReplaySource,
     {
@@ -523,24 +504,21 @@ impl FederatedBarkRecoveryDriver {
             .plan_operation_id
             .ok_or(Error::MaintenanceReconciliationFailed)?;
         let entry = source.replay_entry(operation_id).await?;
-        let operation = validate_federation_bark_operation(&entry.envelope.operation)
-            .map_err(|_| Error::MaintenanceReconciliationFailed)?;
-        if entry.status() != FederationOperationStatus::Applied
-            || !matches!(
-                operation,
-                FederationBarkOperation::ActionPlan(plan)
-                    if plan.action_id == action.action_id && plan.kind == kind
-            )
-        {
+        let plan = crate::runtime::accepted_plan(
+            &entry,
+            Some(kind),
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        if plan.action_id != action.action_id {
             return Err(Error::MaintenanceReconciliationFailed);
         }
-        Ok(entry)
+        Ok((entry, plan))
     }
 
     async fn maintenance_transition_entry<S>(
         &self,
         source: &S,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
         action_id: FederationBarkActionId,
         phase: FederationBarkSemanticPhase,
     ) -> Result<FederationJournalEntry, Error>
@@ -548,21 +526,16 @@ impl FederatedBarkRecoveryDriver {
         S: FederatedBarkReplaySource,
     {
         let operation_id = projection
-            .transitions
-            .iter()
-            .find(|record| record.action_id == action_id && record.phase == phase)
+            .first_transition_for_phase(action_id, phase)
             .map(|record| record.operation_id)
             .ok_or(Error::MaintenanceReconciliationFailed)?;
         let entry = source.replay_entry(operation_id).await?;
-        let operation = validate_federation_bark_operation(&entry.envelope.operation)
-            .map_err(|_| Error::MaintenanceReconciliationFailed)?;
-        if entry.status() != FederationOperationStatus::Applied
-            || !matches!(
-                operation,
-                FederationBarkOperation::ActionTransition(transition)
-                    if transition.action_id == action_id && transition.phase == phase
-            )
-        {
+        let transition = crate::runtime::accepted_transition(
+            &entry,
+            phase,
+            Error::MaintenanceReconciliationFailed,
+        )?;
+        if transition.action_id != action_id {
             return Err(Error::MaintenanceReconciliationFailed);
         }
         Ok(entry)
@@ -635,20 +608,30 @@ impl FederatedBarkRecoveryDriver {
 /// Pure next-step selection shared by startup, automatic work, and retries.
 #[must_use]
 pub fn select_recovery_step(
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     controls: FederatedBarkMaintenanceControls,
     target_action_id: Option<FederationBarkActionId>,
 ) -> Option<FederatedBarkRecoveryStep> {
-    let active = projection.actions.iter().find(|action| {
-        target_action_id.is_none_or(|target| action.action_id == target)
-            && matches!(
+    let active = match target_action_id {
+        Some(target) => projection.action(target).filter(|action| {
+            matches!(
                 action.effective_phase(),
                 FederationBarkSemanticPhase::RefreshPlanned
                     | FederationBarkSemanticPhase::ExitPlanned
                     | FederationBarkSemanticPhase::ExitRegistered
                     | FederationBarkSemanticPhase::ExitPublished
             )
-    });
+        }),
+        None => projection.snapshot().actions.iter().find(|action| {
+            matches!(
+                action.effective_phase(),
+                FederationBarkSemanticPhase::RefreshPlanned
+                    | FederationBarkSemanticPhase::ExitPlanned
+                    | FederationBarkSemanticPhase::ExitRegistered
+                    | FederationBarkSemanticPhase::ExitPublished
+            )
+        }),
+    };
     let Some(action) = active else {
         return (target_action_id.is_none() && controls.automatic_refresh)
             .then_some(FederatedBarkRecoveryStep::PlanRefresh);
@@ -980,10 +963,11 @@ mod tests {
         };
 
         // Payment retry before an ExitPlanned must not block ExitPlanned selection.
-        let projection_with_exit = FederationBarkProjectionSnapshot {
-            actions: vec![send_retry.clone(), exit_planned],
-            ..FederationBarkProjectionSnapshot::default()
-        };
+        let projection_with_exit =
+            crate::IndexedBarkProjection::from_snapshot(FederationBarkProjectionSnapshot {
+                actions: vec![send_retry.clone(), exit_planned],
+                ..FederationBarkProjectionSnapshot::default()
+            });
         assert_eq!(
             select_recovery_step(
                 &projection_with_exit,
@@ -999,10 +983,11 @@ mod tests {
         );
 
         // Payment retry alone must not block PlanRefresh when automatic_refresh is enabled.
-        let projection_payment_only = FederationBarkProjectionSnapshot {
-            actions: vec![send_retry],
-            ..FederationBarkProjectionSnapshot::default()
-        };
+        let projection_payment_only =
+            crate::IndexedBarkProjection::from_snapshot(FederationBarkProjectionSnapshot {
+                actions: vec![send_retry],
+                ..FederationBarkProjectionSnapshot::default()
+            });
         assert_eq!(
             select_recovery_step(
                 &projection_payment_only,

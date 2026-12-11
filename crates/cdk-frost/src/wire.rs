@@ -287,10 +287,7 @@ impl SigningSessionContext {
         }
         output.extend_from_slice(&self.federation_id());
         output.extend_from_slice(&self.root_epoch().get().to_be_bytes());
-        output.extend_from_slice(&registration.id().to_bytes());
-        output.extend_from_slice(&registration.key_epoch().get().to_be_bytes());
-        output.extend_from_slice(&registration.derivation_version().get().to_be_bytes());
-        output.extend_from_slice(&registration.authorization_policy());
+        registration.encode_into(&mut output);
         output.extend_from_slice(&self.derivation_binding());
         output.extend_from_slice(&self.authorization_reference());
         output.extend_from_slice(&self.message_commitment());
@@ -323,12 +320,7 @@ impl SigningSessionContext {
         };
         let federation_id = reader.array::<32>()?;
         let root_epoch = RootKeyEpoch::new(reader.u64()?)?;
-        let registration = ApplicationRegistration::new(
-            ApplicationId::from_bytes(reader.array::<32>()?)?,
-            ApplicationKeyEpoch::new(reader.u64()?)?,
-            ApplicationDerivationVersion::new(reader.u16()?)?,
-            reader.array::<32>()?,
-        )?;
+        let registration = decode_registration(&mut reader)?;
         let derivation_binding = reader.array::<32>()?;
         let authorization_reference = reader.array::<32>()?;
         let message_commitment = reader.array::<32>()?;
@@ -882,39 +874,36 @@ fn encode_scope(
     session: SigningSessionId,
 ) {
     output.extend_from_slice(&epoch.get().to_be_bytes());
-    output.extend_from_slice(&registration.id().to_bytes());
-    output.extend_from_slice(&registration.key_epoch().get().to_be_bytes());
-    output.extend_from_slice(&registration.derivation_version().get().to_be_bytes());
-    output.extend_from_slice(&registration.authorization_policy());
+    registration.encode_into(output);
     output.extend_from_slice(&session.to_bytes());
+}
+
+fn decode_registration(reader: &mut Reader<'_>) -> Result<ApplicationRegistration, Error> {
+    ApplicationRegistration::new(
+        ApplicationId::from_bytes(reader.array::<32>()?)?,
+        ApplicationKeyEpoch::new(reader.u64()?)?,
+        ApplicationDerivationVersion::new(reader.u16()?)?,
+        reader.array::<32>()?,
+    )
 }
 
 fn decode_scope(
     reader: &mut Reader<'_>,
 ) -> Result<(RootKeyEpoch, ApplicationRegistration, SigningSessionId), Error> {
     let epoch = RootKeyEpoch::new(reader.u64()?)?;
-    let application_id = ApplicationId::from_bytes(reader.array::<32>()?)?;
-    let application_key_epoch = ApplicationKeyEpoch::new(reader.u64()?)?;
-    let derivation_version = ApplicationDerivationVersion::new(reader.u16()?)?;
-    let policy = reader.array::<32>()?;
-    let registration = ApplicationRegistration::new(
-        application_id,
-        application_key_epoch,
-        derivation_version,
-        policy,
-    )?;
+    let registration = decode_registration(reader)?;
     let session = SigningSessionId::from_bytes(reader.array::<32>()?)?;
     Ok((epoch, registration, session))
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
     kind: &'static str,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], kind: &'static str) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], kind: &'static str) -> Self {
         Self {
             bytes,
             position: 0,
@@ -922,36 +911,36 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expect_magic(&mut self, expected: &[u8; 8]) -> Result<(), Error> {
+    pub(crate) fn expect_magic(&mut self, expected: &[u8; 8]) -> Result<(), Error> {
         if self.bytes(8)? != expected {
             return Err(Error::malformed(self.kind, "wrong type or version header"));
         }
         Ok(())
     }
 
-    fn u16(&mut self) -> Result<u16, Error> {
+    pub(crate) fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_be_bytes(self.array()?))
     }
 
-    fn u8(&mut self) -> Result<u8, Error> {
+    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.array::<1>()?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    pub(crate) fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_be_bytes(self.array()?))
     }
 
-    fn u64(&mut self) -> Result<u64, Error> {
+    pub(crate) fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         self.bytes(N)?
             .try_into()
             .map_err(|_| Error::malformed(self.kind, "truncated value"))
     }
 
-    fn bytes(&mut self, length: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn bytes(&mut self, length: usize) -> Result<&'a [u8], Error> {
         let end = self
             .position
             .checked_add(length)
@@ -964,7 +953,7 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    fn finish(self) -> Result<(), Error> {
+    pub(crate) fn finish(self) -> Result<(), Error> {
         if self.position != self.bytes.len() {
             return Err(Error::malformed(self.kind, "trailing bytes"));
         }

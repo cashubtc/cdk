@@ -211,8 +211,8 @@ pub use cdk_bark::{
     advance_federated_bark_melt_quote, advance_federated_bark_melt_quote_from_evidence_delivery,
     advance_federated_bark_mint_quote, advance_federated_bark_mint_quote_from_evidence_delivery,
     advance_federated_bark_receive_intent, bark_application, bark_federation_operation,
-    bark_operation, federated_bark_quote_id, federation_bark_ready_projection,
-    federation_bark_recovery_projection, prepare_federated_bark_mint_quote,
+    bark_operation, federated_bark_quote_id, federation_bark_ready_indexed_projection,
+    federation_bark_recovery_indexed_projection, prepare_federated_bark_mint_quote,
     reconcile_federation_bark_runtime, retry_federated_bark_maintenance_action,
     submit_federated_bark_melt_with_plan,
 };

@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::require_protocol;
-use crate::protocol::ProtocolMemoryState;
-use crate::session::{Failure, MemorySessionTable, MemoryStoreTable, SessionRecord};
-use crate::types::{
-    ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch, SignatureMode,
-    MAX_PARTICIPANTS,
+use crate::protocol::{require_protocol, ProtocolMemoryState};
+use crate::session::{
+    bounded_decode, bounded_encode, impl_durable_nonce_store,
+    validate_session_lifecycle_transition, Failure, MemorySessionTable, MemoryStoreTable,
+    RecordCommonWire, Reservation, SessionLifecycle, SessionRecord, SessionTombstone,
 };
+use crate::types::MAX_PARTICIPANTS;
 use crate::{
     ApplicationRegistration, EncryptedSecret, Error, MemberId, NonceCommitment, NonceId,
     RootKeyEpoch, SignatureShare, SigningDerivation, SigningSessionId,
@@ -21,7 +21,15 @@ use crate::{
 /// Maximum number of terminal records retained with full retry metadata.
 pub const DEFAULT_TERMINAL_NONCE_RETENTION: usize = 1_024;
 const NONCE_RECORD_VERSION: u16 = 1;
-const MAX_NONCE_RECORD_BYTES: usize = 512 * 1024;
+
+/// Durable one-time nonce lifecycle.
+pub type NonceLifecycle = SessionLifecycle;
+
+/// Compact permanent evidence that a session and nonce cannot be replayed.
+pub type NonceTombstone = SessionTombstone<NonceId, NonceLifecycle>;
+
+/// Result of atomically reserving a signing session.
+pub type NonceReservation = Reservation<NonceRecord>;
 
 /// Stable identifier for one authorization slot, independent of signing attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -267,45 +275,6 @@ pub enum NonceBurnReason {
     InternalFailure,
 }
 
-/// Durable one-time nonce lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "data", rename_all = "snake_case")]
-pub enum NonceLifecycle {
-    /// Secret material has been generated and sealed.
-    Generated,
-    /// The authorization slot durably owns this nonce.
-    Reserved,
-    /// The public commitment may have left the participant.
-    CommitmentSent,
-    /// Round two is durably locked; secret material cannot be loaded again.
-    Signing {
-        /// Hash of the exact validated signing package.
-        package_hash: [u8; 32],
-    },
-    /// A share is durably cached but has not yet been marked delivered.
-    ShareProduced {
-        /// Hash of the exact package used for the cached share.
-        package_hash: [u8; 32],
-    },
-    /// Terminal success; exact retries may return the cached share.
-    Consumed {
-        /// Hash required for an exact idempotent retry.
-        package_hash: [u8; 32],
-    },
-    /// Terminal failure; this nonce can never be used again.
-    Burned {
-        /// Terminal reason the nonce became unusable.
-        reason: NonceBurnReason,
-    },
-}
-
-impl NonceLifecycle {
-    /// Whether this state permanently prevents use of secret nonce material.
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Consumed { .. } | Self::Burned { .. })
-    }
-}
-
 /// Participant-local durable nonce record.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NonceRecord {
@@ -387,33 +356,9 @@ impl NonceRecord {
 
     /// Encode the complete encrypted durable record in a bounded versioned form.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
-        let signature_mode = match self.derivation.signature_mode() {
-            SignatureMode::Plain => SignatureModeWire::Plain,
-            SignatureMode::TaprootKeyPath { merkle_root } => {
-                SignatureModeWire::TaprootKeyPath { merkle_root }
-            }
-        };
-        let registration = self.context.registration();
         let wire = NonceRecordWire {
             version: NONCE_RECORD_VERSION,
-            federation_id: self.context.federation_id(),
-            root_epoch: self.context.root_epoch().get(),
-            application_id: registration.id().to_bytes(),
-            application_key_epoch: registration.key_epoch().get(),
-            derivation_version: registration.derivation_version().get(),
-            authorization_policy: registration.authorization_policy(),
-            derivation_context: self.derivation.context(),
-            derivation_tweaks: self.derivation.tweaks().to_vec(),
-            signature_mode,
-            authorization_reference: self.context.authorization_reference(),
-            message_commitment: self.context.message_commitment(),
-            attempt: self.context.attempt(),
-            signer_set: self
-                .context
-                .signer_set()
-                .iter()
-                .map(|member| member.get())
-                .collect(),
+            common: RecordCommonWire::from_parts(&self.context, &self.derivation),
             commitment: self.commitment.encode(),
             lifecycle: self.lifecycle.clone(),
             encrypted_nonces: self
@@ -423,64 +368,19 @@ impl NonceRecord {
             cached_share: self.cached_share.as_ref().map(SignatureShare::encode),
             revision: self.revision,
         };
-        let bytes = serde_json::to_vec(&wire)
-            .map_err(|error| Error::NoncePersistence(error.to_string()))?;
-        if bytes.len() > MAX_NONCE_RECORD_BYTES {
-            return Err(Error::OversizedInput {
-                kind: "durable nonce record",
-                max: MAX_NONCE_RECORD_BYTES,
-            });
-        }
-        Ok(bytes)
+        bounded_encode("durable nonce record", &wire)
     }
 
     /// Decode and fully validate one encrypted durable record.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > MAX_NONCE_RECORD_BYTES {
-            return Err(Error::OversizedInput {
-                kind: "durable nonce record",
-                max: MAX_NONCE_RECORD_BYTES,
-            });
-        }
-        let wire: NonceRecordWire = serde_json::from_slice(bytes)
-            .map_err(|error| Error::malformed("durable nonce record", error))?;
+        let wire: NonceRecordWire = bounded_decode("durable nonce record", bytes)?;
         if wire.version != NONCE_RECORD_VERSION {
             return Err(Error::malformed(
                 "durable nonce record",
                 "unsupported record version",
             ));
         }
-        let registration = ApplicationRegistration::new(
-            ApplicationId::from_bytes(wire.application_id)?,
-            ApplicationKeyEpoch::new(wire.application_key_epoch)?,
-            ApplicationDerivationVersion::new(wire.derivation_version)?,
-            wire.authorization_policy,
-        )?;
-        let signature_mode = match wire.signature_mode {
-            SignatureModeWire::Plain => SignatureMode::Plain,
-            SignatureModeWire::TaprootKeyPath { merkle_root } => {
-                SignatureMode::TaprootKeyPath { merkle_root }
-            }
-        };
-        let derivation = SigningDerivation::new(
-            wire.derivation_context,
-            wire.derivation_tweaks,
-            signature_mode,
-        )?;
-        let signer_set = wire
-            .signer_set
-            .into_iter()
-            .map(MemberId::new)
-            .collect::<Result<Vec<_>, _>>()?;
-        let scope = SigningAuthorizationScope::new(
-            wire.federation_id,
-            RootKeyEpoch::new(wire.root_epoch)?,
-            registration,
-            derivation.binding(),
-            wire.authorization_reference,
-            wire.message_commitment,
-        )?;
-        let context = SigningSessionContext::new(scope, wire.attempt, signer_set)?;
+        let (context, derivation) = wire.common.into_parts(CustodyProtocol::OrdinaryFrost)?;
         let commitment = NonceCommitment::decode(&wire.commitment)?;
         if commitment.root_epoch() != context.root_epoch()
             || commitment.registration() != context.registration()
@@ -555,29 +455,10 @@ impl NonceRecord {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SignatureModeWire {
-    Plain,
-    TaprootKeyPath { merkle_root: Option<[u8; 32]> },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NonceRecordWire {
     version: u16,
-    federation_id: [u8; 32],
-    root_epoch: u64,
-    application_id: [u8; 32],
-    application_key_epoch: u64,
-    derivation_version: u16,
-    authorization_policy: [u8; 32],
-    derivation_context: [u8; 32],
-    derivation_tweaks: Vec<[u8; 32]>,
-    signature_mode: SignatureModeWire,
-    authorization_reference: [u8; 32],
-    message_commitment: [u8; 32],
-    attempt: u32,
-    signer_set: Vec<u16>,
+    common: RecordCommonWire,
     commitment: Vec<u8>,
     lifecycle: NonceLifecycle,
     encrypted_nonces: Option<Vec<u8>>,
@@ -622,28 +503,6 @@ fn validate_record_payload(
         }
     }
     Ok(())
-}
-
-/// Compact permanent evidence that a session and nonce cannot be replayed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NonceTombstone {
-    /// Signing session that remains permanently claimed.
-    pub session_id: SigningSessionId,
-    /// Authorization slot that remains permanently claimed for this attempt.
-    pub slot_id: SigningSlotId,
-    /// Nonce identifier that remains permanently unusable.
-    pub nonce_id: NonceId,
-    /// Terminal outcome retained after detail cleanup.
-    pub lifecycle: NonceLifecycle,
-}
-
-/// Result of atomically reserving a signing session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NonceReservation {
-    /// A new generated record was inserted.
-    Inserted,
-    /// The exact session already exists and is returned for retry handling.
-    Existing(Box<NonceRecord>),
 }
 
 /// Validated multi-step lifecycle transition chain applied atomically in a batch write.
@@ -766,68 +625,11 @@ impl MemoryNonceStore {
     }
 }
 
-impl DurableNonceStore for MemoryNonceStore {
-    fn activate_attempt(&self, context: &SigningSessionContext) -> Result<(), Error> {
-        self.nonce_table().activate_attempt(context)
-    }
-
-    fn reserve(&self, record: NonceRecord) -> Result<NonceReservation, Error> {
-        self.nonce_table().reserve(record)
-    }
-
-    fn commit_batch(&self, records: Vec<NonceRecord>) -> Result<Vec<NonceReservation>, Error> {
-        self.nonce_table().commit_nonce_batch(records)
-    }
-
-    fn load_nonce(&self, nonce_id: NonceId) -> Result<Option<NonceRecord>, Error> {
-        self.nonce_table().load_key(nonce_id)
-    }
-
-    fn load_nonces_batch(
-        &self,
-        nonce_ids: &[NonceId],
-    ) -> Result<Vec<Result<Option<NonceRecord>, Error>>, Error> {
-        self.nonce_table().load_keys_batch(nonce_ids)
-    }
-
-    fn load_session(&self, session_id: SigningSessionId) -> Result<Option<NonceRecord>, Error> {
-        self.nonce_table().load_session(session_id)
-    }
-
-    fn compare_and_swap(
-        &self,
-        expected: &NonceRecord,
-        replacement: NonceRecord,
-    ) -> Result<(), Error> {
-        self.nonce_table().compare_and_swap(expected, replacement)
-    }
-
-    fn apply_batch_transitions(&self, chains: Vec<NonceTransitionChain>) -> Result<(), Error> {
-        self.nonce_table().apply_nonce_batch_transitions(chains)
-    }
-
-    fn burn_sessions_batch(
-        &self,
-        sessions: &[SigningSessionId],
-        reason: NonceBurnReason,
-    ) -> Result<(), Error> {
-        self.nonce_table()
-            .burn_nonce_sessions_batch(sessions, reason)
-    }
-
-    fn nonterminal_records(&self) -> Result<Vec<NonceRecord>, Error> {
-        self.nonce_table().nonterminal_records()
-    }
-
-    fn compact_terminal(&self, retain_detailed: usize) -> Result<usize, Error> {
-        self.nonce_table().compact_terminal(retain_detailed)
-    }
-}
+impl_durable_nonce_store!(MemoryNonceStore, nonce_table);
 
 impl SessionRecord for NonceRecord {
     type Key = NonceId;
     type Tombstone = NonceTombstone;
-    type Reservation = NonceReservation;
 
     const KEYED_BY_SESSION: bool = false;
 
@@ -848,10 +650,10 @@ impl SessionRecord for NonceRecord {
     }
 
     fn tombstone(&self) -> NonceTombstone {
-        NonceTombstone {
+        SessionTombstone {
             session_id: self.context.session_id(),
             slot_id: self.context.slot_id(),
-            nonce_id: self.nonce_id,
+            key: self.nonce_id,
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -876,14 +678,6 @@ impl SessionRecord for NonceRecord {
 
     fn validate_transition(expected: &Self, replacement: &Self) -> Result<(), Error> {
         validate_nonce_transition(expected, replacement)
-    }
-
-    fn inserted() -> NonceReservation {
-        NonceReservation::Inserted
-    }
-
-    fn existing(record: Self) -> NonceReservation {
-        NonceReservation::Existing(Box::new(record))
     }
 
     fn error(failure: Failure) -> Error {
@@ -945,44 +739,15 @@ pub(crate) fn validate_nonce_transition(
             "invalid nonce compare-and-swap replacement".to_string(),
         ));
     }
-    let valid = match (&expected.lifecycle, &replacement.lifecycle) {
-        (NonceLifecycle::Generated, NonceLifecycle::Reserved)
-        | (NonceLifecycle::Reserved, NonceLifecycle::CommitmentSent) => {
-            replacement.encrypted_nonces == expected.encrypted_nonces
-                && replacement.cached_share.is_none()
-        }
-        (NonceLifecycle::CommitmentSent, NonceLifecycle::Signing { .. }) => {
-            replacement.encrypted_nonces.is_none() && replacement.cached_share.is_none()
-        }
-        (
-            NonceLifecycle::Signing {
-                package_hash: expected_hash,
-            },
-            NonceLifecycle::ShareProduced {
-                package_hash: replacement_hash,
-            },
-        ) => {
-            expected_hash == replacement_hash
-                && replacement.encrypted_nonces.is_none()
-                && replacement.cached_share.is_some()
-        }
-        (
-            NonceLifecycle::ShareProduced {
-                package_hash: expected_hash,
-            },
-            NonceLifecycle::Consumed {
-                package_hash: replacement_hash,
-            },
-        ) => {
-            expected_hash == replacement_hash
-                && replacement.encrypted_nonces.is_none()
-                && replacement.cached_share == expected.cached_share
-        }
-        (lifecycle, NonceLifecycle::Burned { .. }) if !lifecycle.is_terminal() => {
-            replacement.encrypted_nonces.is_none() && replacement.cached_share.is_none()
-        }
-        _ => false,
-    };
+    let valid = validate_session_lifecycle_transition(
+        &expected.lifecycle,
+        &replacement.lifecycle,
+        replacement.encrypted_nonces == expected.encrypted_nonces,
+        replacement.encrypted_nonces.is_some(),
+        expected.cached_share.as_ref(),
+        replacement.cached_share.as_ref(),
+        |_, _| true,
+    );
     if !valid {
         return Err(Error::NoncePersistence(
             "invalid durable nonce lifecycle transition".to_string(),
@@ -1001,11 +766,7 @@ fn session_hash(
     hasher.update(domain);
     hasher.update(scope.federation_id);
     hasher.update(scope.root_epoch.get().to_be_bytes());
-    let registration = scope.registration;
-    hasher.update(registration.id().to_bytes());
-    hasher.update(registration.key_epoch().get().to_be_bytes());
-    hasher.update(registration.derivation_version().get().to_be_bytes());
-    hasher.update(registration.authorization_policy());
+    scope.registration.update_hash(&mut hasher);
     hasher.update(scope.derivation_binding);
     hasher.update(scope.authorization_reference);
     hasher.update(scope.message_commitment);

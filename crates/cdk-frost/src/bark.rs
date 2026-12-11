@@ -1,16 +1,17 @@
 //! Bark VTXO key derivation rooted at a registered CDK FROST application.
 
 use bitcoin::secp256k1::PublicKey;
-use cdk_frost::{
-    derive_signing_public, ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch,
-    ApplicationRegistration, DerivedPublicPackage, DerivedSigningPublicPackage,
-    Error as FrostError, SignatureMode, SigningDerivation,
-};
 use k256::elliptic_curve::bigint::U256;
 use k256::elliptic_curve::ops::Reduce;
 use k256::Scalar;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::{
+    derive_signing_public, ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch,
+    ApplicationRegistration, DerivedPublicPackage, DerivedSigningPublicPackage,
+    Error as FrostError, SignatureMode, SigningDerivation,
+};
 
 /// Stable Bark VTXO custody application label.
 pub const APPLICATION_LABEL: &str = "org.cashubtc.cdk.federated-bark";
@@ -182,13 +183,9 @@ pub fn application_registration_for_epoch(
 }
 
 fn locator_transcript(application: &DerivedPublicPackage, locator: BarkKeyLocator) -> Vec<u8> {
-    let registration = application.registration();
     let mut transcript = Vec::with_capacity(120);
     transcript.extend_from_slice(&application.root_epoch().get().to_be_bytes());
-    transcript.extend_from_slice(&registration.id().to_bytes());
-    transcript.extend_from_slice(&registration.key_epoch().get().to_be_bytes());
-    transcript.extend_from_slice(&registration.derivation_version().get().to_be_bytes());
-    transcript.extend_from_slice(&registration.authorization_policy());
+    application.registration().encode_into(&mut transcript);
     transcript.extend_from_slice(&application.group_key());
     transcript.push(locator.role() as u8);
     transcript.extend_from_slice(&locator.index().to_be_bytes());
@@ -244,9 +241,8 @@ pub enum Error {
 mod tests {
     use std::collections::BTreeMap;
 
-    use cdk_frost::{DerivedPublicPackage, MemberId, RootKeyEpoch};
-
     use super::*;
+    use crate::{DerivedPublicPackage, MemberId, RootKeyEpoch};
 
     fn application() -> DerivedPublicPackage {
         let registration = application_registration().expect("registration");

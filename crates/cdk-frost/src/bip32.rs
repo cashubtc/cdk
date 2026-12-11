@@ -6,13 +6,14 @@ use bitcoin::bip32::{ChainCode, ChildNumber, Fingerprint, Xpub};
 use bitcoin::key::TweakedPublicKey;
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::{Address, Network};
-use cdk_frost::{
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::{
     derive_signing_public, ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch,
     ApplicationRegistration, DerivedPublicPackage, DerivedSigningPublicPackage,
     Error as FrostError, SignatureMode, SigningDerivation,
 };
-use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 /// Stable CDK federated on-chain wallet application label.
 pub const APPLICATION_LABEL: &str = "org.cashubtc.cdk.federated-onchain";
@@ -241,16 +242,45 @@ pub fn application_registration_for_epoch(
 
 /// Deterministic BIP32 chain code for one application package.
 pub fn application_chain_code(application: &DerivedPublicPackage) -> [u8; 32] {
-    let registration = application.registration();
     let mut hasher = Sha256::new();
     hasher.update(b"cdk/frost/bip32-chain-code/v1");
     hasher.update(application.root_epoch().get().to_be_bytes());
-    hasher.update(registration.id().to_bytes());
-    hasher.update(registration.key_epoch().get().to_be_bytes());
-    hasher.update(registration.derivation_version().get().to_be_bytes());
-    hasher.update(registration.authorization_policy());
+    application.registration().update_hash(&mut hasher);
     hasher.update(application.group_key());
     hasher.finalize().into()
+}
+
+/// Derive a P2TR key-path output script directly from an application group key,
+/// chain code, network, branch, and child index.
+pub fn derive_taproot_script(
+    group_key: &[u8; 33],
+    chain_code: [u8; 32],
+    network: Network,
+    branch: WalletBranch,
+    index: WalletIndex,
+) -> Result<bitcoin::ScriptBuf, Error> {
+    let root_xpub = Xpub {
+        network: network.into(),
+        depth: 0,
+        parent_fingerprint: Fingerprint::default(),
+        child_number: ChildNumber::Normal { index: 0 },
+        public_key: PublicKey::from_slice(group_key)?,
+        chain_code: ChainCode::from(chain_code),
+    };
+    let secp = Secp256k1::verification_only();
+    let child = root_xpub
+        .derive_pub(
+            &secp,
+            &[
+                ChildNumber::Normal {
+                    index: branch.index(),
+                },
+                ChildNumber::Normal { index: index.get() },
+            ],
+        )
+        .map_err(|error| invalid_child_error(index, error))?;
+    let (internal_key, _) = child.public_key.x_only_public_key();
+    Ok(Address::p2tr(&secp, internal_key, None, network).script_pubkey())
 }
 
 fn derivation_context(
@@ -341,10 +371,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use cdk_bitcoin_wallet::DescriptorConfig;
-    use cdk_frost::{DerivedPublicPackage, MemberId, RootKeyEpoch};
 
     use super::*;
+    use crate::{DerivedPublicPackage, MemberId, RootKeyEpoch};
 
     fn application() -> DerivedPublicPackage {
         application_with(
@@ -371,35 +400,6 @@ mod tests {
         ]);
         DerivedPublicPackage::new(epoch, registration, 2, shares, point(group_seed))
             .expect("application package")
-    }
-
-    #[test]
-    fn descriptors_and_frost_derivation_match_bdk() {
-        let network = Network::Regtest;
-        let adapter = FrostBip32::new(application(), network).expect("adapter");
-        let descriptors = adapter.descriptors();
-        let config = DescriptorConfig::new(&descriptors.external, &descriptors.internal, network)
-            .expect("BDK descriptors");
-
-        for (branch, descriptor) in [
-            (WalletBranch::External, config.external()),
-            (WalletBranch::Internal, config.internal()),
-        ] {
-            for raw_index in [0, 1, 17, 1_000_003, MAX_NORMAL_INDEX] {
-                let index = WalletIndex::new(raw_index).expect("normal index");
-                let target = adapter.derive(branch, index).expect("derived target");
-                let script = descriptor
-                    .at_derivation_index(raw_index)
-                    .expect("descriptor child")
-                    .script_pubkey();
-                let bdk_address = Address::from_script(&script, network).expect("P2TR address");
-                assert_eq!(target.address(network).expect("FROST address"), bdk_address);
-                assert_eq!(
-                    target.public_package().internal_group_key(),
-                    target.child_xpub().public_key.serialize()
-                );
-            }
-        }
     }
 
     #[test]
@@ -472,9 +472,11 @@ mod tests {
 
     #[test]
     fn stable_vector() {
-        let adapter = FrostBip32::new(application(), Network::Regtest).expect("adapter");
+        let application = application();
+        let adapter = FrostBip32::new(application.clone(), Network::Regtest).expect("adapter");
+        let index = WalletIndex::new(0).expect("index");
         let target = adapter
-            .derive(WalletBranch::External, WalletIndex::new(0).expect("index"))
+            .derive(WalletBranch::External, index)
             .expect("target");
         assert_eq!(adapter.root_xpub().to_string(), "tpubD6NzVbkrYhZ4X8ZspvJjW18vMCjs7N9y1FzCdoz5U4zBhvWe9H4f2texqTksriHuXPTz6zGXdjtdQDRxG4Ze27qvVTSZY5spazeJHzjiY8J");
         assert_eq!(
@@ -501,45 +503,28 @@ mod tests {
                 0x21, 0x50, 0x06, 0xe0,
             ]
         );
+        let address = target.address(Network::Regtest).expect("address");
         assert_eq!(
-            target
-                .address(Network::Regtest)
-                .expect("address")
-                .to_string(),
+            address.to_string(),
             "bcrt1pfra3ph9lh5nh9lgx6q79ygx6kp9jt8t8xwmtn22dvc3gjxkzlqcs8fza9w"
+        );
+        assert_eq!(
+            derive_taproot_script(
+                &application.group_key(),
+                application_chain_code(&application),
+                Network::Regtest,
+                WalletBranch::External,
+                index,
+            )
+            .expect("script"),
+            address.script_pubkey()
         );
     }
 
     #[test]
-    fn public_derivation_property_and_domain_separation() {
+    fn domain_separation_across_versions_apps_and_epochs() {
         let network = Network::Signet;
         let adapter = FrostBip32::new(application(), network).expect("adapter");
-        let descriptors = adapter.descriptors();
-        let config = DescriptorConfig::new(&descriptors.external, &descriptors.internal, network)
-            .expect("BDK descriptors");
-        let mut candidate = 0x5a17_91d3_u32;
-        for _ in 0..256 {
-            candidate = candidate
-                .wrapping_mul(1_664_525)
-                .wrapping_add(1_013_904_223)
-                & MAX_NORMAL_INDEX;
-            let index = WalletIndex::new(candidate).expect("normal index");
-            for (branch, descriptor) in [
-                (WalletBranch::External, config.external()),
-                (WalletBranch::Internal, config.internal()),
-            ] {
-                let target = adapter.derive(branch, index).expect("FROST child");
-                let script = descriptor
-                    .at_derivation_index(candidate)
-                    .expect("descriptor child")
-                    .script_pubkey();
-                assert_eq!(
-                    target.address(network).expect("FROST address"),
-                    Address::from_script(&script, network).expect("BDK address")
-                );
-            }
-        }
-
         let base = application_registration().expect("base registration");
         let version_two = ApplicationRegistration::new(
             base.id(),

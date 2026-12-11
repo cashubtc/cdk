@@ -4,20 +4,18 @@ use core::fmt;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bitcoin::bip32::{ChainCode, ChildNumber, Fingerprint, Xpub};
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::{PublicKey, Secp256k1};
-use bitcoin::{Address, Network};
+use bitcoin::Network;
+use cdk_frost::bip32::{
+    application_chain_code, application_registration_for_epoch, derive_taproot_script, FrostBip32,
+    WalletBranch, WalletIndex, APPLICATION_DERIVATION_VERSION,
+};
 use cdk_frost::{
     derive_application_public, ApplicationAuthorization, ApplicationId, ApplicationKeyEpoch,
     ApplicationRegistration, AuthorizationRequest, AuthorizedSigningRequest,
     CanonicalRootKeyPackage, DerivedPublicPackage, EncryptedSecret, FrostCiphersuite,
     RootPublicPackage, SecretEncryptionKey,
-};
-use cdk_frost_bip32::{
-    application_chain_code, application_registration_for_epoch, FrostBip32,
-    APPLICATION_DERIVATION_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -522,11 +520,7 @@ impl FederationFrostExtensionApplicationConfig {
             derivation_version: registration.derivation_version().get(),
             authorization_policy: registration.authorization_policy(),
             threshold: derived.threshold(),
-            verification_shares: derived
-                .verifying_shares()
-                .iter()
-                .map(|(member, share)| Ok((common_member(*member)?, *share)))
-                .collect::<Result<BTreeMap<_, _>>>()?,
+            verification_shares: common_verifying_shares(derived.verifying_shares())?,
             derived_group_key: derived.group_key(),
             configuration: serde_json::to_value(configuration)?,
         };
@@ -549,19 +543,13 @@ impl FederationFrostExtensionApplicationConfig {
         root: &FederationFrostRootPublicConfig,
     ) -> Result<DerivedPublicPackage> {
         self.validate(federation, root)?;
-        let shares = self
-            .verification_shares
-            .iter()
-            .map(|(member, share)| Ok((frost_member(*member)?, *share)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        DerivedPublicPackage::new(
-            cdk_frost::RootKeyEpoch::new(self.root_key_epoch).map_err(frost_error)?,
+        build_derived_public_package(
+            self.root_key_epoch,
             self.registration()?,
             self.threshold,
-            shares,
+            &self.verification_shares,
             self.derived_group_key,
         )
-        .map_err(frost_error)
     }
 
     /// Validate this registration against the reusable root and roster.
@@ -579,36 +567,26 @@ impl FederationFrostExtensionApplicationConfig {
                 "extension application config version, epoch, or payload is invalid",
             ));
         }
-        let root_public = root.root_public_package(federation)?;
-        let expected =
-            derive_application_public(&root_public, self.registration()?).map_err(frost_error)?;
-        let expected_shares = expected
-            .verifying_shares()
-            .iter()
-            .map(|(member, share)| Ok((common_member(*member)?, *share)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        if self.threshold != federation.threshold_params.signature_threshold
-            || self.threshold != expected.threshold()
-            || self.verification_shares != expected_shares
-            || self.derived_group_key != expected.group_key()
-        {
-            return Err(invalid_config(
-                "extension application derivation differs from root",
-            ));
-        }
+        verify_derived_against_root(
+            federation,
+            root,
+            self.registration()?,
+            self.threshold,
+            &self.verification_shares,
+            self.derived_group_key,
+            "extension application derivation differs from root",
+        )?;
         Ok(())
     }
 
     /// Reconstruct the canonical application registration.
     pub fn registration(&self) -> Result<ApplicationRegistration> {
-        ApplicationRegistration::new(
-            self.application_id.to_frost()?,
-            ApplicationKeyEpoch::new(self.application_key_epoch).map_err(frost_error)?,
-            cdk_frost::ApplicationDerivationVersion::new(self.derivation_version)
-                .map_err(frost_error)?,
+        build_application_registration(
+            self.application_id,
+            self.application_key_epoch,
+            self.derivation_version,
             self.authorization_policy,
         )
-        .map_err(frost_error)
     }
 }
 
@@ -674,11 +652,7 @@ impl FederationFrostApplicationConfig {
         let descriptors = adapter.descriptors();
         let application_id =
             FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?;
-        let verification_shares = derived
-            .verifying_shares()
-            .iter()
-            .map(|(member, share)| Ok((common_member(*member)?, *share)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let verification_shares = common_verifying_shares(derived.verifying_shares())?;
         let chain_code = application_chain_code(&derived);
         let descriptor_commitment = descriptor_commitment(
             application_id,
@@ -717,20 +691,13 @@ impl FederationFrostApplicationConfig {
         root: &FederationFrostRootPublicConfig,
     ) -> Result<DerivedPublicPackage> {
         self.validate(federation, root)?;
-        let registration = self.registration()?;
-        let shares = self
-            .verification_shares
-            .iter()
-            .map(|(member, share)| Ok((frost_member(*member)?, *share)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        DerivedPublicPackage::new(
-            cdk_frost::RootKeyEpoch::new(self.root_key_epoch).map_err(frost_error)?,
-            registration,
+        build_derived_public_package(
+            self.root_key_epoch,
+            self.registration()?,
             self.threshold,
-            shares,
+            &self.verification_shares,
             self.derived_group_key,
         )
-        .map_err(frost_error)
     }
 
     /// Fail closed on any root, derivation, descriptor, network, or policy mismatch.
@@ -759,20 +726,16 @@ impl FederationFrostApplicationConfig {
                 "unregistered or unsupported CDK application",
             ));
         }
-        let root_public = root.root_public_package(federation)?;
-        let expected =
-            derive_application_public(&root_public, registration).map_err(frost_error)?;
-        let expected_shares = expected
-            .verifying_shares()
-            .iter()
-            .map(|(member, share)| Ok((common_member(*member)?, *share)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        if self.threshold != federation.threshold_params.signature_threshold
-            || self.threshold != expected.threshold()
-            || self.verification_shares != expected_shares
-            || self.derived_group_key != expected.group_key()
-            || self.chain_code != application_chain_code(&expected)
-        {
+        let expected = verify_derived_against_root(
+            federation,
+            root,
+            registration,
+            self.threshold,
+            &self.verification_shares,
+            self.derived_group_key,
+            "application derivation differs from root",
+        )?;
+        if self.chain_code != application_chain_code(&expected) {
             return Err(invalid_config("application derivation differs from root"));
         }
         let adapter = FrostBip32::new(expected, self.network).map_err(bip32_error)?;
@@ -797,14 +760,12 @@ impl FederationFrostApplicationConfig {
     }
 
     fn registration(&self) -> Result<ApplicationRegistration> {
-        ApplicationRegistration::new(
-            self.application_id.to_frost()?,
-            ApplicationKeyEpoch::new(self.application_key_epoch).map_err(frost_error)?,
-            cdk_frost::ApplicationDerivationVersion::new(self.derivation_version)
-                .map_err(frost_error)?,
+        build_application_registration(
+            self.application_id,
+            self.application_key_epoch,
+            self.derivation_version,
             self.authorization_policy,
         )
-        .map_err(frost_error)
     }
 }
 
@@ -933,32 +894,92 @@ impl FederationFrostWalletConfig {
             ));
         }
         let branch = match keychain {
-            FederationAddressKeychain::External => 0,
-            FederationAddressKeychain::Internal => 1,
+            FederationAddressKeychain::External => WalletBranch::External,
+            FederationAddressKeychain::Internal => WalletBranch::Internal,
         };
-        let root_xpub = Xpub {
-            network: application.network.into(),
-            depth: 0,
-            parent_fingerprint: Fingerprint::default(),
-            child_number: ChildNumber::Normal { index: 0 },
-            public_key: PublicKey::from_slice(&application.derived_group_key)
-                .map_err(|_| invalid_config("derived group key is not a valid public key"))?,
-            chain_code: ChainCode::from(application.chain_code),
-        };
-        let secp = Secp256k1::verification_only();
-        let child = root_xpub
-            .derive_pub(
-                &secp,
-                &[
-                    ChildNumber::Normal { index: branch },
-                    ChildNumber::from_normal_idx(index)
-                        .map_err(|_| invalid_config("derivation index is out of range"))?,
-                ],
-            )
-            .map_err(|_| invalid_config("child key derivation failed"))?;
-        let (internal_key, _) = child.public_key.x_only_public_key();
-        Ok(Address::p2tr(&secp, internal_key, None, application.network).script_pubkey())
+        let wallet_index = WalletIndex::new(index)
+            .map_err(|_| invalid_config("derivation index is out of range"))?;
+        derive_taproot_script(
+            &application.derived_group_key,
+            application.chain_code,
+            application.network,
+            branch,
+            wallet_index,
+        )
+        .map_err(|error| match error {
+            cdk_frost::bip32::Error::Secp256k1(_) => {
+                invalid_config("derived group key is not a valid public key")
+            }
+            _ => invalid_config("child key derivation failed"),
+        })
     }
+}
+
+fn build_application_registration(
+    application_id: FederationFrostApplicationId,
+    application_key_epoch: u64,
+    derivation_version: u16,
+    authorization_policy: [u8; 32],
+) -> Result<ApplicationRegistration> {
+    ApplicationRegistration::new(
+        application_id.to_frost()?,
+        ApplicationKeyEpoch::new(application_key_epoch).map_err(frost_error)?,
+        cdk_frost::ApplicationDerivationVersion::new(derivation_version).map_err(frost_error)?,
+        authorization_policy,
+    )
+    .map_err(frost_error)
+}
+
+fn common_verifying_shares(
+    shares: &BTreeMap<cdk_frost::MemberId, [u8; 33]>,
+) -> Result<BTreeMap<MemberId, [u8; 33]>> {
+    shares
+        .iter()
+        .map(|(member, share)| Ok((common_member(*member)?, *share)))
+        .collect()
+}
+
+fn build_derived_public_package(
+    root_key_epoch: u64,
+    registration: ApplicationRegistration,
+    threshold: u16,
+    verification_shares: &BTreeMap<MemberId, [u8; 33]>,
+    derived_group_key: [u8; 33],
+) -> Result<DerivedPublicPackage> {
+    let shares = verification_shares
+        .iter()
+        .map(|(member, share)| Ok((frost_member(*member)?, *share)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    DerivedPublicPackage::new(
+        cdk_frost::RootKeyEpoch::new(root_key_epoch).map_err(frost_error)?,
+        registration,
+        threshold,
+        shares,
+        derived_group_key,
+    )
+    .map_err(frost_error)
+}
+
+fn verify_derived_against_root(
+    federation: &FederationConfig,
+    root: &FederationFrostRootPublicConfig,
+    registration: ApplicationRegistration,
+    threshold: u16,
+    verification_shares: &BTreeMap<MemberId, [u8; 33]>,
+    derived_group_key: [u8; 33],
+    mismatch_reason: &'static str,
+) -> Result<DerivedPublicPackage> {
+    let root_public = root.root_public_package(federation)?;
+    let expected = derive_application_public(&root_public, registration).map_err(frost_error)?;
+    let expected_shares = common_verifying_shares(expected.verifying_shares())?;
+    if threshold != federation.threshold_params.signature_threshold
+        || threshold != expected.threshold()
+        || *verification_shares != expected_shares
+        || derived_group_key != expected.group_key()
+    {
+        return Err(invalid_config(mismatch_reason));
+    }
+    Ok(expected)
 }
 
 fn descriptor_commitment(
@@ -1008,6 +1029,6 @@ fn frost_error(error: cdk_frost::Error) -> FederationError {
     FederationError::FrostConfiguration(error)
 }
 
-fn bip32_error(error: cdk_frost_bip32::Error) -> FederationError {
+fn bip32_error(error: cdk_frost::bip32::Error) -> FederationError {
     FederationError::FrostDerivation(error)
 }

@@ -14,12 +14,11 @@ use cdk_common::federation::{
     FederationOperationId, FederationOperationStatus, FederationStateRows, FederationStateTable,
     FederationWalletUtxoState, MemberId, Result,
 };
-use cdk_frost::{
-    ApplicationAuthorization, ApplicationRegistration, AuthorizationRequest,
-    AuthorizedSigningRequest, SigningDerivation,
-};
+use cdk_frost::{AuthorizedSigningRequest, SigningDerivation};
 use serde::{Deserialize, Serialize};
 
+use crate::config::{FederationBarkAuthorizationAdapter, FederationBarkAuthorizationPayload};
+use crate::encoding::{federation_bark_artifact, federation_bark_digest};
 use crate::{
     invalid_bark, validate_federation_bark_operation, FederationBarkActionId,
     FederationBarkActionRecord, FederationBarkActionTransition, FederationBarkArtifact,
@@ -428,9 +427,7 @@ impl FederationBarkCpfpPackage {
     /// Stable commitment to the complete accepted package.
     pub fn commitment(&self) -> Result<FederationBarkDigest> {
         self.validate()?;
-        FederationBarkDigest::from_bytes(
-            Sha256Hash::hash(&canonical_json_bytes(self)?).to_byte_array(),
-        )
+        federation_bark_digest(&canonical_json_bytes(self)?)
     }
 
     /// Recompute the exact BIP341 key-path message for one recovery input.
@@ -559,12 +556,10 @@ impl FederationBarkCpfpPackageSet {
     /// Canonical proof artifact carried by `ExitRegistered`.
     pub fn artifact(&self) -> Result<FederationBarkArtifact> {
         self.validate()?;
-        let bytes = canonical_json_bytes(self)?;
-        Ok(FederationBarkArtifact {
-            kind: FederationBarkArtifactKind::Proof,
-            hash: FederationBarkDigest::from_bytes(Sha256Hash::hash(&bytes).to_byte_array())?,
-            bytes,
-        })
+        federation_bark_artifact(
+            FederationBarkArtifactKind::Proof,
+            canonical_json_bytes(self)?,
+        )
     }
 
     /// Decode one canonical package-set proof artifact.
@@ -648,9 +643,7 @@ impl FederationBarkCpfpPublication {
         }
         let value = Self {
             version: BARK_CPFP_PUBLICATION_VERSION,
-            package_set: FederationBarkDigest::from_bytes(
-                Sha256Hash::hash(&canonical_json_bytes(package_set)?).to_byte_array(),
-            )?,
+            package_set: federation_bark_digest(&canonical_json_bytes(package_set)?)?,
             signed_children,
         };
         value.validate()?;
@@ -660,12 +653,10 @@ impl FederationBarkCpfpPublication {
     /// Canonical proof artifact carried by `ExitPublished`.
     pub fn artifact(&self) -> Result<FederationBarkArtifact> {
         self.validate()?;
-        let bytes = canonical_json_bytes(self)?;
-        Ok(FederationBarkArtifact {
-            kind: FederationBarkArtifactKind::Proof,
-            hash: FederationBarkDigest::from_bytes(Sha256Hash::hash(&bytes).to_byte_array())?,
-            bytes,
-        })
+        federation_bark_artifact(
+            FederationBarkArtifactKind::Proof,
+            canonical_json_bytes(self)?,
+        )
     }
 
     /// Decode one canonical publication proof artifact.
@@ -926,47 +917,28 @@ impl FederationBarkRecoveryFrostAuthorization {
     }
 }
 
-/// Reviewed parser/derivation adapter for the Bark recovery application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FederationBarkRecoveryFrostAuthorizationAdapter {
-    registration: ApplicationRegistration,
-}
+impl FederationBarkAuthorizationPayload for FederationBarkRecoveryFrostAuthorization {
+    const EPOCH_MISMATCH_ERROR: &'static str =
+        "Bark recovery authorization uses an unregistered application epoch";
 
-impl FederationBarkRecoveryFrostAuthorizationAdapter {
-    /// Construct an adapter from a validated Bark recovery registration.
-    pub fn new(application: &FederationBarkRecoveryApplicationConfig) -> Result<Self> {
-        Ok(Self {
-            registration: application.registration()?,
-        })
-    }
-}
-
-impl ApplicationAuthorization for FederationBarkRecoveryFrostAuthorizationAdapter {
-    fn registration(&self) -> ApplicationRegistration {
-        self.registration
-    }
-
-    fn authorize(
-        &self,
-        request: &AuthorizationRequest,
-    ) -> std::result::Result<AuthorizedSigningRequest, cdk_frost::Error> {
-        if request.application_id() != self.registration.id()
-            || request.application_key_epoch() != self.registration.key_epoch()
-            || request.derivation_version() != self.registration.derivation_version()
-        {
-            return Err(cdk_frost::Error::Application(
-                "Bark recovery authorization uses an unregistered application epoch".to_string(),
-            ));
-        }
-        let authorization = FederationBarkRecoveryFrostAuthorization::from_bytes(request.payload())
-            .map_err(|error| cdk_frost::Error::Application(error.to_string()))?;
-        let derivation = authorization
-            .signing_derivation()
-            .map_err(|error| cdk_frost::Error::Application(error.to_string()))?;
+    fn decode_authorized_request(bytes: &[u8]) -> Result<AuthorizedSigningRequest> {
+        let authorization = Self::from_bytes(bytes)?;
+        let derivation = authorization.signing_derivation()?;
         Ok(AuthorizedSigningRequest::new(
             authorization.message,
             derivation,
         ))
+    }
+}
+
+/// Reviewed parser/derivation adapter for the Bark recovery application.
+pub type FederationBarkRecoveryFrostAuthorizationAdapter =
+    FederationBarkAuthorizationAdapter<FederationBarkRecoveryFrostAuthorization>;
+
+impl FederationBarkRecoveryFrostAuthorizationAdapter {
+    /// Construct an adapter from a validated Bark recovery registration.
+    pub fn new(application: &FederationBarkRecoveryApplicationConfig) -> Result<Self> {
+        Ok(Self::from_registration(application.registration()?))
     }
 }
 

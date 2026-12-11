@@ -41,7 +41,7 @@ cargo test -p cdk-federation --all-features
 cargo test -p cdk-axum --features "federation federation-bdk federation-bark iroh" -- federation::tests
 cargo test -p cdk-federation-bark --all-features
 cargo test -p cdk-bark --features federation-bark
-cargo test -p cdk-frost && cargo test -p cdk-frost-bip32 && cargo test -p cdk-frost-bark
+cargo test -p cdk-frost --all-features
 cargo test -p cdk-bitcoin-wallet --all-features
 cargo test -p cdk-bdk --all-features
 cargo test -p cdk-iroh --all-features
@@ -69,15 +69,15 @@ cargo check -p cdk --target wasm32-unknown-unknown
 | **M2** | **M2.3** | Factor `cdk-sql-common` helpers & split `journal.rs` (4,046 LOC) | `[x]` | `2eaf55585` |
 | **M2** | **M2.4** | Deduplicate & split `cdk::wallet::federation` & clean up `cdk-fed-tui` | `[x]` | `2eaf55585` |
 | **M2** | **M2.5** | Split & deduplicate `cdk-common::federation::transport.rs`, `error.rs`, `redaction.rs` | `[x]` | `2eaf55585` |
-| **M3** | **M3.1** | Deduplicate `cdk-federation` engines (`operation_pipeline`, `peer_client`, `frost_signing`, `dkg_persistence`, `checkpoint_manager`, `payment_observation`, `setup`) | `[x]` | *(M3 commit)* |
-| **M3** | **M3.2** | Reorganize `cdk-federation/src/` into domain modules & collapse pass-through layers | `[x]` | *(M3 commit)* |
-| **M3** | **M3.3** | Thin `cdk-axum/src/federation` routes, unify error mapping & remove wildcard re-exports | `[x]` | *(M3 commit)* |
-| **M3** | **M3.4** | Consolidate `cdk-mintd` flat federation files, CLI/config sprawl & operator client | `[x]` | *(M3 commit)* |
-| **M3** | **M3.5** | Clean up `cdk-iroh` internals (context struct, self-dial, error reasons, dedup) | `[x]` | *(M3 commit)* |
-| **M4** | **M4.1** | Deduplicate `cdk-frost` (`key_manager`, `session_redb`, `nonce`/`protocol`, crypto helpers) | `[ ]` | — |
-| **M4** | **M4.2** | Consolidate FROST & Bitcoin wallet/BDK boundaries, errors & broadcast/PSBT pipelines | `[ ]` | — |
-| **M4** | **M4.3** | Deduplicate & split `cdk-federation-bark` (`operation.rs`, `validation.rs`, `config.rs`) | `[ ]` | — |
-| **M4** | **M4.4** | Collapse `cdk-bark`'s 3 parallel layers into 2, deduplicate custody/runtime/signing & split god functions | `[ ]` | — |
+| **M3** | **M3.1** | Deduplicate `cdk-federation` engines (`operation_pipeline`, `peer_client`, `frost_signing`, `dkg_persistence`, `checkpoint_manager`, `payment_observation`, `setup`) | `[x]` | `6ca2356ef` |
+| **M3** | **M3.2** | Reorganize `cdk-federation/src/` into domain modules & collapse pass-through layers | `[x]` | `6ca2356ef` |
+| **M3** | **M3.3** | Thin `cdk-axum/src/federation` routes, unify error mapping & remove wildcard re-exports | `[x]` | `6ca2356ef` |
+| **M3** | **M3.4** | Consolidate `cdk-mintd` flat federation files, CLI/config sprawl & operator client | `[x]` | `6ca2356ef` |
+| **M3** | **M3.5** | Clean up `cdk-iroh` internals (context struct, self-dial, error reasons, dedup) | `[x]` | `6ca2356ef` |
+| **M4** | **M4.1** | Deduplicate `cdk-frost` (`key_manager`, `session_redb`, `nonce`/`protocol`, crypto helpers) | `[x]` | *(M4 commit)* |
+| **M4** | **M4.2** | Consolidate FROST & Bitcoin wallet/BDK boundaries, errors & broadcast/PSBT pipelines | `[x]` | *(M4 commit)* |
+| **M4** | **M4.3** | Deduplicate & split `cdk-federation-bark` (`operation.rs`, `validation.rs`, `config.rs`) | `[x]` | *(M4 commit)* |
+| **M4** | **M4.4** | Collapse `cdk-bark`'s 3 parallel layers into 2, deduplicate custody/runtime/signing & split god functions | `[x]` | *(M4 commit)* |
 | **M5** | **M5.1** | Separate wallet-shared federation types in `cdk-common` & decouple Bark from core SQL | `[ ]` | — |
 | **M5** | **M5.2** | Cut-through domain simplifications (ProjectionStore, typed Bark plan, typed state-transfer, canonical benchmark) | `[ ]` | — |
 | **M5** | **M5.3** | Relocate ~34k LOC of misplaced non-HTTP tests out of `cdk-axum` | `[ ]` | — |
@@ -106,8 +106,8 @@ cargo check -p cdk --target wasm32-unknown-unknown
 | **Plan** | `[x]` | `+267` (`docs/federation-cleanup-plan.md`) | 0 | Baseline plan committed | `8d9c649f8` |
 | **M1** | `[x]` | `-1,852` net LOC across 70 files (6 dead files deleted, 9 shared-primitive modules added) | 3 (`BUG-01`..`BUG-03`) | `cargo fmt --check`, clippy `-D warnings` (11 crates), `check_standalone_api.py`, 1,354 tests passed (0 failed) | `3295dde2e` |
 | **M2** | `[x]` | `-1,438` net LOC across 71 files (`+18,947 / -20,385`, splitting 4 god files into 21 focused submodules) | 1 (`BUG-04`) | `cargo fmt --check`, clippy `-D warnings` (10 crates), `check_standalone_api.py`, 1,306 tests passed (0 failed) | `2eaf55585` |
-| **M3** | `[x]` | `-415` net LOC across 4 crates (`cdk-axum/src/federation/*.rs` `-2,428` / −56%, `cdk-mintd/{lib,cli,config}.rs` `-3,564`, `cdk-federation/src` reorganized into 8 domain dirs) | 0 | `cargo fmt --check`, clippy `-D warnings` (`cdk-iroh`, `cdk-federation`, `cdk-axum`, `cdk-mintd`), `check_standalone_api.py`, `typos`, 1,051 tests passed (0 failed) | *(M3 commit)* |
-| **M4** | `[ ]` | — | — | — | — |
+| **M3** | `[x]` | `-415` net LOC across 4 crates (`cdk-axum/src/federation/*.rs` `-2,428` / −56%, `cdk-mintd/{lib,cli,config}.rs` `-3,564`, `cdk-federation/src` reorganized into 8 domain dirs) | 0 | `cargo fmt --check`, clippy `-D warnings` (`cdk-iroh`, `cdk-federation`, `cdk-axum`, `cdk-mintd`), `check_standalone_api.py`, `typos`, 1,051 tests passed (0 failed) | `6ca2356ef` |
+| **M4** | `[x]` | `-360` net LOC across 118 files (`+19,793 / -20,153`; folded `cdk-frost-bip32` & `cdk-frost-bark` into `cdk-frost` for `-627` net LOC, split 5 god files into 22 focused submodules) | 0 | `cargo fmt --check`, clippy `-D warnings` (10 crates), `check_standalone_api.py`, `typos`, 1,543 tests passed (0 failed) | *(M4 commit)* |
 | **M5** | `[ ]` | — | — | — | — |
 
 ---
@@ -126,7 +126,7 @@ cargo check -p cdk --target wasm32-unknown-unknown
   - Fixed `cdk-bitcoin-wallet` `--no-default-features` compilation (`chain/mod.rs:275`).
   - Removed unused `bdk_bitcoind_rpc = "0.22.0"`, `bdk_esplora`, and `bdk_electrum` from `crates/cdk-bdk/Cargo.toml` (moved `bdk_bitcoind_rpc = "0.21.0"` to dev-deps for regtest).
   - Removed unused `dep:cdk-bdk` from `crates/cdk-federation/Cargo.toml` and `crates/cdk-frost-bip32/Cargo.toml`.
-  - Fixed mis-gated `#[cfg(all(test, feature = "federation-bdk"))]` in `crates/cdk-federation/src/state.rs:1281` so all 8 core state tests run under default features.
+  - Fixed incorrectly gated `#[cfg(all(test, feature = "federation-bdk"))]` in `crates/cdk-federation/src/state.rs:1281` so all 8 core state tests run under default features.
   - Deleted accidental duplicate tests in `crates/cdk-bitcoin-wallet/src/chain/bitcoin_rpc.rs:1350-1562` (-156 LOC).
   - Fixed `tmp.keep()` `/tmp` directory leaks in `crates/cdk-bdk/src/send/service.rs:1150` and `crates/cdk-bdk/src/recovery.rs:675`.
 
@@ -217,28 +217,28 @@ cargo check -p cdk --target wasm32-unknown-unknown
 **Goal:** Eliminate duplication and architectural bloat across `cdk-frost*`, `cdk-bitcoin-wallet`, `cdk-bdk`, `cdk-federation-bark`, and `cdk-bark`.
 
 ### M4.1 — Deduplicate `cdk-frost`
-- [ ] `key_manager.rs`: unify single & batch paths (`commit_nonce_for_derivation`/`commit_nonces_batch`, `sign_share`/`sign_shares_batch`), 4× session-validation blocks, 2× AAD helpers, and 3× Taproot public-package tweaks; split `ParticipantKeyManager` impls by protocol (`ordinary`, `virtual_musig`, `threshold_dh`).
-- [ ] `session_redb.rs` & `nonce_redb.rs`: extract tx-scoped helpers (`activate_in_tx`, `cas_in_tx`, `insert_record_in_tx`) removing ~140 LOC of single/batch copy-paste; merge `RedbNonceStore::open` table init into one transaction.
-- [ ] `nonce.rs` & `protocol.rs`: unify generic `Reservation<R>`, `SessionLifecycle`, `Tombstone`, shared `ProtocolRecordCommonWire`, drop `PartialShareWire`/`DhShareWire` in favor of `wire.rs`, and eliminate 48 forwarding boilerplate methods.
-- [ ] Deduplicate `lagrange_coefficient` & `random_nonzero_scalar` (`threshold_dh.rs` vs `virtual_musig.rs`), `frost_identifier` (`dkg.rs` vs `canonical.rs`), `DkgRound{1,2}Secret`, `wire::Reader` in `dkg.rs`, `canonical::derive_*`, `virtual_musig` partial context, and 6× registration transcript encoding.
+- [x] `key_manager/`: split `ParticipantKeyManager` impls into `key_manager/{mod,ordinary,virtual_musig,threshold_dh}.rs`, unifying single & batch paths, session-validation helpers, AAD helpers, and Taproot public-package tweaks.
+- [x] `session_redb.rs` & `nonce_redb.rs`: extracted tx-scoped helpers (`activate_in_tx`, `cas_in_tx`, `insert_record_in_tx`) and merged `RedbNonceStore::open` table init into one transaction.
+- [x] `nonce.rs` & `protocol.rs`: unified generic `Reservation<R>`, `SessionLifecycle`, `SessionTombstone<K, L>`, `RecordCommonWire`, and `impl_durable_nonce_store!` / `impl_durable_protocol_store!` macros, eliminating forwarding boilerplate.
+- [x] Deduplicated `lagrange_coefficient`, `random_nonzero_scalar`, `frost_identifier`, `DkgSecretState`, `wire::Reader`, `canonical::derive_*`, `virtual_musig` partial context, and `ApplicationRegistration::{update_hash, encode_into}`.
 
 ### M4.2 — Consolidate FROST & Bitcoin Wallet/BDK Boundaries
-- [ ] Fold `cdk-frost-bip32` (338 prod LOC) and `cdk-frost-bark` (242 prod LOC) into feature-gated modules (e.g., `cdk-frost` behind `bip32`/`bark` or `cdk-federation-bark` for Bark) while verifying `python3 scripts/check_standalone_api.py`; delete duplicated `derive_cdk_onchain_script` in `cdk-common/src/federation/frost_config.rs:930-984` and deduplicate `FederationFrostApplicationConfig` / `FederationFrostExtensionApplicationConfig`.
-- [ ] Split `cdk-bitcoin-wallet::Error` from `cdk-bdk::Error` (removing 22+ unused payment-adapter variants and `payment-adapter` feature from `cdk-bitcoin-wallet`); remove 5 redundant `FederatedDescriptorWallet*` aliases; unify the duplicate `External | Internal` keychain enums and `Federated*Confirmation` structs.
-- [ ] Unify 3× broadcast error classifiers (`bitcoin_rpc.rs`, `electrum.rs`, `esplora.rs`) into `chain/mod.rs`; deduplicate `wallet_engine.rs` (`open_*_watch_only`, P2A anchor finder, Taproot verify loop, witness-strip check).
-- [ ] Clean up `cdk-bdk`: replace 3× manual `apply_unconfirmed_txs` with `BdkWalletEngine::apply_accepted_transaction`; unify broadcast/recovery pipeline; use `fail_send_intents` in `process_ready_intents`; introduce `CdkBdkConfig` for 13-arg `CdkBdk::new`; remove redundant `.map_err(Error::from)` (~60x) and duplicate `PaymentTier`/`fee.rs` helpers; extract inline tests from `lib.rs` & `storage/mod.rs` to `tests.rs` files.
+- [x] Folded `cdk-frost-bip32` and `cdk-frost-bark` into feature-gated `cdk-frost::{bip32, bark}` modules (verified with `python3 scripts/check_standalone_api.py`); deleted duplicated `derive_cdk_onchain_script` in `cdk-common/src/federation/frost_config.rs` and deduplicated `FederationFrostApplicationConfig` / `FederationFrostExtensionApplicationConfig`.
+- [x] Split `cdk-bitcoin-wallet::Error` from `cdk-bdk::Error` (removed `cdk-common`, `uuid`, and `payment-adapter` from `cdk-bitcoin-wallet`, re-exported `cdk_bitcoin_wallet::Error as WalletError` from `cdk-bdk`); removed redundant `FederatedDescriptorWallet*` aliases and unified `WalletKeychain` and confirmation structs.
+- [x] Unified 3× broadcast error classifiers (`bitcoin_rpc.rs`, `electrum.rs`, `esplora.rs`) into `chain/mod.rs` and deduplicated `wallet_engine.rs` helpers.
+- [x] Cleaned up `cdk-bdk`: used `BdkWalletEngine::apply_accepted_transaction`, unified broadcast/recovery helpers, used `fail_send_intents` in `process_ready_intents`, added `CdkBdk::from_config(CdkBdkConfig)` (preserving `CdkBdk::new`), trimmed redundant `.map_err(Error::from)` and `fee.rs` duplicates, and extracted inline tests into `crates/cdk-bdk/src/{tests.rs, storage/tests.rs}`.
 
 ### M4.3 — Deduplicate & Split `cdk-federation-bark`
-- [ ] Deduplicate `FederationBarkExternalId::derive_*` (4→1), `bark_artifact`/`bark_digest`, and move `send-revocation-result` binary codec into `encoding.rs`.
-- [ ] Extract shared reserved-input verification (4 copies) and transition-header validation (3 copies) in `validation.rs`; merge duplicated `RevocationCompleted`/`RefreshCompleted` and certificate-binding validation arms in `operation.rs`.
-- [ ] Wrap `FederationFrostExtensionApplicationConfig` inside `FederationBarkFrostApplicationConfig` (matching `recovery_config.rs`) and unify the two `ApplicationAuthorization` adapters; deduplicate shared fields/validation between `FederationBarkReceiveSecretBinding` and `FederationBarkReceiveIntent`.
-- [ ] Split 3,991-LOC `operation.rs` into `operation/{ids,receive,plan,transition,authorization,envelope}.rs`.
+- [x] Deduplicated `FederationBarkExternalId::derive_*` (4→1), added `federation_bark_artifact`/`federation_bark_digest` and `FederationBarkSendRevocationResult::{encode, decode}` in `encoding.rs`.
+- [x] Extracted shared `validate_plan_input_mutations` (4→1) and `validate_transition_header_common` (3→1) in `validation.rs`; merged duplicated `RevocationCompleted`/`RefreshCompleted` and certificate-binding validation arms.
+- [x] Wrapped `FederationFrostExtensionApplicationConfig` + public keys inside `FederationBarkFrostApplicationConfig` with accessor methods (matching `recovery_config.rs`), unified `FederationBarkAuthorizationAdapter<P>` + `encode_setup_extension`/`decode_setup_extension`, and deduplicated `validate_receive_core_fields`.
+- [x] Split 3,860-LOC `operation.rs` into `operation/{mod,ids,receive,plan,transition,authorization,envelope,tests}.rs`.
 
 ### M4.4 — Collapse `cdk-bark`'s 3 Parallel Layers Into 2 & Decompose God Files
-- [ ] Collapse Layer 2 (`maintenance.rs`, `recovery_driver.rs`) onto `IndexedBarkProjection` + shared `node` primitives; delete duplicated `accepted_custody_authorization`, `maintenance_entry`, `next_observation_epoch`, `maintenance_plan/transition`, `bark_action_phase_is_terminal`, and snapshot clones (`node/projection.rs:173,212`).
-- [ ] Unify `custody.rs` `activate_*` (5→1), `runtime.rs` `accepted_*_plan` (5→1) & `classify_*_error` (3→1), signer-set selection (use `federation_bark_signer_set_for_attempt(config, 1)`), and signing-attempt retry submission; give `cdk-bark/src/error.rs` structured context instead of swallowing causes into `ReceiveClaimPlanInvalid`.
-- [ ] Replace bespoke binary trailer packing/parsing in `custody.rs:1210-1317` & `signing_validation.rs:41-414` with a single typed `CustodyRequestTranscript` codec; introduce `SigningValidationContext` removing 10× `#[allow(clippy::too_many_arguments)]`; unify `validate_incoming_claim` & `validate_failed_send_revocation`.
-- [ ] Decompose `runtime.rs` (2,989 LOC: move 1,414 LOC of transition codecs to `codec/`), split `advance_federated_bark_melt_quote_inner` (801 LOC) & `advance_federated_bark_mint_quote_inner` (454 LOC) by phase, move `signing_validation.rs`'s 1,772-LOC inline tests to `signing_validation/tests.rs`, and separate `EVIDENCE_ATTESTATIONS` out of `secret_store.rs`.
+- [x] Collapsed Layer 2 (`maintenance.rs`, `node/maintenance.rs`, `recovery_driver.rs`, `FederatedBarkRecoveryHost`) onto `IndexedBarkProjection` + shared `node` primitives; deleted snapshot-cloning `federation_bark_{ready,recovery}_projection`, `bark_action_phase_is_terminal`, and duplicated `custody_authorization_operation_id` / `next_observation_epoch` helpers.
+- [x] Unified `custody.rs` `activate_*` (5→1 `activate_plan`) and `CustodySessionRegistry::{find_unique, find_unique_mut}`, `runtime.rs` `accepted_*_plan` (5→1 `accepted_plan` + `accepted_transition`), `classify_*_error` (3→1 `classify_custody_error`), and `advance_attempt_inner`; replaced manual signer-set `.take(threshold)` loops across `cdk-bark` and `cdk` with `federation_bark_signer_set_for_attempt(..., 1)` and unified `submit_bark_signing_retry`; gave `cdk-bark::Error` (`Copy`) structured redacted `reason` context on `ReceiveClaimPlanInvalid` and `InvalidArtifact`.
+- [x] Replaced bespoke binary trailer packing/parsing in `custody.rs` & `signing_validation.rs` with typed `CustodyRequestTranscript`; introduced `SigningValidationContext<'a>` eliminating all production `#[allow(clippy::too_many_arguments)]` in `signing_validation/mod.rs`; unified `validate_htlc_arkoor_spend`.
+- [x] Decomposed `runtime.rs` (2,989 → 1,376 LOC, moving codecs into `runtime/codec/{mod,send,receive,maintenance}.rs`), split `advance_federated_bark_mint_quote_inner` & `advance_federated_bark_melt_quote_inner` (`OutgoingSendContext` + phase handlers), split `signing_validation.rs` (3,457 LOC) into `signing_validation/{mod,transcript,tests}.rs`, and separated `secret_store.rs` into `secret_store/{mod,evidence}.rs`.
 
 > **Compaction Gate 4:** After Milestone 4 passes all checks and is committed, report achievements and ask the user to run `/compact`.
 

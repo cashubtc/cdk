@@ -147,7 +147,7 @@ pub enum FederationError {
     FrostConfiguration(#[source] cdk_frost::Error),
     /// FROST BIP32 derivation failed.
     #[error("Invalid federation FROST wallet configuration: {0}")]
-    FrostDerivation(#[source] cdk_frost_bip32::Error),
+    FrostDerivation(#[source] cdk_frost::bip32::Error),
     /// An application-aware FROST signing transport message failed validation.
     #[error("Federation FROST signing request is invalid: {reason}")]
     FrostSigningInvalid {

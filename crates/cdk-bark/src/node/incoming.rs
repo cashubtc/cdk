@@ -5,13 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cdk::federation::{
     ark_server_commitment, federation_bark_description_hash, federation_bark_mailbox_scope,
-    payment_hash_for_preimage, preimage_commitment, FederationBarkActionId,
-    FederationBarkActionRecord, FederationBarkActionTransition, FederationBarkEvidencePhase,
-    FederationBarkMemberObservation, FederationBarkObservationStatus, FederationBarkOperation,
-    FederationBarkReceiveIntent, FederationBarkReceivePrepared, FederationBarkReceiveProof,
-    FederationBarkReceiveSecretBinding, FederationBarkSemanticPhase, FederationBarkUnit,
-    FederationBarkVtxoLocator, FederationBarkVtxoState, FederationError, FederationId,
-    FederationJournalEntry, FederationOperationId, FederationPaymentAdvancement,
+    federation_bark_signer_set_for_attempt, payment_hash_for_preimage, preimage_commitment,
+    FederationBarkActionId, FederationBarkActionRecord, FederationBarkActionTransition,
+    FederationBarkEvidencePhase, FederationBarkMemberObservation, FederationBarkObservationStatus,
+    FederationBarkOperation, FederationBarkReceiveIntent, FederationBarkReceivePrepared,
+    FederationBarkReceiveProof, FederationBarkReceiveSecretBinding, FederationBarkSemanticPhase,
+    FederationBarkUnit, FederationBarkVtxoLocator, FederationBarkVtxoState, FederationError,
+    FederationId, FederationOperationId, FederationPaymentAdvancement,
     FederationPaymentObservationContext, MemberConfigPublic, FEDERATION_BARK_OPERATION_VERSION,
     FEDERATION_MAX_DERIVATION_INDEX,
 };
@@ -122,13 +122,7 @@ fn receive_claim_proposal(
     projection: &IndexedBarkProjection,
     actor: cdk::federation::MemberId,
 ) -> Result<crate::FederatedBarkReceiveClaimProposal, cdk::Error> {
-    let application = super::bark_application(config)?;
-    let signer_set = config
-        .members
-        .keys()
-        .copied()
-        .take(usize::from(application.threshold))
-        .collect::<Vec<_>>();
+    let signer_set = federation_bark_signer_set_for_attempt(config, 1)?;
     let projection_next_index = projection
         .next_locator_index()
         .ok_or(cdk::Error::Internal)?;
@@ -310,10 +304,6 @@ async fn advance_federated_bark_mint_quote_inner(
     backend_wait: ReceiveBackendWait,
     wait_target: &mut Option<ReceiveWaitTarget>,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
-    let federation = state
-        .mint()
-        .federation_config()
-        .ok_or(cdk::Error::Internal)?;
     let runtime = state.bark_runtime().ok_or_else(bark_unavailable)?;
     let quote = quote_id.to_string();
     let projection_timer = super::latency::FederationLatencyTimer::start(
@@ -370,172 +360,20 @@ async fn advance_federated_bark_mint_quote_inner(
 
     match action.phase {
         FederationBarkSemanticPhase::ReceivePrepared => {
-            let receive_actor = state
-                .mint()
-                .federation_bark_receive_actor(action.origin_operation_id)
-                .await?;
-            let is_receive_actor = receive_actor == federation.member_id();
-            let threshold = federation
-                .public_config()
-                .threshold_params
-                .signature_threshold;
-            let collector_fallback_round = collector_fallback_round_override.unwrap_or_else(|| {
-                scheduled_bark_evidence_collector_round(observer_fallback_round, threshold)
-            });
-            let evidence_collector = bark_evidence_collector(
-                federation.public_config().members.keys().copied(),
-                action.actor,
-                collector_fallback_round,
-            )
-            .ok_or(cdk::Error::Internal)?;
-            let is_evidence_collector = evidence_collector == federation.member_id();
-            let cached_binding = runtime
-                .receive_secret_store()
-                .evidence_binding(
-                    action.action_id,
-                    FederationBarkEvidencePhase::ReceiveHtlcsReady,
-                    federation.member_id(),
-                    federation.public_config(),
-                )
-                .map_err(|error| {
-                    error.into_federation_error(
-                        "read incoming evidence binding",
-                        Some(action.latest_operation_id),
-                    )
-                })?;
-            if !is_selected_bark_receive_observer(
-                federation.public_config().members.keys().copied(),
-                action.actor,
-                receive_actor,
-                federation.member_id(),
-                usize::from(threshold),
-                observer_fallback_round,
-            ) {
-                return Ok(unselected_bark_observer_wait(accepted_evidence_present));
-            }
-            let (observation, mut transition) = match cached_binding {
-                Some(binding) => {
-                    if binding.evidence_operation_id != prepared_record.operation_id
-                        || binding.attempt != 1
-                    {
-                        return Err(bark_unavailable());
-                    }
-                    let observation = binding.observation_for(federation.member_id());
-                    let transition = if is_evidence_collector {
-                        Some(
-                            runtime
-                                .receive_htlc_transition_from_accepted_observation(
-                                    &intent,
-                                    prepared_record.operation_id,
-                                    prepared,
-                                    &observation,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    error.into_federation_error(
-                                        "reconstruct incoming HTLC transition",
-                                        Some(prepared_record.operation_id),
-                                    )
-                                })?,
-                        )
-                    } else {
-                        None
-                    };
-                    (observation, transition)
-                }
-                None => {
-                    if backend_wait == ReceiveBackendWait::Defer {
-                        *wait_target = Some(ReceiveWaitTarget {
-                            action_id: action.action_id,
-                            intent,
-                            prepared: prepared.clone(),
-                        });
-                        return Ok(FederationPaymentAdvancement::AwaitingBackendNotification);
-                    }
-                    let observation_timer = super::latency::FederationLatencyTimer::start(
-                        super::latency::FederationLatencyCorrelation::Action,
-                        action.action_id.to_string(),
-                        super::latency::FederationLatencyBackend::Bark,
-                        super::latency::FederationLatencyDirection::Incoming,
-                        super::latency::FederationLatencyPhase::BarkReceiveHtlcObservation,
-                    );
-                    let observation_result = runtime
-                        .observe_receive_htlcs(
-                            &intent,
-                            prepared_record.operation_id,
-                            prepared,
-                            1,
-                            is_receive_actor,
-                        )
-                        .await;
-                    let observation_outcome = match &observation_result {
-                        Ok(Some(_)) => super::latency::FederationLatencyOutcome::Success,
-                        Ok(None) => super::latency::FederationLatencyOutcome::Pending,
-                        Err(_) => super::latency::FederationLatencyOutcome::Error,
-                    };
-                    observation_timer.finish(observation_outcome);
-                    let Some((observation, transition)) = observation_result.map_err(|error| {
-                        error.into_federation_error(
-                            "observe incoming HTLCs",
-                            Some(prepared_record.operation_id),
-                        )
-                    })?
-                    else {
-                        return Ok(if backend_wait == ReceiveBackendWait::Waited {
-                            FederationPaymentAdvancement::AwaitingBackendNotification
-                        } else {
-                            FederationPaymentAdvancement::AwaitingExternalEvidence
-                        });
-                    };
-                    (observation, is_evidence_collector.then_some(transition))
-                }
-            };
-            let certificate = collect_bark_evidence_certificate(
+            advance_receive_prepared(
                 state,
-                intent.action_id,
-                action.actor,
-                FederationBarkEvidencePhase::ReceiveHtlcsReady,
+                &projection,
+                &action,
+                intent,
                 prepared_record.operation_id,
-                1,
-                &observation,
-                threshold,
-                collector_fallback_round,
-                super::latency::FederationLatencyDirection::Incoming,
+                prepared,
+                accepted_evidence_present,
+                observer_fallback_round,
+                collector_fallback_round_override,
+                backend_wait,
+                wait_target,
             )
-            .await?;
-            if let (Some(certificate), Some(transition)) = (certificate, transition.as_mut()) {
-                transition.actor = action.actor;
-                transition.evidence_certificate = Some(Box::new(certificate));
-                let plan = runtime
-                    .propose_certified_receive_claim(
-                        &intent,
-                        prepared,
-                        transition.clone(),
-                        receive_claim_proposal(
-                            federation.public_config(),
-                            runtime,
-                            &projection,
-                            action.actor,
-                        )?,
-                    )
-                    .await
-                    .map_err(|error| {
-                        error.into_federation_error(
-                            "plan certified incoming claim",
-                            Some(prepared_record.operation_id),
-                        )
-                    })?;
-                let envelope = federation.operation_envelope(super::bark_federation_operation(
-                    FederationBarkOperation::ActionPlan(plan),
-                )?);
-                state.submit_envelope(envelope).await?.ensure_accepted()?;
-                return Ok(FederationPaymentAdvancement::Progressed);
-            }
-            Ok(if is_evidence_collector {
-                FederationPaymentAdvancement::AwaitingObserverFallback
-            } else {
-                FederationPaymentAdvancement::AwaitingFederationEvidence
-            })
+            .await
         }
         FederationBarkSemanticPhase::ClaimPlanned
         | FederationBarkSemanticPhase::ReceivePreimageDisclosed
@@ -548,198 +386,7 @@ async fn advance_federated_bark_mint_quote_inner(
                 )
             }) =>
         {
-            let plan_operation_id = match &action.operation {
-                FederationBarkOperation::ActionPlan(_) => action.latest_operation_id,
-                FederationBarkOperation::ActionTransition(transition) => {
-                    transition.plan_operation_id
-                }
-                _ => return Err(cdk::Error::Internal),
-            };
-            let plan_entry = state
-                .mint()
-                .localstore()
-                .get_federation_journal_entry(
-                    FederationJournalEntryKey::Operation(plan_operation_id),
-                    None,
-                )
-                .await?
-                .ok_or(cdk::Error::Internal)?;
-            let FederationBarkOperation::ActionPlan(_plan) =
-                super::bark_operation(&plan_entry.envelope.operation)?
-            else {
-                return Err(cdk::Error::Internal);
-            };
-            if action.actor != federation.member_id() {
-                return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
-            }
-            let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
-                state.mint(),
-                &projection,
-                &action,
-                &plan_entry,
-            )
-            .await?;
-            let claim_timer = super::latency::FederationLatencyTimer::start(
-                super::latency::FederationLatencyCorrelation::Action,
-                action.action_id.to_string(),
-                super::latency::FederationLatencyBackend::Bark,
-                super::latency::FederationLatencyDirection::Incoming,
-                super::latency::FederationLatencyPhase::BarkReceiveClaim,
-            );
-            let claim_result = runtime
-                .execute_receive_claim(&intent, prepared, plan_entry.clone(), authorization_entry)
-                .await;
-            claim_timer.finish(super::latency::FederationLatencyOutcome::from_success(
-                claim_result.is_ok(),
-            ));
-            let outcome = match claim_result {
-                Ok(outcome) => outcome,
-                Err(crate::Error::CustodySignerUnavailable) => {
-                    return advance_receive_signing_attempt(state, &action, &plan_entry).await;
-                }
-                Err(error) => {
-                    return Err(error
-                        .into_federation_error(
-                            "execute incoming claim",
-                            Some(plan_entry.operation_id),
-                        )
-                        .into())
-                }
-            };
-            let effective_phase = action.effective_phase();
-            match outcome {
-                crate::FederatedBarkReceiveClaimOutcome::RecoveryRequired {
-                    preimage_disclosed,
-                    signer_unavailable,
-                } => {
-                    if effective_phase == FederationBarkSemanticPhase::ClaimPlanned {
-                        let envelope =
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(preimage_disclosed),
-                            )?);
-                        state.submit_envelope(envelope).await?.ensure_accepted()?;
-                        Ok(FederationPaymentAdvancement::Progressed)
-                    } else if signer_unavailable {
-                        advance_receive_signing_attempt(state, &action, &plan_entry).await
-                    } else {
-                        Ok(FederationPaymentAdvancement::AwaitingExternalEvidence)
-                    }
-                }
-                crate::FederatedBarkReceiveClaimOutcome::Claimed {
-                    preimage_disclosed,
-                    result,
-                } => {
-                    let claimed_amount = result.amount();
-                    let (claimed, response) = if effective_phase
-                        == FederationBarkSemanticPhase::ClaimPlanned
-                    {
-                        let disclosed_envelope =
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(
-                                    preimage_disclosed.clone(),
-                                ),
-                            )?);
-                        let disclosed_operation_id = disclosed_envelope.operation_id()?;
-                        let claimed = runtime
-                            .prepare_receive_claim_successor(
-                                &preimage_disclosed,
-                                disclosed_operation_id,
-                                *result,
-                            )
-                            .map_err(|error| {
-                                error.into_federation_error(
-                                    "prepare incoming claim successor",
-                                    Some(disclosed_operation_id),
-                                )
-                            })?;
-                        validate_atomic_receive_claim_group(
-                            &preimage_disclosed,
-                            disclosed_operation_id,
-                            &claimed,
-                        )?;
-                        let claimed_envelope =
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(claimed.clone()),
-                            )?);
-                        let responses = state
-                            .submit_ordered_successor_group(vec![
-                                disclosed_envelope,
-                                claimed_envelope,
-                            ])
-                            .await?;
-                        let [disclosed_response, claimed_response] = responses.as_slice() else {
-                            return Err(bark_unavailable());
-                        };
-                        disclosed_response.ensure_accepted()?;
-                        claimed_response.ensure_accepted()?;
-                        (claimed, claimed_response.clone())
-                    } else {
-                        let accepted_preimage = receive_transition_entry(
-                            state,
-                            &projection,
-                            action.action_id,
-                            FederationBarkSemanticPhase::ReceivePreimageDisclosed,
-                        )
-                        .await?;
-                        let claimed = runtime
-                            .finalize_receive_claim(&accepted_preimage, *result)
-                            .map_err(|error| {
-                                error.into_federation_error(
-                                    "finalize incoming claim",
-                                    Some(action.latest_operation_id),
-                                )
-                            })?;
-                        let envelope =
-                            federation.operation_envelope(super::bark_federation_operation(
-                                FederationBarkOperation::ActionTransition(claimed.clone()),
-                            )?);
-                        let response = state.submit_envelope(envelope).await?;
-                        response.ensure_accepted()?;
-                        (claimed, response)
-                    };
-                    let observation = FederationBarkMemberObservation {
-                        version: FEDERATION_BARK_OPERATION_VERSION,
-                        action_id: claimed.action_id,
-                        quote: Some(intent.quote.clone()),
-                        observer: federation.member_id(),
-                        observation_epoch: u64::from(claimed.attempt),
-                        source_scope: intent.ark_server,
-                        payment_hash: Some(intent.payment_hash),
-                        status: FederationBarkObservationStatus::Succeeded,
-                        amount: claimed_amount,
-                        fee: Amount::ZERO,
-                        result_hash: claimed.result_hash,
-                    };
-                    persist_local_bark_evidence_attestation(
-                        state,
-                        FederationBarkEvidencePhase::ReceiveClaimed,
-                        response.operation_id,
-                        claimed.attempt,
-                        &observation,
-                    )?;
-                    let acknowledge_timer = super::latency::FederationLatencyTimer::start(
-                        super::latency::FederationLatencyCorrelation::Action,
-                        action.action_id.to_string(),
-                        super::latency::FederationLatencyBackend::Bark,
-                        super::latency::FederationLatencyDirection::Incoming,
-                        super::latency::FederationLatencyPhase::BarkReceiveAcknowledge,
-                    );
-                    let acknowledge_result =
-                        runtime.acknowledge_receive_claim(&intent, prepared).await;
-                    acknowledge_timer.finish(
-                        super::latency::FederationLatencyOutcome::from_success(
-                            acknowledge_result.is_ok(),
-                        ),
-                    );
-                    acknowledge_result.map_err(|error| {
-                        error.into_federation_error(
-                            "acknowledge incoming claim",
-                            Some(response.operation_id),
-                        )
-                    })?;
-                    Ok(FederationPaymentAdvancement::Progressed)
-                }
-            }
+            advance_receive_claim_execution(state, &projection, &action, &intent, prepared).await
         }
         FederationBarkSemanticPhase::ReceiveClaimed => {
             advance_receive_claimed_evidence(
@@ -756,29 +403,388 @@ async fn advance_federated_bark_mint_quote_inner(
     }
 }
 
-async fn advance_receive_signing_attempt(
+#[allow(clippy::too_many_arguments)]
+async fn advance_receive_prepared(
     state: &dyn FederatedBarkNode,
+    projection: &IndexedBarkProjection,
     action: &FederationBarkActionRecord,
-    plan_entry: &FederationJournalEntry,
+    intent: FederationBarkReceiveIntent,
+    prepared_operation_id: FederationOperationId,
+    prepared: &FederationBarkReceivePrepared,
+    accepted_evidence_present: bool,
+    observer_fallback_round: u32,
+    collector_fallback_round_override: Option<u32>,
+    backend_wait: ReceiveBackendWait,
+    wait_target: &mut Option<ReceiveWaitTarget>,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = state
         .mint()
         .federation_config()
         .ok_or(cdk::Error::Internal)?;
     let runtime = state.bark_runtime().ok_or_else(bark_unavailable)?;
-    let retry = runtime
-        .advance_signing_attempt(action, plan_entry)
+    let receive_actor = state
+        .mint()
+        .federation_bark_receive_actor(action.origin_operation_id)
+        .await?;
+    let is_receive_actor = receive_actor == federation.member_id();
+    let threshold = federation
+        .public_config()
+        .threshold_params
+        .signature_threshold;
+    let collector_fallback_round = collector_fallback_round_override.unwrap_or_else(|| {
+        scheduled_bark_evidence_collector_round(observer_fallback_round, threshold)
+    });
+    let evidence_collector = bark_evidence_collector(
+        federation.public_config().members.keys().copied(),
+        action.actor,
+        collector_fallback_round,
+    )
+    .ok_or(cdk::Error::Internal)?;
+    let is_evidence_collector = evidence_collector == federation.member_id();
+    let cached_binding = runtime
+        .receive_secret_store()
+        .evidence_binding(
+            action.action_id,
+            FederationBarkEvidencePhase::ReceiveHtlcsReady,
+            federation.member_id(),
+            federation.public_config(),
+        )
         .map_err(|error| {
             error.into_federation_error(
-                "advance incoming signing attempt",
-                Some(plan_entry.operation_id),
+                "read incoming evidence binding",
+                Some(action.latest_operation_id),
             )
         })?;
-    let envelope = federation.operation_envelope(super::bark_federation_operation(
-        FederationBarkOperation::ActionTransition(retry),
-    )?);
-    state.submit_envelope(envelope).await?.ensure_accepted()?;
-    Ok(FederationPaymentAdvancement::Progressed)
+    if !is_selected_bark_receive_observer(
+        federation.public_config().members.keys().copied(),
+        action.actor,
+        receive_actor,
+        federation.member_id(),
+        usize::from(threshold),
+        observer_fallback_round,
+    ) {
+        return Ok(unselected_bark_observer_wait(accepted_evidence_present));
+    }
+    let (observation, mut transition) = match cached_binding {
+        Some(binding) => {
+            if binding.evidence_operation_id != prepared_operation_id || binding.attempt != 1 {
+                return Err(bark_unavailable());
+            }
+            let observation = binding.observation_for(federation.member_id());
+            let transition = if is_evidence_collector {
+                Some(
+                    runtime
+                        .receive_htlc_transition_from_accepted_observation(
+                            &intent,
+                            prepared_operation_id,
+                            prepared,
+                            &observation,
+                        )
+                        .await
+                        .map_err(|error| {
+                            error.into_federation_error(
+                                "reconstruct incoming HTLC transition",
+                                Some(prepared_operation_id),
+                            )
+                        })?,
+                )
+            } else {
+                None
+            };
+            (observation, transition)
+        }
+        None => {
+            if backend_wait == ReceiveBackendWait::Defer {
+                *wait_target = Some(ReceiveWaitTarget {
+                    action_id: action.action_id,
+                    intent,
+                    prepared: prepared.clone(),
+                });
+                return Ok(FederationPaymentAdvancement::AwaitingBackendNotification);
+            }
+            let observation_timer = super::latency::FederationLatencyTimer::start(
+                super::latency::FederationLatencyCorrelation::Action,
+                action.action_id.to_string(),
+                super::latency::FederationLatencyBackend::Bark,
+                super::latency::FederationLatencyDirection::Incoming,
+                super::latency::FederationLatencyPhase::BarkReceiveHtlcObservation,
+            );
+            let observation_result = runtime
+                .observe_receive_htlcs(
+                    &intent,
+                    prepared_operation_id,
+                    prepared,
+                    1,
+                    is_receive_actor,
+                )
+                .await;
+            let observation_outcome = match &observation_result {
+                Ok(Some(_)) => super::latency::FederationLatencyOutcome::Success,
+                Ok(None) => super::latency::FederationLatencyOutcome::Pending,
+                Err(_) => super::latency::FederationLatencyOutcome::Error,
+            };
+            observation_timer.finish(observation_outcome);
+            let Some((observation, transition)) = observation_result.map_err(|error| {
+                error.into_federation_error("observe incoming HTLCs", Some(prepared_operation_id))
+            })?
+            else {
+                return Ok(if backend_wait == ReceiveBackendWait::Waited {
+                    FederationPaymentAdvancement::AwaitingBackendNotification
+                } else {
+                    FederationPaymentAdvancement::AwaitingExternalEvidence
+                });
+            };
+            (observation, is_evidence_collector.then_some(transition))
+        }
+    };
+    let certificate = collect_bark_evidence_certificate(
+        state,
+        intent.action_id,
+        action.actor,
+        FederationBarkEvidencePhase::ReceiveHtlcsReady,
+        prepared_operation_id,
+        1,
+        &observation,
+        threshold,
+        collector_fallback_round,
+        super::latency::FederationLatencyDirection::Incoming,
+    )
+    .await?;
+    if let (Some(certificate), Some(transition)) = (certificate, transition.as_mut()) {
+        transition.actor = action.actor;
+        transition.evidence_certificate = Some(Box::new(certificate));
+        let plan = runtime
+            .propose_certified_receive_claim(
+                &intent,
+                prepared,
+                transition.clone(),
+                receive_claim_proposal(
+                    federation.public_config(),
+                    runtime,
+                    projection,
+                    action.actor,
+                )?,
+            )
+            .await
+            .map_err(|error| {
+                error.into_federation_error(
+                    "plan certified incoming claim",
+                    Some(prepared_operation_id),
+                )
+            })?;
+        let envelope = federation.operation_envelope(super::bark_federation_operation(
+            FederationBarkOperation::ActionPlan(plan),
+        )?);
+        state.submit_envelope(envelope).await?.ensure_accepted()?;
+        return Ok(FederationPaymentAdvancement::Progressed);
+    }
+    Ok(if is_evidence_collector {
+        FederationPaymentAdvancement::AwaitingObserverFallback
+    } else {
+        FederationPaymentAdvancement::AwaitingFederationEvidence
+    })
+}
+
+async fn advance_receive_claim_execution(
+    state: &dyn FederatedBarkNode,
+    projection: &IndexedBarkProjection,
+    action: &FederationBarkActionRecord,
+    intent: &FederationBarkReceiveIntent,
+    prepared: &FederationBarkReceivePrepared,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    let runtime = state.bark_runtime().ok_or_else(bark_unavailable)?;
+    let plan_operation_id = match &action.operation {
+        FederationBarkOperation::ActionPlan(_) => action.latest_operation_id,
+        FederationBarkOperation::ActionTransition(transition) => transition.plan_operation_id,
+        _ => return Err(cdk::Error::Internal),
+    };
+    let plan_entry = state
+        .mint()
+        .localstore()
+        .get_federation_journal_entry(
+            FederationJournalEntryKey::Operation(plan_operation_id),
+            None,
+        )
+        .await?
+        .ok_or(cdk::Error::Internal)?;
+    let FederationBarkOperation::ActionPlan(_plan) =
+        super::bark_operation(&plan_entry.envelope.operation)?
+    else {
+        return Err(cdk::Error::Internal);
+    };
+    if action.actor != federation.member_id() {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
+        state.mint(),
+        projection,
+        action,
+        &plan_entry,
+    )
+    .await?;
+    let claim_timer = super::latency::FederationLatencyTimer::start(
+        super::latency::FederationLatencyCorrelation::Action,
+        action.action_id.to_string(),
+        super::latency::FederationLatencyBackend::Bark,
+        super::latency::FederationLatencyDirection::Incoming,
+        super::latency::FederationLatencyPhase::BarkReceiveClaim,
+    );
+    let claim_result = runtime
+        .execute_receive_claim(intent, prepared, plan_entry.clone(), authorization_entry)
+        .await;
+    claim_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+        claim_result.is_ok(),
+    ));
+    let outcome = match claim_result {
+        Ok(outcome) => outcome,
+        Err(crate::Error::CustodySignerUnavailable) => {
+            return super::custody_attempt::submit_bark_signing_retry(
+                state,
+                action,
+                &plan_entry,
+                "advance incoming signing attempt",
+            )
+            .await;
+        }
+        Err(error) => {
+            return Err(error
+                .into_federation_error("execute incoming claim", Some(plan_entry.operation_id))
+                .into())
+        }
+    };
+    let effective_phase = action.effective_phase();
+    match outcome {
+        crate::FederatedBarkReceiveClaimOutcome::RecoveryRequired {
+            preimage_disclosed,
+            signer_unavailable,
+        } => {
+            if effective_phase == FederationBarkSemanticPhase::ClaimPlanned {
+                let envelope = federation.operation_envelope(super::bark_federation_operation(
+                    FederationBarkOperation::ActionTransition(preimage_disclosed),
+                )?);
+                state.submit_envelope(envelope).await?.ensure_accepted()?;
+                Ok(FederationPaymentAdvancement::Progressed)
+            } else if signer_unavailable {
+                super::custody_attempt::submit_bark_signing_retry(
+                    state,
+                    action,
+                    &plan_entry,
+                    "advance incoming signing attempt",
+                )
+                .await
+            } else {
+                Ok(FederationPaymentAdvancement::AwaitingExternalEvidence)
+            }
+        }
+        crate::FederatedBarkReceiveClaimOutcome::Claimed {
+            preimage_disclosed,
+            result,
+        } => {
+            let claimed_amount = result.amount();
+            let (claimed, response) =
+                if effective_phase == FederationBarkSemanticPhase::ClaimPlanned {
+                    let disclosed_envelope =
+                        federation.operation_envelope(super::bark_federation_operation(
+                            FederationBarkOperation::ActionTransition(preimage_disclosed.clone()),
+                        )?);
+                    let disclosed_operation_id = disclosed_envelope.operation_id()?;
+                    let claimed = runtime
+                        .prepare_receive_claim_successor(
+                            &preimage_disclosed,
+                            disclosed_operation_id,
+                            *result,
+                        )
+                        .map_err(|error| {
+                            error.into_federation_error(
+                                "prepare incoming claim successor",
+                                Some(disclosed_operation_id),
+                            )
+                        })?;
+                    validate_atomic_receive_claim_group(
+                        &preimage_disclosed,
+                        disclosed_operation_id,
+                        &claimed,
+                    )?;
+                    let claimed_envelope =
+                        federation.operation_envelope(super::bark_federation_operation(
+                            FederationBarkOperation::ActionTransition(claimed.clone()),
+                        )?);
+                    let responses = state
+                        .submit_ordered_successor_group(vec![disclosed_envelope, claimed_envelope])
+                        .await?;
+                    let [disclosed_response, claimed_response] = responses.as_slice() else {
+                        return Err(bark_unavailable());
+                    };
+                    disclosed_response.ensure_accepted()?;
+                    claimed_response.ensure_accepted()?;
+                    (claimed, claimed_response.clone())
+                } else {
+                    let accepted_preimage = receive_transition_entry(
+                        state,
+                        projection,
+                        action.action_id,
+                        FederationBarkSemanticPhase::ReceivePreimageDisclosed,
+                    )
+                    .await?;
+                    let claimed = runtime
+                        .finalize_receive_claim(&accepted_preimage, *result)
+                        .map_err(|error| {
+                            error.into_federation_error(
+                                "finalize incoming claim",
+                                Some(action.latest_operation_id),
+                            )
+                        })?;
+                    let envelope = federation.operation_envelope(super::bark_federation_operation(
+                        FederationBarkOperation::ActionTransition(claimed.clone()),
+                    )?);
+                    let response = state.submit_envelope(envelope).await?;
+                    response.ensure_accepted()?;
+                    (claimed, response)
+                };
+            let observation = FederationBarkMemberObservation {
+                version: FEDERATION_BARK_OPERATION_VERSION,
+                action_id: claimed.action_id,
+                quote: Some(intent.quote.clone()),
+                observer: federation.member_id(),
+                observation_epoch: u64::from(claimed.attempt),
+                source_scope: intent.ark_server,
+                payment_hash: Some(intent.payment_hash),
+                status: FederationBarkObservationStatus::Succeeded,
+                amount: claimed_amount,
+                fee: Amount::ZERO,
+                result_hash: claimed.result_hash,
+            };
+            persist_local_bark_evidence_attestation(
+                state,
+                FederationBarkEvidencePhase::ReceiveClaimed,
+                response.operation_id,
+                claimed.attempt,
+                &observation,
+            )?;
+            let acknowledge_timer = super::latency::FederationLatencyTimer::start(
+                super::latency::FederationLatencyCorrelation::Action,
+                action.action_id.to_string(),
+                super::latency::FederationLatencyBackend::Bark,
+                super::latency::FederationLatencyDirection::Incoming,
+                super::latency::FederationLatencyPhase::BarkReceiveAcknowledge,
+            );
+            let acknowledge_result = runtime.acknowledge_receive_claim(intent, prepared).await;
+            acknowledge_timer.finish(super::latency::FederationLatencyOutcome::from_success(
+                acknowledge_result.is_ok(),
+            ));
+            acknowledge_result.map_err(|error| {
+                error.into_federation_error(
+                    "acknowledge incoming claim",
+                    Some(response.operation_id),
+                )
+            })?;
+            Ok(FederationPaymentAdvancement::Progressed)
+        }
+    }
 }
 
 /// Collect threshold independent-member attestations over an accepted
@@ -1261,9 +1267,9 @@ async fn fresh_intent(
         destination: FederationBarkVtxoLocator::vtxo_custody(next_index),
         mailbox_scope: federation_bark_mailbox_scope(&mailbox_id).map_err(cdk::Error::from)?,
         mailbox_id,
-        ark_server: ark_server_commitment(&application.ark_server_public_key)
+        ark_server: ark_server_commitment(&application.ark_server_public_key())
             .map_err(cdk::Error::from)?,
-        network: application.network,
+        network: application.network(),
         minimum_cltv_delta,
         fee_policy_version: 1,
         anti_dos_policy_version: 1,

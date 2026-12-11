@@ -9,8 +9,7 @@ use frost_secp256k1_tr::rand_core::{CryptoRng, RngCore};
 use k256::elliptic_curve::bigint::U256;
 use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use k256::elliptic_curve::Group;
-use k256::elliptic_curve::PrimeField;
+use k256::elliptic_curve::{Field, Group, PrimeField};
 use k256::{AffinePoint, EncodedPoint, ProjectivePoint, Scalar};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -198,33 +197,13 @@ impl CanonicalRootKeyPackage {
                 "application derivation produced a zero signing share".to_string(),
             ));
         }
-        let mut library_shares = BTreeMap::new();
-        for (member, serialized) in &public_boundary.verifying_shares {
-            library_shares.insert(
-                identifier(*member)?,
-                frost::keys::VerifyingShare::deserialize(serialized)
-                    .map_err(|err| Error::Frost(err.to_string()))?,
-            );
-        }
-        let library_group_key = frost::VerifyingKey::deserialize(&public_boundary.group_key)
-            .map_err(|err| Error::Frost(err.to_string()))?;
-        let library_signing_share =
-            frost::keys::SigningShare::deserialize(derived_share.to_bytes().as_ref())
-                .map_err(|err| Error::Frost(err.to_string()))?;
-        let own_verifying_share = library_shares
-            .get(&identifier(self.participant)?)
-            .copied()
-            .ok_or_else(|| Error::InvalidParticipant {
-                participant: self.participant.get(),
-                reason: "derived verification share missing".to_string(),
-            })?;
-        let key = frost::keys::KeyPackage::new(
-            identifier(self.participant)?,
-            library_signing_share,
-            own_verifying_share,
-            library_group_key,
+        let public = library_public_package(&public_boundary)?;
+        let key = build_key_package(
+            self.participant,
+            derived_share,
+            &public,
             self.public.threshold,
-        );
+        )?;
         Ok(DerivedLibraryPackage {
             key,
             public_boundary,
@@ -238,12 +217,10 @@ impl CanonicalRootKeyPackage {
     ) -> Result<DerivedSigningLibraryPackage, Error> {
         let application = self.derive_application(registration)?;
         let mut share = scalar_from_bytes(
-            &application
-                .key
-                .signing_share()
-                .serialize()
-                .try_into()
-                .map_err(|_| Error::Internal("FROST signing share is not 32 bytes".to_string()))?,
+            &to_fixed_32(
+                application.key.signing_share().serialize(),
+                "FROST signing share",
+            )?,
             "application signing share",
         )?;
         for encoded in derivation.tweaks() {
@@ -256,23 +233,7 @@ impl CanonicalRootKeyPackage {
         }
         let public_boundary = derive_signing_public(&application.public_boundary, derivation)?;
         let public = library_signing_public_package(&public_boundary)?;
-        let signing_share = frost::keys::SigningShare::deserialize(share.to_bytes().as_ref())
-            .map_err(|err| Error::Frost(err.to_string()))?;
-        let own_verifying_share = public
-            .verifying_shares()
-            .get(&identifier(self.participant)?)
-            .copied()
-            .ok_or_else(|| Error::InvalidParticipant {
-                participant: self.participant.get(),
-                reason: "derived verification share missing".to_string(),
-            })?;
-        let key = frost::keys::KeyPackage::new(
-            identifier(self.participant)?,
-            signing_share,
-            own_verifying_share,
-            *public.verifying_key(),
-            self.public.threshold,
-        );
+        let key = build_key_package(self.participant, share, &public, self.public.threshold)?;
         Ok(DerivedSigningLibraryPackage { key })
     }
 }
@@ -283,29 +244,19 @@ pub(crate) fn derive_application_public(
 ) -> Result<DerivedPublicPackage, Error> {
     validate_root_public(public)?;
     let tweak = application_tweak(public, registration)?;
-    let tweak_point = ProjectivePoint::GENERATOR * tweak;
-    let mut verifying_shares = BTreeMap::new();
-    for (member, encoded) in &public.verifying_shares {
-        let point = point_from_bytes(encoded, "root verification share")? + tweak_point;
-        if bool::from(point.is_identity()) {
-            return Err(Error::Application(
-                "application derivation produced an identity verification share".to_string(),
-            ));
-        }
-        verifying_shares.insert(*member, point_to_bytes(point));
-    }
-    let group = point_from_bytes(&public.group_key, "root group key")? + tweak_point;
-    if bool::from(group.is_identity()) {
-        return Err(Error::Application(
-            "application derivation produced an identity group key".to_string(),
-        ));
-    }
+    let (verifying_shares, group_key) = tweak_public_package(
+        &public.verifying_shares,
+        &public.group_key,
+        tweak,
+        "root",
+        "application derivation",
+    )?;
     DerivedPublicPackage::new(
         public.epoch,
         registration,
         public.threshold,
         verifying_shares,
-        point_to_bytes(group),
+        group_key,
     )
 }
 
@@ -326,24 +277,13 @@ pub(crate) fn derive_signing_public(
         .try_fold(Scalar::ZERO, |sum, encoded| {
             Ok::<_, Error>(sum + scalar_from_bytes(encoded, "signing derivation tweak")?)
         })?;
-    let tweak_point = ProjectivePoint::GENERATOR * total_tweak;
-    let mut shares = BTreeMap::new();
-    for (member, encoded) in &application.verifying_shares {
-        let point = point_from_bytes(encoded, "application verification share")? + tweak_point;
-        if bool::from(point.is_identity()) {
-            return Err(Error::Application(
-                "signing derivation produced an identity verification share".to_string(),
-            ));
-        }
-        shares.insert(*member, point_to_bytes(point));
-    }
-    let group = point_from_bytes(&application.group_key, "application group key")? + tweak_point;
-    if bool::from(group.is_identity()) {
-        return Err(Error::Application(
-            "signing derivation produced an identity group key".to_string(),
-        ));
-    }
-    let internal_group_key = point_to_bytes(group);
+    let (shares, internal_group_key) = tweak_public_package(
+        &application.verifying_shares,
+        &application.group_key,
+        total_tweak,
+        "application",
+        "signing derivation",
+    )?;
     let internal = DerivedPublicPackage {
         root_epoch: application.root_epoch,
         registration: application.registration,
@@ -351,13 +291,10 @@ pub(crate) fn derive_signing_public(
         verifying_shares: shares.clone(),
         group_key: internal_group_key,
     };
-    let library = library_public_package(&internal)?;
-    let output = match derivation.signature_mode() {
-        SignatureMode::Plain => library,
-        SignatureMode::TaprootKeyPath { merkle_root } => {
-            library.tweak(merkle_root.as_ref().map(|root| root.as_slice()))
-        }
-    };
+    let output = apply_signature_mode_tweak(
+        library_public_package(&internal)?,
+        derivation.signature_mode(),
+    );
     let output_group_key = output
         .verifying_key()
         .serialize()
@@ -372,6 +309,84 @@ pub(crate) fn derive_signing_public(
         output_group_key,
         signature_mode: derivation.signature_mode(),
     })
+}
+
+pub(crate) fn apply_signature_mode_tweak(
+    public: frost::keys::PublicKeyPackage,
+    mode: SignatureMode,
+) -> frost::keys::PublicKeyPackage {
+    match mode {
+        SignatureMode::Plain => public,
+        SignatureMode::TaprootKeyPath { merkle_root } => {
+            public.tweak(merkle_root.as_ref().map(|root| root.as_slice()))
+        }
+    }
+}
+
+type TweakedPublicPackage = (BTreeMap<MemberId, [u8; 33]>, [u8; 33]);
+
+fn tweak_public_package(
+    verifying_shares: &BTreeMap<MemberId, [u8; 33]>,
+    group_key: &[u8; 33],
+    tweak: Scalar,
+    source_kind: &'static str,
+    derivation_kind: &'static str,
+) -> Result<TweakedPublicPackage, Error> {
+    let tweak_point = ProjectivePoint::GENERATOR * tweak;
+    let share_kind = if source_kind == "root" {
+        "root verification share"
+    } else {
+        "application verification share"
+    };
+    let group_kind = if source_kind == "root" {
+        "root group key"
+    } else {
+        "application group key"
+    };
+    let mut shares = BTreeMap::new();
+    for (member, encoded) in verifying_shares {
+        let point = point_from_bytes(encoded, share_kind)? + tweak_point;
+        if bool::from(point.is_identity()) {
+            return Err(Error::Application(format!(
+                "{derivation_kind} produced an identity verification share"
+            )));
+        }
+        shares.insert(*member, point_to_bytes(point));
+    }
+    let group = point_from_bytes(group_key, group_kind)? + tweak_point;
+    if bool::from(group.is_identity()) {
+        return Err(Error::Application(format!(
+            "{derivation_kind} produced an identity group key"
+        )));
+    }
+    Ok((shares, point_to_bytes(group)))
+}
+
+fn build_key_package(
+    participant: MemberId,
+    share: Scalar,
+    public: &frost::keys::PublicKeyPackage,
+    threshold: u16,
+) -> Result<frost::keys::KeyPackage, Error> {
+    let id = identifier(participant)?;
+    let signing_share = frost::keys::SigningShare::deserialize(share.to_bytes().as_ref())
+        .map_err(|err| Error::Frost(err.to_string()))?;
+    let own_verifying_share =
+        public
+            .verifying_shares()
+            .get(&id)
+            .copied()
+            .ok_or_else(|| Error::InvalidParticipant {
+                participant: participant.get(),
+                reason: "derived verification share missing".to_string(),
+            })?;
+    Ok(frost::keys::KeyPackage::new(
+        id,
+        signing_share,
+        own_verifying_share,
+        *public.verifying_key(),
+        threshold,
+    ))
 }
 
 pub(crate) fn library_signing_public_package(
@@ -508,10 +523,7 @@ fn application_tweak(
     hasher.update(public.epoch.get().to_be_bytes());
     hasher.update(public.transcript_binding);
     hasher.update(public.group_key);
-    hasher.update(registration.id().to_bytes());
-    hasher.update(registration.key_epoch().get().to_be_bytes());
-    hasher.update(registration.derivation_version().get().to_be_bytes());
-    hasher.update(registration.authorization_policy());
+    registration.update_hash(&mut hasher);
     let tweak = Scalar::reduce(U256::from_be_slice(&hasher.finalize()));
     if bool::from(tweak.is_zero()) {
         return Err(Error::Internal(
@@ -519,6 +531,46 @@ fn application_tweak(
         ));
     }
     Ok(tweak)
+}
+
+pub(crate) fn lagrange_coefficient(
+    participant: MemberId,
+    signer_set: &[MemberId],
+) -> Result<Scalar, Error> {
+    if !signer_set.contains(&participant) {
+        return Err(Error::InvalidParticipant {
+            participant: participant.get(),
+            reason: "participant is absent from signer set".to_string(),
+        });
+    }
+    let own = Scalar::from(u64::from(participant.get()));
+    let mut numerator = Scalar::ONE;
+    let mut denominator = Scalar::ONE;
+    for other in signer_set
+        .iter()
+        .copied()
+        .filter(|member| *member != participant)
+    {
+        let other = Scalar::from(u64::from(other.get()));
+        numerator *= other;
+        denominator *= other - own;
+    }
+    let inverse = Option::<Scalar>::from(denominator.invert()).ok_or_else(|| {
+        Error::InvalidSigningSession("signer set has no Lagrange inverse".to_string())
+    })?;
+    Ok(numerator * inverse)
+}
+
+pub(crate) fn random_nonzero_scalar<R>(rng: &mut R) -> Scalar
+where
+    R: CryptoRng + RngCore,
+{
+    loop {
+        let scalar = Scalar::random(&mut *rng);
+        if !bool::from(scalar.is_zero()) {
+            return scalar;
+        }
+    }
 }
 
 pub(crate) fn scalar_from_bytes(bytes: &[u8; 32], kind: &'static str) -> Result<Scalar, Error> {

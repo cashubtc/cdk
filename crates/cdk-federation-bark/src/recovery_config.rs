@@ -7,14 +7,16 @@ use cdk_common::federation::{
     FederationConfig, FederationFrostApplicationId, FederationFrostExtensionApplicationConfig,
     FederationFrostRootPublicConfig, FederationSetupFrostApplication, Result,
 };
+use cdk_frost::bip32::{
+    application_chain_code, FrostBip32, WalletBranch, WalletIndex, WatchOnlyDescriptors,
+};
 use cdk_frost::{
     ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch, ApplicationRegistration,
     DerivedPublicPackage,
 };
-use cdk_frost_bip32::{application_chain_code, FrostBip32, WatchOnlyDescriptors};
-use cdk_frost_bip32::{WalletBranch, WalletIndex};
 use serde::{Deserialize, Serialize};
 
+use crate::config::{decode_setup_extension, encode_setup_extension};
 use crate::invalid_bark;
 
 /// Stable Bark recovery-wallet application label.
@@ -266,45 +268,24 @@ pub fn federation_bark_recovery_setup_application(
         minimum_confirmations: setup.minimum_confirmations,
         fee_policy_version: setup.fee_policy_version,
     };
-    Ok(FederationSetupFrostApplication::Extension {
-        application_id: FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?,
-        application_key_epoch: setup.application_key_epoch,
-        derivation_version: registration.derivation_version().get(),
-        authorization_policy: registration.authorization_policy(),
-        configuration: serde_json::to_value(public)?,
-    })
+    encode_setup_extension(&registration, &public)
 }
 
 /// Decode a generic setup entry when it is Bark's recovery application.
 pub fn federation_bark_recovery_setup_config(
     application: &FederationSetupFrostApplication,
 ) -> Result<Option<FederationBarkRecoverySetupConfig>> {
-    let FederationSetupFrostApplication::Extension {
-        application_id,
-        application_key_epoch,
-        derivation_version,
-        authorization_policy,
-        configuration,
-    } = application
+    let Some((application_key_epoch, public)) =
+        decode_setup_extension::<FederationBarkRecoveryPublicConfiguration, _>(
+            application,
+            federation_bark_recovery_registration,
+            "Bark recovery setup registration metadata is inconsistent",
+        )?
     else {
         return Ok(None);
     };
-    let registration = federation_bark_recovery_registration(*application_key_epoch)?;
-    let expected_id = FederationFrostApplicationId::from_bytes(registration.id().to_bytes())?;
-    if *application_id != expected_id {
-        return Ok(None);
-    }
-    if *derivation_version != registration.derivation_version().get()
-        || *authorization_policy != registration.authorization_policy()
-    {
-        return Err(invalid_bark(
-            "Bark recovery setup registration metadata is inconsistent",
-        ));
-    }
-    let public: FederationBarkRecoveryPublicConfiguration =
-        serde_json::from_value(configuration.clone())?;
     let setup = FederationBarkRecoverySetupConfig {
-        application_key_epoch: *application_key_epoch,
+        application_key_epoch,
         network: public.network,
         minimum_confirmations: public.minimum_confirmations,
         fee_policy_version: public.fee_policy_version,

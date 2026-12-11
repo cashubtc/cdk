@@ -17,23 +17,12 @@ pub use self::federation::{
     FederatedBdkLocalConfig, FederatedBdkWallet, FederatedBlockMembership,
     FederatedChainSourceDescriptor, FederatedChainSourceScope, FederatedTransactionConfirmation,
     FederatedWalletConfig, FederatedWalletKeychain, FederatedWalletOutput,
-    FederatedWalletOutputConfirmation, FederatedWalletReadiness, FederatedWalletScope,
-    FederatedWalletSyncHealth, FederatedWalletSyncStatus,
+    FederatedWalletReadiness, FederatedWalletScope, FederatedWalletSyncHealth,
+    FederatedWalletSyncStatus, WalletKeychain,
 };
 pub use self::wallet_engine::{
     BdkWalletEngine, ConfirmedWalletOutput, DescriptorConfig, FederatedTransactionInput, SyncConfig,
 };
-
-/// Backend-neutral name for one isolated threshold descriptor wallet.
-pub type FederatedDescriptorWallet = FederatedBdkWallet;
-/// Backend-neutral accepted descriptor-wallet configuration.
-pub type FederatedDescriptorWalletConfig = FederatedWalletConfig;
-/// Backend-neutral member-local descriptor-wallet configuration.
-pub type FederatedDescriptorWalletLocalConfig = FederatedBdkLocalConfig;
-/// Backend-neutral immutable descriptor-wallet scope.
-pub type FederatedDescriptorWalletScope = FederatedWalletScope;
-/// Backend-neutral descriptor branch selected by an accepted allocation.
-pub type FederatedDescriptorWalletKeychain = FederatedWalletKeychain;
 
 /// Member-local chain-source adapters and classified broadcast outcomes.
 pub mod chain;

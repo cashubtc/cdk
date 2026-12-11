@@ -87,6 +87,7 @@ impl CdkBdk {
                         }
                         Err(error) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
+                            let error = Error::from(error);
                             log_sync_failure(
                                 "BDK wallet synchronization failed",
                                 &error,

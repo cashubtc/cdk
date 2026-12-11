@@ -99,7 +99,7 @@ impl FederationBarkEvidenceBinding {
             // Revalidating here repeats threshold-key interpolation for every
             // attestation in the receive hot path.
             config_digest: config.config_digest_for_validated_config()?,
-            application_key_epoch: application.application_key_epoch,
+            application_key_epoch: application.application_key_epoch(),
             action_id: observation.action_id,
             quote: observation
                 .quote
@@ -137,7 +137,7 @@ impl FederationBarkEvidenceBinding {
         }
         let application = crate::federation_bark_application(config)?
             .ok_or_else(|| invalid_certificate("Bark evidence requires an accepted application"))?;
-        if self.application_key_epoch != application.application_key_epoch {
+        if self.application_key_epoch != application.application_key_epoch() {
             return Err(invalid_certificate(
                 "Bark evidence references another application epoch",
             ));

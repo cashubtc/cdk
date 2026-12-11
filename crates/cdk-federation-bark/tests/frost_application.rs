@@ -182,10 +182,10 @@ fn bark_registration_is_distinct_persistent_and_derived_by_each_member() {
     .expect("Bark recovery application");
     assert_ne!(
         cdk_application.derived_group_key,
-        bark_application.derived_group_key
+        bark_application.derived_group_key()
     );
     assert_ne!(
-        bark_application.derived_group_key,
+        bark_application.derived_group_key(),
         recovery_application
             .derived_public_package(&config, &root)
             .expect("recovery public package")

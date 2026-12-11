@@ -19,7 +19,7 @@ use cdk_federation_bark::{
     federation_bark_application, FederationBarkFrostApplicationConfig, FederationBarkPolicyConfig,
     FederationBarkReceiveAntiDosPolicy,
 };
-use cdk_frost_bark::FrostBark;
+use cdk_frost::bark::FrostBark;
 use sha2::{Digest, Sha256};
 
 use crate::{Error, FederatedBarkReceiveSecretEncryptionKey};
@@ -430,43 +430,43 @@ impl ValidatedFederatedBarkConfig {
         let application = federation_bark_application(federation)
             .map_err(|_| Error::InvalidPublicConfig)?
             .ok_or(Error::MissingApplication)?;
-        let ark_server_public_key = PublicKey::from_slice(&application.ark_server_public_key)
+        let ark_server_public_key = PublicKey::from_slice(&application.ark_server_public_key())
             .map_err(|_| Error::InvalidPublicConfig)?;
         let public_adapter = application
             .open_public_adapter(
                 federation,
                 &wallet.root,
-                application.network,
+                application.network(),
                 ark_server_public_key,
-                application.root_key_epoch,
-                application.application_key_epoch,
+                application.root_key_epoch(),
+                application.application_key_epoch(),
             )
             .map_err(|_| Error::InvalidPublicConfig)?;
         let fingerprint = custody_fingerprint(federation, &application);
-        let group_public_key = PublicKey::from_slice(&application.derived_group_key)
+        let group_public_key = PublicKey::from_slice(&application.derived_group_key())
             .map_err(|_| Error::InvalidPublicConfig)?;
         let descriptor = KeySourceDescriptor::frost(
             fingerprint,
             group_public_key,
-            application.root_key_epoch,
-            application.locator_derivation_version,
+            application.root_key_epoch(),
+            application.locator_derivation_version(),
         )
         .map_err(|_| Error::InvalidPublicConfig)?;
         let scope = FederatedBarkScope {
             federation_id: federation.federation_id,
-            application_id: application.application_id,
-            root_key_epoch: application.root_key_epoch,
-            application_key_epoch: application.application_key_epoch,
+            application_id: application.application_id(),
+            root_key_epoch: application.root_key_epoch(),
+            application_key_epoch: application.application_key_epoch(),
             custody_fingerprint: fingerprint,
         };
         let validated = Self {
             scope,
-            network: application.network,
+            network: application.network(),
             ark_server_public_key,
             public_adapter,
             descriptor,
             application: application.clone(),
-            policy: application.policy.clone(),
+            policy: application.policy().clone(),
         };
         validated.validate_local(federation, &application, local)?;
         Ok(validated)
@@ -483,32 +483,32 @@ impl ValidatedFederatedBarkConfig {
             bindings.federation_id == federation.federation_id,
             "federation_id",
         )?;
-        check(bindings.network == application.network, "network")?;
+        check(bindings.network == application.network(), "network")?;
         check(
             bindings.ark_server_public_key == self.ark_server_public_key,
             "ark_server_public_key",
         )?;
         check(
-            bindings.root_key_epoch == application.root_key_epoch,
+            bindings.root_key_epoch == application.root_key_epoch(),
             "root_key_epoch",
         )?;
         check(
-            bindings.application_id == application.application_id,
+            bindings.application_id == application.application_id(),
             "application_id",
         )?;
         check(
-            bindings.application_key_epoch == application.application_key_epoch,
+            bindings.application_key_epoch == application.application_key_epoch(),
             "application_key_epoch",
         )?;
-        check(bindings.threshold == application.threshold, "threshold")?;
+        check(bindings.threshold == application.threshold(), "threshold")?;
         check(
             bindings.members == federation.members.keys().copied().collect(),
             "member_roster",
         )?;
-        check(bindings.policy == application.policy, "policy")?;
-        if application.policy.receive_base_fee_sat != 0
-            || application.policy.receive_fee_ppm != 0
-            || application.policy.receive_anti_dos != FederationBarkReceiveAntiDosPolicy::NoProof
+        check(bindings.policy == *application.policy(), "policy")?;
+        if application.policy().receive_base_fee_sat != 0
+            || application.policy().receive_fee_ppm != 0
+            || application.policy().receive_anti_dos != FederationBarkReceiveAntiDosPolicy::NoProof
         {
             return Err(Error::UnsupportedReceivePolicy);
         }
@@ -539,17 +539,17 @@ impl ValidatedFederatedBarkConfig {
         }
         check(
             local.bark.vtxo_refresh_expiry_threshold
-                == application.policy.refresh_before_expiry_blocks,
+                == application.policy().refresh_before_expiry_blocks,
             "refresh_before_expiry_blocks",
         )?;
         check(
             u32::from(local.bark.vtxo_exit_margin)
-                == application.policy.emergency_exit_before_expiry_blocks,
+                == application.policy().emergency_exit_before_expiry_blocks,
             "emergency_exit_before_expiry_blocks",
         )?;
         check(
             u32::from(local.bark.htlc_recv_claim_delta)
-                >= application.policy.minimum_incoming_cltv_delta,
+                >= application.policy().minimum_incoming_cltv_delta,
             "minimum_incoming_cltv_delta",
         )?;
         FederatedBarkLimits::new(local.limits.minimum_sat(), local.limits.maximum_sat())?;
@@ -619,17 +619,17 @@ fn custody_fingerprint(
     let mut hasher = Sha256::new();
     hasher.update(CUSTODY_DESCRIPTOR_DOMAIN);
     hasher.update(federation.federation_id.to_bytes());
-    hasher.update(application.root_key_epoch.to_be_bytes());
-    hasher.update(application.application_id.to_bytes());
-    hasher.update(application.application_key_epoch.to_be_bytes());
-    hasher.update(application.derivation_version.to_be_bytes());
-    hasher.update(application.authorization_policy);
-    hasher.update(application.threshold.to_be_bytes());
-    for (member, share) in &application.verification_shares {
+    hasher.update(application.root_key_epoch().to_be_bytes());
+    hasher.update(application.application_id().to_bytes());
+    hasher.update(application.application_key_epoch().to_be_bytes());
+    hasher.update(application.derivation_version().to_be_bytes());
+    hasher.update(application.authorization_policy());
+    hasher.update(application.threshold().to_be_bytes());
+    for (member, share) in application.verification_shares() {
         hasher.update(member.get().to_be_bytes());
         hasher.update(share);
     }
-    hasher.update(application.derived_group_key);
-    hasher.update(application.locator_derivation_version.to_be_bytes());
+    hasher.update(application.derived_group_key());
+    hasher.update(application.locator_derivation_version().to_be_bytes());
     hasher.finalize().into()
 }

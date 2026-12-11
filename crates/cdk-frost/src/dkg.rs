@@ -8,9 +8,10 @@ use frost_secp256k1_tr::rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::canonical::CanonicalRootKeyPackage;
+use crate::canonical::{identifier as frost_identifier, CanonicalRootKeyPackage};
 use crate::sealed;
 use crate::types::MAX_PARTICIPANTS;
+use crate::wire::Reader;
 use crate::{EncryptedSecret, Error, MemberId, RootKeyEpoch, SecretEncryptionKey};
 
 const DKG_PACKAGE_MAX: usize = 64 * 1024;
@@ -119,22 +120,68 @@ impl DkgContext {
     }
 }
 
-/// Participant-local round-one secret state. Debug output is redacted.
-pub struct DkgRound1Secret {
+struct DkgSecretState {
     context: DkgContext,
     participant: MemberId,
     package: Zeroizing<Vec<u8>>,
-    own_public_package: Vec<u8>,
+    own_round1_package: Vec<u8>,
 }
 
-impl fmt::Debug for DkgRound1Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DkgSecretState {
+    fn debug_fmt(&self, name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("DkgRound1Secret")
+            .debug_struct(name)
             .field("context_binding", &self.context.binding)
             .field("participant", &self.participant)
             .field("package", &"<redacted>")
             .finish()
+    }
+
+    fn seal<R>(
+        &self,
+        kind: &[u8],
+        key: &SecretEncryptionKey,
+        rng: &mut R,
+    ) -> Result<EncryptedSecret, Error>
+    where
+        R: CryptoRng + RngCore,
+    {
+        sealed::seal(
+            key,
+            &secret_aad(kind, &self.context, self.participant),
+            &encode_secret_parts(&self.package, &self.own_round1_package),
+            rng,
+        )
+    }
+
+    fn open(
+        kind: &[u8],
+        context: DkgContext,
+        participant: MemberId,
+        key: &SecretEncryptionKey,
+        encrypted: &EncryptedSecret,
+        validate_secret: fn(&[u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        context.ensure_participant(participant)?;
+        let plaintext = sealed::open(key, &secret_aad(kind, &context, participant), encrypted)?;
+        let (package, own_round1_package) = decode_secret_parts(&plaintext)?;
+        validate_secret(&package)?;
+        frost::keys::dkg::round1::Package::deserialize(&own_round1_package)?;
+        Ok(Self {
+            context,
+            participant,
+            package: Zeroizing::new(package),
+            own_round1_package,
+        })
+    }
+}
+
+/// Participant-local round-one secret state. Debug output is redacted.
+pub struct DkgRound1Secret(DkgSecretState);
+
+impl fmt::Debug for DkgRound1Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.debug_fmt("DkgRound1Secret", formatter)
     }
 }
 
@@ -142,9 +189,9 @@ impl DkgRound1Secret {
     /// Recreate this participant's public round-one broadcast after restart.
     pub fn public_package(&self) -> DkgRound1Package {
         DkgRound1Package {
-            context_binding: self.context.binding,
-            sender: self.participant,
-            package: self.own_public_package.clone(),
+            context_binding: self.0.context.binding,
+            sender: self.0.participant,
+            package: self.0.own_round1_package.clone(),
         }
     }
 
@@ -153,12 +200,7 @@ impl DkgRound1Secret {
     where
         R: CryptoRng + RngCore,
     {
-        sealed::seal(
-            key,
-            &secret_aad(b"round1", &self.context, self.participant),
-            &encode_secret_parts(&self.package, &self.own_public_package),
-            rng,
-        )
+        self.0.seal(b"round1", key, rng)
     }
 
     /// Open and validate participant-bound round-one state.
@@ -168,40 +210,20 @@ impl DkgRound1Secret {
         key: &SecretEncryptionKey,
         encrypted: &EncryptedSecret,
     ) -> Result<Self, Error> {
-        context.ensure_participant(participant)?;
-        let plaintext = sealed::open(
-            key,
-            &secret_aad(b"round1", &context, participant),
-            encrypted,
-        )?;
-        let (package, own_public_package) = decode_secret_parts(&plaintext)?;
-        frost::keys::dkg::round1::SecretPackage::deserialize(&package)?;
-        frost::keys::dkg::round1::Package::deserialize(&own_public_package)?;
-        Ok(Self {
-            context,
-            participant,
-            package: Zeroizing::new(package),
-            own_public_package,
+        DkgSecretState::open(b"round1", context, participant, key, encrypted, |bytes| {
+            frost::keys::dkg::round1::SecretPackage::deserialize(bytes)?;
+            Ok(())
         })
+        .map(Self)
     }
 }
 
 /// Participant-local round-two secret state. Debug output is redacted.
-pub struct DkgRound2Secret {
-    context: DkgContext,
-    participant: MemberId,
-    package: Zeroizing<Vec<u8>>,
-    own_round1_package: Vec<u8>,
-}
+pub struct DkgRound2Secret(DkgSecretState);
 
 impl fmt::Debug for DkgRound2Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DkgRound2Secret")
-            .field("context_binding", &self.context.binding)
-            .field("participant", &self.participant)
-            .field("package", &"<redacted>")
-            .finish()
+        self.0.debug_fmt("DkgRound2Secret", formatter)
     }
 }
 
@@ -211,12 +233,7 @@ impl DkgRound2Secret {
     where
         R: CryptoRng + RngCore,
     {
-        sealed::seal(
-            key,
-            &secret_aad(b"round2", &self.context, self.participant),
-            &encode_secret_parts(&self.package, &self.own_round1_package),
-            rng,
-        )
+        self.0.seal(b"round2", key, rng)
     }
 
     /// Open and validate participant-bound round-two state.
@@ -226,21 +243,11 @@ impl DkgRound2Secret {
         key: &SecretEncryptionKey,
         encrypted: &EncryptedSecret,
     ) -> Result<Self, Error> {
-        context.ensure_participant(participant)?;
-        let plaintext = sealed::open(
-            key,
-            &secret_aad(b"round2", &context, participant),
-            encrypted,
-        )?;
-        let (package, own_round1_package) = decode_secret_parts(&plaintext)?;
-        frost::keys::dkg::round2::SecretPackage::deserialize(&package)?;
-        frost::keys::dkg::round1::Package::deserialize(&own_round1_package)?;
-        Ok(Self {
-            context,
-            participant,
-            package: Zeroizing::new(package),
-            own_round1_package,
+        DkgSecretState::open(b"round2", context, participant, key, encrypted, |bytes| {
+            frost::keys::dkg::round2::SecretPackage::deserialize(bytes)?;
+            Ok(())
         })
+        .map(Self)
     }
 }
 
@@ -409,12 +416,12 @@ where
     ensure_package_bound(&secret)?;
     ensure_package_bound(&package)?;
     Ok((
-        DkgRound1Secret {
+        DkgRound1Secret(DkgSecretState {
             context: context.clone(),
             participant,
             package: Zeroizing::new(secret),
-            own_public_package: package.clone(),
-        },
+            own_round1_package: package.clone(),
+        }),
         DkgRound1Package {
             context_binding: context.binding,
             sender: participant,
@@ -428,6 +435,7 @@ pub fn advance_dkg(
     secret: DkgRound1Secret,
     packages: impl IntoIterator<Item = DkgRound1Package>,
 ) -> Result<(DkgRound2Secret, BTreeMap<MemberId, DkgRound2Package>), Error> {
+    let secret = secret.0;
     let received = collect_round1(&secret.context, secret.participant, packages)?;
     let library = received
         .iter()
@@ -466,12 +474,12 @@ pub fn advance_dkg(
         );
     }
     Ok((
-        DkgRound2Secret {
+        DkgRound2Secret(DkgSecretState {
             context: secret.context,
             participant: secret.participant,
             package: Zeroizing::new(encoded_secret),
-            own_round1_package: secret.own_public_package,
-        },
+            own_round1_package: secret.own_round1_package,
+        }),
         packages,
     ))
 }
@@ -482,6 +490,7 @@ pub fn finish_dkg(
     round1_packages: impl IntoIterator<Item = DkgRound1Package>,
     round2_packages: impl IntoIterator<Item = DkgRound2Package>,
 ) -> Result<CanonicalRootKeyPackage, Error> {
+    let secret = secret.0;
     let mut round1 = collect_round1(&secret.context, secret.participant, round1_packages)?;
     round1.insert(
         secret.participant,
@@ -622,13 +631,6 @@ fn transcript_binding(
     Ok(hasher.finalize().into())
 }
 
-fn frost_identifier(member: MemberId) -> Result<frost::Identifier, Error> {
-    frost::Identifier::try_from(member.get()).map_err(|error| Error::InvalidParticipant {
-        participant: member.get(),
-        reason: error.to_string(),
-    })
-}
-
 fn ensure_package_bound(package: &[u8]) -> Result<(), Error> {
     if package.len() > DKG_PACKAGE_MAX {
         return Err(Error::OversizedInput {
@@ -666,46 +668,17 @@ fn encode_secret_parts(secret: &[u8], public: &[u8]) -> Vec<u8> {
 }
 
 fn decode_secret_parts(encoded: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    if encoded.len() < 8 {
-        return Err(Error::malformed(
-            "sealed FROST DKG state",
-            "truncated state",
-        ));
-    }
-    let secret_len = u32::from_be_bytes(
-        encoded[..4]
-            .try_into()
-            .map_err(|_| Error::malformed("sealed FROST DKG state", "invalid secret length"))?,
-    ) as usize;
-    let public_len_offset = 4usize
-        .checked_add(secret_len)
-        .ok_or_else(|| Error::malformed("sealed FROST DKG state", "length overflow"))?;
-    let public_start = public_len_offset
-        .checked_add(4)
-        .ok_or_else(|| Error::malformed("sealed FROST DKG state", "length overflow"))?;
-    if public_start > encoded.len() {
-        return Err(Error::malformed(
-            "sealed FROST DKG state",
-            "truncated secret",
-        ));
-    }
-    let public_len = u32::from_be_bytes(
-        encoded[public_len_offset..public_start]
-            .try_into()
-            .map_err(|_| Error::malformed("sealed FROST DKG state", "invalid public length"))?,
-    ) as usize;
-    if public_start.checked_add(public_len) != Some(encoded.len()) {
-        return Err(Error::malformed(
-            "sealed FROST DKG state",
-            "payload length mismatch",
-        ));
-    }
-    ensure_package_bound(&encoded[4..public_len_offset])?;
-    ensure_package_bound(&encoded[public_start..])?;
-    Ok((
-        encoded[4..public_len_offset].to_vec(),
-        encoded[public_start..].to_vec(),
-    ))
+    let mut reader = Reader::new(encoded, "sealed FROST DKG state");
+    let secret_len = usize::try_from(reader.u32()?)
+        .map_err(|_| Error::malformed("sealed FROST DKG state", "length overflow"))?;
+    let secret = reader.bytes(secret_len)?;
+    let public_len = usize::try_from(reader.u32()?)
+        .map_err(|_| Error::malformed("sealed FROST DKG state", "length overflow"))?;
+    let public = reader.bytes(public_len)?;
+    reader.finish()?;
+    ensure_package_bound(secret)?;
+    ensure_package_bound(public)?;
+    Ok((secret.to_vec(), public.to_vec()))
 }
 
 fn encode_package(
@@ -732,40 +705,25 @@ fn decode_package(magic: &[u8; 8], encoded: &[u8]) -> Result<DecodedDkgPackage, 
             max: DKG_PACKAGE_MAX + 48,
         });
     }
-    if encoded.len() < 48 || &encoded[..8] != magic {
-        return Err(Error::malformed(
-            "FROST DKG wire package",
-            "truncated or wrong version",
-        ));
-    }
-    let binding = encoded[8..40]
-        .try_into()
-        .map_err(|_| Error::malformed("FROST DKG wire package", "invalid binding"))?;
-    let sender =
-        MemberId::new(u16::from_be_bytes(encoded[40..42].try_into().map_err(
-            |_| Error::malformed("FROST DKG wire package", "invalid sender"),
-        )?))?;
-    let receiver = u16::from_be_bytes(
-        encoded[42..44]
-            .try_into()
-            .map_err(|_| Error::malformed("FROST DKG wire package", "invalid receiver"))?,
-    );
-    let length = u32::from_be_bytes(
-        encoded[44..48]
-            .try_into()
-            .map_err(|_| Error::malformed("FROST DKG wire package", "invalid length"))?,
-    ) as usize;
-    if length > DKG_PACKAGE_MAX || encoded.len() != 48 + length {
+    let mut reader = Reader::new(encoded, "FROST DKG wire package");
+    reader.expect_magic(magic)?;
+    let binding = reader.array::<32>()?;
+    let sender = MemberId::new(reader.u16()?)?;
+    let receiver = match reader.u16()? {
+        0 => None,
+        value => Some(MemberId::new(value)?),
+    };
+    let length = usize::try_from(reader.u32()?)
+        .map_err(|_| Error::malformed("FROST DKG wire package", "length overflow"))?;
+    if length > DKG_PACKAGE_MAX {
         return Err(Error::malformed(
             "FROST DKG wire package",
             "payload length mismatch",
         ));
     }
-    let receiver = match receiver {
-        0 => None,
-        value => Some(MemberId::new(value)?),
-    };
-    Ok((binding, sender, receiver, encoded[48..].to_vec()))
+    let payload = reader.bytes(length)?.to_vec();
+    reader.finish()?;
+    Ok((binding, sender, receiver, payload))
 }
 
 #[cfg(test)]

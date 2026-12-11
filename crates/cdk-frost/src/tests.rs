@@ -1467,13 +1467,7 @@ fn durable_nonce_lifecycle_retries_attempts_and_cleanup_fail_closed() {
     )
     .is_err());
     let skipped_round_two = first_record
-        .transition(
-            NonceLifecycle::Consumed {
-                package_hash: [7; 32],
-            },
-            false,
-            None,
-        )
+        .transition(NonceLifecycle::Consumed { binding: [7; 32] }, false, None)
         .expect("construct invalid transition");
     assert!(stores[0]
         .compare_and_swap(&first_record, skipped_round_two)

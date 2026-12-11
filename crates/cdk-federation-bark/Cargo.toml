@@ -17,9 +17,7 @@ test-util = []
 async-trait.workspace = true
 bitcoin.workspace = true
 cdk-common = { workspace = true, default-features = false, features = ["federation", "mint"] }
-cdk-frost.workspace = true
-cdk-frost-bark.workspace = true
-cdk-frost-bip32.workspace = true
+cdk-frost = { workspace = true, features = ["bip32", "bark"] }
 ciborium.workspace = true
 lightning-invoice.workspace = true
 serde.workspace = true

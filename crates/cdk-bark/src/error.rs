@@ -8,7 +8,7 @@ use thiserror::Error;
 /// Variants intentionally carry only bounded field names and public state.
 /// External Bark errors are classified at their boundary instead of being
 /// retained, because their messages may contain endpoints or local paths.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Error {
     /// The local backend is disabled.
     #[error("federated Bark backend is disabled")]
@@ -136,8 +136,17 @@ pub enum Error {
     #[error("federated Bark receive observation failed")]
     ReceiveObservationFailed,
     /// Exact incoming claim planning failed closed.
-    #[error("federated Bark receive claim plan is invalid")]
-    ReceiveClaimPlanInvalid,
+    #[error("federated Bark receive claim plan is invalid: {reason}")]
+    ReceiveClaimPlanInvalid {
+        /// Bounded, redacted cause of the invalid claim plan or artifact.
+        reason: &'static str,
+    },
+    /// A canonical Bark digest, external identifier, or artifact could not be encoded or verified.
+    #[error("federated Bark artifact encoding is invalid: {reason}")]
+    InvalidArtifact {
+        /// Bounded, redacted cause of the artifact encoding failure.
+        reason: &'static str,
+    },
     /// Accepted public VTXOs cannot cover the outgoing amount and fee.
     #[error("federated Bark accepted balance is insufficient")]
     InsufficientAcceptedBalance,
@@ -192,6 +201,18 @@ pub enum Error {
 }
 
 impl Error {
+    /// Construct a redacted invalid-claim-plan error with bounded diagnostic context.
+    #[must_use]
+    pub const fn receive_claim_invalid(reason: &'static str) -> Self {
+        Self::ReceiveClaimPlanInvalid { reason }
+    }
+
+    /// Construct a redacted artifact-encoding error with bounded diagnostic context.
+    #[must_use]
+    pub const fn invalid_artifact(reason: &'static str) -> Self {
+        Self::InvalidArtifact { reason }
+    }
+
     /// Preserve this adapter's redacted diagnostic with federation operation context.
     ///
     /// This conversion does not classify an uncertain payment as failed or authorize a retry.

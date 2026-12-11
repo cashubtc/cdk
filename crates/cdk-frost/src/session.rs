@@ -14,11 +14,466 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Mutex;
 
-use crate::types::MAX_SIGNING_BATCH_SIZE;
-use crate::{
-    Error, NonceBurnReason, NonceLifecycle, NonceRecord, NonceReservation, NonceTransitionChain,
-    SigningSessionContext, SigningSessionId, SigningSlotId,
+use serde::{Deserialize, Serialize};
+
+use crate::types::{
+    ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch, SignatureMode,
+    MAX_SIGNING_BATCH_SIZE,
 };
+use crate::{
+    ApplicationRegistration, Error, MemberId, NonceBurnReason, NonceRecord, NonceTransitionChain,
+    RootKeyEpoch, SigningAuthorizationScope, SigningDerivation, SigningSessionContext,
+    SigningSessionId, SigningSlotId,
+};
+
+const MAX_DURABLE_RECORD_BYTES: usize = 512 * 1024;
+
+/// Result of atomically reserving a durable session record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reservation<R> {
+    /// A new record was inserted.
+    Inserted,
+    /// The exact session already exists and is returned for retry handling.
+    Existing(Box<R>),
+}
+
+/// Compact permanent evidence that a session and key cannot be replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTombstone<K, L> {
+    /// Session that remains permanently claimed.
+    pub session_id: SigningSessionId,
+    /// Authorization slot that remains permanently claimed for this attempt.
+    pub slot_id: SigningSlotId,
+    /// Key or commitment that remains permanently unusable.
+    pub key: K,
+    /// Terminal outcome retained after detail cleanup.
+    pub lifecycle: L,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TombstoneWire<L> {
+    session_id: [u8; 32],
+    slot_id: [u8; 32],
+    key: [u8; 32],
+    lifecycle: L,
+}
+
+pub(crate) fn encode_tombstone_wire<L>(
+    context: &SigningSessionContext,
+    key: [u8; 32],
+    lifecycle: &L,
+) -> Result<Vec<u8>, Error>
+where
+    L: Serialize + Clone,
+{
+    serde_json::to_vec(&TombstoneWire {
+        session_id: context.session_id().to_bytes(),
+        slot_id: context.slot_id().to_bytes(),
+        key,
+        lifecycle: lifecycle.clone(),
+    })
+    .map_err(|error| Error::NoncePersistence(error.to_string()))
+}
+
+/// Durable one-time signing-nonce lifecycle shared by ordinary FROST and virtual MuSig2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "data", rename_all = "snake_case")]
+pub enum SessionLifecycle {
+    /// Secret material has been generated and sealed.
+    Generated,
+    /// The authorization slot durably owns this nonce.
+    Reserved,
+    /// The public commitment may have left the participant.
+    CommitmentSent,
+    /// Round two is durably locked; secret material cannot be loaded again.
+    Signing {
+        /// Hash of the exact validated signing package or finalized transcript.
+        binding: [u8; 32],
+    },
+    /// A share or partial is durably cached for safe recovery.
+    ShareProduced {
+        /// Hash of the exact package or transcript used for the cached share.
+        binding: [u8; 32],
+    },
+    /// Terminal success; exact retries may return the cached share or partial.
+    Consumed {
+        /// Hash required for an exact idempotent retry.
+        binding: [u8; 32],
+    },
+    /// Terminal failure; this nonce can never be used again.
+    Burned {
+        /// Terminal reason the nonce became unusable.
+        reason: NonceBurnReason,
+    },
+}
+
+impl SessionLifecycle {
+    /// Whether this state permanently prevents use of secret nonce material.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Consumed { .. } | Self::Burned { .. })
+    }
+}
+
+pub(crate) fn validate_session_lifecycle_transition<S, P>(
+    expected: &SessionLifecycle,
+    replacement: &SessionLifecycle,
+    secret_unchanged: bool,
+    replacement_has_secret: bool,
+    expected_share: Option<&S>,
+    replacement_share: Option<&S>,
+    validate_produced_share: P,
+) -> bool
+where
+    S: PartialEq,
+    P: FnOnce(&[u8; 32], &S) -> bool,
+{
+    match (expected, replacement) {
+        (SessionLifecycle::Generated, SessionLifecycle::Reserved)
+        | (SessionLifecycle::Reserved, SessionLifecycle::CommitmentSent) => {
+            secret_unchanged && replacement_share.is_none()
+        }
+        (SessionLifecycle::CommitmentSent, SessionLifecycle::Signing { .. }) => {
+            !replacement_has_secret && replacement_share.is_none()
+        }
+        (
+            SessionLifecycle::Signing {
+                binding: expected_binding,
+            },
+            SessionLifecycle::ShareProduced {
+                binding: replacement_binding,
+            },
+        ) => {
+            expected_binding == replacement_binding
+                && !replacement_has_secret
+                && replacement_share
+                    .is_some_and(|share| validate_produced_share(expected_binding, share))
+        }
+        (
+            SessionLifecycle::ShareProduced {
+                binding: expected_binding,
+            },
+            SessionLifecycle::Consumed {
+                binding: replacement_binding,
+            },
+        ) => {
+            expected_binding == replacement_binding
+                && !replacement_has_secret
+                && replacement_share == expected_share
+        }
+        (lifecycle, SessionLifecycle::Burned { .. }) if !lifecycle.is_terminal() => {
+            !replacement_has_secret && replacement_share.is_none()
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SignatureModeWire {
+    Plain,
+    TaprootKeyPath { merkle_root: Option<[u8; 32]> },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordCommonWire {
+    federation_id: [u8; 32],
+    root_epoch: u64,
+    application_id: [u8; 32],
+    application_key_epoch: u64,
+    derivation_version: u16,
+    authorization_policy: [u8; 32],
+    derivation_context: [u8; 32],
+    derivation_tweaks: Vec<[u8; 32]>,
+    signature_mode: SignatureModeWire,
+    authorization_reference: [u8; 32],
+    message_commitment: [u8; 32],
+    attempt: u32,
+    signer_set: Vec<u16>,
+}
+
+impl RecordCommonWire {
+    pub(crate) fn from_parts(
+        context: &SigningSessionContext,
+        derivation: &SigningDerivation,
+    ) -> Self {
+        let registration = context.registration();
+        let signature_mode = match derivation.signature_mode() {
+            SignatureMode::Plain => SignatureModeWire::Plain,
+            SignatureMode::TaprootKeyPath { merkle_root } => {
+                SignatureModeWire::TaprootKeyPath { merkle_root }
+            }
+        };
+        Self {
+            federation_id: context.federation_id(),
+            root_epoch: context.root_epoch().get(),
+            application_id: registration.id().to_bytes(),
+            application_key_epoch: registration.key_epoch().get(),
+            derivation_version: registration.derivation_version().get(),
+            authorization_policy: registration.authorization_policy(),
+            derivation_context: derivation.context(),
+            derivation_tweaks: derivation.tweaks().to_vec(),
+            signature_mode,
+            authorization_reference: context.authorization_reference(),
+            message_commitment: context.message_commitment(),
+            attempt: context.attempt(),
+            signer_set: context
+                .signer_set()
+                .iter()
+                .map(|member| member.get())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn into_parts(
+        self,
+        protocol: crate::CustodyProtocol,
+    ) -> Result<(SigningSessionContext, SigningDerivation), Error> {
+        let registration = ApplicationRegistration::new(
+            ApplicationId::from_bytes(self.application_id)?,
+            ApplicationKeyEpoch::new(self.application_key_epoch)?,
+            ApplicationDerivationVersion::new(self.derivation_version)?,
+            self.authorization_policy,
+        )?;
+        let signature_mode = match self.signature_mode {
+            SignatureModeWire::Plain => SignatureMode::Plain,
+            SignatureModeWire::TaprootKeyPath { merkle_root } => {
+                SignatureMode::TaprootKeyPath { merkle_root }
+            }
+        };
+        if protocol != crate::CustodyProtocol::OrdinaryFrost
+            && signature_mode != SignatureMode::Plain
+        {
+            return Err(Error::malformed(
+                "durable protocol record",
+                "non-ordinary protocol requires plain signature mode",
+            ));
+        }
+        let derivation = SigningDerivation::new(
+            self.derivation_context,
+            self.derivation_tweaks,
+            signature_mode,
+        )?;
+        let scope = SigningAuthorizationScope::new(
+            self.federation_id,
+            RootKeyEpoch::new(self.root_epoch)?,
+            registration,
+            derivation.binding(),
+            self.authorization_reference,
+            self.message_commitment,
+        )?;
+        let signer_set = self
+            .signer_set
+            .into_iter()
+            .map(MemberId::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let context =
+            SigningSessionContext::new_for_protocol(scope, self.attempt, signer_set, protocol)?;
+        Ok((context, derivation))
+    }
+}
+
+pub(crate) fn bounded_encode(kind: &'static str, value: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| Error::NoncePersistence(error.to_string()))?;
+    if bytes.len() > MAX_DURABLE_RECORD_BYTES {
+        return Err(Error::OversizedInput {
+            kind,
+            max: MAX_DURABLE_RECORD_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn bounded_decode<T>(kind: &'static str, bytes: &[u8]) -> Result<T, Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if bytes.len() > MAX_DURABLE_RECORD_BYTES {
+        return Err(Error::OversizedInput {
+            kind,
+            max: MAX_DURABLE_RECORD_BYTES,
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|error| Error::malformed(kind, error))
+}
+
+macro_rules! impl_durable_nonce_store {
+    ($store:ty, $table:ident) => {
+        impl $crate::DurableNonceStore for $store {
+            fn activate_attempt(
+                &self,
+                context: &$crate::SigningSessionContext,
+            ) -> Result<(), $crate::Error> {
+                self.$table().activate_attempt(context)
+            }
+
+            fn reserve(
+                &self,
+                record: $crate::NonceRecord,
+            ) -> Result<$crate::NonceReservation, $crate::Error> {
+                self.$table().reserve(record)
+            }
+
+            fn commit_batch(
+                &self,
+                records: Vec<$crate::NonceRecord>,
+            ) -> Result<Vec<$crate::NonceReservation>, $crate::Error> {
+                self.$table().commit_nonce_batch(records)
+            }
+
+            fn load_nonce(
+                &self,
+                nonce_id: $crate::NonceId,
+            ) -> Result<Option<$crate::NonceRecord>, $crate::Error> {
+                self.$table().load_key(nonce_id)
+            }
+
+            fn load_nonces_batch(
+                &self,
+                nonce_ids: &[$crate::NonceId],
+            ) -> Result<Vec<Result<Option<$crate::NonceRecord>, $crate::Error>>, $crate::Error>
+            {
+                self.$table().load_keys_batch(nonce_ids)
+            }
+
+            fn load_session(
+                &self,
+                session_id: $crate::SigningSessionId,
+            ) -> Result<Option<$crate::NonceRecord>, $crate::Error> {
+                self.$table().load_session(session_id)
+            }
+
+            fn compare_and_swap(
+                &self,
+                expected: &$crate::NonceRecord,
+                replacement: $crate::NonceRecord,
+            ) -> Result<(), $crate::Error> {
+                self.$table().compare_and_swap(expected, replacement)
+            }
+
+            fn apply_batch_transitions(
+                &self,
+                chains: Vec<$crate::NonceTransitionChain>,
+            ) -> Result<(), $crate::Error> {
+                self.$table().apply_nonce_batch_transitions(chains)
+            }
+
+            fn burn_sessions_batch(
+                &self,
+                sessions: &[$crate::SigningSessionId],
+                reason: $crate::NonceBurnReason,
+            ) -> Result<(), $crate::Error> {
+                self.$table().burn_nonce_sessions_batch(sessions, reason)
+            }
+
+            fn nonterminal_records(&self) -> Result<Vec<$crate::NonceRecord>, $crate::Error> {
+                self.$table().nonterminal_records()
+            }
+
+            fn compact_terminal(&self, retain_detailed: usize) -> Result<usize, $crate::Error> {
+                self.$table().compact_terminal(retain_detailed)
+            }
+        }
+    };
+}
+
+macro_rules! impl_durable_protocol_store {
+    ($store:ty, $musig:ident, $dh:ident) => {
+        impl $crate::DurableProtocolStore for $store {
+            fn activate_virtual_musig_attempt(
+                &self,
+                context: &$crate::SigningSessionContext,
+            ) -> Result<(), $crate::Error> {
+                self.$musig().activate_attempt(context)
+            }
+
+            fn reserve_virtual_musig(
+                &self,
+                record: $crate::VirtualMusigRecord,
+            ) -> Result<$crate::VirtualMusigReservation, $crate::Error> {
+                self.$musig().reserve(record)
+            }
+
+            fn load_virtual_musig_nonce(
+                &self,
+                nonce_id: $crate::VirtualMusigNonceId,
+            ) -> Result<Option<$crate::VirtualMusigRecord>, $crate::Error> {
+                self.$musig().load_key(nonce_id)
+            }
+
+            fn load_virtual_musig_session(
+                &self,
+                session_id: $crate::SigningSessionId,
+            ) -> Result<Option<$crate::VirtualMusigRecord>, $crate::Error> {
+                self.$musig().load_session(session_id)
+            }
+
+            fn compare_and_swap_virtual_musig(
+                &self,
+                expected: &$crate::VirtualMusigRecord,
+                replacement: $crate::VirtualMusigRecord,
+            ) -> Result<(), $crate::Error> {
+                self.$musig().compare_and_swap(expected, replacement)
+            }
+
+            fn nonterminal_virtual_musig_records(
+                &self,
+            ) -> Result<Vec<$crate::VirtualMusigRecord>, $crate::Error> {
+                self.$musig().nonterminal_records()
+            }
+
+            fn compact_virtual_musig(
+                &self,
+                retain_detailed: usize,
+            ) -> Result<usize, $crate::Error> {
+                self.$musig().compact_terminal(retain_detailed)
+            }
+
+            fn activate_threshold_dh_attempt(
+                &self,
+                context: &$crate::SigningSessionContext,
+            ) -> Result<(), $crate::Error> {
+                self.$dh().activate_attempt(context)
+            }
+
+            fn reserve_threshold_dh(
+                &self,
+                record: $crate::ThresholdDhRecord,
+            ) -> Result<$crate::ThresholdDhReservation, $crate::Error> {
+                self.$dh().reserve(record)
+            }
+
+            fn load_threshold_dh_session(
+                &self,
+                session_id: $crate::SigningSessionId,
+            ) -> Result<Option<$crate::ThresholdDhRecord>, $crate::Error> {
+                self.$dh().load_session(session_id)
+            }
+
+            fn compare_and_swap_threshold_dh(
+                &self,
+                expected: &$crate::ThresholdDhRecord,
+                replacement: $crate::ThresholdDhRecord,
+            ) -> Result<(), $crate::Error> {
+                self.$dh().compare_and_swap(expected, replacement)
+            }
+
+            fn nonterminal_threshold_dh_records(
+                &self,
+            ) -> Result<Vec<$crate::ThresholdDhRecord>, $crate::Error> {
+                self.$dh().nonterminal_records()
+            }
+
+            fn compact_threshold_dh(&self, retain_detailed: usize) -> Result<usize, $crate::Error> {
+                self.$dh().compact_terminal(retain_detailed)
+            }
+        }
+    };
+}
+
+pub(crate) use {impl_durable_nonce_store, impl_durable_protocol_store};
 
 /// Every store failure whose error depends on the record kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +513,6 @@ pub(crate) trait SessionRecord: fmt::Debug + Clone + PartialEq + Sized {
     type Key: fmt::Debug + Copy + Ord;
     /// Compact replay evidence retained in memory after compaction.
     type Tombstone: fmt::Debug + Clone + PartialEq;
-    /// Public result of a reservation.
-    type Reservation;
 
     /// Whether the record key is the session identifier itself.
     ///
@@ -93,12 +546,6 @@ pub(crate) trait SessionRecord: fmt::Debug + Clone + PartialEq + Sized {
 
     /// Validate one exact compare-and-swap replacement.
     fn validate_transition(expected: &Self, replacement: &Self) -> Result<(), Error>;
-
-    /// Reservation result for a newly inserted record.
-    fn inserted() -> Self::Reservation;
-
-    /// Reservation result returning an existing record for retry handling.
-    fn existing(record: Self) -> Self::Reservation;
 
     /// Error reported for one failure.
     fn error(failure: Failure) -> Error;
@@ -197,20 +644,20 @@ where
         Ok(())
     }
 
-    fn reserve(&mut self, record: R) -> Result<R::Reservation, Error> {
+    fn reserve(&mut self, record: R) -> Result<Reservation<R>, Error> {
         let session_id = record.context().session_id();
         let slot_id = record.context().slot_id();
         let key = record.key();
         if R::KEYED_BY_SESSION {
             if let Some(existing) = self.records.get(&key) {
-                return Ok(R::existing(existing.clone()));
+                return Ok(Reservation::Existing(Box::new(existing.clone())));
             }
             if self.tombstones.contains_key(&key) {
                 return Err(R::error(Failure::SessionCompacted));
             }
         } else if let Some(existing_key) = self.sessions.get(&session_id) {
             return match self.records.get(existing_key) {
-                Some(existing) => Ok(R::existing(existing.clone())),
+                Some(existing) => Ok(Reservation::Existing(Box::new(existing.clone()))),
                 None => Err(R::error(Failure::SessionCompacted)),
             };
         }
@@ -230,7 +677,7 @@ where
         self.sessions.insert(session_id, key);
         self.active_slots.insert(slot_id, key);
         self.records.insert(key, record);
-        Ok(R::inserted())
+        Ok(Reservation::Inserted)
     }
 
     fn load_key(&self, key: R::Key) -> Result<Option<R>, Error> {
@@ -351,7 +798,7 @@ where
     }
 
     /// Reserve a new record, or return the exact existing session.
-    pub(crate) fn reserve(&self, record: R) -> Result<R::Reservation, Error> {
+    pub(crate) fn reserve(&self, record: R) -> Result<Reservation<R>, Error> {
         record.validate_new()?;
         self.with_table(|table| table.reserve(record))
     }
@@ -397,7 +844,7 @@ impl<S> MemoryStoreTable<'_, S, NonceRecord> {
     pub(crate) fn commit_nonce_batch(
         &self,
         records: Vec<NonceRecord>,
-    ) -> Result<Vec<NonceReservation>, Error> {
+    ) -> Result<Vec<Reservation<NonceRecord>>, Error> {
         validate_nonce_commit_batch(&records)?;
         self.with_table(|table| {
             let mut staged = table.clone();
@@ -405,20 +852,20 @@ impl<S> MemoryStoreTable<'_, S, NonceRecord> {
             for generated in records {
                 staged.activate_attempt(generated.context())?;
                 match staged.reserve(generated.clone())? {
-                    NonceReservation::Existing(existing) => {
+                    Reservation::Existing(existing) => {
                         validate_retryable_existing_nonce(&existing, &generated)?;
-                        reservations.push(NonceReservation::Existing(existing));
+                        reservations.push(Reservation::Existing(existing));
                     }
-                    NonceReservation::Inserted => {
+                    Reservation::Inserted => {
                         let reserved =
-                            generated.transition(NonceLifecycle::Reserved, true, None)?;
+                            generated.transition(SessionLifecycle::Reserved, true, None)?;
                         NonceRecord::validate_transition(&generated, &reserved)?;
                         staged.compare_and_swap(&generated, reserved.clone())?;
                         let sent =
-                            reserved.transition(NonceLifecycle::CommitmentSent, true, None)?;
+                            reserved.transition(SessionLifecycle::CommitmentSent, true, None)?;
                         NonceRecord::validate_transition(&reserved, &sent)?;
                         staged.compare_and_swap(&reserved, sent)?;
-                        reservations.push(NonceReservation::Inserted);
+                        reservations.push(Reservation::Inserted);
                     }
                 }
             }
@@ -436,21 +883,7 @@ impl<S> MemoryStoreTable<'_, S, NonceRecord> {
         self.with_table(|table| {
             let mut staged = table.clone();
             for chain in chains {
-                let expected = chain.expected();
-                let replacement = chain.final_record();
-                let key = expected.key();
-                let current = staged
-                    .records
-                    .get(&key)
-                    .ok_or_else(|| NonceRecord::error(Failure::RecordDisappeared))?;
-                if current != expected {
-                    return Err(NonceRecord::error(Failure::ChangedConcurrently));
-                }
-                if !expected.is_terminal() && replacement.is_terminal() {
-                    staged.active_slots.remove(&expected.context().slot_id());
-                    staged.terminal_order.push(key);
-                }
-                staged.records.insert(key, replacement.clone());
+                staged.compare_and_swap(chain.expected(), chain.final_record().clone())?;
             }
             *table = staged;
             Ok(())
@@ -473,7 +906,7 @@ impl<S> MemoryStoreTable<'_, S, NonceRecord> {
                 if record.is_terminal() {
                     continue;
                 }
-                let burned = record.transition(NonceLifecycle::Burned { reason }, false, None)?;
+                let burned = record.transition(SessionLifecycle::Burned { reason }, false, None)?;
                 NonceRecord::validate_transition(&record, &burned)?;
                 staged.compare_and_swap(&record, burned)?;
             }
@@ -521,7 +954,7 @@ pub(crate) fn validate_retryable_existing_nonce(
         || existing.derivation() != generated.derivation()
         || !matches!(
             existing.lifecycle(),
-            NonceLifecycle::CommitmentSent | NonceLifecycle::Consumed { .. }
+            SessionLifecycle::CommitmentSent | SessionLifecycle::Consumed { .. }
         )
     {
         return Err(Error::InvalidCommitment(

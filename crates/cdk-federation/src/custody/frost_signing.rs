@@ -55,6 +55,8 @@ use cdk::federation::{
 };
 use cdk::mint::{FederationRuntimeConfig, Mint};
 #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
+use cdk_frost::bip32::{FrostBip32, WalletBranch, WalletIndex};
+#[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
 use cdk_frost::DerivedPublicPackage;
 use cdk_frost::{
     AuthorizationRequest, NonceCommitment, ParticipantKeyManager, RedbNonceStore,
@@ -66,8 +68,6 @@ use cdk_frost::{
     VirtualMusigNonceCommitmentSet, VirtualMusigNonceId, VirtualMusigPartialShare,
     VirtualMusigTranscript,
 };
-#[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
-use cdk_frost_bip32::{FrostBip32, WalletBranch, WalletIndex};
 use sha2::{Digest, Sha256};
 
 use crate::FederationNode;
@@ -1427,13 +1427,13 @@ impl FederationFrostSigningRuntime {
         if let Some(bark) = cdk::federation::federation_bark_application(runtime.public_config())? {
             let derived = manager
                 .register_application(FederationBarkFrostRegistrationAdapter::new(&bark)?)?;
-            if derived.group_key() != bark.derived_group_key
-                || derived.verifying_shares().len() != bark.verification_shares.len()
+            if derived.group_key() != bark.derived_group_key()
+                || derived.verifying_shares().len() != bark.verification_shares().len()
                 || derived.verifying_shares().iter().any(|(member, share)| {
                     let Ok(member) = cdk::federation::MemberId::new(member.get()) else {
                         return true;
                     };
-                    bark.verification_shares.get(&member) != Some(share)
+                    bark.verification_shares().get(&member) != Some(share)
                 })
             {
                 return Err(anyhow::anyhow!(
@@ -2028,7 +2028,7 @@ impl FederationFrostSigningRuntime {
                     }
                     Ok(validated)
                 }
-                (Some(application), _) if first_app == application.application_id.to_bytes() => {
+                (Some(application), _) if first_app == application.application_id().to_bytes() => {
                     let mut validated = Vec::with_capacity(items.len());
                     for (_, context, authorization) in items {
                         validated.push(
@@ -2081,7 +2081,7 @@ impl FederationFrostSigningRuntime {
                 }
                 (Some(application), _)
                     if authorization.application_id().to_bytes()
-                        == application.application_id.to_bytes() =>
+                        == application.application_id().to_bytes() =>
                 {
                     self.validate_bark(mint, context, authorization, caller)
                         .await
@@ -2383,7 +2383,7 @@ async fn validate_bark_authorization(
         .ok_or_else(|| frost_invalid("FROST wallet configuration is unavailable"))?;
     let application = cdk::federation::federation_bark_application(public_config)?
         .ok_or_else(|| frost_invalid("Bark application configuration is unavailable"))?;
-    let adapter = cdk_frost_bark::FrostBark::new(
+    let adapter = cdk_frost::bark::FrostBark::new(
         application.derived_public_package(public_config, &wallet.root)?,
     )
     .map_err(|_| {
@@ -2392,7 +2392,7 @@ async fn validate_bark_authorization(
         ))
     })?;
     let server_pubkey =
-        cdk_common::bitcoin::secp256k1::PublicKey::from_slice(&application.ark_server_public_key)
+        cdk_common::bitcoin::secp256k1::PublicKey::from_slice(&application.ark_server_public_key())
             .map_err(|_| frost_invalid("Bark Ark server public key is invalid"))?;
     let validated_transcript = cdk_bark::validate_bark_signing_transcript(
         &plan,
@@ -2402,7 +2402,7 @@ async fn validate_bark_authorization(
         server_pubkey,
         &typed,
     )?;
-    let locator = cdk_frost_bark::BarkKeyLocator::vtxo(typed.reference.locator.index);
+    let locator = cdk_frost::bark::BarkKeyLocator::vtxo(typed.reference.locator.index);
     let derived = adapter
         .derive(locator)
         .map_err(|_| cdk::Error::from(frost_invalid("Bark VTXO key derivation failed")))?;

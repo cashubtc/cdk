@@ -31,7 +31,7 @@ federation = [
     # Canonical operations use the shared mint quote and payment types.
     "mint",
     "dep:cdk-frost",
-    "dep:cdk-frost-bip32",
+    "cdk-frost/bip32",
 ]
 
 [dependencies]
@@ -56,7 +56,6 @@ jsonwebtoken.workspace = true
 tonic = { workspace = true, optional = true }
 cdk-http-client = { workspace = true, default-features = false, optional = true }
 cdk-frost = { workspace = true, optional = true }
-cdk-frost-bip32 = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "test-util", "sync", "time"] }

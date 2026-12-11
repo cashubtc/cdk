@@ -13,13 +13,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cdk_common::federation::FEDERATION_MAX_DERIVATION_INDEX;
+use cdk_common::federation::{
+    FederationJournalEntry, FederationOperationId, MemberId, FEDERATION_MAX_DERIVATION_INDEX,
+};
 use cdk_federation_bark::{
-    FederationBarkActionId, FederationBarkActionRecord, FederationBarkDigest,
-    FederationBarkEvidencePhase, FederationBarkObservationRecord, FederationBarkObservationStatus,
-    FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkSemanticPhase,
-    FederationBarkTransitionRecord, FederationBarkVtxoId, FederationBarkVtxoRecord,
-    FederationBarkVtxoState,
+    validate_federation_bark_operation, FederationBarkActionId, FederationBarkActionRecord,
+    FederationBarkDigest, FederationBarkEvidencePhase, FederationBarkObservationRecord,
+    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkProjectionSnapshot,
+    FederationBarkSemanticPhase, FederationBarkTransitionRecord, FederationBarkVtxoId,
+    FederationBarkVtxoRecord, FederationBarkVtxoState,
 };
 use tokio::sync::RwLock;
 
@@ -261,6 +263,66 @@ impl IndexedBarkProjection {
                         && certificate.binding.phase == phase
             )
         })
+    }
+
+    /// Next monotonic observation epoch for `(action_id, observer)`, or `None` on overflow.
+    #[must_use]
+    pub fn next_observation_epoch(
+        &self,
+        action_id: FederationBarkActionId,
+        observer: MemberId,
+    ) -> Option<u64> {
+        self.observations_for_action(action_id)
+            .filter_map(|record| match &record.operation {
+                FederationBarkOperation::MemberObservation(observation)
+                    if observation.action_id == action_id && observation.observer == observer =>
+                {
+                    Some(observation.observation_epoch)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+    }
+
+    /// Resolve the operation ID authorizing `action`'s current custody attempt.
+    ///
+    /// Attempt one is authorized by `plan_entry`; any later attempt is authorized
+    /// only by the highest-index accepted `SigningAttemptAdvanced` transition.
+    #[must_use]
+    pub fn custody_authorization_operation_id(
+        &self,
+        action: &FederationBarkActionRecord,
+        plan_entry: &FederationJournalEntry,
+    ) -> Option<FederationOperationId> {
+        let FederationBarkOperation::ActionPlan(plan) =
+            validate_federation_bark_operation(&plan_entry.envelope.operation).ok()?
+        else {
+            return None;
+        };
+        if action.action_id != plan.action_id
+            || action.plan_operation_id != Some(plan_entry.operation_id)
+            || action.attempt < plan.attempt
+        {
+            return None;
+        }
+        if action.attempt == plan.attempt {
+            return Some(plan_entry.operation_id);
+        }
+        self.transitions_for_action(action.action_id)
+            .filter_map(|record| match &record.operation {
+                FederationBarkOperation::ActionTransition(transition)
+                    if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
+                        && transition.plan_operation_id == plan_entry.operation_id
+                        && transition.attempt == action.attempt =>
+                {
+                    Some((record.operation_index, record.operation_id))
+                }
+                _ => None,
+            })
+            .max_by_key(|(operation_index, _)| *operation_index)
+            .map(|(_, operation_id)| operation_id)
     }
 
     /// Highest allocated derivation locator index in the projection.

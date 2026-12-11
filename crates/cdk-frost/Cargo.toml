@@ -9,8 +9,14 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Application-neutral FROST key management for CDK federations"
 
+[features]
+default = []
+bip32 = ["dep:bitcoin"]
+bark = ["dep:bitcoin"]
+
 [dependencies]
 aes-gcm.workspace = true
+bitcoin = { workspace = true, optional = true }
 frost-secp256k1-tr.workspace = true
 k256.workspace = true
 musig2.workspace = true

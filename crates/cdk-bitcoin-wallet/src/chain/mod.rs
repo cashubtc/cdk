@@ -223,6 +223,64 @@ impl BroadcastFailure {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_already_known_broadcast_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("already in block chain")
+        || lower.contains("already in blockchain")
+        || lower.contains("already have transaction")
+        || lower.contains("txn-already-in-mempool")
+        || lower.contains("transaction already in mempool")
+        || (lower.contains("already")
+            && (lower.contains("known") || lower.contains("mempool") || lower.contains("chain")))
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_broadcast_error_message(message: &str) -> BroadcastErrorKind {
+    if is_already_known_broadcast_error(message) {
+        return BroadcastErrorKind::Unknown;
+    }
+
+    let lower = message.to_ascii_lowercase();
+
+    if lower.contains("dust")
+        || lower.contains("min relay")
+        || lower.contains("minrelay")
+        || lower.contains("mandatory-script-verify-flag-failed")
+        || lower.contains("non-mandatory-script-verify-flag")
+        || lower.contains("non-bip68-final")
+        || lower.contains("bad-txns")
+        || lower.contains("nonstandard")
+        || lower.contains("non-standard")
+        || lower.contains("insufficient fee")
+        || lower.contains("fee too low")
+        || lower.contains("mempool min fee")
+        || lower.contains("missing inputs")
+        || lower.contains("txn-mempool-conflict")
+        || lower.contains("replacement-adds-unconfirmed")
+    {
+        return BroadcastErrorKind::Rejected;
+    }
+
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("broken pipe")
+        || lower.contains("refused")
+        || lower.contains("reset")
+        || lower.contains("http")
+        || lower.contains("status 5")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("too many requests")
+    {
+        return BroadcastErrorKind::Transient;
+    }
+
+    BroadcastErrorKind::Unknown
+}
+
 impl ChainSource {
     pub(crate) fn initial_checkpoint(&self) -> Result<Option<BlockId>, Error> {
         match self {

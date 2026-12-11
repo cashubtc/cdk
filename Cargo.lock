@@ -1752,8 +1752,6 @@ dependencies = [
  "cdk-common",
  "cdk-federation-bark",
  "cdk-frost",
- "cdk-frost-bark",
- "cdk-frost-bip32",
  "futures",
  "rand_chacha 0.3.1",
  "redb",
@@ -1798,7 +1796,7 @@ dependencies = [
  "bdk_electrum 0.24.0",
  "bdk_esplora",
  "bdk_wallet 3.2.0",
- "cdk-common",
+ "cdk-frost",
  "serde",
  "serde_json",
  "tempfile",
@@ -1806,7 +1804,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1865,7 +1862,6 @@ dependencies = [
  "bitcoin",
  "cashu",
  "cdk-frost",
- "cdk-frost-bip32",
  "cdk-http-client",
  "cdk-prometheus",
  "criterion",
@@ -1957,8 +1953,6 @@ dependencies = [
  "cdk-fake-wallet",
  "cdk-federation-bark",
  "cdk-frost",
- "cdk-frost-bark",
- "cdk-frost-bip32",
  "cdk-http-client",
  "cdk-iroh",
  "cdk-prometheus",
@@ -1989,8 +1983,6 @@ dependencies = [
  "bitcoin",
  "cdk-common",
  "cdk-frost",
- "cdk-frost-bark",
- "cdk-frost-bip32",
  "ciborium",
  "lightning-invoice",
  "rand_chacha 0.3.1",
@@ -2078,28 +2070,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
-]
-
-[[package]]
-name = "cdk-frost-bark"
-version = "0.18.0"
-dependencies = [
- "bitcoin",
- "cdk-frost",
- "k256",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cdk-frost-bip32"
-version = "0.18.0"
-dependencies = [
- "bitcoin",
- "cdk-bitcoin-wallet",
- "cdk-frost",
- "sha2 0.10.9",
- "thiserror 2.0.21",
 ]
 
 [[package]]

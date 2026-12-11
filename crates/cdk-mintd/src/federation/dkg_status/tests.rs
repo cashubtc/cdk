@@ -878,15 +878,15 @@ fn completed_dual_dkg_registers_bark_under_the_same_sealed_root() {
         .as_ref()
         .expect("CDK on-chain application");
     assert_eq!(wallet.version, 3);
-    assert_eq!(bark.network, bitcoin::Network::Regtest);
-    assert_eq!(bark.ark_server_public_key, server.serialize());
-    assert_eq!(bark.policy, policy);
-    assert_eq!(bark.root_key_epoch, wallet.root.root_key_epoch);
+    assert_eq!(bark.network(), bitcoin::Network::Regtest);
+    assert_eq!(bark.ark_server_public_key(), server.serialize());
+    assert_eq!(*bark.policy(), policy);
+    assert_eq!(bark.root_key_epoch(), wallet.root.root_key_epoch);
     assert_eq!(recovery.network(), bitcoin::Network::Regtest);
     assert_eq!(recovery.root_key_epoch(), wallet.root.root_key_epoch);
-    assert_ne!(bark.derived_group_key, cdk_onchain.derived_group_key);
+    assert_ne!(bark.derived_group_key(), cdk_onchain.derived_group_key);
     assert_ne!(
-        bark.derived_group_key,
+        bark.derived_group_key(),
         recovery.extension().derived_group_key
     );
     assert_ne!(

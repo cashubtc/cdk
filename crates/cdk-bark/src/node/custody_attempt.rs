@@ -1,12 +1,13 @@
-//! Shared accepted-attempt lookup for Bark custody orchestration.
+//! Shared accepted-attempt lookup and signing-retry submission for Bark custody orchestration.
 
 use cdk::federation::{
-    FederationBarkActionRecord, FederationBarkOperation, FederationBarkSemanticPhase,
-    FederationJournalEntry,
+    FederationBarkActionRecord, FederationBarkOperation, FederationJournalEntry,
+    FederationPaymentAdvancement,
 };
 use cdk::mint::Mint;
 use cdk_common::database::mint::FederationJournalEntryKey;
 
+use super::FederatedBarkNode;
 use crate::IndexedBarkProjection;
 
 /// Resolve the consensus entry authorizing the action's current custody
@@ -18,37 +19,37 @@ pub async fn accepted_bark_custody_authorization(
     action: &FederationBarkActionRecord,
     plan_entry: &FederationJournalEntry,
 ) -> Result<FederationJournalEntry, cdk::Error> {
-    let FederationBarkOperation::ActionPlan(plan) =
-        super::bark_operation(&plan_entry.envelope.operation)?
-    else {
-        return Err(cdk::Error::Internal);
-    };
-    if action.action_id != plan.action_id
-        || action.plan_operation_id != Some(plan_entry.operation_id)
-        || action.attempt < plan.attempt
-    {
-        return Err(cdk::Error::Internal);
-    }
-    if action.attempt == plan.attempt {
+    let operation_id = projection
+        .custody_authorization_operation_id(action, plan_entry)
+        .ok_or(cdk::Error::Internal)?;
+    if operation_id == plan_entry.operation_id {
         return Ok(plan_entry.clone());
     }
-    let operation_id = projection
-        .transitions_for_action(action.action_id)
-        .filter_map(|record| match &record.operation {
-            FederationBarkOperation::ActionTransition(transition)
-                if transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
-                    && transition.plan_operation_id == plan_entry.operation_id
-                    && transition.attempt == action.attempt =>
-            {
-                Some((record.operation_index, record.operation_id))
-            }
-            _ => None,
-        })
-        .max_by_key(|(operation_index, _)| *operation_index)
-        .map(|(_, operation_id)| operation_id)
-        .ok_or(cdk::Error::Internal)?;
     mint.localstore()
         .get_federation_journal_entry(FederationJournalEntryKey::Operation(operation_id), None)
         .await?
         .ok_or(cdk::Error::Internal)
+}
+
+/// Submit a consensus-authorized `SigningAttemptAdvanced` retry for `action`
+/// when a required custody signer was unavailable.
+pub(super) async fn submit_bark_signing_retry(
+    state: &dyn FederatedBarkNode,
+    action: &FederationBarkActionRecord,
+    plan_entry: &FederationJournalEntry,
+    phase_label: &'static str,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let federation = state
+        .mint()
+        .federation_config()
+        .ok_or(cdk::Error::Internal)?;
+    let runtime = state.bark_runtime().ok_or(cdk::Error::Internal)?;
+    let retry = runtime
+        .advance_signing_attempt(action, plan_entry)
+        .map_err(|error| error.into_federation_error(phase_label, Some(plan_entry.operation_id)))?;
+    let envelope = federation.operation_envelope(super::bark_federation_operation(
+        FederationBarkOperation::ActionTransition(retry),
+    )?);
+    state.submit_envelope(envelope).await?.ensure_accepted()?;
+    Ok(FederationPaymentAdvancement::Progressed)
 }

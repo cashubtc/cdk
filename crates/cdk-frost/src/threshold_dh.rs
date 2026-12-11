@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 use frost_secp256k1_tr::rand_core::{CryptoRng, RngCore};
 use k256::elliptic_curve::bigint::U256;
 use k256::elliptic_curve::ops::Reduce;
-use k256::elliptic_curve::{Field, Group, PrimeField};
+use k256::elliptic_curve::{Group, PrimeField};
 use k256::{FieldBytes, ProjectivePoint, Scalar};
 use sha2::{Digest, Sha256};
 
-use crate::canonical::{point_from_bytes, point_to_bytes, scalar_from_bytes};
+use crate::canonical::{
+    lagrange_coefficient, point_from_bytes, point_to_bytes, random_nonzero_scalar,
+    scalar_from_bytes,
+};
 use crate::{DerivedSigningPublicPackage, Error, MemberId, SignatureMode, SigningSessionId};
 
 /// Exact operation-bound input for one threshold-DH contribution.
@@ -347,11 +350,7 @@ fn challenge(
     let mut hash = Sha256::new();
     hash.update(b"cdk/frost/threshold-dh-dleq/v1");
     hash.update(target.application().root_epoch().get().to_be_bytes());
-    let registration = target.application().registration();
-    hash.update(registration.id().to_bytes());
-    hash.update(registration.key_epoch().get().to_be_bytes());
-    hash.update(registration.derivation_version().get().to_be_bytes());
-    hash.update(registration.authorization_policy());
+    target.application().registration().update_hash(&mut hash);
     hash.update(target.derivation_binding());
     hash.update(target.internal_group_key());
     hash.update(request.session_id.to_bytes());
@@ -368,41 +367,4 @@ fn challenge(
     hash.update(commitment_s);
     let bytes: [u8; 32] = hash.finalize().into();
     <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(bytes))
-}
-
-fn lagrange_coefficient(participant: MemberId, signer_set: &[MemberId]) -> Result<Scalar, Error> {
-    if !signer_set.contains(&participant) {
-        return Err(Error::InvalidParticipant {
-            participant: participant.get(),
-            reason: "participant is absent from signer set".to_string(),
-        });
-    }
-    let own = Scalar::from(u64::from(participant.get()));
-    let mut numerator = Scalar::ONE;
-    let mut denominator = Scalar::ONE;
-    for other in signer_set
-        .iter()
-        .copied()
-        .filter(|member| *member != participant)
-    {
-        let other = Scalar::from(u64::from(other.get()));
-        numerator *= other;
-        denominator *= other - own;
-    }
-    let inverse = Option::<Scalar>::from(denominator.invert()).ok_or_else(|| {
-        Error::InvalidSigningSession("signer set has no Lagrange inverse".to_string())
-    })?;
-    Ok(numerator * inverse)
-}
-
-fn random_nonzero_scalar<R>(rng: &mut R) -> Scalar
-where
-    R: CryptoRng + RngCore,
-{
-    loop {
-        let scalar = Scalar::random(&mut *rng);
-        if !bool::from(scalar.is_zero()) {
-            return scalar;
-        }
-    }
 }

@@ -9,16 +9,18 @@ use async_trait::async_trait;
 use cdk::federation::{
     FederationAddressAllocation, FederationAddressAllocationScope, FederationAddressKeychain,
     FederationBarkActionId, FederationBarkActionKind, FederationBarkEvidencePhase,
-    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkProjectionSnapshot,
-    FederationBarkSemanticPhase, FederationChainObservationState, FederationJournalEntry,
-    FederationOperation, FederationOperationId, FederationOperationStatus,
+    FederationBarkOperation, FederationBarkSemanticPhase, FederationChainObservationState,
+    FederationJournalEntry, FederationOperation, FederationOperationId, FederationOperationStatus,
 };
 use cdk::mint::QuoteId;
 use cdk::nuts::MeltQuoteState;
 use cdk_common::database::mint::{FederationIndexRange, FederationJournalEntryKey};
 
 use super::FederatedBarkNode;
-use crate::{FederatedBarkRecoveryDriver, FederatedBarkRecoveryDriverError, FederatedBarkRuntime};
+use crate::{
+    FederatedBarkRecoveryDriver, FederatedBarkRecoveryDriverError, FederatedBarkRuntime,
+    IndexedBarkProjection,
+};
 
 const BARK_ROUTINE_MAINTENANCE_PAYMENT_QUIET_PERIOD: std::time::Duration =
     std::time::Duration::from_secs(30);
@@ -85,13 +87,13 @@ where
     async fn recovery_projection(
         &self,
         runtime: &Arc<FederatedBarkRuntime>,
-    ) -> Result<FederationBarkProjectionSnapshot, Self::Error> {
-        super::projection::federation_bark_recovery_projection(&self.node, runtime).await
+    ) -> Result<Arc<IndexedBarkProjection>, Self::Error> {
+        super::projection::federation_bark_recovery_indexed_projection(&self.node, runtime).await
     }
 
     async fn routine_payment_work_blocks(
         &self,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
     ) -> Result<bool, Self::Error> {
         routine_payment_work_blocks_maintenance(&self.node, projection).await
     }
@@ -185,9 +187,10 @@ where
 
 async fn routine_payment_work_blocks_maintenance(
     state: &dyn FederatedBarkNode,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
 ) -> Result<bool, cdk::Error> {
     if projection
+        .snapshot()
         .actions
         .iter()
         .any(|action| payment_action_blocks_routine_maintenance(projection, action))
@@ -205,7 +208,7 @@ async fn routine_payment_work_blocks_maintenance(
 
 async fn recent_receive_accounting_blocks_routine_maintenance(
     state: &dyn FederatedBarkNode,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     now: u64,
 ) -> Result<bool, cdk::Error> {
     let store = state.mint().localstore();
@@ -214,6 +217,7 @@ async fn recent_receive_accounting_blocks_routine_maintenance(
     };
     let journal_floor = recent_payment_journal_floor(tip.index);
     let quote_ids = projection
+        .snapshot()
         .actions
         .iter()
         .filter(|action| {
@@ -297,7 +301,7 @@ fn melt_quote_blocks_routine_maintenance(
 }
 
 fn payment_action_blocks_routine_maintenance(
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action: &cdk::federation::FederationBarkActionRecord,
 ) -> bool {
     if action.quote.is_none() {
@@ -312,22 +316,11 @@ fn payment_action_blocks_routine_maintenance(
         },
         _ => None,
     };
-    let accepted_evidence = projection.observations.iter().any(|record| {
-        matches!(
-            &record.operation,
-            FederationBarkOperation::MemberObservation(observation)
-                if observation.action_id == action.action_id
-                    && observation.status == FederationBarkObservationStatus::Accepted
-        )
-    });
-    let claimed_result_certified = projection.observations.iter().any(|record| {
-        matches!(
-            &record.operation,
-            FederationBarkOperation::EvidenceCertificate(certificate)
-                if certificate.binding.action_id == action.action_id
-                    && certificate.binding.phase == FederationBarkEvidencePhase::ReceiveClaimed
-        )
-    });
+    let accepted_evidence = projection.has_accepted_receive_observation(action.action_id);
+    let claimed_result_certified = projection.has_evidence_certificate(
+        action.action_id,
+        FederationBarkEvidencePhase::ReceiveClaimed,
+    );
     payment_state_blocks_routine_maintenance(
         action.phase,
         expires_at,

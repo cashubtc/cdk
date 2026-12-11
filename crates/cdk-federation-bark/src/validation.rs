@@ -6,19 +6,19 @@
 
 use std::collections::BTreeSet;
 
-use bitcoin::hashes::sha256::Hash as Sha256Hash;
-use bitcoin::hashes::Hash;
 use cdk_common::federation::{
     FederationError, FederationOperationId, MemberId, Result, FEDERATION_MAX_DERIVATION_INDEX,
 };
 use cdk_common::Amount;
 
+pub use crate::encoding::federation_bark_artifact;
+use crate::encoding::FederationBarkSendRevocationResult;
 use crate::{
     FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionRecord,
     FederationBarkActionTransition, FederationBarkArtifact, FederationBarkArtifactKind,
-    FederationBarkDigest, FederationBarkObservationRecord, FederationBarkObservationStatus,
-    FederationBarkOperation, FederationBarkSemanticPhase, FederationBarkVtxoRecord,
-    FederationBarkVtxoState,
+    FederationBarkObservationRecord, FederationBarkObservationStatus, FederationBarkOperation,
+    FederationBarkSemanticPhase, FederationBarkVtxoRecord, FederationBarkVtxoState,
+    FederationBarkVtxoTransition,
 };
 
 fn invalid_state(reason: &'static str) -> FederationError {
@@ -38,6 +38,95 @@ pub fn next_bark_locator_index(max_allocated: Option<u32>) -> Result<u32> {
     })
 }
 
+fn validate_transition_header_common(
+    action: &FederationBarkActionRecord,
+    plan_operation_id: FederationOperationId,
+    plan: &FederationBarkActionPlan,
+    transition: &FederationBarkActionTransition,
+    expected_kind: FederationBarkActionKind,
+    reason: &'static str,
+) -> Result<()> {
+    let expected_signers = action_custody_signers(action, plan)?;
+    if plan.kind != expected_kind
+        || action.action_id != plan.action_id
+        || action.quote != plan.quote
+        || action.payment_hash != plan.payment_hash
+        || transition.action_id != plan.action_id
+        || transition.quote != plan.quote
+        || transition.payment_hash != plan.payment_hash
+        || transition.plan_operation_id != plan_operation_id
+        || transition.actor != action.actor
+        || transition.attempt != action.attempt
+        || transition.signer_set != expected_signers
+    {
+        return Err(invalid_state(reason));
+    }
+    Ok(())
+}
+
+struct InputMutationSpec {
+    expected_state: FederationBarkVtxoState,
+    require_input_match: bool,
+    coverage_err: &'static str,
+    missing_vtxo_err: &'static str,
+    missing_mutation_err: &'static str,
+    mismatch_err: &'static str,
+}
+
+/// Verify that every planned input exists in `expected_state` reserved for `plan.action_id`
+/// and matches its corresponding VTXO transition in `transition`.
+fn validate_plan_input_mutations<F>(
+    vtxos: &[FederationBarkVtxoRecord],
+    plan: &FederationBarkActionPlan,
+    transition: &FederationBarkActionTransition,
+    spec: &InputMutationSpec,
+    mutation_filter: F,
+) -> Result<Vec<FederationBarkArtifact>>
+where
+    F: Fn(&FederationBarkVtxoTransition) -> bool,
+{
+    let expected_inputs = plan
+        .inputs
+        .iter()
+        .map(|input| input.vtxo_id)
+        .collect::<BTreeSet<_>>();
+    let matched_inputs = transition
+        .vtxo_transitions
+        .iter()
+        .filter(|mutation| mutation_filter(mutation))
+        .map(|mutation| mutation.vtxo_id)
+        .collect::<BTreeSet<_>>();
+    if expected_inputs.is_empty() || expected_inputs != matched_inputs {
+        return Err(invalid_state(spec.coverage_err));
+    }
+    let mut input_artifacts = Vec::with_capacity(plan.inputs.len());
+    for input in &plan.inputs {
+        let record = vtxos
+            .iter()
+            .find(|record| record.vtxo_id == input.vtxo_id)
+            .ok_or_else(|| invalid_state(spec.missing_vtxo_err))?;
+        let mutation = transition
+            .vtxo_transitions
+            .iter()
+            .find(|mutation| mutation.vtxo_id == input.vtxo_id)
+            .ok_or_else(|| invalid_state(spec.missing_mutation_err))?;
+        let plan_matches = !spec.require_input_match
+            || (record.locator == input.locator && record.amount == input.amount);
+        if record.state != spec.expected_state
+            || record.reservation_action_id != Some(plan.action_id)
+            || !plan_matches
+            || mutation.locator != record.locator
+            || mutation.amount != record.amount
+            || mutation.expiry_height != record.expiry_height
+            || mutation.artifact_hash != record.artifact.hash
+        {
+            return Err(invalid_state(spec.mismatch_err));
+        }
+        input_artifacts.push(record.artifact.clone());
+    }
+    Ok(input_artifacts)
+}
+
 /// Check that a maintenance transition continues its accepted plan and custody attempt.
 pub fn validate_maintenance_transition_header(
     action: &FederationBarkActionRecord,
@@ -46,21 +135,19 @@ pub fn validate_maintenance_transition_header(
     transition: &FederationBarkActionTransition,
     expected_kind: FederationBarkActionKind,
 ) -> Result<()> {
-    let expected_signers = action_custody_signers(action, plan)?;
-    if plan.kind != expected_kind
-        || transition.action_id != plan.action_id
-        || transition.quote.is_some()
-        || transition.plan_operation_id != plan_operation_id
-        || transition.payment_hash.is_some()
-        || transition.actor != action.actor
-        || transition.attempt != action.attempt
-        || transition.signer_set != expected_signers
+    validate_transition_header_common(
+        action,
+        plan_operation_id,
+        plan,
+        transition,
+        expected_kind,
+        "maintenance transition differs from its accepted plan",
+    )?;
+    if plan.quote.is_some()
+        || plan.payment_hash.is_some()
         || transition.external_id != plan.external_id
         || transition.request_hash
             != FederationBarkOperation::ActionPlan(plan.clone()).commitment()?
-        || action.action_id != plan.action_id
-        || action.quote.is_some()
-        || action.payment_hash.is_some()
     {
         return Err(invalid_state(
             "maintenance transition differs from its accepted plan",
@@ -113,49 +200,23 @@ pub fn validate_refresh_completed_result(
     plan: &FederationBarkActionPlan,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_inputs = plan
-        .inputs
-        .iter()
-        .map(|input| input.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    let spent_inputs = transition
-        .vtxo_transitions
-        .iter()
-        .filter(|mutation| {
+    validate_plan_input_mutations(
+        vtxos,
+        plan,
+        transition,
+        &InputMutationSpec {
+            expected_state: FederationBarkVtxoState::Reserved,
+            require_input_match: true,
+            coverage_err: "refresh result does not spend every accepted input",
+            missing_vtxo_err: "refresh reserved input is missing",
+            missing_mutation_err: "refresh input mutation is missing",
+            mismatch_err: "refresh result differs from its accepted reservation",
+        },
+        |mutation| {
             mutation.previous_state == Some(FederationBarkVtxoState::Reserved)
                 && mutation.new_state == FederationBarkVtxoState::Spent
-        })
-        .map(|mutation| mutation.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    if expected_inputs != spent_inputs {
-        return Err(invalid_state(
-            "refresh result does not spend every accepted input",
-        ));
-    }
-    for input in &plan.inputs {
-        let record = vtxos
-            .iter()
-            .find(|record| record.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("refresh reserved input is missing"))?;
-        let mutation = transition
-            .vtxo_transitions
-            .iter()
-            .find(|mutation| mutation.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("refresh input mutation is missing"))?;
-        if record.state != FederationBarkVtxoState::Reserved
-            || record.reservation_action_id != Some(plan.action_id)
-            || record.locator != input.locator
-            || record.amount != input.amount
-            || mutation.locator != input.locator
-            || mutation.amount != input.amount
-            || mutation.expiry_height != record.expiry_height
-            || mutation.artifact_hash != record.artifact.hash
-        {
-            return Err(invalid_state(
-                "refresh result differs from its accepted reservation",
-            ));
-        }
-    }
+        },
+    )?;
     let output = plan
         .outputs
         .first()
@@ -196,43 +257,20 @@ pub fn validate_exit_registered_result(
     plan: &FederationBarkActionPlan,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_inputs = plan
-        .inputs
-        .iter()
-        .map(|input| input.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    let exiting = transition
-        .vtxo_transitions
-        .iter()
-        .map(|mutation| mutation.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    if expected_inputs != exiting {
-        return Err(invalid_state(
-            "exit registration does not transition every accepted input",
-        ));
-    }
-    for input in &plan.inputs {
-        let record = vtxos
-            .iter()
-            .find(|record| record.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("exit reserved input is missing"))?;
-        let mutation = transition
-            .vtxo_transitions
-            .iter()
-            .find(|mutation| mutation.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("exit input mutation is missing"))?;
-        if record.state != FederationBarkVtxoState::Reserved
-            || record.reservation_action_id != Some(plan.action_id)
-            || mutation.locator != record.locator
-            || mutation.amount != record.amount
-            || mutation.expiry_height != record.expiry_height
-            || mutation.artifact_hash != record.artifact.hash
-        {
-            return Err(invalid_state(
-                "exit registration differs from its accepted reservation",
-            ));
-        }
-    }
+    validate_plan_input_mutations(
+        vtxos,
+        plan,
+        transition,
+        &InputMutationSpec {
+            expected_state: FederationBarkVtxoState::Reserved,
+            require_input_match: false,
+            coverage_err: "exit registration does not transition every accepted input",
+            missing_vtxo_err: "exit reserved input is missing",
+            missing_mutation_err: "exit input mutation is missing",
+            mismatch_err: "exit registration differs from its accepted reservation",
+        },
+        |_| true,
+    )?;
     validate_exit_transaction_artifacts(plan, transition, false)
 }
 
@@ -251,43 +289,20 @@ pub fn validate_exit_confirmed_result(
     published: &FederationBarkActionTransition,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_inputs = plan
-        .inputs
-        .iter()
-        .map(|input| input.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    let exited = transition
-        .vtxo_transitions
-        .iter()
-        .map(|mutation| mutation.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    if expected_inputs != exited {
-        return Err(invalid_state(
-            "exit confirmation does not finalize every accepted input",
-        ));
-    }
-    for input in &plan.inputs {
-        let record = vtxos
-            .iter()
-            .find(|record| record.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("exiting input is missing"))?;
-        let mutation = transition
-            .vtxo_transitions
-            .iter()
-            .find(|mutation| mutation.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("exit confirmation mutation is missing"))?;
-        if record.state != FederationBarkVtxoState::Exiting
-            || record.reservation_action_id != Some(plan.action_id)
-            || mutation.locator != record.locator
-            || mutation.amount != record.amount
-            || mutation.expiry_height != record.expiry_height
-            || mutation.artifact_hash != record.artifact.hash
-        {
-            return Err(invalid_state(
-                "exit confirmation differs from its exiting reservation",
-            ));
-        }
-    }
+    validate_plan_input_mutations(
+        vtxos,
+        plan,
+        transition,
+        &InputMutationSpec {
+            expected_state: FederationBarkVtxoState::Exiting,
+            require_input_match: false,
+            coverage_err: "exit confirmation does not finalize every accepted input",
+            missing_vtxo_err: "exiting input is missing",
+            missing_mutation_err: "exit confirmation mutation is missing",
+            mismatch_err: "exit confirmation differs from its exiting reservation",
+        },
+        |_| true,
+    )?;
     let published_transactions = published
         .artifacts
         .iter()
@@ -355,22 +370,18 @@ pub fn validate_receive_claim_transition_header(
     plan: &FederationBarkActionPlan,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_signers = action_custody_signers(action, plan)?;
-    if plan.kind != FederationBarkActionKind::IncomingClaim
-        || action.effective_phase() != FederationBarkSemanticPhase::ReceivePreimageDisclosed
+    validate_transition_header_common(
+        action,
+        plan_operation_id,
+        plan,
+        transition,
+        FederationBarkActionKind::IncomingClaim,
+        "claim result differs from its accepted custody attempt",
+    )?;
+    if action.effective_phase() != FederationBarkSemanticPhase::ReceivePreimageDisclosed
         || action.plan_operation_id != Some(plan_operation_id)
-        || action.action_id != plan.action_id
-        || action.quote != plan.quote
-        || action.payment_hash != plan.payment_hash
         || transition.phase != FederationBarkSemanticPhase::ReceiveClaimed
-        || transition.plan_operation_id != plan_operation_id
         || transition.predecessor_operation_id != action.latest_operation_id
-        || transition.action_id != action.action_id
-        || transition.quote != action.quote
-        || transition.payment_hash != action.payment_hash
-        || transition.actor != action.actor
-        || transition.attempt != action.attempt
-        || transition.signer_set != expected_signers
     {
         return Err(invalid_state(
             "claim result differs from its accepted custody attempt",
@@ -386,20 +397,15 @@ pub fn validate_send_transition_header(
     plan: &FederationBarkActionPlan,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_signers = action_custody_signers(action, plan)?;
-    if plan.kind != FederationBarkActionKind::LightningSend
-        || transition.action_id != plan.action_id
-        || transition.quote != plan.quote
-        || transition.plan_operation_id != plan_operation_id
-        || transition.payment_hash != plan.payment_hash
-        || transition.actor != action.actor
-        || transition.attempt != action.attempt
-        || transition.signer_set != expected_signers
-        || transition.external_id != plan.external_id
-        || action.action_id != plan.action_id
-        || action.quote != plan.quote
-        || action.payment_hash != plan.payment_hash
-    {
+    validate_transition_header_common(
+        action,
+        plan_operation_id,
+        plan,
+        transition,
+        FederationBarkActionKind::LightningSend,
+        "outgoing transition differs from its accepted send bindings",
+    )?;
+    if transition.external_id != plan.external_id {
         return Err(invalid_state(
             "outgoing transition differs from its accepted send bindings",
         ));
@@ -425,69 +431,29 @@ pub fn action_custody_signers<'a>(
     }
 }
 
-/// Artifact of the given kind whose hash commits to its bytes.
-pub fn federation_bark_artifact(
-    kind: FederationBarkArtifactKind,
-    bytes: Vec<u8>,
-) -> Result<FederationBarkArtifact> {
-    Ok(FederationBarkArtifact {
-        kind,
-        hash: FederationBarkDigest::from_bytes(Sha256Hash::hash(&bytes).to_byte_array())?,
-        bytes,
-    })
-}
-
 /// Check that a revocation result returns every accepted HTLC input to custody.
 pub fn validate_revocation_completed_result(
     vtxos: &[FederationBarkVtxoRecord],
     plan: &FederationBarkActionPlan,
     transition: &FederationBarkActionTransition,
 ) -> Result<()> {
-    let expected_inputs = plan
-        .inputs
-        .iter()
-        .map(|input| input.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    let spent_inputs = transition
-        .vtxo_transitions
-        .iter()
-        .filter(|mutation| {
+    let mut expected_artifacts = validate_plan_input_mutations(
+        vtxos,
+        plan,
+        transition,
+        &InputMutationSpec {
+            expected_state: FederationBarkVtxoState::Reserved,
+            require_input_match: true,
+            coverage_err: "revocation result does not spend every accepted HTLC",
+            missing_vtxo_err: "reserved revocation input is missing",
+            missing_mutation_err: "revocation input mutation is missing",
+            mismatch_err: "revocation input differs from its accepted reservation",
+        },
+        |mutation| {
             mutation.previous_state == Some(FederationBarkVtxoState::Reserved)
                 && mutation.new_state == FederationBarkVtxoState::Spent
-        })
-        .map(|mutation| mutation.vtxo_id)
-        .collect::<BTreeSet<_>>();
-    if expected_inputs.is_empty() || spent_inputs != expected_inputs {
-        return Err(invalid_state(
-            "revocation result does not spend every accepted HTLC",
-        ));
-    }
-    let mut expected_artifacts = Vec::new();
-    for input in &plan.inputs {
-        let record = vtxos
-            .iter()
-            .find(|record| record.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("reserved revocation input is missing"))?;
-        let mutation = transition
-            .vtxo_transitions
-            .iter()
-            .find(|mutation| mutation.vtxo_id == input.vtxo_id)
-            .ok_or_else(|| invalid_state("revocation input mutation is missing"))?;
-        if record.state != FederationBarkVtxoState::Reserved
-            || record.reservation_action_id != Some(plan.action_id)
-            || record.locator != input.locator
-            || record.amount != input.amount
-            || mutation.locator != input.locator
-            || mutation.amount != input.amount
-            || mutation.expiry_height != record.expiry_height
-            || mutation.artifact_hash != record.artifact.hash
-        {
-            return Err(invalid_state(
-                "revocation input differs from its accepted reservation",
-            ));
-        }
-        expected_artifacts.push(record.artifact.clone());
-    }
+        },
+    )?;
     let output = plan
         .outputs
         .first()
@@ -507,32 +473,7 @@ pub fn validate_revocation_completed_result(
         ));
     }
     let mut recovered = Amount::ZERO;
-    let mut result_bytes = b"cdk/bark/send-revocation-result/v1".to_vec();
-    result_bytes.extend_from_slice(&plan.action_id.to_bytes());
-    result_bytes.extend_from_slice(
-        &FederationBarkOperation::ActionPlan(plan.clone())
-            .commitment()?
-            .to_bytes(),
-    );
-    result_bytes.extend_from_slice(
-        &plan
-            .payment_hash
-            .ok_or_else(|| invalid_state("revocation payment hash is missing"))?
-            .to_bytes(),
-    );
-    result_bytes.extend_from_slice(
-        &u32::try_from(plan.inputs.len())
-            .map_err(|_| invalid_state("too many revocation inputs"))?
-            .to_be_bytes(),
-    );
-    for input in &plan.inputs {
-        result_bytes.extend_from_slice(&input.vtxo_id.to_bytes());
-    }
-    result_bytes.extend_from_slice(
-        &u32::try_from(outputs.len())
-            .map_err(|_| invalid_state("too many revocation outputs"))?
-            .to_be_bytes(),
-    );
+    let mut output_vtxos = Vec::with_capacity(outputs.len());
     for mutation in outputs {
         if mutation.locator != output.locator {
             return Err(invalid_state(
@@ -549,12 +490,7 @@ pub fn validate_revocation_completed_result(
         if artifacts.next().is_some() {
             return Err(invalid_state("revocation output artifact is ambiguous"));
         }
-        result_bytes.extend_from_slice(
-            &u64::try_from(artifact.bytes.len())
-                .map_err(|_| invalid_state("revocation output artifact is oversized"))?
-                .to_be_bytes(),
-        );
-        result_bytes.extend_from_slice(&artifact.bytes);
+        output_vtxos.push(artifact.bytes.clone());
         recovered = recovered
             .checked_add(mutation.amount)
             .ok_or_else(|| invalid_state("revocation output amount overflow"))?;
@@ -565,6 +501,16 @@ pub fn validate_revocation_completed_result(
             "revocation result does not conserve the accepted HTLC value",
         ));
     }
+    let result_bytes = FederationBarkSendRevocationResult {
+        action_id: plan.action_id,
+        request_commitment: FederationBarkOperation::ActionPlan(plan.clone()).commitment()?,
+        payment_hash: plan
+            .payment_hash
+            .ok_or_else(|| invalid_state("revocation payment hash is missing"))?,
+        input_vtxo_ids: plan.inputs.iter().map(|input| input.vtxo_id).collect(),
+        output_vtxos,
+    }
+    .encode()?;
     let result = federation_bark_artifact(FederationBarkArtifactKind::ArkResult, result_bytes)?;
     if result.hash != transition.result_hash {
         return Err(invalid_state(

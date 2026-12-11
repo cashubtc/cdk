@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bitcoin::consensus::deserialize as deserialize_transaction;
 use bitcoin::{ScriptBuf, Transaction};
-use cdk_bitcoin_wallet::FederatedDescriptorWalletKeychain;
+use cdk_bitcoin_wallet::FederatedWalletKeychain;
 use cdk_common::federation::{
     FederationAddressAllocation, FederationAddressAllocationScope, FederationAddressKeychain,
     FederationAllocatedAddressRef, FederationChainObservationState, FederationJournalEntry,
@@ -14,16 +14,15 @@ use cdk_common::federation::{
 };
 use cdk_federation_bark::{
     federation_bark_cpfp_allocation_quote, federation_bark_exit_allocation_quote,
-    federation_bark_refresh_requires_recovery, validate_federation_bark_operation,
-    FederationBarkActionId, FederationBarkActionPlan, FederationBarkActionRecord,
-    FederationBarkArtifactKind, FederationBarkDigest, FederationBarkObservationStatus,
-    FederationBarkOperation, FederationBarkProjectionSnapshot, FederationBarkSemanticPhase,
+    federation_bark_refresh_requires_recovery, FederationBarkActionId, FederationBarkActionPlan,
+    FederationBarkActionRecord, FederationBarkArtifactKind, FederationBarkDigest,
+    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkSemanticPhase,
 };
 use thiserror::Error as ThisError;
 
 use crate::{
     Error, FederatedBarkDegradedReason, FederatedBarkExitOutcome, FederatedBarkRefreshOutcome,
-    FederatedBarkRuntime,
+    FederatedBarkRuntime, IndexedBarkProjection,
 };
 
 /// One side-effect boundary selected from the accepted Bark projection.
@@ -97,12 +96,12 @@ pub trait FederatedBarkRecoveryHost: Send + Sync + 'static {
     async fn recovery_projection(
         &self,
         runtime: &Arc<FederatedBarkRuntime>,
-    ) -> Result<FederationBarkProjectionSnapshot, Self::Error>;
+    ) -> Result<Arc<IndexedBarkProjection>, Self::Error>;
 
     /// Check whether ordinary payment work currently blocks routine maintenance.
     async fn routine_payment_work_blocks(
         &self,
-        projection: &FederationBarkProjectionSnapshot,
+        projection: &IndexedBarkProjection,
     ) -> Result<bool, Self::Error>;
 
     /// Load one accepted or rejected journal entry by exact operation id.
@@ -146,7 +145,7 @@ pub trait FederatedBarkRecoveryHost: Send + Sync + 'static {
 pub(crate) async fn execute_recovery_step<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: FederationBarkProjectionSnapshot,
+    projection: Arc<IndexedBarkProjection>,
     step: FederatedBarkRecoveryStep,
     operator_requested: bool,
 ) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
@@ -170,7 +169,7 @@ where
             return Ok(0);
         }
         let Some(plan) = runtime
-            .propose_refresh(&projection)
+            .propose_refresh(projection.snapshot())
             .await
             .map_err(FederatedBarkRecoveryDriverError::backend)?
         else {
@@ -196,9 +195,7 @@ where
         .action_id()
         .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
     let action = projection
-        .actions
-        .iter()
-        .find(|action| action.action_id == action_id)
+        .action(action_id)
         .cloned()
         .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
 
@@ -263,7 +260,7 @@ impl FederatedBarkRecoveryStep {
 async fn execute_refresh<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: FederationBarkProjectionSnapshot,
+    projection: Arc<IndexedBarkProjection>,
     action: FederationBarkActionRecord,
     operator_requested: bool,
     controls: crate::FederatedBarkMaintenanceControls,
@@ -301,13 +298,13 @@ where
         return Ok(0);
     }
     runtime
-        .apply_refresh_plan(&projection, &plan)
+        .apply_refresh_plan(projection.snapshot(), &plan)
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
 
     if should_auto_escalate_refresh_to_exit(&action, controls)
         && runtime
-            .emergency_exit_due(&projection, &plan_entry)
+            .emergency_exit_due(projection.snapshot(), &plan_entry)
             .await
             .map_err(FederatedBarkRecoveryDriverError::backend)?
     {
@@ -334,7 +331,7 @@ where
     let authorization_entry =
         accepted_custody_authorization(host, &projection, &action, &plan_entry).await?;
     match runtime
-        .execute_refresh(&projection, &plan_entry, &authorization_entry)
+        .execute_refresh(projection.snapshot(), &plan_entry, &authorization_entry)
         .await
     {
         Ok(FederatedBarkRefreshOutcome::Pending) => Ok(0),
@@ -352,7 +349,7 @@ where
 async fn execute_exit_plan<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: FederationBarkProjectionSnapshot,
+    projection: Arc<IndexedBarkProjection>,
     action: FederationBarkActionRecord,
 ) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
 where
@@ -367,7 +364,7 @@ where
     .await?;
     let plan = maintenance_plan(&plan_entry)?;
     runtime
-        .apply_emergency_exit_plan(&projection, &plan)
+        .apply_emergency_exit_plan(projection.snapshot(), &plan)
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
     if submit_trigger_observation(host, runtime, &projection, &plan_entry).await? {
@@ -426,7 +423,7 @@ where
         let local_script = runtime
             .recovery_wallet()
             .peek_federated_script(
-                FederatedDescriptorWalletKeychain::Internal,
+                FederatedWalletKeychain::Internal,
                 allocation.derivation_index,
             )
             .await;
@@ -466,7 +463,7 @@ where
         .clear_degraded(FederatedBarkDegradedReason::RecoveryFeeReserveInsufficient)
         .await;
     let transition = runtime
-        .register_emergency_exit(&projection, &action, &plan_entry, &package_set)
+        .register_emergency_exit(projection.snapshot(), &action, &plan_entry, &package_set)
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
     host.submit_operation(FederationBarkOperation::ActionTransition(transition))
@@ -477,7 +474,7 @@ where
 async fn execute_registered_exit<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: FederationBarkProjectionSnapshot,
+    projection: Arc<IndexedBarkProjection>,
     action: FederationBarkActionRecord,
 ) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
 where
@@ -485,7 +482,7 @@ where
 {
     let (plan_entry, registered_entry) = exit_entries(host, &projection, action.action_id).await?;
     runtime
-        .apply_emergency_exit_registered(&projection, &plan_entry, &registered_entry)
+        .apply_emergency_exit_registered(projection.snapshot(), &plan_entry, &registered_entry)
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
     if action.actor != runtime.member_id() {
@@ -517,7 +514,7 @@ where
         accepted_custody_authorization(host, &projection, &action, &plan_entry).await?;
     match runtime
         .publish_emergency_exit(
-            &projection,
+            projection.snapshot(),
             &plan_entry,
             &registered_entry,
             &authorization_entry,
@@ -541,7 +538,7 @@ where
 async fn execute_published_exit<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: FederationBarkProjectionSnapshot,
+    projection: Arc<IndexedBarkProjection>,
     action: FederationBarkActionRecord,
 ) -> Result<usize, FederatedBarkRecoveryDriverError<H::Error>>
 where
@@ -575,7 +572,7 @@ where
     }
     let Some(transition) = runtime
         .confirm_emergency_exit(
-            &projection,
+            projection.snapshot(),
             &action,
             &plan_entry,
             &registered_entry,
@@ -594,7 +591,7 @@ where
 async fn propose_exit<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action: &FederationBarkActionRecord,
     refresh_plan_entry: &FederationJournalEntry,
     operator_requested: bool,
@@ -625,7 +622,7 @@ where
         .map_err(FederatedBarkRecoveryDriverError::backend)?;
     let plan = runtime
         .propose_emergency_exit(
-            projection,
+            projection.snapshot(),
             action,
             refresh_plan_entry,
             FederationAllocatedAddressRef {
@@ -686,7 +683,7 @@ where
 async fn submit_trigger_observation<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     plan_entry: &FederationJournalEntry,
 ) -> Result<bool, FederatedBarkRecoveryDriverError<H::Error>>
 where
@@ -696,9 +693,11 @@ where
     if maintenance_trigger_observers(projection, &plan).contains(&runtime.member_id()) {
         return Ok(false);
     }
-    let epoch = next_observation_epoch(projection, plan.action_id, runtime.member_id())?;
+    let epoch = projection
+        .next_observation_epoch(plan.action_id, runtime.member_id())
+        .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
     let Some(observation) = runtime
-        .observe_maintenance_trigger(projection, plan_entry, epoch)
+        .observe_maintenance_trigger(projection.snapshot(), plan_entry, epoch)
         .await
         .map_err(FederatedBarkRecoveryDriverError::backend)?
     else {
@@ -713,7 +712,7 @@ where
 async fn submit_confirmation_observation<H>(
     host: &H,
     runtime: &Arc<FederatedBarkRuntime>,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     plan_entry: &FederationJournalEntry,
     registered_entry: &FederationJournalEntry,
     published_entry: &FederationJournalEntry,
@@ -722,21 +721,26 @@ where
     H: FederatedBarkRecoveryHost,
 {
     let plan = maintenance_plan(plan_entry)?;
-    if projection.observations.iter().any(|record| {
-        matches!(
-            &record.operation,
-            FederationBarkOperation::MemberObservation(observation)
-                if observation.action_id == plan.action_id
-                    && observation.observer == runtime.member_id()
-                    && observation.status == FederationBarkObservationStatus::Succeeded
-        )
-    }) {
+    if projection
+        .observations_for_action(plan.action_id)
+        .any(|record| {
+            matches!(
+                &record.operation,
+                FederationBarkOperation::MemberObservation(observation)
+                    if observation.action_id == plan.action_id
+                        && observation.observer == runtime.member_id()
+                        && observation.status == FederationBarkObservationStatus::Succeeded
+            )
+        })
+    {
         return Ok(false);
     }
-    let epoch = next_observation_epoch(projection, plan.action_id, runtime.member_id())?;
+    let epoch = projection
+        .next_observation_epoch(plan.action_id, runtime.member_id())
+        .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
     let Some(observation) = runtime
         .observe_emergency_exit_confirmation(
-            projection,
+            projection.snapshot(),
             plan_entry,
             registered_entry,
             published_entry,
@@ -755,40 +759,19 @@ where
 
 async fn accepted_custody_authorization<H>(
     host: &H,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action: &FederationBarkActionRecord,
     plan_entry: &FederationJournalEntry,
 ) -> Result<FederationJournalEntry, FederatedBarkRecoveryDriverError<H::Error>>
 where
     H: FederatedBarkRecoveryHost,
 {
-    let plan = maintenance_plan(plan_entry)?;
-    if action.action_id != plan.action_id
-        || action.plan_operation_id != Some(plan_entry.operation_id)
-        || action.attempt < plan.attempt
-    {
-        return Err(FederatedBarkRecoveryDriverError::InvalidAcceptedState);
-    }
-    if action.attempt == plan.attempt {
+    let operation_id = projection
+        .custody_authorization_operation_id(action, plan_entry)
+        .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
+    if operation_id == plan_entry.operation_id {
         return Ok(plan_entry.clone());
     }
-    let operation_id = projection
-        .transitions
-        .iter()
-        .filter_map(|record| match &record.operation {
-            FederationBarkOperation::ActionTransition(transition)
-                if record.action_id == action.action_id
-                    && transition.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
-                    && transition.plan_operation_id == plan_entry.operation_id
-                    && transition.attempt == action.attempt =>
-            {
-                Some((record.operation_index, record.operation_id))
-            }
-            _ => None,
-        })
-        .max_by_key(|(operation_index, _)| *operation_index)
-        .map(|(_, operation_id)| operation_id)
-        .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
     host.journal_entry(operation_id)
         .await
         .map_err(FederatedBarkRecoveryDriverError::host)?
@@ -797,7 +780,7 @@ where
 
 async fn exit_entries<H>(
     host: &H,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action_id: FederationBarkActionId,
 ) -> Result<
     (FederationJournalEntry, FederationJournalEntry),
@@ -826,7 +809,7 @@ where
 
 async fn maintenance_entry<H>(
     host: &H,
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action_id: FederationBarkActionId,
     phase: FederationBarkSemanticPhase,
 ) -> Result<FederationJournalEntry, FederatedBarkRecoveryDriverError<H::Error>>
@@ -834,9 +817,7 @@ where
     H: FederatedBarkRecoveryHost,
 {
     let operation_id = projection
-        .transitions
-        .iter()
-        .find(|record| record.action_id == action_id && record.phase == phase)
+        .first_transition_for_phase(action_id, phase)
         .map(|record| record.operation_id)
         .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)?;
     host.journal_entry(operation_id)
@@ -852,10 +833,8 @@ fn maintenance_plan<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    match validate_federation_bark_operation(&entry.envelope.operation) {
-        Ok(FederationBarkOperation::ActionPlan(plan)) => Ok(plan),
-        _ => Err(FederatedBarkRecoveryDriverError::InvalidAcceptedState),
-    }
+    crate::runtime::accepted_plan(entry, None, Error::MaintenanceReconciliationFailed)
+        .map_err(|_| FederatedBarkRecoveryDriverError::InvalidAcceptedState)
 }
 
 fn maintenance_transition<E>(
@@ -865,24 +844,19 @@ fn maintenance_transition<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    match validate_federation_bark_operation(&entry.envelope.operation) {
-        Ok(FederationBarkOperation::ActionTransition(transition)) if transition.phase == phase => {
-            Ok(transition)
-        }
-        _ => Err(FederatedBarkRecoveryDriverError::InvalidAcceptedState),
-    }
+    crate::runtime::accepted_transition(entry, phase, Error::MaintenanceReconciliationFailed)
+        .map_err(|_| FederatedBarkRecoveryDriverError::InvalidAcceptedState)
 }
 
 fn maintenance_trigger_observers(
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     plan: &FederationBarkActionPlan,
 ) -> BTreeSet<MemberId> {
     let commitment = FederationBarkOperation::ActionPlan(plan.clone())
         .commitment()
         .ok();
     projection
-        .observations
-        .iter()
+        .observations_for_action(plan.action_id)
         .filter_map(|record| match &record.operation {
             FederationBarkOperation::MemberObservation(observation)
                 if observation.action_id == plan.action_id
@@ -897,12 +871,12 @@ fn maintenance_trigger_observers(
 }
 
 fn has_confirmation_quorum(
-    projection: &FederationBarkProjectionSnapshot,
+    projection: &IndexedBarkProjection,
     action_id: FederationBarkActionId,
     threshold: u16,
 ) -> bool {
     let mut by_result = BTreeMap::<FederationBarkDigest, BTreeSet<MemberId>>::new();
-    for record in &projection.observations {
+    for record in projection.observations_for_action(action_id) {
         let FederationBarkOperation::MemberObservation(observation) = &record.operation else {
             continue;
         };
@@ -926,31 +900,6 @@ fn should_auto_escalate_refresh_to_exit(
 ) -> bool {
     action.effective_phase() == FederationBarkSemanticPhase::RefreshPlanned
         && controls.automatic_emergency_exit
-}
-
-fn next_observation_epoch<E>(
-    projection: &FederationBarkProjectionSnapshot,
-    action_id: FederationBarkActionId,
-    member_id: MemberId,
-) -> Result<u64, FederatedBarkRecoveryDriverError<E>>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    projection
-        .observations
-        .iter()
-        .filter_map(|record| match &record.operation {
-            FederationBarkOperation::MemberObservation(observation)
-                if observation.action_id == action_id && observation.observer == member_id =>
-            {
-                Some(observation.observation_epoch)
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(FederatedBarkRecoveryDriverError::InvalidAcceptedState)
 }
 
 #[cfg(test)]

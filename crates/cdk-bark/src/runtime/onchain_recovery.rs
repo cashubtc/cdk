@@ -1,6 +1,6 @@
 //! Onchain recovery operations.
 
-use super::{accepted_maintenance_plan, accepted_send_transition, FederatedBarkRuntime};
+use super::{accepted_plan, accepted_transition, FederatedBarkRuntime};
 use crate::Error;
 use bitcoin::consensus::deserialize as deserialize_transaction;
 use bitcoin::{FeeRate, ScriptBuf, Transaction, Weight, Witness};
@@ -16,11 +16,11 @@ use cdk_federation_bark::{
     FederationBarkRecoveryFrostAuthorization, FederationBarkRecoveryInput,
     FederationBarkSemanticPhase, FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
 };
+use cdk_frost::bip32::{FrostBip32, WalletBranch, WalletIndex};
 use cdk_frost::{
     AuthorizationRequest, CustodyProtocol, RootKeyEpoch, SigningAuthorizationScope,
     SigningSessionContext,
 };
-use cdk_frost_bip32::{FrostBip32, WalletBranch, WalletIndex};
 use std::collections::BTreeMap;
 
 impl FederatedBarkRuntime {
@@ -78,15 +78,18 @@ impl FederatedBarkRuntime {
     pub async fn prepare_registered_cpfp_packages(
         &self,
         action: &FederationBarkActionRecord,
-        accepted_plan: &FederationJournalEntry,
+        accepted_plan_entry: &FederationJournalEntry,
         chain_state: &FederationChainObservationState,
         change_allocations: &[FederationAllocatedAddressRef],
     ) -> Result<FederationBarkCpfpPackageSet, Error> {
-        let plan =
-            accepted_maintenance_plan(accepted_plan, FederationBarkActionKind::EmergencyExit)?;
+        let plan = accepted_plan(
+            accepted_plan_entry,
+            Some(FederationBarkActionKind::EmergencyExit),
+            Error::MaintenanceReconciliationFailed,
+        )?;
         if action.action_id != plan.action_id
             || action.actor != self.member_id
-            || action.plan_operation_id != Some(accepted_plan.operation_id)
+            || action.plan_operation_id != Some(accepted_plan_entry.operation_id)
         {
             return Err(Error::MaintenanceExecutionFailed);
         }
@@ -277,7 +280,7 @@ impl FederatedBarkRuntime {
         }
         FederationBarkCpfpPackageSet::new(
             plan.action_id,
-            accepted_plan.operation_id,
+            accepted_plan_entry.operation_id,
             action.actor,
             action.attempt,
             federation_bark_signer_set_for_attempt(&self.federation, action.attempt)
@@ -297,9 +300,10 @@ impl FederatedBarkRuntime {
         if registered_entry.status() != FederationOperationStatus::Applied {
             return Err(Error::MaintenanceExecutionFailed);
         }
-        let registered = accepted_send_transition(
+        let registered = accepted_transition(
             registered_entry,
             FederationBarkSemanticPhase::ExitRegistered,
+            Error::MaintenanceExecutionFailed,
         )?;
         let package_sets = registered
             .artifacts

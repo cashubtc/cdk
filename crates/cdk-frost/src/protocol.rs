@@ -5,56 +5,33 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::nonce::CustodyProtocol;
-use crate::session::{Failure, MemorySessionTable, MemoryStoreTable, SessionRecord};
+use crate::session::{
+    bounded_decode, bounded_encode, impl_durable_protocol_store,
+    validate_session_lifecycle_transition, Failure, MemorySessionTable, MemoryStoreTable,
+    RecordCommonWire, Reservation, SessionLifecycle, SessionRecord, SessionTombstone,
+};
 use crate::{
-    ApplicationDerivationVersion, ApplicationId, ApplicationKeyEpoch, ApplicationRegistration,
-    EncryptedSecret, Error, MemberId, MemoryNonceStore, NonceBurnReason, RootKeyEpoch,
-    SignatureMode, SigningAuthorizationScope, SigningDerivation, SigningSessionContext,
-    SigningSessionId, SigningSlotId, ThresholdDhProof, ThresholdDhShare,
-    VirtualMusigNonceCommitment, VirtualMusigNonceId, VirtualMusigPartialShare,
+    EncryptedSecret, Error, MemberId, MemoryNonceStore, NonceBurnReason, SigningDerivation,
+    SigningSessionContext, SigningSessionId, ThresholdDhShare, VirtualMusigNonceCommitment,
+    VirtualMusigNonceId, VirtualMusigPartialShare,
 };
 
 const PROTOCOL_RECORD_VERSION: u16 = 1;
-const MAX_PROTOCOL_RECORD_BYTES: usize = 512 * 1024;
 
 /// Durable virtual MuSig2 nonce lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "data", rename_all = "snake_case")]
-pub enum VirtualMusigLifecycle {
-    /// Secret nonce material has been generated and sealed.
-    Generated,
-    /// The authorization slot durably owns this nonce.
-    Reserved,
-    /// The public nonce may have left the participant.
-    CommitmentSent,
-    /// Final signing is durably locked and the secret cannot be loaded again.
-    PartialSigning {
-        /// Hash of the exact finalized BIP327 transcript.
-        transcript_binding: [u8; 32],
-    },
-    /// A verified partial is durably cached for safe recovery.
-    PartialProduced {
-        /// Hash of the exact finalized BIP327 transcript.
-        transcript_binding: [u8; 32],
-    },
-    /// Terminal success; an exact retry may return the cached partial.
-    Consumed {
-        /// Hash required for an exact idempotent retry.
-        transcript_binding: [u8; 32],
-    },
-    /// Terminal failure; this nonce can never be used again.
-    Burned {
-        /// Reason the nonce became unusable.
-        reason: NonceBurnReason,
-    },
-}
+pub type VirtualMusigLifecycle = SessionLifecycle;
 
-impl VirtualMusigLifecycle {
-    /// Whether this state permanently prevents secret nonce use.
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Consumed { .. } | Self::Burned { .. })
-    }
-}
+/// Result of atomically reserving a virtual MuSig2 session.
+pub type VirtualMusigReservation = Reservation<VirtualMusigRecord>;
+
+/// Compact evidence that a virtual MuSig2 nonce cannot be replayed.
+pub type VirtualMusigTombstone = SessionTombstone<VirtualMusigNonceId, VirtualMusigLifecycle>;
+
+/// Result of atomically reserving a threshold-DH request.
+pub type ThresholdDhReservation = Reservation<ThresholdDhRecord>;
+
+/// Compact evidence that a threshold-DH request remains terminal.
+pub type ThresholdDhTombstone = SessionTombstone<[u8; 32], ThresholdDhLifecycle>;
 
 /// Participant-local encrypted virtual MuSig2 record.
 #[derive(Clone, PartialEq, Eq)]
@@ -164,13 +141,16 @@ impl VirtualMusigRecord {
     pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let wire = VirtualMusigRecordWire {
             version: PROTOCOL_RECORD_VERSION,
-            common: ProtocolRecordCommonWire::from_parts(&self.context, &self.derivation),
+            common: RecordCommonWire::from_parts(&self.context, &self.derivation),
             nonce_id: self.nonce_id().to_bytes(),
             participant: self.commitment.participant().get(),
             public_nonce: self.commitment.public_nonce().to_vec(),
             lifecycle: self.lifecycle.clone(),
             encrypted_nonce: self.encrypted_nonce.as_ref().map(EncryptedSecret::to_bytes),
-            cached_partial: self.cached_partial.as_ref().map(PartialShareWire::from),
+            cached_partial: self
+                .cached_partial
+                .as_ref()
+                .map(VirtualMusigPartialShare::encode),
             revision: self.revision,
         };
         bounded_encode("virtual MuSig2 record", &wire)
@@ -202,7 +182,8 @@ impl VirtualMusigRecord {
             .transpose()?;
         let cached_partial = wire
             .cached_partial
-            .map(PartialShareWire::into_share)
+            .as_deref()
+            .map(VirtualMusigPartialShare::decode)
             .transpose()?;
         validate_virtual_payload(
             &wire.lifecycle,
@@ -220,28 +201,6 @@ impl VirtualMusigRecord {
             revision: wire.revision,
         })
     }
-}
-
-/// Result of atomically reserving a virtual MuSig2 session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VirtualMusigReservation {
-    /// A new generated record was inserted.
-    Inserted,
-    /// The exact session already exists for retry handling.
-    Existing(Box<VirtualMusigRecord>),
-}
-
-/// Compact evidence that a virtual MuSig2 nonce cannot be replayed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualMusigTombstone {
-    /// Claimed protocol session.
-    pub session_id: SigningSessionId,
-    /// Claimed authorization slot.
-    pub slot_id: SigningSlotId,
-    /// Permanently unusable nonce identifier.
-    pub nonce_id: VirtualMusigNonceId,
-    /// Terminal outcome retained after detail cleanup.
-    pub lifecycle: VirtualMusigLifecycle,
 }
 
 /// Durable threshold-DH request lifecycle.
@@ -360,10 +319,10 @@ impl ThresholdDhRecord {
     pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let wire = ThresholdDhRecordWire {
             version: PROTOCOL_RECORD_VERSION,
-            common: ProtocolRecordCommonWire::from_parts(&self.context, &self.derivation),
+            common: RecordCommonWire::from_parts(&self.context, &self.derivation),
             request_binding: self.request_binding,
             lifecycle: self.lifecycle.clone(),
-            cached_result: self.cached_result.as_ref().map(DhShareWire::from),
+            cached_result: self.cached_result.as_ref().map(ThresholdDhShare::encode),
             revision: self.revision,
         };
         bounded_encode("threshold-DH record", &wire)
@@ -380,7 +339,8 @@ impl ThresholdDhRecord {
         let (context, derivation) = wire.common.into_parts(CustodyProtocol::ThresholdDh)?;
         let cached_result = wire
             .cached_result
-            .map(DhShareWire::into_share)
+            .as_deref()
+            .map(ThresholdDhShare::decode)
             .transpose()?;
         let valid = match &wire.lifecycle {
             ThresholdDhLifecycle::Pending | ThresholdDhLifecycle::Burned { .. } => {
@@ -406,28 +366,6 @@ impl ThresholdDhRecord {
             revision: wire.revision,
         })
     }
-}
-
-/// Result of atomically reserving a threshold-DH request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThresholdDhReservation {
-    /// A new pending audit record was inserted.
-    Inserted,
-    /// The exact session already exists for retry handling.
-    Existing(Box<ThresholdDhRecord>),
-}
-
-/// Compact evidence that a threshold-DH request remains terminal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThresholdDhTombstone {
-    /// Claimed protocol session.
-    pub session_id: SigningSessionId,
-    /// Claimed authorization slot.
-    pub slot_id: SigningSlotId,
-    /// Exact request commitment.
-    pub request_binding: [u8; 32],
-    /// Terminal outcome retained after detail cleanup.
-    pub lifecycle: ThresholdDhLifecycle,
 }
 
 /// Durable protocol ledger shared by every registered application.
@@ -506,89 +444,11 @@ impl MemoryNonceStore {
     }
 }
 
-impl DurableProtocolStore for MemoryNonceStore {
-    fn activate_virtual_musig_attempt(&self, context: &SigningSessionContext) -> Result<(), Error> {
-        self.virtual_musig_table().activate_attempt(context)
-    }
-
-    fn reserve_virtual_musig(
-        &self,
-        record: VirtualMusigRecord,
-    ) -> Result<VirtualMusigReservation, Error> {
-        self.virtual_musig_table().reserve(record)
-    }
-
-    fn load_virtual_musig_nonce(
-        &self,
-        nonce_id: VirtualMusigNonceId,
-    ) -> Result<Option<VirtualMusigRecord>, Error> {
-        self.virtual_musig_table().load_key(nonce_id)
-    }
-
-    fn load_virtual_musig_session(
-        &self,
-        session_id: SigningSessionId,
-    ) -> Result<Option<VirtualMusigRecord>, Error> {
-        self.virtual_musig_table().load_session(session_id)
-    }
-
-    fn compare_and_swap_virtual_musig(
-        &self,
-        expected: &VirtualMusigRecord,
-        replacement: VirtualMusigRecord,
-    ) -> Result<(), Error> {
-        self.virtual_musig_table()
-            .compare_and_swap(expected, replacement)
-    }
-
-    fn nonterminal_virtual_musig_records(&self) -> Result<Vec<VirtualMusigRecord>, Error> {
-        self.virtual_musig_table().nonterminal_records()
-    }
-
-    fn compact_virtual_musig(&self, retain_detailed: usize) -> Result<usize, Error> {
-        self.virtual_musig_table().compact_terminal(retain_detailed)
-    }
-
-    fn activate_threshold_dh_attempt(&self, context: &SigningSessionContext) -> Result<(), Error> {
-        self.threshold_dh_table().activate_attempt(context)
-    }
-
-    fn reserve_threshold_dh(
-        &self,
-        record: ThresholdDhRecord,
-    ) -> Result<ThresholdDhReservation, Error> {
-        self.threshold_dh_table().reserve(record)
-    }
-
-    fn load_threshold_dh_session(
-        &self,
-        session_id: SigningSessionId,
-    ) -> Result<Option<ThresholdDhRecord>, Error> {
-        self.threshold_dh_table().load_session(session_id)
-    }
-
-    fn compare_and_swap_threshold_dh(
-        &self,
-        expected: &ThresholdDhRecord,
-        replacement: ThresholdDhRecord,
-    ) -> Result<(), Error> {
-        self.threshold_dh_table()
-            .compare_and_swap(expected, replacement)
-    }
-
-    fn nonterminal_threshold_dh_records(&self) -> Result<Vec<ThresholdDhRecord>, Error> {
-        self.threshold_dh_table().nonterminal_records()
-    }
-
-    fn compact_threshold_dh(&self, retain_detailed: usize) -> Result<usize, Error> {
-        self.threshold_dh_table().compact_terminal(retain_detailed)
-    }
-}
+impl_durable_protocol_store!(MemoryNonceStore, virtual_musig_table, threshold_dh_table);
 
 impl SessionRecord for VirtualMusigRecord {
     type Key = VirtualMusigNonceId;
     type Tombstone = VirtualMusigTombstone;
-    type Reservation = VirtualMusigReservation;
 
     const KEYED_BY_SESSION: bool = false;
 
@@ -609,10 +469,10 @@ impl SessionRecord for VirtualMusigRecord {
     }
 
     fn tombstone(&self) -> VirtualMusigTombstone {
-        VirtualMusigTombstone {
+        SessionTombstone {
             session_id: self.context.session_id(),
             slot_id: self.context.slot_id(),
-            nonce_id: self.nonce_id(),
+            key: self.nonce_id(),
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -637,14 +497,6 @@ impl SessionRecord for VirtualMusigRecord {
 
     fn validate_transition(expected: &Self, replacement: &Self) -> Result<(), Error> {
         validate_virtual_transition(expected, replacement)
-    }
-
-    fn inserted() -> VirtualMusigReservation {
-        VirtualMusigReservation::Inserted
-    }
-
-    fn existing(record: Self) -> VirtualMusigReservation {
-        VirtualMusigReservation::Existing(Box::new(record))
     }
 
     fn error(failure: Failure) -> Error {
@@ -682,7 +534,6 @@ impl SessionRecord for VirtualMusigRecord {
 impl SessionRecord for ThresholdDhRecord {
     type Key = SigningSessionId;
     type Tombstone = ThresholdDhTombstone;
-    type Reservation = ThresholdDhReservation;
 
     const KEYED_BY_SESSION: bool = true;
 
@@ -703,10 +554,10 @@ impl SessionRecord for ThresholdDhRecord {
     }
 
     fn tombstone(&self) -> ThresholdDhTombstone {
-        ThresholdDhTombstone {
+        SessionTombstone {
             session_id: self.context.session_id(),
             slot_id: self.context.slot_id(),
-            request_binding: self.request_binding,
+            key: self.request_binding,
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -730,14 +581,6 @@ impl SessionRecord for ThresholdDhRecord {
 
     fn validate_transition(expected: &Self, replacement: &Self) -> Result<(), Error> {
         validate_dh_transition(expected, replacement)
-    }
-
-    fn inserted() -> ThresholdDhReservation {
-        ThresholdDhReservation::Inserted
-    }
-
-    fn existing(record: Self) -> ThresholdDhReservation {
-        ThresholdDhReservation::Existing(Box::new(record))
     }
 
     fn error(failure: Failure) -> Error {
@@ -797,47 +640,18 @@ pub(crate) fn validate_virtual_transition(
             "invalid virtual MuSig2 compare-and-swap replacement".to_string(),
         ));
     }
-    let valid = match (&expected.lifecycle, &replacement.lifecycle) {
-        (VirtualMusigLifecycle::Generated, VirtualMusigLifecycle::Reserved)
-        | (VirtualMusigLifecycle::Reserved, VirtualMusigLifecycle::CommitmentSent) => {
-            replacement.encrypted_nonce == expected.encrypted_nonce
-                && replacement.cached_partial.is_none()
-        }
-        (VirtualMusigLifecycle::CommitmentSent, VirtualMusigLifecycle::PartialSigning { .. }) => {
-            replacement.encrypted_nonce.is_none() && replacement.cached_partial.is_none()
-        }
-        (
-            VirtualMusigLifecycle::PartialSigning {
-                transcript_binding: expected_binding,
-            },
-            VirtualMusigLifecycle::PartialProduced {
-                transcript_binding: replacement_binding,
-            },
-        ) => {
-            expected_binding == replacement_binding
-                && replacement.encrypted_nonce.is_none()
-                && replacement.cached_partial.as_ref().is_some_and(|partial| {
-                    partial.transcript_binding() == *expected_binding
-                        && partial.session_id() == expected.context.session_id()
-                })
-        }
-        (
-            VirtualMusigLifecycle::PartialProduced {
-                transcript_binding: expected_binding,
-            },
-            VirtualMusigLifecycle::Consumed {
-                transcript_binding: replacement_binding,
-            },
-        ) => {
-            expected_binding == replacement_binding
-                && replacement.encrypted_nonce.is_none()
-                && replacement.cached_partial == expected.cached_partial
-        }
-        (lifecycle, VirtualMusigLifecycle::Burned { .. }) if !lifecycle.is_terminal() => {
-            replacement.encrypted_nonce.is_none() && replacement.cached_partial.is_none()
-        }
-        _ => false,
-    };
+    let valid = validate_session_lifecycle_transition(
+        &expected.lifecycle,
+        &replacement.lifecycle,
+        replacement.encrypted_nonce == expected.encrypted_nonce,
+        replacement.encrypted_nonce.is_some(),
+        expected.cached_partial.as_ref(),
+        replacement.cached_partial.as_ref(),
+        |expected_binding, partial| {
+            partial.transcript_binding() == *expected_binding
+                && partial.session_id() == expected.context.session_id()
+        },
+    );
     if !valid {
         return Err(Error::NoncePersistence(
             "invalid virtual MuSig2 lifecycle transition".to_string(),
@@ -907,183 +721,27 @@ pub(crate) fn require_protocol(
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProtocolRecordCommonWire {
-    federation_id: [u8; 32],
-    root_epoch: u64,
-    application_id: [u8; 32],
-    application_key_epoch: u64,
-    derivation_version: u16,
-    authorization_policy: [u8; 32],
-    derivation_context: [u8; 32],
-    derivation_tweaks: Vec<[u8; 32]>,
-    authorization_reference: [u8; 32],
-    message_commitment: [u8; 32],
-    attempt: u32,
-    signer_set: Vec<u16>,
-}
-
-impl ProtocolRecordCommonWire {
-    fn from_parts(context: &SigningSessionContext, derivation: &SigningDerivation) -> Self {
-        let registration = context.registration();
-        Self {
-            federation_id: context.federation_id(),
-            root_epoch: context.root_epoch().get(),
-            application_id: registration.id().to_bytes(),
-            application_key_epoch: registration.key_epoch().get(),
-            derivation_version: registration.derivation_version().get(),
-            authorization_policy: registration.authorization_policy(),
-            derivation_context: derivation.context(),
-            derivation_tweaks: derivation.tweaks().to_vec(),
-            authorization_reference: context.authorization_reference(),
-            message_commitment: context.message_commitment(),
-            attempt: context.attempt(),
-            signer_set: context
-                .signer_set()
-                .iter()
-                .map(|member| member.get())
-                .collect(),
-        }
-    }
-
-    fn into_parts(
-        self,
-        protocol: CustodyProtocol,
-    ) -> Result<(SigningSessionContext, SigningDerivation), Error> {
-        let registration = ApplicationRegistration::new(
-            ApplicationId::from_bytes(self.application_id)?,
-            ApplicationKeyEpoch::new(self.application_key_epoch)?,
-            ApplicationDerivationVersion::new(self.derivation_version)?,
-            self.authorization_policy,
-        )?;
-        let derivation = SigningDerivation::new(
-            self.derivation_context,
-            self.derivation_tweaks,
-            SignatureMode::Plain,
-        )?;
-        let scope = SigningAuthorizationScope::new(
-            self.federation_id,
-            RootKeyEpoch::new(self.root_epoch)?,
-            registration,
-            derivation.binding(),
-            self.authorization_reference,
-            self.message_commitment,
-        )?;
-        let signer_set = self
-            .signer_set
-            .into_iter()
-            .map(MemberId::new)
-            .collect::<Result<Vec<_>, _>>()?;
-        let context =
-            SigningSessionContext::new_for_protocol(scope, self.attempt, signer_set, protocol)?;
-        Ok((context, derivation))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct VirtualMusigRecordWire {
     version: u16,
-    common: ProtocolRecordCommonWire,
+    common: RecordCommonWire,
     nonce_id: [u8; 32],
     participant: u16,
     public_nonce: Vec<u8>,
     lifecycle: VirtualMusigLifecycle,
     encrypted_nonce: Option<Vec<u8>>,
-    cached_partial: Option<PartialShareWire>,
+    cached_partial: Option<Vec<u8>>,
     revision: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialShareWire {
-    participant: u16,
-    session_id: [u8; 32],
-    transcript_binding: [u8; 32],
-    share: [u8; 32],
-}
-
-impl From<&VirtualMusigPartialShare> for PartialShareWire {
-    fn from(share: &VirtualMusigPartialShare) -> Self {
-        Self {
-            participant: share.participant().get(),
-            session_id: share.session_id().to_bytes(),
-            transcript_binding: share.transcript_binding(),
-            share: share.to_bytes(),
-        }
-    }
-}
-
-impl PartialShareWire {
-    fn into_share(self) -> Result<VirtualMusigPartialShare, Error> {
-        VirtualMusigPartialShare::from_parts(
-            MemberId::new(self.participant)?,
-            SigningSessionId::from_bytes(self.session_id)?,
-            self.transcript_binding,
-            self.share,
-        )
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThresholdDhRecordWire {
     version: u16,
-    common: ProtocolRecordCommonWire,
+    common: RecordCommonWire,
     request_binding: [u8; 32],
     lifecycle: ThresholdDhLifecycle,
-    cached_result: Option<DhShareWire>,
+    cached_result: Option<Vec<u8>>,
     revision: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DhShareWire {
-    participant: u16,
-    session_id: [u8; 32],
-    request_binding: [u8; 32],
-    shared_point: Vec<u8>,
-    commitment_g: Vec<u8>,
-    commitment_s: Vec<u8>,
-    response: [u8; 32],
-}
-
-impl From<&ThresholdDhShare> for DhShareWire {
-    fn from(share: &ThresholdDhShare) -> Self {
-        Self {
-            participant: share.participant().get(),
-            session_id: share.session_id().to_bytes(),
-            request_binding: share.request_binding(),
-            shared_point: share.shared_point().to_vec(),
-            commitment_g: share.proof().commitment_g().to_vec(),
-            commitment_s: share.proof().commitment_s().to_vec(),
-            response: share.proof().response(),
-        }
-    }
-}
-
-impl DhShareWire {
-    fn into_share(self) -> Result<ThresholdDhShare, Error> {
-        let shared_point = self
-            .shared_point
-            .try_into()
-            .map_err(|_| Error::malformed("threshold-DH record", "shared point is not 33 bytes"))?;
-        let commitment_g = self
-            .commitment_g
-            .try_into()
-            .map_err(|_| Error::malformed("threshold-DH record", "G commitment is not 33 bytes"))?;
-        let commitment_s = self
-            .commitment_s
-            .try_into()
-            .map_err(|_| Error::malformed("threshold-DH record", "S commitment is not 33 bytes"))?;
-        let proof = ThresholdDhProof::from_parts(commitment_g, commitment_s, self.response)?;
-        ThresholdDhShare::from_parts(
-            MemberId::new(self.participant)?,
-            SigningSessionId::from_bytes(self.session_id)?,
-            self.request_binding,
-            shared_point,
-            proof,
-        )
-    }
 }
 
 fn validate_virtual_payload(
@@ -1098,18 +756,16 @@ fn validate_virtual_payload(
         | VirtualMusigLifecycle::CommitmentSent => {
             encrypted_nonce.is_some() && cached_partial.is_none()
         }
-        VirtualMusigLifecycle::PartialSigning { .. } | VirtualMusigLifecycle::Burned { .. } => {
+        VirtualMusigLifecycle::Signing { .. } | VirtualMusigLifecycle::Burned { .. } => {
             encrypted_nonce.is_none() && cached_partial.is_none()
         }
-        VirtualMusigLifecycle::PartialProduced { transcript_binding }
-        | VirtualMusigLifecycle::Consumed { transcript_binding } => {
-            cached_partial.is_some_and(|partial| {
-                encrypted_nonce.is_none()
-                    && partial.participant() == commitment.participant()
-                    && partial.session_id() == commitment.session_id()
-                    && partial.transcript_binding() == *transcript_binding
-            })
-        }
+        VirtualMusigLifecycle::ShareProduced { binding }
+        | VirtualMusigLifecycle::Consumed { binding } => cached_partial.is_some_and(|partial| {
+            encrypted_nonce.is_none()
+                && partial.participant() == commitment.participant()
+                && partial.session_id() == commitment.session_id()
+                && partial.transcript_binding() == *binding
+        }),
     };
     if !valid {
         return Err(Error::malformed(
@@ -1118,29 +774,4 @@ fn validate_virtual_payload(
         ));
     }
     Ok(())
-}
-
-fn bounded_encode(kind: &'static str, value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let bytes =
-        serde_json::to_vec(value).map_err(|error| Error::NoncePersistence(error.to_string()))?;
-    if bytes.len() > MAX_PROTOCOL_RECORD_BYTES {
-        return Err(Error::OversizedInput {
-            kind,
-            max: MAX_PROTOCOL_RECORD_BYTES,
-        });
-    }
-    Ok(bytes)
-}
-
-fn bounded_decode<T>(kind: &'static str, bytes: &[u8]) -> Result<T, Error>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    if bytes.len() > MAX_PROTOCOL_RECORD_BYTES {
-        return Err(Error::OversizedInput {
-            kind,
-            max: MAX_PROTOCOL_RECORD_BYTES,
-        });
-    }
-    serde_json::from_slice(bytes).map_err(|error| Error::malformed(kind, error))
 }

@@ -1539,8 +1539,8 @@ async fn configure_payment_backends(
                     .ok_or_else(|| anyhow!("federated Bark requires the Bark projection store"))?;
                 let adapter = cdk_bark::FederatedBarkPaymentAdapter::from_accepted_config(
                     limits,
-                    application.network,
-                    application.policy.clone(),
+                    application.network(),
+                    application.policy().clone(),
                     store,
                 );
                 mint_builder = configure_backend_for_unit(

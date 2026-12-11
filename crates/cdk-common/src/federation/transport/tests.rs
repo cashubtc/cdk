@@ -2285,7 +2285,7 @@ fn only_effectful_dkg_messages_have_durable_replay_state() {
 #[test]
 fn frost_commitment_transport_binds_federation_signer_application_attempt_and_derivation() {
     let registration =
-        cdk_frost_bip32::application_registration().expect("application registration");
+        cdk_frost::bip32::application_registration().expect("application registration");
     let derivation = cdk_frost::SigningDerivation::application_key();
     let scope = cdk_frost::SigningAuthorizationScope::new(
         federation_id().to_bytes(),

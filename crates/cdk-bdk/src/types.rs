@@ -179,18 +179,14 @@ impl PaymentTier {
     /// Returns `Immediate` when `None` is provided or the string is
     /// unrecognized.
     pub fn from_optional_str(s: Option<&str>) -> Self {
-        let Some(value) = s else {
-            return Self::default();
-        };
+        s.and_then(Self::from_config_name).unwrap_or_default()
+    }
 
-        if value.eq_ignore_ascii_case("immediate") {
-            Self::Immediate
-        } else if value.eq_ignore_ascii_case("standard") {
-            Self::Standard
-        } else if value.eq_ignore_ascii_case("economy") {
-            Self::Economy
-        } else {
-            Self::default()
+    pub(crate) const fn urgency_rank(self) -> u8 {
+        match self {
+            Self::Economy => 0,
+            Self::Standard => 1,
+            Self::Immediate => 2,
         }
     }
 }

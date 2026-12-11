@@ -2,6 +2,10 @@
 
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "bark")]
+pub mod bark;
+#[cfg(feature = "bip32")]
+pub mod bip32;
 mod canonical;
 mod dkg;
 mod error;
@@ -42,6 +46,7 @@ pub use crate::protocol::{
     VirtualMusigTombstone,
 };
 pub use crate::sealed::{EncryptedSecret, SecretEncryptionKey};
+pub use crate::session::{Reservation, SessionLifecycle, SessionTombstone};
 pub use crate::threshold_dh::{
     combine_shares as combine_threshold_dh_shares, verify_share as verify_threshold_dh_share,
     ThresholdDhProof, ThresholdDhRequest, ThresholdDhShare,

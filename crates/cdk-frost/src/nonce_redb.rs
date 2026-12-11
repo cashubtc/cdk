@@ -13,15 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use redb::{Database, TableDefinition};
-use serde::{Deserialize, Serialize};
 
+use crate::session::{encode_tombstone_wire, impl_durable_nonce_store};
 use crate::session_redb::{
     initialize_tables, persistence, RedbSessionRecord, RedbSessionTable, RedbTables,
 };
-use crate::{
-    DurableNonceStore, Error, NonceBurnReason, NonceId, NonceLifecycle, NonceRecord,
-    NonceReservation, NonceTransitionChain, SigningSessionContext, SigningSessionId,
-};
+use crate::{Error, NonceRecord, ThresholdDhRecord, VirtualMusigRecord};
 
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("frost_nonce_records_v1");
 const SESSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("frost_nonce_sessions_v1");
@@ -62,7 +59,6 @@ impl RedbNonceStore {
             write_transactions: Arc::new(AtomicUsize::new(0)),
         };
         store.initialize()?;
-        crate::protocol_redb::initialize_database(&store.database)?;
         Ok(store)
     }
 
@@ -79,6 +75,8 @@ impl RedbNonceStore {
     fn initialize(&self) -> Result<(), Error> {
         let transaction = self.database.begin_write().map_err(persistence)?;
         initialize_tables(&transaction, &NonceRecord::TABLES)?;
+        initialize_tables(&transaction, &VirtualMusigRecord::TABLES)?;
+        initialize_tables(&transaction, &ThresholdDhRecord::TABLES)?;
         transaction.commit().map_err(persistence)
     }
 
@@ -91,68 +89,13 @@ impl RedbNonceStore {
         let table = table.with_write_counter(&self.write_transactions);
         table
     }
+
+    fn nonce_table(&self) -> RedbSessionTable<'_, NonceRecord> {
+        self.table::<NonceRecord>()
+    }
 }
 
-impl DurableNonceStore for RedbNonceStore {
-    fn activate_attempt(&self, context: &SigningSessionContext) -> Result<(), Error> {
-        self.table::<NonceRecord>().activate_attempt(context)
-    }
-
-    fn reserve(&self, record: NonceRecord) -> Result<NonceReservation, Error> {
-        self.table::<NonceRecord>().reserve(record)
-    }
-
-    fn commit_batch(&self, records: Vec<NonceRecord>) -> Result<Vec<NonceReservation>, Error> {
-        self.table::<NonceRecord>().commit_nonce_batch(records)
-    }
-
-    fn load_nonce(&self, nonce_id: NonceId) -> Result<Option<NonceRecord>, Error> {
-        self.table::<NonceRecord>().load_key(nonce_id)
-    }
-
-    fn load_nonces_batch(
-        &self,
-        nonce_ids: &[NonceId],
-    ) -> Result<Vec<Result<Option<NonceRecord>, Error>>, Error> {
-        self.table::<NonceRecord>().load_keys_batch(nonce_ids)
-    }
-
-    fn load_session(&self, session_id: SigningSessionId) -> Result<Option<NonceRecord>, Error> {
-        self.table::<NonceRecord>().load_session(session_id)
-    }
-
-    fn compare_and_swap(
-        &self,
-        expected: &NonceRecord,
-        replacement: NonceRecord,
-    ) -> Result<(), Error> {
-        self.table::<NonceRecord>()
-            .compare_and_swap(expected, replacement)
-    }
-
-    fn apply_batch_transitions(&self, chains: Vec<NonceTransitionChain>) -> Result<(), Error> {
-        self.table::<NonceRecord>()
-            .apply_nonce_batch_transitions(chains)
-    }
-
-    fn burn_sessions_batch(
-        &self,
-        sessions: &[SigningSessionId],
-        reason: NonceBurnReason,
-    ) -> Result<(), Error> {
-        self.table::<NonceRecord>()
-            .burn_nonce_sessions_batch(sessions, reason)
-    }
-
-    fn nonterminal_records(&self) -> Result<Vec<NonceRecord>, Error> {
-        self.table::<NonceRecord>().nonterminal_records()
-    }
-
-    fn compact_terminal(&self, retain_detailed: usize) -> Result<usize, Error> {
-        self.table::<NonceRecord>()
-            .compact_terminal(retain_detailed)
-    }
-}
+impl_durable_nonce_store!(RedbNonceStore, nonce_table);
 
 impl RedbSessionRecord for NonceRecord {
     const TABLES: RedbTables = RedbTables {
@@ -178,29 +121,14 @@ impl RedbSessionRecord for NonceRecord {
     }
 
     fn encode_tombstone(&self) -> Result<Vec<u8>, Error> {
-        let tombstone = NonceTombstoneWire {
-            session_id: self.context().session_id().to_bytes(),
-            slot_id: self.context().slot_id().to_bytes(),
-            nonce_id: self.nonce_id().to_bytes(),
-            lifecycle: self.lifecycle().clone(),
-        };
-        serde_json::to_vec(&tombstone).map_err(|error| Error::NoncePersistence(error.to_string()))
+        encode_tombstone_wire(self.context(), self.nonce_id().to_bytes(), self.lifecycle())
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NonceTombstoneWire {
-    session_id: [u8; 32],
-    slot_id: [u8; 32],
-    nonce_id: [u8; 32],
-    lifecycle: NonceLifecycle,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DurableProtocolStore;
+    use crate::{DurableNonceStore, DurableProtocolStore};
 
     #[test]
     fn debug_does_not_expose_database_path() {

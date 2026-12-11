@@ -1143,10 +1143,10 @@ async fn bark_intent_and_observation_replayed_after_their_window_are_already_app
         destination: FederationBarkVtxoLocator::vtxo_custody(7),
         mailbox_scope: federation_bark_mailbox_scope(&mailbox_id).expect("mailbox scope"),
         mailbox_id,
-        ark_server: ark_server_commitment(&application.ark_server_public_key)
+        ark_server: ark_server_commitment(&application.ark_server_public_key())
             .expect("Ark server commitment"),
-        network: application.network,
-        minimum_cltv_delta: application.policy.minimum_incoming_cltv_delta,
+        network: application.network(),
+        minimum_cltv_delta: application.policy().minimum_incoming_cltv_delta,
         fee_policy_version: 1,
         anti_dos_policy_version: 1,
         receive_proof: FederationBarkReceiveProof::NoProof,
@@ -1232,7 +1232,7 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         .expect("Bark application")
         .expect("accepted Bark application");
     let source_scope =
-        ark_server_commitment(&application.ark_server_public_key).expect("source scope");
+        ark_server_commitment(&application.ark_server_public_key()).expect("source scope");
 
     let (mint, localstore) = federated_test_mint(actor.clone()).await;
     let mut journal = InMemoryFederationJournal::new();
@@ -1445,7 +1445,9 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
             .payment_secret(lightning_invoice::PaymentSecret([43u8; 32]))
             .amount_milli_satoshis(110_000)
             .current_timestamp()
-            .min_final_cltv_expiry_delta(u64::from(application.policy.minimum_incoming_cltv_delta))
+            .min_final_cltv_expiry_delta(u64::from(
+                application.policy().minimum_incoming_cltv_delta,
+            ))
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &invoice_sk))
             .expect("seed invoice")
     };
@@ -1476,8 +1478,8 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
             .expect("mailbox scope"),
         mailbox_id: seed_mailbox_id,
         ark_server: source_scope,
-        network: application.network,
-        minimum_cltv_delta: application.policy.minimum_incoming_cltv_delta,
+        network: application.network(),
+        minimum_cltv_delta: application.policy().minimum_incoming_cltv_delta,
         fee_policy_version: 1,
         anti_dos_policy_version: 1,
         receive_proof: cdk_federation_bark::FederationBarkReceiveProof::NoProof,
@@ -1549,7 +1551,7 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         version: cdk_federation_bark::FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION,
         federation_id: public.federation_id,
         config_digest: public.config_digest().expect("config digest"),
-        application_key_epoch: application.application_key_epoch,
+        application_key_epoch: application.application_key_epoch(),
         phase: FederationBarkEvidencePhase::ReceiveHtlcsReady,
         action_id: seed_action_id,
         quote: "seed-bark-receive".to_string(),
@@ -1776,7 +1778,7 @@ async fn bark_payment_succeeded_rejects_forged_evidence_certificate_during_conse
         version: cdk_federation_bark::FEDERATION_BARK_EVIDENCE_CERTIFICATE_VERSION,
         federation_id: public.federation_id,
         config_digest: public.config_digest().expect("config digest"),
-        application_key_epoch: application.application_key_epoch,
+        application_key_epoch: application.application_key_epoch(),
         phase: FederationBarkEvidencePhase::SendSucceeded,
         action_id,
         quote: quote_id.to_string(),

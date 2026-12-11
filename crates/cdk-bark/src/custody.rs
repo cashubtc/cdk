@@ -22,14 +22,15 @@ use cdk_federation_bark::{
     FederationBarkFrostAuthorization, FederationBarkOperation, FederationBarkSemanticPhase,
     FederationBarkVtxoId, FederationBarkVtxoLocator, FEDERATION_BARK_AUTHORIZATION_VERSION,
 };
+use cdk_frost::bark::BarkKeyLocator;
 use cdk_frost::{
     AggregateSignature, AuthorizationRequest, CustodyProtocol, NonceBurnReason,
     SigningAuthorizationScope, SigningDerivation, SigningSessionContext,
     VirtualMusigNonceCommitmentSet, VirtualMusigTranscript,
 };
-use cdk_frost_bark::BarkKeyLocator;
 use futures::stream::{self, StreamExt};
 
+use crate::signing_validation::{CustodyRequestTranscript, CustodyTranscriptPayload};
 use crate::{Error, ValidatedFederatedBarkConfig};
 
 /// Maximum number of virtual MuSig2 inputs signed concurrently in one batch.
@@ -278,6 +279,41 @@ struct CustodySessionRegistry {
     reserved_vtxos: BTreeMap<FederationBarkVtxoId, FederationBarkActionId>,
 }
 
+impl CustodySessionRegistry {
+    fn find_unique(&self, authorization: &[u8]) -> anyhow::Result<&AcceptedCustodyAction> {
+        let mut matches = self
+            .actions
+            .values()
+            .filter(|action| authorization.starts_with(&action.authorization_context));
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        Ok(accepted)
+    }
+
+    fn find_unique_mut(
+        &mut self,
+        authorization: &[u8],
+    ) -> anyhow::Result<&mut AcceptedCustodyAction> {
+        let mut matches = self
+            .actions
+            .values_mut()
+            .filter(|action| authorization.starts_with(&action.authorization_context));
+        let accepted = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Bark custody request matches multiple active actions"
+        );
+        Ok(accepted)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MusigSession {
     action_id: FederationBarkActionId,
@@ -384,11 +420,13 @@ impl CdkFrostVtxoCustody {
         }
     }
 
-    pub(crate) fn activate_claim(
+    /// Activate one accepted Bark action plan for threshold custody signing.
+    pub(crate) fn activate_plan(
         &self,
+        expected_kind: FederationBarkActionKind,
         plan_entry: FederationJournalEntry,
         authorization_entry: FederationJournalEntry,
-        input_locator: FederationBarkVtxoLocator,
+        input_locator_override: Option<FederationBarkVtxoLocator>,
         authorization_context: Vec<u8>,
     ) -> anyhow::Result<CustodyActionGuard> {
         anyhow::ensure!(
@@ -399,139 +437,63 @@ impl CdkFrostVtxoCustody {
             anyhow::bail!("Bark custody requires an accepted action plan");
         };
         anyhow::ensure!(
-            plan.kind == FederationBarkActionKind::IncomingClaim
-                && plan.outputs.len() == 1
-                && input_locator.role == 1
-                && input_locator.version == 1
-                && !authorization_context.is_empty(),
-            "accepted Bark claim scope is invalid"
+            plan.kind == expected_kind && !authorization_context.is_empty(),
+            "accepted Bark custody plan scope is invalid"
         );
-        self.activate_action(
-            plan_entry,
-            authorization_entry,
-            vec![input_locator],
-            bark::custody::VtxoSigningOperation::LightningReceive,
-            authorization_context,
-        )
-    }
-
-    pub(crate) fn activate_send(
-        &self,
-        plan_entry: FederationJournalEntry,
-        authorization_entry: FederationJournalEntry,
-        authorization_context: Vec<u8>,
-    ) -> anyhow::Result<CustodyActionGuard> {
-        anyhow::ensure!(
-            plan_entry.status() == FederationOperationStatus::Applied,
-            "Bark custody requires an applied operation"
-        );
-        let FederationBarkOperation::ActionPlan(plan) = bark_operation(&plan_entry)? else {
-            anyhow::bail!("Bark custody requires an accepted action plan");
+        let (operation, authorized_locators) = match expected_kind {
+            FederationBarkActionKind::IncomingClaim => {
+                let locator = input_locator_override
+                    .ok_or_else(|| anyhow::anyhow!("accepted Bark claim locator is missing"))?;
+                anyhow::ensure!(
+                    plan.outputs.len() == 1 && locator.role == 1 && locator.version == 1,
+                    "accepted Bark claim scope is invalid"
+                );
+                (
+                    bark::custody::VtxoSigningOperation::LightningReceive,
+                    vec![locator],
+                )
+            }
+            FederationBarkActionKind::LightningSend
+            | FederationBarkActionKind::FailedSendRevocation => {
+                anyhow::ensure!(
+                    !plan.inputs.is_empty(),
+                    "accepted Bark send scope is invalid"
+                );
+                (
+                    bark::custody::VtxoSigningOperation::LightningSend,
+                    plan.inputs.iter().map(|input| input.locator).collect(),
+                )
+            }
+            FederationBarkActionKind::Refresh => {
+                anyhow::ensure!(
+                    !plan.inputs.is_empty(),
+                    "accepted Bark refresh scope is invalid"
+                );
+                (
+                    bark::custody::VtxoSigningOperation::Round,
+                    plan.inputs
+                        .iter()
+                        .map(|input| input.locator)
+                        .chain(plan.outputs.iter().map(|output| output.locator))
+                        .collect(),
+                )
+            }
+            FederationBarkActionKind::EmergencyExit => {
+                anyhow::ensure!(
+                    !plan.inputs.is_empty(),
+                    "accepted Bark exit scope is invalid"
+                );
+                (
+                    bark::custody::VtxoSigningOperation::UnilateralExit,
+                    plan.inputs.iter().map(|input| input.locator).collect(),
+                )
+            }
         };
-        anyhow::ensure!(
-            plan.kind == FederationBarkActionKind::LightningSend
-                && !plan.inputs.is_empty()
-                && !authorization_context.is_empty(),
-            "accepted Bark send scope is invalid"
-        );
-        let input_locators = plan.inputs.iter().map(|input| input.locator).collect();
         self.activate_action(
             plan_entry,
             authorization_entry,
-            input_locators,
-            bark::custody::VtxoSigningOperation::LightningSend,
-            authorization_context,
-        )
-    }
-
-    pub(crate) fn activate_revocation(
-        &self,
-        plan_entry: FederationJournalEntry,
-        authorization_entry: FederationJournalEntry,
-        authorization_context: Vec<u8>,
-    ) -> anyhow::Result<CustodyActionGuard> {
-        anyhow::ensure!(
-            plan_entry.status() == FederationOperationStatus::Applied,
-            "Bark custody requires an applied operation"
-        );
-        let FederationBarkOperation::ActionPlan(plan) = bark_operation(&plan_entry)? else {
-            anyhow::bail!("Bark custody requires an accepted action plan");
-        };
-        anyhow::ensure!(
-            plan.kind == FederationBarkActionKind::FailedSendRevocation
-                && !plan.inputs.is_empty()
-                && !authorization_context.is_empty(),
-            "accepted Bark revocation scope is invalid"
-        );
-        let input_locators = plan.inputs.iter().map(|input| input.locator).collect();
-        self.activate_action(
-            plan_entry,
-            authorization_entry,
-            input_locators,
-            bark::custody::VtxoSigningOperation::LightningSend,
-            authorization_context,
-        )
-    }
-
-    pub(crate) fn activate_refresh(
-        &self,
-        plan_entry: FederationJournalEntry,
-        authorization_entry: FederationJournalEntry,
-        authorization_context: Vec<u8>,
-    ) -> anyhow::Result<CustodyActionGuard> {
-        anyhow::ensure!(
-            plan_entry.status() == FederationOperationStatus::Applied,
-            "Bark custody requires an applied operation"
-        );
-        let FederationBarkOperation::ActionPlan(plan) = bark_operation(&plan_entry)? else {
-            anyhow::bail!("Bark custody requires an accepted action plan");
-        };
-        anyhow::ensure!(
-            plan.kind == FederationBarkActionKind::Refresh
-                && !plan.inputs.is_empty()
-                && !authorization_context.is_empty(),
-            "accepted Bark refresh scope is invalid"
-        );
-        let input_locators = plan
-            .inputs
-            .iter()
-            .map(|input| input.locator)
-            .chain(plan.outputs.iter().map(|output| output.locator))
-            .collect();
-        self.activate_action(
-            plan_entry,
-            authorization_entry,
-            input_locators,
-            bark::custody::VtxoSigningOperation::Round,
-            authorization_context,
-        )
-    }
-
-    pub(crate) fn activate_exit(
-        &self,
-        plan_entry: FederationJournalEntry,
-        authorization_entry: FederationJournalEntry,
-        authorization_context: Vec<u8>,
-    ) -> anyhow::Result<CustodyActionGuard> {
-        anyhow::ensure!(
-            plan_entry.status() == FederationOperationStatus::Applied,
-            "Bark custody requires an applied operation"
-        );
-        let FederationBarkOperation::ActionPlan(plan) = bark_operation(&plan_entry)? else {
-            anyhow::bail!("Bark custody requires an accepted action plan");
-        };
-        anyhow::ensure!(
-            plan.kind == FederationBarkActionKind::EmergencyExit
-                && !plan.inputs.is_empty()
-                && !authorization_context.is_empty(),
-            "accepted Bark exit scope is invalid"
-        );
-        let input_locators = plan.inputs.iter().map(|input| input.locator).collect();
-        self.activate_action(
-            plan_entry,
-            authorization_entry,
-            input_locators,
-            bark::custody::VtxoSigningOperation::UnilateralExit,
+            authorized_locators,
+            operation,
             authorization_context,
         )
     }
@@ -638,18 +600,7 @@ impl CdkFrostVtxoCustody {
                 .registry
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
-            let mut matches = registry.actions.values().filter(|action| {
-                request
-                    .authorization
-                    .starts_with(&action.authorization_context)
-            });
-            let accepted = matches
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
-            anyhow::ensure!(
-                matches.next().is_none(),
-                "Bark custody request matches multiple active actions"
-            );
+            let accepted = registry.find_unique(&request.authorization)?;
             (accepted.plan_entry.clone(), accepted.exit_tip_hint)
         };
         let plan_op = bark_operation(&plan_entry)?;
@@ -675,18 +626,7 @@ impl CdkFrostVtxoCustody {
             .registry
             .lock()
             .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
-        let mut matches = registry.actions.values_mut().filter(|action| {
-            request
-                .authorization
-                .starts_with(&action.authorization_context)
-        });
-        let accepted = matches
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Bark custody request matches multiple active actions"
-        );
+        let accepted = registry.find_unique_mut(&request.authorization)?;
         let plan_commitment = bark_operation(&accepted.plan_entry)?.commitment()?;
         if let Some(evidence) = crate::signing_validation::extract_round_leaf_evidence(
             plan_commitment,
@@ -705,18 +645,7 @@ impl CdkFrostVtxoCustody {
             .registry
             .lock()
             .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
-        let mut matches = registry.actions.values().filter(|action| {
-            request
-                .authorization
-                .starts_with(&action.authorization_context)
-        });
-        let accepted = matches
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Bark custody request matches multiple active actions"
-        );
+        let accepted = registry.find_unique(&request.authorization)?;
         accepted.refresh_leaf.clone().ok_or_else(|| {
             anyhow::anyhow!("Bark round forfeit requires a prior verified round leaf")
         })
@@ -757,17 +686,7 @@ impl CdkFrostVtxoCustody {
                 .registry
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Bark custody scope lock is poisoned"))?;
-            let mut matches = registry
-                .actions
-                .values_mut()
-                .filter(|action| request_transcript.starts_with(&action.authorization_context));
-            let accepted = matches
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("Bark custody has no active accepted action"))?;
-            anyhow::ensure!(
-                matches.next().is_none(),
-                "Bark custody request matches multiple active actions"
-            );
+            let accepted = registry.find_unique_mut(&request_transcript)?;
             let operation_matches = signing_operation_is_authorized(accepted.operation, operation);
             let locator_matches = accepted
                 .authorized_locators
@@ -809,10 +728,10 @@ impl CdkFrostVtxoCustody {
         let reference = FederationBarkAuthorizationReference {
             version: FEDERATION_BARK_AUTHORIZATION_VERSION,
             federation_id: federation.federation_id,
-            application_id: application.application_id,
-            root_key_epoch: application.root_key_epoch,
-            application_key_epoch: application.application_key_epoch,
-            application_derivation_version: application.derivation_version,
+            application_id: application.application_id(),
+            root_key_epoch: application.root_key_epoch(),
+            application_key_epoch: application.application_key_epoch(),
+            application_derivation_version: application.derivation_version(),
             accepted_operation_id: authorization_entry.operation_id,
             accepted_operation_index: authorization_entry.index,
             action_id: plan.action_id,
@@ -825,8 +744,8 @@ impl CdkFrostVtxoCustody {
             transcript_hash,
             signer_set: signer_set.to_vec(),
             attempt,
-            network: application.network,
-            ark_server_public_key: application.ark_server_public_key,
+            network: application.network(),
+            ark_server_public_key: application.ark_server_public_key(),
         };
         let derived = self
             .config
@@ -851,7 +770,7 @@ impl CdkFrostVtxoCustody {
         let registration = self.config.public_adapter().application().registration();
         let scope = SigningAuthorizationScope::new(
             federation.federation_id.to_bytes(),
-            cdk_frost::RootKeyEpoch::new(application.root_key_epoch)?,
+            cdk_frost::RootKeyEpoch::new(application.root_key_epoch())?,
             registration,
             derived.signing_derivation().binding(),
             reference_commitment,
@@ -994,13 +913,19 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: SchnorrSigningRequest,
     ) -> anyhow::Result<schnorr::Signature> {
-        let request_transcript =
-            if request.operation == bark::custody::VtxoSigningOperation::UnilateralExit {
-                let drain_params = self.resolve_exit_drain_params(&request)?;
-                schnorr_exit_request_transcript(&request, drain_params)?
-            } else {
-                schnorr_request_transcript(&request)?
-            };
+        let payload = if request.operation == bark::custody::VtxoSigningOperation::UnilateralExit {
+            CustodyTranscriptPayload::SchnorrExit(self.resolve_exit_drain_params(&request)?)
+        } else {
+            CustodyTranscriptPayload::Schnorr
+        };
+        let request_transcript = CustodyRequestTranscript {
+            session_id: request.session_id,
+            locator_index: request.locator.index,
+            message: request.message,
+            operation: request.operation,
+            payload,
+        }
+        .encode(&request.authorization)?;
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Frost,
             request.session_id,
@@ -1034,18 +959,37 @@ impl VtxoCustody for CdkFrostVtxoCustody {
         &self,
         request: Musig2CommitmentRequest,
     ) -> anyhow::Result<Musig2Commitment> {
-        let request_transcript = match request.operation {
+        let payload = match request.operation {
             bark::custody::VtxoSigningOperation::Round => {
                 self.cache_refresh_leaf_evidence(&request)?;
-                musig_request_transcript(&request)?
+                CustodyTranscriptPayload::Musig2 {
+                    public_keys: request.public_keys.clone(),
+                    xonly_tweak: request.xonly_tweak,
+                }
             }
             bark::custody::VtxoSigningOperation::Forfeit => {
                 let (leaf_vtxo_bytes, funding_tx_bytes) =
                     self.take_refresh_leaf_evidence(&request)?;
-                musig_forfeit_request_transcript(&request, &leaf_vtxo_bytes, &funding_tx_bytes)?
+                CustodyTranscriptPayload::Musig2Forfeit {
+                    public_keys: request.public_keys.clone(),
+                    xonly_tweak: request.xonly_tweak,
+                    leaf_vtxo_bytes,
+                    funding_tx_bytes,
+                }
             }
-            _ => musig_request_transcript(&request)?,
+            _ => CustodyTranscriptPayload::Musig2 {
+                public_keys: request.public_keys.clone(),
+                xonly_tweak: request.xonly_tweak,
+            },
         };
+        let request_transcript = CustodyRequestTranscript {
+            session_id: request.session_id,
+            locator_index: request.locator.index,
+            message: request.message,
+            operation: request.operation,
+            payload,
+        }
+        .encode(&request.authorization)?;
         let authorized = self.authorize_request(
             FederationBarkCustodyProtocol::Musig2,
             request.session_id,
@@ -1204,115 +1148,6 @@ impl VtxoCustody for CdkFrostVtxoCustody {
                 .await;
         }
         Ok(())
-    }
-}
-
-fn schnorr_request_transcript(request: &SchnorrSigningRequest) -> anyhow::Result<Vec<u8>> {
-    let mut transcript = request.authorization.clone();
-    append_request_field(&mut transcript, b"cdk/bark/schnorr-request/v1")?;
-    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
-    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
-    append_request_field(&mut transcript, &request.message)?;
-    transcript.push(operation_tag(request.operation));
-    Ok(transcript)
-}
-
-fn schnorr_exit_request_transcript(
-    request: &SchnorrSigningRequest,
-    drain_params: crate::signing_validation::EmergencyExitDrainParams,
-) -> anyhow::Result<Vec<u8>> {
-    let mut transcript = request.authorization.clone();
-    append_request_field(
-        &mut transcript,
-        crate::signing_validation::SCHNORR_EXIT_REQUEST_TAG,
-    )?;
-    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
-    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
-    append_request_field(&mut transcript, &request.message)?;
-    transcript.push(operation_tag(request.operation));
-    append_request_field(
-        &mut transcript,
-        &drain_params.lock_time_height.to_be_bytes(),
-    )?;
-    append_request_field(
-        &mut transcript,
-        &drain_params.output_value_sat.to_be_bytes(),
-    )?;
-    Ok(transcript)
-}
-
-fn musig_request_transcript(request: &Musig2CommitmentRequest) -> anyhow::Result<Vec<u8>> {
-    let mut transcript = request.authorization.clone();
-    append_request_field(&mut transcript, b"cdk/bark/musig2-request/v1")?;
-    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
-    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
-    append_request_field(&mut transcript, &request.message)?;
-    transcript.push(operation_tag(request.operation));
-    for public_key in &request.public_keys {
-        append_request_field(&mut transcript, &public_key.serialize())?;
-    }
-    match request.xonly_tweak {
-        Some(tweak) => {
-            transcript.push(1);
-            append_request_field(&mut transcript, &tweak)?;
-        }
-        None => transcript.push(0),
-    }
-    Ok(transcript)
-}
-
-fn musig_forfeit_request_transcript(
-    request: &Musig2CommitmentRequest,
-    leaf_vtxo_bytes: &[u8],
-    funding_tx_bytes: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    let mut transcript = request.authorization.clone();
-    let trailer_start = transcript.len();
-    append_request_field(
-        &mut transcript,
-        crate::signing_validation::MUSIG2_FORFEIT_REQUEST_TAG,
-    )?;
-    append_request_field(&mut transcript, &request.session_id.to_bytes())?;
-    append_request_field(&mut transcript, &request.locator.index.to_be_bytes())?;
-    append_request_field(&mut transcript, &request.message)?;
-    transcript.push(operation_tag(request.operation));
-    for public_key in &request.public_keys {
-        append_request_field(&mut transcript, &public_key.serialize())?;
-    }
-    match request.xonly_tweak {
-        Some(tweak) => {
-            transcript.push(1);
-            append_request_field(&mut transcript, &tweak)?;
-        }
-        None => transcript.push(0),
-    }
-    append_request_field(&mut transcript, leaf_vtxo_bytes)?;
-    append_request_field(&mut transcript, funding_tx_bytes)?;
-    let trailer_len = u32::try_from(transcript.len() - trailer_start)?;
-    transcript.extend_from_slice(&trailer_len.to_be_bytes());
-    Ok(transcript)
-}
-
-fn append_request_field(target: &mut Vec<u8>, value: &[u8]) -> anyhow::Result<()> {
-    let length = u32::try_from(value.len())?;
-    target.extend_from_slice(&length.to_be_bytes());
-    target.extend_from_slice(value);
-    Ok(())
-}
-
-const fn operation_tag(operation: bark::custody::VtxoSigningOperation) -> u8 {
-    use bark::custody::VtxoSigningOperation as Operation;
-    match operation {
-        Operation::Arkoor => 1,
-        Operation::Forfeit => 2,
-        Operation::Offboard => 3,
-        Operation::Board => 4,
-        Operation::Round => 5,
-        Operation::LightningSend => 6,
-        Operation::LightningReceive => 7,
-        Operation::Attestation => 8,
-        Operation::UnilateralExit => 9,
-        Operation::MailboxBlinding => 10,
     }
 }
 

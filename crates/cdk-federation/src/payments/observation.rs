@@ -835,7 +835,7 @@ impl FederationPaymentObserver {
         let canonical = state.mint.federation_chain_observation_state().await?;
         let observer = runtime.member_id();
         let mut pending_observations = Vec::<PendingChainObservation>::new();
-        let mut wallets = Vec::<(cdk_bitcoin_wallet::FederatedDescriptorWallet, bool)>::new();
+        let mut wallets = Vec::<(cdk_bitcoin_wallet::FederatedBdkWallet, bool)>::new();
 
         #[cfg(feature = "federation-bdk")]
         wallets.extend(

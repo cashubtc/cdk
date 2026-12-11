@@ -77,8 +77,6 @@ cdk-supabase = { path = "./crates/cdk-supabase", version = "=0.18.0", default-fe
 cdk-nostr = { path = "./crates/cdk-nostr", default-features = false, version = "=0.18.0" }
 cdk-bdk = { path = "./crates/cdk-bdk", version = "=0.18.0", default-features = false }
 cdk-frost = { path = "./crates/cdk-frost", version = "=0.18.0" }
-cdk-frost-bip32 = { path = "./crates/cdk-frost-bip32", version = "=0.18.0" }
-cdk-frost-bark = { path = "./crates/cdk-frost-bark", version = "=0.18.0" }
 cdk-bark = { path = "./crates/cdk-bark", version = "=0.18.0", default-features = false }
 cdk-iroh = { path = "./crates/cdk-iroh", version = "=0.18.0" }
 cdk-federation-bark = { path = "./crates/cdk-federation-bark", version = "=0.18.0", default-features = false }

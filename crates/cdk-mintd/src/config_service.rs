@@ -1111,7 +1111,9 @@ mod tests {
             );
             assert!(matches!(
                 create_backend(rpc.clone()),
-                Err(cdk_bdk::Error::ChainTipFetchFailed { .. })
+                Err(cdk_bdk::Error::WalletEngine(
+                    cdk_bdk::WalletError::ChainTipFetchFailed { .. }
+                ))
             ));
             assert!(wallet_path.is_file());
             assert!(matches!(

@@ -193,6 +193,20 @@ impl ApplicationRegistration {
     pub fn authorization_policy(self) -> [u8; 32] {
         self.authorization_policy
     }
+
+    pub(crate) fn update_hash(self, hasher: &mut Sha256) {
+        hasher.update(self.id.to_bytes());
+        hasher.update(self.key_epoch.get().to_be_bytes());
+        hasher.update(self.derivation_version.get().to_be_bytes());
+        hasher.update(self.authorization_policy);
+    }
+
+    pub(crate) fn encode_into(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(&self.id.to_bytes());
+        output.extend_from_slice(&self.key_epoch.get().to_be_bytes());
+        output.extend_from_slice(&self.derivation_version.get().to_be_bytes());
+        output.extend_from_slice(&self.authorization_policy);
+    }
 }
 
 /// Unique identifier for one application signing session.
@@ -254,10 +268,7 @@ pub(crate) fn derive_nonce_id(
     let mut hasher = Sha256::new();
     hasher.update(b"cdk/frost/nonce-id/v1");
     hasher.update(epoch.get().to_be_bytes());
-    hasher.update(registration.id().to_bytes());
-    hasher.update(registration.key_epoch().get().to_be_bytes());
-    hasher.update(registration.derivation_version().get().to_be_bytes());
-    hasher.update(registration.authorization_policy());
+    registration.update_hash(&mut hasher);
     hasher.update(session_id.to_bytes());
     hasher.update(derivation_binding);
     hasher.update(participant.get().to_be_bytes());

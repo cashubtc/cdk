@@ -2,13 +2,17 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
-use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+use bitcoin::Network;
+use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
 
+use super::bounded_bark_artifact as bark_artifact;
+use super::envelope::FEDERATION_BARK_CONFLICT_NAMESPACE;
 use super::*;
 use cdk_common::federation::{
-    FederationAddressKeychain, FederationConfigDigest, FederationConsensusItem,
+    FederationAddressKeychain, FederationAllocatedAddressRef, FederationApplicationConflictKey,
+    FederationConfigDigest, FederationConsensusItem, FederationFrostApplicationId, FederationId,
     FederationJournalAppendOutcome, FederationOperationConflictKey, FederationOperationEnvelope,
-    InMemoryFederationJournal,
+    FederationOperationSignature, InMemoryFederationJournal,
 };
 
 use crate::{

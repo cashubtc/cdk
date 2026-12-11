@@ -80,14 +80,7 @@ pub struct WalletTransactionOutput {
     pub quote_id: Option<String>,
 }
 
-/// BDK keychain containing a revealed address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WalletKeychain {
-    /// Address intended for incoming payments.
-    External,
-    /// Internal change address.
-    Internal,
-}
+pub use cdk_bitcoin_wallet::WalletKeychain;
 
 /// An address revealed by the BDK wallet.
 #[derive(Debug, Clone, PartialEq, Eq)]
