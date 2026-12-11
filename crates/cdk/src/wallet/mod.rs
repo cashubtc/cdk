@@ -2176,7 +2176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_lookback_resume_scans_through_the_saved_counter() {
+    async fn restore_resumes_interrupted_lookback_through_the_saved_counter() {
         use crate::nuts::RestoreResponse;
         use crate::wallet::test_utils::{
             create_test_db, create_test_wallet_with_mock_seed, MockMintConnector,
@@ -2184,6 +2184,7 @@ mod tests {
 
         let db = create_test_db().await;
         let client = Arc::new(MockMintConnector::new());
+        client.mint_info.lock().unwrap().time = None;
         client.enable_mint_signing();
         let keyset_id = client.keysets.lock().unwrap()[0].id;
         db.increment_keyset_counter(&keyset_id, 24).await.unwrap();
@@ -2201,11 +2202,16 @@ mod tests {
             .lock()
             .unwrap()
             .extend([empty(), empty(), Err(Error::Timeout)]);
-        let Err(Error::RestoreInterrupted { partial, .. }) = wallet
+        let err = wallet
             .restore_with_opts(opts.clone().with_start(RestoreStart::Lookback(24)))
             .await
-        else {
-            panic!("expected an interrupted lookback");
+            .unwrap_err();
+        let partial = match err {
+            Error::RestoreInterrupted { partial, source } => {
+                assert!(matches!(*source, Error::Timeout));
+                partial
+            }
+            other => panic!("expected RestoreInterrupted, got {other:?}"),
         };
         assert_eq!(partial.next_keyset_indices[&keyset_id], 8);
         // From index 8, three empty batches precede the proof at index 20.
