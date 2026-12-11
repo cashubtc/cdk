@@ -7,14 +7,13 @@ use super::codec::maintenance::{
 };
 use super::{
     accepted_custody_attempt, accepted_plan, accepted_transition, bark_operation,
-    classify_custody_error, next_locator_index, validate_maintenance_transition_binding,
-    ExitTransitionAuthorization, FederatedBarkExitOutcome, FederatedBarkRefreshOutcome,
-    FederatedBarkRuntime,
+    classify_custody_error, classify_refresh_execution_error, next_locator_index,
+    validate_maintenance_transition_binding, ExitTransitionAuthorization, FederatedBarkExitOutcome,
+    FederatedBarkRefreshOutcome, FederatedBarkRuntime,
 };
 use crate::Error;
 use bark::ark::ProtocolEncoding;
-use bark::custody::VtxoCustody;
-use bark::custody::VtxoKeyLocator;
+use bark::custody::{CustodySessionContext, VtxoCustody, VtxoKeyLocator};
 use bark::federation::{
     FederationActionId, FederationExitPhase, FederationExitPlan, FederationMaintenanceInput,
     FederationRefreshExecution, FederationRefreshPlan, FederationRequestCommitment,
@@ -333,8 +332,10 @@ impl FederatedBarkRuntime {
         if custody_attempt.actor != self.member_id {
             return Err(Error::MaintenanceExecutionFailed);
         }
+        // A retry that records an earlier round finishes it under that round's
+        // custody session; otherwise this attempt joins a round of its own.
         let bark_plan = self
-            .apply_refresh_plan_for_attempt(projection, &plan, custody_attempt.attempt)
+            .apply_refresh_plan_for_attempt(projection, &plan, custody_attempt.round_attempt)
             .await?;
         let operation = FederationBarkOperation::ActionPlan(plan.clone());
         let commitment = operation
@@ -353,13 +354,9 @@ impl FederatedBarkRuntime {
         let execution = self.wallet.execute_refresh(&bark_plan).await;
         let signer_unavailable = custody_guard.take_signer_unavailable();
         custody_guard.deactivate();
-        match execution.map_err(|error| {
-            classify_custody_error(
-                &error,
-                signer_unavailable,
-                Error::MaintenanceExecutionFailed,
-            )
-        })? {
+        match execution
+            .map_err(|error| classify_refresh_execution_error(error, signer_unavailable))?
+        {
             FederationRefreshExecution::Pending { .. } => Ok(FederatedBarkRefreshOutcome::Pending),
             FederationRefreshExecution::Completed(evidence) => {
                 let transition = refresh_completed_transition(
@@ -394,12 +391,62 @@ impl FederatedBarkRuntime {
             Error::MaintenanceReconciliationFailed,
         )?;
         validate_maintenance_transition_binding(&self.federation, plan_entry, &plan, &transition)?;
-        let bark_plan = self.bark_refresh_plan(projection, &plan)?;
+        let mut bark_plan = self.bark_refresh_plan(projection, &plan)?;
+        bark_plan.custody_attempt =
+            completed_refresh_round_attempt(projection, plan_entry, &plan, &transition);
         let evidence = refresh_evidence_from_transition(&plan, &transition)?;
         self.wallet
             .apply_refresh_result(&bark_plan, &evidence)
             .await
             .map_err(|_| Error::MaintenanceReconciliationFailed)
+    }
+
+    /// Build the next signing attempt of an accepted refresh.
+    ///
+    /// When this actor's Bark wallet still holds the round of the current
+    /// attempt, the retry records that round so it is finished rather than
+    /// abandoned: Bark keeps its inputs locked, and members then accept
+    /// signatures for exactly that round. Otherwise the retry joins a new one.
+    pub async fn advance_refresh_signing_attempt(
+        &self,
+        projection: &FederationBarkProjectionSnapshot,
+        action: &FederationBarkActionRecord,
+        plan_entry: &FederationJournalEntry,
+        authorization_entry: &FederationJournalEntry,
+    ) -> Result<FederationBarkActionTransition, Error> {
+        let plan = accepted_plan(
+            plan_entry,
+            Some(FederationBarkActionKind::Refresh),
+            Error::MaintenanceExecutionFailed,
+        )?;
+        let custody_attempt = accepted_custody_attempt(plan_entry, authorization_entry)?;
+        if custody_attempt.attempt != action.attempt || custody_attempt.actor != self.member_id {
+            return Err(Error::InvalidCustodyAuthorization);
+        }
+        let bark_plan = self.bark_refresh_plan(projection, &plan)?;
+        let rounds = self
+            .bark_wallet
+            .pending_round_states()
+            .await
+            .map_err(|_| Error::MaintenanceReconciliationFailed)?;
+        let holds_round = refresh_round_holds_inputs(
+            bark_plan.action_id,
+            bark_plan.request_commitment,
+            custody_attempt.round_attempt,
+            rounds.iter().map(|round| {
+                let state = round.state();
+                PersistedRefreshRound {
+                    custody_session: state.participation().custody_session,
+                    request_commitment: state.participation().federation_request_commitment,
+                    holds_inputs: state.funding_tx().is_some() || state.ongoing_participation(),
+                }
+            }),
+        );
+        self.next_signing_attempt(
+            action,
+            plan_entry,
+            holds_round.then_some(custody_attempt.round_attempt),
+        )
     }
 
     fn bark_refresh_plan(
@@ -1084,6 +1131,71 @@ fn exit_publish_predecessor_operation_id(
     }
 }
 
+/// The fields of one persisted Bark round that decide whether a refresh
+/// attempt resumes it.
+#[derive(Debug, Clone, Copy)]
+struct PersistedRefreshRound {
+    custody_session: Option<CustodySessionContext>,
+    request_commitment: Option<[u8; 32]>,
+    /// The round finished or is still running. Failed and canceled rounds
+    /// release their inputs, so a later attempt joins a new round instead.
+    holds_inputs: bool,
+}
+
+/// Return whether one of this member's persisted Bark rounds, joined under the
+/// custody session of `round_attempt`, still holds the refresh inputs.
+///
+/// Only the actor that joined a round has it: another member, such as one that
+/// took the action over, finds none and so joins a new round.
+fn refresh_round_holds_inputs<I>(
+    action_id: FederationActionId,
+    request_commitment: FederationRequestCommitment,
+    round_attempt: u32,
+    rounds: I,
+) -> bool
+where
+    I: IntoIterator<Item = PersistedRefreshRound>,
+{
+    let custody_session = action_id.custody_session(round_attempt);
+    rounds.into_iter().any(|round| {
+        round.holds_inputs
+            && round.custody_session == Some(custody_session)
+            && round.request_commitment == Some(request_commitment.to_bytes())
+    })
+}
+
+/// Attempt whose custody session holds the round of an accepted refresh
+/// result: the round recorded by the retry that produced it, if any.
+///
+/// The result's predecessor is its custody authorization. When that record is
+/// no longer projected, the result's own attempt is used; Bark then only keeps
+/// its persisted round state, since the inputs are spent either way.
+fn completed_refresh_round_attempt(
+    projection: &FederationBarkProjectionSnapshot,
+    plan_entry: &FederationJournalEntry,
+    plan: &FederationBarkActionPlan,
+    completed: &FederationBarkActionTransition,
+) -> u32 {
+    if completed.predecessor_operation_id == plan_entry.operation_id {
+        return plan.attempt;
+    }
+    projection
+        .transitions
+        .iter()
+        .find_map(|record| match &record.operation {
+            FederationBarkOperation::ActionTransition(retry)
+                if record.operation_id == completed.predecessor_operation_id
+                    && retry.phase == FederationBarkSemanticPhase::SigningAttemptAdvanced
+                    && retry.action_id == plan.action_id
+                    && retry.attempt == completed.attempt =>
+            {
+                Some(retry.custody_round_attempt())
+            }
+            _ => None,
+        })
+        .unwrap_or(completed.attempt)
+}
+
 #[cfg(test)]
 mod tests {
     use cdk_common::federation::{
@@ -1091,7 +1203,10 @@ mod tests {
         FederationOperation, FederationOperationEnvelope, FederationOperationId,
     };
 
-    use super::exit_publish_predecessor_operation_id;
+    use super::{
+        exit_publish_predecessor_operation_id, refresh_round_holds_inputs, FederationActionId,
+        FederationRequestCommitment, PersistedRefreshRound,
+    };
 
     fn entry_at(index: u64, marker: u8) -> FederationJournalEntry {
         FederationJournalEntry {
@@ -1139,5 +1254,51 @@ mod tests {
             exit_publish_predecessor_operation_id(&failover_during_registered, &registered),
             failover_during_registered.operation_id
         );
+    }
+
+    #[test]
+    fn refresh_retry_resumes_only_the_round_its_actor_still_holds() {
+        let action_id = FederationActionId::from_bytes([1; 32]).expect("action id");
+        let commitment = [2; 32];
+        let round = |attempt, holds_inputs| PersistedRefreshRound {
+            custody_session: Some(action_id.custody_session(attempt)),
+            request_commitment: Some(commitment),
+            holds_inputs,
+        };
+        let holds = |round_attempt, rounds: &[PersistedRefreshRound]| {
+            refresh_round_holds_inputs(
+                action_id,
+                FederationRequestCommitment::from_bytes(commitment).expect("commitment"),
+                round_attempt,
+                rounds.iter().copied(),
+            )
+        };
+
+        // The actor that joined the round in attempt one still holds it.
+        assert!(holds(1, &[round(1, true)]));
+        // A failed or canceled round released its inputs: join a new round.
+        assert!(!holds(1, &[round(1, false)]));
+        // A member that took the action over never joined the round.
+        assert!(!holds(1, &[]));
+        // Only the exact recorded attempt, action and plan count.
+        assert!(!holds(1, &[round(2, true)]));
+        let other_action = PersistedRefreshRound {
+            custody_session: Some(
+                FederationActionId::from_bytes([3; 32])
+                    .expect("action id")
+                    .custody_session(1),
+            ),
+            ..round(1, true)
+        };
+        let other_plan = PersistedRefreshRound {
+            request_commitment: Some([4; 32]),
+            ..round(1, true)
+        };
+        let ordinary_round = PersistedRefreshRound {
+            custody_session: None,
+            request_commitment: None,
+            holds_inputs: true,
+        };
+        assert!(!holds(1, &[other_action, other_plan, ordinary_round]));
     }
 }

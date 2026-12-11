@@ -63,7 +63,8 @@ const EMERGENCY_EXIT_P2TR_DUST_SAT: u64 = 330;
 /// Validated cryptographic parameters extracted from a Bark custody transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedBarkSigningTranscript {
-    /// Expected `[user_pubkey, server_pubkey]` outer keys for virtual MuSig2.
+    /// Expected user and server outer keys for virtual MuSig2, in the order
+    /// `cdk_frost::canonical_virtual_musig_outer_pubkeys` defines.
     pub musig_outer_keys: Option<[[u8; 33]; 2]>,
     /// Expected x-only taproot tweak for virtual MuSig2.
     pub musig_xonly_tweak: Option<[u8; 32]>,
@@ -86,10 +87,16 @@ struct SigningValidationContext<'a> {
 
 /// Independently parse `typed.request_transcript`, bind it to `plan`, and
 /// cryptographically re-derive `typed.message` (and MuSig2 outer keys/tweak).
+///
+/// `attempt` is the accepted authorization's signing attempt and
+/// `resumed_round_attempt` the earlier refresh attempt it records, if any.
+/// Bark derives every custody session identifier from one attempt: the
+/// recorded round's attempt when it finishes that round, otherwise its own.
 pub fn validate_bark_signing_transcript(
     plan: &FederationBarkActionPlan,
     plan_commitment: FederationBarkDigest,
     attempt: u32,
+    resumed_round_attempt: Option<u32>,
     adapter: &FrostBark,
     server_pubkey: PublicKey,
     typed: &FederationBarkFrostAuthorization,
@@ -134,7 +141,10 @@ pub fn validate_bark_signing_transcript(
                     "Bark MuSig2 transcript public keys differ from derived VTXO and server keys",
                 ));
             }
-            Some([derived_key.serialize(), server_pubkey.serialize()])
+            Some(cdk_frost::canonical_virtual_musig_outer_pubkeys([
+                derived_key.serialize(),
+                server_pubkey.serialize(),
+            ]))
         }
         FederationBarkCustodyProtocol::ThresholdDh => {
             return Err(invalid(
@@ -143,7 +153,22 @@ pub fn validate_bark_signing_transcript(
         }
     };
 
-    let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), attempt)
+    let session_attempt = match resumed_round_attempt {
+        None => attempt,
+        Some(round_attempt)
+            if plan.kind() == FederationBarkActionKind::Refresh
+                && round_attempt >= plan.attempt
+                && round_attempt < attempt =>
+        {
+            round_attempt
+        }
+        Some(_) => {
+            return Err(invalid(
+                "Bark resumed round attempt is not an earlier attempt of this refresh",
+            ));
+        }
+    };
+    let session_ctx = CustodySessionContext::new(plan.action_id.to_bytes(), session_attempt)
         .map_err(|_| invalid("Bark custody session context is invalid"))?;
 
     if trailer.exit_drain_params().is_some()

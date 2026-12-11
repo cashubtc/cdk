@@ -180,6 +180,12 @@ pub enum Error {
     /// The accepted refresh or exit action could not be executed safely.
     #[error("federated Bark maintenance execution failed")]
     MaintenanceExecutionFailed,
+    /// The accepted refresh round could not be joined or finished.
+    #[error("federated Bark refresh execution failed: {reason}")]
+    RefreshExecutionFailed {
+        /// Fixed description of the failed step, never Bark's own message.
+        reason: &'static str,
+    },
     /// Bark's separate recovery application has no accepted spendable fee reserve.
     #[error("federated Bark recovery fee reserve is insufficient")]
     RecoveryFeeReserveInsufficient,

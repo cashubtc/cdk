@@ -587,10 +587,11 @@ impl FederatedBarkRecoveryDriver {
                     consecutive_no_progress = consecutive_no_progress.saturating_add(1);
                     next_delay = recovery_retry_delay(consecutive_no_progress);
                 }
-                Err(_) => {
+                Err(error) => {
                     consecutive_no_progress = consecutive_no_progress.saturating_add(1);
                     next_delay = recovery_retry_delay(consecutive_no_progress);
                     tracing::warn!(
+                        reason = %error.operator_reason(),
                         consecutive_no_progress,
                         retry_delay_secs = next_delay.as_secs(),
                         "federated Bark recovery driver step failed"
@@ -909,6 +910,7 @@ mod tests {
                 request_hash: FederationBarkDigest::from_bytes([seed; 32]).expect("req"),
                 result_hash: FederationBarkDigest::from_bytes([seed + 2; 32]).expect("res"),
                 evidence_certificate: None,
+                resumed_round_attempt: None,
                 external_id: FederationBarkExternalId::from_bytes([seed; 32]).expect("ext"),
                 artifacts: Vec::new(),
                 vtxo_transitions: Vec::new(),

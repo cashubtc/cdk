@@ -61,6 +61,15 @@ pub struct FederationBarkActionTransition {
     /// separately ordered member observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_certificate: Option<Box<FederationBarkEvidenceCertificate>>,
+    /// Earlier attempt whose joined Ark round a refresh signing retry finishes.
+    ///
+    /// Bark keeps a joined round, and the inputs it locks, under the custody
+    /// session of the attempt that joined it. A retry by the same actor finishes
+    /// that round instead of joining another one, and members accept round
+    /// signatures only for this attempt. `None` means the retry joins a new
+    /// round under its own attempt. Set only on `SigningAttemptAdvanced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_round_attempt: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -74,6 +83,8 @@ struct FederationBarkSigningAttemptResultBinding<'a> {
     signer_set: &'a [MemberId],
     request_hash: FederationBarkDigest,
     external_id: FederationBarkExternalId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumed_round_attempt: Option<u32>,
 }
 
 impl FederationBarkActionTransition {
@@ -87,8 +98,48 @@ impl FederationBarkActionTransition {
         attempt: u32,
         signer_set: Vec<MemberId>,
     ) -> Result<Self> {
+        Self::signing_attempt_advanced_resuming_round(
+            plan_operation_id,
+            predecessor_operation_id,
+            plan,
+            actor,
+            attempt,
+            signer_set,
+            None,
+        )
+    }
+
+    /// Attempt whose custody session holds the Ark round this attempt signs.
+    #[must_use]
+    pub fn custody_round_attempt(&self) -> u32 {
+        self.resumed_round_attempt.unwrap_or(self.attempt)
+    }
+
+    /// Construct the canonical next signer attempt, recording which earlier
+    /// attempt's joined Ark round a refresh retry finishes.
+    ///
+    /// Only a refresh joins a round, and only an earlier attempt of the same
+    /// plan can have joined it.
+    pub fn signing_attempt_advanced_resuming_round(
+        plan_operation_id: FederationOperationId,
+        predecessor_operation_id: FederationOperationId,
+        plan: &FederationBarkActionPlan,
+        actor: MemberId,
+        attempt: u32,
+        signer_set: Vec<MemberId>,
+        resumed_round_attempt: Option<u32>,
+    ) -> Result<Self> {
         if attempt <= plan.attempt {
             return Err(invalid_bark("Bark signing attempt did not advance"));
+        }
+        if resumed_round_attempt.is_some_and(|round_attempt| {
+            plan.kind() != super::FederationBarkActionKind::Refresh
+                || round_attempt < plan.attempt
+                || round_attempt >= attempt
+        }) {
+            return Err(invalid_bark(
+                "Bark resumed round attempt is not an earlier refresh attempt",
+            ));
         }
         ensure_count("Bark signer set", signer_set.len(), false)?;
         ensure_members_sorted_unique(&signer_set)?;
@@ -104,6 +155,7 @@ impl FederationBarkActionTransition {
             signer_set: &signer_set,
             request_hash,
             external_id: plan.external_id,
+            resumed_round_attempt,
         };
         let result_hash = domain_hash(
             BARK_SIGNING_ATTEMPT_RESULT_DOMAIN,
@@ -126,6 +178,7 @@ impl FederationBarkActionTransition {
             artifacts: Vec::new(),
             vtxo_transitions: Vec::new(),
             evidence_certificate: None,
+            resumed_round_attempt,
         })
     }
 
@@ -216,6 +269,15 @@ impl FederationBarkActionTransition {
         }
         if self.attempt == 0 {
             return Err(invalid_bark("Bark transition attempt must be non-zero"));
+        }
+        if self.resumed_round_attempt.is_some_and(|round_attempt| {
+            self.phase != FederationBarkSemanticPhase::SigningAttemptAdvanced
+                || round_attempt == 0
+                || round_attempt >= self.attempt
+        }) {
+            return Err(invalid_bark(
+                "Bark resumed round attempt is only valid on an earlier signing attempt",
+            ));
         }
         ensure_count("Bark signer set", self.signer_set.len(), true)?;
         ensure_count("Bark artifacts", self.artifacts.len(), true)?;

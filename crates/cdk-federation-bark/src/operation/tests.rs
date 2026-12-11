@@ -16,7 +16,7 @@ use cdk_common::federation::{
 };
 
 use crate::{
-    FederationBarkEvidenceAttestation, FederationBarkPolicyConfig,
+    FederationBarkActionRecord, FederationBarkEvidenceAttestation, FederationBarkPolicyConfig,
     FederationBarkReceiveAntiDosPolicy,
 };
 
@@ -1573,4 +1573,146 @@ fn outgoing_terminal_results_follow_the_accepted_htlc_package_directly() {
     assert!(Phase::SendHtlcsCosigned.may_advance_to(Phase::PaymentSucceeded));
     assert!(Phase::SendHtlcsCosigned.may_advance_to(Phase::PaymentFailed));
     assert!(!Phase::SendPlanned.may_advance_to(Phase::PaymentSucceeded));
+}
+
+#[test]
+fn refresh_retry_records_only_an_earlier_round_attempt() {
+    let plan = refresh_plan();
+    let plan_operation_id = operation_id(70);
+    let predecessor = operation_id(71);
+    let retry = |attempt, resumed_round_attempt| {
+        FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
+            plan_operation_id,
+            predecessor,
+            &plan,
+            plan.actor,
+            attempt,
+            vec![member(2), member(3)],
+            resumed_round_attempt,
+        )
+    };
+
+    // Without a recorded round the retry keeps its established wire shape.
+    let plain = FederationBarkActionTransition::signing_attempt_advanced(
+        plan_operation_id,
+        predecessor,
+        &plan,
+        plan.actor,
+        2,
+        vec![member(2), member(3)],
+    )
+    .expect("plain retry");
+    assert_eq!(retry(2, None).expect("retry without a round"), plain);
+    assert!(!serde_json::to_string(&plain)
+        .expect("encode retry")
+        .contains("resumed_round_attempt"));
+    assert_eq!(plain.custody_round_attempt(), 2);
+
+    // A recorded round is bound into the result and survives the journal.
+    let resumed = retry(2, Some(1)).expect("retry resuming the first round");
+    assert_eq!(resumed.custody_round_attempt(), 1);
+    assert_ne!(resumed.result_hash, plain.result_hash);
+    let operation = FederationBarkOperation::ActionTransition(resumed.clone());
+    operation.validate().expect("valid resuming retry");
+    let decoded: FederationBarkActionTransition =
+        serde_json::from_str(&serde_json::to_string(&resumed).expect("encode"))
+            .expect("decode resuming retry");
+    assert_eq!(decoded, resumed);
+
+    // Only an earlier attempt of the same refresh plan can have joined a round.
+    assert!(retry(2, Some(2)).is_err());
+    assert!(retry(3, Some(0)).is_err());
+    let FederationBarkOperation::ActionPlan(send) = send_plan() else {
+        panic!("send fixture is an action plan");
+    };
+    assert!(
+        FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
+            plan_operation_id,
+            predecessor,
+            &send,
+            send.actor,
+            2,
+            vec![member(2), member(3)],
+            Some(1),
+        )
+        .is_err()
+    );
+    let mut forward = resumed;
+    forward.resumed_round_attempt = Some(2);
+    assert!(FederationBarkOperation::ActionTransition(forward)
+        .validate()
+        .is_err());
+}
+
+#[test]
+fn only_the_actor_holding_a_refresh_round_may_resume_it() {
+    let plan = refresh_plan();
+    let plan_operation_id = operation_id(72);
+    let retry = |record: &FederationBarkActionRecord, actor, resumed_round_attempt| {
+        FederationBarkActionTransition::signing_attempt_advanced_resuming_round(
+            plan_operation_id,
+            record.latest_operation_id,
+            &plan,
+            actor,
+            record.attempt + 1,
+            vec![member(2), member(3)],
+            resumed_round_attempt,
+        )
+        .expect("retry transition")
+    };
+    let after = |record: &FederationBarkActionRecord, retry: FederationBarkActionTransition| {
+        FederationBarkActionRecord {
+            phase: FederationBarkSemanticPhase::SigningAttemptAdvanced,
+            signing_retry_phase: Some(FederationBarkSemanticPhase::RefreshPlanned),
+            actor: retry.actor,
+            attempt: retry.attempt,
+            latest_operation_id: operation_id(80 + u8::try_from(retry.attempt).expect("attempt")),
+            operation: FederationBarkOperation::ActionTransition(retry),
+            ..record.clone()
+        }
+    };
+    let planned = FederationBarkActionRecord {
+        action_id: plan.action_id,
+        quote: None,
+        payment_hash: None,
+        action_kind: Some(FederationBarkActionKind::Refresh),
+        phase: FederationBarkSemanticPhase::RefreshPlanned,
+        signing_retry_phase: None,
+        actor: plan.actor,
+        attempt: plan.attempt,
+        origin_operation_id: plan.predecessor_operation_id,
+        origin_operation_index: 1,
+        latest_operation_id: plan_operation_id,
+        latest_operation_index: 2,
+        plan_operation_id: Some(plan_operation_id),
+        predecessor_operation_id: Some(plan.predecessor_operation_id),
+        operation_commitment: digest(73),
+        operation: FederationBarkOperation::ActionPlan(plan.clone()),
+        quote_settled_operation_index: None,
+    };
+    let refresh = FederationBarkActionKind::Refresh;
+    assert_eq!(planned.round_attempt(), 1);
+
+    // The actor that joined attempt one's round may resume exactly that round.
+    let resuming = retry(&planned, member(1), Some(1));
+    assert!(planned.accepts_resumed_round(refresh, &resuming));
+    assert!(planned.accepts_resumed_round(refresh, &retry(&planned, member(1), None)));
+    assert!(!planned.accepts_resumed_round(FederationBarkActionKind::LightningSend, &resuming));
+
+    // Failover: the next actor never joined that round and holds no inputs.
+    assert!(!planned.accepts_resumed_round(refresh, &retry(&planned, member(2), Some(1))));
+    assert!(planned.accepts_resumed_round(refresh, &retry(&planned, member(2), None)));
+
+    // A later retry carries the recorded round forward, and nothing else.
+    let resumed = after(&planned, resuming);
+    assert_eq!(resumed.round_attempt(), 1);
+    assert!(resumed.accepts_resumed_round(refresh, &retry(&resumed, member(1), Some(1))));
+    assert!(!resumed.accepts_resumed_round(refresh, &retry(&resumed, member(1), Some(2))));
+    assert!(!resumed.accepts_resumed_round(refresh, &retry(&resumed, member(2), Some(1))));
+
+    // A retry that joined a new round makes that round the resumable one.
+    let rejoined = after(&planned, retry(&planned, member(1), None));
+    assert_eq!(rejoined.round_attempt(), 2);
+    assert!(rejoined.accepts_resumed_round(refresh, &retry(&rejoined, member(1), Some(2))));
+    assert!(!rejoined.accepts_resumed_round(refresh, &retry(&rejoined, member(1), Some(1))));
 }

@@ -186,14 +186,14 @@ impl VirtualMusigTranscript {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: SigningSessionId,
-        mut outer_pubkeys: [[u8; 33]; 2],
+        outer_pubkeys: [[u8; 33]; 2],
         user_pubkey: [u8; 33],
         user_public_nonce: [u8; 66],
         server_public_nonce: [u8; 66],
         message: [u8; 32],
         xonly_tweak: Option<[u8; 32]>,
     ) -> Result<Self, Error> {
-        outer_pubkeys.sort();
+        let outer_pubkeys = canonical_outer_pubkeys(outer_pubkeys);
         if outer_pubkeys[0] == outer_pubkeys[1]
             || outer_pubkeys
                 .iter()
@@ -331,6 +331,16 @@ impl VirtualMusigPartialShare {
             share,
         })
     }
+}
+
+/// Order the user and server keys of a virtual MuSig2 session canonically.
+///
+/// Key aggregation, the signing transcript, and every party that checks the
+/// signer keys of a request must use this one order.
+#[must_use]
+pub fn canonical_outer_pubkeys(mut outer_pubkeys: [[u8; 33]; 2]) -> [[u8; 33]; 2] {
+    outer_pubkeys.sort();
+    outer_pubkeys
 }
 
 pub(crate) fn create_nonce<R>(rng: &mut R) -> Result<(Zeroizing<[u8; 64]>, [u8; 66]), Error>

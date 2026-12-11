@@ -166,6 +166,7 @@ pub(in crate::runtime) fn certified_receive_htlc_transition(
         request_hash: certified.request_hash,
         result_hash: certified.certificate.binding.evidence_digest,
         evidence_certificate: Some(Box::new(certified.certificate.clone())),
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             plan.action_id,
@@ -246,6 +247,7 @@ pub(in crate::runtime) fn receive_htlc_transition(
         request_hash,
         result_hash,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-htlc-external/v1",
             intent.action_id,
@@ -310,6 +312,7 @@ pub(in crate::runtime) fn receive_preimage_disclosed_transition(
         request_hash: plan_commitment,
         result_hash: bark_digest(&result)?,
         evidence_certificate: None,
+        resumed_round_attempt: None,
         external_id: receive_external_id(
             b"cdk/bark/receive-preimage-external/v1",
             plan.action_id,

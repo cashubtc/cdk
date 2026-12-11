@@ -1268,6 +1268,7 @@ mod tests {
             signer_set: vec![member_1, member_2],
             attempt: 2,
             evidence_certificate: None,
+            resumed_round_attempt: None,
             artifacts: Vec::new(),
             vtxo_transitions: Vec::new(),
         };
