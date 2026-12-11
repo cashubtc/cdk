@@ -64,8 +64,8 @@ pub struct MeltRequested {
     pub quote: MeltQuote,
     /// Final proofs used for the melt (after any swaps)
     pub final_proofs: Proofs,
-    /// Pre-mint secrets for change
-    pub premint_secrets: PreMintSecrets,
+    /// Pre-mint secrets for change, if change outputs were requested
+    pub premint_secrets: Option<PreMintSecrets>,
 }
 
 /// Finalized state - melt completed successfully.
@@ -92,6 +92,6 @@ pub struct PaymentPending {
     pub quote: MeltQuote,
     /// The proofs used for payment
     pub final_proofs: Proofs,
-    /// Pre-mint secrets for change
-    pub premint_secrets: PreMintSecrets,
+    /// Pre-mint secrets for change, if change outputs were requested
+    pub premint_secrets: Option<PreMintSecrets>,
 }
