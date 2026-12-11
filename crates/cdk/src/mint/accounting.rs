@@ -111,7 +111,7 @@ mod tests {
             VALUES ('1', 'keyset', 1), ('2', 'keyset', 2), ('3', 'keyset', 4), ('4', 'keyset', 8), ('5', 'keyset', 16)")
             .unwrap().execute(&*conn).await.unwrap();
         mint.start().await.unwrap();
-        for expected in [31, 63] {
+        for expected in [31, 70] {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'keyset'")
@@ -136,10 +136,30 @@ mod tests {
                     .unwrap(),
                 Some(Column::Integer(0))
             );
+            // The worker has finished its initial pass. Commit more than one
+            // batch before stopping, while its next timer is still far away.
+            query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('7', 'keyset', 1), ('8', 'keyset', 2), ('9', 'keyset', 4)")
+                .unwrap().execute(&*conn).await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), mint.stop())
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(
+                query("SELECT COUNT(*) FROM keyset_accounting")
+                    .unwrap()
+                    .pluck(&*conn)
+                    .await
+                    .unwrap(),
+                Some(Column::Integer(0))
+            );
+            assert_eq!(
+                query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'keyset'")
+                    .unwrap()
+                    .pluck(&*conn)
+                    .await
+                    .unwrap(),
+                Some(Column::Integer(expected + 7))
+            );
             if expected == 31 {
                 query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('6', 'keyset', 32)").unwrap().execute(&*conn).await.unwrap();
                 mint.start().await.unwrap();
