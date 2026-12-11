@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bip39::Mnemonic;
@@ -400,6 +401,14 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// Create an active keyset with a custom `input_fee_ppk` and a properly computed v2 ID.
+pub fn test_keyset_with_fee(input_fee_ppk: u64) -> KeySet {
+    let mut ks = test_keyset();
+    ks.input_fee_ppk = input_fee_ppk;
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
 /// Create an expired keyset with a properly computed ID.
 ///
 /// The v2 keyset id commits to `final_expiry`, so setting it is enough to make
@@ -510,6 +519,7 @@ pub async fn create_test_wallet_with_mock_http_subscription(
 pub struct MockMintConnector {
     /// Mock mint keyset state
     pub keysets: Mutex<Vec<KeySet>>,
+    pub keyset_list_requests: AtomicUsize,
     /// Mock mint info state
     pub mint_info: Mutex<MintInfo>,
     /// Response for post_check_state calls
@@ -619,6 +629,7 @@ impl MockMintConnector {
 
         Self {
             keysets: Mutex::new(vec![keyset]),
+            keyset_list_requests: AtomicUsize::new(0),
             mint_info: Mutex::new(mint_info),
             check_state_response: Mutex::new(None),
             proof_states: Mutex::new(HashMap::new()),
@@ -1010,6 +1021,7 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_keysets(&self) -> Result<KeysetResponse, Error> {
+        self.keyset_list_requests.fetch_add(1, Ordering::Relaxed);
         self.check_keysets_available()?;
         let keysets = self.keysets.lock().unwrap();
 
