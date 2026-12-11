@@ -431,7 +431,7 @@ pub enum FfiError {
     },
 
     // -------------------------------------------------------------------------
-    // Local & catch-alls
+    // Local and fallback variants
     // -------------------------------------------------------------------------
     /// A local or remote wallet database error occurred.
     #[error("{error_message}")]
@@ -1825,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_database_protocol_and_internal_catch_alls() {
+    fn maps_database_protocol_and_internal_fallbacks() {
         assert!(matches!(
             FfiError::from(CdkError::Database(CdkDatabaseError::InvalidDbResponse)),
             FfiError::Database { .. }
