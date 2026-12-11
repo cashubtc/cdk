@@ -79,6 +79,7 @@ use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
+use crate::wallet::keysets::select_active_keyset;
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
     RevertProofReservation,
@@ -404,17 +405,11 @@ impl<'a> SendSaga<'a, Initial> {
 
         let active_keyset_ids: Vec<Id> = all_keysets
             .iter()
-            .filter(|k| k.active.unwrap_or(false))
+            .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
             .map(|k| k.id)
             .collect();
 
-        let active_keyset = all_keysets
-            .into_iter()
-            .filter(|k| k.active.unwrap_or(false))
-            .min_by_key(|k| k.input_fee_ppk)
-            .ok_or(Error::NoActiveKeyset)?;
-
-        let active_keyset_id = active_keyset.id;
+        let active_keyset_id = select_active_keyset(&all_keysets)?.id;
         let fee_and_amounts = keyset_fees
             .get(&active_keyset_id)
             .cloned()
@@ -430,25 +425,10 @@ impl<'a> SendSaga<'a, Initial> {
         // this snapshot and local storage, never a mint request.
         let _selection_guard = self.wallet.proof_selection_lock.lock().await;
 
-        let proof_infos = self
+        let (mut available_proofs, mut derivation_indices) = self
             .wallet
-            .localstore
-            .get_proofs(
-                Some(self.wallet.mint_url.clone()),
-                Some(self.wallet.unit.clone()),
-                Some(vec![State::Unspent]),
-                opts.conditions.clone().map(|c| vec![c]),
-            )
+            .selectable_proofs(opts.conditions.clone().map(|c| vec![c]))
             .await?;
-
-        let mut derivation_indices = HashMap::new();
-        let mut available_proofs = Vec::with_capacity(proof_infos.len());
-        for info in proof_infos {
-            if let Some(index) = info.derivation_index {
-                derivation_indices.insert(info.proof.clone(), index);
-            }
-            available_proofs.push(info.proof);
-        }
 
         // When passthrough is not opted in, exclude P2PK-locked proofs for which the wallet
         // holds no signing key (neither explicit nor in the keyring). Without a key, such proofs
@@ -472,24 +452,8 @@ impl<'a> SendSaga<'a, Initial> {
             } else {
                 tracing::debug!("Insufficient proofs matching conditions");
                 force_swap = true;
-                let fallback_infos = self
-                    .wallet
-                    .localstore
-                    .get_proofs(
-                        Some(self.wallet.mint_url.clone()),
-                        Some(self.wallet.unit.clone()),
-                        Some(vec![State::Unspent]),
-                        Some(vec![]),
-                    )
-                    .await?;
-                derivation_indices.clear();
-                available_proofs = Vec::with_capacity(fallback_infos.len());
-                for info in fallback_infos {
-                    if let Some(index) = info.derivation_index {
-                        derivation_indices.insert(info.proof.clone(), index);
-                    }
-                    available_proofs.push(info.proof);
-                }
+                (available_proofs, derivation_indices) =
+                    self.wallet.selectable_proofs(Some(vec![])).await?;
 
                 if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
                     available_proofs = filter_signable_proofs(

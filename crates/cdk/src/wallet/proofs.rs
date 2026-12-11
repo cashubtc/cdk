@@ -13,9 +13,33 @@ use crate::nuts::{
 use crate::{ensure_cdk, Amount, Error, Wallet};
 
 #[cfg(test)]
+mod expired_keyset_tests;
+#[cfg(test)]
 mod inactive_fee_tests;
 
 impl Wallet {
+    /// Every stored [`ProofInfo`] matching the args, expired keysets included.
+    ///
+    /// Shared read behind the mint-and-unit-scoped proof queries in this
+    /// module. [`Wallet::get_proofs_with`] and [`Wallet::selectable_proofs`]
+    /// apply [`Wallet::expired_keyset_ids`] on top, while reconciliation paths
+    /// read through this method so proofs on expired keysets are not stranded.
+    pub(crate) async fn proof_infos_with(
+        &self,
+        state: Option<Vec<State>>,
+        spending_conditions: Option<Vec<SpendingConditions>>,
+    ) -> Result<Vec<ProofInfo>, Error> {
+        Ok(self
+            .localstore
+            .get_proofs(
+                Some(self.mint_url.clone()),
+                Some(self.unit.clone()),
+                state,
+                spending_conditions,
+            )
+            .await?)
+    }
+
     /// Get unspent proofs for mint
     #[instrument(skip(self))]
     pub async fn get_unspent_proofs(&self) -> Result<Proofs, Error> {
@@ -49,23 +73,52 @@ impl Wallet {
     }
 
     /// Get this wallet's [Proofs] that match the args
+    ///
+    /// Proofs on expired keysets are excluded because the mint rejects them as
+    /// inputs.
     pub async fn get_proofs_with(
         &self,
         state: Option<Vec<State>>,
         spending_conditions: Option<Vec<SpendingConditions>>,
     ) -> Result<Proofs, Error> {
+        let expired = self.expired_keyset_ids().await?;
+
         Ok(self
-            .localstore
-            .get_proofs(
-                Some(self.mint_url.clone()),
-                Some(self.unit.clone()),
-                state,
-                spending_conditions,
-            )
+            .proof_infos_with(state, spending_conditions)
             .await?
             .into_iter()
             .map(|p| p.proof)
+            .filter(|p| !expired.contains(&p.keyset_id))
             .collect())
+    }
+
+    /// Unspent proofs eligible for input selection, with each proof's
+    /// derivation index when known.
+    ///
+    /// Excludes proofs on expired keysets because the mint rejects them as
+    /// inputs.
+    pub(crate) async fn selectable_proofs(
+        &self,
+        spending_conditions: Option<Vec<SpendingConditions>>,
+    ) -> Result<(Proofs, HashMap<Proof, u32>), Error> {
+        let expired = self.expired_keyset_ids().await?;
+        let infos = self
+            .proof_infos_with(Some(vec![State::Unspent]), spending_conditions)
+            .await?;
+
+        let mut proofs = Vec::with_capacity(infos.len());
+        let mut derivation_indices = HashMap::new();
+        for info in infos {
+            if expired.contains(&info.proof.keyset_id) {
+                continue;
+            }
+            if let Some(index) = info.derivation_index {
+                derivation_indices.insert(info.proof.clone(), index);
+            }
+            proofs.push(info.proof);
+        }
+
+        Ok((proofs, derivation_indices))
     }
 
     /// Return proofs to unspent allowing them to be selected and spent
@@ -119,16 +172,15 @@ impl Wallet {
     /// # Returns
     ///
     /// The total amount of orphaned proofs that remain pending (not spent by the mint)
-    /// after checking.
+    /// after checking. Proofs on expired keysets are still reconciled with the
+    /// mint, but are left out of the returned amount so it agrees with
+    /// [`Wallet::total_pending_balance`].
     #[instrument(skip(self))]
     pub async fn check_all_pending_proofs(&self) -> Result<Amount, Error> {
         let mut balance = Amount::ZERO;
 
         let proofs = self
-            .localstore
-            .get_proofs(
-                Some(self.mint_url.clone()),
-                Some(self.unit.clone()),
+            .proof_infos_with(
                 Some(vec![State::Pending, State::Reserved, State::PendingSpent]),
                 None,
             )
@@ -169,7 +221,13 @@ impl Wallet {
                 .into_iter()
                 .partition(|p| pending_states.contains(&p.y));
 
-        let amount = Amount::try_sum(pending_proofs.iter().map(|p| p.proof.amount))?;
+        let expired = self.expired_keyset_ids().await?;
+        let amount = Amount::try_sum(
+            pending_proofs
+                .iter()
+                .filter(|p| !expired.contains(&p.proof.keyset_id))
+                .map(|p| p.proof.amount),
+        )?;
 
         self.localstore
             .update_proofs(
