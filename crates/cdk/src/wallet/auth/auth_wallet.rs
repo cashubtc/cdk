@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use crate::nuts::{
 };
 use crate::wallet::mint_connector::AuthHttpClient;
 use crate::wallet::mint_metadata_cache::MintMetadataCache;
-use crate::{Amount, Error, OidcClient};
+use crate::{ensure_cdk, Amount, Error, OidcClient};
 
 /// JWT Claims structure for decoding tokens
 #[derive(Debug, Serialize, Deserialize)]
@@ -277,28 +277,55 @@ impl AuthWallet {
         self.load_mint_keysets().await
     }
 
+    /// Ids of this wallet's auth keysets that have passed their `final_expiry`.
+    ///
+    /// Reads cached metadata only, so proof queries never trigger network I/O.
+    /// A wallet with no cached keysets reports no expired keysets.
+    async fn expired_auth_keyset_ids(&self) -> Result<HashSet<Id>, Error> {
+        let metadata = match self.metadata_cache.load_cached(&self.localstore).await {
+            Ok(metadata) => metadata,
+            Err(Error::UnknownKeySet) => return Ok(HashSet::new()),
+            Err(err) => return Err(err),
+        };
+
+        Ok(metadata
+            .keysets
+            .values()
+            .filter(|keyset| keyset.unit == CurrencyUnit::Auth && keyset.is_expired())
+            .map(|keyset| keyset.id)
+            .collect())
+    }
+
     /// Get the active blind auth keyset - always goes online
     ///
     /// This method always goes online to refresh keysets from the mint and then returns
-    /// the active keyset with the lowest input fee, like the wallet's
+    /// the active, unexpired keyset with the lowest input fee, like the wallet's
     /// [`active_keyset`](crate::Wallet::active_keyset). Use this when you need the most
     /// up-to-date keyset information for blind auth operations.
     #[instrument(skip(self))]
     pub async fn fetch_active_keyset(&self) -> Result<KeySetInfo, Error> {
-        self.refresh_keysets()
-            .await?
+        let keysets = self.refresh_keysets().await?;
+        ensure_cdk!(
+            keysets.iter().any(|keyset| keyset.active),
+            Error::NoActiveKeyset
+        );
+
+        keysets
             .into_iter()
-            .filter(|keyset| keyset.active)
+            .filter(|keyset| keyset.active && !keyset.is_expired())
             .min_by_key(|keyset| keyset.input_fee_ppk)
-            .ok_or(Error::NoActiveKeyset)
+            .ok_or(Error::ExpiredKeyset)
     }
 
     /// Get unspent auth proofs from local database only - offline operation
     ///
-    /// Returns auth proofs from the local database that are in the Unspent state.
+    /// Returns auth proofs from the local database that are in the Unspent state
+    /// and belong to unexpired keysets.
     /// This is an offline operation that does not contact the mint.
     #[instrument(skip(self))]
     pub async fn get_unspent_auth_proofs(&self) -> Result<Vec<AuthProof>, Error> {
+        let expired = self.expired_auth_keyset_ids().await?;
+
         Ok(self
             .localstore
             .get_proofs(
@@ -309,6 +336,7 @@ impl AuthWallet {
             )
             .await?
             .into_iter()
+            .filter(|p| !expired.contains(&p.proof.keyset_id))
             .map(|p| p.proof.try_into())
             .collect::<Result<Vec<AuthProof>, _>>()?)
     }
@@ -334,6 +362,7 @@ impl AuthWallet {
     /// Get Auth Token
     #[instrument(skip(self))]
     pub async fn get_blind_auth_token(&self) -> Result<Option<BlindAuthToken>, Error> {
+        let expired = self.expired_auth_keyset_ids().await?;
         let auth_proof = match self
             .localstore
             .get_proofs(
@@ -343,7 +372,9 @@ impl AuthWallet {
                 None,
             )
             .await?
-            .pop()
+            .into_iter()
+            .rev()
+            .find(|p| !expired.contains(&p.proof.keyset_id))
         {
             Some(proof) => {
                 self.localstore
@@ -645,14 +676,14 @@ mod tests {
                     unit: CurrencyUnit::Auth,
                     active: true,
                     input_fee_ppk: 0,
-                    final_expiry: None,
+                    final_expiry: self.keyset_active.final_expiry,
                 },
                 KeySetInfo {
                     id: self.keyset_inactive.id,
                     unit: CurrencyUnit::Auth,
                     active: false,
                     input_fee_ppk: 0,
-                    final_expiry: None,
+                    final_expiry: self.keyset_inactive.final_expiry,
                 },
             ];
             if self.list_only_inactive_keyset {
@@ -804,6 +835,86 @@ mod tests {
             wallet.fetch_active_keyset().await,
             Err(Error::NoActiveKeyset)
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_active_keyset_reports_expiry_when_active_auth_keyset_expired() {
+        let mut expired_active = build_auth_keyset(1);
+        expired_active.final_expiry = Some(1);
+
+        let connector = Arc::new(MockAuthConnector {
+            keyset_active: expired_active,
+            keyset_inactive: build_auth_keyset(2),
+            respond_with_unrequested_keyset: false,
+            list_only_inactive_keyset: false,
+            requested_keysets: Default::default(),
+        });
+        let wallet = auth_wallet_with_connector(connector).await;
+
+        assert!(matches!(
+            wallet.fetch_active_keyset().await,
+            Err(Error::ExpiredKeyset)
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_proof_queries_and_tokens_exclude_expired_keysets() {
+        let unexpired = build_auth_keyset(1);
+        let mut expired = build_auth_keyset(2);
+        expired.final_expiry = Some(1);
+
+        let connector = Arc::new(MockAuthConnector {
+            keyset_active: unexpired.clone(),
+            keyset_inactive: expired.clone(),
+            respond_with_unrequested_keyset: false,
+            list_only_inactive_keyset: false,
+            requested_keysets: Default::default(),
+        });
+        let wallet = auth_wallet_with_connector(connector).await;
+        wallet.refresh_keysets().await.unwrap();
+
+        let make_auth_proof_info = |keyset_id: Id| {
+            let mut info =
+                crate::wallet::test_utils::test_proof_info(keyset_id, 1, wallet.mint_url.clone());
+            info.unit = CurrencyUnit::Auth;
+            info
+        };
+        let unexpired_proof = make_auth_proof_info(unexpired.id);
+        let expired_proof = make_auth_proof_info(expired.id);
+        wallet
+            .localstore
+            .update_proofs(vec![unexpired_proof.clone(), expired_proof.clone()], vec![])
+            .await
+            .unwrap();
+
+        let unspent = wallet.get_unspent_auth_proofs().await.unwrap();
+        assert_eq!(unspent.len(), 1);
+        assert_eq!(unspent[0].keyset_id, unexpired.id);
+        assert_eq!(
+            wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::ONE
+        );
+
+        let token = wallet
+            .get_blind_auth_token()
+            .await
+            .unwrap()
+            .expect("unexpired auth proof should be returned");
+        assert_eq!(token.auth_proof.keyset_id, unexpired.id);
+
+        assert!(wallet.get_blind_auth_token().await.unwrap().is_none());
+        let stored = wallet
+            .localstore
+            .get_proofs(
+                Some(wallet.mint_url.clone()),
+                Some(CurrencyUnit::Auth),
+                Some(vec![State::Unspent]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].y, expired_proof.y);
     }
 
     #[tokio::test]
