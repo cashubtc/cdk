@@ -143,7 +143,7 @@ prepared = await wallet.prepare_send(
         use_p2bk=False,
         max_proofs=None,
         metadata={},
-        p2pk_signing_keys=[],
+        signing_keys=[],
         p2pk_locked_proof_send_mode=cdk.P2pkLockedProofSendMode.SWAP,
     ),
 )
@@ -158,7 +158,7 @@ received = await wallet.receive(
     cdk.Token.decode(encoded_token),
     cdk.ReceiveOptions(
         amount_split_target=cdk.SplitTarget.NONE(),
-        p2pk_signing_keys=[],
+        signing_keys=[],
         preimages=[],
         metadata={},
     ),

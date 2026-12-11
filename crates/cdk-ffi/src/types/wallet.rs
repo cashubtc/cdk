@@ -245,6 +245,7 @@ pub struct SendOptions {
     pub p2pk_locked_proof_send_mode: P2PKLockedProofSendMode,
     /// NUT-18 `nutroot` option to lock v3 proofs to, as JSON (`k`, `l`, `b`)
     #[serde(default)]
+    #[uniffi(default = None)]
     pub nutroot: Option<String>,
 }
 
@@ -398,6 +399,7 @@ pub struct ReceiveOptions {
     /// threshold and hashlock leaves are refused. By default the wallet
     /// attempts the swap immediately and credits it on success.
     #[serde(default)]
+    #[uniffi(default = None)]
     pub v3_min_refund_horizon: Option<u64>,
     /// The locking options of the NUT-18 request these proofs pay, as a
     /// JSON object with the request's `nut10` and `nutroot` members. Each
@@ -406,10 +408,12 @@ pub struct ReceiveOptions {
     /// whose keyset has no option is refused. Script-only payments use the
     /// supplied signing keys and preimages to sweep a satisfiable leaf.
     #[serde(default)]
+    #[uniffi(default = None)]
     pub payment_request_lock: Option<String>,
     /// Accept v3 proofs the wallet can spend only through a disclosed leaf,
     /// using the supplied signing keys and preimages (default off)
     #[serde(default)]
+    #[uniffi(default = false)]
     pub v3_script_path: bool,
 }
 
@@ -420,6 +424,9 @@ impl fmt::Debug for ReceiveOptions {
             .field("signing_keys", &"[REDACTED]")
             .field("preimages", &"[REDACTED]")
             .field("metadata", &self.metadata)
+            .field("v3_min_refund_horizon", &self.v3_min_refund_horizon)
+            .field("payment_request_lock", &self.payment_request_lock)
+            .field("v3_script_path", &self.v3_script_path)
             .finish()
     }
 }
@@ -821,6 +828,7 @@ pub struct PreparedMelt {
     input_fee: Amount,
     input_fee_without_swap: Amount,
     metadata: HashMap<String, String>,
+    v3_signing_keys: HashMap<cdk::nuts::PublicKey, cdk::nuts::SecretKey>,
 }
 
 impl std::fmt::Debug for PreparedMelt {
@@ -846,6 +854,7 @@ impl PreparedMelt {
             input_fee: prepared.input_fee().into(),
             input_fee_without_swap: prepared.input_fee_without_swap().into(),
             metadata: prepared.metadata().clone(),
+            v3_signing_keys: prepared.v3_signing_keys().clone(),
         }
     }
 
@@ -855,7 +864,7 @@ impl PreparedMelt {
     ) -> Result<MeltConfirmOutcome, FfiError> {
         let outcome = self
             .wallet
-            .confirm_prepared_melt_prefer_async_with_options(
+            .confirm_prepared_melt_prefer_async_with_options_and_v3_keys(
                 self.operation_id,
                 self.quote.clone(),
                 self.proofs.clone(),
@@ -864,6 +873,7 @@ impl PreparedMelt {
                 self.input_fee_without_swap.into(),
                 self.metadata.clone(),
                 options.into(),
+                self.v3_signing_keys.clone(),
             )
             .await?;
 
@@ -980,7 +990,7 @@ impl PreparedMelt {
     ) -> Result<FinalizedMelt, FfiError> {
         let finalized = self
             .wallet
-            .confirm_prepared_melt_with_options(
+            .confirm_prepared_melt_with_options_and_v3_keys(
                 self.operation_id,
                 self.quote.clone(),
                 self.proofs.clone(),
@@ -989,6 +999,7 @@ impl PreparedMelt {
                 self.input_fee_without_swap.into(),
                 self.metadata.clone(),
                 options.into(),
+                self.v3_signing_keys.clone(),
             )
             .await?;
 

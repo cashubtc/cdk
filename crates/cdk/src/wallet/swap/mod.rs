@@ -67,6 +67,7 @@ impl Wallet {
             use_p2bk,
             None,
             None,
+            Default::default(),
         )
         .await
     }
@@ -101,6 +102,34 @@ impl Wallet {
             use_p2bk,
             nutroot,
             Some(parent_operation_id),
+            Default::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn swap_no_reserve_with_v3_spends(
+        &self,
+        parent_operation_id: uuid::Uuid,
+        amount: Option<Amount>,
+        amount_split_target: SplitTarget,
+        input_proofs: Proofs,
+        spending_conditions: Option<SpendingConditions>,
+        include_fees: bool,
+        use_p2bk: bool,
+        nutroot: Option<crate::nuts::nut18::NutrootOption>,
+        v3_spends: crate::wallet::nutroot::V3Spends,
+    ) -> Result<Option<Proofs>, Error> {
+        self.swap_internal(
+            amount,
+            amount_split_target,
+            input_proofs,
+            spending_conditions,
+            include_fees,
+            use_p2bk,
+            nutroot,
+            Some(parent_operation_id),
+            v3_spends,
         )
         .await
     }
@@ -120,6 +149,7 @@ impl Wallet {
         use_p2bk: bool,
         nutroot: Option<crate::nuts::nut18::NutrootOption>,
         parent_operation_id: Option<uuid::Uuid>,
+        v3_spends: crate::wallet::nutroot::V3Spends,
     ) -> Result<Option<Proofs>, Error> {
         tracing::info!("Swapping");
 
@@ -131,7 +161,8 @@ impl Wallet {
             let saga = match parent_operation_id {
                 Some(parent) => SwapSaga::new(self).with_parent_operation(parent),
                 None => SwapSaga::new(self),
-            };
+            }
+            .with_v3_spends(v3_spends.clone());
             let saga = saga
                 .prepare_with_nutroot(
                     amount,

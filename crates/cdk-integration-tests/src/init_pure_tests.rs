@@ -53,6 +53,11 @@ pub async fn create_and_start_v3_test_mint() -> Result<Arc<Mint>> {
     build_and_start_mint_with(env_localstore().await?, None, None, true).await
 }
 
+/// Build and start a fee-charging v3 test mint.
+pub async fn create_v3_mint_with_fee(fee_ppk: u64) -> Result<Arc<Mint>> {
+    build_and_start_mint_with(env_localstore().await?, None, Some(fee_ppk), true).await
+}
+
 pub async fn create_mint_with_limits(limits: Option<(usize, usize)>) -> Result<Arc<Mint>> {
     build_and_start_mint(env_localstore().await?, limits, None).await
 }

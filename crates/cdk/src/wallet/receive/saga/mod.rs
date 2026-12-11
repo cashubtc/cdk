@@ -138,6 +138,15 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .verify_received_signatures(proofs, keyset_policy, LegacyDleq::Optional)
             .await?;
 
+        // Merge wallet-stored signing keys with caller-supplied keys so
+        // wallet-generated keys (e.g. `generate_public_key`) work seamlessly
+        // for Nutroot and P2BK payment-request lock verification and receiving.
+        let all_signing_keys = self
+            .wallet
+            .wallet_and_caller_signing_keys(&opts.signing_keys)
+            .await?;
+        let nut10_settings = mint_info.nuts.nut10.clone();
+
         let (mut proofs, opts, v3_keys) = super::proof_work(move || {
             // A proof paying a locked request follows the option for its
             // keyset (NUT-18); a request carrying neither option is unlocked.
@@ -153,7 +162,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
                 let key = match (v3, lock) {
                     (false, None) => continue,
                     (false, Some(lock)) => {
-                        check_requested_legacy_proof(proof, lock, &opts.signing_keys)?;
+                        check_requested_legacy_proof(proof, lock, &all_signing_keys)?;
                         continue;
                     }
                     (true, Some(lock)) => crate::wallet::nutroot::check_requested_v3_proof(
@@ -161,14 +170,16 @@ impl<'a> ReceiveSaga<'a, Initial> {
                         lock.nutroot
                             .as_ref()
                             .ok_or(Error::PaymentRequestLockMismatch)?,
-                        &opts.signing_keys,
+                        &all_signing_keys,
                         &opts.preimages,
+                        &nut10_settings,
                     )?,
                     (true, None) => crate::wallet::nutroot::check_received_v3_proof(
                         proof,
-                        &opts.signing_keys,
+                        &all_signing_keys,
                         opts.v3_min_refund_horizon,
                         opts.v3_script_path.then_some(opts.preimages.as_slice()),
+                        &nut10_settings,
                     )?,
                 };
                 v3_keys.insert(proof.secret.v3_point()?, key);
@@ -370,6 +381,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 counter_end: None,
                 amount: Some(self.state_data.proofs_amount),
                 blinded_messages: None,
+                input_ys: proofs_ys.clone(),
             }),
         );
 
@@ -406,6 +418,11 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         };
         let swap_request = pre_swap.swap_request;
 
+        // Record the exact counter range allocated for these outputs so
+        // concurrent counter advances cannot shift the recovery window.
+        let (counter_start, counter_end) =
+            crate::wallet::recovery::counter_range_from_premints(&pre_swap.pre_mint_secrets)
+                .unwrap_or((counter_start, counter_end));
         // Update saga state to SwapRequested BEFORE making the mint call.
         // This is write-ahead logging - if a crash occurs after this, recovery knows
         // the swap may have been attempted.
@@ -414,6 +431,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             data.counter_start = Some(counter_start);
             data.counter_end = Some(counter_end);
             data.blinded_messages = Some(swap_request.outputs().clone());
+            data.input_ys = swap_request.inputs().ys()?;
         }
 
         // Update saga state - if this fails due to version conflict, another instance

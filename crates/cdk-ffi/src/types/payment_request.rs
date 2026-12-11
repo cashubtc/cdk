@@ -325,8 +325,11 @@ impl PreparedPaymentRequest {
     ///
     /// If delivery fails after token creation, this returns
     /// `FfiError::PaymentRequestDeliveryFailed` with the pending operation ID.
-    /// Do not prepare the payment again. Call `Wallet.revoke_send(operation_id)`
-    /// to reclaim it if it remains unclaimed.
+    /// Do not prepare the payment again. Call
+    /// `Wallet.get_pending_send_token(operation_id)` to retrieve the original
+    /// token for redelivery (for example, receiver-locked tokens that the payer
+    /// cannot reclaim), or `Wallet.revoke_send(operation_id)` to reclaim it if
+    /// it is reclaimable and remains unclaimed.
     pub async fn confirm(&self) -> Result<(), FfiError> {
         self.take()?.confirm().await?;
         Ok(())
@@ -402,6 +405,7 @@ impl fmt::Debug for CreateRequestParams {
             .field("mints", &self.mints)
             .field("mint_preferred", &self.mint_preferred)
             .field("supported_methods", &self.supported_methods)
+            .field("nutroot", &self.nutroot)
             .finish()
     }
 }

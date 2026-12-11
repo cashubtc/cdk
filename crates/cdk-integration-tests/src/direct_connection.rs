@@ -24,12 +24,32 @@ use cdk_common::{
     MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse, MintQuoteRequest,
     MintQuoteResponse,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 struct SwapResponseLoss {
     armed: bool,
     replay_cached: bool,
-    cached: Option<SwapResponse>,
+    cached: Option<(String, SwapResponse)>,
+}
+
+struct MintResponseLoss {
+    armed: bool,
+    replay_cached: bool,
+    cached: Option<(String, MintResponse)>,
+}
+
+struct QuoteStatusPause {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+struct InFlightSwapBarrier {
+    armed: bool,
+    in_flight: bool,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    completed: Arc<Notify>,
+    cached: Option<(String, SwapResponse)>,
 }
 
 /// A [`MintConnector`] that talks to a [`Mint`] in-process instead of over HTTP.
@@ -38,6 +58,11 @@ pub struct DirectMintConnection {
     pub mint: Arc<Mint>,
     auth_wallet: Arc<RwLock<Option<AuthWallet>>>,
     swap_response_loss: Option<Mutex<SwapResponseLoss>>,
+    swap_in_flight_barrier: Option<Arc<Mutex<InFlightSwapBarrier>>>,
+    mint_response_loss: Option<Mutex<MintResponseLoss>>,
+    mint_quote_status_fail_once: Mutex<bool>,
+    mint_quote_status_pause: Mutex<Option<QuoteStatusPause>>,
+    restore_disabled: bool,
 }
 
 impl DirectMintConnection {
@@ -47,16 +72,76 @@ impl DirectMintConnection {
             mint,
             auth_wallet: Arc::new(RwLock::new(None)),
             swap_response_loss: None,
+            swap_in_flight_barrier: None,
+            mint_response_loss: None,
+            mint_quote_status_fail_once: Mutex::new(false),
+            mint_quote_status_pause: Mutex::new(None),
+            restore_disabled: false,
         }
     }
 
-    /// Lose the next successful swap response; optionally cache it for replay.
+    /// Fail the next `get_mint_quote_status` call once with a transient error.
+    pub fn with_mint_quote_status_fail_once(mut self) -> Self {
+        self.mint_quote_status_fail_once = Mutex::new(true);
+        self
+    }
+
+    /// Pause the next `get_mint_quote_status` call until `release` is notified,
+    /// signaling `entered` once paused. Subsequent calls proceed immediately.
+    pub fn with_mint_quote_status_pause_once(
+        mut self,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> Self {
+        self.mint_quote_status_pause = Mutex::new(Some(QuoteStatusPause { entered, release }));
+        self
+    }
+
+    /// Simulate a swap request that times out while still before the mint's
+    /// first `PENDING` commit; subsequent replays also time out until `release`
+    /// fires and the real mint finishes the original swap (notifying `completed`).
+    pub fn with_swap_in_flight_barrier(
+        mut self,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        completed: Arc<Notify>,
+    ) -> Self {
+        self.swap_in_flight_barrier = Some(Arc::new(Mutex::new(InFlightSwapBarrier {
+            armed: true,
+            in_flight: false,
+            entered,
+            release,
+            completed,
+            cached: None,
+        })));
+        self
+    }
+
+    /// Lose the next successful swap response; optionally cache it for exact
+    /// request-keyed NUT-19 replay.
     pub fn with_swap_response_loss(mut self, replay_cached: bool) -> Self {
         self.swap_response_loss = Some(Mutex::new(SwapResponseLoss {
             armed: true,
             replay_cached,
             cached: None,
         }));
+        self
+    }
+
+    /// Lose the next successful single-mint response; optionally cache it for
+    /// exact request-keyed NUT-19 replay.
+    pub fn with_mint_response_loss(mut self, replay_cached: bool) -> Self {
+        self.mint_response_loss = Some(Mutex::new(MintResponseLoss {
+            armed: true,
+            replay_cached,
+            cached: None,
+        }));
+        self
+    }
+
+    /// Simulate a mint that does not expose NUT-09 `/restore`.
+    pub fn with_restore_disabled(mut self) -> Self {
+        self.restore_disabled = true;
         self
     }
 }
@@ -111,6 +196,20 @@ impl MintConnector for DirectMintConnection {
         method: PaymentMethod,
         quote_id: &str,
     ) -> Result<MintQuoteResponse<String>, Error> {
+        {
+            let mut fail = self.mint_quote_status_fail_once.lock().await;
+            if *fail {
+                *fail = false;
+                return Err(Error::Custom(
+                    "Simulated transient quote status failure".to_owned(),
+                ));
+            }
+        }
+        let pause = self.mint_quote_status_pause.lock().await.take();
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         let quote_id = quote_id.parse()?;
 
         self.mint
@@ -124,6 +223,23 @@ impl MintConnector for DirectMintConnection {
         method: &PaymentMethod,
         request: MintRequest<String>,
     ) -> Result<MintResponse, Error> {
+        if let Some(loss) = &self.mint_response_loss {
+            let mut loss = loss.lock().await;
+            let request_key = serde_json::to_string(&request)?;
+            if let Some((cached_key, response)) = loss.cached.as_ref() {
+                if cached_key == &request_key {
+                    return Ok(response.clone());
+                }
+            }
+            if loss.armed {
+                let response = self.mint.post_mint(method, request.try_into()?).await?;
+                loss.armed = false;
+                if loss.replay_cached {
+                    loss.cached = Some((request_key, response));
+                }
+                return Err(Error::Custom("Simulated lost mint response".to_owned()));
+            }
+        }
         self.mint.post_mint(method, request.try_into()?).await
     }
 
@@ -188,16 +304,58 @@ impl MintConnector for DirectMintConnection {
     }
 
     async fn post_swap(&self, request: SwapRequest) -> Result<SwapResponse, Error> {
+        if let Some(barrier) = &self.swap_in_flight_barrier {
+            let mut guard = barrier.lock().await;
+            let request_key = serde_json::to_string(&request)?;
+            if let Some((cached_key, response)) = guard.cached.as_ref() {
+                if cached_key == &request_key {
+                    return Ok(response.clone());
+                }
+            }
+            if guard.in_flight {
+                return Err(Error::HttpError(
+                    None,
+                    "Simulated in-flight swap timeout".to_owned(),
+                ));
+            }
+            if guard.armed {
+                guard.armed = false;
+                guard.in_flight = true;
+                let mint = Arc::clone(&self.mint);
+                let barrier_clone = Arc::clone(barrier);
+                let release = Arc::clone(&guard.release);
+                let completed = Arc::clone(&guard.completed);
+                guard.entered.notify_one();
+                tokio::spawn(async move {
+                    release.notified().await;
+                    let response = mint
+                        .post_swap(request)
+                        .await
+                        .expect("delayed swap should commit cleanly");
+                    let mut guard = barrier_clone.lock().await;
+                    guard.in_flight = false;
+                    guard.cached = Some((request_key, response));
+                    completed.notify_one();
+                });
+                return Err(Error::HttpError(
+                    None,
+                    "Simulated pre-PENDING swap timeout".to_owned(),
+                ));
+            }
+        }
         if let Some(loss) = &self.swap_response_loss {
             let mut loss = loss.lock().await;
-            if let Some(response) = loss.cached.take() {
-                return Ok(response);
+            let request_key = serde_json::to_string(&request)?;
+            if let Some((cached_key, response)) = loss.cached.as_ref() {
+                if cached_key == &request_key {
+                    return Ok(response.clone());
+                }
             }
             if loss.armed {
                 let response = self.mint.post_swap(request).await?;
                 loss.armed = false;
                 if loss.replay_cached {
-                    loss.cached = Some(response);
+                    loss.cached = Some((request_key, response));
                 }
                 return Err(Error::Custom("Simulated lost swap response".to_owned()));
             }
@@ -217,6 +375,9 @@ impl MintConnector for DirectMintConnection {
     }
 
     async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, Error> {
+        if self.restore_disabled {
+            return Err(Error::Custom("NUT-09 restore disabled".to_owned()));
+        }
         self.mint.post_restore(request).await
     }
 

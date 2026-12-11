@@ -44,12 +44,14 @@ pub enum Error {
     InvalidPaymentRequest,
     /// A payment-request token was created but transport delivery failed.
     ///
-    /// The token remains a pending send. Callers can pass `operation_id` to
-    /// `Wallet::revoke_send` to reclaim it if the receiver has not claimed it.
+    /// The token remains a pending send. Callers can retrieve it with
+    /// `Wallet::get_pending_send_token` to redeliver it, or pass
+    /// `operation_id` to `Wallet::revoke_send` to reclaim it if it is
+    /// reclaimable and the receiver has not claimed it.
     #[cfg(feature = "wallet")]
     #[error("Payment token created but delivery failed for operation {operation_id}: {source}")]
     PaymentRequestDeliveryFailed {
-        /// Pending send operation that can be passed to `Wallet::revoke_send`.
+        /// Pending send operation that can be passed to `Wallet::get_pending_send_token` or `Wallet::revoke_send`.
         operation_id: uuid::Uuid,
         /// Transport error returned while delivering the created token.
         #[source]
@@ -857,7 +859,6 @@ impl Error {
             | Self::DuplicateInputs
             | Self::DuplicateOutputs
             | Self::BlankOutputAmount
-            | Self::MixedOutputVersions
             | Self::MaxInputsExceeded { .. }
             | Self::MaxOutputsExceeded { .. }
             | Self::DuplicateQuoteIds

@@ -1231,6 +1231,36 @@ impl Wallet {
 
         Ok(None)
     }
+
+    /// Merge caller-supplied signing keys with all wallet-managed P2PK/Nutroot
+    /// signing keys stored in `localstore` (deduplicated by public key).
+    pub(crate) async fn wallet_and_caller_signing_keys(
+        &self,
+        extra: &[SecretKey],
+    ) -> Result<Vec<SecretKey>, Error> {
+        let mut keys = Vec::with_capacity(extra.len());
+        let mut seen = std::collections::HashSet::with_capacity(extra.len());
+        for key in extra {
+            if seen.insert(key.public_key()) {
+                keys.push(key.clone());
+            }
+        }
+        let stored = self.localstore.list_p2pk_keys().await?;
+        if !stored.is_empty() {
+            let xpriv = Xpriv::new_master(Network::Bitcoin, &self.seed)?;
+            for entry in stored {
+                if seen.insert(entry.pubkey) {
+                    let derived = SecretKey::from(
+                        xpriv
+                            .derive_priv(&SECP256K1, &entry.derivation_path)?
+                            .private_key,
+                    );
+                    keys.push(derived);
+                }
+            }
+        }
+        Ok(keys)
+    }
 }
 
 impl Drop for Wallet {

@@ -52,6 +52,8 @@ pub struct Prepared {
     pub input_fee_without_swap: Amount,
     /// Policy controlling how keysets are loaded
     pub keyset_policy: KeysetLoadPolicy,
+    /// Ephemeral v3 signing keys resolved at prepare time (never persisted onto proofs)
+    pub v3_signing_keys: crate::wallet::nutroot::V3Keys,
     /// The persisted saga for optimistic locking
     pub saga: WalletSaga,
 }
@@ -64,6 +66,8 @@ pub struct MeltRequested {
     pub quote: MeltQuote,
     /// Final proofs used for the melt (after any swaps)
     pub final_proofs: Proofs,
+    /// Ephemeral v3 signing keys resolved at prepare time (never persisted onto proofs)
+    pub v3_signing_keys: crate::wallet::nutroot::V3Keys,
     /// Pre-mint secrets for change, if change outputs were requested
     pub premint_secrets: Option<PreMintSecrets>,
 }

@@ -500,6 +500,7 @@ impl fmt::Debug for SendOptions {
                 "p2pk_locked_proof_send_mode",
                 &self.p2pk_locked_proof_send_mode,
             )
+            .field("nutroot", &self.nutroot)
             .finish()
     }
 }

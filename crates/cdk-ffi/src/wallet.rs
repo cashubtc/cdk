@@ -316,6 +316,17 @@ impl Wallet {
         Ok(sends.into_iter().map(|id| id.to_string()).collect())
     }
 
+    /// Get the token for a pending send operation (for redelivery)
+    pub async fn get_pending_send_token(
+        &self,
+        operation_id: String,
+    ) -> Result<Option<std::sync::Arc<Token>>, FfiError> {
+        let uuid = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::internal(format!("Invalid operation ID: {}", e)))?;
+        let token = self.inner.get_pending_send_token(uuid).await?;
+        Ok(token.map(|t| std::sync::Arc::new(t.into())))
+    }
+
     /// Revoke a pending send operation
     pub async fn revoke_send(&self, operation_id: String) -> Result<Amount, FfiError> {
         let uuid = uuid::Uuid::parse_str(&operation_id)

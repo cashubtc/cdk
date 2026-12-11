@@ -164,6 +164,8 @@ enum Commands {
     DecodeRequest(sub_commands::decode_request::DecodePaymentRequestSubCommand),
     /// Pay a payment request
     PayRequest(sub_commands::pay_request::PayRequestSubCommand),
+    /// Retrieve the token of a pending send by operation ID
+    PendingSendToken(sub_commands::pending_send_token::PendingSendTokenSubCommand),
     /// Resolve a BIP353 address and inspect available payment methods
     Resolve(sub_commands::resolve::ResolveSubCommand),
     /// Create Payment request
@@ -375,6 +377,13 @@ async fn main() -> Result<()> {
         Commands::PayRequest(sub_command_args) => {
             sub_commands::pay_request::pay_request(&wallet_repository, sub_command_args).await
         }
+        Commands::PendingSendToken(sub_command_args) => {
+            sub_commands::pending_send_token::pending_send_token(
+                &wallet_repository,
+                sub_command_args,
+            )
+            .await
+        }
         Commands::Resolve(sub_command_args) => {
             sub_commands::resolve::resolve(&wallet_repository, sub_command_args, &default_unit)
                 .await
@@ -541,5 +550,13 @@ mod tests {
             panic!("redb cannot use the password");
         };
         assert!(!error.to_string().contains("pass-value"), "{error}");
+    }
+
+    #[test]
+    fn parses_pending_send_token_subcommand() {
+        let operation_id = uuid::Uuid::now_v7();
+        let cli = Cli::try_parse_from(["cdk-cli", "pending-send-token", &operation_id.to_string()])
+            .expect("pending-send-token should parse operation id");
+        assert!(matches!(cli.command, Commands::PendingSendToken(_)));
     }
 }

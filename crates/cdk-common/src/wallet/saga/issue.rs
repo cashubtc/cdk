@@ -70,6 +70,12 @@ pub struct MintOperationData {
     /// Amount issued for each batch quote, in quote order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_quote_amounts: Option<Vec<crate::Amount>>,
+    /// Persisted mint request signature for exact NUT-19 replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Persisted batch mint signatures for exact NUT-19 replay, in quote order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_signatures: Option<Vec<Option<String>>>,
 }
 
 impl MintOperationData {
@@ -91,6 +97,8 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: None,
             batch_quote_amounts: None,
+            signature: None,
+            batch_signatures: None,
         }
     }
 
@@ -114,6 +122,8 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: None,
             batch_quote_amounts: None,
+            signature: None,
+            batch_signatures: None,
         }
     }
 
@@ -139,7 +149,21 @@ impl MintOperationData {
             blinded_messages,
             batch_output_counts: Some(batch_output_counts),
             batch_quote_amounts: Some(batch_quote_amounts),
+            signature: None,
+            batch_signatures: None,
         }
+    }
+
+    /// Attach a persisted single-quote mint signature for exact replay.
+    pub fn with_signature(mut self, signature: Option<String>) -> Self {
+        self.signature = signature;
+        self
+    }
+
+    /// Attach persisted batch mint signatures for exact replay.
+    pub fn with_batch_signatures(mut self, batch_signatures: Option<Vec<Option<String>>>) -> Self {
+        self.batch_signatures = batch_signatures;
+        self
     }
 
     /// Get the representative quote ID for this operation.

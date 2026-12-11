@@ -584,25 +584,21 @@ where
             q = q.bind_vec("states", states.iter().map(|s| s.to_string()).collect())?;
         }
 
-        Ok(q.fetch_all(&conn)
-            .await?
-            .into_iter()
-            .filter_map(|row| {
-                let row = sql_row_to_proof_info(row).ok()?;
-
-                if row.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
-                    Some(row)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>())
+        let rows = q.fetch_all(&conn).await?;
+        let mut proofs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let row = sql_row_to_proof_info(row)?;
+            if row.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
+                proofs.push(row);
+            }
+        }
+        Ok(proofs)
     }
 
     #[instrument(skip(self, ys))]
     async fn get_proofs_by_ys(&self, ys: Vec<ProofId>) -> Result<Vec<ProofInfo>, database::Error> {
         let conn = self.pool.acquire().await?;
-        Ok(query(
+        query(
             r#"
             SELECT
                 amount,
@@ -631,8 +627,8 @@ where
         .fetch_all(&conn)
         .await?
         .into_iter()
-        .filter_map(|row| sql_row_to_proof_info(row).ok())
-        .collect::<Vec<_>>())
+        .map(sql_row_to_proof_info)
+        .collect()
     }
 
     async fn get_balance(
@@ -949,7 +945,8 @@ where
                         .proof
                         .spend_info
                         .as_ref()
-                        .and_then(|info| serde_json::to_string(info).ok()),
+                        .map(serde_json::to_string)
+                        .transpose()?,
                 ));
             }
 
@@ -2293,7 +2290,8 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
             .map(|bytes| PublicKey::from_slice(&bytes))
             .transpose()?,
         spend_info: column_as_nullable_string!(spend_info)
-            .and_then(|info| serde_json::from_str(&info).ok()),
+            .map(|info| serde_json::from_str(&info))
+            .transpose()?,
     };
 
     let used_by_operation =

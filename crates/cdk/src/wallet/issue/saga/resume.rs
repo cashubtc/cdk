@@ -428,44 +428,54 @@ impl Wallet {
                 signatures: None,
             };
 
-            // Build signatures for locked quotes (NUT-20)
-            let mut signatures: Vec<Option<String>> = Vec::new();
-            if super::v3_outputs(blinded_messages) {
-                // A v3 batch is one transaction: every quote signs its own
-                // input digest over the batch transcript.
-                let mut keys = Vec::with_capacity(quote_infos.len());
-                let mut states = Vec::with_capacity(quote_infos.len());
-                for quote in &quote_infos {
-                    let Some((secret_key, state)) =
-                        self.v3_replay_quote_input(saga_id, quote).await
-                    else {
-                        return Ok(None);
-                    };
-                    keys.push(secret_key);
-                    states.push(state);
-                }
-                let transaction = batch_request.transaction(&states)?;
-                for (index, key) in keys.iter().enumerate() {
-                    signatures.push(Some(
-                        sign_input_key_path(&transaction, index, key)?.to_string(),
-                    ));
-                }
+            // Reuse persisted batch signatures when available so replay matches
+            // the original NUT-19 cache entry even after `amount_issued` changes
+            // or with randomized Schnorr nonces.
+            if let Some(persisted_sigs) = &data.batch_signatures {
+                batch_request.signatures = Some(persisted_sigs.clone());
             } else {
-                for quote in &quote_infos {
-                    if let Some(secret_key) = self.mint_quote_signing_key(quote).await? {
-                        let sig = batch_request
-                            .sign_quote(&quote.id, &secret_key)
-                            .map_err(|e| Error::Custom(format!("NUT-20 signing failed: {}", e)))?;
-                        signatures.push(Some(sig));
-                    } else {
-                        signatures.push(None);
+                // Build signatures for locked quotes (NUT-20)
+                let mut signatures: Vec<Option<String>> = Vec::new();
+                if super::v3_outputs(blinded_messages) {
+                    // A v3 batch is one transaction: every quote signs its own
+                    // input digest over the batch transcript.
+                    let mut keys = Vec::with_capacity(quote_infos.len());
+                    let mut states = Vec::with_capacity(quote_infos.len());
+                    for quote in &quote_infos {
+                        let Some((secret_key, state)) =
+                            self.v3_replay_quote_input(saga_id, quote).await
+                        else {
+                            return Ok(None);
+                        };
+                        keys.push(secret_key);
+                        states.push(state);
+                    }
+                    let transaction = batch_request.transaction(&states)?;
+                    for (index, key) in keys.iter().enumerate() {
+                        signatures.push(Some(
+                            sign_input_key_path(&transaction, index, key)?.to_string(),
+                        ));
+                    }
+                } else {
+                    for quote in &quote_infos {
+                        if let Some(secret_key) = self.mint_quote_signing_key(quote).await? {
+                            let sig =
+                                batch_request
+                                    .sign_quote(&quote.id, &secret_key)
+                                    .map_err(|e| {
+                                        Error::Custom(format!("NUT-20 signing failed: {}", e))
+                                    })?;
+                            signatures.push(Some(sig));
+                        } else {
+                            signatures.push(None);
+                        }
                     }
                 }
-            }
 
-            let has_locked = signatures.iter().any(Option::is_some);
-            let signatures_to_send = if has_locked { Some(signatures) } else { None };
-            batch_request.signatures = signatures_to_send;
+                let has_locked = signatures.iter().any(Option::is_some);
+                let signatures_to_send = if has_locked { Some(signatures) } else { None };
+                batch_request.signatures = signatures_to_send;
+            }
 
             tracing::info!(
                 "Issue saga {} - attempting replay of post_batch_mint request",
@@ -558,7 +568,11 @@ impl Wallet {
             signature: None,
         };
 
-        if super::v3_outputs(blinded_messages) {
+        if let Some(persisted_sig) = &data.signature {
+            // Reuse the original persisted signature so replay matches the
+            // mint's NUT-19 cache entry verbatim.
+            mint_request.signature = Some(persisted_sig.clone());
+        } else if super::v3_outputs(blinded_messages) {
             // Minting onto v3 is a transaction: the locked quote signs its
             // input digest, which binds the quote's current amount_issued.
             let Some((secret_key, state)) = self.v3_replay_quote_input(saga_id, &quote).await

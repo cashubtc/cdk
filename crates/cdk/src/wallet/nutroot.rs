@@ -26,12 +26,26 @@ use crate::{Error, Wallet};
 pub(crate) type V3Keys = HashMap<PublicKey, SecretKey>;
 
 /// Signing material selected after verifying a received proof's spend info.
+#[derive(Clone)]
 pub(crate) enum V3Spend {
     KeyPath(SecretKey),
     ScriptPath {
         witness: NutrootWitness,
         keys: Vec<SecretKey>,
     },
+}
+
+impl core::fmt::Debug for V3Spend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::KeyPath(_) => f.write_str("V3Spend::KeyPath([REDACTED])"),
+            Self::ScriptPath { witness, keys } => f
+                .debug_struct("V3Spend::ScriptPath")
+                .field("witness", witness)
+                .field("keys_len", &keys.len())
+                .finish(),
+        }
+    }
 }
 
 pub(crate) type V3Spends = HashMap<PublicKey, V3Spend>;
@@ -43,6 +57,36 @@ pub(crate) const AFTER_LEAF_CLOCK_MARGIN: u64 = 60;
 
 fn is_v3(proof: &Proof) -> bool {
     proof.keyset_id.get_version() == KeySetVersion::Version02
+}
+
+/// Whether a proof is a v3 proof whose spend info is not pure bearer `k`
+/// (for example a receiver-keyed `E` or tree-locked proof that must be swept
+/// before sending).
+pub(crate) fn is_non_bearer_v3(proof: &Proof) -> bool {
+    is_v3(proof)
+        && proof
+            .spend_info
+            .as_ref()
+            .is_some_and(|si| !is_pure_bearer_spend_info(si))
+}
+
+/// Whether sending `proof` requires a swap rather than direct bearer delivery.
+///
+/// Covers both non-bearer `spend_info` (e.g. `E` or a script tree) and external
+/// Check-2 v3 proofs that have neither `spend_info` nor a local seed
+/// `derivation_index`, which cannot attach a seed-derived bearer `k` directly
+/// and must be swept using `signing_keys` or wallet-stored keys.
+pub(crate) fn needs_v3_swap(proof: &Proof, derivation_indices: &HashMap<Proof, u32>) -> bool {
+    is_non_bearer_v3(proof)
+        || (is_v3(proof) && proof.spend_info.is_none() && !derivation_indices.contains_key(proof))
+}
+
+fn is_pure_bearer_spend_info(si: &cdk_common::nut00::SpendInfo) -> bool {
+    si.k.is_some()
+        && si.e.is_none()
+        && si.tree.is_none()
+        && si.u.is_none()
+        && si.internal_key.is_none()
 }
 
 impl Wallet {
@@ -111,31 +155,138 @@ impl Wallet {
         Ok(keys)
     }
 
-    /// Spend keys for v3 inputs the wallet spends directly, such as melt inputs
+    /// Spend keys for v3 inputs the wallet spends directly, such as melt inputs,
+    /// without mutating the proofs' `spend_info`.
     ///
-    /// The wallet's own proofs are keyed from the seed; a proof carrying
-    /// spend info is keyed by the key path its spend info reconstructs
-    /// without a receiver key (eg a bearer `k`). Any other v3 proof is
-    /// refused.
-    pub(crate) async fn v3_input_keys(&self, proofs: &Proofs) -> Result<V3Keys, Error> {
-        let mut keys = self.own_v3_keys(proofs).await?;
-        for proof in proofs.iter().filter(|proof| is_v3(proof)) {
-            if let Some(spend_info) = &proof.spend_info {
-                let secret = proof.secret.v3_point()?;
-                let key = spend_info
-                    .reconstruct(&secret, None)?
-                    .key_path_key
-                    .ok_or(Error::V3ProofNotSpendable)?;
+    /// Own seed-derived proofs are keyed from the seed; external proofs with
+    /// known spend-info fields reconstruct their key path using `signing_keys`;
+    /// proofs with no spend info (or unknown-only spend info) fall through to
+    /// NUT-00 Check 2 against `signing_keys`. Keeping the derived key ephemeral
+    /// ensures an `E`-derived private key is never persisted onto a proof.
+    pub(crate) async fn resolve_v3_input_keys(
+        &self,
+        proofs: &[Proof],
+        signing_keys: &[SecretKey],
+    ) -> Result<V3Keys, Error> {
+        let v3_proofs: Proofs = proofs.iter().filter(|p| is_v3(p)).cloned().collect();
+        if v3_proofs.is_empty() {
+            return Ok(V3Keys::new());
+        }
+        let stored = self.localstore.get_proofs_by_ys(v3_proofs.ys()?).await?;
+        let mut keys = V3Keys::new();
+        for proof in &v3_proofs {
+            let secret = proof.secret.v3_point()?;
+            let stored_info = stored.iter().find(|info| info.proof.secret == proof.secret);
+            // 1. Own seed-derived proof (counter stored in localstore).
+            if let Some(index) = stored_info.and_then(|info| info.derivation_index) {
+                let key = derive_v3_secret_key(&self.seed, proof.keyset_id, index)?;
+                if key.public_key() != secret {
+                    return Err(Error::V3ProofNotSpendable);
+                }
                 keys.insert(secret, key);
+                continue;
             }
+            // 2. Spend info on the proof itself, or stored on the proof row.
+            let spend_info = proof
+                .spend_info
+                .as_ref()
+                .or_else(|| stored_info.and_then(|info| info.proof.spend_info.as_ref()));
+            let key = match spend_info {
+                Some(si) => {
+                    si.validate()?;
+                    match si.has_known_fields() {
+                        true => reconstruct_key_path(si, &secret, signing_keys)?
+                            .key_path_key
+                            .ok_or(Error::V3ProofNotSpendable)?,
+                        false => signing_keys
+                            .iter()
+                            .find(|k| k.public_key() == secret)
+                            .cloned()
+                            .ok_or(Error::V3ProofNotSpendable)?,
+                    }
+                }
+                None => signing_keys
+                    .iter()
+                    .find(|k| k.public_key() == secret)
+                    .cloned()
+                    .ok_or(Error::V3ProofNotSpendable)?,
+            };
+            if key.public_key() != secret {
+                return Err(Error::V3ProofNotSpendable);
+            }
+            keys.insert(secret, key);
         }
         Ok(keys)
+    }
+
+    /// Filter out v3 proofs that the wallet cannot currently spend on the key
+    /// path using its seed, stored keyring keys, or `explicit_keys`.
+    ///
+    /// Non-v3 proofs are always retained unchanged. Seed-derived v3 proofs
+    /// (with a matching `derivation_index`) are retained; external v3 proofs
+    /// (such as receiver-keyed or Check-2 proofs left `Unspent` after a
+    /// cancelled explicit melt) are retained only when their key path can be
+    /// reconstructed or matched with the available signing keys.
+    pub(crate) async fn filter_spendable_v3_proofs(
+        &self,
+        proofs: Proofs,
+        derivation_indices: &HashMap<Proof, u32>,
+        explicit_keys: &[SecretKey],
+    ) -> Result<Proofs, Error> {
+        let needs_external_keys = proofs
+            .iter()
+            .any(|p| is_v3(p) && !derivation_indices.contains_key(p));
+        let signing_keys = if needs_external_keys {
+            self.wallet_and_caller_signing_keys(explicit_keys).await?
+        } else {
+            Vec::new()
+        };
+
+        let mut spendable = Vec::with_capacity(proofs.len());
+        for proof in proofs {
+            if !is_v3(&proof) {
+                spendable.push(proof);
+                continue;
+            }
+            let Ok(secret) = proof.secret.v3_point() else {
+                continue;
+            };
+            if let Some(&index) = derivation_indices.get(&proof) {
+                if derive_v3_secret_key(&self.seed, proof.keyset_id, index)
+                    .is_ok_and(|key| key.public_key() == secret)
+                {
+                    spendable.push(proof);
+                }
+                continue;
+            }
+            let can_spend = match &proof.spend_info {
+                Some(si) => {
+                    if si.validate().is_err() {
+                        false
+                    } else if si.has_known_fields() {
+                        reconstruct_key_path(si, &secret, &signing_keys)
+                            .ok()
+                            .and_then(|r| r.key_path_key)
+                            .is_some_and(|key| key.public_key() == secret)
+                    } else {
+                        signing_keys.iter().any(|k| k.public_key() == secret)
+                    }
+                }
+                None => signing_keys.iter().any(|k| k.public_key() == secret),
+            };
+            if can_spend {
+                spendable.push(proof);
+            }
+        }
+        Ok(spendable)
     }
 
     /// Attach bearer spend info to the wallet's own v3 proofs for a token
     ///
     /// The key handed over is the proof's seed-derived `k`; the receiver
-    /// should sweep promptly, as the sender still holds it.
+    /// should sweep promptly, as the sender still holds it. Refuses any v3
+    /// proof carrying non-bearer spend info (e.g. receiver-keyed `E` or a
+    /// script tree), which must be swept first (NUT-10).
     pub(crate) async fn with_bearer_spend_info(&self, proofs: &Proofs) -> Result<Proofs, Error> {
         let keys = self.own_v3_keys(proofs).await?;
         proofs
@@ -143,11 +294,16 @@ impl Wallet {
             .map(|proof| {
                 let mut proof = proof.clone();
                 if is_v3(&proof) {
-                    if proof.spend_info.is_none() {
-                        let key = keys
-                            .get(&proof.secret.v3_point()?)
-                            .ok_or(Error::V3ProofNotSpendable)?;
-                        proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(key.clone()));
+                    match &proof.spend_info {
+                        None => {
+                            let key = keys
+                                .get(&proof.secret.v3_point()?)
+                                .ok_or(Error::V3ProofNotSpendable)?;
+                            proof.spend_info =
+                                Some(cdk_common::nut00::SpendInfo::bearer(key.clone()));
+                        }
+                        Some(si) if is_pure_bearer_spend_info(si) => {}
+                        Some(_) => return Err(Error::V3ProofNotSpendable),
                     }
                     proof.witness = None;
                 }
@@ -277,54 +433,52 @@ fn reconstruct_key_path(
     }
 }
 
-/// Replace the spend info of external v3 proofs with their bearer key
-///
-/// Each proof's spend info must reconstruct its secret by the key path,
-/// trying `receiver_keys` for a receiver-keyed proof or a disclosed `K`
-/// whose scalar the wallet holds, so that the inputs can later be signed
-/// from the proofs alone. Proofs without spend info are left as they are.
-pub(crate) fn bearer_v3_inputs(
-    proofs: &mut Proofs,
-    receiver_keys: &[SecretKey],
-) -> Result<(), Error> {
-    for proof in proofs.iter_mut().filter(|proof| is_v3(proof)) {
-        let Some(spend_info) = &proof.spend_info else {
-            continue;
-        };
-        let secret = proof.secret.v3_point()?;
-        let key = reconstruct_key_path(spend_info, &secret, receiver_keys)
-            .ok()
-            .and_then(|reconstruction| reconstruction.key_path_key)
-            .ok_or(Error::V3ProofNotSpendable)?;
-        proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(key));
-        proof.witness = None;
-    }
-    Ok(())
-}
-
 /// Receive checks 1 and 2 for a received v3 proof
 ///
 /// Rebuilds the secret from the spend info (trying the wallet's receiver
-/// keys for a receiver-keyed proof or a disclosed `K`). A key-path sweep
-/// applies the caller's leaf policy only when a minimum refund horizon is
-/// supplied.
+/// keys for a receiver-keyed proof or a disclosed `K`). Per NUT-00 Check 1,
+/// when spend info is absent or carries no known fields, nothing is
+/// reconstructed and Check 2 matches `receiver_keys` directly against `secret`.
+/// A key-path sweep applies the caller's leaf policy only when a minimum refund
+/// horizon is supplied.
 ///
 /// Without a key-path key the proof is refused, unless `script_path` carries
 /// the caller's hashlock preimages: the wallet is then a leaf party and must
-/// satisfy a disclosed leaf with its receiver keys. The leaf policy does not
-/// apply there, since it guards a key-path receive against other parties'
-/// leaves.
+/// satisfy a disclosed leaf advertised in `nut10` with its receiver keys. The
+/// leaf policy does not apply there, since it guards a key-path receive against
+/// other parties' leaves.
 pub(crate) fn check_received_v3_proof(
     proof: &Proof,
     receiver_keys: &[SecretKey],
     min_refund_horizon: Option<u64>,
     script_path: Option<&[String]>,
+    nut10: &cdk_common::nuts::Nut10Settings,
 ) -> Result<V3Spend, Error> {
     let secret = proof.secret.v3_point()?;
-    let spend_info = proof
-        .spend_info
-        .as_ref()
-        .ok_or(Error::V3ProofNotSpendable)?;
+    let spend_info = match &proof.spend_info {
+        Some(si) => {
+            si.validate()?;
+            match si.has_known_fields() {
+                true => si,
+                false => {
+                    return receiver_keys
+                        .iter()
+                        .find(|key| key.public_key() == secret)
+                        .cloned()
+                        .map(V3Spend::KeyPath)
+                        .ok_or(Error::V3ProofNotSpendable);
+                }
+            }
+        }
+        None => {
+            return receiver_keys
+                .iter()
+                .find(|key| key.public_key() == secret)
+                .cloned()
+                .map(V3Spend::KeyPath)
+                .ok_or(Error::V3ProofNotSpendable);
+        }
+    };
 
     let key_path = reconstruct_key_path(spend_info, &secret, receiver_keys);
 
@@ -344,7 +498,7 @@ pub(crate) fn check_received_v3_proof(
         // key as disclosed and spend through a leaf.
         (_, Some(preimages)) => {
             let reconstruction = spend_info.reconstruct_without_key_path(&secret)?;
-            script_path_spend(spend_info, &reconstruction, receiver_keys, preimages)
+            script_path_spend(spend_info, &reconstruction, receiver_keys, preimages, nut10)
         }
     }
 }
@@ -354,12 +508,14 @@ pub(crate) fn check_received_v3_proof(
 /// The spend info must reconstruct the secret, carry `E` exactly when the
 /// request blinds something and `u` exactly for a NUMS `k`, and disclose
 /// exactly the requested tree. A script-only payment requires a satisfiable
-/// leaf, using the supplied signing keys and hashlock preimages.
+/// leaf advertised in `nut10`, using the supplied signing keys and hashlock
+/// preimages.
 pub(crate) fn check_requested_v3_proof(
     proof: &Proof,
     request: &cdk_common::nuts::nut18::NutrootOption,
     receiver_keys: &[SecretKey],
     preimages: &[String],
+    nut10: &cdk_common::nuts::Nut10Settings,
 ) -> Result<V3Spend, Error> {
     let secret = proof.secret.v3_point()?;
     let spend_info = proof
@@ -382,9 +538,13 @@ pub(crate) fn check_requested_v3_proof(
             Ok(reconstruction) => {
                 return match reconstruction.key_path_key {
                     Some(key) => Ok(V3Spend::KeyPath(key)),
-                    None => {
-                        script_path_spend(spend_info, &reconstruction, receiver_keys, preimages)
-                    }
+                    None => script_path_spend(
+                        spend_info,
+                        &reconstruction,
+                        receiver_keys,
+                        preimages,
+                        nut10,
+                    ),
                 }
             }
             Err(err) => last_err = Error::NUT18(err),
@@ -393,12 +553,14 @@ pub(crate) fn check_requested_v3_proof(
     Err(last_err)
 }
 
-/// Select a disclosed leaf the supplied keys and preimages satisfy.
+/// Select a disclosed leaf advertised by the mint that the supplied keys and
+/// preimages satisfy.
 fn script_path_spend(
     spend_info: &cdk_common::nut00::SpendInfo,
     reconstruction: &Reconstruction,
     receiver_keys: &[SecretKey],
     preimages: &[String],
+    nut10: &cdk_common::nuts::Nut10Settings,
 ) -> Result<V3Spend, Error> {
     let tree = spend_info.tree.as_ref().ok_or(Error::V3ProofNotSpendable)?;
     let mut available = receiver_keys.to_vec();
@@ -422,6 +584,9 @@ fn script_path_spend(
     // other leaf is satisfiable.
     let mut recently_opened = None;
     for (index, leaf) in reconstruction.leaves.iter().enumerate() {
+        if !nut10.supports_leaf(&leaf.leaf_type().signal()) {
+            continue;
+        }
         let (preimage, near_open) = match leaf {
             Leaf::Commit { .. } => continue,
             Leaf::After { time, .. } if now < *time => continue,
@@ -519,6 +684,16 @@ mod tests {
         ));
     }
 
+    fn core_nut10() -> cdk_common::nuts::Nut10Settings {
+        cdk_common::nuts::Nut10Settings {
+            supported: true,
+            leaves: cdk_common::nuts::nut10::nutroot::LeafType::CORE
+                .iter()
+                .map(|leaf| leaf.signal())
+                .collect(),
+        }
+    }
+
     #[test]
     fn requested_script_paths_require_satisfied_time_and_threshold() {
         use cdk_common::nuts::nut10::nutroot::internal_key::nums_h;
@@ -526,6 +701,7 @@ mod tests {
 
         let alice = SecretKey::generate();
         let bob = SecretKey::generate();
+        let nut10 = core_nut10();
         let spend = |leaf: Leaf, keys: &[SecretKey]| {
             let request = NutrootOption {
                 k: nums_h(),
@@ -538,7 +714,7 @@ mod tests {
             let reconstruction = request
                 .verify_payment(&payment.secret, &payment.spend_info, None, &[])
                 .unwrap();
-            script_path_spend(&payment.spend_info, &reconstruction, keys, &[])
+            script_path_spend(&payment.spend_info, &reconstruction, keys, &[], &nut10)
         };
         let threshold = Leaf::Threshold {
             n: 2,
@@ -612,12 +788,13 @@ mod tests {
         let proof = v3_proof(payment.secret, payment.spend_info);
         let held = [second_key.clone(), first_key.clone()];
 
+        let nut10 = core_nut10();
         assert!(matches!(
-            check_requested_v3_proof(&proof, &first, &held, &[]),
+            check_requested_v3_proof(&proof, &first, &held, &[], &nut10),
             Ok(V3Spend::KeyPath(_))
         ));
-        assert!(check_requested_v3_proof(&proof, &second, &held, &[]).is_err());
-        assert!(check_requested_v3_proof(&proof, &first, &[second_key], &[]).is_err());
+        assert!(check_requested_v3_proof(&proof, &second, &held, &[], &nut10).is_err());
+        assert!(check_requested_v3_proof(&proof, &first, &[second_key], &[], &nut10).is_err());
     }
 
     /// The payee checks the blinding of its own blind-me keys before taking
@@ -628,6 +805,7 @@ mod tests {
         use cdk_common::nuts::nut10::nutroot::{merkle_root, tweak, tweaked_key};
         use cdk_common::nuts::nut18::NutrootOption;
 
+        let nut10 = core_nut10();
         let payee = SecretKey::generate();
         let leaf_key = SecretKey::generate();
         let held = [payee.clone(), leaf_key.clone()];
@@ -649,7 +827,7 @@ mod tests {
                 .pay(&SecretKey::generate(), &SecretKey::generate())
                 .unwrap();
             let honest = v3_proof(payment.secret, payment.spend_info.clone());
-            match check_requested_v3_proof(&honest, &request, &held, &[]).unwrap() {
+            match check_requested_v3_proof(&honest, &request, &held, &[], &nut10).unwrap() {
                 V3Spend::KeyPath(_) => assert!(!request.is_nums()),
                 V3Spend::ScriptPath { .. } => assert!(request.is_nums()),
             }
@@ -664,7 +842,7 @@ mod tests {
                 let mut spend_info = payment.spend_info.clone();
                 spend_info.tree = Some(tree);
                 let proof = v3_proof(secret, spend_info);
-                assert!(check_requested_v3_proof(&proof, &request, &held, &[]).is_err());
+                assert!(check_requested_v3_proof(&proof, &request, &held, &[], &nut10).is_err());
             }
         }
     }
@@ -676,6 +854,7 @@ mod tests {
     fn leaf_party_receives_by_script_path_only_when_opted_in() {
         use cdk_common::nuts::nut18::NutrootOption;
 
+        let nut10 = core_nut10();
         let payee = SecretKey::generate();
         let refund = SecretKey::generate();
         for blinded in [false, true] {
@@ -696,8 +875,8 @@ mod tests {
             let proof = v3_proof(payment.secret, payment.spend_info);
             let held = std::slice::from_ref(&refund);
 
-            assert!(check_received_v3_proof(&proof, held, None, None).is_err());
-            match check_received_v3_proof(&proof, held, None, Some(&[])).unwrap() {
+            assert!(check_received_v3_proof(&proof, held, None, None, &nut10).is_err());
+            match check_received_v3_proof(&proof, held, None, Some(&[]), &nut10).unwrap() {
                 V3Spend::ScriptPath { witness, keys } => {
                     assert_eq!(keys.len(), 1);
                     assert!(witness.leaf.is_some());
@@ -705,16 +884,21 @@ mod tests {
                 V3Spend::KeyPath(_) => panic!("a leaf party holds no key path"),
             }
             // A key in no leaf satisfies nothing.
-            assert!(
-                check_received_v3_proof(&proof, &[SecretKey::generate()], None, Some(&[])).is_err()
-            );
+            assert!(check_received_v3_proof(
+                &proof,
+                &[SecretKey::generate()],
+                None,
+                Some(&[]),
+                &nut10
+            )
+            .is_err());
             let payee_keys = std::slice::from_ref(&payee);
             assert!(matches!(
-                check_received_v3_proof(&proof, payee_keys, None, None),
+                check_received_v3_proof(&proof, payee_keys, None, None, &nut10),
                 Ok(V3Spend::KeyPath(_))
             ));
             assert!(matches!(
-                check_received_v3_proof(&proof, payee_keys, Some(3600), None),
+                check_received_v3_proof(&proof, payee_keys, Some(3600), None, &nut10),
                 Err(Error::V3LeafPolicy)
             ));
         }
@@ -727,6 +911,7 @@ mod tests {
         use cdk_common::nuts::nut10::nutroot::internal_key::nums_h;
         use cdk_common::nuts::nut18::NutrootOption;
 
+        let nut10 = core_nut10();
         let alice = SecretKey::generate();
         let just_opened = Leaf::After {
             n: 1,
@@ -759,6 +944,7 @@ mod tests {
                 &reconstruction,
                 std::slice::from_ref(&alice),
                 &[],
+                &nut10,
             )
             .unwrap()
             {
@@ -797,16 +983,15 @@ mod tests {
         .await;
 
         let bearer = SecretKey::generate();
-        let mut proofs = vec![v3_proof(
+        let proofs = vec![v3_proof(
             bearer.public_key(),
             SpendInfo::bearer(bearer.clone()),
         )];
-        bearer_v3_inputs(&mut proofs, &[]).unwrap();
-        let keys = wallet.v3_input_keys(&proofs).await.unwrap();
+        let keys = wallet.resolve_v3_input_keys(&proofs, &[]).await.unwrap();
         assert_eq!(keys.get(&bearer.public_key()), Some(&bearer));
 
-        // A receiver-keyed proof needs its receiver key, after which it is
-        // keyed like a bearer proof.
+        // A receiver-keyed proof needs its receiver key and resolves the key
+        // in memory without mutating `spend_info` to a bearer `k` (NUT-10).
         let receiver = SecretKey::generate();
         let payment = NutrootOption {
             k: receiver.public_key(),
@@ -815,19 +1000,27 @@ mod tests {
         }
         .pay(&SecretKey::generate(), &SecretKey::generate())
         .unwrap();
-        let keyed = vec![v3_proof(payment.secret, payment.spend_info)];
-        assert!(wallet.v3_input_keys(&keyed).await.is_err());
+        let keyed = vec![v3_proof(payment.secret, payment.spend_info.clone())];
         assert!(matches!(
-            bearer_v3_inputs(&mut keyed.clone(), &[]),
+            wallet.resolve_v3_input_keys(&keyed, &[]).await,
             Err(Error::V3ProofNotSpendable)
         ));
-        let mut keyed = keyed;
-        bearer_v3_inputs(&mut keyed, std::slice::from_ref(&receiver)).unwrap();
-        let keys = wallet.v3_input_keys(&keyed).await.unwrap();
+        let keys = wallet
+            .resolve_v3_input_keys(&keyed, std::slice::from_ref(&receiver))
+            .await
+            .unwrap();
         assert_eq!(
             keys.get(&payment.secret).map(SecretKey::public_key),
             Some(payment.secret)
         );
+        // `spend_info` still holds `E`, never a bearer `k`.
+        assert!(keyed[0].spend_info.as_ref().unwrap().k.is_none());
+        assert!(keyed[0].spend_info.as_ref().unwrap().e.is_some());
+        // `with_bearer_spend_info` refuses to pass an unswept `E` proof out.
+        assert!(matches!(
+            wallet.with_bearer_spend_info(&keyed).await,
+            Err(Error::V3ProofNotSpendable)
+        ));
     }
 
     /// An external proof left unspent by a cancelled melt has no counter;
@@ -927,7 +1120,12 @@ mod tests {
         let reconstruction = request
             .verify_payment(&payment.secret, &payment.spend_info, None, &[])
             .unwrap();
-        let spend = script_path_spend(&payment.spend_info, &reconstruction, &[key], &[]).unwrap();
+        let nut10 = cdk_common::nuts::Nut10Settings {
+            supported: true,
+            leaves: vec!["0001".to_owned()],
+        };
+        let spend =
+            script_path_spend(&payment.spend_info, &reconstruction, &[key], &[], &nut10).unwrap();
         let id: Id = "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701"
             .parse()
             .unwrap();
@@ -1093,6 +1291,7 @@ mod tests {
 
         let other = SecretKey::generate();
         let owner = SecretKey::generate();
+        let nut10 = core_nut10();
         let owner_pk = owner.public_key();
         let keys = [other.clone(), owner.clone()];
 
@@ -1101,21 +1300,10 @@ mod tests {
         let mut empty_info = SpendInfo::default();
         empty_info.internal_key = Some(owner_pk);
         let empty_proof = v3_proof(empty_secret, empty_info);
-        match check_received_v3_proof(&empty_proof, &keys, None, None).unwrap() {
+        match check_received_v3_proof(&empty_proof, &keys, None, None, &nut10).unwrap() {
             V3Spend::KeyPath(sk) => assert_eq!(sk.public_key(), empty_secret),
             V3Spend::ScriptPath { .. } => panic!("expected key path"),
         }
-        let mut inputs = vec![empty_proof];
-        bearer_v3_inputs(&mut inputs, &keys).unwrap();
-        assert_eq!(
-            inputs[0]
-                .spend_info
-                .as_ref()
-                .and_then(|si| si.k.as_ref())
-                .unwrap()
-                .public_key(),
-            empty_secret
-        );
 
         // 2. Disclosed K + tree (without E and with E for leaf slots).
         let leaf = Leaf::Commit { hash: [7; 32] }.to_leaf_bytes().unwrap();
@@ -1128,21 +1316,10 @@ mod tests {
             info.internal_key = Some(owner_pk);
             info.tree = Some(tree.clone());
             let proof = v3_proof(tree_secret, info);
-            match check_received_v3_proof(&proof, &keys, None, None).unwrap() {
+            match check_received_v3_proof(&proof, &keys, None, None, &nut10).unwrap() {
                 V3Spend::KeyPath(sk) => assert_eq!(sk.public_key(), tree_secret),
                 V3Spend::ScriptPath { .. } => panic!("expected key path"),
             }
-            let mut inputs = vec![proof];
-            bearer_v3_inputs(&mut inputs, &keys).unwrap();
-            assert_eq!(
-                inputs[0]
-                    .spend_info
-                    .as_ref()
-                    .and_then(|si| si.k.as_ref())
-                    .unwrap()
-                    .public_key(),
-                tree_secret
-            );
         }
 
         // 3. Receiver-keyed E + K + tree with a non-matching key listed first.
@@ -1157,9 +1334,147 @@ mod tests {
         assert!(payment.spend_info.e.is_some());
         assert!(payment.spend_info.internal_key.is_some());
         let proof = v3_proof(payment.secret, payment.spend_info);
-        match check_received_v3_proof(&proof, &keys, None, None).unwrap() {
+        match check_received_v3_proof(&proof, &keys, None, None, &nut10).unwrap() {
             V3Spend::KeyPath(sk) => assert_eq!(sk.public_key(), payment.secret),
             V3Spend::ScriptPath { .. } => panic!("expected key path"),
         }
+    }
+
+    /// NUT-00 Check 1 / Check 2: when `spend_info` is absent, empty, or holds
+    /// only unknown forward-compatibility fields, nothing is reconstructed and
+    /// Check 2 matches `receiver_keys` directly against `secret`.
+    #[tokio::test]
+    async fn receive_and_melt_accept_missing_or_unknown_only_spend_info_when_key_held() {
+        use std::sync::Arc;
+
+        use cdk_common::nut00::SpendInfo;
+
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock, MockMintConnector,
+        };
+
+        let wallet = create_test_wallet_with_mock(
+            create_test_db().await,
+            Arc::new(MockMintConnector::new()),
+        )
+        .await;
+        let nut10 = core_nut10();
+        let owner = SecretKey::generate();
+        let other = SecretKey::generate();
+        let unknown_only: SpendInfo = serde_json::from_str(r#"{"x-future":1}"#).unwrap();
+        assert!(!unknown_only.has_known_fields());
+        assert!(unknown_only.has_unknown_fields());
+
+        for spend_info in [None, Some(SpendInfo::default()), Some(unknown_only)] {
+            let mut proof = v3_proof(owner.public_key(), SpendInfo::default());
+            proof.spend_info = spend_info;
+
+            // Without the secret's key, Check 2 refuses.
+            assert!(matches!(
+                check_received_v3_proof(&proof, std::slice::from_ref(&other), None, None, &nut10),
+                Err(Error::V3ProofNotSpendable)
+            ));
+            assert!(matches!(
+                wallet
+                    .resolve_v3_input_keys(
+                        std::slice::from_ref(&proof),
+                        std::slice::from_ref(&other)
+                    )
+                    .await,
+                Err(Error::V3ProofNotSpendable)
+            ));
+
+            // With the secret's key, Check 2 accepts.
+            match check_received_v3_proof(
+                &proof,
+                &[other.clone(), owner.clone()],
+                None,
+                None,
+                &nut10,
+            )
+            .unwrap()
+            {
+                V3Spend::KeyPath(sk) => assert_eq!(sk.public_key(), owner.public_key()),
+                V3Spend::ScriptPath { .. } => panic!("expected key path"),
+            }
+            let resolved = wallet
+                .resolve_v3_input_keys(
+                    std::slice::from_ref(&proof),
+                    &[other.clone(), owner.clone()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(resolved.get(&owner.public_key()), Some(&owner));
+        }
+    }
+
+    /// NUT-10 Check 2: script-path leaf selection skips leaves whose type is
+    /// not advertised in the mint's NUT-06 `"10": { "leaves": [...] }`.
+    #[test]
+    fn script_path_filters_leaves_by_mint_nut10_support() {
+        use cdk_common::nuts::nut10::nutroot::internal_key::nums_h;
+        use cdk_common::nuts::nut10::nutroot::LeafType;
+        use cdk_common::nuts::nut18::NutrootOption;
+        use cdk_common::nuts::Nut10Settings;
+
+        let alice = SecretKey::generate();
+        let threshold = Leaf::Threshold {
+            n: 1,
+            keys: vec![alice.public_key()],
+        };
+        let open_after = Leaf::After {
+            n: 1,
+            keys: vec![alice.public_key()],
+            time: 0,
+        };
+        let request = NutrootOption {
+            k: nums_h(),
+            l: Some(vec![
+                threshold.to_leaf_bytes().unwrap(),
+                open_after.to_leaf_bytes().unwrap(),
+            ]),
+            b: None,
+        };
+        let payment = request
+            .pay(&SecretKey::generate(), &SecretKey::generate())
+            .unwrap();
+        let proof = v3_proof(payment.secret, payment.spend_info);
+
+        // Mint advertises only `after` (0002), not `threshold` (0001): must skip
+        // the first leaf and select `after`.
+        let only_after = Nut10Settings {
+            supported: true,
+            leaves: vec![LeafType::After.signal()],
+        };
+        match check_received_v3_proof(
+            &proof,
+            std::slice::from_ref(&alice),
+            None,
+            Some(&[]),
+            &only_after,
+        )
+        .unwrap()
+        {
+            V3Spend::ScriptPath { witness, .. } => {
+                assert_eq!(witness.leaf.unwrap().parse_known().unwrap(), open_after);
+            }
+            V3Spend::KeyPath(_) => panic!("expected script path"),
+        }
+
+        // Mint advertises neither leaf type: Check 2 must fail locally.
+        let none_supported = Nut10Settings {
+            supported: true,
+            leaves: vec![LeafType::Hashlock.signal()],
+        };
+        assert!(matches!(
+            check_received_v3_proof(
+                &proof,
+                std::slice::from_ref(&alice),
+                None,
+                Some(&[]),
+                &none_supported,
+            ),
+            Err(Error::V3ProofNotSpendable)
+        ));
     }
 }

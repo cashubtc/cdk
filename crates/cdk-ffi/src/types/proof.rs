@@ -63,6 +63,7 @@ pub struct Proof {
     pub p2pk_e: Option<String>,
     /// Spend info of a v3 proof, as NUT-00 JSON (`k`, `E`, `K`, `tree`, `u`)
     #[serde(default)]
+    #[uniffi(default = None)]
     pub spend_info: Option<String>,
 }
 

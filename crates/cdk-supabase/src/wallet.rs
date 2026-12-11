@@ -516,6 +516,29 @@ impl SupabaseWalletDatabase {
         Ok(())
     }
 
+    async fn encrypt_saga_data(&self, plaintext: &str) -> Result<String, DatabaseError> {
+        let encrypted = self.encrypt(plaintext.as_bytes()).await?;
+        Ok(hex::encode(encrypted))
+    }
+
+    async fn decrypt_saga_data(&self, stored: &str) -> Result<String, DatabaseError> {
+        if let Ok(encrypted_bytes) = hex::decode(stored) {
+            if let Ok(decrypted) = self.decrypt(&encrypted_bytes).await {
+                if let Ok(json) = String::from_utf8(decrypted) {
+                    return Ok(json);
+                }
+            }
+        }
+        // Backward compatibility with legacy plaintext saga rows stored before
+        // saga encryption was enabled.
+        if stored.trim_start().starts_with('{') {
+            return Ok(stored.to_owned());
+        }
+        Err(DatabaseError::Internal(
+            "Failed to decrypt saga data".into(),
+        ))
+    }
+
     /// Refresh the access token using the stored refresh token
     ///
     /// This method handles different authentication providers:
@@ -2031,10 +2054,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
     async fn add_saga(&self, saga: WalletSaga) -> Result<(), DatabaseError> {
         let saga_json = serde_json::to_string(&saga)
             .map_err(|e| DatabaseError::Internal(format!("Serialize saga: {e}")))?;
+        let encrypted_data = self.encrypt_saga_data(&saga_json).await?;
 
         let item = SagaTable {
             id: saga.id.to_string(),
-            data: saga_json,
+            data: encrypted_data,
             version: saga.version as i32,
             completed: false,
             created_at: saga.created_at as i64,
@@ -2068,7 +2092,8 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
         if let Some(items) = Self::parse_response::<SagaTable>(&text)? {
             if let Some(item) = items.into_iter().next() {
-                let saga: WalletSaga = serde_json::from_str(&item.data)
+                let saga_json = self.decrypt_saga_data(&item.data).await?;
+                let saga: WalletSaga = serde_json::from_str(&saga_json)
                     .map_err(|e| DatabaseError::Internal(format!("Deserialize saga: {e}")))?;
                 return Ok(Some(saga));
             }
@@ -2080,10 +2105,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         let expected_version = saga.version.saturating_sub(1);
         let saga_json = serde_json::to_string(&saga)
             .map_err(|e| DatabaseError::Internal(format!("Serialize saga: {e}")))?;
+        let encrypted_data = self.encrypt_saga_data(&saga_json).await?;
 
         let item = SagaTable {
             id: saga.id.to_string(),
-            data: saga_json,
+            data: encrypted_data,
             version: saga.version as i32,
             completed: false,
             created_at: saga.created_at as i64,
@@ -2144,7 +2170,8 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         if let Some(items) = Self::parse_response::<SagaTable>(&text)? {
             let mut sagas = Vec::new();
             for item in items {
-                let saga: WalletSaga = serde_json::from_str(&item.data)
+                let saga_json = self.decrypt_saga_data(&item.data).await?;
+                let saga: WalletSaga = serde_json::from_str(&saga_json)
                     .map_err(|e| DatabaseError::Internal(format!("Deserialize saga: {e}")))?;
                 sagas.push(saga);
             }
@@ -2989,7 +3016,6 @@ impl TryInto<ProofInfo> for ProofTable {
                     .map_err(|_| DatabaseError::Internal("Invalid p2pk_e".into()))?,
                 spend_info: self
                     .spend_info
-                    .filter(|s| !s.trim().is_empty())
                     .map(|s| serde_json::from_str(&s))
                     .transpose()?,
             },
@@ -3051,7 +3077,8 @@ impl TryFrom<ProofInfo> for ProofTable {
                 .proof
                 .spend_info
                 .as_ref()
-                .and_then(|info| serde_json::to_string(info).ok()),
+                .map(serde_json::to_string)
+                .transpose()?,
             _extra: Default::default(),
         })
     }
@@ -4000,6 +4027,148 @@ mod tests {
         assert_eq!(key.as_slice(), expected.as_slice());
 
         get_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn saga_persistence_encrypts_and_decrypts_recovery_data() {
+        use std::sync::Mutex;
+
+        use cdk_common::wallet::{
+            OperationData, ReceiveOperationData, ReceiveSagaState, WalletSagaState,
+        };
+        use cdk_common::Amount;
+
+        let mut server = mockito::Server::new_async().await;
+        let salt = "00112233445566778899aabbccddeeff";
+        let _meta_mock = server
+            .mock("GET", "/rest/v1/wallet_encryption_metadata")
+            .match_query(encryption_metadata_query())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"[{{"version":1,"kdf":"scrypt","salt":"{salt}","scrypt_log_n":15,"scrypt_r":8,"scrypt_p":1}}]"#
+            ))
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL"),
+            "anon-key".to_string(),
+        )
+        .await
+        .expect("database should initialize");
+        db.set_encryption_password("saga-secret-pass")
+            .await
+            .expect("encryption password");
+
+        let saga_id = uuid::Uuid::new_v4();
+        let secret_marker = "sensitive_nutroot_recovery_token_marker";
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::ProofsPending),
+            Amount::from(16),
+            "https://mint.example".parse().unwrap(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some(secret_marker.to_owned()),
+                counter_start: Some(0),
+                counter_end: Some(2),
+                amount: Some(Amount::from(16)),
+                blinded_messages: None,
+                input_ys: Vec::new(),
+            }),
+        );
+
+        let stored_row: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stored_for_post = Arc::clone(&stored_row);
+        let post_mock = server
+            .mock("POST", "/rest/v1/saga")
+            .match_query(Matcher::UrlEncoded(
+                "on_conflict".to_string(),
+                "id,wallet_id".to_string(),
+            ))
+            .with_status(201)
+            .with_body_from_request(move |req| {
+                let body = std::str::from_utf8(req.body().unwrap()).unwrap().to_owned();
+                assert!(
+                    !body.contains(secret_marker),
+                    "remote saga payload must be encrypted at rest"
+                );
+                *stored_for_post.lock().unwrap() = Some(body);
+                b"[]".to_vec()
+            })
+            .create_async()
+            .await;
+
+        db.add_saga(saga.clone()).await.expect("add_saga");
+        post_mock.assert_async().await;
+
+        let persisted = stored_row.lock().unwrap().clone().expect("stored row");
+        let get_mock = server
+            .mock("GET", "/rest/v1/saga")
+            .match_query(Matcher::UrlEncoded(
+                "id".to_string(),
+                format!("eq.{saga_id}"),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!("[{persisted}]"))
+            .create_async()
+            .await;
+
+        let loaded = db
+            .get_saga(&saga_id)
+            .await
+            .expect("get_saga")
+            .expect("saga exists");
+        assert_eq!(loaded, saga);
+        get_mock.assert_async().await;
+
+        let incomplete_mock = server
+            .mock("GET", "/rest/v1/saga")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("completed".to_string(), "eq.false".to_string()),
+                Matcher::UrlEncoded("order".to_string(), "created_at.asc".to_string()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!("[{persisted}]"))
+            .create_async()
+            .await;
+
+        let incomplete = db
+            .get_incomplete_sagas()
+            .await
+            .expect("get_incomplete_sagas");
+        assert_eq!(incomplete, vec![saga]);
+        incomplete_mock.assert_async().await;
+    }
+
+    #[test]
+    fn blank_spend_info_in_proof_table_returns_error() {
+        use cdk_common::Amount;
+
+        let key = cdk_common::SecretKey::generate();
+        let proof = cdk_common::Proof::new(
+            Amount::from(8),
+            Id::from_str("00deadbeef123456").unwrap(),
+            cdk_common::secret::Secret::generate(),
+            key.public_key(),
+        );
+        let proof_info = ProofInfo::new(
+            proof,
+            "https://mint.example".parse().unwrap(),
+            State::Unspent,
+            CurrencyUnit::Sat,
+        )
+        .unwrap();
+        let mut table: ProofTable = proof_info.try_into().unwrap();
+        table.spend_info = Some("   ".to_owned());
+        let parsed: Result<ProofInfo, _> = table.try_into();
+        assert!(
+            parsed.is_err(),
+            "whitespace-only spend_info must error instead of being coerced to None"
+        );
     }
 
     // -------------------------------------------------------------------------

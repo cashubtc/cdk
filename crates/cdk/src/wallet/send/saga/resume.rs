@@ -4,13 +4,15 @@
 //! by a crash. It determines the actual state by querying the mint and
 //! either completes the operation or compensates.
 
+use cdk_common::util::unix_time;
 use cdk_common::wallet::{
-    OperationData, ProofInfo, SendOperationData, SendSagaState, TransactionStatus, WalletSaga,
+    OperationData, ProofInfo, SendOperationData, SendSagaState, Transaction, TransactionDirection,
+    TransactionStatus, WalletSaga, WalletSagaState,
 };
 use tracing::instrument;
 
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::State;
+use crate::nuts::{Proofs, State, Token};
 use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
 use crate::wallet::saga::{CompensatingAction, RevertProofReservation};
 use crate::wallet::util::escape_log_value;
@@ -45,6 +47,103 @@ impl Wallet {
 
         match state {
             SendSagaState::ProofsReserved => {
+                // If an incomplete child swap saga still references this send
+                // (for example, the mint was unreachable when the child swap
+                // tried to recover), keep the parent send intact until the
+                // child swap resolves.
+                let has_child_swap = self
+                    .localstore
+                    .get_incomplete_sagas()
+                    .await?
+                    .into_iter()
+                    .any(|other| match &other.data {
+                        OperationData::Swap(swap_data) => {
+                            swap_data.parent_operation_id == Some(saga.id)
+                        }
+                        _ => false,
+                    });
+                if has_child_swap {
+                    tracing::info!(
+                        "Send saga {} in ProofsReserved state has an incomplete child swap - skipping",
+                        saga.id
+                    );
+                    return Ok(RecoveryAction::Skipped);
+                }
+
+                // If a child swap already saved locked outgoing outputs linked
+                // to this send and deleted itself before the send transitioned
+                // to `TokenCreated`, promote the send to `TokenCreated` directly
+                // so the locked token is never stranded.
+                let mut reserved = self.localstore.get_reserved_proofs(&saga.id).await?;
+                let has_created_locked_outputs = reserved.iter().any(|p| {
+                    p.created_by_operation == Some(saga.id)
+                        && p.proof.spend_info.is_some()
+                        && p.state != State::Spent
+                });
+                if has_created_locked_outputs {
+                    let mut locked_proofs: Proofs = Vec::new();
+                    let mut to_update: Vec<ProofInfo> = Vec::new();
+                    for mut proof_info in reserved.drain(..) {
+                        if proof_info.created_by_operation == Some(saga.id)
+                            && proof_info.proof.spend_info.is_some()
+                            && proof_info.state != State::Spent
+                        {
+                            proof_info.state = State::PendingSpent;
+                            proof_info.used_by_operation = Some(saga.id);
+                            locked_proofs.push(proof_info.proof.clone());
+                            to_update.push(proof_info);
+                        }
+                    }
+                    self.localstore.update_proofs(to_update, vec![]).await?;
+
+                    let token_memo = if data.include_memo {
+                        data.memo.clone()
+                    } else {
+                        None
+                    };
+                    let token = Token::new(
+                        self.mint_url.clone(),
+                        locked_proofs.clone(),
+                        token_memo.clone(),
+                        self.unit.clone(),
+                    );
+                    let sent_ys = locked_proofs.ys()?;
+
+                    // Persist the outgoing transaction BEFORE promoting the
+                    // parent saga to TokenCreated so a failure or crash here
+                    // leaves the saga in ProofsReserved and retries cleanly.
+                    self.upsert_transaction(Transaction {
+                        mint_url: self.mint_url.clone(),
+                        direction: TransactionDirection::Outgoing,
+                        amount: data.amount,
+                        fee: data.fee.unwrap_or(crate::Amount::ZERO),
+                        unit: self.unit.clone(),
+                        ys: sent_ys,
+                        timestamp: unix_time(),
+                        memo: token_memo,
+                        metadata: data.metadata.clone(),
+                        quote_id: None,
+                        payment_request: None,
+                        payment_proof: None,
+                        payment_method: None,
+                        saga_id: Some(saga.id),
+                        status: TransactionStatus::Pending,
+                    })
+                    .await?;
+
+                    let mut updated_saga = saga.clone();
+                    if let OperationData::Send(ref mut send_data) = updated_saga.data {
+                        send_data.token = Some(token.to_string());
+                        send_data.proofs = Some(locked_proofs);
+                    }
+                    updated_saga.update_state(WalletSagaState::Send(SendSagaState::TokenCreated));
+                    if !self.localstore.update_saga(updated_saga).await? {
+                        return Err(Error::ConcurrentUpdate);
+                    }
+
+                    return Ok(RecoveryAction::Recovered);
+                }
+
                 tracing::info!(
                     "Send saga {} in ProofsReserved state - compensating",
                     saga.id
@@ -184,6 +283,41 @@ impl Wallet {
 
         let proof_ys: Vec<_> = token_proofs.iter().map(|p| p.y).collect();
 
+        // Ensure an outgoing transaction record exists for this TokenCreated
+        // saga before completing or deleting it (handles interrupted writes
+        // from earlier versions as well).
+        if self
+            .localstore
+            .get_transaction(cdk_common::wallet::TransactionId::from_saga_id(*saga_id))
+            .await?
+            .is_none()
+            && data.proofs.is_some()
+        {
+            let token_memo = if data.include_memo {
+                data.memo.clone()
+            } else {
+                None
+            };
+            self.upsert_transaction(Transaction {
+                mint_url: self.mint_url.clone(),
+                direction: TransactionDirection::Outgoing,
+                amount: data.amount,
+                fee: data.fee.unwrap_or(crate::Amount::ZERO),
+                unit: self.unit.clone(),
+                ys: proof_ys.clone(),
+                timestamp: unix_time(),
+                memo: token_memo,
+                metadata: data.metadata.clone(),
+                quote_id: None,
+                payment_request: None,
+                payment_proof: None,
+                payment_method: None,
+                saga_id: Some(*saga_id),
+                status: TransactionStatus::Pending,
+            })
+            .await?;
+        }
+
         match self.are_proofs_spent(&token_proofs).await {
             Ok(true) => {
                 tracing::info!(
@@ -296,6 +430,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -343,6 +478,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -387,6 +523,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -433,6 +570,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -511,6 +649,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -569,6 +708,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -647,6 +787,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -718,6 +859,7 @@ mod tests {
                 counter_end: Some(4),
                 token: Some("cashuB...".to_string()),
                 proofs: Some(proofs),
+                ..Default::default()
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -824,5 +966,67 @@ mod tests {
 
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions[0].status, TransactionStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn test_send_recovery_preserves_transaction_history_after_interruption_and_redemption() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        // Simulate a TokenCreated send saga whose transaction write was
+        // interrupted before completing (no transaction row yet in DB).
+        let mut stored_token =
+            test_proof_info(keyset_id, 64, mint_url.clone(), State::PendingSpent);
+        let token_y = stored_token.y;
+        let token_proof = stored_token.proof.clone();
+        stored_token.used_by_operation = Some(saga_id);
+        db.update_proofs(vec![stored_token], vec![]).await.unwrap();
+
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("invoice".to_string(), "inv-42".to_string());
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Send(SendSagaState::TokenCreated),
+            Amount::from(64),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(64),
+                memo: Some("order-42".to_string()),
+                include_memo: true,
+                fee: Some(Amount::from(2)),
+                metadata: metadata.clone(),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                token: Some("cashuBexample".to_string()),
+                proofs: Some(vec![token_proof]),
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+        assert!(db
+            .list_transactions(None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Recipient redeems the token before the wallet restarts and recovers.
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_proof_state(token_y, State::Spent);
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].amount, Amount::from(64));
+        assert_eq!(transactions[0].fee, Amount::from(2));
+        assert_eq!(transactions[0].memo.as_deref(), Some("order-42"));
+        assert_eq!(transactions[0].metadata, metadata);
+        assert_eq!(transactions[0].status, TransactionStatus::Completed);
     }
 }

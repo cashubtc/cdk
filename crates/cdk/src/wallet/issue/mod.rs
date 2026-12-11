@@ -371,6 +371,14 @@ impl Wallet {
             .await?;
         validate_mint_quote_response_id(&quote_id, &response)?;
 
+        // Reload after the network await so concurrent status checks or
+        // reservations do not cause stale-version writes.
+        mint_quote = self
+            .localstore
+            .get_mint_quote(&quote_id)
+            .await?
+            .ok_or(Error::UnknownQuote)?;
+
         // Check if there's an in-progress saga for this quote
         if let Some(ref operation_id_str) = mint_quote.used_by_operation {
             if let Ok(operation_id) = uuid::Uuid::parse_str(operation_id_str) {
@@ -441,16 +449,24 @@ impl Wallet {
         operation_id: &uuid::Uuid,
     ) -> Result<MintQuote, Error> {
         let operation = operation_id.to_string();
+        let payment_method = self
+            .localstore
+            .get_mint_quote(quote_id)
+            .await?
+            .ok_or(Error::UnknownQuote)?
+            .payment_method;
+        let response = self
+            .client
+            .get_mint_quote_status(payment_method, quote_id)
+            .await?;
+        validate_mint_quote_response_id(quote_id, &response)?;
+        // Reload after the network await so we validate ownership against the
+        // latest persisted snapshot and carry its current optimistic-lock version.
         let mut mint_quote = self
             .localstore
             .get_mint_quote(quote_id)
             .await?
             .ok_or(Error::UnknownQuote)?;
-        let response = self
-            .client
-            .get_mint_quote_status(mint_quote.payment_method.clone(), quote_id)
-            .await?;
-        validate_mint_quote_response_id(quote_id, &response)?;
         if mint_quote.used_by_operation.as_deref() != Some(operation.as_str()) {
             return Err(Error::ConcurrentUpdate);
         }

@@ -82,8 +82,16 @@ impl<'a> SwapSaga<'a, Initial> {
                 operation_id,
                 keyset_policy: Default::default(),
                 parent_operation_id: None,
+                v3_spends: Default::default(),
             },
         }
+    }
+
+    /// Supply pre-resolved v3 spend keys for non-seed-derived swap inputs
+    /// (for example, sweeping a receiver-keyed proof with caller/keyring keys).
+    pub(crate) fn with_v3_spends(mut self, v3_spends: crate::wallet::nutroot::V3Spends) -> Self {
+        self.state_data.v3_spends = v3_spends;
+        self
     }
 
     /// Record the parent operation that holds the input reservation
@@ -136,8 +144,8 @@ impl<'a> SwapSaga<'a, Initial> {
         .await
     }
 
-    /// [`Self::prepare`], locking the send outputs to a NUT-18 `nutroot`
-    /// option instead of NUT-10 conditions
+    /// Prepare a swap operation, optionally locking the send outputs to a
+    /// NUT-18 `nutroot` option instead of NUT-10 spending conditions.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_with_nutroot(
         mut self,
@@ -158,7 +166,11 @@ impl<'a> SwapSaga<'a, Initial> {
         let keyset_policy = self.state_data.keyset_policy;
         let active_keyset_id = self
             .wallet
-            .active_keyset_with_policy(keyset_policy)
+            .active_keyset_for_lock_with_policy(
+                spending_conditions.is_some(),
+                nutroot.is_some(),
+                keyset_policy,
+            )
             .await?
             .id;
         let fee_and_amounts = self
@@ -204,24 +216,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 blinded_messages: None,
                 input_ys: input_ys.clone(),
                 parent_operation_id: self.state_data.parent_operation_id,
-                pending_outputs: (!pre_swap.nutroot_spend_info.is_empty()).then(|| {
-                    pre_swap
-                        .pre_mint_secrets
-                        .secrets
-                        .iter()
-                        .map(|premint| SwapOutput {
-                            blinded_message: premint.blinded_message.clone(),
-                            secret: premint.secret.clone(),
-                            r: premint.r.clone(),
-                            derivation_index: premint.derivation_index,
-                            spend_info: pre_swap
-                                .nutroot_spend_info
-                                .iter()
-                                .find(|(secret, _)| *secret == premint.secret)
-                                .map(|(_, info)| info.clone()),
-                        })
-                        .collect()
-                }),
+                pending_outputs: None,
             }),
         );
 
@@ -299,8 +294,29 @@ impl<'a> SwapSaga<'a, Initial> {
         };
 
         if let OperationData::Swap(ref mut data) = saga.data {
+            let (counter_start, counter_end) =
+                crate::wallet::recovery::counter_range_from_premints(&pre_swap.pre_mint_secrets)
+                    .unwrap_or((counter_start, counter_end));
             data.counter_start = Some(counter_start);
             data.counter_end = Some(counter_end);
+            data.pending_outputs = (!pre_swap.nutroot_spend_info.is_empty()).then(|| {
+                pre_swap
+                    .pre_mint_secrets
+                    .secrets
+                    .iter()
+                    .map(|premint| SwapOutput {
+                        blinded_message: premint.blinded_message.clone(),
+                        secret: premint.secret.clone(),
+                        r: premint.r.clone(),
+                        derivation_index: premint.derivation_index,
+                        spend_info: pre_swap
+                            .nutroot_spend_info
+                            .iter()
+                            .find(|(secret, _)| *secret == premint.secret)
+                            .map(|(_, info)| info.clone()),
+                    })
+                    .collect()
+            });
         }
 
         Ok(SwapSaga {
@@ -313,6 +329,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 spending_conditions,
                 pre_swap,
                 proof_reservation,
+                v3_spends: self.state_data.v3_spends,
                 saga,
             },
         })
@@ -338,12 +355,42 @@ impl<'a> SwapSaga<'a, Prepared> {
         let mut swap_request = self.state_data.pre_swap.swap_request.clone();
         if let Err(err) = self
             .wallet
-            .sign_v3_swap(&mut swap_request, &Default::default())
+            .sign_v3_swap(&mut swap_request, &self.state_data.v3_spends)
             .await
         {
             tracing::error!("Failed to sign v3 swap inputs: {}", err);
             execute_compensations(&mut self.compensations).await?;
             return Err(err);
+        }
+
+        // Persist signed v3 witnesses before dispatch so crash recovery replays
+        // the exact signed request and hits the mint's NUT-19 cache instead of
+        // re-signing with fresh Schnorr randomness.
+        if swap_request
+            .inputs()
+            .iter()
+            .any(|p| p.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02)
+        {
+            let mut stored_inputs = self
+                .wallet
+                .localstore
+                .get_proofs_by_ys(self.state_data.input_ys.clone())
+                .await?;
+            for info in &mut stored_inputs {
+                if let Some(signed) = swap_request
+                    .inputs()
+                    .iter()
+                    .find(|p| p.secret == info.proof.secret)
+                {
+                    info.proof.witness = signed.witness.clone();
+                }
+            }
+            if !stored_inputs.is_empty() {
+                self.wallet
+                    .localstore
+                    .update_proofs(stored_inputs, vec![])
+                    .await?;
+            }
         }
 
         let mut saga = self.state_data.saga.clone();
@@ -464,11 +511,26 @@ impl<'a> SwapSaga<'a, Prepared> {
                     }
                 }
 
+                let parent_op = match &self.state_data.saga.data {
+                    OperationData::Swap(data) => data.parent_operation_id,
+                    _ => None,
+                };
                 let send_proofs_info = proofs_to_send
                     .clone()
                     .into_iter()
                     .map(|proof| {
-                        ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        if let Some(parent_id) = parent_op.filter(|_| proof.spend_info.is_some()) {
+                            ProofInfo::new_with_operations(
+                                proof,
+                                mint_url.clone(),
+                                State::Reserved,
+                                unit.clone(),
+                                Some(parent_id),
+                                Some(parent_id),
+                            )
+                        } else {
+                            ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        }
                     })
                     .collect::<Result<Vec<ProofInfo>, _>>()?;
                 added_proofs = send_proofs_info;

@@ -24,6 +24,8 @@ pub struct Initial {
     pub keyset_policy: KeysetLoadPolicy,
     /// Parent operation holding the input reservation, if any
     pub parent_operation_id: Option<Uuid>,
+    /// Pre-resolved v3 spend keys for non-seed-derived inputs (never persisted)
+    pub v3_spends: crate::wallet::nutroot::V3Spends,
 }
 
 /// Prepared state - swap request created, proofs reserved.
@@ -44,6 +46,8 @@ pub struct Prepared {
     pub pre_swap: PreSwap,
     /// Reservation mode used for this swap
     pub proof_reservation: ProofReservation,
+    /// Pre-resolved v3 spend keys for non-seed-derived inputs (never persisted)
+    pub v3_spends: crate::wallet::nutroot::V3Spends,
     /// Ephemeral key if P2BK was used
     /// The persisted saga for optimistic locking (contains recovery data)
     pub saga: WalletSaga,
@@ -194,6 +198,7 @@ mod tests {
                 nutroot_spend_info: vec![],
             },
             proof_reservation: ProofReservation::Reserve,
+            v3_spends: std::collections::HashMap::new(),
             saga: swap_saga(operation_id),
         };
         let finalized = Finalized {
