@@ -185,6 +185,14 @@ impl Serialize for MintMethodSettings {
 
 struct MintMethodSettingsVisitor;
 
+#[derive(Deserialize)]
+struct RawMintMethodOptions {
+    #[serde(default)]
+    description: Option<bool>,
+    #[serde(default)]
+    confirmations: Option<u32>,
+}
+
 /// Recognized keys checked for duplicates; unknown keys are ignored
 const MINT_METHOD_SETTINGS_FIELDS: &[&str] = &[
     "method",
@@ -246,31 +254,29 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
                     max_amount = map.next_value()?;
                 }
                 "description" => {
-                    description = Some(map.next_value()?);
+                    if let Some(val) = map.next_value::<Option<bool>>()? {
+                        description = Some(val);
+                    }
                 }
                 "confirmations" => {
                     return Err(de::Error::unknown_field("confirmations", &["options"]));
                 }
                 "options" => {
-                    // If there are explicit options, they take precedence, except the description
-                    // field which we will handle specially
-                    let options: Option<MintMethodOptions> = map.next_value()?;
+                    // Parse known option fields while ignoring unknown keys for forward
+                    // compatibility. Top-level description takes precedence if present.
+                    let options: Option<RawMintMethodOptions> = map.next_value()?;
 
-                    if let Some(MintMethodOptions::Bolt11 {
-                        description: desc_from_options,
-                    }) = options
-                    {
-                        // If we already found a top-level description, use that instead
-                        if description.is_none() {
-                            description = Some(desc_from_options);
+                    if let Some(raw_options) = options {
+                        if let Some(desc_from_options) = raw_options.description {
+                            // If we already found a top-level description, use that instead
+                            if description.is_none() {
+                                description = Some(desc_from_options);
+                            }
                         }
-                    }
 
-                    if let Some(MintMethodOptions::Onchain {
-                        confirmations: conf_from_options,
-                    }) = options
-                    {
-                        confirmations = Some(conf_from_options);
+                        if let Some(conf_from_options) = raw_options.confirmations {
+                            confirmations = Some(conf_from_options);
+                        }
                     }
                 }
                 _ => {
@@ -1267,6 +1273,82 @@ mod tests {
 
         assert_eq!(settings.method, PaymentMethod::Known(KnownMethod::Bolt12));
         assert_eq!(settings.options, None);
+    }
+
+    #[test]
+    fn test_mint_method_settings_unknown_and_combined_options() {
+        // Unknown option without description/confirmations
+        let settings: MintMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": {
+                    "network": "signet"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.options, None);
+
+        // Empty options object
+        let settings: MintMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": {}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.options, None);
+
+        // Known + unknown option together
+        let settings: MintMethodSettings = from_str(
+            r#"{
+                "method": "onchain",
+                "unit": "sat",
+                "options": {
+                    "confirmations": 3,
+                    "network": "signet"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.options,
+            Some(MintMethodOptions::Onchain { confirmations: 3 })
+        );
+
+        // Multiple known keys present simultaneously (untagged enum would drop confirmations)
+        let settings: MintMethodSettings = from_str(
+            r#"{
+                "method": "onchain",
+                "unit": "sat",
+                "options": {
+                    "description": false,
+                    "confirmations": 6
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.options,
+            Some(MintMethodOptions::Onchain { confirmations: 6 })
+        );
+
+        // Null top-level legacy description does not fail or clobber nested options
+        let settings: MintMethodSettings = from_str(
+            r#"{
+                "method": "bolt11",
+                "unit": "sat",
+                "options": { "description": true },
+                "description": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.options,
+            Some(MintMethodOptions::Bolt11 { description: true })
+        );
     }
 
     #[test]
