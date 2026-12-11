@@ -1483,12 +1483,20 @@ impl Wallet {
     /// recovered [`FinalizedMelt`] is returned. If recovery compensates or leaves
     /// the saga pending, the original confirm error is returned. Recovery errors
     /// are surfaced directly so callers know cleanup did not complete.
+    ///
+    /// A confirm that lost its claim is the exception and recovers nothing:
+    /// another confirm or recovery pass owns the operation then, and settling
+    /// it here would release proofs that task is asking the mint to spend.
     #[instrument(skip(self))]
     async fn recover_failed_melt_confirm(
         &self,
         operation_id: Uuid,
         original_err: Error,
     ) -> Result<FinalizedMelt, Error> {
+        if matches!(original_err, Error::ConcurrentUpdate) {
+            return Err(original_err);
+        }
+
         let saga = match self.localstore.get_saga(&operation_id).await? {
             Some(saga) => saga,
             None => return Err(original_err),
@@ -1509,14 +1517,13 @@ impl Wallet {
     /// Internal method called by `PreparedMelt::cancel` with cached data.
     ///
     /// Not intended for direct use - use [`PreparedMelt::cancel`] instead.
+    ///
+    /// Releases what the operation owns in storage, under the claim a confirm
+    /// takes, so a cancel cannot hand back inputs a confirm in flight is
+    /// already swapping.
     #[doc(hidden)]
-    #[instrument(skip(self, proofs, proofs_to_swap))]
-    pub async fn cancel_prepared_melt(
-        &self,
-        operation_id: Uuid,
-        proofs: Proofs,
-        proofs_to_swap: Proofs,
-    ) -> Result<(), Error> {
+    #[instrument(skip(self))]
+    pub async fn cancel_prepared_melt(&self, operation_id: Uuid) -> Result<(), Error> {
         tracing::info!("Cancelling prepared melt for operation {}", operation_id);
 
         let db_saga = self
@@ -1526,46 +1533,13 @@ impl Wallet {
             .ok_or(Error::InvalidOperationState)?;
         self.ensure_melt_saga_state(&db_saga, MeltSagaState::ProofsReserved)?;
 
-        let mut all_ys = proofs.ys()?;
-        all_ys.extend(proofs_to_swap.ys()?);
-
-        if !all_ys.is_empty() {
-            let current = self.localstore.get_proofs_by_ys(all_ys).await?;
-            let mut proofs_to_revert: Vec<_> = current
-                .into_iter()
-                .filter(|proof| {
-                    proof.used_by_operation == Some(operation_id)
-                        && matches!(proof.state, State::Reserved | State::Pending)
-                })
-                .collect();
-
-            for proof in proofs_to_revert.iter_mut() {
-                proof.state = State::Unspent;
-                proof.used_by_operation = None;
-            }
-
-            if !proofs_to_revert.is_empty() {
-                self.localstore
-                    .update_proofs(proofs_to_revert, vec![])
-                    .await?;
-            }
+        if !self
+            .claim_and_compensate_melt(&operation_id, &[MeltSagaState::ProofsReserved])
+            .await?
+        {
+            return Err(Error::ConcurrentUpdate);
         }
 
-        if let Err(e) = self.localstore.release_melt_quote(&operation_id).await {
-            tracing::warn!(
-                "Failed to release melt quote for operation {}: {}",
-                operation_id,
-                e
-            );
-        }
-
-        if let Err(e) = self.localstore.delete_saga(&operation_id).await {
-            tracing::warn!(
-                "Failed to delete melt saga {}: {}. Will be cleaned up on recovery.",
-                operation_id,
-                e
-            );
-        }
         Ok(())
     }
 
@@ -2852,11 +2826,7 @@ mod tests {
             .unwrap();
 
         wallet
-            .cancel_prepared_melt(
-                prepared.operation_id(),
-                prepared.proofs().clone(),
-                prepared.proofs_to_swap().clone(),
-            )
+            .cancel_prepared_melt(prepared.operation_id())
             .await
             .unwrap();
 
@@ -2869,15 +2839,7 @@ mod tests {
     async fn test_cancel_prepared_melt_rejects_pending_saga() {
         let (db, proof_y, operation_id, _mock_client, pending) = pending_bolt11_melt(false).await;
 
-        let result = pending
-            .saga
-            .wallet
-            .cancel_prepared_melt(
-                operation_id,
-                pending.saga.state_data.final_proofs.clone(),
-                vec![],
-            )
-            .await;
+        let result = pending.saga.wallet.cancel_prepared_melt(operation_id).await;
 
         assert!(matches!(result, Err(Error::InvalidOperationState)));
 
@@ -2914,14 +2876,7 @@ mod tests {
             .await
             .unwrap();
 
-        wallet
-            .cancel_prepared_melt(
-                operation_id,
-                prepared.proofs().clone(),
-                prepared.proofs_to_swap().clone(),
-            )
-            .await
-            .unwrap();
+        wallet.cancel_prepared_melt(operation_id).await.unwrap();
 
         let stored = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
         assert_eq!(stored.len(), 1);
@@ -2939,7 +2894,6 @@ mod tests {
 
         let proof_info = test_proof_info(keyset_id, 100, mint_url.clone(), State::Pending);
         let proof_y = proof_info.y;
-        let proof = proof_info.proof.clone();
         db.update_proofs(vec![proof_info], vec![]).await.unwrap();
 
         let quote = test_melt_quote();
@@ -2967,7 +2921,7 @@ mod tests {
         let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
 
         let err = wallet
-            .cancel_prepared_melt(operation_id, vec![proof], vec![])
+            .cancel_prepared_melt(operation_id)
             .await
             .expect_err("cancel should reject a melt that was already requested");
 
@@ -3004,11 +2958,7 @@ mod tests {
             .unwrap();
 
         wallet
-            .cancel_prepared_melt(
-                prepared.operation_id(),
-                prepared.proofs().clone(),
-                prepared.proofs_to_swap().clone(),
-            )
+            .cancel_prepared_melt(prepared.operation_id())
             .await
             .unwrap();
 
@@ -3032,8 +2982,6 @@ mod tests {
         let spent_y = spent.y;
 
         let reserved_proof = reserved.proof.clone();
-        let pending_proof = pending.proof.clone();
-        let spent_proof = spent.proof.clone();
 
         db.update_proofs(vec![reserved, pending, spent], vec![])
             .await
@@ -3051,11 +2999,7 @@ mod tests {
             .unwrap();
 
         wallet
-            .cancel_prepared_melt(
-                prepared.operation_id(),
-                prepared.proofs().clone(),
-                vec![pending_proof, spent_proof],
-            )
+            .cancel_prepared_melt(prepared.operation_id())
             .await
             .unwrap();
 

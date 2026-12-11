@@ -32,6 +32,7 @@
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cdk_common::wallet::{
     KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
@@ -91,9 +92,9 @@ impl<'a> SwapSaga<'a, Initial> {
     /// # Compensation
     ///
     /// On failure, reverts proof reservation and deletes the saga.
-    /// When `proof_reservation` is [`ProofReservation::Skip`], the swap does
-    /// not own the proof reservation and skips both the reservation call and
-    /// the corresponding compensation registration.
+    /// Under [`ProofReservation::Skip`] the parent saga owns the proof
+    /// lifecycle, so both the reservation call and the matching compensation
+    /// are skipped and the send outputs are stored against the parent.
     #[instrument(skip_all)]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare(
@@ -206,6 +207,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 spending_conditions,
                 pre_swap,
                 saga,
+                proof_reservation,
             },
         })
     }
@@ -216,8 +218,23 @@ impl<'a> SwapSaga<'a, Prepared> {
     ///
     /// Updates saga state for recovery, posts swap to mint, constructs new
     /// proofs from response, updates database, and deletes saga record.
+    ///
+    /// The outputs and the inputs turning Spent go out as one `update_proofs`
+    /// call, which every backend runs in a single transaction. A nested swap
+    /// stores its outputs against the parent, so a write that landed the
+    /// outputs without the input states would leave the parent releasing
+    /// inputs the mint has already spent.
+    ///
+    /// `mint_state_unknown` is set from the moment the request goes out and
+    /// cleared again on a definitive rejection, which spends nothing, and once
+    /// the outputs are stored. What it leaves set is the window a nested caller
+    /// must not release its inputs in, since the mint may hold them: the local
+    /// failures before the request, and a swap that finished, are both safe.
     #[instrument(skip_all)]
-    pub async fn execute(mut self) -> Result<SwapSaga<'a, Finalized>, Error> {
+    pub async fn execute(
+        mut self,
+        mint_state_unknown: &AtomicBool,
+    ) -> Result<SwapSaga<'a, Finalized>, Error> {
         tracing::info!(
             "Executing swap for operation {}",
             self.state_data.operation_id
@@ -237,6 +254,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             return Err(Error::ConcurrentUpdate);
         }
 
+        mint_state_unknown.store(true, Ordering::Relaxed);
         let swap_response = match self
             .wallet
             .client
@@ -246,6 +264,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             Ok(response) => response,
             Err(err) => {
                 if err.is_definitive_failure() {
+                    mint_state_unknown.store(false, Ordering::Relaxed);
                     tracing::error!("Failed to post swap request (definitive): {}", err);
                     execute_compensations(&mut self.compensations).await?;
                 } else {
@@ -332,11 +351,22 @@ impl<'a> SwapSaga<'a, Prepared> {
                     }
                 }
 
+                let owner = match self.state_data.proof_reservation {
+                    ProofReservation::Reserve => None,
+                    ProofReservation::Skip(parent) => Some(parent),
+                };
                 let send_proofs_info = proofs_to_send
                     .clone()
                     .into_iter()
                     .map(|proof| {
-                        ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        ProofInfo::new_with_operations(
+                            proof,
+                            mint_url.clone(),
+                            State::Reserved,
+                            unit.clone(),
+                            owner,
+                            None,
+                        )
                     })
                     .collect::<Result<Vec<ProofInfo>, _>>()?;
                 added_proofs = send_proofs_info;
@@ -372,17 +402,32 @@ impl<'a> SwapSaga<'a, Prepared> {
                 derivation_by_secret.get(&proof_info.proof.secret).copied();
         }
 
-        // Add new proofs and mark input proofs as Spent (don't delete them)
+        let mut spent_inputs = self
+            .wallet
+            .localstore
+            .get_proofs_by_ys(self.state_data.input_ys.clone())
+            .await?;
+        for proof_info in &mut spent_inputs {
+            proof_info.state = State::Spent;
+            proof_info.used_by_operation = None;
+        }
+        if spent_inputs.len() != self.state_data.input_ys.len() {
+            tracing::warn!(
+                "Swap {} found {} stored rows for {} inputs the mint spent, so the rest stay unmarked",
+                operation_id,
+                spent_inputs.len(),
+                self.state_data.input_ys.len()
+            );
+        }
+        added_proofs.extend(spent_inputs);
+
         self.wallet
             .localstore
             .update_proofs(added_proofs, vec![])
             .await?;
-        self.wallet
-            .localstore
-            .update_proofs_state(self.state_data.input_ys.clone(), State::Spent)
-            .await?;
 
         clear_compensations(&mut self.compensations).await;
+        mint_state_unknown.store(false, Ordering::Relaxed);
 
         if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await {
             tracing::warn!(
@@ -417,6 +462,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for SwapSaga<'_, S> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     use cdk_common::nuts::State;
@@ -573,7 +619,7 @@ mod tests {
                 None,
                 false,
                 false,
-                ProofReservation::Skip,
+                ProofReservation::Skip(parent_op_id),
             )
             .await
             .unwrap();
@@ -638,7 +684,7 @@ mod tests {
             signatures: bad_signatures,
         }));
 
-        let result = prepared.execute().await;
+        let result = prepared.execute(&AtomicBool::new(false)).await;
 
         assert!(matches!(result, Err(Error::InvalidMintResponse(_))));
     }
@@ -668,7 +714,8 @@ mod tests {
         amount_split_target: SplitTarget,
         input_fee_ppk: u64,
         include_fees: bool,
-    ) -> Proofs {
+        proof_reservation: ProofReservation,
+    ) -> (Wallet, Proofs) {
         let (wallet, mock_client) = wallet_with_16_sat_proof(input_fee_ppk).await;
 
         let input_proofs = wallet.get_unspent_proofs().await.unwrap();
@@ -680,7 +727,7 @@ mod tests {
                 None,
                 false,
                 include_fees,
-                ProofReservation::Reserve,
+                proof_reservation,
             )
             .await
             .expect("prepare swap saga");
@@ -708,18 +755,26 @@ mod tests {
         };
         mock_client.set_post_swap_response(Ok(SwapResponse { signatures }));
 
-        prepared
-            .execute()
+        let send_proofs = prepared
+            .execute(&AtomicBool::new(false))
             .await
             .expect("execute swap saga")
             .into_send_proofs()
-            .expect("swap with an amount returns send proofs")
+            .expect("swap with an amount returns send proofs");
+
+        (wallet, send_proofs)
     }
 
     #[tokio::test]
     async fn test_swap_with_split_target_sends_requested_amount() {
-        let send_proofs =
-            swap_16_sat_proof(10, SplitTarget::Value(Amount::from(1)), 0, false).await;
+        let (_wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::Value(Amount::from(1)),
+            0,
+            false,
+            ProofReservation::Reserve,
+        )
+        .await;
 
         assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(10));
     }
@@ -728,10 +783,60 @@ mod tests {
     async fn test_swap_with_include_fees_sends_redemption_fee() {
         // 1 sat per input: 10 sat splits into [8, 2], so the receiver needs 2 sat
         // on top of the amount to redeem the send proofs.
-        let send_proofs = swap_16_sat_proof(10, SplitTarget::default(), 1000, true).await;
+        let (_wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::default(),
+            1000,
+            true,
+            ProofReservation::Reserve,
+        )
+        .await;
 
         assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(12));
         assert_eq!(send_proofs.len(), 2);
+    }
+
+    /// The swap deletes its own saga row on success, so outputs it leaves
+    /// unowned can never be released. A nested swap hands them to the parent
+    /// that asked for them, whose `release_proofs` is the only thing that can
+    /// still reach them.
+    #[tokio::test]
+    async fn test_nested_swap_stores_send_outputs_against_the_parent() {
+        let parent_op_id = uuid::Uuid::new_v4();
+        let (wallet, send_proofs) = swap_16_sat_proof(
+            10,
+            SplitTarget::default(),
+            0,
+            false,
+            ProofReservation::Skip(parent_op_id),
+        )
+        .await;
+
+        let stored = wallet
+            .localstore
+            .get_proofs_by_ys(send_proofs.ys().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), send_proofs.len());
+        for proof_info in &stored {
+            assert_eq!(proof_info.state, State::Reserved);
+            assert_eq!(
+                proof_info.used_by_operation,
+                Some(parent_op_id),
+                "the parent saga has to own what its swap produced"
+            );
+        }
+
+        wallet
+            .localstore
+            .release_proofs(&parent_op_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            wallet.total_reserved_balance().await.unwrap(),
+            Amount::ZERO,
+            "the parent can release the outputs it owns"
+        );
     }
 
     #[tokio::test]

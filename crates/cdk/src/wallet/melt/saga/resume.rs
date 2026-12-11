@@ -5,7 +5,7 @@
 //! either completes the operation or compensates.
 
 use cdk_common::wallet::{
-    MeltOperationData, MeltSagaState, OperationData, Transaction, TransactionDirection,
+    MeltOperationData, MeltSagaState, OperationData, ProofInfo, Transaction, TransactionDirection,
     TransactionId, TransactionStatus, WalletSaga, WalletSagaState,
 };
 use cdk_common::{Amount, BlindedMessage, MeltQuoteState};
@@ -88,6 +88,13 @@ impl Wallet {
                     None,
                 )))
             }
+            MeltSagaState::Confirming => {
+                tracing::info!(
+                    "Melt saga {} in Confirming state - checking what the mint took",
+                    saga.id
+                );
+                self.recover_confirming_melt(&saga.id, data).await
+            }
             MeltSagaState::MeltRequested | MeltSagaState::PaymentPending => {
                 // Melt was requested or payment is pending - check quote state
                 tracing::info!(
@@ -98,6 +105,73 @@ impl Wallet {
                 self.recover_or_compensate_melt(&saga.id, data).await
             }
         }
+    }
+
+    /// Recover a melt saga whose confirm claimed it and never finished.
+    ///
+    /// A confirm holds `Confirming` across its nested swap, so the mint may
+    /// have taken the operation's inputs. Releasing those would hand the wallet
+    /// a balance the mint has already spent, so the ones the mint reports spent
+    /// are recorded as such and dropped from the reservation before the rest
+    /// goes back; the swap's own saga is what restores the outputs they paid
+    /// for.
+    async fn recover_confirming_melt(
+        &self,
+        saga_id: &uuid::Uuid,
+        data: &MeltOperationData,
+    ) -> Result<Option<FinalizedMelt>, Error> {
+        let reserved = self.localstore.get_reserved_proofs(saga_id).await?;
+        let spent_ys = match self.spent_proof_ys(&reserved).await {
+            Ok(spent_ys) => spent_ys,
+            Err(e) => {
+                tracing::warn!(
+                    "Melt saga {} (Confirming) - can't check proof states ({}), skipping",
+                    saga_id,
+                    escape_log_value(&e)
+                );
+                return Ok(None);
+            }
+        };
+
+        if !self
+            .claim_melt_saga(saga_id, &[MeltSagaState::Confirming])
+            .await?
+        {
+            return Ok(None);
+        }
+
+        let spent: Vec<ProofInfo> = self
+            .localstore
+            .get_reserved_proofs(saga_id)
+            .await?
+            .into_iter()
+            .filter(|proof| spent_ys.contains(&proof.y))
+            .map(|mut proof| {
+                proof.state = State::Spent;
+                proof.used_by_operation = None;
+                proof
+            })
+            .collect();
+
+        if !spent.is_empty() {
+            tracing::warn!(
+                "Melt saga {} reserves {} proofs the mint has spent, so they are recorded spent rather than released",
+                saga_id,
+                spent.len()
+            );
+            self.localstore.update_proofs(spent, vec![]).await?;
+        }
+
+        self.compensate_melt(saga_id).await?;
+
+        Ok(Some(FinalizedMelt::new(
+            data.quote_id.clone(),
+            MeltQuoteState::Unpaid,
+            None,
+            data.amount,
+            Amount::ZERO,
+            None,
+        )))
     }
 
     /// Check quote status and either complete melt or compensate.
@@ -507,7 +581,7 @@ impl Wallet {
     }
 
     /// Compensate a melt saga by releasing proofs and the melt quote.
-    async fn compensate_melt(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+    pub(crate) async fn compensate_melt(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
         self.mark_transaction_failed(*saga_id).await?;
 
         // Release melt quote (best-effort, continue on error)
@@ -540,18 +614,20 @@ impl Wallet {
         Ok(())
     }
 
-    /// Claim a persisted melt saga before compensating it.
+    /// Take a melt saga that is in one of `expected_states`.
     ///
-    /// The no-op state update is an optimistic-locking claim. A stale caller
-    /// loses the claim if another task advanced the saga after it was read.
-    pub(super) async fn claim_and_compensate_melt(
+    /// The version bump is the claim: a confirm or recovery pass that read the
+    /// row before it fails its own next write, so nobody finishes an operation
+    /// whose proofs the claimer is about to release. Returns false without
+    /// writing anything when the saga is gone, belongs to another wallet, has
+    /// moved out of those states, or lost the version race.
+    async fn claim_melt_saga(
         &self,
         saga_id: &uuid::Uuid,
         expected_states: &[MeltSagaState],
     ) -> Result<bool, Error> {
-        let mut saga = match self.localstore.get_saga(saga_id).await? {
-            Some(saga) => saga,
-            None => return Ok(false),
+        let Some(mut saga) = self.localstore.get_saga(saga_id).await? else {
+            return Ok(false);
         };
 
         if saga.mint_url != self.mint_url || saga.unit != self.unit {
@@ -562,11 +638,30 @@ impl Wallet {
             return Ok(false);
         };
         if !expected_states.contains(&current_state) {
+            tracing::info!(
+                "Melt saga {} is in {} state, so another confirm or recovery owns it",
+                saga_id,
+                current_state
+            );
             return Ok(false);
         }
 
         saga.update_state(WalletSagaState::Melt(current_state));
-        if !self.localstore.update_saga(saga).await? {
+        Ok(self.localstore.update_saga(saga).await?)
+    }
+
+    /// Claim a melt saga in one of `expected_states`, then compensate it.
+    ///
+    /// Compensation starts from the operation's proofs and its quote, so a
+    /// confirm that lost the race to another confirm, or a recovery pass
+    /// holding a read from before one won, would otherwise release what the
+    /// winner is already asking the mint to spend.
+    pub(crate) async fn claim_and_compensate_melt(
+        &self,
+        saga_id: &uuid::Uuid,
+        expected_states: &[MeltSagaState],
+    ) -> Result<bool, Error> {
+        if !self.claim_melt_saga(saga_id, expected_states).await? {
             return Ok(false);
         }
 

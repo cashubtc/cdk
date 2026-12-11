@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bip39::Mnemonic;
@@ -21,6 +22,7 @@ use cdk_common::{
     MeltQuoteResponse, MeltRequest, MintQuoteRequest, MintQuoteResponse, MintRequest, MintResponse,
     RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -400,6 +402,39 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// The keys the mock signs with, as signing keys and their public half.
+fn mint_signing_keys() -> (BTreeMap<Amount, SecretKey>, Keys) {
+    let mut signing_keys = BTreeMap::new();
+    let mut public_keys = BTreeMap::new();
+    for power in 0..32u8 {
+        let amount = Amount::from(1u64 << power);
+        let secret_key =
+            SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
+        public_keys.insert(amount, secret_key.public_key());
+        signing_keys.insert(amount, secret_key);
+    }
+
+    (signing_keys, Keys::new(public_keys))
+}
+
+/// The keyset the mock signs with, at a chosen input fee.
+///
+/// Signing looks keys up by amount alone, so a test may serve this keyset at any
+/// fee and still get valid signatures back, and the v2 id keeps two fees apart.
+pub fn mint_signing_keyset(input_fee_ppk: u64) -> KeySet {
+    let (_, keys) = mint_signing_keys();
+    let unit = CurrencyUnit::Sat;
+
+    KeySet {
+        id: Id::v2_from_data(&keys, &unit, input_fee_ppk, None),
+        unit,
+        active: Some(true),
+        keys,
+        input_fee_ppk,
+        final_expiry: None,
+    }
+}
+
 /// Create a test melt quote
 pub fn test_melt_quote() -> MeltQuote {
     MeltQuote {
@@ -499,6 +534,9 @@ pub async fn create_test_wallet_with_mock_http_subscription(
 pub struct MockMintConnector {
     /// Mock mint keyset state
     pub keysets: Mutex<Vec<KeySet>>,
+    /// How many times the mock has served keys or the keyset list, so a test
+    /// can tell a cached read from one that went to the mint.
+    pub keyset_fetches: AtomicUsize,
     /// Mock mint info state
     pub mint_info: Mutex<MintInfo>,
     /// Response for post_check_state calls
@@ -581,6 +619,12 @@ pub struct MockMintConnector {
     pub keysets_unavailable: Mutex<bool>,
     /// Keyset returned by get_mint_keyset regardless of the requested ID
     pub mint_keyset_override: Mutex<Option<KeySet>>,
+    /// Park `post_swap` on arrival instead of answering it.
+    pub swap_held: AtomicBool,
+    /// Signals that a `post_swap` call is parked.
+    pub swap_entered: Notify,
+    /// Lets the parked `post_swap` call answer.
+    pub swap_released: Notify,
 }
 
 /// What a [`MockMintConnector`] reports for a NUT-18 receiver URL.
@@ -608,6 +652,7 @@ impl MockMintConnector {
 
         Self {
             keysets: Mutex::new(vec![keyset]),
+            keyset_fetches: AtomicUsize::new(0),
             mint_info: Mutex::new(mint_info),
             check_state_response: Mutex::new(None),
             proof_states: Mutex::new(HashMap::new()),
@@ -640,6 +685,9 @@ impl MockMintConnector {
             payment_request_deliverability: Mutex::new(PaymentRequestDeliverability::Unsupported),
             keysets_unavailable: Mutex::new(false),
             mint_keyset_override: Mutex::new(None),
+            swap_held: AtomicBool::new(false),
+            swap_entered: Notify::new(),
+            swap_released: Notify::new(),
         }
     }
 
@@ -820,16 +868,7 @@ impl MockMintConnector {
     /// keys, so that unstaged `post_mint`/`post_batch_mint` calls are
     /// answered with valid blind signatures for the requested outputs.
     pub fn enable_mint_signing(&self) {
-        let mut signing_keys = BTreeMap::new();
-        let mut public_keys = BTreeMap::new();
-        for power in 0..32u8 {
-            let amount = Amount::from(1u64 << power);
-            let secret_key =
-                SecretKey::from_slice(&[power + 1; 32]).expect("test key is a valid secret");
-            public_keys.insert(amount, secret_key.public_key());
-            signing_keys.insert(amount, secret_key);
-        }
-        let keys = Keys::new(public_keys);
+        let (signing_keys, keys) = mint_signing_keys();
 
         self.set_active_keyset(KeySet {
             id: Id::v1_from_keys(&keys),
@@ -864,6 +903,22 @@ impl MockMintConnector {
                 })
                 .collect(),
         )
+    }
+
+    /// Park the next `post_swap` call until [`Self::release_swap`], so a test
+    /// can act while a confirm sits inside its nested swap.
+    pub fn hold_swap(&self) {
+        self.swap_held.store(true, Ordering::Relaxed);
+    }
+
+    /// Resolve once a `post_swap` call is parked.
+    pub async fn swap_entered(&self) {
+        self.swap_entered.notified().await;
+    }
+
+    /// Let the parked `post_swap` call answer.
+    pub fn release_swap(&self) {
+        self.swap_released.notify_one();
     }
 
     pub fn set_post_swap_response(&self, response: Result<SwapResponse, Error>) {
@@ -981,6 +1036,7 @@ impl MintConnector for MockMintConnector {
 
     async fn get_mint_keys(&self) -> Result<Vec<crate::nuts::KeySet>, Error> {
         self.check_keysets_available()?;
+        self.keyset_fetches.fetch_add(1, Ordering::Relaxed);
         Ok(self.keysets.lock().unwrap().clone())
     }
 
@@ -1000,6 +1056,7 @@ impl MintConnector for MockMintConnector {
 
     async fn get_mint_keysets(&self) -> Result<KeysetResponse, Error> {
         self.check_keysets_available()?;
+        self.keyset_fetches.fetch_add(1, Ordering::Relaxed);
         let keysets = self.keysets.lock().unwrap();
 
         Ok(KeysetResponse {
@@ -1102,6 +1159,11 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn post_swap(&self, request: SwapRequest) -> Result<SwapResponse, Error> {
+        if self.swap_held.load(Ordering::Relaxed) {
+            self.swap_entered.notify_one();
+            self.swap_released.notified().await;
+        }
+
         let queued = self.post_swap_responses.lock().unwrap().pop_front();
         if let Some(response) = queued {
             self.captured_swap_requests.lock().unwrap().push(request);

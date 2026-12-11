@@ -13,6 +13,10 @@ use crate::{Amount, Error};
 pub enum MeltSagaState {
     /// Proofs reserved and quote locked, ready to initiate payment
     ProofsReserved,
+    /// A confirm owns the operation and holds it across its nested swap, so no
+    /// second confirm, cancel or recovery pass can release inputs the mint may
+    /// already have spent.
+    Confirming,
     /// Melt request sent to mint, Lightning payment initiated
     MeltRequested,
     /// Lightning payment in progress, awaiting confirmation from network
@@ -23,6 +27,7 @@ impl std::fmt::Display for MeltSagaState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MeltSagaState::ProofsReserved => write!(f, "proofs_reserved"),
+            MeltSagaState::Confirming => write!(f, "confirming"),
             MeltSagaState::MeltRequested => write!(f, "melt_requested"),
             MeltSagaState::PaymentPending => write!(f, "payment_pending"),
         }
@@ -34,6 +39,7 @@ impl std::str::FromStr for MeltSagaState {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "proofs_reserved" => Ok(MeltSagaState::ProofsReserved),
+            "confirming" => Ok(MeltSagaState::Confirming),
             "melt_requested" => Ok(MeltSagaState::MeltRequested),
             "payment_pending" => Ok(MeltSagaState::PaymentPending),
             _ => Err(Error::InvalidOperationState),

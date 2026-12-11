@@ -6,6 +6,7 @@
 
 use cdk_common::wallet::{
     OperationData, ProofInfo, SendOperationData, SendSagaState, TransactionStatus, WalletSaga,
+    WalletSagaState,
 };
 use tracing::instrument;
 
@@ -49,9 +50,21 @@ impl Wallet {
                     "Send saga {} in ProofsReserved state - compensating",
                     saga.id
                 );
-                self.mark_transaction_failed(saga.id).await?;
-                self.compensate_send(&saga.id).await?;
-                Ok(RecoveryAction::Compensated)
+                if self
+                    .claim_and_compensate_send(&saga.id, &[SendSagaState::ProofsReserved])
+                    .await?
+                {
+                    Ok(RecoveryAction::Compensated)
+                } else {
+                    Ok(RecoveryAction::Skipped)
+                }
+            }
+            SendSagaState::Confirming => {
+                tracing::info!(
+                    "Send saga {} in Confirming state - checking what the mint took",
+                    saga.id
+                );
+                self.recover_confirming_send(&saga.id).await
             }
             SendSagaState::TokenCreated => {
                 tracing::info!(
@@ -72,11 +85,11 @@ impl Wallet {
 
     /// Proofs that make up the token of a send saga.
     ///
-    /// Once the token is created the saga records its proofs. When the send
-    /// had to swap first, those are new proofs that are not linked to the
-    /// operation, and the proofs reserved by the operation are the swap inputs,
-    /// which the swap already spent. Only fall back to the reserved proofs when
-    /// the saga has no token proofs recorded.
+    /// Once the token is created the saga records its proofs. When the send had
+    /// to swap first, the proofs the operation reserved also include the swap
+    /// inputs, which the swap already spent, so the recorded token proofs are
+    /// the authority. Only fall back to the reserved proofs when the saga has
+    /// no token proofs recorded.
     async fn send_token_proofs(
         &self,
         saga_id: &uuid::Uuid,
@@ -90,6 +103,61 @@ impl Wallet {
         }
 
         Ok(self.localstore.get_reserved_proofs(saga_id).await?)
+    }
+
+    /// Recover a send saga whose confirm claimed it and never finished.
+    ///
+    /// A confirm holds `Confirming` across its nested swap, so the mint may
+    /// have taken the operation's inputs. Releasing those would hand the sender
+    /// a balance the mint has already spent, so the ones the mint reports spent
+    /// are recorded as such and dropped from the reservation before the rest
+    /// goes back; the swap's own saga is what restores the outputs they paid
+    /// for.
+    async fn recover_confirming_send(&self, saga_id: &uuid::Uuid) -> Result<RecoveryAction, Error> {
+        let reserved = self.localstore.get_reserved_proofs(saga_id).await?;
+        let spent_ys = match self.spent_proof_ys(&reserved).await {
+            Ok(spent_ys) => spent_ys,
+            Err(e) => {
+                tracing::warn!(
+                    "Send saga {} (Confirming) - can't check proof states ({}), skipping",
+                    saga_id,
+                    escape_log_value(&e)
+                );
+                return Ok(RecoveryAction::Skipped);
+            }
+        };
+
+        if !self
+            .claim_send_saga(saga_id, &[SendSagaState::Confirming])
+            .await?
+        {
+            return Ok(RecoveryAction::Skipped);
+        }
+
+        let spent: Vec<ProofInfo> = self
+            .localstore
+            .get_reserved_proofs(saga_id)
+            .await?
+            .into_iter()
+            .filter(|proof| spent_ys.contains(&proof.y))
+            .map(|mut proof| {
+                proof.state = State::Spent;
+                proof.used_by_operation = None;
+                proof
+            })
+            .collect();
+
+        if !spent.is_empty() {
+            tracing::warn!(
+                "Send saga {} reserves {} proofs the mint has spent, so they are recorded spent rather than released",
+                saga_id,
+                spent.len()
+            );
+            self.localstore.update_proofs(spent, vec![]).await?;
+        }
+
+        self.compensate_send(saga_id).await?;
+        Ok(RecoveryAction::Compensated)
     }
 
     /// Recover a saga that crashed during revocation (RollingBack state).
@@ -216,8 +284,14 @@ impl Wallet {
         }
     }
 
-    /// Compensate a send saga by releasing reserved proofs.
-    async fn compensate_send(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+    /// Compensate a send saga by failing its transaction and releasing its
+    /// reserved proofs.
+    ///
+    /// Unguarded: reach it through [`Wallet::claim_and_compensate_send`] unless
+    /// the caller already owns the saga.
+    pub(crate) async fn compensate_send(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+        self.mark_transaction_failed(*saga_id).await?;
+
         let reserved_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
         let proof_ys = reserved_proofs.iter().map(|p| p.y).collect();
 
@@ -248,6 +322,62 @@ impl Wallet {
         }
         .execute()
         .await
+    }
+
+    /// Take a send saga that is in one of `expected_states`.
+    ///
+    /// The version bump is the claim: a confirm or recovery pass that read the
+    /// row before it fails its own next write, so nobody finishes an operation
+    /// whose proofs the claimer is about to release. Returns false without
+    /// writing anything when the saga is gone, belongs to another wallet, has
+    /// moved out of those states, or lost the version race.
+    async fn claim_send_saga(
+        &self,
+        saga_id: &uuid::Uuid,
+        expected_states: &[SendSagaState],
+    ) -> Result<bool, Error> {
+        let Some(mut saga) = self.localstore.get_saga(saga_id).await? else {
+            return Ok(false);
+        };
+
+        if saga.mint_url != self.mint_url || saga.unit != self.unit {
+            return Ok(false);
+        }
+
+        let WalletSagaState::Send(current_state) = saga.state else {
+            return Ok(false);
+        };
+        if !expected_states.contains(&current_state) {
+            tracing::info!(
+                "Send saga {} is in {} state, so another confirm or recovery owns it",
+                saga_id,
+                current_state
+            );
+            return Ok(false);
+        }
+
+        saga.update_state(WalletSagaState::Send(current_state));
+        Ok(self.localstore.update_saga(saga).await?)
+    }
+
+    /// Claim a send saga in one of `expected_states`, then compensate it.
+    ///
+    /// Compensation starts from the operation's proofs, so a confirm that lost
+    /// the race to another confirm, or a recovery pass holding a read from
+    /// before one won, would otherwise fail the winner's transaction and
+    /// release proofs it has already moved to `PendingSpent`, stripping a token
+    /// the mint still honors.
+    pub(super) async fn claim_and_compensate_send(
+        &self,
+        saga_id: &uuid::Uuid,
+        expected_states: &[SendSagaState],
+    ) -> Result<bool, Error> {
+        if !self.claim_send_saga(saga_id, expected_states).await? {
+            return Ok(false);
+        }
+
+        self.compensate_send(saga_id).await?;
+        Ok(true)
     }
 }
 
@@ -738,6 +868,70 @@ mod tests {
         .unwrap();
 
         (input_y, token_y)
+    }
+
+    /// A send that swapped and then failed before creating its token leaves
+    /// the saga in `ProofsReserved`. The swap's outputs are reserved under the
+    /// operation, so recovery releases them even though the inputs it also
+    /// reserved are already spent.
+    #[tokio::test]
+    async fn test_recover_send_proofs_reserved_releases_the_swap_outputs() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let input = test_proof_info(keyset_id, 64, mint_url.clone(), State::Unspent);
+        let input_y = input.y;
+        let output = test_proof_info(keyset_id, 32, mint_url.clone(), State::Unspent);
+        let output_y = output.y;
+        db.update_proofs(vec![input, output], vec![]).await.unwrap();
+
+        db.reserve_proofs(vec![input_y, output_y], &saga_id)
+            .await
+            .unwrap();
+        db.update_proofs_state(vec![input_y], State::Spent)
+            .await
+            .unwrap();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+            Amount::from(32),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(32),
+                memo: None,
+                counter_start: Some(0),
+                counter_end: Some(2),
+                token: None,
+                proofs: None,
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let wallet =
+            create_test_wallet_with_mock(db.clone(), Arc::new(MockMintConnector::new())).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.compensated, 1);
+
+        let stored = db.get_proofs_by_ys(vec![output_y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Unspent, "the output is spendable");
+        assert_eq!(
+            stored[0].used_by_operation, None,
+            "the released output is owned by nobody"
+        );
+
+        let stored = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(
+            stored[0].state,
+            State::Spent,
+            "the swap spent the input and recovery must not resurrect it"
+        );
+
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
     }
 
     #[tokio::test]
