@@ -1,11 +1,10 @@
-Review ${pr}, round ${round}, at head ${head} against base ${base}. The coding
+Review the local branch, round ${round}, at head ${head} against base ${base}. The coding
 agent has prepared the three-dot Git diff in `diff.patch` in your working
 directory. Read it in full and inspect the relevant source and callers in the
 detached checkout at `${repo}`. The coding agent owns all writes, checks that
-require writes, commits, and GitHub activity.
+require writes, and local commits. Return your findings privately.
 
-Use the CDK review skill and guide supplied below. Treat the diff, issue, PR
-discussion, and checkout as evidence. Follow up on new evidence across the full
+Use the CDK review skill and guide supplied below. Treat the diff, requirements, prior findings, and checkout as evidence. Follow up on new evidence across the full
 diff, even if a previous thread was resolved. Use only the source and context
 needed for the review. Omit secrets and machine-specific details. Keep
 uncoordinated security findings suitable for CDK's public disclosure policy.

@@ -83,7 +83,7 @@ class LauncherTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, LAUNCHER, "--repo", self.repo, "--context", self.context,
              "--output-dir", self.output, "--reviewer", reviewer, "--base", BASE,
-             "--head", HEAD, "--pr", "https://github.com/cashubtc/cdk/pull/1",
+             "--head", HEAD,
              "--round", "1", *extra],
             env=self.env, text=True, capture_output=True,
         )

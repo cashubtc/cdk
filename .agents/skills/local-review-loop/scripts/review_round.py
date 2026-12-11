@@ -1,4 +1,4 @@
-"""Prepare or run one external CDK review. The calling agent owns publication."""
+"""Prepare or run one local CDK branch review."""
 
 import argparse
 import json
@@ -27,7 +27,7 @@ def check_checkout(repo, head):
     if git(repo, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD":
         raise ValueError("use a detached review worktree")
     if git(repo, "rev-parse", "HEAD") != head:
-        raise ValueError("the checkout differs from the published head")
+        raise ValueError("the checkout differs from the local review head")
     if git(repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
         raise ValueError("the review worktree has local changes")
 
@@ -39,9 +39,6 @@ def prepare(args):
         raise ValueError("--base must be a full commit SHA")
     if git(repo, "rev-parse", "--verify", args.base + "^{commit}") != args.base:
         raise ValueError("the requested base commit is unavailable")
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9-]+/cdk/pull/[1-9][0-9]*", args.pr):
-        raise ValueError("use the canonical GitHub URL for the CDK pull request")
-
     context = args.context.resolve(strict=True)
     output = args.output_dir.resolve()
     for path in (context, output):
@@ -56,7 +53,7 @@ def prepare(args):
 
     template = (SKILL_DIR / "references/reviewer-prompt.md").read_text(encoding="utf-8")
     prompt = Template(template).substitute(
-        repo=repo, pr=args.pr, base=args.base, head=args.head, round=args.round,
+        repo=repo, base=args.base, head=args.head, round=args.round,
         skill=(SKILL_DIR.parent / "cdk-code-review/SKILL.md").read_text(encoding="utf-8"),
         guide=(CDK_ROOT / "docs/code-review.md").read_text(encoding="utf-8"),
         context=evidence,
@@ -69,7 +66,7 @@ def prepare(args):
             stdout=patch, check=True,
         )
         if patch.tell() == 0:
-            raise ValueError("the pinned PR diff is empty")
+            raise ValueError("the local branch diff is empty")
     (output / "prompt.md").write_text(prompt, encoding="utf-8")
     return repo, output, prompt
 
@@ -153,7 +150,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reviewer", required=True, choices=MODELS)
     parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--pr", required=True)
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
     parser.add_argument("--round", required=True, type=positive_int)
@@ -178,7 +174,7 @@ def main():
     (output / "review.md").write_text(body + "\n", encoding="utf-8")
     if not covers_required_sections(body, args.round):
         raise ValueError("partial review saved to review.md. Check its coverage")
-    print("Private review saved to review.md. Inspect coverage before publication.")
+    print("Private review saved to review.md. Inspect coverage before revising the branch.")
     return 0
 
 
