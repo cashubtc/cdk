@@ -10,14 +10,14 @@ pub mod cdk_database {
     pub use cdk_common::database::Error;
     #[cfg(feature = "mint")]
     pub use cdk_common::database::MintAuthDatabase;
-    #[cfg(feature = "wallet")]
-    pub use cdk_common::database::WalletDatabase;
     #[cfg(feature = "mint")]
     pub use cdk_common::database::{
         KVStore, KVStoreCompareAndSwap, KVStoreDatabase, KVStoreTransaction, MintDatabase,
         MintKeysDatabase, MintProofsDatabase, MintQuotesDatabase, MintSignaturesDatabase,
         MintTransaction,
     };
+    #[cfg(feature = "wallet")]
+    pub use cdk_common::database::{KeysetFilter, WalletDatabase};
 }
 
 #[cfg(feature = "mint")]

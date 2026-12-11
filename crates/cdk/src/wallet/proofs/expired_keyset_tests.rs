@@ -148,6 +148,75 @@ async fn total_balance_sums_everything_when_no_keyset_is_expired() {
 }
 
 #[tokio::test]
+async fn total_expired_balance_reports_the_stranded_amount() {
+    let fixture = Fixture::new().await;
+
+    assert_eq!(
+        fixture.wallet.total_expired_balance().await.unwrap(),
+        Amount::from(EXPIRED_AMOUNT)
+    );
+}
+
+#[tokio::test]
+async fn total_expired_balance_is_zero_without_an_expired_keyset() {
+    let fixture = Fixture::with_expired_keyset(false).await;
+
+    assert_eq!(
+        fixture.wallet.total_expired_balance().await.unwrap(),
+        Amount::ZERO
+    );
+}
+
+#[tokio::test]
+async fn get_all_proofs_with_returns_expired_keysets_too() {
+    let fixture = Fixture::new().await;
+
+    let proofs = fixture
+        .wallet
+        .get_all_proofs_with(None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(proofs.len(), 3);
+    assert_eq!(
+        proofs.total_amount().unwrap(),
+        Amount::from(ACTIVE_AMOUNT + INACTIVE_AMOUNT + EXPIRED_AMOUNT)
+    );
+}
+
+#[tokio::test]
+async fn total_expired_balance_ignores_pending_spent_proofs() {
+    let fixture = Fixture::new().await;
+    fixture
+        .set_state(fixture.expired.id, State::PendingSpent)
+        .await;
+
+    assert_eq!(
+        fixture.wallet.total_expired_balance().await.unwrap(),
+        Amount::ZERO
+    );
+}
+
+#[tokio::test]
+async fn balances_partition_the_stored_proofs() {
+    let fixture = Fixture::new().await;
+    fixture
+        .set_state(fixture.inactive.id, State::Reserved)
+        .await;
+    fixture.set_state(fixture.expired.id, State::Pending).await;
+
+    let total = fixture.wallet.total_balance().await.unwrap()
+        + fixture.wallet.total_pending_balance().await.unwrap()
+        + fixture.wallet.total_reserved_balance().await.unwrap()
+        + fixture.wallet.total_expired_balance().await.unwrap();
+
+    assert_eq!(
+        total,
+        Amount::from(ACTIVE_AMOUNT + INACTIVE_AMOUNT + EXPIRED_AMOUNT)
+    );
+}
+
+#[tokio::test]
 async fn pending_and_reserved_listings_exclude_expired_keysets() {
     let fixture = Fixture::new().await;
     fixture.set_state(fixture.active.id, State::Pending).await;

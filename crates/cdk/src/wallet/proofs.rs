@@ -75,7 +75,8 @@ impl Wallet {
     /// Get this wallet's [Proofs] that match the args
     ///
     /// Proofs on expired keysets are excluded because the mint rejects them as
-    /// inputs.
+    /// inputs. Use [`get_all_proofs_with`](Self::get_all_proofs_with) to see
+    /// them.
     pub async fn get_proofs_with(
         &self,
         state: Option<Vec<State>>,
@@ -119,6 +120,27 @@ impl Wallet {
         }
 
         Ok((proofs, derivation_indices))
+    }
+
+    /// Get this wallet's [Proofs] that match the args, expired keysets included
+    ///
+    /// The mint rejects expired-keyset proofs as inputs, so they are unspendable
+    /// and are left out of [`get_proofs_with`](Self::get_proofs_with) and of
+    /// [`total_balance`](Self::total_balance), with
+    /// [`total_expired_balance`](Self::total_expired_balance) the balance that
+    /// counts them. `(None, None)` returns every proof the wallet stores for
+    /// this mint and unit.
+    pub async fn get_all_proofs_with(
+        &self,
+        state: Option<Vec<State>>,
+        spending_conditions: Option<Vec<SpendingConditions>>,
+    ) -> Result<Proofs, Error> {
+        Ok(self
+            .proof_infos_with(state, spending_conditions)
+            .await?
+            .into_iter()
+            .map(|p| p.proof)
+            .collect())
     }
 
     /// Return proofs to unspent allowing them to be selected and spent

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cdk_common::bitcoin::bip32::DerivationPath;
-use cdk_common::database::{validate_kvstore_params, WalletDatabase};
+use cdk_common::database::{validate_kvstore_params, KeysetFilter, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::util::unix_time;
 use cdk_common::wallet::{
@@ -458,11 +458,16 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, database::Error> {
-        // For redb, we still need to fetch all proofs and sum them
-        // since redb doesn't have SQL aggregation
-        let proofs = self.get_proofs(mint_url, unit, state, None).await?;
-        Ok(proofs.iter().map(|p| u64::from(p.proof.amount)).sum())
+        cdk_common::database::wallet::get_balance_from_proofs(
+            self,
+            mint_url,
+            unit,
+            state,
+            keyset_filter,
+        )
+        .await
     }
 
     #[instrument(skip(self))]
