@@ -1216,6 +1216,59 @@ mod tests {
         }
     }
 
+    /// A sender that covers the redemption fee funds the total of this split,
+    /// so a total that nets less than the amount pays the receiver short.
+    #[test]
+    fn test_split_with_fee_nets_the_amount() {
+        for fee in [0u64, 100, 250, 500, 1000, 2000] {
+            let fee_and_amounts: FeeAndAmounts =
+                (fee, (0..14).map(|x| 2u64.pow(x)).collect::<Vec<_>>()).into();
+
+            for amount in 1..=512u64 {
+                let split = Amount::from(amount)
+                    .split_with_fee(&fee_and_amounts)
+                    .unwrap();
+                let total = Amount::try_sum(split.iter().copied()).unwrap();
+                let redemption_fee = Amount::from(((split.len() as u64) * fee).div_ceil(1000));
+                let net = total.checked_sub(redemption_fee).unwrap();
+
+                assert!(
+                    net >= Amount::from(amount),
+                    "{amount} at {fee} ppk is funded with {total} and nets {net}"
+                );
+            }
+        }
+    }
+
+    /// A send pays the token out of the proofs it holds and swaps for the rest,
+    /// so the greedy split of what is left must not add a part that the
+    /// redemption fee did not price.
+    #[test]
+    fn test_split_of_a_remainder_adds_no_part() {
+        let fee_and_amounts: FeeAndAmounts = (1000, vec![1, 3, 4, 11, 40]).into();
+
+        for amount in 1..=200u64 {
+            let split = Amount::from(amount)
+                .split_with_fee(&fee_and_amounts)
+                .unwrap();
+            let total = Amount::try_sum(split.iter().copied()).unwrap();
+
+            for direct in 1..=split.len() {
+                let held = Amount::try_sum(split[..direct].iter().copied()).unwrap();
+                let remainder = total.checked_sub(held).unwrap();
+                let swapped = match remainder {
+                    Amount::ZERO => Vec::new(),
+                    remainder => remainder.split(&fee_and_amounts).unwrap(),
+                };
+
+                assert!(
+                    direct + swapped.len() <= split.len(),
+                    "{amount}: {direct} held parts and {swapped:?} swapped pass {split:?}"
+                );
+            }
+        }
+    }
+
     /// An unrepresentable amount fails as such, even when the greedy count
     /// also passes the bound.
     #[test]

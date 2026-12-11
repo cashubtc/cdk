@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use cdk_common::bitcoin;
+use cdk_common::nuts::nut00::ProofsMethods;
 use serde::{Deserialize, Serialize};
 
 use super::amount::{Amount, SplitTarget};
@@ -617,6 +618,21 @@ impl PreparedSend {
     /// and this getter is infallible across the FFI boundary.
     pub fn fee(&self) -> Amount {
         Amount::new(self.swap_fee.value.saturating_add(self.send_fee.value))
+    }
+
+    /// Amount the wallet gives up, which a send kind with a tolerance can lift
+    /// above the amount and its fees.
+    pub fn debit_amount(&self) -> Result<Amount, FfiError> {
+        let token_total = cdk::Amount::from(self.amount)
+            .checked_add(self.send_fee.into())
+            .ok_or(cdk::Error::AmountOverflow)?;
+
+        Ok(cdk::wallet::send_debit(
+            self.proofs_to_send.total_amount()?,
+            token_total,
+            self.swap_fee.into(),
+        )?
+        .into())
     }
 
     /// Confirm the prepared send and create a token

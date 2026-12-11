@@ -50,6 +50,9 @@ async def test_send_and_receive_round_trip(live_wallet, settlement_delay):
             p2pk_locked_proof_send_mode=cdk.P2pkLockedProofSendMode.SWAP,
         ),
     )
+    debit = prepared.debit_amount()
+    assert debit.value >= prepared.amount().value + prepared.fee().value
+
     token = await prepared.confirm("round trip")
 
     encoded = token.encode()

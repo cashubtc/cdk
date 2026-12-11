@@ -1599,6 +1599,76 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     );
 }
 
+/// Tests that `include_fee` funds the total the keyset forces, not the amount
+/// plus the fee of a split the token never carries.
+///
+/// At 1000 ppk no total nets 14 exactly: 15 splits into four parts and nets 11,
+/// so the only covering total is 16, which costs one fee and nets 15. A token
+/// funded at 15 would pay the receiver 11.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_send_include_fee_funds_a_rounded_total() {
+    setup_tracing();
+
+    let mint = create_mint_with_fee(1000)
+        .await
+        .expect("Failed to create test mint with fees");
+    let wallet_sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(&wallet_sender, 64, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(14);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                include_fee: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed with include_fee");
+
+    let send_fee = prepared.send_fee();
+    let debit = prepared
+        .debit_amount()
+        .expect("prepare should price the debit");
+    let token = prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let keysets_info = to_keyset_infos(&wallet_sender.keysets(Default::default()).await.unwrap());
+    let token_proofs = token.proofs(&keysets_info).unwrap();
+    assert_eq!(
+        send_amount.checked_add(send_fee).expect("total"),
+        token_proofs.total_amount().unwrap(),
+        "Token should carry the amount plus what the sender funds for the receiver"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert!(
+        received_amount >= send_amount,
+        "Receiver redeemed {received_amount}, under the requested {send_amount}"
+    );
+
+    let expected_sender_balance = Amount::from(64).checked_sub(debit).expect("balance");
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should fall by the debit that prepare reported"
+    );
+}
+
 #[tokio::test]
 async fn test_batch_mint_two_quotes() {
     setup_tracing();

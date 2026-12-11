@@ -67,7 +67,11 @@ impl PreparedSend<'_> {
         &self.proofs_to_send
     }
 
-    /// Fee the recipient will pay to redeem the token
+    /// Amount the token carries over [`Self::amount`], so the recipient nets
+    /// the amount after the mint's input fee on it.
+    ///
+    /// A keyset can offer no total that nets the amount exactly, so this can
+    /// pass that fee by the rounding a denomination forces.
     pub fn send_fee(&self) -> Amount {
         self.send_fee
     }
@@ -392,7 +396,7 @@ pub struct ProofSplitResult {
 
 /// A swap returns its change, so only what reaches the receiver and the mint's
 /// input fee leave the wallet, never the total of the selected proofs.
-fn send_debit(
+pub fn send_debit(
     direct_total: Amount,
     token_total: Amount,
     swap_fee: Amount,
@@ -405,8 +409,9 @@ fn send_debit(
 
 /// Refuses a send that would debit more than the caller authorized.
 ///
-/// `token_total` is the send amount plus the fee the caller agreed to add for
-/// the receiver, and `tolerance` is the overpayment the send kind permits.
+/// `token_total` is the total the token carries, from
+/// [`authorized_token_total`], and `tolerance` is the overpayment the send kind
+/// permits.
 pub(crate) fn check_send_debit(
     direct_total: Amount,
     token_total: Amount,
@@ -426,6 +431,41 @@ pub(crate) fn check_send_debit(
     }
 
     Ok(())
+}
+
+/// Total the token has to carry for the receiver to net `amount`, which is the
+/// total of `send_amounts` and not `amount` plus `redemption_fee`.
+///
+/// `send_amounts` comes from [`Amount::split_with_fee`], which inflates the
+/// total until the parts cover their own redemption fee. The denominations the
+/// keyset offers decide how far it inflates, so the total can pass the amount
+/// and that fee by the rounding one denomination forces. One more fee of
+/// rounding is the most a dense keyset asks for.
+///
+/// Past that the split names a denomination worth multiples of the amount,
+/// which a sparse keyset can leave as the only covering total, and a send kind
+/// with a tolerance is the one way to authorize that debit.
+pub(crate) fn authorized_token_total(
+    amount: Amount,
+    send_amounts: &[Amount],
+    redemption_fee: Amount,
+    tolerance: Amount,
+) -> Result<Amount, Error> {
+    let token_total = Amount::try_sum(send_amounts.iter().copied())?;
+    let authorized = amount
+        .checked_add(redemption_fee)
+        .and_then(|covered| covered.checked_add(redemption_fee))
+        .and_then(|rounded| rounded.checked_add(tolerance))
+        .ok_or(Error::AmountOverflow)?;
+
+    if token_total > authorized {
+        return Err(Error::SendOverpayment {
+            authorized,
+            debit: token_total,
+        });
+    }
+
+    Ok(token_total)
 }
 
 /// Whether the selected proofs go to the receiver as they are.
@@ -1885,6 +1925,69 @@ mod tests {
             .unwrap(),
             "an offline wallet has no swap to fall back on"
         );
+    }
+
+    /// A keyset can offer no total that nets the amount exactly, so the send
+    /// funds one more redemption fee of rounding: 14 at 1000 ppk needs a 16,
+    /// and the receiver nets 15.
+    #[test]
+    fn test_authorized_token_total_allows_one_fee_of_rounding() {
+        let token_total = authorized_token_total(
+            Amount::from(14),
+            &amounts(&[16]),
+            Amount::from(1),
+            Amount::ZERO,
+        )
+        .expect("the only covering total is authorized");
+
+        assert_eq!(token_total, Amount::from(16));
+    }
+
+    /// Without the fee of the receiver the split is the amount itself, so
+    /// nothing rounds and nothing is authorized above it.
+    #[test]
+    fn test_authorized_token_total_is_the_amount_without_a_fee() {
+        let token_total = authorized_token_total(
+            Amount::from(10),
+            &amounts(&[8, 2]),
+            Amount::ZERO,
+            Amount::ZERO,
+        )
+        .expect("a token worth the amount is authorized");
+
+        assert_eq!(token_total, Amount::from(10));
+    }
+
+    #[test]
+    fn test_authorized_token_total_refuses_a_sparse_denomination() {
+        let err = authorized_token_total(
+            Amount::from(1),
+            &amounts(&[10_000]),
+            Amount::from(1),
+            Amount::ZERO,
+        )
+        .expect_err("a 10000 denomination pays an amount of 1 far too much");
+
+        match err {
+            Error::SendOverpayment { authorized, debit } => {
+                assert_eq!(authorized, Amount::from(3));
+                assert_eq!(debit, Amount::from(10_000));
+            }
+            other => panic!("expected SendOverpayment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_authorized_token_total_takes_the_tolerance() {
+        let token_total = authorized_token_total(
+            Amount::from(1),
+            &amounts(&[10_000]),
+            Amount::from(1),
+            Amount::from(9_997),
+        )
+        .expect("a tolerance that reaches the denomination authorizes it");
+
+        assert_eq!(token_total, Amount::from(10_000));
     }
 
     #[test]

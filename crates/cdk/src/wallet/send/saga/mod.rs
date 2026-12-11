@@ -74,8 +74,8 @@ use tracing::instrument;
 
 use self::state::{Initial, Prepared, TokenCreated};
 use super::{
-    check_send_debit, partition_direct_send_proofs, sends_without_swap, split_proofs_for_send,
-    SendMemo, SendOptions,
+    authorized_token_total, check_send_debit, partition_direct_send_proofs, sends_without_swap,
+    split_proofs_for_send, SendMemo, SendOptions,
 };
 use crate::amount::SplitTarget;
 use crate::fees::calculate_fee;
@@ -508,19 +508,27 @@ impl<'a> SendSaga<'a, Initial> {
         }
 
         let send_amounts = if opts.include_fee {
-            let send_split = amount.split_with_fee(&fee_and_amounts)?;
-            let send_fee = fee_metadata.proofs_fee(
-                &[(active_keyset_id, send_split.len() as u64)]
-                    .into_iter()
-                    .collect(),
-            )?;
-            (send_split, send_fee.total)
+            amount.split_with_fee(&fee_and_amounts)?
         } else {
-            (amount.split(&fee_and_amounts)?, Amount::ZERO)
+            amount.split(&fee_and_amounts)?
         };
-        let selection_amount = amount
-            .checked_add(send_amounts.1)
-            .ok_or(Error::AmountOverflow)?;
+        let redemption_fee = if opts.include_fee {
+            fee_metadata
+                .proofs_fee(
+                    &[(active_keyset_id, send_amounts.len() as u64)]
+                        .into_iter()
+                        .collect(),
+                )?
+                .total
+        } else {
+            Amount::ZERO
+        };
+        let selection_amount = authorized_token_total(
+            amount,
+            &send_amounts,
+            redemption_fee,
+            opts.send_kind.tolerance(),
+        )?;
 
         let may_swap_p2pk_locked = opts.p2pk_locked_proof_send_mode
             == P2PKLockedProofSendMode::Swap
@@ -563,7 +571,7 @@ impl<'a> SendSaga<'a, Initial> {
                     send_fee,
                     active_keyset_ids: &active_keyset_ids,
                     keyset_fees: &keyset_fees,
-                    send_amounts: &send_amounts.0,
+                    send_amounts: &send_amounts,
                     force_swap,
                     is_exact_or_offline,
                     derivation_indices: &derivation_indices,
@@ -627,26 +635,31 @@ impl<'a> SendSaga<'a, Initial> {
             .map(|(key, values)| (*key, values.fee()))
             .collect();
 
-        let (send_amounts, send_fee) = if opts.include_fee {
-            let send_split = amount.split_with_fee(fee_and_amounts)?;
-            let send_fee = calculate_fee(
-                &[(active_keyset_id, send_split.len() as u64)]
+        let send_amounts = if opts.include_fee {
+            amount.split_with_fee(fee_and_amounts)?
+        } else {
+            amount.split(fee_and_amounts)?
+        };
+        let redemption_fee = if opts.include_fee {
+            calculate_fee(
+                &[(active_keyset_id, send_amounts.len() as u64)]
                     .into_iter()
                     .collect(),
                 &keyset_fees,
-            )?;
-            (send_split, send_fee)
+            )?
+            .total
         } else {
-            let send_split = amount.split(fee_and_amounts)?;
-            let send_fee = crate::fees::ProofsFeeBreakdown {
-                total: Amount::ZERO,
-                per_keyset: std::collections::HashMap::new(),
-            };
-            (send_split, send_fee)
+            Amount::ZERO
         };
 
-        let token_total = amount
-            .checked_add(send_fee.total)
+        let token_total = authorized_token_total(
+            amount,
+            &send_amounts,
+            redemption_fee,
+            opts.send_kind.tolerance(),
+        )?;
+        let send_fee = token_total
+            .checked_sub(amount)
             .ok_or(Error::AmountOverflow)?;
         let selected_total = proofs.total_amount()?;
         let mut exact_proofs = selected_total == token_total;
@@ -663,7 +676,7 @@ impl<'a> SendSaga<'a, Initial> {
             SendSplitContext {
                 send_amounts: &send_amounts,
                 amount,
-                send_fee: send_fee.total,
+                send_fee,
                 keyset_fees: &keyset_fees,
                 force_swap,
                 is_exact_or_offline,
@@ -726,7 +739,7 @@ impl<'a> SendSaga<'a, Initial> {
                 proofs_to_swap: split_result.proofs_to_swap,
                 swap_fee: split_result.swap_fee,
                 proofs_to_send: split_result.proofs_to_send,
-                send_fee: send_fee.total,
+                send_fee,
                 saga,
             },
         })
