@@ -11,6 +11,8 @@ use rusqlite::{ffi, Connection, OptionalExtension};
 use crate::async_sqlite;
 use crate::sqlcipher_key::SqlcipherKey;
 
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The config need to create a new SQLite connection
 pub struct Config {
     path: Option<String>,
@@ -18,6 +20,7 @@ pub struct Config {
     /// Set once the in-memory database has been opened. It lives only inside its
     /// single connection, so a second open means that connection was discarded.
     in_memory_opened: AtomicBool,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Clone for Config {
@@ -27,6 +30,7 @@ impl Clone for Config {
             password: self.password.clone(),
             // A cloned config describes a new pool with its own database.
             in_memory_opened: AtomicBool::new(false),
+            write_lock: Default::default(),
         }
     }
 }
@@ -113,24 +117,25 @@ impl DatabasePool for SqliteConnectionManager {
             };
         }
 
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(
             r#"
-            pragma busy_timeout = 10000;
             pragma journal_mode = WAL;
             pragma synchronous = FULL;
             pragma temp_store = memory;
             pragma mmap_size = 5242880;
-            pragma cache = shared;
             "#,
         )?;
-
-        conn.busy_timeout(Duration::from_secs(10))?;
 
         if in_memory {
             config.in_memory_opened.store(true, Ordering::SeqCst);
         }
 
-        Ok(async_sqlite::AsyncSqlite::new(conn, stale))
+        Ok(async_sqlite::AsyncSqlite::with_write_lock(
+            conn,
+            stale,
+            config.write_lock.clone(),
+        ))
     }
 }
 
@@ -159,12 +164,14 @@ impl From<&str> for Config {
                 path: None,
                 password: None,
                 in_memory_opened: Default::default(),
+                write_lock: Default::default(),
             }
         } else {
             Config {
                 path: Some(path.to_owned()),
                 password: None,
                 in_memory_opened: Default::default(),
+                write_lock: Default::default(),
             }
         }
     }

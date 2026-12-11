@@ -16,6 +16,10 @@ use crate::common::{from_sqlite, to_sqlite};
 pub struct AsyncSqlite {
     inner: Arc<Mutex<Connection>>,
     stale: Arc<AtomicBool>,
+    write_lock: Arc<Mutex<()>>,
+    // The pooled handle also owns rollback after cancellation. Keep its permit
+    // until SQLite has finished the transaction or discarded the connection.
+    write_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     #[cfg(test)]
     hooks: Arc<tests::Hooks>,
 }
@@ -29,14 +33,24 @@ impl AsyncSqlite {
         self.hooks
             .wait("close", tests::Phase::Before)
             .expect("close test gate");
-        drop(self);
         drop(connection);
+        drop(self);
     }
 
     pub fn new(inner: Connection, stale: Arc<AtomicBool>) -> Self {
+        Self::with_write_lock(inner, stale, Default::default())
+    }
+
+    pub(crate) fn with_write_lock(
+        inner: Connection,
+        stale: Arc<AtomicBool>,
+        write_lock: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             stale,
+            write_lock,
+            write_guard: None,
             #[cfg(test)]
             hooks: Arc::default(),
         }
@@ -155,12 +169,28 @@ impl DatabaseTransaction<AsyncSqlite> for SQLiteTransactionHandler {
     /// Consumes the current transaction committing the changes
     async fn commit(conn: &mut AsyncSqlite) -> Result<(), Error> {
         query("COMMIT")?.execute(conn).await?;
+        conn.write_guard.take();
         Ok(())
     }
 
     /// Begin a transaction
     async fn begin(conn: &mut AsyncSqlite) -> Result<(), Error> {
-        query("BEGIN IMMEDIATE")?.execute(conn).await?;
+        let guard = tokio::time::timeout(
+            crate::common::BUSY_TIMEOUT,
+            conn.write_lock.clone().lock_owned(),
+        )
+        .await
+        .map_err(|_| {
+            to_sqlite_error(SqliteError::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_BUSY),
+                None,
+            ))
+        })?;
+        conn.write_guard = Some(guard);
+        if let Err(err) = query("BEGIN IMMEDIATE")?.execute(conn).await {
+            conn.write_guard.take();
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -180,7 +210,9 @@ impl DatabaseTransaction<AsyncSqlite> for SQLiteTransactionHandler {
             }
             result
         })
-        .await
+        .await?;
+        conn.write_guard.take();
+        Ok(())
     }
 }
 
