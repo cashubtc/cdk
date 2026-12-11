@@ -742,7 +742,8 @@ impl Mint {
     ///    stay open through the drain, so subscribers see how the drained
     ///    operations ended.
     /// 5. The background services are signalled and joined, then the payment
-    ///    processors are stopped.
+    ///    processors are stopped. After the supervisor and accounting worker join,
+    ///    the mint spends up to five seconds flushing committed accounting events.
     ///
     /// The whole call is bounded, but it can outlast `timeout`: the aborted
     /// operations, the client connections, the background services, the
@@ -776,6 +777,8 @@ impl Mint {
             operations,
             self.connections.clone(),
             processors,
+            self.localstore.clone(),
+            self.keyset_accounting.batch_size,
             timeout,
         ))
         .await
@@ -787,6 +790,8 @@ impl Mint {
         operations: tasks::Operations,
         connections: tasks::Operations,
         processors: Arc<HashMap<PaymentProcessorKey, DynMintPayment>>,
+        db: DynMintDatabase,
+        accounting_batch_size: usize,
         timeout: Duration,
     ) -> Result<StopReport, Error> {
         // Refuse new swaps and melts from here on, until the next `start()`.
@@ -968,6 +973,24 @@ impl Mint {
                 STOP_GRACE
             );
             result = Err(Error::Internal);
+        }
+        // A supervisor can still journal a finalized melt while stopping.
+        if task_state.supervisor_handle.is_none() && task_state.accounting_handle.is_none() {
+            let drain = async {
+                while db.flush_keyset_accounting(accounting_batch_size).await?
+                    == accounting_batch_size
+                {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, cdk_common::database::Error>(())
+            };
+            match tokio::time::timeout(STOP_GRACE, drain).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!("Failed to drain keyset accounting on shutdown: {}", err)
+                }
+                Err(_) => tracing::warn!("Keyset accounting drain timed out on shutdown"),
+            }
         }
         // Stop all payment processors
         if let Err(err) = Self::stop_payment_processors(

@@ -793,7 +793,9 @@ This project is licensed under the [MIT License](../../LICENSE).
 SQL mint operations commit durable accounting events alongside signatures, spent
 proofs, and operation fees. `Mint::start()` starts aggregation immediately, then
 runs every second in batches of 1000 events, draining full batches immediately.
-`Mint::stop()` stops and joins the worker. Failed or cancelled batches remain
+`Mint::stop()` joins the supervisor and accounting worker, then spends up to
+five seconds draining committed events. It logs a warning on a flush error or
+timeout. Failed or cancelled batches remain
 available for retry, including after a restart. Embedders should use this lifecycle
 or call `MintDatabase::flush_keyset_accounting` themselves.
 

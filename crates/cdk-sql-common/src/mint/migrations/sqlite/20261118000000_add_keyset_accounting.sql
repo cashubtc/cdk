@@ -6,8 +6,6 @@ CREATE TABLE keyset_accounting (
     fee_collected BIGINT NOT NULL DEFAULT 0 CHECK (fee_collected >= 0)
 );
 
-CREATE INDEX keyset_accounting_keyset_id ON keyset_accounting (keyset_id);
-
 CREATE VIEW keyset_accounting_totals AS
 SELECT keyset_id,
     CAST(SUM(total_issued) AS BIGINT) AS total_issued,
