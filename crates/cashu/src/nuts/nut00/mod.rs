@@ -755,19 +755,23 @@ impl From<Proof> for ProofV4 {
     fn from(proof: Proof) -> ProofV4 {
         let Proof {
             amount,
+            keyset_id,
             secret,
             c,
             witness,
             dleq,
             p2pk_e,
             spend_info,
-            ..
         } = proof;
         ProofV4 {
             amount,
             secret,
             c,
-            witness,
+            // v3 proofs in tokens never carry a witness (NUT-00).
+            witness: match keyset_id.get_version() {
+                KeySetVersion::Version02 => None,
+                _ => witness,
+            },
             dleq,
             p2pk_e,
             spend_info,
@@ -777,11 +781,15 @@ impl From<Proof> for ProofV4 {
 
 impl From<ProofV3> for ProofV4 {
     fn from(proof: ProofV3) -> Self {
+        let witness = match proof.keyset_id.get_version() {
+            KeySetVersion::Version02 => None,
+            _ => proof.witness,
+        };
         Self {
             amount: proof.amount,
             secret: proof.secret,
             c: proof.c,
-            witness: proof.witness,
+            witness,
             dleq: proof.dleq,
             p2pk_e: None,
             spend_info: proof.spend_info,
@@ -3154,5 +3162,48 @@ pub(super) mod tests {
 
         // Custom units should return None
         assert_eq!(CurrencyUnit::Custom("btc".into()).derivation_index(), None);
+    }
+
+    #[test]
+    fn v3_proof_v4_conversions_strip_witness() {
+        let keyset_id =
+            Id::from_str("02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap();
+        let sig = "8e78d060669184b2aad25d26dc7b332c3c75c4f669d3cfcb39c203e84ebaa8db61e8b28e161b2009b524c3bd8f554aaa498e7bf583b2870948b2c17bbca0dc7e";
+        let witness = Witness::Nutroot(
+            crate::nuts::nut10::nutroot::RawNutrootWitness::new(format!(
+                r#"{{"signatures":["{sig}"]}}"#
+            ))
+            .unwrap(),
+        );
+        let secret = Secret::from_str(&crate::SecretKey::generate().public_key().to_hex()).unwrap();
+        let c = DhkePoint::from(crate::nuts::nut01::BlsG1PublicKey::hash_to_curve(
+            b"test_v3_proof_v4_strip",
+        ));
+
+        let proof = Proof {
+            amount: Amount::from(1),
+            keyset_id,
+            secret: secret.clone(),
+            c,
+            witness: Some(witness.clone()),
+            dleq: None,
+            p2pk_e: None,
+            spend_info: None,
+        };
+        let v4_from_proof = ProofV4::from(proof);
+        assert!(v4_from_proof.witness.is_none());
+
+        let proof_v3 = ProofV3 {
+            amount: Amount::from(1),
+            keyset_id: keyset_id.into(),
+            secret,
+            c,
+            witness: Some(witness),
+            dleq: None,
+            spend_info: None,
+        };
+        let v4_from_v3 = ProofV4::from(proof_v3);
+        assert!(v4_from_v3.witness.is_none());
     }
 }

@@ -2919,8 +2919,6 @@ impl TryInto<ProofInfo> for ProofTable {
             Id::from_str(&self.keyset_id).map_err(|_| DatabaseError::InvalidKeysetId)?;
         let c = DhkePoint::from_hex_for_version(&self.c, keyset_id.get_version())
             .map_err(|_| DatabaseError::Internal("Invalid c".into()))?;
-        let keyset_id =
-            Id::from_str(&self.keyset_id).map_err(|_| DatabaseError::InvalidKeysetId)?;
         Ok(ProofInfo {
             y,
             mint_url: MintUrl::from_str(&self.mint_url)

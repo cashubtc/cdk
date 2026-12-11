@@ -13,9 +13,9 @@
 //!
 //! A witness without `leaf` is a key-path witness.
 //!
-//! NUT-00 gives witnesses no rule for unknown fields. CDK rejects them, as
-//! for leaves: a verifier that ignored a field a newer NUT defines could
-//! accept a spend that a newer verifier evaluates differently.
+//! NUT-00 requires rejecting unrecognized or `null` witness members: a
+//! verifier that ignored a field a newer NUT defines could accept a spend
+//! that a newer verifier evaluates differently.
 
 use std::fmt;
 use std::str::FromStr;
@@ -30,7 +30,7 @@ use crate::nuts::nut01::PublicKey;
 use crate::util::hex;
 
 /// A nutroot witness
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NutrootWitness {
     /// BIP-340 signatures over the input digest
@@ -57,6 +57,17 @@ pub struct NutrootWitness {
         with = "optional_bytes_hex"
     )]
     pub preimage: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for NutrootWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NutrootWitness")
+            .field("signatures", &self.signatures)
+            .field("leaf", &self.leaf)
+            .field("control", &self.control)
+            .field("preimage", &self.preimage.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Deserialize a member that is present: a `null` value is rejected, not
@@ -150,7 +161,7 @@ impl From<NutrootWitness> for RawNutrootWitness {
 
 impl fmt::Debug for RawNutrootWitness {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RawNutrootWitness({})", self.0)
+        f.write_str("RawNutrootWitness([REDACTED])")
     }
 }
 
@@ -239,6 +250,11 @@ mod path_hex {
         Vec::<String>::deserialize(deserializer)?
             .iter()
             .map(|s| {
+                if s.len() != 64 {
+                    return Err(serde::de::Error::custom(
+                        "path hash must be 64 hex characters",
+                    ));
+                }
                 let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
                 NodeHash::try_from(bytes.as_slice())
                     .map_err(|_| serde::de::Error::custom("path hash must be 32 bytes"))
@@ -356,5 +372,22 @@ mod tests {
             assert!(NutrootWitness::from_str(&json).is_err(), "accepted {json}");
             assert!(NutrootWitness::from_quote_signature(&json).is_err());
         }
+    }
+
+    #[test]
+    fn debug_redacts_preimage() {
+        let secret_preimage = "deadbeefcafebabe0123456789abcdef";
+        let json = format!(r#"{{"signatures":["{SIG}"],"preimage":"{secret_preimage}"}}"#);
+        let witness = NutrootWitness::from_str(&json).unwrap();
+        let raw = RawNutrootWitness::new(json).unwrap();
+
+        let debug_parsed = format!("{witness:?}");
+        let debug_raw = format!("{raw:?}");
+
+        assert!(!debug_parsed.contains(secret_preimage));
+        assert!(!debug_parsed.contains("222, 173"));
+        assert!(debug_parsed.contains("[REDACTED]"));
+        assert!(!debug_raw.contains(secret_preimage));
+        assert!(debug_raw.contains("[REDACTED]"));
     }
 }

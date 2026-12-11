@@ -298,7 +298,7 @@ impl LeafBytes {
         Ok(ParsedLeaf::Known(leaf))
     }
 
-    /// Parse a leaf that must be a known, spendable core leaf
+    /// Parse a known core leaf (including unspendable [`Leaf::Commit`] leaves)
     pub fn parse_known(&self) -> Result<Leaf, Error> {
         match self.parse()? {
             ParsedLeaf::Known(leaf) => Ok(leaf),
@@ -475,7 +475,7 @@ mod tests {
             ),
             (
                 "threshold_n_zero",
-                "000102000004002102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+                "00010200010004002102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
             ),
             (
                 "threshold_same_x_keys",

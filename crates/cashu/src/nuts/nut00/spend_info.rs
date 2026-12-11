@@ -165,6 +165,16 @@ impl SpendInfo {
         .count()
     }
 
+    /// Whether any known NUT-00 spend-info fields (`k`, `E`, `K`, `u`, `tree`) are present
+    ///
+    /// Per NUT-00 receive check 1, when this is `false` (for example `{}` or
+    /// unknown forward-compatibility fields only), there is nothing to
+    /// reconstruct and callers should skip [`Self::reconstruct`] and let
+    /// check 2 decide.
+    pub fn has_known_fields(&self) -> bool {
+        self.known_len() > 0
+    }
+
     /// Whether unknown fields were received
     pub fn has_unknown_fields(&self) -> bool {
         !matches!(self.unknown, Unknown::None)
@@ -208,9 +218,11 @@ impl SpendInfo {
     ///
     /// `receiver_key` is the wallet's static key, used when the proof is
     /// keyed to `E` or when the wallet holds the scalar of a disclosed `K`.
-    /// Rejects malformed spend info, leaves that do not parse as core leaves,
-    /// and any mismatch with the secret. Points compare as full 33-byte
-    /// encodings.
+    /// Callers should check [`Self::has_known_fields`] first: per NUT-00, a
+    /// spend info with no known fields (empty or unknown-only) has nothing to
+    /// reconstruct and falls through to check 2. Rejects malformed spend info,
+    /// leaves that do not parse as core leaves, and any mismatch with the
+    /// secret. Points compare as full 33-byte encodings.
     pub fn reconstruct(
         &self,
         secret: &PublicKey,
@@ -740,6 +752,20 @@ mod tests {
         ] {
             assert_eq!(info(json.clone()).validate().is_ok(), ok, "{json}");
         }
+
+        // Empty and unknown-only spend infos are valid and report no known fields
+        // so callers skip check-1 reconstruction and let check 2 decide (NUT-00).
+        let empty = info(serde_json::json!({}));
+        assert!(!empty.has_known_fields());
+        assert!(!empty.has_unknown_fields());
+        assert!(empty.validate().is_ok());
+
+        let unknown_only = info(serde_json::json!({"x-future": 1}));
+        assert!(!unknown_only.has_known_fields());
+        assert!(unknown_only.has_unknown_fields());
+        assert!(unknown_only.validate().is_ok());
+
+        assert!(info(serde_json::json!({"k": k})).has_known_fields());
     }
 
     /// The bearer, receiver-keyed and disclosed shapes of tests/00

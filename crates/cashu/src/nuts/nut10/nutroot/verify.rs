@@ -633,6 +633,15 @@ mod tests {
             ),
             Err(Error::InvalidSignature)
         ));
+        assert!(matches!(
+            verify_witness(
+                &secret_2of2,
+                &witness_for(&leaf_2of2, &[sig3_2of2, sig3_2of2]),
+                &d,
+                0,
+            ),
+            Err(Error::InvalidSignature)
+        ));
 
         // Same leaf with n = 1
         let leaf_1of2 = leaf(
@@ -644,14 +653,20 @@ mod tests {
             "beb3672bc48b171417205e80e9729d961a5a26d32972a4b0f5c4ad82bde6db9c"
         );
         let sig3_1of2 = "5c8e2a2f05a0bb83ac4e5b0e1843c075be39796ef923728905e60616b48905c0364da419e21264de404280cfed6c384988471e31455fa69a81deef7259454708";
+        let sig4_1of2 = "275ccc36ed6153101160d0f6d647020af531268d4911bb46a11b9ee7d45d11f2090840fd206b78476b7f82a757372fef6d4e764cf69b63e261f8c9031e176e4b";
         assert_eq!(
             hex::encode(sign_zero_aux(&key(3), &script_1of2).serialize()),
             sig3_1of2
+        );
+        assert_eq!(
+            hex::encode(sign_zero_aux(&key(4), &script_1of2).serialize()),
+            sig4_1of2
         );
         let root_1of2 = merkle_root(std::slice::from_ref(&leaf_1of2)).unwrap();
         let secret_1of2 =
             tweaked_key(&internal_key, &tweak(&internal_key, Some(&root_1of2))).unwrap();
         verify_witness(&secret_1of2, &witness_for(&leaf_1of2, &[sig3_1of2]), &d, 0).unwrap();
+        verify_witness(&secret_1of2, &witness_for(&leaf_1of2, &[sig4_1of2]), &d, 0).unwrap();
         assert!(matches!(
             verify_witness(
                 &secret_1of2,
