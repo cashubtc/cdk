@@ -1973,9 +1973,10 @@ async fn reconcile_canonical_configuration(
         "cdk-mintd".to_string(),
         CARGO_PKG_VERSION.unwrap_or("Unknown").to_string(),
     );
-    let mut stored_mint_info = mint.mint_info().await?;
-    stored_mint_info.version = Some(mint_version);
-    mint.set_mint_info(stored_mint_info).await?;
+    // A peer may be applying an operator update to the same document, so only
+    // the version is changed, against the latest stored value.
+    mint.update_mint_info(|info| info.version = Some(mint_version.clone()))
+        .await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
 }
