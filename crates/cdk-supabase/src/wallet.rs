@@ -13,7 +13,7 @@ use bitcoin::secp256k1::rand::RngCore;
 use cdk_common::auth::oidc::OidcClient;
 use cdk_common::common::ProofInfo;
 use cdk_common::database::wallet::Database;
-use cdk_common::database::{Error as DatabaseError, KVStoreDatabase};
+use cdk_common::database::{Error as DatabaseError, KVStoreDatabase, KeysetFilter};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{
     CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, PublicKey, SpendingConditions, State,
@@ -1265,11 +1265,16 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<KeysetFilter>,
     ) -> Result<u64, DatabaseError> {
-        // Note: Ideally this would use a server-side SUM aggregation, but PostgREST
-        // doesn't support aggregate functions directly. We fetch all proofs and sum locally.
-        let proofs = self.get_proofs(mint_url, unit, state, None).await?;
-        Ok(proofs.iter().map(|p| p.proof.amount.to_u64()).sum())
+        cdk_common::database::wallet::get_balance_from_proofs(
+            self,
+            mint_url,
+            unit,
+            state,
+            keyset_filter,
+        )
+        .await
     }
 
     async fn get_transaction(
