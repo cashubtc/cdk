@@ -14,6 +14,8 @@ use crate::{ensure_cdk, Amount, Error, Wallet};
 
 #[cfg(test)]
 mod inactive_fee_tests;
+#[cfg(test)]
+mod operation_reservations_tests;
 
 impl Wallet {
     /// Get unspent proofs for mint
@@ -46,6 +48,39 @@ impl Wallet {
     #[instrument(skip(self))]
     pub async fn get_proofs_by_states(&self, states: Vec<State>) -> Result<Proofs, Error> {
         self.get_proofs_with(Some(states), None).await
+    }
+
+    /// Get the proofs still tied to an operation for this wallet.
+    ///
+    /// Returns the proof records linked to `operation_id` for this wallet's mint and unit
+    /// that are in [`State::Reserved`], [`State::Pending`] or [`State::PendingSpent`].
+    /// [`State::PendingSpent`] proofs belong to a created send token that the wallet has not
+    /// yet confirmed as claimed or revoked; the recipient may already have claimed them.
+    /// [`State::Spent`] inputs that stay linked to the operation as history are excluded; use
+    /// [`WalletDatabase::get_reserved_proofs`](cdk_common::database::WalletDatabase::get_reserved_proofs)
+    /// for every linked record. Storage errors are returned, and no state is changed.
+    ///
+    /// An empty result means local storage returned no such proofs. It does not by itself
+    /// establish payment finality or that compensation completed.
+    #[instrument(skip(self))]
+    pub async fn get_operation_reservations(
+        &self,
+        operation_id: uuid::Uuid,
+    ) -> Result<Vec<ProofInfo>, Error> {
+        Ok(self
+            .localstore
+            .get_reserved_proofs(&operation_id)
+            .await?
+            .into_iter()
+            .filter(|proof| {
+                proof.mint_url == self.mint_url
+                    && proof.unit == self.unit
+                    && matches!(
+                        proof.state,
+                        State::Reserved | State::Pending | State::PendingSpent
+                    )
+            })
+            .collect())
     }
 
     /// Get this wallet's [Proofs] that match the args

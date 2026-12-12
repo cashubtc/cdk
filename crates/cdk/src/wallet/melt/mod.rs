@@ -3821,6 +3821,12 @@ mod tests {
             .map(|p| p.y)
             .collect();
         assert!(!pending_ys.is_empty());
+        let held = wallet
+            .get_operation_reservations(operation_id)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), pending_ys.len());
+        assert!(held.iter().all(|p| pending_ys.contains(&p.y)));
         assert_eq!(
             db.get_melt_quote(&quote_id)
                 .await
@@ -3849,6 +3855,11 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].y, input_y);
         assert_eq!(remaining[0].state, State::Spent);
+        assert!(wallet
+            .get_operation_reservations(operation_id)
+            .await
+            .unwrap()
+            .is_empty());
         let released = db.get_proofs_by_ys(pending_ys.clone()).await.unwrap();
         assert_eq!(released.len(), pending_ys.len());
         assert!(released
