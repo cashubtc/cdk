@@ -272,7 +272,15 @@ pub trait WalletDatabase: Send + Sync {
     /// be preserved.
     async fn release_proofs(&self, operation_id: String) -> Result<(), FfiError>;
 
-    /// Get proofs reserved by an operation
+    /// Get proof records whose `used_by_operation` matches `operation_id`, in any state.
+    ///
+    /// The result can include `Spent` inputs that stay linked to the operation as history,
+    /// so it is not a list of active reservations. Proofs in `Reserved` or `Pending` are the
+    /// ones `release_proofs` releases, and for a melt operation they are its active
+    /// reservations. A send operation can also own `PendingSpent` proofs (proofs in a created
+    /// token that the wallet has not yet confirmed as claimed or revoked), which
+    /// `release_proofs` does not release. Payment finality and completed compensation require
+    /// separate confirmation.
     async fn get_reserved_proofs(&self, operation_id: String) -> Result<Vec<ProofInfo>, FfiError>;
 
     // ========== Quote reservation methods ==========

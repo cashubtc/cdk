@@ -211,7 +211,15 @@ where
     /// must preserve spent proofs and proofs owned by another operation.
     async fn release_proofs(&self, operation_id: &uuid::Uuid) -> Result<(), Err>;
 
-    /// Get proofs reserved by an operation
+    /// Get proof records whose `used_by_operation` matches `operation_id`, in any state.
+    ///
+    /// The result can include [`State::Spent`] inputs that stay linked to the operation as
+    /// history, so it is not a list of active reservations. Proofs in [`State::Reserved`] or
+    /// [`State::Pending`] are the ones [`Self::release_proofs`] releases, and for a melt
+    /// operation they are its active reservations. A send operation can also own
+    /// [`State::PendingSpent`] proofs (proofs in a created token that the wallet has not yet
+    /// confirmed as claimed or revoked), which [`Self::release_proofs`] does not release.
+    /// Payment finality and completed compensation require separate confirmation.
     async fn get_reserved_proofs(&self, operation_id: &uuid::Uuid) -> Result<Vec<ProofInfo>, Err>;
 
     /// Reserve a melt quote for an operation.
