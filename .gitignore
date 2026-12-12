@@ -37,6 +37,8 @@ fuzz/corpus/
 
 # Swift SPM (generated for local testing)
 Package.swift
+# The mobile bindings script copies this template into the wallet's local package.
+!scripts/mobile-bindings/templates/ios/Package.swift
 Package.resolved
 /Sources/
 
