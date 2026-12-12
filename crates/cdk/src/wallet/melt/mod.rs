@@ -352,6 +352,11 @@ impl<'a> PendingMelt<'a> {
                         return WaitStep::Continue(self);
                     }
 
+                    tracing::info!(
+                        "Melt quote {} reported {} via HTTP, compensating",
+                        quote_id,
+                        response.state()
+                    );
                     match self.saga.handle_failure().await {
                         Ok(()) => WaitStep::Terminal(Err(Error::PaymentFailed)),
                         Err(error) => WaitStep::Terminal(Err(error)),

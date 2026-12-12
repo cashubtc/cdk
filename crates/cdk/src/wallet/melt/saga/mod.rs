@@ -1421,6 +1421,11 @@ impl<'a> MeltSaga<'a, MeltRequested> {
                         },
                     })));
                 }
+
+                tracing::warn!(
+                    "Melt quote {} returned Failed state - releasing proofs",
+                    quote_info.id
+                );
                 self.handle_failure().await?;
                 Err(Error::PaymentFailed)
             }

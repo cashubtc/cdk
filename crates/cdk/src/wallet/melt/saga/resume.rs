@@ -168,7 +168,11 @@ impl Wallet {
                         return Ok(None);
                     }
                     // Payment failed - compensate and return FinalizedMelt with failed state
-                    tracing::info!("Melt saga {} - payment failed, compensating", saga_id);
+                    tracing::info!(
+                        "Melt saga {} - quote state {}, compensating",
+                        saga_id,
+                        quote_status.state()
+                    );
                     if !self
                         .claim_and_compensate_melt(
                             saga_id,
