@@ -1708,14 +1708,8 @@ impl Wallet {
 
         let amount = amount_msat.into();
 
-        // Get mint info from cache to check bolt12 support (no network call)
-        let mint_info = &self
-            .metadata_cache
-            .load(&self.localstore, &self.client)
-            .await?
-            .mint_info;
+        let mint_info = self.load_mint_info().await?;
 
-        // Check if mint supports bolt12 by looking at nut05 methods
         let supports_bolt12 = mint_info
             .nuts
             .nut05
@@ -3946,5 +3940,41 @@ mod tests {
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
         assert_eq!(transactions[0].metadata, metadata);
+    }
+
+    #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_snapshot_without_mint_info_refreshes_before_the_bolt12_check() {
+        use cdk_common::nuts::KeySetInfo;
+
+        let keyset = test_keyset();
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_mint_info_response(Ok(test_mint_info()));
+        mock_client.set_dns_txt_response(Ok(vec!["bitcoin:?lno=not-a-valid-offer".to_string()]));
+        mock_client.set_lnurl_pay_request_response(Err(Error::UnsupportedUnit));
+
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+        wallet.metadata_cache.set_ttl(None);
+        wallet
+            .metadata_cache
+            .seed_keysets_without_mint_info(vec![KeySetInfo {
+                id: keyset.id,
+                unit: keyset.unit.clone(),
+                active: true,
+                input_fee_ppk: keyset.input_fee_ppk,
+                final_expiry: keyset.final_expiry,
+            }]);
+
+        let error = wallet
+            .melt_human_readable_quote("alice@example.com", 100_000_u64, bitcoin::Network::Bitcoin)
+            .await
+            .expect_err("the resolved offer is not parsable");
+
+        assert!(
+            matches!(error, Error::Bip321Parse(_)),
+            "keysets alone make the snapshot look loaded, so the mint info has to be fetched \
+             before the NUT-05 methods decide anything, and this mint melts bolt12: {error:?}"
+        );
     }
 }
