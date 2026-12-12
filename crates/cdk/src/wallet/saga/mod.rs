@@ -98,11 +98,6 @@ pub(crate) struct RevertProofReservation {
 impl CompensatingAction for RevertProofReservation {
     #[instrument(skip_all)]
     async fn execute(&self) -> Result<(), Error> {
-        tracing::info!(
-            "Compensation: Reverting {} proofs from Reserved to Unspent",
-            self.proof_ys.len()
-        );
-
         // A missing saga means this compensation is stale or was already
         // completed. Never mutate proofs from a stale in-memory action.
         if self
@@ -114,6 +109,19 @@ impl CompensatingAction for RevertProofReservation {
         {
             return Ok(());
         }
+
+        // `release_proofs` decides what is released from stored state, so `proof_ys` is not
+        // a count of released proofs: it can include spent inputs and miss pending ones.
+        tracing::info!(
+            "Compensation: Releasing Reserved and Pending proofs owned by operation {}; \
+             Spent proofs stay unchanged",
+            self.saga_id
+        );
+        tracing::debug!(
+            "Compensation for operation {} was created with {} proofs",
+            self.saga_id,
+            self.proof_ys.len()
+        );
 
         // The database performs the ownership and live-state checks in the
         // same write that releases the proofs. This prevents a stale
