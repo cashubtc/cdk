@@ -7,10 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cashu::nut00::KnownMethod;
+use cashu::nuts::nut30::MeltQuoteOnchainFeeOption;
 use cashu::quote_id::QuoteId;
 use cashu::{Amount, BlindSignature, CurrencyUnit, Id, SecretKey};
 
-use crate::database::mint::{Acquired, Database, DynMintDatabase, Error, KeysDatabase};
+use crate::database::mint::test::ABOVE_I32_MAX;
+use crate::database::mint::{
+    Acquired, Database, DynMintDatabase, Error, KeysDatabase, MeltRequestInfo,
+};
 use crate::database::MintSignaturesDatabase;
 use crate::mint::{MeltPaymentRequest, MeltQuote, MintQuote, Operation};
 use crate::payment::PaymentIdentifier;
@@ -1568,6 +1572,130 @@ where
     let retrieved = retrieved.unwrap();
     assert_eq!(retrieved.id, mint_quote.id);
     assert_eq!(retrieved.request_lookup_id, lookup_id);
+}
+
+/// Test mint quote amounts and timestamps above the signed 32-bit range round-trip
+pub async fn mint_quote_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let amount = Amount::new(ABOVE_I32_MAX, CurrencyUnit::Sat);
+    let quote = MintQuote::new(
+        None,
+        unique_string(),
+        CurrencyUnit::Sat,
+        Some(amount.clone()),
+        ABOVE_I32_MAX + 1,
+        PaymentIdentifier::CustomId(unique_string()),
+        None,
+        Amount::new(0, CurrencyUnit::Sat),
+        Amount::new(0, CurrencyUnit::Sat),
+        cashu::PaymentMethod::Known(KnownMethod::Bolt12),
+        ABOVE_I32_MAX + 2,
+        0,
+        vec![],
+        vec![],
+        None,
+    );
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut quote = tx.add_mint_quote(quote).await.unwrap();
+    quote
+        .add_payment(amount.clone(), unique_string(), Some(ABOVE_I32_MAX + 3))
+        .unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+    quote.add_issuance(amount.clone()).unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let stored = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.amount, quote.amount);
+    assert_eq!(stored.expiry, quote.expiry);
+    assert_eq!(stored.created_time, quote.created_time);
+    assert_eq!(stored.amount_paid(), amount);
+    assert_eq!(stored.amount_issued(), amount);
+    assert_eq!(stored.payments, quote.payments);
+    assert_eq!(stored.issuance.len(), 1);
+    assert_eq!(stored.issuance[0].amount, amount);
+}
+
+/// Test melt quote amounts, timestamps and fee choices above the signed 32-bit range round-trip
+pub async fn melt_quote_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let mut quote = MeltQuote::new_onchain(
+        None,
+        MeltPaymentRequest::Onchain {
+            address: unique_string(),
+        },
+        CurrencyUnit::Sat,
+        Amount::new(ABOVE_I32_MAX, CurrencyUnit::Sat),
+        ABOVE_I32_MAX + 1,
+        None,
+        None,
+        vec![MeltQuoteOnchainFeeOption {
+            fee_index: u32::MAX,
+            fee_reserve: Amount::from(ABOVE_I32_MAX + 2),
+            estimated_blocks: u32::MAX - 1,
+        }],
+    )
+    .unwrap();
+    quote.select_onchain_fee_option(u32::MAX).unwrap();
+    quote.created_time = ABOVE_I32_MAX + 3;
+    quote.paid_time = Some(ABOVE_I32_MAX + 4);
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_melt_quote(quote.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(db.get_melt_quote(&quote.id).await.unwrap(), Some(quote));
+}
+
+/// Test melt request amounts above the signed 32-bit range round-trip
+pub async fn melt_request_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let quote = stored_melt_quote(&db).await;
+    let request = MeltRequestInfo {
+        inputs_amount: Amount::new(ABOVE_I32_MAX, CurrencyUnit::Sat),
+        inputs_fee: Amount::new(ABOVE_I32_MAX + 1, CurrencyUnit::Sat),
+        change_outputs: vec![cashu::BlindedMessage {
+            blinded_secret: SecretKey::generate().public_key(),
+            keyset_id: Id::from_str("001711afb1de20cb").unwrap(),
+            amount: Amount::from(ABOVE_I32_MAX + 2),
+            witness: None,
+        }],
+    };
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_melt_request(
+        &quote.id,
+        request.inputs_amount.clone(),
+        request.inputs_fee.clone(),
+    )
+    .await
+    .unwrap();
+    tx.add_blinded_messages(
+        Some(&quote.id),
+        &request.change_outputs,
+        &Operation::new_melt(
+            Amount::ZERO,
+            Amount::ZERO,
+            cashu::PaymentMethod::Known(KnownMethod::Bolt11),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        tx.get_melt_request_and_blinded_messages(&quote.id)
+            .await
+            .unwrap(),
+        Some(request)
+    );
+    tx.commit().await.unwrap();
 }
 
 /// Test deleting blinded messages

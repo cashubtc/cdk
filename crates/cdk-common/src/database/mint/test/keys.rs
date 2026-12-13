@@ -6,6 +6,7 @@ use bitcoin::bip32::DerivationPath;
 use cashu::{CurrencyUnit, Id};
 
 use crate::common::IssuerVersion;
+use crate::database::mint::test::ABOVE_I32_MAX;
 use crate::database::mint::{Database, Error, KeysDatabase};
 use crate::mint::MintKeySetInfo;
 
@@ -77,6 +78,34 @@ where
     assert_eq!(retrieved.active, keyset_info.active);
     assert_eq!(retrieved.amounts, keyset_info.amounts);
     assert_eq!(retrieved.issuer_version, keyset_info.issuer_version);
+}
+
+/// Test keyset timestamps and fees above the signed 32-bit range round-trip
+pub async fn keyset_info_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let keyset_info = MintKeySetInfo {
+        id: Id::from_str("00916bbf7ef91a36").unwrap(),
+        unit: CurrencyUnit::Sat,
+        active: true,
+        valid_from: ABOVE_I32_MAX,
+        final_expiry: Some(ABOVE_I32_MAX + 1),
+        derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
+        derivation_path_index: Some(0),
+        input_fee_ppk: ABOVE_I32_MAX + 2,
+        amounts: standard_keyset_amounts(32),
+        issuer_version: None,
+    };
+
+    let mut tx = KeysDatabase::begin_transaction(&db).await.unwrap();
+    tx.add_keyset_info(keyset_info.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        find_keyset_info(&db, &keyset_info.id).await,
+        Some(keyset_info)
+    );
 }
 
 /// Test adding duplicate keyset info is idempotent

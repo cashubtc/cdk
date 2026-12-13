@@ -26,6 +26,8 @@ pub use self::proofs::*;
 pub use self::saga::*;
 pub use self::signatures::*;
 
+const ABOVE_I32_MAX: u64 = i32::MAX as u64 + 1;
+
 /// Generate standard keyset amounts as powers of 2
 #[inline]
 fn standard_keyset_amounts(max_order: u32) -> Vec<u64> {
@@ -385,6 +387,9 @@ macro_rules! mint_db_test {
             get_all_melt_quotes,
             get_mint_quote_by_request,
             get_mint_quote_by_request_lookup_id,
+            mint_quote_above_i32_max,
+            melt_quote_above_i32_max,
+            melt_request_above_i32_max,
             delete_blinded_messages,
             add_and_get_blind_signatures,
             get_blind_signatures_for_keyset,
@@ -393,7 +398,9 @@ macro_rules! mint_db_test {
             get_nonexistent_blind_signatures,
             add_duplicate_blind_signatures,
             reject_blind_signature_amount_over_i64_max,
+            blind_signature_above_i32_max,
             add_and_get_keyset_info,
+            keyset_info_above_i32_max,
             add_duplicate_keyset_info,
             get_all_keyset_infos,
             set_and_get_active_keyset,
@@ -406,6 +413,7 @@ macro_rules! mint_db_test {
             get_proofs_by_nonexistent_ys,
             proof_transaction_isolation,
             proof_rollback,
+            redeem_proofs_above_i32_max,
             multiple_proofs_same_keyset,
             add_and_get_saga,
             add_duplicate_saga,
