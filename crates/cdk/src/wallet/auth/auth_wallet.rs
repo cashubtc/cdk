@@ -320,7 +320,11 @@ impl AuthWallet {
     /// Get unspent auth proofs from local database only - offline operation
     ///
     /// Returns auth proofs from the local database that are in the Unspent state
-    /// and belong to unexpired keysets.
+    /// and belong to unexpired keysets, for inspection or legacy pre-v3 keyset use.
+    /// For v3 blind-auth keysets (NUT-22), each BAT must be signed over the
+    /// specific HTTP request using the wallet's stored signing key (use
+    /// [`Self::get_blind_auth_token`] or wallet-managed requests rather than
+    /// sending raw inspected `AuthProof`s).
     /// This is an offline operation that does not contact the mint.
     #[instrument(skip(self))]
     pub async fn get_unspent_auth_proofs(&self) -> Result<Vec<AuthProof>, Error> {
@@ -566,15 +570,17 @@ impl AuthWallet {
                 }
                 Err(_) => return Err(Error::CouldNotVerifyDleq),
             }
-            let proofs = construct_proofs(signatures, rs, secrets, &keys)?;
+            let mut proofs = construct_proofs(signatures, rs, secrets, &keys)?;
+            for proof in &mut proofs {
+                if let Some(key) = bat_keys.get(&proof.secret) {
+                    proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(key.clone()));
+                }
+            }
 
             let proof_infos = proofs
                 .iter()
                 .cloned()
-                .map(|mut proof| {
-                    if let Some(key) = bat_keys.get(&proof.secret) {
-                        proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(key.clone()));
-                    }
+                .map(|proof| {
                     ProofInfo::new(
                         proof,
                         mint_url.clone(),
@@ -1122,5 +1128,171 @@ mod tests {
             wallet.total_blind_auth_balance().await.unwrap(),
             Amount::from(3)
         );
+    }
+
+    #[tokio::test]
+    async fn mint_blind_auth_v3_returns_spend_info_and_persists_across_reopen() {
+        use cdk_common::dhke::sign_message;
+        use cdk_common::nuts::nut02::KeySetVersion;
+        use cdk_common::nuts::nut22::AuthorizedRequest;
+        use cdk_common::nuts::{BlindSignature, Id, KeySetInfo, KeysetResponse, MintKeySet};
+
+        #[derive(Debug)]
+        struct V3SigningAuthConnector {
+            mint_keyset: MintKeySet,
+        }
+
+        #[async_trait]
+        impl AuthMintConnector for V3SigningAuthConnector {
+            async fn get_auth_token(&self) -> Result<AuthToken, Error> {
+                Ok(AuthToken::ClearAuth("cat-token".to_string()))
+            }
+
+            async fn set_auth_token(&self, _: AuthToken) -> Result<(), Error> {
+                Ok(())
+            }
+
+            async fn get_mint_info(&self) -> Result<MintInfo, Error> {
+                Ok(MintInfo::default())
+            }
+
+            async fn get_mint_blind_auth_keyset(&self, keyset_id: Id) -> Result<KeySet, Error> {
+                if keyset_id != self.mint_keyset.id {
+                    return Err(Error::UnknownKeySet);
+                }
+                Ok(KeySet {
+                    id: self.mint_keyset.id,
+                    unit: self.mint_keyset.unit.clone(),
+                    active: Some(true),
+                    keys: self.mint_keyset.keys.clone().into(),
+                    input_fee_ppk: self.mint_keyset.input_fee_ppk,
+                    final_expiry: self.mint_keyset.final_expiry,
+                })
+            }
+
+            async fn get_mint_blind_auth_keysets(&self) -> Result<KeysetResponse, Error> {
+                Ok(KeysetResponse {
+                    keysets: vec![KeySetInfo {
+                        id: self.mint_keyset.id,
+                        unit: CurrencyUnit::Auth,
+                        active: true,
+                        input_fee_ppk: self.mint_keyset.input_fee_ppk,
+                        final_expiry: self.mint_keyset.final_expiry,
+                    }],
+                })
+            }
+
+            async fn post_mint_blind_auth(
+                &self,
+                request: MintAuthRequest,
+            ) -> Result<MintResponse, Error> {
+                let signatures = request
+                    .outputs
+                    .into_iter()
+                    .map(|output| {
+                        let key_pair = self
+                            .mint_keyset
+                            .keys
+                            .get(&output.amount)
+                            .expect("amount key");
+                        let c = sign_message(&key_pair.secret_key, &output.blinded_secret).unwrap();
+                        BlindSignature::new(
+                            output.amount,
+                            c,
+                            output.keyset_id,
+                            &output.blinded_secret,
+                            &key_pair.secret_key,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+
+                Ok(MintResponse { signatures })
+            }
+        }
+
+        let secp = Secp256k1::new();
+        let path = DerivationPath::from_str("m/0'").expect("valid derivation path");
+        let mint_keyset = MintKeySet::generate_from_seed(
+            &secp,
+            &[9u8; 32],
+            &[1],
+            CurrencyUnit::Auth,
+            path,
+            0,
+            None,
+            KeySetVersion::Version02,
+        )
+        .unwrap();
+
+        let localstore = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let mint_url = MintUrl::from_str("https://mint.example.com").unwrap();
+        let metadata_cache = Arc::new(MintMetadataCache::new(mint_url.clone()));
+        let connector: Arc<dyn AuthMintConnector + Send + Sync> =
+            Arc::new(V3SigningAuthConnector { mint_keyset });
+        let wallet = AuthWallet::with_auth_client(
+            mint_url.clone(),
+            localstore.clone(),
+            metadata_cache.clone(),
+            HashMap::new(),
+            None,
+            connector.clone(),
+        );
+
+        let returned = wallet
+            .mint_blind_auth(Amount::from(2))
+            .await
+            .expect("v3 mint_blind_auth should succeed");
+        assert_eq!(returned.len(), 2);
+
+        // Returned proofs must carry bearer spend info so standalone callers
+        // can authorize a request directly.
+        let req = AuthorizedRequest::new("POST", "/v1/swap", b"{}");
+        let returned_key = returned[0]
+            .spend_info
+            .as_ref()
+            .and_then(|si| si.k.clone())
+            .expect("returned v3 BAT proof must include bearer signing key");
+        let mut returned_auth = cdk_common::AuthProof {
+            keyset_id: returned[0].keyset_id,
+            secret: returned[0].secret.clone(),
+            c: returned[0].c,
+            dleq: None,
+            witness: None,
+        };
+        returned_auth
+            .sign_request(&req, &returned_key)
+            .expect("returned v3 BAT must sign request");
+        returned_auth
+            .verify_request(&req)
+            .expect("returned v3 BAT signature must verify");
+
+        // Reopening the wallet over the same store must still authorize requests
+        // using the persisted spend info.
+        let reopened = AuthWallet::with_auth_client(
+            mint_url,
+            localstore,
+            metadata_cache,
+            HashMap::new(),
+            None,
+            connector,
+        );
+        let mut stored_bat = reopened
+            .get_blind_auth_token()
+            .await
+            .expect("load stored v3 BAT")
+            .expect("stored v3 BAT present");
+        let stored_key = stored_bat
+            .signing_key
+            .clone()
+            .expect("reopened wallet must recover signing key from persisted spend_info");
+        stored_bat
+            .auth_proof
+            .sign_request(&req, &stored_key)
+            .expect("stored v3 BAT must sign request");
+        stored_bat
+            .auth_proof
+            .verify_request(&req)
+            .expect("stored v3 BAT signature must verify");
     }
 }

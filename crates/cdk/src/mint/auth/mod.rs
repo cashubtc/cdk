@@ -144,12 +144,18 @@ impl Mint {
                 }
 
                 let auth_proof = token.auth_proof;
+                let is_v3 = auth_proof.keyset_id.get_version()
+                    == cdk_common::nut02::KeySetVersion::Version02;
 
                 self.check_blind_auth_proof_spendable(auth_proof)
                     .await
                     .map_err(|err| {
                         tracing::error!("Failed to spend blind auth proof: {:?}", err);
-                        err
+                        if is_v3 && matches!(err, Error::TokenAlreadySpent) {
+                            Error::BlindAuthFailed
+                        } else {
+                            err
+                        }
                     })?;
             }
             (AuthRequired::Blind, AuthToken::ClearAuth(_)) => {
@@ -392,7 +398,7 @@ mod tests {
         assert!(matches!(
             mint.verify_auth(Some(AuthToken::BlindAuth(Box::new(valid))), &endpoint)
                 .await,
-            Err(Error::TokenAlreadySpent)
+            Err(Error::BlindAuthFailed)
         ));
         mint.stop().await.unwrap();
     }

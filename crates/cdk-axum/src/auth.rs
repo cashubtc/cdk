@@ -33,12 +33,14 @@ const MAX_BLIND_AUTH_HEADER_LEN: usize = 4096;
 
 /// A bounded `Blind-auth` header whose envelope and keyset ID have been
 /// checked, with curve-point decompression deferred until an endpoint requires
-/// blind auth.
+/// blind auth. When `keyset_id` is `None`, the header was malformed and is
+/// rejected only if the target endpoint actually requires blind auth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingBlindAuth {
     raw: String,
-    keyset_id: Id,
+    keyset_id: Option<Id>,
     pub(crate) request: Option<AuthorizedRequest>,
+    coded_request: bool,
 }
 
 #[cfg(test)]
@@ -46,8 +48,9 @@ impl PendingBlindAuth {
     pub(crate) fn from_token(token: &BlindAuthToken) -> Self {
         Self {
             raw: token.to_string(),
-            keyset_id: token.auth_proof.keyset_id,
+            keyset_id: Some(token.auth_proof.keyset_id),
             request: None,
+            coded_request: false,
         }
     }
 }
@@ -67,10 +70,6 @@ fn invalid_blind_auth_rejection() -> (StatusCode, String) {
         StatusCode::BAD_REQUEST,
         "Invalid Blind-auth header value".to_string(),
     )
-}
-
-fn invalid_blind_auth_response() -> Response {
-    invalid_blind_auth_rejection().into_response()
 }
 
 fn decode_base64url_char(byte: u8) -> Option<u8> {
@@ -155,7 +154,16 @@ async fn decode_blind_auth(
         raw,
         keyset_id,
         request,
+        coded_request,
     } = pending;
+
+    if coded_request {
+        return Err(content_coding_refused());
+    }
+
+    let Some(keyset_id) = keyset_id else {
+        return Err(into_response(cdk::Error::BlindAuthFailed));
+    };
 
     let keyset = state
         .mint
@@ -168,7 +176,11 @@ async fn decode_blind_auth(
         return Err(into_response(cdk::Error::ExpiredKeyset));
     }
 
-    let parse = move || BlindAuthToken::from_str(&raw).map_err(|_| invalid_blind_auth_response());
+    // Map malformed token/witness JSON to structured Cashu error 31002
+    // (`BlindAuthFailed`) per NUT-00 / NUT-22.
+    let parse = move || {
+        BlindAuthToken::from_str(&raw).map_err(|_| into_response(cdk::Error::BlindAuthFailed))
+    };
     let mut token = if keyset_id.get_version() != KeySetVersion::Version02 {
         parse()?
     } else {
@@ -212,6 +224,7 @@ pub(crate) async fn verify_auth(
         }
         (AuthRequired::Blind, AuthHeader::Blind(pending)) => {
             let token = decode_blind_auth(state, pending).await?;
+            let is_v3 = token.auth_proof.keyset_id.get_version() == KeySetVersion::Version02;
             state
                 .mint
                 .verify_blind_auth(&token)
@@ -221,7 +234,13 @@ pub(crate) async fn verify_auth(
                 .mint
                 .check_blind_auth_proof_spendable(token.auth_proof)
                 .await
-                .map_err(into_response)?;
+                .map_err(|err| {
+                    if is_v3 && matches!(err, cdk::Error::TokenAlreadySpent) {
+                        into_response(cdk::Error::BlindAuthFailed)
+                    } else {
+                        into_response(err)
+                    }
+                })?;
         }
         (AuthRequired::Blind, _) => {
             return Err(into_response(cdk::Error::BlindAuthRequired));
@@ -243,7 +262,25 @@ where
         // `blind_auth_request_context` attaches to the pending header entry.
         let pending = match parts.extensions.remove::<PendingBlindAuth>() {
             Some(pending) => Some(pending),
-            None => parse_pending_blind_auth(&parts.headers)?,
+            None => match parts.headers.get(BLIND_AUTH_KEY) {
+                None => None,
+                Some(bat) if bat.len() > MAX_BLIND_AUTH_HEADER_LEN => {
+                    return Err(invalid_blind_auth_rejection());
+                }
+                Some(_) => match parse_pending_blind_auth(&parts.headers) {
+                    Ok(pending) => pending,
+                    // Defer bounded malformed Blind-auth rejection until
+                    // `verify_auth` confirms the route requires blind auth, so
+                    // public endpoints extracting `AuthHeader` (such as
+                    // `/v1/checkstate` with auth disabled) ignore stray headers.
+                    Err(_) => Some(PendingBlindAuth {
+                        raw: String::new(),
+                        keyset_id: None,
+                        request: None,
+                        coded_request: false,
+                    }),
+                },
+            },
         };
         if let Some(pending) = pending {
             return Ok(AuthHeader::Blind(pending));
@@ -290,8 +327,9 @@ fn parse_pending_blind_auth(
         serde_json::from_slice(&json_bytes).map_err(|_| invalid_blind_auth_rejection())?;
     Ok(Some(PendingBlindAuth {
         raw,
-        keyset_id: envelope.id,
+        keyset_id: Some(envelope.id),
         request: None,
+        coded_request: false,
     }))
 }
 
@@ -308,10 +346,11 @@ fn parsed_blind_auth_is_v3(req: &mut Request) -> Result<Option<bool>, (StatusCod
             None => return Ok(None),
         }
     }
-    Ok(req
-        .extensions()
-        .get::<PendingBlindAuth>()
-        .map(|pending| pending.keyset_id.get_version() == KeySetVersion::Version02))
+    Ok(req.extensions().get::<PendingBlindAuth>().map(|pending| {
+        pending
+            .keyset_id
+            .is_some_and(|id| id.get_version() == KeySetVersion::Version02)
+    }))
 }
 
 /// Whether the request declares a content-coding other than `identity`
@@ -345,8 +384,9 @@ fn content_coding_refused() -> Response {
 pub async fn blind_auth_request_context(mut req: Request, next: Next) -> Response {
     match parsed_blind_auth_is_v3(&mut req) {
         Ok(Some(true)) => {}
-        Ok(_) => return next.run(req).await,
-        Err(rejection) => return rejection.into_response(),
+        // Malformed `Blind-auth` headers pass through so public routes ignore
+        // them while protected routes still reject them via `AuthHeader`.
+        Ok(_) | Err(_) => return next.run(req).await,
     }
 
     // NUT-22 hashes the body with any content-coding removed. If a coding
@@ -682,9 +722,13 @@ mod tests {
         (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
     }
 
-    /// A malformed Blind-auth header is refused before the body is read
+    /// A malformed Blind-auth header is never buffered by
+    /// `blind_auth_request_context` (nor given a request context); oversized
+    /// bodies hit the route's normal `DefaultBodyLimit`, while bounded requests
+    /// reach `verify_auth` which ignores stray headers on public routes and
+    /// rejects them on blind-auth-protected routes.
     #[tokio::test]
-    async fn malformed_blind_auth_header_is_refused_before_buffering() {
+    async fn malformed_blind_auth_header_is_not_buffered_by_context_middleware() {
         let (status, _) = send(
             context_router(),
             HttpRequest::post("/v1/swap")
@@ -693,7 +737,18 @@ mod tests {
                 .expect("request"),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (status, body) = send(
+            context_router(),
+            HttpRequest::post("/v1/swap")
+                .header(BLIND_AUTH_KEY, "authAnot-a-token")
+                .body(Body::from("{}"))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "no context");
     }
 
     /// A pre-v3 BAT signs nothing about the request: it passes through
@@ -743,6 +798,139 @@ mod tests {
                 StatusCode::OK,
                 "{codings:?}"
             );
+        }
+    }
+
+    /// A malformed `Blind-auth` header must be ignored on public endpoints
+    /// (including routes that extract `AuthHeader` when auth is disabled) and
+    /// return structured Cashu error `31002` (`BlindAuthFailed`) on blind-auth
+    /// protected routes, matching missing-witness and bad-signature rejections
+    /// (R2-3, R2-5).
+    #[tokio::test]
+    async fn malformed_blind_auth_header_ignored_on_public_route_rejected_on_protected() {
+        use std::sync::Arc;
+
+        use cdk::mint::MintBuilder;
+        use cdk::nuts::{DhkePoint, Method, RoutePath};
+        use cdk_common::error::{ErrorCode, ErrorResponse};
+
+        fn encode_base64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(triple & 0x3f) as usize] as char);
+                }
+            }
+            out
+        }
+
+        let make_mint = |protect_checkstate: bool| async move {
+            let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+            let auth_db = Arc::new(
+                cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
+                    .await
+                    .unwrap(),
+            );
+            let mut builder =
+                MintBuilder::new(db.clone()).with_keyset_version(Some(KeySetVersion::Version02));
+            builder
+                .configure_unit(CurrencyUnit::Sat, Default::default())
+                .unwrap();
+            let blind_endpoints = if protect_checkstate {
+                vec![ProtectedEndpoint::new(Method::Post, RoutePath::Checkstate)]
+            } else {
+                vec![]
+            };
+            builder
+                .with_auth(
+                    auth_db,
+                    "https://auth.example.com".to_string(),
+                    "client".to_string(),
+                    vec![],
+                )
+                .with_blind_auth(10, blind_endpoints)
+                .build_with_seed(db, &[11; 32])
+                .await
+                .unwrap()
+        };
+
+        // 1. Auth disabled on `/v1/checkstate`: malformed Blind-auth header is ignored.
+        let open_mint = make_mint(false).await;
+        let open_router = crate::create_mint_router(open_mint, vec![]).await.unwrap();
+        let (status, _) = send(
+            open_router,
+            HttpRequest::post("/v1/checkstate")
+                .header("content-type", "application/json")
+                .header(BLIND_AUTH_KEY, "not-a-valid-bat")
+                .body(Body::from(r#"{"Ys":[]}"#))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 2. Blind auth enabled on `/v1/checkstate`: malformed header, missing
+        //    witness, malformed witness JSON, and invalid signature ALL return
+        //    structured Cashu error 31002 (`BlindAuthFailed`).
+        let protected_mint = make_mint(true).await;
+        let v3_auth_id = protected_mint
+            .auth_keysets()
+            .keysets
+            .into_iter()
+            .find(|ks| ks.active && ks.id.get_version() == KeySetVersion::Version02)
+            .expect("v3 auth keyset")
+            .id;
+        let protected_router = crate::create_mint_router(protected_mint, vec![])
+            .await
+            .unwrap();
+
+        let (secret, _key) = cdk::secret::Secret::generate_v3();
+        let c_hex =
+            DhkePoint::from(cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"c")).to_string();
+        let make_raw_bat = |witness: Option<&str>| {
+            let mut obj = serde_json::json!({
+                "id": v3_auth_id.to_string(),
+                "secret": secret.to_string(),
+                "C": c_hex,
+            });
+            if let Some(w) = witness {
+                obj["witness"] = serde_json::Value::String(w.to_string());
+            }
+            format!("authA{}", encode_base64url(obj.to_string().as_bytes()))
+        };
+
+        for (label, header_val) in [
+            ("malformed-header", "not-a-valid-bat".to_string()),
+            ("missing-witness", make_raw_bat(None)),
+            ("malformed-witness-json", make_raw_bat(Some("{not-json"))),
+            (
+                "bad-signature-witness",
+                make_raw_bat(Some(&format!(r#"{{"sig":"{}"}}"#, "00".repeat(64)))),
+            ),
+        ] {
+            let (status, body) = send(
+                protected_router.clone(),
+                HttpRequest::post("/v1/checkstate")
+                    .header("content-type", "application/json")
+                    .header(BLIND_AUTH_KEY, header_val)
+                    .body(Body::from(r#"{"Ys":[]}"#))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+            let err: ErrorResponse =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("{label}: {e}: {body}"));
+            assert_eq!(err.code, ErrorCode::BlindAuthFailed, "{label}");
         }
     }
 }

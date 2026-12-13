@@ -127,7 +127,7 @@ impl HttpClient {
 fn map_reqwest_error(err: reqwest::Error) -> HttpError {
     if err.is_timeout() {
         HttpError::Timeout
-    } else if err.is_connect() {
+    } else if err.is_connect() || err.is_body() {
         HttpError::Connection(err.to_string())
     } else {
         HttpError::Other(err.to_string())
@@ -265,7 +265,17 @@ impl ReqwestRequestBuilder {
             return Err(HttpError::ResponseTooLarge { limit });
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                HttpError::Timeout
+            } else {
+                // Any non-timeout error while streaming response chunks after
+                // headers were received (including reqwest's decode-wrapped
+                // chunk/EOF errors) is a transport interruption eligible for
+                // NUT-19 replay.
+                HttpError::Connection(err.to_string())
+            }
+        })? {
             if chunk.len() > limit - body.len() {
                 return Err(HttpError::ResponseTooLarge { limit });
             }

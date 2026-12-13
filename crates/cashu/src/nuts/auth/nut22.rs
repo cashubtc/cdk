@@ -251,20 +251,27 @@ impl<'de> Deserialize<'de> for AuthProof {
             #[serde(default)]
             dleq: Option<ProofDleq>,
             #[serde(default)]
-            witness: Option<String>,
+            witness: Option<serde_json::Value>,
         }
 
         let encoded = EncodedAuthProof::deserialize(deserializer)?;
         let version = encoded.keyset_id.get_version();
         let c = DhkePoint::from_hex_for_version(encoded.c, version)
             .map_err(serde::de::Error::custom)?;
-        // Only v3 BATs carry a witness; pre-v3 ones keep their old shape.
+        // Only v3 BATs carry a string-encoded Nutroot witness; pre-v3 BATs
+        // ignore any extra `witness` field just like before this change.
         let witness = match version {
-            KeySetVersion::Version02 => encoded
-                .witness
-                .map(RawNutrootWitness::new)
-                .transpose()
-                .map_err(serde::de::Error::custom)?,
+            KeySetVersion::Version02 => match encoded.witness {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(raw)) => {
+                    Some(RawNutrootWitness::new(raw).map_err(serde::de::Error::custom)?)
+                }
+                Some(_) => {
+                    return Err(serde::de::Error::custom(
+                        "v3 auth proof witness must be a string",
+                    ))
+                }
+            },
             _ => None,
         };
         Ok(Self {
@@ -742,5 +749,21 @@ mod tests {
             hex::encode(Sha256Hash::hash(AUTHORIZED_REQUEST_TAG.as_bytes()).to_byte_array()),
             "00cb1b132a603b708bb3b1f56c64d64647b7bbc378f136fc53f66dc21ef325ec"
         );
+    }
+
+    #[test]
+    fn legacy_auth_proof_ignores_extra_object_witness() {
+        let key = crate::nuts::SecretKey::generate();
+        let legacy_id = Id::from_str("009a1f293253e41e").unwrap();
+        let json = serde_json::json!({
+            "id": legacy_id.to_string(),
+            "secret": "legacy-secret",
+            "C": key.public_key().to_string(),
+            "witness": { "extra": 123 }
+        });
+        let decoded: AuthProof = serde_json::from_value(json)
+            .expect("legacy pre-v3 AuthProof must ignore extra object-valued witness");
+        assert_eq!(decoded.keyset_id, legacy_id);
+        assert!(decoded.witness.is_none());
     }
 }

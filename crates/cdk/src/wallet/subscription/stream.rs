@@ -548,6 +548,52 @@ fn ws_auth_header(
     Ok((header_key, auth_token.to_string()))
 }
 
+/// Build WebSocket upgrade authentication headers when `/v1/ws` is protected.
+///
+/// When `supports_custom_headers` is `false` (browser WASM WebSockets cannot
+/// attach custom HTTP headers to the upgrade request), refuses the upgrade
+/// BEFORE consuming a blind-auth token so the subscription client falls back
+/// to authenticated HTTP polling without wasting a BAT.
+async fn ws_auth_headers_for_target(
+    auth_wallet: Option<&crate::wallet::AuthWallet>,
+    mint_url: &MintUrl,
+    url: &url::Url,
+    supports_custom_headers: bool,
+) -> Result<Vec<(&'static str, String)>, PubsubError> {
+    let mut headers: Vec<(&'static str, String)> = Vec::new();
+    let Some(auth_wallet) = auth_wallet else {
+        return Ok(headers);
+    };
+
+    let endpoint = cdk_common::ProtectedEndpoint::new(Method::Get, RoutePath::Ws);
+    if !supports_custom_headers && auth_wallet.is_protected(&endpoint).await.is_some() {
+        tracing::info!(
+            "Skipping protected WebSocket upgrade on transport without custom header support; falling back to HTTP polling"
+        );
+        return Err(PubsubError::InternalStr(
+            "WebSocket authentication headers are not supported on this transport".to_string(),
+        ));
+    }
+
+    let token = match auth_wallet.get_auth_for_request(&endpoint).await {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::warn!("Failed to get auth token: {:?}", err);
+            None
+        }
+    };
+
+    if let Some(auth_token) = token {
+        let header = ws_auth_header(mint_url, url, auth_token).map_err(|err| {
+            tracing::error!("Could not authorize websocket request: {err}");
+            PubsubError::InternalStr(err.to_string())
+        })?;
+        headers.push(header);
+    }
+
+    Ok(headers)
+}
+
 /// NUT-22 auth headers for the upgrade request, when the wallet has a token.
 ///
 /// A missing token is not fatal: an unauthenticated mint needs none, and one
@@ -557,31 +603,13 @@ async fn auth_headers(
     url: &url::Url,
 ) -> Result<Vec<(&'static str, String)>, PubsubError> {
     let auth_wallet = bus.connector.get_auth_wallet().await;
-
-    let token = match auth_wallet.as_ref() {
-        Some(auth_wallet) => {
-            let endpoint = cdk_common::ProtectedEndpoint::new(Method::Get, RoutePath::Ws);
-            match auth_wallet.get_auth_for_request(&endpoint).await {
-                Ok(token) => token,
-                Err(err) => {
-                    tracing::warn!("Failed to get auth token: {:?}", err);
-                    None
-                }
-            }
-        }
-        None => None,
-    };
-
-    match token {
-        Some(auth_token) => {
-            let header = ws_auth_header(&bus.mint_url, url, auth_token).map_err(|err| {
-                tracing::error!("Could not authorize websocket request: {err}");
-                PubsubError::InternalStr(err.to_string())
-            })?;
-            Ok(vec![header])
-        }
-        None => Ok(Vec::new()),
-    }
+    ws_auth_headers_for_target(
+        auth_wallet.as_ref(),
+        &bus.mint_url,
+        url,
+        !cfg!(target_arch = "wasm32"),
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -1557,5 +1585,79 @@ mod tests {
             payload,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_ws_without_header_support_skips_protected_upgrade_before_consuming_bat() {
+        use std::collections::HashMap;
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::nuts::nut01::BlsG1PublicKey;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, State};
+        use cdk_common::secret::Secret;
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::{Amount, AuthRequired, Method, ProtectedEndpoint, RoutePath};
+
+        let localstore = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let mint_url = MintUrl::from_str("https://mint.example.com").unwrap();
+        let (secret, spend_key) = Secret::generate_v3();
+        let mut proof = Proof::new(
+            Amount::from(1),
+            Id::from_str("020000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap(),
+            secret,
+            BlsG1PublicKey::hash_to_curve(b"ws-bat"),
+        );
+        proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(spend_key));
+        localstore
+            .update_proofs(
+                vec![
+                    ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Auth)
+                        .unwrap(),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let mut protected = HashMap::new();
+        protected.insert(
+            ProtectedEndpoint::new(Method::Get, RoutePath::Ws),
+            AuthRequired::Blind,
+        );
+        let auth_wallet = crate::wallet::AuthWallet::new(
+            mint_url.clone(),
+            None,
+            localstore.clone(),
+            Arc::new(crate::wallet::MintMetadataCache::new(mint_url.clone())),
+            protected,
+            None,
+        );
+
+        let ws_url = url::Url::parse("wss://mint.example.com/v1/ws").unwrap();
+        // Browser WASM path (`supports_custom_headers = false`): must refuse
+        // before popping the wallet's last BAT.
+        let err = ws_auth_headers_for_target(Some(&auth_wallet), &mint_url, &ws_url, false)
+            .await
+            .expect_err("protected WS upgrade without header support must fail");
+        assert!(err.to_string().contains("not supported"));
+        assert_eq!(
+            auth_wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::from(1),
+            "browser fallback must not consume the wallet's BAT"
+        );
+
+        // Native path (`supports_custom_headers = true`): pops and signs the v3 BAT.
+        let headers = ws_auth_headers_for_target(Some(&auth_wallet), &mint_url, &ws_url, true)
+            .await
+            .expect("native WS upgrade must sign v3 BAT");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "Blind-auth");
+        assert_eq!(
+            auth_wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::ZERO
+        );
     }
 }
