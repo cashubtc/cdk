@@ -55,6 +55,7 @@ use crate::util::unix_time;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
+use crate::wallet::keysets::select_active_keyset;
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
 };
@@ -361,7 +362,7 @@ impl<'a> MeltSaga<'a, Initial> {
         let all_keysets = self.wallet.keysets(keyset_policy).await?;
         let active_keyset_ids = all_keysets
             .iter()
-            .filter(|k| k.active.unwrap_or(false))
+            .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
             .map(|k| k.id)
             .collect();
         let keyset_fees_and_amounts = self
@@ -379,24 +380,7 @@ impl<'a> MeltSaga<'a, Initial> {
         // loaded before taking this lock, so no network request holds it.
         let selection_guard = self.wallet.proof_selection_lock.lock().await;
 
-        let proof_infos = self
-            .wallet
-            .localstore
-            .get_proofs(
-                Some(self.wallet.mint_url.clone()),
-                Some(self.wallet.unit.clone()),
-                Some(vec![State::Unspent]),
-                None,
-            )
-            .await?;
-        let mut available_proofs = Vec::with_capacity(proof_infos.len());
-        let mut derivation_indices = HashMap::new();
-        for info in proof_infos {
-            if let Some(index) = info.derivation_index {
-                derivation_indices.insert(info.proof.clone(), index);
-            }
-            available_proofs.push(info.proof);
-        }
+        let (available_proofs, derivation_indices) = self.wallet.selectable_proofs(None).await?;
 
         let exact_input_proofs = Wallet::select_proofs_with_derivation_indices(
             inputs_needed_amount,
@@ -471,12 +455,7 @@ impl<'a> MeltSaga<'a, Initial> {
             });
         }
 
-        let active_keyset_id = all_keysets
-            .iter()
-            .filter(|keyset| keyset.active.unwrap_or(false))
-            .min_by_key(|keyset| keyset.input_fee_ppk)
-            .ok_or(Error::NoActiveKeyset)?
-            .id;
+        let active_keyset_id = select_active_keyset(&all_keysets)?.id;
         let fee_and_amounts = keyset_fees_and_amounts
             .get(&active_keyset_id)
             .ok_or(Error::UnknownKeySet)?;

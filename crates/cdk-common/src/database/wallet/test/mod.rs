@@ -309,7 +309,8 @@ where
         unit: CurrencyUnit::Msat,
         active: false,
         input_fee_ppk: 100,
-        final_expiry: Some(2_000_000_000),
+        // Past 2038 (> i32::MAX) to verify 64-bit storage on all backends.
+        final_expiry: Some(4_000_000_000),
     };
     db.add_mint_keysets(mint_url.clone(), vec![updated.clone()])
         .await

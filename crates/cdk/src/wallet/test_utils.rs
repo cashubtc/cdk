@@ -400,6 +400,17 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// Create an expired keyset with a properly computed ID.
+///
+/// The v2 keyset id commits to `final_expiry`, so setting it is enough to make
+/// this keyset distinct from [`test_keyset`] and [`make_inactive_keyset`].
+pub fn make_expired_keyset() -> KeySet {
+    let mut ks = test_keyset();
+    ks.final_expiry = Some(cdk_common::util::unix_time() - 1);
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
 /// Create a test melt quote
 pub fn test_melt_quote() -> MeltQuote {
     MeltQuote {
