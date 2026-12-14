@@ -25,6 +25,18 @@ pub(crate) enum PointBatch {
 #[derive(Deserialize)]
 struct KeysetRef {
     id: Id,
+    #[serde(
+        default,
+        rename = "B_pq",
+        alias = "C_pq",
+        deserialize_with = "field_present"
+    )]
+    pq: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d)?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -34,6 +46,8 @@ struct OutputRefs {
 
 #[derive(Deserialize)]
 struct InputOutputRefs {
+    #[serde(default, deserialize_with = "field_present")]
+    pq_proofs: bool,
     inputs: Vec<KeysetRef>,
     outputs: Option<Vec<KeysetRef>>,
 }
@@ -54,12 +68,12 @@ where
     T: DeserializeOwned + Send + 'static,
 {
     let bytes = raw.get().as_bytes();
-    let (inputs, outputs) = if batch == PointBatch::Spend {
+    let (inputs, outputs, batches) = if batch == PointBatch::Spend {
         let Json(refs) = Json::<InputOutputRefs>::from_bytes(bytes).map_err(json_error)?;
-        (refs.inputs, refs.outputs)
+        (refs.inputs, refs.outputs, refs.pq_proofs)
     } else {
         let Json(refs) = Json::<OutputRefs>::from_bytes(bytes).map_err(json_error)?;
-        (Vec::new(), refs.outputs)
+        (Vec::new(), refs.outputs, false)
     };
     let outputs = outputs.unwrap_or_default();
     if inputs.len() > state.mint.max_inputs() {
@@ -75,6 +89,11 @@ where
         }));
     }
 
+    let hybrid = batches
+        || inputs
+            .iter()
+            .chain(&outputs)
+            .any(|r| r.pq || r.id.get_version() == cdk::nuts::KeySetVersion::Version03);
     let bls_keysets: HashSet<_> = inputs
         .into_iter()
         .chain(outputs)
@@ -84,7 +103,16 @@ where
     let decode_body = move || {
         Json::<T>::from_bytes(raw.get().as_bytes())
             .map(|json| json.0)
-            .map_err(json_error)
+            .map_err(|error| {
+                if hybrid {
+                    into_response(cdk::error::ErrorResponse {
+                        code: cdk::error::ErrorCode::MalformedHybridProof,
+                        detail: error.body_text(),
+                    })
+                } else {
+                    json_error(error)
+                }
+            })
     };
     if bls_keysets.is_empty() {
         return decode_body();
