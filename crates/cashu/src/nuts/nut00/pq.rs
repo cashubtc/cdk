@@ -181,7 +181,7 @@ pub fn attach(
                 return Err("overlapping or non-hybrid proof");
             }
             proof.c_pq = Some(TransferProof {
-                bytes: bytes.clone(),
+                bytes: std::sync::Arc::clone(&bytes),
                 slot: Some(slot),
             });
         }

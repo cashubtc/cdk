@@ -55,7 +55,7 @@ pub enum Input<'a> {
     /// Input under a pre-V4 keyset. Its own protocol verifies the signature.
     Earlier,
     /// V4 input with a standalone proof, or covered by an indexed batch.
-    Hybrid(&'a Keyset, Note, Option<&'a [u8]>),
+    Hybrid(&'a Keyset, &'a Note, Option<&'a [u8]>),
 }
 
 /// Validate complete, disjoint coverage before any cryptographic work, then
@@ -101,7 +101,7 @@ pub fn verify_inputs(
     }
     for input in inputs {
         if let Input::Hybrid(keyset, note, Some(proof)) = input {
-            verify(&[(*keyset, *note)], proof)?;
+            verify(&[(*keyset, **note)], proof)?;
         }
     }
     for batch in batches {
@@ -109,7 +109,7 @@ pub fn verify_inputs(
             .indices
             .iter()
             .map(|&index| match inputs[index] {
-                Input::Hybrid(keyset, note, None) => Ok((keyset, note)),
+                Input::Hybrid(keyset, note, None) => Ok((keyset, *note)),
                 _ => Err(Error::Structure),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -138,29 +138,33 @@ pub fn verify_transfer_inputs(
             entry.insert(keys.hybrid_keyset(p.keyset_id)?);
         }
     }
-    let inputs = proofs
-        .iter()
-        .map(|p| {
-            let Some(ks) = keysets.get(&p.keyset_id) else {
-                return Ok(Input::Earlier);
-            };
-            if p.dleq.is_some() {
+    if keysets.is_empty() {
+        return Ok(());
+    }
+    let mut notes = Vec::new();
+    for (index, proof) in proofs.iter().enumerate() {
+        if let Some(keyset) = keysets.get(&proof.keyset_id) {
+            if proof.dleq.is_some() {
                 return Err(Error::Structure);
             }
             let note = Note {
-                id: ks.id(),
-                amount: p.amount,
-                secret: p.secret.v3_point().map_err(|_| Error::Structure)?,
-                c: p.c.as_bls()?,
+                id: keyset.id(),
+                amount: proof.amount,
+                secret: proof.secret.v3_point().map_err(|_| Error::Structure)?,
+                c: proof.c.as_bls()?,
             };
-            let standalone = p
+            let standalone = proof
                 .c_pq
                 .as_ref()
-                .filter(|a| a.is_standalone())
+                .filter(|p| p.is_standalone())
                 .map(wire::TransferProof::bytes);
-            Ok(Input::Hybrid(ks, note, standalone))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+            notes.push((index, keyset, note, standalone));
+        }
+    }
+    let mut inputs = vec![Input::Earlier; proofs.len()];
+    for (index, keyset, note, standalone) in &notes {
+        inputs[*index] = Input::Hybrid(keyset, note, *standalone);
+    }
     verify_inputs(&inputs, (!batches.is_empty()).then_some(batches.as_slice()))?;
     Ok(())
 }

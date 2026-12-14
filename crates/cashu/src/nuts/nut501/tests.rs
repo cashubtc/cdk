@@ -92,12 +92,12 @@ fn published_hybrid_roundtrip() {
     }
     let n0 = notes[0].note();
     let n1 = notes[1].note();
-    let single = verify_inputs(&[Input::Hybrid(&ks, n0, Some(ONE))], None).unwrap();
+    let single = verify_inputs(&[Input::Hybrid(&ks, &n0, Some(ONE))], None).unwrap();
     let batch = PqBatchProof {
         indices: vec![0, 1],
         proof: TWO.to_vec(),
     };
-    let inputs = [Input::Hybrid(&ks, n0, None), Input::Hybrid(&ks, n1, None)];
+    let inputs = [Input::Hybrid(&ks, &n0, None), Input::Hybrid(&ks, &n1, None)];
     let both = verify_inputs(&inputs, Some(std::slice::from_ref(&batch))).unwrap();
     assert!(matches!(
         verify(&[(&ks, n1), (&ks, n0)], TWO),
@@ -119,7 +119,7 @@ fn published_hybrid_roundtrip() {
     ));
     assert!(matches!(
         verify_inputs(
-            &[Input::Hybrid(&ks, n0, Some(ONE)), Input::Earlier],
+            &[Input::Hybrid(&ks, &n0, Some(ONE)), Input::Earlier],
             Some(&[batch])
         ),
         Err(Error::Structure)
