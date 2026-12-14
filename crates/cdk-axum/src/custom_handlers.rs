@@ -430,9 +430,10 @@ async fn process_melt_request(
 
 /// Cached version of post_mint_custom for NUT-19 caching support
 ///
-/// The payment method is part of the cache key, so the mint's own scoping
-/// check can run behind the cache lookup: a quote created for another method
-/// keys elsewhere and cannot reach this entry.
+/// The payment method is part of the cache key, so both authentication and the
+/// mint's own scoping check can run behind the cache lookup: a replay of an
+/// already-cached mint does not consume a new BAT, while a quote created for
+/// another method keys elsewhere and cannot reach this entry.
 #[instrument(skip_all, fields(method = ?method, quote_id = ?payload.quote))]
 pub async fn cache_post_mint_custom(
     auth: AuthHeader,
@@ -444,6 +445,16 @@ pub async fn cache_post_mint_custom(
     let method = method.0;
     let payload = payload.0;
 
+    let cache_key = mint_state
+        .cache
+        .calculate_key(&("mint", method.as_str(), &payload));
+
+    if let Some(ref key) = cache_key {
+        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
+            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
+        }
+    }
+
     mint_state
         .mint
         .verify_auth(
@@ -454,50 +465,33 @@ pub async fn cache_post_mint_custom(
         .map_err(into_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
-
-    let cache_key = match mint_state
-        .cache
-        .calculate_key(&("mint", method.as_str(), &payload))
-    {
-        Some(key) => key,
-        None => {
-            let result = mint_state
-                .mint
-                .post_mint(&payment_method, payload)
-                .await
-                .map_err(into_response)?;
-
-            return Ok(Json(result).into_response());
-        }
-    };
-
-    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
-        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-    }
-
     let result = mint_state
         .mint
         .post_mint(&payment_method, payload)
         .await
         .map_err(into_response)?;
 
-    match serde_json::to_vec(&result) {
-        Ok(bytes) => {
-            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
-            Ok(crate::router_handlers::json_bytes_response(bytes))
-        }
-        Err(err) => {
-            tracing::warn!("Failed to serialize mint response for cache: {:?}", err);
-            Ok(Json(result).into_response())
-        }
+    match cache_key {
+        Some(cache_key) => match serde_json::to_vec(&result) {
+            Ok(bytes) => {
+                mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+                Ok(crate::router_handlers::json_bytes_response(bytes))
+            }
+            Err(err) => {
+                tracing::warn!("Failed to serialize mint response for cache: {:?}", err);
+                Ok(Json(result).into_response())
+            }
+        },
+        None => Ok(Json(result).into_response()),
     }
 }
 
 /// Cached version of post_melt_custom for NUT-19 caching support
 ///
-/// The cache key is computed from the parsed body alone, never from the
-/// `Prefer` header, so retrying the same melt hits the cache whichever way the
-/// client asked to be answered.
+/// The cache key is computed from the parsed body and payment method alone,
+/// never from the `Prefer` or auth headers, so retrying the same melt hits the
+/// cache without consuming a new BAT and whichever way the client asked to be
+/// answered.
 #[instrument(skip_all, fields(method = ?method))]
 pub async fn cache_post_melt_custom(
     auth: AuthHeader,
@@ -511,6 +505,16 @@ pub async fn cache_post_melt_custom(
     tracing::debug!(method = %method, "melt request received");
     let parsed_payload = parse_melt_payload(&method, payload.0)?;
 
+    let cache_key = mint_state
+        .cache
+        .calculate_key(&("melt", method.as_str(), &parsed_payload));
+
+    if let Some(ref key) = cache_key {
+        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
+            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
+        }
+    }
+
     mint_state
         .mint
         .verify_auth(
@@ -521,40 +525,22 @@ pub async fn cache_post_melt_custom(
         .map_err(into_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
-
-    let cache_key =
-        match mint_state
-            .cache
-            .calculate_key(&("melt", method.as_str(), &parsed_payload))
-        {
-            Some(key) => key,
-            None => {
-                let result =
-                    process_melt_request(prefer, &mint_state, &payment_method, parsed_payload)
-                        .await
-                        .map_err(into_response)?;
-
-                return Ok(melt_quote_response_to_json(result));
-            }
-        };
-
-    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
-        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-    }
-
     let result = process_melt_request(prefer, &mint_state, &payment_method, parsed_payload)
         .await
         .map_err(into_response)?;
 
-    match melt_quote_response_to_json_bytes(&result) {
-        Ok(bytes) => {
-            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
-            Ok(crate::router_handlers::json_bytes_response(bytes))
-        }
-        Err(err) => {
-            tracing::warn!("Failed to serialize melt response for cache: {:?}", err);
-            Ok(melt_quote_response_to_json(result))
-        }
+    match cache_key {
+        Some(cache_key) => match melt_quote_response_to_json_bytes(&result) {
+            Ok(bytes) => {
+                mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+                Ok(crate::router_handlers::json_bytes_response(bytes))
+            }
+            Err(err) => {
+                tracing::warn!("Failed to serialize melt response for cache: {:?}", err);
+                Ok(melt_quote_response_to_json(result))
+            }
+        },
+        None => Ok(melt_quote_response_to_json(result)),
     }
 }
 
@@ -588,9 +574,10 @@ fn parse_melt_payload(
 
 /// Cached version of post_batch_mint for NUT-19 caching support
 ///
-/// The payment method is part of the cache key, so the mint's own batch bounds
-/// and quote scoping can run behind the cache lookup: a batch this route
-/// should refuse keys elsewhere than one it already answered.
+/// The payment method is part of the cache key, so authentication, batch
+/// bounds, and quote scoping can run behind the cache lookup: a replay of an
+/// already-cached batch mint does not consume a new BAT, while a batch this
+/// route should refuse keys elsewhere than one it already answered.
 #[instrument(skip_all, fields(method = ?method))]
 pub async fn cache_post_batch_mint(
     auth: AuthHeader,
@@ -602,6 +589,16 @@ pub async fn cache_post_batch_mint(
     let method = method.0;
     let payload = payload.0;
 
+    let cache_key = mint_state
+        .cache
+        .calculate_key(&("mint_batch", method.as_str(), &payload));
+
+    if let Some(ref key) = cache_key {
+        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
+            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
+        }
+    }
+
     mint_state
         .mint
         .verify_auth(
@@ -612,45 +609,27 @@ pub async fn cache_post_batch_mint(
         .map_err(into_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
-
-    let cache_key = match mint_state
-        .cache
-        .calculate_key(&("mint_batch", method.as_str(), &payload))
-    {
-        Some(key) => key,
-        None => {
-            let result = mint_state
-                .mint
-                .post_batch_mint(&payment_method, payload)
-                .await
-                .map_err(into_response)?;
-
-            return Ok(Json(result).into_response());
-        }
-    };
-
-    if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
-        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-    }
-
     let result = mint_state
         .mint
         .post_batch_mint(&payment_method, payload)
         .await
         .map_err(into_response)?;
 
-    match serde_json::to_vec(&result) {
-        Ok(bytes) => {
-            mint_state.cache.set_raw(cache_key, bytes.clone()).await;
-            Ok(crate::router_handlers::json_bytes_response(bytes))
-        }
-        Err(err) => {
-            tracing::warn!(
-                "Failed to serialize batch mint response for cache: {:?}",
-                err
-            );
-            Ok(Json(result).into_response())
-        }
+    match cache_key {
+        Some(cache_key) => match serde_json::to_vec(&result) {
+            Ok(bytes) => {
+                mint_state.cache.set_raw(cache_key, bytes.clone()).await;
+                Ok(crate::router_handlers::json_bytes_response(bytes))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to serialize batch mint response for cache: {:?}",
+                    err
+                );
+                Ok(Json(result).into_response())
+            }
+        },
+        None => Ok(Json(result).into_response()),
     }
 }
 
@@ -1198,5 +1177,471 @@ mod tests {
             paypal_quote_created,
             "mixed-case body method should create a quote under the normalized payment method"
         );
+    }
+
+    async fn create_blind_auth_test_state() -> MintState {
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let auth_db = Arc::new(
+            cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
+                .await
+                .unwrap(),
+        );
+        let mut builder = MintBuilder::new(db.clone())
+            .with_batch_minting(Some(10), Some(vec![KnownMethod::Bolt11.to_string()]));
+        let fake = FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 1.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::default(),
+            HashSet::default(),
+            0,
+            CurrencyUnit::Sat,
+        );
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(1, 10_000),
+                Arc::new(fake),
+            )
+            .await
+            .unwrap();
+
+        let blind_endpoints = vec![
+            ProtectedEndpoint::new(Method::Post, RoutePath::Mint("bolt11".to_string())),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Melt("bolt11".to_string())),
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+        ];
+
+        let mnemonic = Mnemonic::generate(12).unwrap();
+        let mint = builder
+            .with_auth(
+                auth_db,
+                "https://example.com/.well-known/openid-configuration".to_string(),
+                "test-client".to_string(),
+                vec![],
+            )
+            .with_blind_auth(50, blind_endpoints)
+            .build_with_seed(db, &mnemonic.to_seed_normalized(""))
+            .await
+            .unwrap();
+        mint.set_quote_ttl(QuoteTTL::new(10_000, 10_000))
+            .await
+            .unwrap();
+        mint.start().await.unwrap();
+
+        MintState {
+            mint,
+            cache: Arc::new(HttpCache::default()),
+        }
+    }
+
+    async fn create_paid_bolt11_quote_for_amount(state: &MintState, amount: u64) -> QuoteId {
+        let quote: MintQuoteBolt11Response<QuoteId> = state
+            .mint
+            .get_mint_quote(
+                MintQuoteBolt11Request {
+                    amount: Amount::from(amount),
+                    unit: CurrencyUnit::Sat,
+                    description: None,
+                    pubkey: None,
+                }
+                .into(),
+            )
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        for _ in 0..100 {
+            let check = state
+                .mint
+                .check_mint_quotes(std::slice::from_ref(&quote.quote), None)
+                .await
+                .unwrap();
+            if let MintQuoteResponse::Bolt11(q) = &check[0] {
+                if q.state == MintQuoteState::Paid {
+                    return quote.quote;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        panic!("bolt11 quote was not paid by the fake wallet");
+    }
+
+    async fn issue_blind_auth_header(state: &MintState) -> AuthHeader {
+        let auth_keyset_id = *state
+            .mint
+            .get_active_keysets()
+            .get(&CurrencyUnit::Auth)
+            .unwrap();
+        let secret = cdk_common::secret::Secret::generate();
+        let (blinded_secret, r) = cdk::dhke::blind_message(secret.as_bytes(), None).unwrap();
+        let blinded_message = BlindedMessage::new(Amount::ONE, auth_keyset_id, blinded_secret);
+        let signature = state.mint.auth_blind_sign(&blinded_message).await.unwrap();
+        let auth_keys = state
+            .mint
+            .auth_pubkeys()
+            .unwrap()
+            .keysets
+            .into_iter()
+            .find(|keyset| keyset.id == auth_keyset_id)
+            .unwrap()
+            .keys;
+        let proof = cdk::dhke::construct_proofs(vec![signature], vec![r], vec![secret], &auth_keys)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        AuthHeader::Blind(cdk::nuts::BlindAuthToken::new(proof.try_into().unwrap()))
+    }
+
+    async fn mint_sat_proofs(state: &MintState, amounts: &[u64]) -> Vec<cdk::nuts::Proof> {
+        let total: u64 = amounts.iter().sum();
+        let quote_id = create_paid_bolt11_quote_for_amount(state, total).await;
+        let sat_keyset_id = *state
+            .mint
+            .get_active_keysets()
+            .get(&CurrencyUnit::Sat)
+            .unwrap();
+
+        let mut secrets = Vec::with_capacity(amounts.len());
+        let mut rs = Vec::with_capacity(amounts.len());
+        let mut outputs = Vec::with_capacity(amounts.len());
+        for &amount in amounts {
+            let secret = cdk_common::secret::Secret::generate();
+            let (blinded_secret, r) = cdk::dhke::blind_message(secret.as_bytes(), None).unwrap();
+            outputs.push(BlindedMessage::new(
+                Amount::from(amount),
+                sat_keyset_id,
+                blinded_secret,
+            ));
+            secrets.push(secret);
+            rs.push(r);
+        }
+
+        let mint_response = state
+            .mint
+            .post_mint(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MintRequest {
+                    quote: quote_id,
+                    outputs,
+                    signature: None,
+                },
+            )
+            .await
+            .unwrap();
+        let sat_keys = state
+            .mint
+            .keyset_pubkeys(&sat_keyset_id)
+            .unwrap()
+            .keysets
+            .into_iter()
+            .find(|keyset| keyset.id == sat_keyset_id)
+            .unwrap()
+            .keys;
+
+        cdk::dhke::construct_proofs(mint_response.signatures, rs, secrets, &sat_keys).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cache_post_mint_custom_replays_cached_response_without_new_bat() {
+        let state = create_blind_auth_test_state().await;
+        let quote_id = create_paid_bolt11_quote(&state).await;
+        let mint_request = MintRequest {
+            quote: quote_id,
+            outputs: outputs_for_amount(&state, 2),
+            signature: None,
+        };
+
+        let unauthed = cache_post_mint_custom(
+            AuthHeader::None,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(mint_request.clone()),
+        )
+        .await;
+        assert_error_response(
+            unauthed.expect_err("uncached mint without BAT must fail"),
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        let bat = issue_blind_auth_header(&state).await;
+        let initial = cache_post_mint_custom(
+            bat.clone(),
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(mint_request.clone()),
+        )
+        .await
+        .expect("initial mint with valid BAT should succeed");
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body = axum::body::to_bytes(initial.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        // Replaying with the already-spent BAT (as HttpClient retry does) must hit the cache.
+        let replay_same_bat = cache_post_mint_custom(
+            bat.clone(),
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(mint_request.clone()),
+        )
+        .await
+        .expect("cached mint replay with spent BAT should succeed without a new BAT");
+        assert_eq!(replay_same_bat.status(), StatusCode::OK);
+        let replay_same_bat_body = axum::body::to_bytes(replay_same_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_same_bat_body, initial_body);
+
+        // Replaying without any BAT must also return the cached response.
+        let replay_no_bat = cache_post_mint_custom(
+            AuthHeader::None,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(mint_request),
+        )
+        .await
+        .expect("cached mint replay without BAT should succeed");
+        assert_eq!(replay_no_bat.status(), StatusCode::OK);
+        let replay_no_bat_body = axum::body::to_bytes(replay_no_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_no_bat_body, initial_body);
+
+        // A cache miss with the already-spent BAT must still be rejected.
+        let uncached_request = MintRequest {
+            quote: create_paid_bolt11_quote(&state).await,
+            outputs: outputs_for_amount(&state, 2),
+            signature: None,
+        };
+        let spent_bat_miss = cache_post_mint_custom(
+            bat,
+            State(state),
+            Path("bolt11".to_string()),
+            Json(uncached_request),
+        )
+        .await;
+        assert_error_response(
+            spent_bat_miss.expect_err("uncached mint with spent BAT must fail"),
+            cdk::Error::TokenAlreadySpent,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cache_post_batch_mint_replays_cached_response_without_new_bat() {
+        let state = create_blind_auth_test_state().await;
+        let quote_id = create_paid_bolt11_quote(&state).await;
+        let batch_request = BatchMintRequest {
+            quotes: vec![quote_id],
+            quote_amounts: None,
+            outputs: outputs_for_amount(&state, 2),
+            signatures: None,
+        };
+
+        let unauthed = cache_post_batch_mint(
+            AuthHeader::None,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(batch_request.clone()),
+        )
+        .await;
+        assert_error_response(
+            unauthed.expect_err("uncached batch mint without BAT must fail"),
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        let bat = issue_blind_auth_header(&state).await;
+        let initial = cache_post_batch_mint(
+            bat.clone(),
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(batch_request.clone()),
+        )
+        .await
+        .expect("initial batch mint with valid BAT should succeed");
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body = axum::body::to_bytes(initial.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let replay_same_bat = cache_post_batch_mint(
+            bat.clone(),
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(batch_request.clone()),
+        )
+        .await
+        .expect("cached batch mint replay with spent BAT should succeed without a new BAT");
+        assert_eq!(replay_same_bat.status(), StatusCode::OK);
+        let replay_same_bat_body = axum::body::to_bytes(replay_same_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_same_bat_body, initial_body);
+
+        let replay_no_bat = cache_post_batch_mint(
+            AuthHeader::None,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(batch_request),
+        )
+        .await
+        .expect("cached batch mint replay without BAT should succeed");
+        assert_eq!(replay_no_bat.status(), StatusCode::OK);
+        let replay_no_bat_body = axum::body::to_bytes(replay_no_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_no_bat_body, initial_body);
+
+        let uncached_request = BatchMintRequest {
+            quotes: vec![create_paid_bolt11_quote(&state).await],
+            quote_amounts: None,
+            outputs: outputs_for_amount(&state, 2),
+            signatures: None,
+        };
+        let spent_bat_miss = cache_post_batch_mint(
+            bat,
+            State(state),
+            Path("bolt11".to_string()),
+            Json(uncached_request),
+        )
+        .await;
+        assert_error_response(
+            spent_bat_miss.expect_err("uncached batch mint with spent BAT must fail"),
+            cdk::Error::TokenAlreadySpent,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cache_post_melt_custom_replays_cached_response_without_new_bat() {
+        let state = create_blind_auth_test_state().await;
+        let proofs = mint_sat_proofs(&state, &[2, 1]).await;
+        let invoice = cdk_fake_wallet::create_fake_invoice(2_000, String::new());
+        let melt_quote = state
+            .mint
+            .post_melt_quote(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MeltQuoteBolt11Request {
+                    request: invoice,
+                    unit: CurrencyUnit::Sat,
+                    options: None,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        let melt_request =
+            cdk::nuts::MeltRequest::new(melt_quote.quote().cloned().unwrap(), proofs, None);
+        let melt_payload = serde_json::to_value(&melt_request).unwrap();
+        let sync_prefer = PreferHeader {
+            respond_async: false,
+        };
+
+        let unauthed = cache_post_melt_custom(
+            AuthHeader::None,
+            sync_prefer,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(melt_payload.clone()),
+        )
+        .await;
+        assert_error_response(
+            unauthed.expect_err("uncached melt without BAT must fail"),
+            cdk::Error::BlindAuthRequired,
+        )
+        .await;
+
+        let bat = issue_blind_auth_header(&state).await;
+        let initial = cache_post_melt_custom(
+            bat.clone(),
+            sync_prefer,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(melt_payload.clone()),
+        )
+        .await
+        .expect("initial melt with valid BAT should succeed");
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body = axum::body::to_bytes(initial.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        // Replaying with the already-spent BAT must hit the cache without needing a new BAT.
+        let replay_same_bat = cache_post_melt_custom(
+            bat.clone(),
+            sync_prefer,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(melt_payload.clone()),
+        )
+        .await
+        .expect("cached melt replay with spent BAT should succeed without a new BAT");
+        assert_eq!(replay_same_bat.status(), StatusCode::OK);
+        let replay_same_bat_body = axum::body::to_bytes(replay_same_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_same_bat_body, initial_body);
+
+        // Replaying without any BAT must also return the cached response.
+        let replay_no_bat = cache_post_melt_custom(
+            AuthHeader::None,
+            PreferHeader {
+                respond_async: true,
+            },
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(melt_payload),
+        )
+        .await
+        .expect("cached melt replay without BAT should succeed");
+        assert_eq!(replay_no_bat.status(), StatusCode::OK);
+        let replay_no_bat_body = axum::body::to_bytes(replay_no_bat.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replay_no_bat_body, initial_body);
+
+        // A cache miss with the already-spent BAT must still be rejected.
+        let other_proofs = mint_sat_proofs(&state, &[2, 1]).await;
+        let other_invoice = cdk_fake_wallet::create_fake_invoice(2_000, String::new());
+        let other_quote = state
+            .mint
+            .post_melt_quote(
+                &PaymentMethod::Known(KnownMethod::Bolt11),
+                MeltQuoteBolt11Request {
+                    request: other_invoice,
+                    unit: CurrencyUnit::Sat,
+                    options: None,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        let uncached_melt_payload = serde_json::to_value(cdk::nuts::MeltRequest::new(
+            other_quote.quote().cloned().unwrap(),
+            other_proofs,
+            None,
+        ))
+        .unwrap();
+        let spent_bat_miss = cache_post_melt_custom(
+            bat,
+            sync_prefer,
+            State(state),
+            Path("bolt11".to_string()),
+            Json(uncached_melt_payload),
+        )
+        .await;
+        assert_error_response(
+            spent_bat_miss.expect_err("uncached melt with spent BAT must fail"),
+            cdk::Error::TokenAlreadySpent,
+        )
+        .await;
     }
 }
