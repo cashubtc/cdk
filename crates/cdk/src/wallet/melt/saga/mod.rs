@@ -55,7 +55,7 @@ use crate::util::unix_time;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
-use crate::wallet::keysets::select_active_keyset;
+use crate::wallet::keysets::{active_keyset_ids, keysets_fee_and_amounts};
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
 };
@@ -107,15 +107,15 @@ async fn finalize_melt_common<'a>(
     operation_id: Uuid,
     quote_info: &MeltQuote,
     final_proofs: &Proofs,
-    premint_secrets: &PreMintSecrets,
+    premint_secrets: Option<&PreMintSecrets>,
     state: MeltQuoteState,
     payment_proof: Option<String>,
     change: Option<Vec<crate::nuts::BlindSignature>>,
     metadata: HashMap<String, String>,
     keyset_policy: KeysetLoadPolicy,
 ) -> Result<MeltSaga<'a, Finalized>, Error> {
-    let change_proofs = match change {
-        Some(change) if !change.is_empty() => {
+    let (change_proofs, change_proof_infos) = match (change, premint_secrets) {
+        (Some(change), Some(premint_secrets)) if !change.is_empty() => {
             let num_change_proof = change.len();
 
             let num_change_proof = if premint_secrets.len() < num_change_proof {
@@ -140,7 +140,7 @@ async fn finalize_melt_common<'a>(
                 .keyset_keys_with_policy(premint_secrets.keyset_id, keyset_policy)
                 .await?;
 
-            Some(construct_proofs(
+            let change_proofs = construct_proofs(
                 change,
                 premint_secrets.secrets[..num_change_proof]
                     .iter()
@@ -151,9 +151,33 @@ async fn finalize_melt_common<'a>(
                     .map(|p| p.secret.clone())
                     .collect(),
                 &change_keys,
-            )?)
+            )?;
+
+            let change_proof_infos = change_proofs
+                .iter()
+                .zip(&premint_secrets.secrets)
+                .map(|(proof, premint)| {
+                    let proof_info = ProofInfo::new(
+                        proof.clone(),
+                        wallet.mint_url.clone(),
+                        State::Unspent,
+                        quote_info.unit.clone(),
+                    )?;
+                    Ok::<_, Error>(match premint.derivation_index {
+                        Some(index) => proof_info.with_derivation_index(index),
+                        None => proof_info,
+                    })
+                })
+                .collect::<Result<Vec<ProofInfo>, _>>()?;
+
+            (Some(change_proofs), change_proof_infos)
         }
-        _ => None,
+        (Some(change), None) if !change.is_empty() => {
+            return Err(Error::InvalidMintResponse(
+                "mint returned change signatures when no change outputs were requested".to_owned(),
+            ));
+        }
+        _ => (None, Vec::new()),
     };
 
     let proofs_total = final_proofs.total_amount()?;
@@ -171,26 +195,6 @@ async fn finalize_melt_common<'a>(
     updated_quote.state = state;
     updated_quote.payment_proof = payment_proof.clone();
     wallet.localstore.add_melt_quote(updated_quote).await?;
-
-    let change_proof_infos = match change_proofs.clone() {
-        Some(change_proofs) => change_proofs
-            .into_iter()
-            .zip(&premint_secrets.secrets)
-            .map(|(proof, premint)| {
-                let proof_info = ProofInfo::new(
-                    proof,
-                    wallet.mint_url.clone(),
-                    State::Unspent,
-                    quote_info.unit.clone(),
-                )?;
-                Ok::<_, Error>(match premint.derivation_index {
-                    Some(index) => proof_info.with_derivation_index(index),
-                    None => proof_info,
-                })
-            })
-            .collect::<Result<Vec<ProofInfo>, _>>()?,
-        None => Vec::new(),
-    };
 
     // Add new (change) proofs to the database
     if !change_proof_infos.is_empty() {
@@ -271,8 +275,7 @@ impl<'a> MeltSaga<'a, Initial> {
         }
     }
 
-    /// Initialize melt operation (common steps for prepare methods)
-    async fn initialize_melt(&mut self, quote_id: &str) -> Result<MeltQuote, Error> {
+    async fn load_quote(&self, quote_id: &str) -> Result<MeltQuote, Error> {
         let quote_info = self
             .wallet
             .localstore
@@ -285,10 +288,16 @@ impl<'a> MeltSaga<'a, Initial> {
             Error::ExpiredQuote(quote_info.expiry, unix_time())
         );
 
-        // Reserve the quote to prevent concurrent operations from using it
+        if quote_info.used_by_operation.is_some() {
+            return Err(cdk_common::database::Error::QuoteAlreadyInUse.into());
+        }
+        Ok(quote_info)
+    }
+
+    async fn reserve_quote(&mut self, quote: &MeltQuote) -> Result<(), Error> {
         self.wallet
             .localstore
-            .reserve_melt_quote(quote_id, &self.state_data.operation_id)
+            .reserve_melt_quote(&quote.id, &self.state_data.operation_id)
             .await?;
 
         // Register compensation to release quote on failure
@@ -301,7 +310,22 @@ impl<'a> MeltSaga<'a, Initial> {
         )
         .await;
 
-        Ok(quote_info)
+        let current = self
+            .wallet
+            .localstore
+            .get_melt_quote(&quote.id)
+            .await?
+            .ok_or(Error::UnknownQuote)?;
+        let mut expected = quote.clone();
+        expected.used_by_operation = Some(self.state_data.operation_id.to_string());
+        expected.version = current.version;
+        ensure_cdk!(current == expected, Error::ConcurrentUpdate);
+        let now = unix_time();
+        ensure_cdk!(
+            current.expiry > now,
+            Error::ExpiredQuote(current.expiry, now)
+        );
+        Ok(())
     }
 
     /// Prepare the melt operation by selecting and reserving proofs.
@@ -321,13 +345,6 @@ impl<'a> MeltSaga<'a, Initial> {
         match self.prepare_inner(quote_id, metadata).await {
             Ok(prepared) => Ok(prepared),
             Err(err) => {
-                // `initialize_melt` reserves the quote before anything else,
-                // and every step after it (`keysets`, proof selection, the fee
-                // estimate, `reserve_proofs`, `add_saga`) can fail. Run the
-                // compensations so a failed prepare does not pin the quote to
-                // this operation until the next startup recovery sweep
-                // (#2771). Before the reservation there is nothing to undo,
-                // so this is a no-op then.
                 let mut compensations = self.compensations;
                 if let Err(e) = execute_compensations(&mut compensations).await {
                     tracing::warn!("Failed to compensate melt prepare: {}", e);
@@ -337,8 +354,6 @@ impl<'a> MeltSaga<'a, Initial> {
         }
     }
 
-    /// Body of [`prepare`](Self::prepare). Kept separate so every error after
-    /// the quote reservation is compensated by the caller.
     async fn prepare_inner(
         &mut self,
         quote_id: &str,
@@ -350,7 +365,7 @@ impl<'a> MeltSaga<'a, Initial> {
             self.state_data.operation_id
         );
 
-        let quote_info = self.initialize_melt(quote_id).await?;
+        let quote_info = self.load_quote(quote_id).await?;
 
         let inputs_needed_amount = quote_info
             .amount
@@ -359,22 +374,15 @@ impl<'a> MeltSaga<'a, Initial> {
 
         let keyset_policy = self.state_data.keyset_policy;
 
-        let all_keysets = self.wallet.keysets(keyset_policy).await?;
-        let active_keyset_ids = all_keysets
-            .iter()
-            .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
-            .map(|k| k.id)
-            .collect();
-        let keyset_fees_and_amounts = self
-            .wallet
-            .get_keyset_fees_and_amounts_with_policy(keyset_policy)
-            .await?;
+        let snapshot = self.wallet.load_keysets_with_active(keyset_policy).await?;
+        let all_keysets = &snapshot.keysets;
+        let signable_keyset = snapshot.active_keyset;
+        let signable_keyset_id = signable_keyset.map(|keyset| keyset.id);
+
+        let active_keyset_ids = active_keyset_ids(all_keysets);
+        let keyset_fees_and_amounts = keysets_fee_and_amounts(all_keysets);
         // Input fees need keyset information, not cached public keys.
-        let fee_metadata = self
-            .wallet
-            .metadata_cache
-            .load_cached(&self.wallet.localstore)
-            .await?;
+        let fee_metadata = snapshot.metadata;
 
         // Share selection with sends and cloned wallets. All mint metadata is
         // loaded before taking this lock, so no network request holds it.
@@ -391,8 +399,17 @@ impl<'a> MeltSaga<'a, Initial> {
             &derivation_indices,
         )?;
         let proofs_total = exact_input_proofs.total_amount()?;
+        let input_fee = fee_metadata
+            .proofs_fee(&exact_input_proofs.count_by_keyset())?
+            .total;
 
-        if proofs_total == inputs_needed_amount {
+        let exact_without_change = proofs_total.checked_sub(input_fee) == Some(quote_info.amount);
+        // A melt with a fee reserve keeps the swap path when the inputs carry a fee.
+        if proofs_total == inputs_needed_amount || exact_without_change {
+            if !exact_without_change {
+                signable_keyset_id?;
+            }
+
             let proof_ys = exact_input_proofs.ys()?;
             let operation_id = self.state_data.operation_id;
 
@@ -415,7 +432,8 @@ impl<'a> MeltSaga<'a, Initial> {
                 }),
             );
 
-            // Save recovery information before the reservation can commit.
+            self.reserve_quote(&quote_info).await?;
+            // Persist recovery information before reserving proofs.
             self.wallet.localstore.add_saga(saga.clone()).await?;
 
             self.wallet
@@ -434,10 +452,6 @@ impl<'a> MeltSaga<'a, Initial> {
             )
             .await;
 
-            let input_fee = fee_metadata
-                .proofs_fee(&exact_input_proofs.count_by_keyset())?
-                .total;
-
             return Ok(MeltSaga {
                 wallet: self.wallet,
                 compensations: std::mem::take(&mut self.compensations),
@@ -455,7 +469,7 @@ impl<'a> MeltSaga<'a, Initial> {
             });
         }
 
-        let active_keyset_id = select_active_keyset(&all_keysets)?.id;
+        let active_keyset_id = signable_keyset_id?;
         let fee_and_amounts = keyset_fees_and_amounts
             .get(&active_keyset_id)
             .ok_or(Error::UnknownKeySet)?;
@@ -533,7 +547,8 @@ impl<'a> MeltSaga<'a, Initial> {
             }),
         );
 
-        // Save recovery information before the reservation can commit.
+        self.reserve_quote(&quote_info).await?;
+        // Persist recovery information before reserving proofs.
         self.wallet.localstore.add_saga(saga.clone()).await?;
 
         if !proof_ys.is_empty() {
@@ -627,12 +642,6 @@ impl<'a> MeltSaga<'a, Initial> {
         crate::wallet::util::sign_proofs(&mut proofs, &signing_keys)?;
         crate::wallet::util::verify_locked_proofs(&proofs)?;
 
-        // Signing and the sig-flag check happen before the quote is reserved,
-        // so a failure there has nothing to undo. Everything after
-        // `initialize_melt` goes through the inner fn, whose errors are
-        // compensated here: the funds check, and the `?`s on
-        // `get_proofs_by_ys`, `add_saga`, `reserve_proofs`, `update_proofs` and
-        // `get_proofs_fee` (#2771).
         match self
             .prepare_with_proofs_inner(quote_id, proofs, options)
             .await
@@ -651,17 +660,13 @@ impl<'a> MeltSaga<'a, Initial> {
         }
     }
 
-    /// Body of [`prepare_with_proofs`](Self::prepare_with_proofs). Kept
-    /// separate so every error after the quote reservation is compensated by
-    /// the caller.
     async fn prepare_with_proofs_inner(
         &mut self,
         quote_id: &str,
         proofs: Proofs,
         options: MeltPrepareOptions,
     ) -> Result<MeltSaga<'a, Prepared>, Error> {
-        // Validate locked inputs before reserving the quote.
-        let quote_info = self.initialize_melt(quote_id).await?;
+        let quote_info = self.load_quote(quote_id).await?;
 
         let metadata = options.metadata;
 
@@ -670,10 +675,16 @@ impl<'a> MeltSaga<'a, Initial> {
             .amount
             .checked_add(quote_info.fee_reserve)
             .ok_or(Error::AmountOverflow)?;
-        if proofs_total < inputs_needed {
-            // The caller compensates, releasing the quote reserved by
-            // `initialize_melt`.
-            return Err(Error::InsufficientFunds);
+        ensure_cdk!(proofs_total >= inputs_needed, Error::InsufficientFunds);
+        let input_fee = self.wallet.get_proofs_fee(&proofs).await?.total;
+        let inputs_without_change = quote_info
+            .amount
+            .checked_add(input_fee)
+            .ok_or(Error::AmountOverflow)?;
+        if proofs_total > inputs_without_change {
+            self.wallet
+                .active_keyset_with_policy(self.state_data.keyset_policy)
+                .await?;
         }
 
         let operation_id = self.state_data.operation_id;
@@ -726,7 +737,8 @@ impl<'a> MeltSaga<'a, Initial> {
             }),
         );
 
-        // Save recovery information before the reservation can commit.
+        self.reserve_quote(&quote_info).await?;
+        // Persist recovery information before reserving proofs.
         self.wallet.localstore.add_saga(saga.clone()).await?;
 
         // Registered before reserving so a refused reservation still deletes
@@ -760,8 +772,6 @@ impl<'a> MeltSaga<'a, Initial> {
             .localstore
             .update_proofs(proofs_info, vec![])
             .await?;
-
-        let input_fee = self.wallet.get_proofs_fee(&proofs).await?.total;
 
         Ok(MeltSaga {
             wallet: self.wallet,
@@ -880,12 +890,8 @@ impl<'a> MeltSaga<'a, Prepared> {
         );
 
         let keyset_policy = self.state_data.keyset_policy;
-        let active_keyset_id = self
-            .wallet
-            .active_keyset_with_policy(keyset_policy)
-            .await?
-            .id;
         let mut final_proofs = self.state_data.proofs.clone();
+        let mut swap_keyset_id = None;
 
         // Handle proofs_to_swap based on skip_swap option
         if !self.state_data.proofs_to_swap.is_empty() {
@@ -913,6 +919,12 @@ impl<'a> MeltSaga<'a, Prepared> {
                     .ok_or(Error::AmountOverflow)?;
                 let mut target_swap_amount =
                     needed.checked_add(input_fee).ok_or(Error::AmountOverflow)?;
+                let active_keyset_id = self
+                    .wallet
+                    .active_keyset_with_policy(keyset_policy)
+                    .await?
+                    .id;
+                swap_keyset_id = Some(active_keyset_id);
                 let swap_output_fees = self
                     .wallet
                     .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
@@ -979,6 +991,22 @@ impl<'a> MeltSaga<'a, Prepared> {
             return Err(Error::InsufficientFunds);
         }
 
+        // Calculate change accounting for input fees before mutating proofs.
+        let change_amount = proofs_total - quote_info.amount - actual_input_fee;
+        let change_keyset_id = if change_amount > Amount::ZERO {
+            Some(match swap_keyset_id {
+                Some(id) => id,
+                None => {
+                    self.wallet
+                        .active_keyset_with_policy(keyset_policy)
+                        .await?
+                        .id
+                }
+            })
+        } else {
+            None
+        };
+
         // Set proofs to Pending state before making melt request
         let final_proof_ys = final_proofs.ys()?;
         let existing_proofs = self
@@ -1023,44 +1051,34 @@ impl<'a> MeltSaga<'a, Prepared> {
         )
         .await;
 
-        // Calculate change accounting for input fees
-        let change_amount = proofs_total - quote_info.amount - actual_input_fee;
+        let (premint_secrets, counter_start, counter_end) = match change_keyset_id {
+            Some(output_keyset_id) => {
+                let num_secrets =
+                    ((u64::from(change_amount) as f64).log2().ceil() as u64).max(1) as u32;
 
-        let premint_secrets = if change_amount <= Amount::ZERO {
-            PreMintSecrets::new(active_keyset_id)
-        } else {
-            let num_secrets =
-                ((u64::from(change_amount) as f64).log2().ceil() as u64).max(1) as u32;
+                let new_counter = self
+                    .wallet
+                    .localstore
+                    .increment_keyset_counter(&output_keyset_id, num_secrets)
+                    .await?;
 
-            let new_counter = self
-                .wallet
-                .localstore
-                .increment_keyset_counter(&active_keyset_id, num_secrets)
-                .await?;
+                let count = new_counter - num_secrets;
 
-            let count = new_counter - num_secrets;
+                let secrets = PreMintSecrets::from_seed_blank(
+                    output_keyset_id,
+                    count,
+                    &self.wallet.seed,
+                    change_amount,
+                )?;
 
-            PreMintSecrets::from_seed_blank(
-                active_keyset_id,
-                count,
-                &self.wallet.seed,
-                change_amount,
-            )?
+                (Some(secrets), Some(count), Some(new_counter))
+            }
+            None => (None, None, None),
         };
 
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
-
-        let change_blinded_messages = if change_amount > Amount::ZERO {
-            Some(premint_secrets.blinded_messages())
-        } else {
-            None
-        };
+        let change_blinded_messages = premint_secrets
+            .as_ref()
+            .map(PreMintSecrets::blinded_messages);
 
         let final_proof_ys = final_proofs.ys()?;
 
@@ -1068,8 +1086,8 @@ impl<'a> MeltSaga<'a, Prepared> {
         let mut saga = self.state_data.saga.clone();
         saga.update_state(WalletSagaState::Melt(MeltSagaState::MeltRequested));
         if let OperationData::Melt(ref mut data) = saga.data {
-            data.counter_start = Some(counter_start);
-            data.counter_end = Some(counter_end);
+            data.counter_start = counter_start;
+            data.counter_end = counter_end;
             data.change_amount = if change_amount > Amount::ZERO {
                 Some(change_amount)
             } else {
@@ -1197,11 +1215,11 @@ impl<'a> MeltSaga<'a, MeltRequested> {
         let request = MeltRequest::new(
             quote_info.id.clone(),
             self.state_data.final_proofs.clone(),
-            if self.state_data.premint_secrets.is_empty() {
-                None
-            } else {
-                Some(self.state_data.premint_secrets.blinded_messages())
-            },
+            self.state_data
+                .premint_secrets
+                .as_ref()
+                .filter(|secrets| !secrets.is_empty())
+                .map(PreMintSecrets::blinded_messages),
         )
         .prefer_async(true);
 
@@ -1293,7 +1311,7 @@ impl<'a> MeltSaga<'a, MeltRequested> {
                                 self.state_data.operation_id,
                                 &self.state_data.quote,
                                 &self.state_data.final_proofs,
-                                &self.state_data.premint_secrets,
+                                self.state_data.premint_secrets.as_ref(),
                                 standard_response.state,
                                 standard_response.payment_preimage,
                                 standard_response.change,
@@ -1351,7 +1369,7 @@ impl<'a> MeltSaga<'a, MeltRequested> {
                     self.state_data.operation_id,
                     &self.state_data.quote,
                     &self.state_data.final_proofs,
-                    &self.state_data.premint_secrets,
+                    self.state_data.premint_secrets.as_ref(),
                     melt_response.state(),
                     melt_response.payment_proof().map(|s| s.to_string()),
                     melt_response.change().cloned(),
@@ -1491,7 +1509,7 @@ impl<'a> MeltSaga<'a, PaymentPending> {
             self.state_data.operation_id,
             &self.state_data.quote,
             &self.state_data.final_proofs,
-            &self.state_data.premint_secrets,
+            self.state_data.premint_secrets.as_ref(),
             state,
             payment_proof,
             change,
@@ -1582,8 +1600,9 @@ mod tests {
     use crate::nuts::{BlindSignature, PreMintSecrets};
     use crate::wallet::saga::new_compensations;
     use crate::wallet::test_utils::{
-        create_test_db, create_test_wallet_with_mock, make_inactive_keyset, test_keyset,
-        test_keyset_id, test_melt_quote, test_mint_url, test_proof_info, MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
+        test_keyset, test_keyset_id, test_keyset_with_fee, test_melt_quote, test_mint_url,
+        test_proof_info, MockMintConnector,
     };
     use crate::wallet::MeltConfirmOptions;
     use crate::{Amount, Error};
@@ -2210,7 +2229,7 @@ mod tests {
             Uuid::new_v4(),
             &quote,
             &final_proofs,
-            &premint_secrets,
+            Some(&premint_secrets),
             MeltQuoteState::Paid,
             None,
             Some(oversized_change),
@@ -2247,7 +2266,7 @@ mod tests {
             Uuid::new_v4(),
             &quote,
             &final_proofs,
-            &premint_secrets,
+            Some(&premint_secrets),
             MeltQuoteState::Paid,
             None,
             Some(change),
@@ -2287,7 +2306,7 @@ mod tests {
                 Uuid::new_v4(),
                 &quote,
                 &final_proofs,
-                &premint_secrets,
+                Some(&premint_secrets),
                 MeltQuoteState::Paid,
                 None,
                 change,
@@ -2330,7 +2349,7 @@ mod tests {
             Uuid::new_v4(),
             &quote,
             &final_proofs,
-            &premint_secrets,
+            Some(&premint_secrets),
             MeltQuoteState::Paid,
             None,
             Some(change.clone()),
@@ -2391,7 +2410,7 @@ mod tests {
             Uuid::new_v4(),
             &quote,
             &final_proofs,
-            &premint_secrets,
+            Some(&premint_secrets),
             MeltQuoteState::Paid,
             None,
             Some(change),
@@ -2435,7 +2454,7 @@ mod tests {
             operation_id,
             &quote,
             &final_proofs,
-            &PreMintSecrets::new(keyset_id),
+            None,
             MeltQuoteState::Paid,
             Some("preimage123".to_string()),
             None,
@@ -2474,10 +2493,8 @@ mod tests {
         assert_eq!(stored_quote.payment_proof.as_deref(), Some("preimage123"));
     }
 
-    // Regression coverage for #2771 on the automatic-selection path: a wallet
-    // a few sats short fails at proof selection, after `initialize_melt`
-    // reserved the quote. The retry of the same quote must fail for the same
-    // reason, not with `QuoteAlreadyInUse`.
+    // Repeating a preparation with insufficient funds should still return
+    // InsufficientFunds and leave the quote available.
     #[tokio::test]
     async fn prepare_insufficient_funds_releases_the_quote() {
         let db = create_test_db().await;
@@ -2525,10 +2542,8 @@ mod tests {
         );
     }
 
-    // Regression coverage for #2771: a failed `prepare_with_proofs` must not
-    // leave the quote reserved. Before the fix, `initialize_melt` pinned the
-    // quote to the failed operation and the next prepare saw
-    // `QuoteAlreadyInUse` until startup recovery swept the orphan.
+    // Caller-supplied proofs that cannot cover a quote leave it available
+    // for another attempt.
     #[tokio::test]
     async fn prepare_with_proofs_insufficient_funds_releases_quote() {
         let db = create_test_db().await;
@@ -2601,5 +2616,262 @@ mod tests {
             "melt refused after swap: {:?}",
             result.err()
         );
+    }
+
+    async fn setup_melt_with_keysets(
+        keysets: Vec<crate::nuts::KeySet>,
+        stored_proof: Option<(crate::nuts::Id, u64)>,
+        quote_amount: u64,
+        fee_reserve: u64,
+    ) -> (
+        crate::Wallet,
+        Arc<dyn cdk_common::database::WalletDatabase<cdk_common::database::Error> + Send + Sync>,
+        Arc<MockMintConnector>,
+        String,
+    ) {
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+        if let Some((keyset_id, amount)) = stored_proof {
+            db.update_proofs(
+                vec![test_proof_info(keyset_id, amount, test_mint_url())],
+                vec![],
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut quote = test_melt_quote();
+        quote.amount = Amount::from(quote_amount);
+        quote.fee_reserve = Amount::from(fee_reserve);
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(keysets));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+
+        (wallet, db, mock, quote_id)
+    }
+
+    fn inactive_free_keyset() -> crate::nuts::KeySet {
+        let mut free = test_keyset_with_fee(0);
+        free.active = Some(false);
+        free
+    }
+
+    /// A melt that has to swap needs a keyset the mint would sign outputs on,
+    /// and the cached verdict that none exists is not final: an operator may
+    /// rotate behind an expired keyset.
+    #[tokio::test]
+    async fn prepare_melt_requiring_a_swap_refreshes_a_stale_expired_active_keyset() {
+        let expired = make_expired_keyset();
+        let spendable = make_inactive_keyset();
+        let (wallet, _db, mock, quote_id) = setup_melt_with_keysets(
+            vec![expired.clone(), spendable.clone()],
+            Some((spendable.id, 8)),
+            3,
+            0,
+        )
+        .await;
+        wallet.set_metadata_cache_ttl(None);
+        wallet
+            .keysets(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .unwrap();
+
+        let rotated = test_keyset();
+        let mut deactivated = expired;
+        deactivated.active = Some(false);
+        mock.set_mint_keys_response(Ok(vec![deactivated, spendable, rotated.clone()]));
+
+        let cached = wallet
+            .keysets(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .unwrap();
+        assert!(
+            cached.iter().all(|k| k.id != rotated.id),
+            "the cache has to still be stale for this to test anything"
+        );
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .expect("the rotation the mint published is reachable");
+
+        assert!(!prepared.state_data.proofs_to_swap.is_empty());
+    }
+
+    /// A mint that really has only an expired active keyset reports expiry.
+    #[tokio::test]
+    async fn prepare_melt_requiring_a_swap_reports_expiry_when_the_mint_confirms_it() {
+        let spendable = make_inactive_keyset();
+        let (wallet, _db, _mock, quote_id) = setup_melt_with_keysets(
+            vec![make_expired_keyset(), spendable.clone()],
+            Some((spendable.id, 8)),
+            3,
+            0,
+        )
+        .await;
+
+        assert!(matches!(
+            MeltSaga::new(&wallet)
+                .prepare(&quote_id, HashMap::new())
+                .await,
+            Err(Error::ExpiredKeyset)
+        ));
+    }
+
+    /// A melt whose inputs cover the quote exactly leaves no change, so it
+    /// builds no outputs and needs no keyset the mint would sign on.
+    #[tokio::test]
+    async fn exact_melt_without_change_does_not_need_a_signable_keyset() {
+        let free = inactive_free_keyset();
+        let (wallet, _db, _mock, quote_id) = setup_melt_with_keysets(
+            vec![make_expired_keyset(), free.clone()],
+            Some((free.id, 64)),
+            64,
+            0,
+        )
+        .await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert!(prepared.state_data.proofs_to_swap.is_empty());
+
+        let requested = prepared
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .expect("a melt that signs nothing must not need a signable keyset");
+
+        assert!(requested.state_data.premint_secrets.is_none());
+    }
+
+    #[tokio::test]
+    async fn exact_melt_with_input_fee_does_not_need_a_signable_keyset() {
+        let mut spendable = test_keyset_with_fee(1000);
+        spendable.active = Some(false);
+        let (wallet, _db, _mock, quote_id) = setup_melt_with_keysets(
+            vec![make_expired_keyset(), spendable.clone()],
+            Some((spendable.id, 64)),
+            63,
+            0,
+        )
+        .await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .expect("the selected proofs cover the melt and their input fee exactly");
+
+        assert!(prepared.proofs_to_swap().is_empty());
+        assert_eq!(prepared.input_fee(), Amount::from(1));
+        let requested = prepared
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .unwrap();
+        assert!(requested.state_data.premint_secrets.is_none());
+    }
+
+    /// Change does have to be signed, so the same wallet is refused once the
+    /// melt leaves a fee reserve to return, before reserving proofs or quote.
+    #[tokio::test]
+    async fn melt_with_change_is_refused_before_proofs_are_reserved() {
+        let free = inactive_free_keyset();
+        let (wallet, db, _mock, quote_id) = setup_melt_with_keysets(
+            vec![make_expired_keyset(), free.clone()],
+            Some((free.id, 74)),
+            64,
+            10,
+        )
+        .await;
+
+        let err = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .map(|_| ())
+            .expect_err("the mint has no keyset left to sign change on");
+        assert!(matches!(err, Error::ExpiredKeyset), "got: {err:?}");
+
+        assert_eq!(wallet.get_unspent_proofs().await.unwrap().len(), 1);
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(quote.used_by_operation.is_none());
+    }
+
+    #[tokio::test]
+    async fn confirm_melt_releases_reservations_if_the_change_keyset_is_deactivated() {
+        let mut active = test_keyset_with_fee(0);
+        let expired = make_expired_keyset();
+        let (wallet, db, mock, quote_id) = setup_melt_with_keysets(
+            vec![active.clone(), expired.clone()],
+            Some((active.id, 64)),
+            60,
+            4,
+        )
+        .await;
+
+        let prepared = wallet
+            .prepare_melt(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        let operation_id = prepared.operation_id();
+        active.active = Some(false);
+        mock.set_mint_keys_response(Ok(vec![active, expired]));
+        wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+        assert!(matches!(
+            prepared.confirm().await,
+            Err(Error::ExpiredKeyset)
+        ));
+        assert!(mock.last_post_melt_request().is_none());
+        assert_eq!(wallet.get_unspent_proofs().await.unwrap().len(), 1);
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(quote.used_by_operation.is_none());
+    }
+
+    /// Caller-supplied inputs take the same refusal, since a melt that returns
+    /// change signs it on the wallet's active keyset either way.
+    #[tokio::test]
+    async fn melt_with_proofs_and_change_is_refused_before_proofs_are_reserved() {
+        let free = inactive_free_keyset();
+        let proof_info = test_proof_info(free.id, 74, test_mint_url());
+        let proof_y = proof_info.y;
+        let (wallet, db, _mock, quote_id) =
+            setup_melt_with_keysets(vec![make_expired_keyset(), free], None, 64, 10).await;
+
+        let err = MeltSaga::new(&wallet)
+            .prepare_with_proofs(
+                &quote_id,
+                vec![proof_info.proof],
+                MeltPrepareOptions::default(),
+            )
+            .await
+            .map(|_| ())
+            .expect_err("the mint has no keyset left to sign change on");
+        assert!(matches!(err, Error::ExpiredKeyset), "got: {err:?}");
+
+        assert!(db.get_proofs_by_ys(vec![proof_y]).await.unwrap().is_empty());
+        let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+        assert!(quote.used_by_operation.is_none());
+    }
+
+    /// Inputs that cover the quote and their own fee leave no change, so
+    /// caller-supplied proofs are accepted on a wallet whose only active
+    /// keyset has expired.
+    #[tokio::test]
+    async fn melt_with_proofs_and_no_change_does_not_need_a_signable_keyset() {
+        let free = inactive_free_keyset();
+        let proof = test_proof_info(free.id, 64, test_mint_url()).proof;
+        let (wallet, _db, _mock, quote_id) =
+            setup_melt_with_keysets(vec![make_expired_keyset(), free], None, 64, 0).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare_with_proofs(&quote_id, vec![proof], MeltPrepareOptions::default())
+            .await
+            .expect("a melt that leaves no change must not need a signable keyset");
+
+        assert!(prepared.state_data.proofs_to_swap.is_empty());
     }
 }

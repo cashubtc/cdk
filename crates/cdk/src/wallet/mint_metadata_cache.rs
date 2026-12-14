@@ -499,6 +499,17 @@ impl MintMetadataCache {
         storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
         client: &Arc<dyn MintConnector + Send + Sync>,
     ) -> Result<Arc<MintMetadata>, Error> {
+        self.load_with_refresh_status(storage, client)
+            .await
+            .map(|(metadata, _)| metadata)
+    }
+
+    /// Return metadata and whether this load already attempted a network refresh.
+    pub(super) async fn load_with_refresh_status(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+    ) -> Result<(Arc<MintMetadata>, bool), Error> {
         let cached_metadata = self.metadata.load().clone();
         let storage_id = Self::arc_pointer_id(storage);
         let ttl = *self.ttl.read();
@@ -522,21 +533,21 @@ impl MintMetadataCache {
                 self.database_sync(storage.clone(), cached_metadata.clone())
                     .await;
             }
-            return Ok(cached_metadata);
+            return Ok((cached_metadata, false));
         }
 
         // In-memory cache was empty (not just stale) — try database before network
         if !cached_metadata.status.is_populated {
             if let Ok(metadata) = self.load_from_db(storage).await {
                 if metadata.status.is_populated {
-                    return Ok(metadata);
+                    return Ok((metadata, false));
                 }
             }
         }
 
         // Cache was stale (TTL expired) or neither cache nor DB had data — fetch from mint
         match self.load_from_mint(storage, client).await {
-            Ok(metadata) => Ok(metadata),
+            Ok(metadata) => Ok((metadata, true)),
             Err(e) if cached_metadata.status.is_populated => {
                 // Network failed but we have usable stale data — return it
                 tracing::warn!(
@@ -544,7 +555,7 @@ impl MintMetadataCache {
                     self.mint_url,
                     e
                 );
-                Ok(cached_metadata)
+                Ok((cached_metadata, true))
             }
             Err(e) => Err(e),
         }
