@@ -366,7 +366,9 @@ impl BlindedMessage {
         secret: &Secret,
         r: &BlindingFactor,
     ) -> Result<Self, crate::dhke::Error> {
-        let mut output = Self::new(amount, id, point);
+        let output = Self::new(amount, id, point);
+        #[cfg(not(feature = "nut501"))]
+        let _ = (secret, r);
         if id.get_version() == KeySetVersion::Version03 {
             #[cfg(feature = "nut501")]
             {
@@ -377,9 +379,11 @@ impl BlindedMessage {
                     .v3_point()
                     .map_err(|_| super::nut501::Error::Structure)?
                     .to_bytes();
+                let mut output = output;
                 output.b_pq = Some(pq::Bytes(
                     vole_mole_cashu::blind(&x, pq.bytes()).map_err(super::nut501::Error::from)?,
                 ));
+                return Ok(output);
             }
             #[cfg(not(feature = "nut501"))]
             return Err(crate::dhke::Error::TokenNotVerified);

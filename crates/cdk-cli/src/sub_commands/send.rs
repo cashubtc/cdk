@@ -267,7 +267,7 @@ pub async fn send(
 
     match sub_command_args.v3 {
         true => {
-            println!("{}", token.to_v3_string());
+            println!("{}", token.to_v3_string()?);
         }
         false => {
             println!("{token}");

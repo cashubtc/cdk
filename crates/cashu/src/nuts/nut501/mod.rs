@@ -489,17 +489,10 @@ impl Keys {
 
     /// Verify an individual transfer with this authenticated set of mint keys.
     pub fn verify_hybrid_transfer(&self, proof: &super::nut00::Proof) -> Result<(), Error> {
-        let ks = self.hybrid_keyset(proof.keyset_id)?;
-        let note = Note {
-            id: ks.id,
-            amount: proof.amount,
-            secret: proof.secret.v3_point().map_err(|_| Error::Structure)?,
-            c: proof.c.as_bls()?,
-        };
-        batch::verify(
-            &[(&ks, note)],
-            proof.c_pq.as_ref().ok_or(Error::Structure)?.bytes(),
-        )
+        if proof.keyset_id.get_version() != KeySetVersion::Version03 {
+            return Err(Error::Keyset);
+        }
+        batch::verify_transfer_inputs(std::slice::from_ref(proof), |_| Some(self.clone()))
     }
 
     fn hybrid_keyset(&self, id: super::nut02::Id) -> Result<Keyset, Error> {
@@ -510,12 +503,12 @@ impl Keys {
         })
     }
 
-    pub(crate) fn finish_hybrid(
+    fn open_hybrid_promise(
         &self,
         sig: &super::nut00::BlindSignature,
         r: &super::nut01::BlindingFactor,
         secret: &crate::secret::Secret,
-    ) -> Result<super::nut00::pq::TransferProof, Error> {
+    ) -> Result<(Keyset, IssuedNote), Error> {
         let super::nut01::BlindingFactor::Hybrid(r, r_pq) = r else {
             return Err(Error::Structure);
         };
@@ -536,6 +529,35 @@ impl Keys {
                 c_pq: sig.c_pq.as_ref().ok_or(Error::Structure)?.0,
             },
         )?;
+        Ok((ks, note))
+    }
+
+    /// Prove a selected, ordered set of outputs while the wallet still holds
+    /// their blinding factors and blind signatures.
+    pub fn prove_hybrid_outputs<'a>(
+        &self,
+        outputs: impl IntoIterator<
+            Item = (
+                &'a super::BlindSignature,
+                &'a super::BlindingFactor,
+                &'a crate::secret::Secret,
+            ),
+        >,
+    ) -> Result<Vec<u8>, Error> {
+        let notes = outputs
+            .into_iter()
+            .map(|(sig, r, secret)| self.open_hybrid_promise(sig, r, secret))
+            .collect::<Result<Vec<_>, _>>()?;
+        batch::prove(&notes.iter().map(|(k, n)| (k, n)).collect::<Vec<_>>())
+    }
+
+    pub(crate) fn finish_hybrid(
+        &self,
+        sig: &super::nut00::BlindSignature,
+        r: &super::nut01::BlindingFactor,
+        secret: &crate::secret::Secret,
+    ) -> Result<super::nut00::pq::TransferProof, Error> {
+        let (ks, note) = self.open_hybrid_promise(sig, r, secret)?;
         let proof = batch::prove(&[(&ks, &note)])?;
         super::nut00::pq::TransferProof::standalone(proof).map_err(|_| Error::Structure)
     }
