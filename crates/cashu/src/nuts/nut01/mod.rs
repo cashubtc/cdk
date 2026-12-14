@@ -171,7 +171,7 @@ impl From<MintKeys> for Keys {
                 .map(|(amount, keypair)| (amount, keypair.public_key))
                 .collect(),
             #[cfg(feature = "nut501")]
-            keys.1.map(|k| k.public.clone()),
+            keys.1.map(|k| std::sync::Arc::clone(&k.public)),
         )
     }
 }

@@ -609,7 +609,7 @@ impl TokenV4 {
                     (true, p) => {
                         if let Some(p) = p {
                             if p.position() != Some(covered)
-                                || self.pq.as_deref().map(|v| v.as_slice()) != Some(p.bytes())
+                                || self.pq.as_deref().map(Vec::as_slice) != Some(p.bytes())
                             {
                                 return Err(Error::UnsupportedToken);
                             }
