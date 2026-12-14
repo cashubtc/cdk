@@ -23,6 +23,7 @@ bitcoin.workspace = true
 ciborium.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
+serde_ignored.workspace = true
 ur.workspace = true
 lightning-invoice.workspace = true
 lightning.workspace = true
