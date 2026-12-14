@@ -731,6 +731,87 @@ mod test {
     wallet_db_test!(provide_wallet_db);
 
     #[tokio::test]
+    async fn large_wallet_balance_filter_uses_one_snapshot() {
+        use cdk_common::database::{BalanceKeysetFilter, WalletDatabase};
+        use cdk_common::{Id, State};
+
+        let schema = format!("test_balance_snapshot_{}", uuid::Uuid::new_v4().simple());
+        let db = provide_wallet_db(schema.clone()).await;
+        let writer = raw_client().await;
+        writer
+            .batch_execute(&format!(
+                "SET search_path TO {schema};
+                 INSERT INTO proof (y, mint_url, state, unit, amount, keyset_id, secret, c)
+                 VALUES ('\\x01', 'https://mint.example.com', 'UNSPENT', 'sat',
+                         100, '0000000000000001', 'kept', '\\x01'),
+                        ('\\x02', 'https://mint.example.com', 'UNSPENT', 'sat',
+                         200, '00ffffffffff0000', 'excluded', '\\x02');
+                 ALTER TABLE proof RENAME TO proof_rows;
+                 CREATE VIEW proof AS
+                     SELECT mint_url, state, unit, amount,
+                            CASE WHEN keyset_id = '00ffffffffff0000'
+                                 THEN keyset_id || (SELECT '' FROM pg_advisory_xact_lock(
+                                     hashtextextended(current_schema(), 0)))
+                                 ELSE keyset_id END AS keyset_id
+                     FROM proof_rows;
+                 SELECT pg_advisory_lock(hashtextextended(current_schema(), 0));"
+            ))
+            .await
+            .unwrap();
+
+        let excluded = (0..501)
+            .map(|i| format!("00ffffffffff{i:04x}").parse::<Id>().unwrap())
+            .collect();
+        let balance = db.get_balance(
+            None,
+            None,
+            Some(vec![State::Unspent]),
+            Some(BalanceKeysetFilter::Exclude(excluded)),
+        );
+        let move_proof_out_of_balance = async {
+            // Wait until the balance query reaches the excluded row.
+            // Commit the update before letting the query finish.
+            loop {
+                let waiting: bool = writer
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT FROM pg_locks
+                             WHERE locktype = 'advisory' AND NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                         )",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            writer
+                .batch_execute("UPDATE proof_rows SET state = 'SPENT' WHERE secret = 'excluded'")
+                .await
+                .unwrap();
+            writer
+                .batch_execute("SELECT pg_advisory_unlock(hashtextextended(current_schema(), 0))")
+                .await
+                .unwrap();
+        };
+        let (balance, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(balance, move_proof_out_of_balance)
+        })
+        .await
+        .expect("the balance query and concurrent update finish");
+
+        writer
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(balance.unwrap(), 100);
+    }
+
+    #[tokio::test]
     async fn wallet_update_proofs_duplicate_y() {
         let test_id = format!(
             "test_wallet_update_proofs_duplicate_y_{}",

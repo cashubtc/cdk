@@ -19,6 +19,60 @@ use crate::wallet::{
 #[cfg(feature = "test")]
 pub mod test;
 
+/// Keyset ID filter applied when aggregating proof balances.
+///
+/// An empty [`Include`](Self::Include) list matches no proofs, so the balance
+/// is zero. An empty [`Exclude`](Self::Exclude) list excludes nothing, so it is
+/// the same as passing no filter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BalanceKeysetFilter {
+    /// Count only proofs belonging to one of these keyset IDs.
+    Include(Vec<Id>),
+    /// Count all proofs except those belonging to one of these keyset IDs.
+    Exclude(Vec<Id>),
+}
+
+impl BalanceKeysetFilter {
+    /// Returns true if a proof on `keyset_id` matches this filter.
+    pub fn matches(&self, keyset_id: &Id) -> bool {
+        match self {
+            Self::Include(ids) => ids.contains(keyset_id),
+            Self::Exclude(ids) => !ids.contains(keyset_id),
+        }
+    }
+}
+
+/// Fallback [`Database::get_balance`] implementation for backends without native
+/// aggregation: fetches matching proofs and sums them with `keyset_filter`.
+pub async fn get_balance_from_proofs<DB, Err>(
+    db: &DB,
+    mint_url: Option<MintUrl>,
+    unit: Option<CurrencyUnit>,
+    state: Option<Vec<State>>,
+    keyset_filter: Option<BalanceKeysetFilter>,
+) -> Result<u64, Err>
+where
+    DB: Database<Err> + ?Sized,
+    Err: Into<Error> + From<Error>,
+{
+    if matches!(&keyset_filter, Some(BalanceKeysetFilter::Include(ids)) if ids.is_empty()) {
+        return Ok(0);
+    }
+    let proofs = db.get_proofs(mint_url, unit, state, None).await?;
+    proofs
+        .iter()
+        .filter(|p| {
+            keyset_filter
+                .as_ref()
+                .is_none_or(|f| f.matches(&p.proof.keyset_id))
+        })
+        .try_fold(0u64, |total, proof| {
+            total
+                .checked_add(u64::from(proof.proof.amount))
+                .ok_or_else(|| Error::AmountOverflow.into())
+        })
+}
+
 /// Wallet Database trait
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -79,12 +133,22 @@ where
     /// Get proofs by Y values
     async fn get_proofs_by_ys(&self, ys: Vec<PublicKey>) -> Result<Vec<ProofInfo>, Err>;
 
-    /// Get balance
+    /// Get balance, optionally filtered by keyset IDs.
+    ///
+    /// Filtering in storage lets callers aggregate both spendable balances
+    /// (`Exclude`) and expired balances (`Include`) without loading every
+    /// stored proof row into memory. Backends without native aggregation can
+    /// delegate to [`get_balance_from_proofs`].
+    ///
+    /// Implementations must return zero for `Include` with an empty list and
+    /// must treat `Exclude` with an empty list like `None`. Duplicate IDs in
+    /// either list must not change the result.
     async fn get_balance(
         &self,
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, Err>;
 
     /// Get transaction from storage

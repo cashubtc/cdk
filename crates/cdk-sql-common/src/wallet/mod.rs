@@ -1,12 +1,12 @@
 //! SQLite Wallet Database
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Write as _};
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use bitcoin::bip32::DerivationPath;
-use cdk_common::database::{ConversionError, Error, WalletDatabase};
+use cdk_common::database::{BalanceKeysetFilter, ConversionError, Error, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{MeltQuoteState, MintQuoteState};
 use cdk_common::secret::Secret;
@@ -138,6 +138,47 @@ where
         }
 
         Ok(())
+    }
+
+    fn balance_query(
+        mint_url: Option<MintUrl>,
+        unit: Option<CurrencyUnit>,
+        states: Vec<String>,
+        keyset_clause: Option<&str>,
+    ) -> Result<Statement, database::Error> {
+        let mut query_str =
+            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
+        let mut where_clauses = Vec::new();
+
+        if mint_url.is_some() {
+            where_clauses.push("mint_url = :mint_url");
+        }
+        if unit.is_some() {
+            where_clauses.push("unit = :unit");
+        }
+        if !states.is_empty() {
+            where_clauses.push("state IN (:states)");
+        }
+        if let Some(clause) = keyset_clause {
+            where_clauses.push(clause);
+        }
+
+        if !where_clauses.is_empty() {
+            query_str.push_str(" WHERE ");
+            query_str.push_str(&where_clauses.join(" AND "));
+        }
+
+        let mut q = query(&query_str)?;
+        if let Some(mint_url) = mint_url {
+            q = q.bind("mint_url", mint_url.to_string());
+        }
+        if let Some(unit) = unit {
+            q = q.bind("unit", unit.to_string());
+        }
+        if !states.is_empty() {
+            q = q.bind_vec("states", states)?;
+        }
+        Ok(q)
     }
 }
 
@@ -599,63 +640,75 @@ where
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         states: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, database::Error> {
-        let conn = self.pool.acquire().await?;
+        // Stay comfortably below SQLite's legacy 999 bind-parameter limit.
+        const MAX_KEYSET_BINDS: usize = 500;
 
-        let mut query_str =
-            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
-        let mut where_clauses = Vec::new();
         let states = states
             .unwrap_or_default()
             .into_iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>();
+            .map(|state| state.to_string())
+            .collect();
 
-        if mint_url.is_some() {
-            where_clauses.push("mint_url = :mint_url");
-        }
-        if unit.is_some() {
-            where_clauses.push("unit = :unit");
-        }
-        if !states.is_empty() {
-            where_clauses.push("state IN (:states)");
-        }
+        let q = match keyset_filter {
+            Some(BalanceKeysetFilter::Include(ids)) if ids.is_empty() => return Ok(0),
+            Some(BalanceKeysetFilter::Exclude(ids)) if ids.is_empty() => {
+                Self::balance_query(mint_url, unit, states, None)?
+            }
+            Some(filter) => {
+                let (include, ids) = match filter {
+                    BalanceKeysetFilter::Include(ids) => (true, ids),
+                    BalanceKeysetFilter::Exclude(ids) => (false, ids),
+                };
+                let keyset_ids: Vec<String> = ids
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect();
 
-        if !where_clauses.is_empty() {
-            query_str.push_str(" WHERE ");
-            query_str.push_str(&where_clauses.join(" AND "));
-        }
-
-        let mut q = query(&query_str)?;
-
-        if let Some(ref mint_url) = mint_url {
-            q = q.bind("mint_url", mint_url.to_string());
-        }
-        if let Some(ref unit) = unit {
-            q = q.bind("unit", unit.to_string());
-        }
-
-        if !states.is_empty() {
-            q = q.bind_vec("states", states)?;
-        }
-
-        let balance = q
-            .pluck(&conn)
-            .await?
-            .map(|n| {
-                // SQLite SUM returns INTEGER which we need to convert to u64
-                match n {
-                    crate::stmt::Column::Integer(i) => Ok(u64::try_from(i)?),
-                    _ => Err(Error::Database(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid balance type",
-                    )))),
+                if keyset_ids.len() <= MAX_KEYSET_BINDS {
+                    let clause = if include {
+                        "keyset_id IN (:keyset_ids)"
+                    } else {
+                        "keyset_id NOT IN (:keyset_ids)"
+                    };
+                    Self::balance_query(mint_url, unit, states, Some(clause))?
+                        .bind_vec("keyset_ids", keyset_ids)?
+                } else {
+                    // Each backend can match a delimited list in one statement.
+                    // Keyset IDs are hex strings, so commas delimit complete IDs.
+                    let (clause, list) = match (RM::Connection::name(), include) {
+                        ("postgres", true) => (
+                            "keyset_id = ANY(string_to_array(:keyset_ids, ','))",
+                            keyset_ids.join(","),
+                        ),
+                        ("postgres", false) => (
+                            "keyset_id <> ALL(string_to_array(:keyset_ids, ','))",
+                            keyset_ids.join(","),
+                        ),
+                        (_, true) => (
+                            "instr(:keyset_ids, ',' || keyset_id || ',') > 0",
+                            format!(",{},", keyset_ids.join(",")),
+                        ),
+                        (_, false) => (
+                            "instr(:keyset_ids, ',' || keyset_id || ',') = 0",
+                            format!(",{},", keyset_ids.join(",")),
+                        ),
+                    };
+                    Self::balance_query(mint_url, unit, states, Some(clause))?
+                        .bind("keyset_ids", list)
                 }
-            })
-            .transpose()?
-            .unwrap_or(0);
+            }
+            None => Self::balance_query(mint_url, unit, states, None)?,
+        };
 
-        Ok(balance)
+        let conn = self.pool.acquire().await?;
+        match q.pluck(&conn).await? {
+            Some(total) => Ok(column_as_number!(total)),
+            None => Ok(0),
+        }
     }
 
     #[instrument(skip(self))]

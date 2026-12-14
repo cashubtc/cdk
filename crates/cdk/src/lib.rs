@@ -11,7 +11,7 @@ pub mod cdk_database {
     #[cfg(feature = "mint")]
     pub use cdk_common::database::MintAuthDatabase;
     #[cfg(feature = "wallet")]
-    pub use cdk_common::database::WalletDatabase;
+    pub use cdk_common::database::{BalanceKeysetFilter, WalletDatabase};
     #[cfg(feature = "mint")]
     pub use cdk_common::database::{
         KVStore, KVStoreCompareAndSwap, KVStoreDatabase, KVStoreTransaction, MintDatabase,
