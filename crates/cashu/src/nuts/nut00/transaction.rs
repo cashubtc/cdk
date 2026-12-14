@@ -15,6 +15,8 @@ use super::tlv::{self, encode_uint, write_record};
 use super::{BlindedMessage, Proof};
 use crate::nuts::nut01::{DhkePoint, ProofId, PublicKey};
 use crate::nuts::nut02::Id;
+#[cfg(feature = "nut501")]
+use crate::nuts::nut501::{self, KeysetId};
 use crate::util::tagged_hash::tagged_hash_parts;
 use crate::Amount;
 
@@ -98,6 +100,14 @@ pub enum TransactionInput {
         /// Unblinded signature
         c: DhkePoint,
     },
+    /// A hybrid proof with its standalone or batch proof digest (container `0x11`).
+    #[cfg(feature = "nut501")]
+    HybridProof {
+        /// Amount and authenticated keyset, secret and classical signature.
+        note: nut501::Note,
+        /// SHA-256 of the proof covering this input.
+        proof_digest: Digest,
+    },
     /// A paid mint quote (container `0x12`)
     MintQuote {
         /// Amount this transaction issues against the quote
@@ -136,6 +146,8 @@ impl TransactionInput {
     fn container_type(&self) -> u8 {
         match self {
             Self::Proof { .. } => PROOF_INPUT,
+            #[cfg(feature = "nut501")]
+            Self::HybridProof { .. } => PROOF_INPUT,
             Self::MintQuote { .. } => MINT_QUOTE_INPUT,
         }
     }
@@ -153,6 +165,14 @@ impl TransactionInput {
                 write_record(&mut fields, 0x02, &keyset_id.to_bytes())?;
                 write_record(&mut fields, 0x03, y.as_bytes())?;
                 write_record(&mut fields, 0x04, &c.to_bytes())?;
+            }
+            #[cfg(feature = "nut501")]
+            Self::HybridProof { note, proof_digest } => {
+                write_record(&mut fields, 0x01, &encode_uint(note.amount.to_u64()))?;
+                write_record(&mut fields, 0x02, note.id.as_bytes())?;
+                write_record(&mut fields, 0x03, note.y().as_bytes())?;
+                write_record(&mut fields, 0x04, &note.c.to_bytes())?;
+                write_record(&mut fields, 0x05, proof_digest)?;
             }
             Self::MintQuote {
                 amount,
@@ -182,6 +202,18 @@ pub enum TransactionOutput {
         /// `SHA256(B_)` over the point in its keyset's encoding
         b_hash: Digest,
     },
+    /// A hybrid blinded message (container `0x21`).
+    #[cfg(feature = "nut501")]
+    HybridBlindedMessage {
+        /// Amount, or zero for a blank.
+        amount: Amount,
+        /// Full V4 keyset ID.
+        keyset_id: KeysetId,
+        /// SHA-256 of the compressed classical commitment.
+        b_hash: Digest,
+        /// Raw PQ commitment.
+        b_pq: [u8; 32],
+    },
     /// A melt quote (container `0x22`)
     MeltQuote {
         /// The quote's amount plus the fee reserve the request selects
@@ -194,6 +226,17 @@ pub enum TransactionOutput {
 }
 
 impl TransactionOutput {
+    /// Commit to both halves of a V4 output.
+    #[cfg(feature = "nut501")]
+    pub fn from_hybrid_output(output: &nut501::wire::BlindedMessage) -> Self {
+        Self::HybridBlindedMessage {
+            amount: output.amount,
+            keyset_id: output.id,
+            b_hash: Sha256Hash::hash(&output.b.to_bytes()).to_byte_array(),
+            b_pq: output.b_pq,
+        }
+    }
+
     /// The output of a blinded message, exactly as it appears in the request
     pub fn from_blinded_message(output: &BlindedMessage) -> Self {
         Self::BlindedMessage {
@@ -206,6 +249,8 @@ impl TransactionOutput {
     fn container_type(&self) -> u8 {
         match self {
             Self::BlindedMessage { .. } => BLINDED_MESSAGE_OUTPUT,
+            #[cfg(feature = "nut501")]
+            Self::HybridBlindedMessage { .. } => BLINDED_MESSAGE_OUTPUT,
             Self::MeltQuote { .. } => MELT_QUOTE_OUTPUT,
         }
     }
@@ -221,6 +266,18 @@ impl TransactionOutput {
                 write_record(&mut fields, 0x01, &encode_uint(amount.to_u64()))?;
                 write_record(&mut fields, 0x02, &keyset_id.to_bytes())?;
                 write_record(&mut fields, 0x03, b_hash)?;
+            }
+            #[cfg(feature = "nut501")]
+            Self::HybridBlindedMessage {
+                amount,
+                keyset_id,
+                b_hash,
+                b_pq,
+            } => {
+                write_record(&mut fields, 0x01, &encode_uint(amount.to_u64()))?;
+                write_record(&mut fields, 0x02, keyset_id.as_bytes())?;
+                write_record(&mut fields, 0x03, b_hash)?;
+                write_record(&mut fields, 0x04, b_pq)?;
             }
             Self::MeltQuote {
                 amount,
@@ -309,24 +366,35 @@ impl Transaction {
         let mut mint_quotes = HashSet::new();
         let mut melt_quotes = HashSet::new();
         for input in &inputs {
-            let fresh = match input {
-                TransactionInput::Proof { y, .. } => ys.insert(y.as_bytes()),
-                TransactionInput::MintQuote { quote_id, .. } => {
-                    mint_quotes.insert(quote_id.as_str())
+            match input {
+                TransactionInput::Proof { y, .. } if !ys.insert(*y) => {
+                    return Err(Error::DuplicateProof)
                 }
-            };
-            if !fresh {
-                return Err(match input {
-                    TransactionInput::Proof { .. } => Error::DuplicateProof,
-                    TransactionInput::MintQuote { .. } => Error::DuplicateQuote,
-                });
+                #[cfg(feature = "nut501")]
+                TransactionInput::HybridProof { note, .. } if !ys.insert(note.y()) => {
+                    return Err(Error::DuplicateProof)
+                }
+                TransactionInput::MintQuote { quote_id, .. }
+                    if !mint_quotes.insert(quote_id.as_str()) =>
+                {
+                    return Err(Error::DuplicateQuote)
+                }
+                _ => {}
             }
         }
         let mut b_hashes = HashSet::new();
+        #[cfg(feature = "nut501")]
+        let mut pq_commitments = HashSet::new();
         for output in &outputs {
             match output {
                 TransactionOutput::BlindedMessage { b_hash, .. } => {
                     if !b_hashes.insert(b_hash) {
+                        return Err(Error::DuplicateOutput);
+                    }
+                }
+                #[cfg(feature = "nut501")]
+                TransactionOutput::HybridBlindedMessage { b_hash, b_pq, .. } => {
+                    if !b_hashes.insert(b_hash) || !pq_commitments.insert(b_pq) {
                         return Err(Error::DuplicateOutput);
                     }
                 }
