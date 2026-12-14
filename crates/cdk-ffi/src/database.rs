@@ -14,13 +14,42 @@ use crate::postgres::WalletPostgresDatabase;
 use crate::sqlite::WalletSqliteDatabase;
 use crate::types::*;
 
-// Keep foreign callback and conversion failures in the existing database error
-// category, preserving their display text at the Rust database boundary.
+// Preserve structured database errors that wallet sagas inspect across the FFI
+// bridge while falling back to `Error::Database` with the error's display text
+// for all other failures.
 fn into_database_error<E>(error: E) -> cdk::cdk_database::Error
 where
-    E: std::fmt::Display,
+    E: Into<FfiError>,
 {
-    cdk::cdk_database::Error::Database(error.to_string().into())
+    let ffi_error = error.into();
+    match ffi_error {
+        FfiError::QuoteAlreadyInUse { .. } => cdk::cdk_database::Error::QuoteAlreadyInUse,
+        FfiError::UnknownQuote { .. } => cdk::cdk_database::Error::UnknownQuote,
+        FfiError::UnknownKeyset { .. } => cdk::cdk_database::Error::InvalidKeysetId,
+        FfiError::TokenPending { code, .. }
+            if code == u32::from(cdk_common::error::ErrorCode::OutputsPending.to_code()) =>
+        {
+            cdk::cdk_database::Error::BlindedMessagePending
+        }
+        FfiError::Parse {
+            ref target,
+            ref error_message,
+        } if target == "kvstore_key" => {
+            cdk::cdk_database::Error::KVStoreInvalidKey(error_message.clone())
+        }
+        FfiError::Parse {
+            ref target,
+            ref error_message,
+        } if target == "uuid" => cdk::cdk_database::Error::InvalidUuid(error_message.clone()),
+        other => cdk::cdk_database::Error::Database(other.to_string().into()),
+    }
+}
+
+fn map_db_error<E>(error: E) -> FfiError
+where
+    E: Into<cdk_common::database::Error>,
+{
+    FfiError::from(error.into())
 }
 
 /// FFI-compatible wallet database trait with all read and write operations
@@ -1146,7 +1175,7 @@ where
             .get_proofs_by_ys(cdk_ys)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         Ok(result.into_iter().map(Into::into).collect())
     }
@@ -1158,7 +1187,7 @@ where
             .get_mint(cdk_mint_url)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1168,7 +1197,7 @@ where
             .get_mints()
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result
             .into_iter()
             .map(|(k, v)| (k.into(), v.map(Into::into)))
@@ -1185,7 +1214,7 @@ where
             .get_mint_keysets(cdk_mint_url)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(|keysets| keysets.into_iter().map(Into::into).collect()))
     }
 
@@ -1196,7 +1225,7 @@ where
             .get_keyset_by_id(&cdk_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1206,7 +1235,7 @@ where
             .get_mint_quote(&quote_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(|q| q.into()))
     }
 
@@ -1216,7 +1245,7 @@ where
             .get_mint_quotes()
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.into_iter().map(|q| q.into()).collect())
     }
 
@@ -1226,7 +1255,7 @@ where
             .get_unissued_mint_quotes()
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.into_iter().map(|q| q.into()).collect())
     }
 
@@ -1236,7 +1265,7 @@ where
             .get_melt_quote(&quote_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(|q| q.into()))
     }
 
@@ -1246,7 +1275,7 @@ where
             .get_melt_quotes()
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.into_iter().map(|q| q.into()).collect())
     }
 
@@ -1257,7 +1286,7 @@ where
             .get_keys(&cdk_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1285,7 +1314,7 @@ where
             .get_proofs(cdk_mint_url, cdk_unit, cdk_state, cdk_spending_conditions)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         Ok(result.into_iter().map(Into::into).collect())
     }
@@ -1306,7 +1335,7 @@ where
             .get_balance(cdk_mint_url, cdk_unit, cdk_state, cdk_keyset_filter)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn get_transaction(
@@ -1319,7 +1348,7 @@ where
             .get_transaction(cdk_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1338,7 +1367,7 @@ where
             .list_transactions(cdk_mint_url, cdk_direction, cdk_unit)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         Ok(result.into_iter().map(Into::into).collect())
     }
@@ -1353,7 +1382,7 @@ where
             .kv_read(&primary_namespace, &secondary_namespace, &key)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn kv_list(
@@ -1365,7 +1394,7 @@ where
             .kv_list(&primary_namespace, &secondary_namespace)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_p2pk_key(
@@ -1379,14 +1408,14 @@ where
         use cdk_common::bitcoin::bip32::DerivationPath;
 
         let cdk_pubkey: cdk::nuts::PublicKey = pubkey.try_into()?;
-        let cdk_derivation_path =
-            DerivationPath::from_str(&derivation_path).map_err(FfiError::internal)?;
+        let cdk_derivation_path = DerivationPath::from_str(&derivation_path)
+            .map_err(|e| FfiError::parse_error("derivation_path", e))?;
 
         self.inner
             .add_p2pk_key(&cdk_pubkey, cdk_derivation_path, derivation_index)
             .compat()
             .await
-            .map_err(FfiError::database)
+            .map_err(map_db_error)
     }
 
     async fn get_p2pk_key(&self, pubkey: PublicKey) -> Result<Option<P2PKSigningKey>, FfiError> {
@@ -1396,7 +1425,7 @@ where
             .get_p2pk_key(&cdk_pubkey)
             .compat()
             .await
-            .map_err(FfiError::database)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1406,7 +1435,7 @@ where
             .list_p2pk_keys()
             .compat()
             .await
-            .map_err(FfiError::database)?;
+            .map_err(map_db_error)?;
         Ok(result.into_iter().map(Into::into).collect())
     }
 
@@ -1416,7 +1445,7 @@ where
             .latest_p2pk()
             .compat()
             .await
-            .map_err(FfiError::database)?;
+            .map_err(map_db_error)?;
         Ok(result.map(Into::into))
     }
 
@@ -1431,7 +1460,7 @@ where
             .kv_write(&primary_namespace, &secondary_namespace, &key, &value)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn kv_remove(
@@ -1444,7 +1473,7 @@ where
             .kv_remove(&primary_namespace, &secondary_namespace, &key)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     // ========== Write methods ==========
@@ -1466,7 +1495,7 @@ where
             .update_proofs(cdk_added, cdk_removed_ys)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn update_proofs_state(
@@ -1483,7 +1512,7 @@ where
             .update_proofs_state(cdk_ys, cdk_state)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError> {
@@ -1492,7 +1521,7 @@ where
             .add_transaction(cdk_transaction)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn remove_transaction(&self, transaction_id: TransactionId) -> Result<(), FfiError> {
@@ -1501,7 +1530,7 @@ where
             .remove_transaction(cdk_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn update_mint_url(
@@ -1515,7 +1544,7 @@ where
             .update_mint_url(cdk_old, cdk_new)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn increment_keyset_counter(&self, keyset_id: Id, count: u32) -> Result<u32, FfiError> {
@@ -1524,7 +1553,7 @@ where
             .increment_keyset_counter(&cdk_id, count)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn increment_derivation_counter(
@@ -1536,7 +1565,7 @@ where
             .increment_derivation_counter(&namespace, count)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn reserve_derivation_index(
@@ -1548,7 +1577,7 @@ where
             .reserve_derivation_index(&namespace, minimum_index)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_mint(
@@ -1562,7 +1591,7 @@ where
             .add_mint(cdk_mint_url, cdk_mint_info)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn remove_mint(&self, mint_url: MintUrl) -> Result<(), FfiError> {
@@ -1571,7 +1600,7 @@ where
             .remove_mint(cdk_mint_url)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_mint_keysets(
@@ -1588,7 +1617,7 @@ where
             .add_mint_keysets(cdk_mint_url, cdk_keysets)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), FfiError> {
@@ -1597,7 +1626,7 @@ where
             .add_mint_quote(cdk_quote)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn remove_mint_quote(&self, quote_id: String) -> Result<(), FfiError> {
@@ -1605,7 +1634,7 @@ where
             .remove_mint_quote(&quote_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_melt_quote(&self, quote: MeltQuote) -> Result<(), FfiError> {
@@ -1614,7 +1643,7 @@ where
             .add_melt_quote(cdk_quote)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn remove_melt_quote(&self, quote_id: String) -> Result<(), FfiError> {
@@ -1622,7 +1651,7 @@ where
             .remove_melt_quote(&quote_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn add_keys(&self, keyset: KeySet) -> Result<(), FfiError> {
@@ -1631,7 +1660,7 @@ where
             .add_keys(cdk_keyset)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn remove_keys(&self, id: Id) -> Result<(), FfiError> {
@@ -1640,28 +1669,28 @@ where
             .remove_keys(&cdk_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     // ========== Saga management methods ==========
 
     async fn add_saga(&self, saga_json: String) -> Result<(), FfiError> {
-        let saga: WalletSaga = serde_json::from_str(&saga_json).map_err(FfiError::internal)?;
+        let saga: WalletSaga = serde_json::from_str(&saga_json)?;
         self.inner
             .add_saga(saga)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn get_saga(&self, id: String) -> Result<Option<String>, FfiError> {
-        let id = uuid::Uuid::parse_str(&id).map_err(FfiError::internal)?;
+        let id = uuid::Uuid::parse_str(&id).map_err(|e| FfiError::parse_error("saga_id", e))?;
         let result = self
             .inner
             .get_saga(&id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         match result {
             Some(saga) => {
@@ -1673,21 +1702,21 @@ where
     }
 
     async fn update_saga(&self, saga_json: String) -> Result<bool, FfiError> {
-        let saga: WalletSaga = serde_json::from_str(&saga_json).map_err(FfiError::internal)?;
+        let saga: WalletSaga = serde_json::from_str(&saga_json)?;
         self.inner
             .update_saga(saga)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn delete_saga(&self, id: String) -> Result<(), FfiError> {
-        let id = uuid::Uuid::parse_str(&id).map_err(FfiError::internal)?;
+        let id = uuid::Uuid::parse_str(&id).map_err(|e| FfiError::parse_error("saga_id", e))?;
         self.inner
             .delete_saga(&id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn get_incomplete_sagas(&self) -> Result<Vec<String>, FfiError> {
@@ -1696,7 +1725,7 @@ where
             .get_incomplete_sagas()
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         result
             .into_iter()
@@ -1711,7 +1740,8 @@ where
         ys: Vec<PublicKey>,
         operation_id: String,
     ) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         let cdk_ys: Result<Vec<cdk::nuts::PublicKey>, FfiError> =
             ys.into_iter().map(|pk| pk.try_into()).collect();
         let cdk_ys = cdk_ys?;
@@ -1719,26 +1749,28 @@ where
             .reserve_proofs(cdk_ys, &operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn release_proofs(&self, operation_id: String) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         self.inner
             .release_proofs(&operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn get_reserved_proofs(&self, operation_id: String) -> Result<Vec<ProofInfo>, FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         let result = self
             .inner
             .get_reserved_proofs(&operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)?;
+            .map_err(map_db_error)?;
 
         Ok(result.into_iter().map(Into::into).collect())
     }
@@ -1750,21 +1782,23 @@ where
         quote_id: String,
         operation_id: String,
     ) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         self.inner
             .reserve_melt_quote(&quote_id, &operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn release_melt_quote(&self, operation_id: String) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         self.inner
             .release_melt_quote(&operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn reserve_mint_quote(
@@ -1772,21 +1806,23 @@ where
         quote_id: String,
         operation_id: String,
     ) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         self.inner
             .reserve_mint_quote(&quote_id, &operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 
     async fn release_mint_quote(&self, operation_id: String) -> Result<(), FfiError> {
-        let operation_id = uuid::Uuid::parse_str(&operation_id).map_err(FfiError::internal)?;
+        let operation_id = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::parse_error("operation_id", e))?;
         self.inner
             .release_mint_quote(&operation_id)
             .compat()
             .await
-            .map_err(FfiError::internal)
+            .map_err(map_db_error)
     }
 }
 
@@ -2493,7 +2529,7 @@ mod tests {
             invalid_proof,
         ] {
             let conversion_error = CdkProofInfo::try_from(invalid.clone()).unwrap_err();
-            assert!(matches!(conversion_error, FfiError::Internal { .. }));
+            assert!(matches!(conversion_error, FfiError::Parse { .. }));
             let encoding_error = encode_proof_info(invalid.clone()).unwrap_err();
             let write_error = foreign
                 .update_proofs(vec![valid.clone(), invalid], vec![expected.y.into()])

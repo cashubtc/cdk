@@ -183,7 +183,7 @@ fn invoice_created_at(invoice: &str) -> Option<Timestamp> {
 /// Map a wallet [`Error`] from a melt operation to the appropriate NIP-47 code.
 fn melt_error(err: &Error) -> NIP47Error {
     match err {
-        Error::InsufficientFunds => nip47_err(
+        Error::InsufficientFunds { .. } => nip47_err(
             ErrorCode::InsufficientBalance,
             "insufficient balance to pay invoice",
         ),

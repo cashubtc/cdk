@@ -78,11 +78,16 @@ impl From<bitreq::Error> for HttpError {
             Error::IoError(io_err) => {
                 if io_err.kind() == io::ErrorKind::TimedOut {
                     HttpError::Timeout
-                } else if io_err.kind() == io::ErrorKind::ConnectionRefused
-                    || io_err.kind() == io::ErrorKind::ConnectionReset
-                    || io_err.kind() == io::ErrorKind::ConnectionAborted
-                    || io_err.kind() == io::ErrorKind::NotConnected
-                {
+                } else if matches!(
+                    io_err.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::AddrNotAvailable
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) {
                     HttpError::Connection(io_err.to_string())
                 } else {
                     HttpError::Other(io_err.to_string())

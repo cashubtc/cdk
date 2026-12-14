@@ -215,15 +215,20 @@ pub enum Error {
     },
 
     /// Mint attempted to construct an onchain melt quote with zero
-    /// `fee_options`.
+    /// `fee_options`, or the mint returned an onchain melt quote with no
+    /// selectable fee options.
     ///
     /// Per NUT the mint MUST return at least one `fee_options` item on every
     /// onchain melt quote. This error is returned when either the payment
-    /// backend failed to provide any confirmation-target data, or the mint
-    /// would have persisted a quote with an empty `fee_options` vec.
-    #[cfg(feature = "mint")]
+    /// backend failed to provide any confirmation-target data, the mint
+    /// would have persisted a quote with an empty `fee_options` vec, or a
+    /// wallet received an onchain melt quote without any fee options.
     #[error("Onchain melt quote must contain at least one fee_options entry")]
     OnchainFeeOptionsEmpty,
+
+    /// On-chain mint quote has no credited deposit available to mint yet.
+    #[error("On-chain deposit has not been credited yet")]
+    OnchainDepositNotCredited,
 
     /// `fee_options` contains two entries with the same `fee_index` value.
     ///
@@ -451,9 +456,14 @@ pub enum Error {
     /// Url path segments could not be joined
     #[error("Url path segments could not be joined")]
     UrlPathSegments,
-    ///  Unknown error response
-    #[error("Unknown error response: `{0}`")]
-    UnknownErrorResponse(String),
+    /// Unknown error response from mint
+    #[error("Unknown error response (code {code}): `{detail}`")]
+    UnknownErrorResponse {
+        /// Cashu error code returned by the mint
+        code: u16,
+        /// Human-readable error detail returned by the mint
+        detail: String,
+    },
     /// Invalid DLEQ proof
     #[error("Could not verify DLEQ proof")]
     CouldNotVerifyDleq,
@@ -488,8 +498,13 @@ pub enum Error {
         amount: Amount,
     },
     /// Insufficient Funds
-    #[error("Insufficient funds")]
-    InsufficientFunds,
+    #[error("{}", format_insufficient_funds(*available, *needed))]
+    InsufficientFunds {
+        /// Available balance or proof amount, when the failure is a balance shortfall.
+        available: Option<Amount>,
+        /// Amount required to complete the operation, when the failure is a balance shortfall.
+        needed: Option<Amount>,
+    },
     /// Unexpected proof state
     #[error("Unexpected proof state")]
     UnexpectedProofState,
@@ -564,9 +579,22 @@ pub enum Error {
     /// From hex error
     #[error(transparent)]
     HexError(#[from] hex::Error),
+    /// Connection or reachability error
+    #[error("Connection error: {0}")]
+    Connection(String),
     /// Http transport error
     #[error("Http transport error {0:?}: {1}")]
     HttpError(Option<u16>, String),
+    /// HTTP status response carrying an unmodelled Cashu error code in its body
+    #[error("HTTP {status} (code {code}): {detail}")]
+    HttpErrorWithCode {
+        /// HTTP status code
+        status: u16,
+        /// Cashu error code from the JSON body
+        code: u16,
+        /// Human-readable error detail from the JSON body
+        detail: String,
+    },
     /// Parse invoice error
     #[cfg(feature = "mint")]
     #[error(transparent)]
@@ -851,16 +879,17 @@ impl Error {
             | Self::Bip353NoBolt12Offer
             | Self::Bip321Parse(_)
             | Self::Bip321Encode(_)
-            | Self::LightningAddressParse(_) => true,
+            | Self::LightningAddressParse(_)
+            | Self::OnchainFeeOptionsEmpty
+            | Self::OnchainDepositNotCredited => true,
 
             #[cfg(feature = "mint")]
             Self::OnchainQuoteLookupIdMismatch { .. }
-            | Self::OnchainFeeOptionsEmpty
             | Self::OnchainFeeOptionsDuplicateIndex { .. }
             | Self::OnchainFeeIndexNotFound { .. } => true,
 
             // HTTP Errors
-            Self::HttpError(Some(status), _) => {
+            Self::HttpError(Some(status), _) | Self::HttpErrorWithCode { status, .. } => {
                 // Client errors (400-499) are definitive failures
                 // Server errors (500-599) are ambiguous
                 (400..500).contains(status)
@@ -868,6 +897,7 @@ impl Error {
 
             // Ambiguous Errors (Unsafe to revert)
             Self::Timeout
+            | Self::Connection(_)
             | Self::Busy
             | Self::Internal
             | Self::ShuttingDown
@@ -875,7 +905,7 @@ impl Error {
             | Self::PendingQuote
             | Self::TokenPending
             | Self::CouldNotGetMintInfo
-            | Self::UnknownErrorResponse(_)
+            | Self::UnknownErrorResponse { .. }
             | Self::InvalidMintResponse(_)
             | Self::ConcurrentUpdate
             | Self::SendError(_)
@@ -1050,7 +1080,7 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::OutputsPending,
                 detail: err.to_string(),
             },
-            Error::InsufficientFunds => ErrorResponse {
+            Error::InsufficientFunds { .. } => ErrorResponse {
                 code: ErrorCode::TransactionUnbalanced,
                 detail: err.to_string(),
             },
@@ -1292,7 +1322,15 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::BatchSizeExceeded,
                 detail: err.to_string(),
             },
-            // Fallback for any remaining errors - use Unknown(99999) instead of TokenNotVerified
+            Error::UnknownErrorResponse { code, detail } => ErrorResponse {
+                code: ErrorCode::from_code(code),
+                detail,
+            },
+            Error::HttpErrorWithCode { code, detail, .. } => ErrorResponse {
+                code: ErrorCode::from_code(code),
+                detail,
+            },
+            // Fallback for any remaining errors - use Unknown(50000) instead of TokenNotVerified
             _ => ErrorResponse {
                 code: ErrorCode::Unknown(50000),
                 detail: err.to_string(),
@@ -1325,6 +1363,15 @@ impl From<crate::database::Error> for Error {
             crate::database::Error::ConcurrentUpdate => Self::ConcurrentUpdate,
             db_error => Self::Database(db_error),
         }
+    }
+}
+
+fn format_insufficient_funds(available: Option<Amount>, needed: Option<Amount>) -> String {
+    match (available, needed) {
+        (Some(available), Some(needed)) => {
+            format!("Insufficient funds: available {available}, needed {needed}")
+        }
+        _ => "Insufficient funds".to_string(),
     }
 }
 
@@ -1388,7 +1435,10 @@ impl From<ErrorResponse> for Error {
             ErrorCode::BlindAuthFailed => Self::BlindAuthFailed,
             ErrorCode::BatMintMaxExceeded => Self::InsufficientBlindAuthTokens,
             ErrorCode::BatRateLimitExceeded => Self::InsufficientBlindAuthTokens,
-            _ => Self::UnknownErrorResponse(err.to_string()),
+            _ => Self::UnknownErrorResponse {
+                code: err.code.to_code(),
+                detail: err.detail,
+            },
         }
     }
 }
@@ -1396,11 +1446,13 @@ impl From<ErrorResponse> for Error {
 #[cfg(feature = "http")]
 impl From<crate::HttpError> for Error {
     fn from(err: crate::HttpError) -> Self {
-        match &err {
-            crate::HttpError::Status { status, message } => {
-                Self::HttpError(Some(*status), message.clone())
+        match err {
+            crate::HttpError::Status { status, message } => Self::HttpError(Some(status), message),
+            crate::HttpError::Timeout => Self::Timeout,
+            crate::HttpError::Connection(message) | crate::HttpError::Proxy(message) => {
+                Self::Connection(message)
             }
-            _ => Self::HttpError(None, err.to_string()),
+            other => Self::HttpError(None, other.to_string()),
         }
     }
 }

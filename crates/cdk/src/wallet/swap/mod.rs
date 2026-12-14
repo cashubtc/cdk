@@ -184,9 +184,13 @@ impl Wallet {
             .checked_add(proofs_fee_breakdown.total)
             .ok_or(Error::AmountOverflow)?;
 
-        let change_amount: Amount = proofs_total
-            .checked_sub(total_to_subtract)
-            .ok_or(Error::InsufficientFunds)?;
+        let change_amount: Amount =
+            proofs_total
+                .checked_sub(total_to_subtract)
+                .ok_or(Error::InsufficientFunds {
+                    available: Some(proofs_total),
+                    needed: Some(total_to_subtract),
+                })?;
 
         let send_amount = self
             .swap_send_amount(&active_keyset_id, fee_and_amounts, amount, include_fees)
@@ -195,9 +199,16 @@ impl Wallet {
             .unwrap_or(Amount::ZERO)
             .checked_sub(amount.unwrap_or(Amount::ZERO))
             .ok_or(Error::AmountOverflow)?;
-        let change_amount = change_amount
-            .checked_sub(fee_to_redeem)
-            .ok_or(Error::InsufficientFunds)?;
+        let total_with_redeem_fee = total_to_subtract
+            .checked_add(fee_to_redeem)
+            .ok_or(Error::AmountOverflow)?;
+        let change_amount =
+            change_amount
+                .checked_sub(fee_to_redeem)
+                .ok_or(Error::InsufficientFunds {
+                    available: Some(proofs_total),
+                    needed: Some(total_with_redeem_fee),
+                })?;
 
         // If a non None split target is passed use that
         // else use state refill

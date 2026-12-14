@@ -330,14 +330,16 @@ impl SecretKey {
     pub fn from_hex(hex: String) -> Result<Self, FfiError> {
         // Validate hex string length (should be 64 characters for 32 bytes)
         if hex.len() != 64 {
-            return Err(FfiError::internal(
+            return Err(FfiError::parse_error(
+                "secret_key",
                 "Secret key hex must be exactly 64 characters (32 bytes)",
             ));
         }
 
         // Validate hex format
         if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(FfiError::internal(
+            return Err(FfiError::parse_error(
+                "secret_key",
                 "Secret key hex contains invalid characters",
             ));
         }
@@ -360,7 +362,7 @@ impl TryFrom<SecretKey> for cdk::nuts::SecretKey {
 
     fn try_from(key: SecretKey) -> Result<Self, Self::Error> {
         cdk::nuts::SecretKey::from_hex(&key.hex)
-            .map_err(|e| FfiError::internal(format!("Invalid secret key: {}", e)))
+            .map_err(|e| FfiError::parse_error("secret_key", format!("Invalid secret key: {}", e)))
     }
 }
 

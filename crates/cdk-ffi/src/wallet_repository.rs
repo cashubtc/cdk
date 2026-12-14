@@ -96,7 +96,7 @@ impl WalletRepository {
         let db = crate::database::resolve_wallet_store(store)?;
 
         let m = Mnemonic::parse(&mnemonic)
-            .map_err(|e| FfiError::internal(format!("Invalid mnemonic: {}", e)))?;
+            .map_err(|e| FfiError::parse_error("mnemonic", format!("Invalid mnemonic: {}", e)))?;
         let seed = m.to_seed_normalized("");
 
         let localstore = crate::database::create_cdk_database_from_ffi(db);
@@ -106,7 +106,7 @@ impl WalletRepository {
             .as_deref()
             .map(url::Url::parse)
             .transpose()
-            .map_err(|e| FfiError::internal(format!("Invalid URL: {}", e)))?;
+            .map_err(|e| FfiError::parse_error("url", format!("Invalid URL: {}", e)))?;
 
         let rate_limit = config
             .rate_limit
@@ -241,7 +241,7 @@ impl WalletRepository {
         // 1. Convert MintUrl safely without unwrap()
         let cdk_mint_url: cdk::mint_url::MintUrl = mint_url
             .try_into()
-            .map_err(|_| FfiError::internal("invalid mint url"))?; // Map the error to your FfiError type
+            .map_err(|e| FfiError::parse_error("url", format!("invalid mint url: {}", e)))?;
 
         // 2. Await the inner call and propagate its result with '?'
         self.inner

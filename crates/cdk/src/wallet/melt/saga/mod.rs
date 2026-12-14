@@ -487,7 +487,14 @@ impl<'a> MeltSaga<'a, Initial> {
             // No fixed point: the keyset's fee grows with every extra proof,
             // so no swap target covers its own outputs. Fail before selecting
             // and reserving proofs.
-            return Err(Error::InsufficientFunds);
+            let available = available_proofs.total_amount()?;
+            let needed = inputs_needed_amount
+                .checked_add(estimated_melt_fee)
+                .unwrap_or(Amount::from(u64::MAX));
+            return Err(Error::InsufficientFunds {
+                available: Some(available),
+                needed: Some(needed),
+            });
         }
 
         let selection_amount = inputs_needed_amount
@@ -673,7 +680,10 @@ impl<'a> MeltSaga<'a, Initial> {
         if proofs_total < inputs_needed {
             // The caller compensates, releasing the quote reserved by
             // `initialize_melt`.
-            return Err(Error::InsufficientFunds);
+            return Err(Error::InsufficientFunds {
+                available: Some(proofs_total),
+                needed: Some(inputs_needed),
+            });
         }
 
         let operation_id = self.state_data.operation_id;
@@ -935,8 +945,12 @@ impl<'a> MeltSaga<'a, Prepared> {
                     // No target covers its own outputs' fee. Refuse before the
                     // swap goes out, so its fee is not spent on a melt the
                     // wallet already knows it cannot afford.
+                    let available = self.state_data.proofs_to_swap.total_amount()?;
                     self.compensate().await;
-                    return Err(Error::InsufficientFunds);
+                    return Err(Error::InsufficientFunds {
+                        available: Some(available),
+                        needed: Some(target_swap_amount),
+                    });
                 }
 
                 tracing::debug!(
@@ -976,7 +990,10 @@ impl<'a> MeltSaga<'a, Prepared> {
         if proofs_total < inputs_needed_amount {
             // Insufficient funds - execute compensations
             self.compensate().await;
-            return Err(Error::InsufficientFunds);
+            return Err(Error::InsufficientFunds {
+                available: Some(proofs_total),
+                needed: Some(inputs_needed_amount),
+            });
         }
 
         // Set proofs to Pending state before making melt request
@@ -2502,7 +2519,7 @@ mod tests {
             .prepare(&quote_id, HashMap::new())
             .await;
         assert!(
-            matches!(first, Err(Error::InsufficientFunds)),
+            matches!(first, Err(Error::InsufficientFunds { .. })),
             "{:?}",
             first.err()
         );
@@ -2512,7 +2529,7 @@ mod tests {
             .prepare(&quote_id, HashMap::new())
             .await;
         assert!(
-            matches!(second, Err(Error::InsufficientFunds)),
+            matches!(second, Err(Error::InsufficientFunds { .. })),
             "second prepare: {:?}",
             second.err()
         );
@@ -2547,7 +2564,7 @@ mod tests {
             .prepare_with_proofs(&quote_id, vec![proof], MeltPrepareOptions::default())
             .await;
         assert!(
-            matches!(first, Err(Error::InsufficientFunds)),
+            matches!(first, Err(Error::InsufficientFunds { .. })),
             "{:?}",
             first.err()
         );

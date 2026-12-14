@@ -43,7 +43,7 @@ fn inactive_selection_rejects_insufficient_net_amount() {
         &fees(inactive),
         true,
     );
-    assert!(matches!(result, Err(Error::InsufficientFunds)));
+    assert!(matches!(result, Err(Error::InsufficientFunds { .. })));
 }
 
 #[test]

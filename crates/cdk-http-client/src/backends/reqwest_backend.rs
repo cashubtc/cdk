@@ -1,6 +1,7 @@
 //! reqwest-based backend implementation
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -286,9 +287,16 @@ pub struct HttpClientBuilder {
     proxy: Option<ProxyConfig>,
     accept_invalid_certs: bool,
     no_redirects: bool,
+    timeout: Option<Duration>,
 }
 
 impl HttpClientBuilder {
+    /// Set a request timeout.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// Accept invalid TLS certificates.
     pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.accept_invalid_certs = accept;
@@ -331,6 +339,9 @@ impl HttpClientBuilder {
             reqwest::Client::builder().danger_accept_invalid_certs(self.accept_invalid_certs);
         if self.no_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if let Some(timeout) = self.timeout {
+            builder = builder.timeout(timeout);
         }
 
         if let Some(proxy) = self.proxy {

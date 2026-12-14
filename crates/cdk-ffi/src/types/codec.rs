@@ -18,8 +18,11 @@ where
     };
 
     serde_json::from_str::<F>(json).map_err(|legacy| {
-        FfiError::internal(format!(
-            "not the protocol encoding ({protocol}), and not a record this crate encoded ({legacy})"
-        ))
+        FfiError::parse_error(
+            "json",
+            format!(
+                "not the protocol encoding ({protocol}), and not a record this crate encoded ({legacy})"
+            ),
+        )
     })
 }

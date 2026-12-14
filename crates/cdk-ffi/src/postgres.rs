@@ -28,7 +28,7 @@ impl WalletPostgresDatabase {
         let rt = crate::runtime::RuntimeGuard::new().map_err(FfiError::internal)?;
         let inner = rt
             .block_on(async move { cdk_postgres::new_wallet_pg_database(url.as_str()).await })
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::from)?;
         Ok(Arc::new(WalletPostgresDatabase {
             inner: FfiWalletDatabaseWrapper::new(inner),
             _runtime: rt,

@@ -36,7 +36,7 @@ impl WalletSqliteDatabase {
         let rt = crate::runtime::RuntimeGuard::new().map_err(FfiError::internal)?;
         let db = rt
             .block_on(async move { CdkWalletSqliteDatabase::new(file_path.as_str()).await })
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::from)?;
         Ok(Arc::new(Self {
             inner: FfiWalletDatabaseWrapper::new(db),
             _runtime: rt,
@@ -49,7 +49,7 @@ impl WalletSqliteDatabase {
         let rt = crate::runtime::RuntimeGuard::new().map_err(FfiError::internal)?;
         let db = rt
             .block_on(async move { cdk_sqlite::wallet::memory::empty().await })
-            .map_err(FfiError::internal)?;
+            .map_err(FfiError::from)?;
         Ok(Arc::new(Self {
             inner: FfiWalletDatabaseWrapper::new(db),
             _runtime: rt,

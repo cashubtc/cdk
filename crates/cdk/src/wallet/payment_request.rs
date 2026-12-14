@@ -1568,7 +1568,7 @@ mod tests {
                 .expect_err("neither wallet can fund the payment");
 
             assert!(
-                matches!(error, Error::InsufficientFunds),
+                matches!(error, Error::InsufficientFunds { .. }),
                 "unexpected error with undeliverable balance {undeliverable_balance}: {error:?}"
             );
         }
@@ -1958,6 +1958,8 @@ impl WalletRepository {
             let mut best_fallback_balance = Amount::ZERO;
             let mut delivery_refusal: Option<Error> = None;
 
+            let mut best_shortfall: Option<(Amount, Amount)> = None;
+
             for (wallet_key, balance) in balances.iter() {
                 // Only consider wallets with matching unit
                 if wallet_key.unit != unit {
@@ -2004,6 +2006,12 @@ impl WalletRepository {
 
                 // Only funded, eligible wallets can make delivery the reason for refusal.
                 if *balance < required_amount {
+                    if best_shortfall
+                        .as_ref()
+                        .is_none_or(|(best_avail, _)| *balance > *best_avail)
+                    {
+                        best_shortfall = Some((*balance, required_amount));
+                    }
                     continue;
                 }
 
@@ -2030,7 +2038,13 @@ impl WalletRepository {
 
             match best_preferred_wallet.or(best_fallback_wallet) {
                 Some(wallet) => wallet,
-                None => return Err(delivery_refusal.unwrap_or(Error::InsufficientFunds)),
+                None => {
+                    let (available, needed) = best_shortfall.unwrap_or((Amount::ZERO, amount));
+                    return Err(delivery_refusal.unwrap_or(Error::InsufficientFunds {
+                        available: Some(available),
+                        needed: Some(needed),
+                    }));
+                }
             }
         };
 

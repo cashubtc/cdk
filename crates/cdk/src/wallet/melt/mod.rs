@@ -892,15 +892,31 @@ impl Wallet {
 
         let proofs = self.get_unspent_proofs().await?;
         let balance = proofs.total_amount()?;
-        ensure_cdk!(balance > Amount::ZERO, Error::InsufficientFunds);
+        ensure_cdk!(
+            balance > Amount::ZERO,
+            Error::InsufficientFunds {
+                available: Some(balance),
+                needed: Some(Amount::ONE),
+            }
+        );
 
         let input_fee = self.get_proofs_fee(&proofs).await?.total;
-        let available_for_payment = balance
-            .checked_sub(input_fee)
-            .ok_or(Error::InsufficientFunds)?;
+        let min_with_input_fee = input_fee
+            .checked_add(Amount::ONE)
+            .unwrap_or(Amount::from(u64::MAX));
+        let available_for_payment =
+            balance
+                .checked_sub(input_fee)
+                .ok_or(Error::InsufficientFunds {
+                    available: Some(balance),
+                    needed: Some(min_with_input_fee),
+                })?;
         ensure_cdk!(
             available_for_payment > Amount::ZERO,
-            Error::InsufficientFunds
+            Error::InsufficientFunds {
+                available: Some(balance),
+                needed: Some(min_with_input_fee),
+            }
         );
 
         let method = PaymentMethod::Known(KnownMethod::Bolt11);
@@ -936,12 +952,22 @@ impl Wallet {
                     .and_then(|settings| settings.max_amount),
             )
             .fold(available_for_payment, Amount::min);
-        ensure_cdk!(maximum_amount >= minimum_amount, Error::InsufficientFunds);
+        let min_needed = minimum_amount
+            .checked_add(input_fee)
+            .unwrap_or(Amount::from(u64::MAX));
+        ensure_cdk!(
+            maximum_amount >= minimum_amount,
+            Error::InsufficientFunds {
+                available: Some(balance),
+                needed: Some(min_needed),
+            }
+        );
 
         let mut amount = maximum_amount;
         let mut attempted_amounts = HashSet::new();
         let mut best_feasible: Option<CrossMintTransferQuote> = None;
         let mut lowest_infeasible: Option<Amount> = None;
+        let mut last_total_required = min_needed;
 
         for _ in 0..MAX_QUOTE_ATTEMPTS {
             attempted_amounts.insert(amount);
@@ -966,6 +992,7 @@ impl Wallet {
                 .checked_add(melt_quote.fee_reserve)
                 .and_then(|required| required.checked_add(input_fee))
                 .ok_or(Error::AmountOverflow)?;
+            last_total_required = total_required;
             let plan = CrossMintTransferQuote {
                 mint_quote,
                 melt_quote,
@@ -1023,7 +1050,13 @@ impl Wallet {
                 }
             }
 
-            ensure_cdk!(next_amount > Amount::ZERO, Error::InsufficientFunds);
+            ensure_cdk!(
+                next_amount > Amount::ZERO,
+                Error::InsufficientFunds {
+                    available: Some(balance),
+                    needed: Some(last_total_required),
+                }
+            );
 
             if attempted_amounts.contains(&next_amount) {
                 return match best_feasible {
@@ -1031,7 +1064,10 @@ impl Wallet {
                         self.persist_cross_mint_transfer_quote(target_wallet, best)
                             .await
                     }
-                    None => Err(Error::InsufficientFunds),
+                    None => Err(Error::InsufficientFunds {
+                        available: Some(balance),
+                        needed: Some(last_total_required),
+                    }),
                 };
             }
 
@@ -1043,7 +1079,10 @@ impl Wallet {
                 self.persist_cross_mint_transfer_quote(target_wallet, best)
                     .await
             }
-            None => Err(Error::InsufficientFunds),
+            None => Err(Error::InsufficientFunds {
+                available: Some(balance),
+                needed: Some(last_total_required),
+            }),
         }
     }
 
@@ -2608,7 +2647,7 @@ mod tests {
             .await
             .expect_err("balance below quote minimum should be rejected");
 
-        assert!(matches!(error, Error::InsufficientFunds));
+        assert!(matches!(error, Error::InsufficientFunds { .. }));
         assert!(fixture
             .target_connector
             .post_mint_quote_requests()
@@ -2755,7 +2794,7 @@ mod tests {
             .await
             .expect_err("empty balance should be rejected");
 
-        assert!(matches!(error, Error::InsufficientFunds));
+        assert!(matches!(error, Error::InsufficientFunds { .. }));
         assert!(fixture
             .target_connector
             .post_mint_quote_requests()

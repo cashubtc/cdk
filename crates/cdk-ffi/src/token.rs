@@ -23,8 +23,7 @@ impl FromStr for Token {
     type Err = FfiError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let token = cdk::nuts::Token::from_str(s)
-            .map_err(|e| FfiError::internal(format!("Invalid token: {}", e)))?;
+        let token = cdk::nuts::Token::from_str(s)?;
         Ok(Token { inner: token })
     }
 }

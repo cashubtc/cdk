@@ -40,8 +40,9 @@ impl TryFrom<KeySetInfo> for cdk::nuts::KeySetInfo {
         use std::str::FromStr;
 
         Ok(Self {
-            id: cdk::nuts::Id::from_str(&keyset.id)
-                .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?,
+            id: cdk::nuts::Id::from_str(&keyset.id).map_err(|e| {
+                FfiError::parse_error("keyset_id", format!("Invalid keyset ID: {}", e))
+            })?,
             unit: keyset.unit.into(),
             active: keyset.active,
             final_expiry: keyset.final_expiry,
@@ -100,7 +101,7 @@ impl TryFrom<PublicKey> for cdk::nuts::PublicKey {
     fn try_from(key: PublicKey) -> Result<Self, Self::Error> {
         key.hex
             .parse()
-            .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))
+            .map_err(|e| FfiError::parse_error("public_key", format!("Invalid public key: {}", e)))
     }
 }
 
@@ -134,8 +135,9 @@ impl TryFrom<Keys> for cdk::nuts::Keys {
         let mut keys_map = BTreeMap::new();
         for (amount_u64, pubkey_hex) in keys.keys {
             let amount = cdk::Amount::from(amount_u64);
-            let pubkey = cdk::nuts::PublicKey::from_str(&pubkey_hex)
-                .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))?;
+            let pubkey = cdk::nuts::PublicKey::from_str(&pubkey_hex).map_err(|e| {
+                FfiError::parse_error("public_key", format!("Invalid public key: {}", e))
+            })?;
             keys_map.insert(amount, pubkey);
         }
 
@@ -199,7 +201,7 @@ impl TryFrom<KeySet> for cdk::nuts::KeySet {
         use std::str::FromStr;
 
         let id = cdk::nuts::Id::from_str(&keyset.id)
-            .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
+            .map_err(|e| FfiError::parse_error("keyset_id", format!("Invalid keyset ID: {}", e)))?;
         let unit: cdk::nuts::CurrencyUnit = keyset.unit.into();
         let keys = Keys { keys: keyset.keys }.try_into()?;
 
@@ -264,7 +266,8 @@ impl TryFrom<Id> for cdk::nuts::Id {
     fn try_from(id: Id) -> Result<Self, Self::Error> {
         use std::str::FromStr;
 
-        Self::from_str(&id.hex).map_err(|e| FfiError::internal(format!("Invalid ID hex: {}", e)))
+        Self::from_str(&id.hex)
+            .map_err(|e| FfiError::parse_error("keyset_id", format!("Invalid ID hex: {}", e)))
     }
 }
 

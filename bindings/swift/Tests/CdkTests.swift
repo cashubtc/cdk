@@ -107,6 +107,89 @@ struct CdkTests {
         }
     }
 
+    @Test("Typed errors expose structured fields without string parsing")
+    func typedErrorsExposeStructuredFields() async throws {
+        let db = try WalletSqliteDatabase.newInMemory()
+        let mintUrl = MintUrl(url: "https://mint.example.com")
+        let keysetId = "00357f5c7c28549f"
+        let pubkey = "02a1633cafcc01ebfb6d78e39f687a1f0995c62fc95f51ead10a02ee0be551b5dc"
+
+        try await db.addMint(mintUrl: mintUrl, mintInfo: nil)
+        try await db.addMintKeysets(
+            mintUrl: mintUrl,
+            keysets: [
+                KeySetInfo(
+                    id: keysetId,
+                    unit: .sat,
+                    active: true,
+                    inputFeePpk: 0,
+                    finalExpiry: nil
+                )
+            ]
+        )
+        try await db.addKeys(
+            keyset: KeySet(
+                id: keysetId,
+                unit: .sat,
+                active: true,
+                inputFeePpk: 0,
+                keys: [1: pubkey],
+                finalExpiry: nil
+            )
+        )
+
+        let offlineWallet = try Wallet(
+            mintUrl: mintUrl.url,
+            unit: .sat,
+            mnemonic: try generateMnemonic(),
+            store: .custom(db: db),
+            config: WalletConfig(targetProofCount: nil)
+        )
+
+        let sendOptions = SendOptions(
+            memo: nil,
+            conditions: nil,
+            amountSplitTarget: .none,
+            sendKind: .onlineExact,
+            includeFee: false,
+            useP2bk: false,
+            maxProofs: nil,
+            metadata: [:],
+            p2pkSigningKeys: [],
+            p2pkLockedProofSendMode: .swap
+        )
+
+        do {
+            _ = try await offlineWallet.prepareSend(amount: Amount(value: 100), options: sendOptions)
+            Issue.record("Expected InsufficientFunds error")
+        } catch let FfiError.InsufficientFunds(available, needed, errorMessage) {
+            #expect(available == 0)
+            #expect(needed == 100)
+            #expect(!errorMessage.isEmpty)
+        } catch {
+            Issue.record("Expected FfiError.InsufficientFunds, got \(error)")
+        }
+
+        do {
+            _ = try Token.decode(encodedToken: "not-a-valid-token")
+            Issue.record("Expected InvalidToken error")
+        } catch let FfiError.InvalidToken(errorMessage) {
+            #expect(!errorMessage.isEmpty)
+        } catch {
+            Issue.record("Expected FfiError.InvalidToken, got \(error)")
+        }
+
+        do {
+            _ = try mnemonicToEntropy(mnemonic: "not a valid mnemonic")
+            Issue.record("Expected Parse error")
+        } catch let FfiError.Parse(target, errorMessage) {
+            #expect(target == "mnemonic")
+            #expect(!errorMessage.isEmpty)
+        } catch {
+            Issue.record("Expected FfiError.Parse, got \(error)")
+        }
+    }
+
     @Test("Mint flow completes successfully")
     func mintFlow() async throws {
         let quote = try await wallet.mintQuote(

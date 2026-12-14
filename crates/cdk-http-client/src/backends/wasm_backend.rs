@@ -308,6 +308,11 @@ impl HttpClientBuilder {
         Ok(self)
     }
 
+    /// Set a request timeout (no-op on WASM fetch).
+    pub fn timeout(self, _timeout: std::time::Duration) -> Self {
+        self
+    }
+
     /// Build the HTTP client
     pub fn build(self) -> Response<HttpClient> {
         if let Some(err) = self.error {
