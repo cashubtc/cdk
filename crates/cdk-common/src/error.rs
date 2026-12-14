@@ -21,6 +21,10 @@ use crate::Amount;
 /// CDK Error
 #[derive(Debug, Error)]
 pub enum Error {
+    /// NUT-501 proof verification, structure or keyset failure.
+    #[cfg(feature = "nut501")]
+    #[error(transparent)]
+    Hybrid(#[from] cashu::nuts::nut501::Error),
     /// Mint does not have a key for amount
     #[error("No Key for Amount")]
     AmountKey,
@@ -1219,6 +1223,19 @@ impl From<Error> for ErrorResponse {
             },
 
             // DHKE errors - TokenNotVerified for actual verification failures
+            #[cfg(feature="nut501")]
+            Error::Hybrid(ref hybrid) | Error::DHKE(crate::dhke::Error::Hybrid(ref hybrid)) => {
+                use cashu::nuts::nut501::Error as Hybrid;
+                let code=match hybrid {
+                    Hybrid::PqSignature=>ErrorCode::InvalidPqSignature,
+                    Hybrid::ClassicalSignature=>ErrorCode::TokenNotVerified,
+                    Hybrid::UnsupportedSuite=>ErrorCode::UnsupportedCipherSuite,
+                    Hybrid::Keyset=>ErrorCode::KeysetNotFound,
+                    Hybrid::Structure|Hybrid::Curve(_)=>ErrorCode::MalformedHybridProof,
+                    Hybrid::Backend(_)=>ErrorCode::Unknown(50000)
+                };
+                ErrorResponse{code,detail:hybrid.to_string()}
+            },
             Error::DHKE(crate::dhke::Error::TokenNotVerified) => ErrorResponse {
                 code: ErrorCode::TokenNotVerified,
                 detail: err.to_string(),
@@ -1458,6 +1475,12 @@ pub enum ErrorCode {
     // 10xxx - Proof/Token verification errors
     /// Proof verification failed (10001)
     TokenNotVerified,
+    /// NUT-501 post-quantum signature failed.
+    InvalidPqSignature,
+    /// Malformed NUT-501 commitments or proof coverage.
+    MalformedHybridProof,
+    /// Unsupported NUT-501 cipher suite.
+    UnsupportedCipherSuite,
 
     // 11xxx - Input/Output errors
     /// Proofs already spent (11001)
@@ -1551,6 +1574,9 @@ impl ErrorCode {
         match code {
             // 10xxx - Proof/Token verification errors
             10001 => Self::TokenNotVerified,
+            10002 => Self::InvalidPqSignature,
+            10003 => Self::MalformedHybridProof,
+            12004 => Self::UnsupportedCipherSuite,
             // 11xxx - Input/Output errors
             11001 => Self::TokenAlreadySpent,
             11002 => Self::TokenPending,
@@ -1600,6 +1626,9 @@ impl ErrorCode {
         match self {
             // 10xxx - Proof/Token verification errors
             Self::TokenNotVerified => 10001,
+            Self::InvalidPqSignature => 10002,
+            Self::MalformedHybridProof => 10003,
+            Self::UnsupportedCipherSuite => 12004,
             // 11xxx - Input/Output errors
             Self::TokenAlreadySpent => 11001,
             Self::TokenPending => 11002,

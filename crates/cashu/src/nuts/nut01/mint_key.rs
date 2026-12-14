@@ -40,7 +40,7 @@ impl MintPublicKey {
                 }
                 Ok(Self::Secp256k1(PublicKey::from_slice(bytes)?))
             }
-            KeySetVersion::Version02 => {
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 if bytes.len() != 96 {
                     return Err(Error::InvalidPublicKeySize {
                         expected: 96,

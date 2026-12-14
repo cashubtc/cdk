@@ -1367,6 +1367,7 @@ mod tests {
             *self.keysets_calls.lock().expect("lock") += 1;
             Ok(KeysetResponse {
                 keysets: vec![KeySetInfo {
+                    hybrid: None,
                     id: self.keyset.id,
                     unit: CurrencyUnit::Auth,
                     active: true,
@@ -1430,18 +1431,24 @@ mod tests {
 
         // Create mock signatures (just need the structure, not real signatures)
         let sig1 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             c: blinded1, // Using blinded as placeholder for signature
             dleq: None,
         };
         let sig2 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(2),
             keyset_id,
             c: blinded2,
             dleq: None,
         };
         let sig3 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(4),
             keyset_id,
             c: blinded3,
@@ -1530,18 +1537,24 @@ mod tests {
         };
 
         let sig1 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             c: blinded1,
             dleq: None,
         };
         let sig2 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(2),
             keyset_id,
             c: blinded2,
             dleq: None,
         };
         let sig3 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(4),
             keyset_id,
             c: blinded3,
@@ -1631,12 +1644,16 @@ mod tests {
         };
 
         let sig1 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             c: blinded1,
             dleq: None,
         };
         let sig3 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(4),
             keyset_id,
             c: blinded3,
@@ -1749,6 +1766,7 @@ mod tests {
                 let y =
                     crate::dhke::hash_secret_to_curve(&secret, KeySetVersion::Version02).unwrap();
                 crate::nuts::Proof {
+                    c_pq: None,
                     amount: *amount,
                     keyset_id: keyset.id,
                     secret,
@@ -1927,6 +1945,8 @@ mod tests {
             let keyset_id = test_keyset_id();
             let premint = PreMintSecrets::restore_batch(keyset_id, &seed, 0, 1).unwrap();
             let mut signature = BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id,
                 c: SecretKey::generate().public_key().into(),
@@ -2002,6 +2022,8 @@ mod tests {
         let outputs = premint_secrets.blinded_messages();
         let signatures = vec![
             BlindSignature {
+                c_pq: None,
+                issued_commitment: None,
                 amount: Amount::from(u64::MAX),
                 keyset_id,
                 c: crate::dhke::sign_message(&max_key, &outputs[0].blinded_secret)
@@ -2009,6 +2031,8 @@ mod tests {
                 dleq: None,
             },
             BlindSignature {
+                c_pq: None,
+                issued_commitment: None,
                 amount: Amount::from(1),
                 keyset_id,
                 c: crate::dhke::sign_message(&one_key, &outputs[1].blinded_secret)
@@ -2068,6 +2092,7 @@ mod tests {
             test_mint_url(),
             vec![
                 KeySetInfo {
+                    hybrid: None,
                     id: active.id,
                     unit: active.unit.clone(),
                     active: true,
@@ -2075,6 +2100,7 @@ mod tests {
                     final_expiry: None,
                 },
                 KeySetInfo {
+                    hybrid: None,
                     id: inactive_id,
                     unit: active.unit.clone(),
                     active: false,

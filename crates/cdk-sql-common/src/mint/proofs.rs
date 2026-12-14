@@ -60,13 +60,14 @@ pub(super) fn sql_row_to_proof(row: Vec<Column>) -> Result<Proof, Error> {
             keyset_id,
             secret,
             c,
-            witness
+            witness, c_pq
         ) = row
     );
 
     let amount: u64 = column_as_number!(amount);
     let keyset_id = column_as_string!(keyset_id, Id::from_str);
     Ok(Proof {
+        c_pq: crate::common::column_as_transfer_proof(c_pq)?,
         amount: Amount::from(amount),
         keyset_id,
         secret: column_as_string!(secret, Secret::from_str),
@@ -81,7 +82,7 @@ pub(super) fn sql_row_to_proof(row: Vec<Column>) -> Result<Proof, Error> {
 pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, State), Error> {
     unpack_into!(
         let (
-            keyset_id, amount, secret, c, witness, state
+            keyset_id, amount, secret, c, witness, state, c_pq
         ) = row
     );
 
@@ -93,6 +94,7 @@ pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, St
     let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
     Ok((
         Proof {
+            c_pq: crate::common::column_as_transfer_proof(c_pq)?,
             amount: Amount::from(amount),
             keyset_id,
             secret: column_as_string!(secret, Secret::from_str),
@@ -199,9 +201,9 @@ where
             query(
                 r#"
                   INSERT INTO proof
-                  (y, amount, keyset_id, secret, c, witness, state, quote_id, created_time, operation_kind, operation_id)
+                  (y, amount, keyset_id, secret, c, witness, c_pq, state, quote_id, created_time, operation_kind, operation_id)
                   VALUES
-                  (:y, :amount, :keyset_id, :secret, :c, :witness, :state, :quote_id, :created_time, :operation_kind, :operation_id)
+                  (:y, :amount, :keyset_id, :secret, :c, :witness, :c_pq, :state, :quote_id, :created_time, :operation_kind, :operation_id)
                   "#,
             )?
             .bind("y", y)
@@ -213,6 +215,7 @@ where
                 "witness",
                 proof.witness.clone().and_then(|w| serde_json::to_string(&w).inspect_err(|e| tracing::error!("Failed to serialize witness: {:?}", e)).ok()),
             )
+            .bind("c_pq",proof.c_pq.as_ref().map(|p|p.to_storage()))
             .bind("state", "UNSPENT".to_string())
             .bind("quote_id", quote_id.clone().map(|q| q.to_string()))
             .bind("created_time", i64::try_from(current_time)?)
@@ -447,6 +450,7 @@ where
                  c,
                  witness,
                  state,
+                 c_pq,
                  y
              FROM
                  proof
@@ -514,6 +518,7 @@ where
                 secret,
                 c,
                 witness,
+                c_pq,
                 y
             FROM
                 proof
@@ -611,7 +616,8 @@ where
                secret,
                c,
                witness,
-               state
+               state,
+               c_pq
             FROM
                 proof
             WHERE

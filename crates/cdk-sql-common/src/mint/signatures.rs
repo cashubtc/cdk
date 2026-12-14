@@ -16,10 +16,22 @@ use crate::database::SqlBackend;
 use crate::stmt::{query, Column};
 use crate::{column_as_number, column_as_string, unpack_into};
 
+fn parse_pq_column<const N: usize>(
+    column: Column,
+) -> Result<Option<cdk_common::nut00::pq::Bytes<N>>, Error> {
+    crate::column_as_nullable_binary!(column)
+        .map(|b| {
+            b.try_into()
+                .map(cdk_common::nut00::pq::Bytes)
+                .map_err(|_| Error::InvalidDbResponse)
+        })
+        .transpose()
+}
+
 pub(crate) fn sql_row_to_blind_signature(row: Vec<Column>) -> Result<BlindSignature, Error> {
     unpack_into!(
         let (
-            keyset_id, amount, c
+            keyset_id, amount, c, b_pq, c_pq
         ) = row
     );
 
@@ -27,6 +39,8 @@ pub(crate) fn sql_row_to_blind_signature(row: Vec<Column>) -> Result<BlindSignat
     let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
 
     Ok(BlindSignature {
+        c_pq: parse_pq_column(c_pq)?,
+        issued_commitment: parse_pq_column(b_pq)?,
         amount: Amount::from(amount),
         c: column_as_point(&c, &keyset_id)?,
         keyset_id,
@@ -39,7 +53,7 @@ pub(crate) fn sql_row_to_blind_signature_and_secret(
 ) -> Result<(BlindSignature, DhkePoint), Error> {
     unpack_into!(
         let (
-            blinded_message, keyset_id, amount, c
+            blinded_message, keyset_id, amount, c, b_pq, c_pq
         ) = row
     );
 
@@ -49,6 +63,8 @@ pub(crate) fn sql_row_to_blind_signature_and_secret(
 
     Ok((
         BlindSignature {
+            c_pq: parse_pq_column(c_pq)?,
+            issued_commitment: parse_pq_column(b_pq)?,
             amount: Amount::from(amount),
             c: column_as_point(&c, &keyset_id)?,
             keyset_id,
@@ -123,15 +139,17 @@ where
                     query(
                         r#"
                         INSERT INTO blind_signature
-                        (blinded_message, amount, keyset_id, c, quote_id, created_time, signed_time, order_index)
+                        (blinded_message, amount, keyset_id, c, b_pq, c_pq, quote_id, created_time, signed_time, order_index)
                         VALUES
-                        (:blinded_message, :amount, :keyset_id, :c, :quote_id, :created_time, :signed_time, :order_index)
+                        (:blinded_message, :amount, :keyset_id, :c, :b_pq, :c_pq, :quote_id, :created_time, :signed_time, :order_index)
                         "#,
                     )?
                     .bind("blinded_message", message.to_bytes().to_vec())
                     .bind("amount", i64::try_from(u64::from(signature.amount))?)
                     .bind("keyset_id", signature.keyset_id.to_string())
                     .bind("c", signature.c.to_bytes().to_vec())
+                    .bind("b_pq",signature.issued_commitment.as_ref().map(|x|x.0.to_vec()))
+                    .bind("c_pq",signature.c_pq.as_ref().map(|x|x.0.to_vec()))
                     .bind("quote_id", quote_id.as_ref().map(|q| q.to_string()))
                     .bind("created_time", i64::try_from(current_time)?)
                     .bind("signed_time", i64::try_from(current_time)?)
@@ -160,11 +178,13 @@ where
                             let affected = query(
                                 r#"
                                 UPDATE blind_signature
-                                SET c = :c, signed_time = :signed_time, amount = :amount
+                                SET c = :c, b_pq = :b_pq, c_pq = :c_pq, signed_time = :signed_time, amount = :amount
                                 WHERE blinded_message = :blinded_message AND c IS NULL
                                 "#,
                             )?
                             .bind("c", signature.c.to_bytes().to_vec())
+                    .bind("b_pq",signature.issued_commitment.as_ref().map(|x|x.0.to_vec()))
+                    .bind("c_pq",signature.c_pq.as_ref().map(|x|x.0.to_vec()))
                             .bind("blinded_message", message.to_bytes().to_vec())
                             .bind("signed_time", i64::try_from(current_time)?)
                             .bind("amount", i64::try_from(u64::from(signature.amount))?)
@@ -230,7 +250,7 @@ where
             r#"SELECT
                 keyset_id,
                 amount,
-                c,
+                c, b_pq, c_pq,
                 blinded_message
             FROM
                 blind_signature
@@ -283,7 +303,7 @@ where
             r#"SELECT
                 keyset_id,
                 amount,
-                c,
+                c, b_pq, c_pq,
                 blinded_message
             FROM
                 blind_signature
@@ -325,7 +345,7 @@ where
             SELECT
                 keyset_id,
                 amount,
-                c
+                c, b_pq, c_pq
             FROM
                 blind_signature
             WHERE
@@ -351,7 +371,7 @@ where
             SELECT
                 keyset_id,
                 amount,
-                c
+                c, b_pq, c_pq
             FROM
                 blind_signature
             WHERE
@@ -380,7 +400,7 @@ where
                 blinded_message,
                 keyset_id,
                 amount,
-                c
+                c, b_pq, c_pq
             FROM
                 blind_signature
             WHERE

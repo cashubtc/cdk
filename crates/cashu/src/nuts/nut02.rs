@@ -83,15 +83,22 @@ pub enum KeySetVersion {
     Version01,
     /// Version 02
     Version02,
+    /// Version 03 (NUT-501 hybrid).
+    Version03,
 }
 
 impl KeySetVersion {
+    /// Whether proof secrets, witnesses and transaction transcripts follow Nutroot.
+    pub fn uses_nutroot(self) -> bool {
+        matches!(self, Self::Version02 | Self::Version03)
+    }
+
     /// Validate the unit string required by this keyset version.
     ///
     /// V3 units must match `[a-z0-9_-]+`. V1 and V2 units retain their
     /// historical behavior so existing keysets remain loadable.
     pub fn validate_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
-        if let (Self::Version02, CurrencyUnit::Custom(name)) = (self, unit) {
+        if let (Self::Version02 | Self::Version03, CurrencyUnit::Custom(name)) = (self, unit) {
             self.validate_unit_str(name)?;
             if !matches!(name.parse(), Ok(CurrencyUnit::Custom(_))) {
                 return Err(Error::BuiltInUnitAlias {
@@ -129,7 +136,7 @@ impl KeySetVersion {
     pub fn validate_public_key(self, key: &MintPublicKey) -> Result<(), Error> {
         let valid = match self {
             Self::Version00 | Self::Version01 => matches!(key, MintPublicKey::Secp256k1(_)),
-            Self::Version02 => matches!(key, MintPublicKey::Bls(_)),
+            Self::Version02 | Self::Version03 => matches!(key, MintPublicKey::Bls(_)),
         };
         ensure_cdk!(valid, Error::InvalidPublicKeyVersion { version: self });
         Ok(())
@@ -141,6 +148,7 @@ impl KeySetVersion {
             Self::Version00 => 0,
             Self::Version01 => 1,
             Self::Version02 => 2,
+            Self::Version03 => 3,
         }
     }
 
@@ -150,6 +158,7 @@ impl KeySetVersion {
             0 => Ok(Self::Version00),
             1 => Ok(Self::Version01),
             2 => Ok(Self::Version02),
+            3 if cfg!(feature = "nut501") => Ok(Self::Version03),
             _ => Err(Error::UnknownVersion),
         }
     }
@@ -160,6 +169,7 @@ impl KeySetVersion {
             1 => Ok(Self::Version00),
             2 => Ok(Self::Version01),
             3 => Ok(Self::Version02),
+            4 if cfg!(feature = "nut501") => Ok(Self::Version03),
             _ => Err(Error::UnknownVersion),
         }
     }
@@ -170,6 +180,7 @@ impl KeySetVersion {
             Self::Version00 => 1,
             Self::Version01 => 2,
             Self::Version02 => 3,
+            Self::Version03 => 4,
         }
     }
 }
@@ -180,6 +191,7 @@ impl fmt::Display for KeySetVersion {
             KeySetVersion::Version00 => f.write_str("00"),
             KeySetVersion::Version01 => f.write_str("01"),
             KeySetVersion::Version02 => f.write_str("02"),
+            KeySetVersion::Version03 => f.write_str("03"),
         }
     }
 }
@@ -273,7 +285,7 @@ impl Id {
         let version = KeySetVersion::from_byte(&bytes[0])?;
         let id = match version {
             KeySetVersion::Version00 => IdBytes::V1(bytes[1..].try_into()?),
-            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 IdBytes::V2(bytes[1..].try_into()?)
             }
         };
@@ -372,13 +384,24 @@ impl Id {
         unit: &CurrencyUnit,
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
-    ) -> Self {
-        match version {
+    ) -> Result<Self, Error> {
+        Ok(match version {
             KeySetVersion::Version00 => Self::v1_from_keys(keys),
             KeySetVersion::Version01 => Self::v2_from_data(keys, unit, input_fee_ppk, final_expiry),
             // v3 IDs do not commit the final expiry.
             KeySetVersion::Version02 => Self::v3_from_data(keys, unit, input_fee_ppk),
-        }
+            KeySetVersion::Version03 => {
+                #[cfg(feature = "nut501")]
+                {
+                    let (_, hash) = keys.hybrid_public_key().ok_or(Error::IncorrectKeysetId)?;
+                    let id = super::nut501::Keyset::id_for_hash(keys, unit, input_fee_ppk, hash)
+                        .map_err(|_| Error::IncorrectKeysetId)?;
+                    return Self::from_bytes(id.as_bytes());
+                }
+                #[cfg(not(feature = "nut501"))]
+                return Err(Error::UnknownVersion);
+            }
+        })
     }
 
     /// *** V1 VERSION ***
@@ -437,7 +460,7 @@ impl Id {
                     id: IdBytes::V1(idbytes),
                 })
             }
-            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 let mut resolved = None;
                 for keyset_info in keysets_info {
                     if keyset_info.id.version == short_id.version
@@ -528,7 +551,7 @@ impl FromStr for Id {
                 hex::decode_to_slice(&s[2..], &mut bytes)?;
                 IdBytes::V1(bytes)
             }
-            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 ensure_cdk!(s.len() == Self::STRLEN_V2 + 2, Error::Length);
                 let mut bytes = [0u8; Self::BYTELEN_V2];
                 hex::decode_to_slice(&s[2..], &mut bytes)?;
@@ -588,10 +611,12 @@ impl From<Id> for ShortKeysetId {
                 IdBytes::V1(idbytes) => Vec::from(&idbytes),
                 _ => panic!("Unexpected IdBytes length"),
             },
-            KeySetVersion::Version01 | KeySetVersion::Version02 => match id.id {
-                IdBytes::V2(idbytes) => Vec::from(&idbytes[..7]),
-                _ => panic!("Unexpected IdBytes length"),
-            },
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                match id.id {
+                    IdBytes::V2(idbytes) => Vec::from(&idbytes[..7]),
+                    _ => panic!("Unexpected IdBytes length"),
+                }
+            }
         };
 
         Self { version, prefix }
@@ -656,26 +681,43 @@ pub struct KeysetResponse {
 }
 
 /// Keyset
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySet {
     /// Keyset [`Id`]
     pub id: Id,
     /// Keyset [`CurrencyUnit`]
     pub unit: CurrencyUnit,
     /// Keyset state - indicates whether the mint will sign new outputs with this keyset
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
     /// Keyset [`Keys`]
     pub keys: Keys,
     /// Input Fee PPK
-    #[serde(
-        deserialize_with = "deserialize_input_fee_ppk",
-        default = "default_input_fee_ppk"
-    )]
     pub input_fee_ppk: u64,
     /// Expiry
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub final_expiry: Option<u64>,
+}
+
+impl Serialize for KeySet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("unit", &self.unit)?;
+        if let Some(active) = self.active {
+            map.serialize_entry("active", &active)?;
+        }
+        map.serialize_entry("keys", &self.keys)?;
+        map.serialize_entry("input_fee_ppk", &self.input_fee_ppk)?;
+        if let Some(expiry) = self.final_expiry {
+            map.serialize_entry("final_expiry", &expiry)?;
+        }
+        #[cfg(feature = "nut501")]
+        if let Some((encoded, _)) = self.keys.hybrid_public_key() {
+            map.serialize_entry("cipher_suite", super::nut501::CIPHER_SUITE)?;
+            map.serialize_entry("pq_key", encoded)?;
+        }
+        map.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for KeySet {
@@ -690,6 +732,11 @@ impl<'de> Deserialize<'de> for KeySet {
             unit: String,
             active: Option<bool>,
             keys: Keys,
+            #[cfg(feature = "nut501")]
+            #[serde(default)]
+            cipher_suite: Option<String>,
+            #[cfg(feature = "nut501")]
+            pq_key: Option<String>,
             #[serde(
                 deserialize_with = "deserialize_input_fee_ppk",
                 default = "default_input_fee_ppk"
@@ -705,13 +752,27 @@ impl<'de> Deserialize<'de> for KeySet {
                 .validate_public_key(key)
                 .map_err(serde::de::Error::custom)?;
         }
+        #[cfg(feature = "nut501")]
+        let keys = match (version, encoded.cipher_suite, encoded.pq_key) {
+            (KeySetVersion::Version03, Some(suite), Some(key)) => encoded
+                .keys
+                .with_hybrid_key(&suite, &key)
+                .map_err(serde::de::Error::custom)?,
+            (KeySetVersion::Version03, _, _) => {
+                return Err(serde::de::Error::custom("missing hybrid public key"))
+            }
+            (_, None, None) => encoded.keys,
+            _ => return Err(serde::de::Error::custom("unexpected hybrid public key")),
+        };
+        #[cfg(not(feature = "nut501"))]
+        let keys = encoded.keys;
         Ok(Self {
             id: encoded.id,
             unit: version
                 .parse_unit(encoded.unit)
                 .map_err(serde::de::Error::custom)?,
             active: encoded.active,
-            keys: encoded.keys,
+            keys,
             input_fee_ppk: encoded.input_fee_ppk,
             final_expiry: encoded.final_expiry,
         })
@@ -731,7 +792,7 @@ impl KeySet {
         for key in keys.values() {
             id.version.validate_public_key(key)?;
         }
-        let keys_id = Id::from_data(id.version, keys, unit, input_fee_ppk, final_expiry);
+        let keys_id = Id::from_data(id.version, keys, unit, input_fee_ppk, final_expiry)?;
 
         ensure_cdk!(keys_id == id, Error::IncorrectKeysetId);
         Ok(())
@@ -776,6 +837,15 @@ impl KeySet {
     }
 }
 
+/// NUT-02 commitment to the public key served by NUT-01.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HybridCommitment {
+    /// Cipher suite committed to by the keyset ID.
+    pub cipher_suite: String,
+    /// SHA-256 of the decoded PQ public key.
+    pub pq_key_hash: Sha256,
+}
+
 /// KeySetInfo
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize)]
 pub struct KeySetInfo {
@@ -791,6 +861,9 @@ pub struct KeySetInfo {
     /// Expiry of the keyset
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_expiry: Option<u64>,
+    /// Discovery metadata for V4 keysets.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<HybridCommitment>,
 }
 
 impl<'de> Deserialize<'de> for KeySetInfo {
@@ -810,10 +883,40 @@ impl<'de> Deserialize<'de> for KeySetInfo {
             )]
             input_fee_ppk: u64,
             final_expiry: Option<u64>,
+            #[serde(default)]
+            cipher_suite: Option<String>,
+            #[serde(default)]
+            pq_key_hash: Option<Sha256>,
         }
 
         let encoded = EncodedKeySetInfo::deserialize(deserializer)?;
+        let hybrid = match (
+            encoded.id.get_version(),
+            encoded.cipher_suite,
+            encoded.pq_key_hash,
+        ) {
+            (KeySetVersion::Version03, Some(cipher_suite), Some(pq_key_hash)) => {
+                #[cfg(feature = "nut501")]
+                if cipher_suite != super::nut501::CIPHER_SUITE {
+                    return Err(serde::de::Error::custom("unsupported hybrid cipher suite"));
+                }
+                Some(HybridCommitment {
+                    cipher_suite,
+                    pq_key_hash,
+                })
+            }
+            (KeySetVersion::Version03, _, _) => {
+                return Err(serde::de::Error::custom("missing hybrid keyset commitment"))
+            }
+            (_, None, None) => None,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "unexpected hybrid keyset commitment",
+                ))
+            }
+        };
         Ok(Self {
+            hybrid,
             id: encoded.id,
             unit: encoded
                 .id
@@ -958,7 +1061,7 @@ impl MintKeySet {
                         public_key: public_key.into(),
                     }
                 }
-                KeySetVersion::Version02 => {
+                KeySetVersion::Version02 | KeySetVersion::Version03 => {
                     let mut attempt = 0;
                     loop {
                         let mut secret_bytes = xpriv
@@ -992,13 +1095,35 @@ impl MintKeySet {
         }
 
         let keys = MintKeys::new(map);
+        #[cfg(feature = "nut501")]
+        let keys = if version == KeySetVersion::Version03 {
+            // A rotation supplies a unique keyset xpriv. Bind the PQ seed to the full
+            // public keyset preimage as well, including the unit, amounts and fee.
+            use bitcoin::hashes::{hmac, sha256, HashEngine};
+            let mut kdf = hmac::HmacEngine::<sha256::Hash>::new(&xpriv.private_key.secret_bytes());
+            kdf.input(b"Cashu_NUT501_UOV_KeysetSeed_v1");
+            kdf.input(&framed_keyset_preimage(
+                &keys.clone().into(),
+                &unit,
+                input_fee_ppk,
+            ));
+            let seed = zeroize::Zeroizing::new(hmac::Hmac::from_engine(kdf).to_byte_array());
+            let mut keys = keys;
+            keys.1 = Some(std::sync::Arc::new(
+                super::nut501::MintMaterial::from_seed(&seed)
+                    .map_err(|_| Error::IncorrectKeysetId)?,
+            ));
+            keys
+        } else {
+            keys
+        };
         let id = Id::from_data(
             version,
             &keys.clone().into(),
             &unit,
             input_fee_ppk,
             final_expiry,
-        );
+        )?;
         Ok(Self {
             id,
             unit,
@@ -1071,12 +1196,12 @@ impl MintKeySet {
 }
 
 #[cfg(feature = "mint")]
-impl From<MintKeySet> for Id {
-    fn from(keyset: MintKeySet) -> Id {
-        let keys: Keys = keyset.keys.into();
-        Id::from_data(
+impl TryFrom<MintKeySet> for Id {
+    type Error = Error;
+    fn try_from(keyset: MintKeySet) -> Result<Self, Error> {
+        Self::from_data(
             keyset.id.version,
-            &keys,
+            &keyset.keys.into(),
             &keyset.unit,
             keyset.input_fee_ppk,
             keyset.final_expiry,
@@ -1698,7 +1823,7 @@ mod test {
                     panic!("Failed to create Id from {}: {e}", hex::encode(rand_bytes))
                 })
             }
-            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 let mut rand_bytes = vec![version.to_byte(); 33];
                 rand::thread_rng().fill_bytes(&mut rand_bytes[1..]);
                 Id::from_bytes(&rand_bytes).unwrap_or_else(|e| {
@@ -1749,7 +1874,11 @@ mod test {
             Id::from_str(v3).unwrap().get_version(),
             KeySetVersion::Version02
         );
-        for version in ["03", "04", "ff"] {
+        assert_eq!(
+            Id::from_str(&format!("03{}", &v3[2..])).is_ok(),
+            cfg!(feature = "nut501")
+        );
+        for version in ["04", "ff"] {
             let id = format!("{version}{}", &v3[2..]);
             assert!(matches!(Id::from_str(&id), Err(Error::UnknownVersion)));
             assert!(matches!(
@@ -1820,6 +1949,7 @@ mod test {
             bytes[32] = 0x22;
             let second = Id::from_bytes(&bytes).unwrap();
             let keyset = |id| KeySetInfo {
+                hybrid: None,
                 id,
                 unit: CurrencyUnit::Sat,
                 active: true,
@@ -1847,6 +1977,7 @@ mod test {
     #[test]
     fn test_from_short_keyset_id_prefix_too_short() {
         let v1_info = KeySetInfo {
+            hybrid: None,
             id: Id::from_str("00009a1f293253e4").unwrap(),
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1870,6 +2001,7 @@ mod test {
             Id::from_str("01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035")
                 .unwrap();
         let v2_info = KeySetInfo {
+            hybrid: None,
             id: v2_id,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1894,6 +2026,7 @@ mod test {
         // v1 id - 7 bytes + 1 byte version prefix = 16 hex chars
         let v1_id = Id::from_str("00009a1f293253e4").unwrap();
         let v1_info = KeySetInfo {
+            hybrid: None,
             id: v1_id,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1906,6 +2039,7 @@ mod test {
             Id::from_str("01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035")
                 .unwrap();
         let v2_info = KeySetInfo {
+            hybrid: None,
             id: v2_id,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1932,6 +2066,7 @@ mod test {
 
         let keysets = vec![
             KeySetInfo {
+                hybrid: None,
                 id: v1_id,
                 unit: CurrencyUnit::Sat,
                 active: true,
@@ -1939,6 +2074,7 @@ mod test {
                 final_expiry: None,
             },
             KeySetInfo {
+                hybrid: None,
                 id: v2_id,
                 unit: CurrencyUnit::Sat,
                 active: true,
@@ -1966,6 +2102,7 @@ mod test {
             Id::from_str("01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035")
                 .unwrap();
         let keysets = vec![KeySetInfo {
+            hybrid: None,
             id: v2_id,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1987,6 +2124,7 @@ mod test {
             Id::from_str("01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035")
                 .unwrap();
         let keysets = vec![KeySetInfo {
+            hybrid: None,
             id: v2_id,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -2188,6 +2326,7 @@ mod test {
 
         let infos: Vec<KeySetInfo> = vec![
             KeySetInfo {
+                hybrid: None,
                 id: id_a,
                 unit: CurrencyUnit::Sat,
                 active: true,
@@ -2195,6 +2334,7 @@ mod test {
                 final_expiry: None,
             },
             KeySetInfo {
+                hybrid: None,
                 id: id_b,
                 unit: CurrencyUnit::Sat,
                 active: false,
@@ -2202,6 +2342,7 @@ mod test {
                 final_expiry: None,
             },
             KeySetInfo {
+                hybrid: None,
                 id: id_c,
                 unit: CurrencyUnit::Usd,
                 active: true,
@@ -2227,6 +2368,7 @@ mod test {
 
         let infos: Vec<KeySetInfo> = vec![
             KeySetInfo {
+                hybrid: None,
                 id: id_a,
                 unit: CurrencyUnit::Sat,
                 active: true,
@@ -2234,6 +2376,7 @@ mod test {
                 final_expiry: None,
             },
             KeySetInfo {
+                hybrid: None,
                 id: id_b,
                 unit: CurrencyUnit::Usd,
                 active: true,
@@ -2241,6 +2384,7 @@ mod test {
                 final_expiry: None,
             },
             KeySetInfo {
+                hybrid: None,
                 id: id_c,
                 unit: CurrencyUnit::Sat,
                 active: false,

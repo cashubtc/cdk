@@ -600,6 +600,15 @@ fn blind_sign_with(
             }
 
             let key_pair = key.keys.get(&amount).ok_or(Error::UnknownKeySet)?;
+            if keyset_id.get_version() == cdk_common::nut02::KeySetVersion::Version03 {
+                #[cfg(feature = "nut501")]
+                return key.keys.sign_hybrid(&blinded_message).map_err(Error::from);
+                #[cfg(not(feature = "nut501"))]
+                return Err(Error::UnknownKeySet);
+            }
+            if blinded_message.b_pq.is_some() {
+                return Err(Error::SignatureMissingOrInvalid);
+            }
             let c = sign_message(&key_pair.secret_key, &blinded_secret)?;
 
             Ok(BlindSignature::new(
@@ -616,8 +625,17 @@ fn blind_sign_with(
 /// Verify `proofs` against the keys in `keysets` and return each proof's `Y`
 /// in input order.
 fn verify_proofs_with(keysets: &KeysetSnapshot, proofs: &[Proof]) -> Result<Vec<ProofId>, Error> {
+    #[cfg(feature = "nut501")]
+    cdk_common::nuts::nut501::batch::verify_transfer_inputs(proofs, |id| {
+        keysets.by_id.get(&id).map(|(_, k)| k.keys.clone().into())
+    })?;
     let mut ys = Vec::with_capacity(proofs.len());
     for proof in proofs {
+        #[cfg(feature = "nut501")]
+        if proof.keyset_id.get_version() == cdk_common::nut02::KeySetVersion::Version03 {
+            ys.push(proof.y()?);
+            continue;
+        }
         let (_, key) = keysets
             .by_id
             .get(&proof.keyset_id)

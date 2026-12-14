@@ -129,7 +129,7 @@ impl Secret {
     pub fn generate_for_version(version: KeySetVersion) -> (Self, Option<SecretKey>) {
         match version {
             KeySetVersion::Version00 | KeySetVersion::Version01 => (Self::generate(), None),
-            KeySetVersion::Version02 => {
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 let (secret, secret_key) = Self::generate_v3();
                 (secret, Some(secret_key))
             }
@@ -165,7 +165,9 @@ impl Secret {
             KeySetVersion::Version00 | KeySetVersion::Version01 => {
                 Ok(Cow::Borrowed(self.0.as_bytes()))
             }
-            KeySetVersion::Version02 => Ok(Cow::Owned(self.v3_bytes()?.to_vec())),
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                Ok(Cow::Owned(self.v3_bytes()?.to_vec()))
+            }
         }
     }
 

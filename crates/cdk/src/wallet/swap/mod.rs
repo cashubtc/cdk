@@ -9,7 +9,6 @@ use tracing::instrument;
 use crate::amount::SplitTarget;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::{PreMintSecrets, PreSwap, ProofId, Proofs, SpendingConditions, SwapRequest};
 use crate::{Amount, Error, Wallet};
 
@@ -203,9 +202,7 @@ impl Wallet {
         // A v3 secret is a curve point, so it cannot encode spending
         // conditions. Fail before reserving: nothing releases a reservation
         // made here until the saga is persisted.
-        if spending_conditions.is_some()
-            && active_keyset_id.get_version() == KeySetVersion::Version02
-        {
+        if spending_conditions.is_some() && active_keyset_id.get_version().uses_nutroot() {
             return Err(Error::InvalidSpendConditions(
                 "spending conditions are not supported on v3 keysets".to_string(),
             ));

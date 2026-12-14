@@ -47,6 +47,7 @@ pub struct PreSwap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapRequest {
     /// Proofs that are to be spent in a `Swap`
+    #[serde(flatten, with = "crate::nut00::pq::spend")]
     inputs: Proofs,
     /// Blinded Messages for Mint to sign
     outputs: Vec<BlindedMessage>,

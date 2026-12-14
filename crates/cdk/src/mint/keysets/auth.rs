@@ -35,6 +35,7 @@ impl Mint {
                 .filter_map(|key| {
                     if key.unit == CurrencyUnit::Auth {
                         Some(KeySetInfo {
+                            hybrid: key.keys.hybrid_commitment(),
                             id: key.id,
                             unit: key.unit.clone(),
                             active: key.active,

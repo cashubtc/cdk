@@ -1348,6 +1348,7 @@ pub fn default_fee() -> u64 {
 impl From<MintKeySetInfo> for KeySetInfo {
     fn from(keyset_info: MintKeySetInfo) -> Self {
         Self {
+            hybrid: None,
             id: keyset_info.id,
             unit: keyset_info.unit,
             active: keyset_info.active,

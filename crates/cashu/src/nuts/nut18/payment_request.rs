@@ -382,6 +382,7 @@ pub struct PaymentRequestPayload {
     /// Unit
     pub unit: CurrencyUnit,
     /// Proofs
+    #[serde(flatten, with = "crate::nut00::pq::payment")]
     pub proofs: Proofs,
 }
 

@@ -201,6 +201,7 @@ impl AuthProof {
 impl From<AuthProof> for Proof {
     fn from(value: AuthProof) -> Self {
         Self {
+            c_pq: None,
             amount: 1.into(),
             keyset_id: value.keyset_id,
             secret: value.secret,

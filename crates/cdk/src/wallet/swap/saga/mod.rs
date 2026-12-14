@@ -45,7 +45,6 @@ use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::{nut10, Proofs, SpendingConditions, State};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -433,7 +432,7 @@ impl<'a> SwapSaga<'a, Prepared> {
                 // unlocked v3 outputs need their bearer `k` attached (NUT-00),
                 // while `localstore` and nested sagas keep `spend_info: None`.
                 if self.state_data.proof_reservation == ProofReservation::Reserve
-                    && active_keyset_id.get_version() == KeySetVersion::Version02
+                    && active_keyset_id.get_version().uses_nutroot()
                 {
                     for proof in &mut proofs_to_send {
                         if proof.spend_info.is_none() {
@@ -740,6 +739,8 @@ mod tests {
         let bad_signatures = outputs
             .iter()
             .map(|blinded_message| BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id: blinded_message.keyset_id,
                 c: Nut01SecretKey::generate().public_key().into(),
@@ -808,6 +809,8 @@ mod tests {
                 .outputs()
                 .iter()
                 .map(|output| BlindSignature {
+                    issued_commitment: None,
+                    c_pq: None,
                     amount: output.amount,
                     keyset_id: output.keyset_id,
                     c: crate::dhke::sign_message(
@@ -974,6 +977,8 @@ mod tests {
                 .outputs()
                 .iter()
                 .map(|output| BlindSignature {
+                    issued_commitment: None,
+                    c_pq: None,
                     amount: output.amount,
                     keyset_id: output.keyset_id,
                     c: crate::dhke::sign_message(

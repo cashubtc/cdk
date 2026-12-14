@@ -156,8 +156,15 @@ pub async fn decode_payment_request_payload(json: String) -> Result<PaymentReque
             unit: CurrencyUnit,
             #[serde(borrow, deserialize_with = "deserialize_bounded_raw_proofs")]
             proofs: BoundedRawProofs<'a>,
+            #[serde(default, deserialize_with = "cashu_pq_batches")]
+            pq_proofs: Option<Vec<cdk_common::nut00::pq::PqBatchProof>>,
         }
 
+        fn cashu_pq_batches<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Vec<cdk_common::nut00::pq::PqBatchProof>>, D::Error> {
+            Vec::deserialize(d).map(Some)
+        }
         let payload: BoundedPayload<'_> = serde_json::from_str(&json)?;
         let raw_proofs = match payload.proofs {
             BoundedRawProofs::WithinLimit(raw_proofs) => raw_proofs,
@@ -168,10 +175,12 @@ pub async fn decode_payment_request_payload(json: String) -> Result<PaymentReque
                 });
             }
         };
-        let proofs = raw_proofs
+        let mut proofs = raw_proofs
             .into_iter()
             .map(|raw| serde_json::from_str(raw.get()))
             .collect::<Result<Proofs, _>>()?;
+        cdk_common::nut00::pq::attach(&mut proofs, payload.pq_proofs)
+            .map_err(|e| Error::Custom(e.to_owned()))?;
         Ok(PaymentRequestPayload {
             id: payload.id,
             memo: payload.memo,
@@ -192,6 +201,7 @@ impl Wallet {
     ) -> Result<Proofs, Error> {
         let mut keysets: HashMap<Id, Arc<Keys>> = HashMap::new();
         let mut signed = Vec::new();
+
         for (index, proof) in proofs.iter().enumerate() {
             if proof.requires_signature_verification(dleq) {
                 let keys = match keysets.entry(proof.keyset_id) {
@@ -201,16 +211,24 @@ impl Wallet {
                             .await?,
                     ),
                 };
+                #[cfg(feature = "nut501")]
+                if proof.keyset_id.get_version() == crate::nuts::KeySetVersion::Version03 {
+                    continue;
+                }
                 signed.push((
                     index,
                     keys.amount_key(proof.amount).ok_or(Error::AmountKey)?,
                 ));
             }
         }
-        if signed.is_empty() {
+        if keysets.is_empty() {
             return Ok(proofs);
         }
         proof_work(move || {
+            #[cfg(feature = "nut501")]
+            cdk_common::nuts::nut501::batch::verify_transfer_inputs(&proofs, |id| {
+                keysets.get(&id).map(|k| k.as_ref().clone())
+            })?;
             verify_proof_signatures(signed.into_iter().map(|(i, k)| (&proofs[i], k)), dleq)
                 .map_err(|_| Error::CouldNotVerifyDleq)?;
             Ok(proofs)

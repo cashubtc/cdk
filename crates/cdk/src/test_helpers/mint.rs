@@ -233,7 +233,8 @@ pub async fn mint_test_proofs(mint: &Mint, amount: Amount) -> Result<Proofs, Err
         (0, keys.iter().map(|a| a.0.to_u64()).collect::<Vec<_>>()).into();
 
     let premint_secrets = match keysets.get_version() {
-        cdk_common::nuts::nut02::KeySetVersion::Version02 => {
+        cdk_common::nuts::nut02::KeySetVersion::Version02
+        | cdk_common::nuts::nut02::KeySetVersion::Version03 => {
             let amounts = amount.split_targeted(&SplitTarget::None, &fee_and_amounts)?;
             let secrets = amounts
                 .iter()

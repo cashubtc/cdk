@@ -7,7 +7,6 @@ use cdk_common::mint::{
 };
 use cdk_common::nut00::transaction::Digest;
 use cdk_common::nut00::KnownMethod;
-use cdk_common::nut02::KeySetVersion;
 use cdk_common::nuts::{MeltQuoteState, ProofId};
 use cdk_common::payment::OutgoingPaymentOptions;
 use cdk_common::{
@@ -299,8 +298,7 @@ impl MeltSaga<Initial> {
                 // NUT-08: a blank output on a v3 keyset carries amount 0.
                 // Pre-v3 keysets ignore the amount (legacy NUT-08).
                 if outputs.iter().any(|output| {
-                    output.keyset_id.get_version() == KeySetVersion::Version02
-                        && output.amount != Amount::ZERO
+                    output.keyset_id.get_version().uses_nutroot() && output.amount != Amount::ZERO
                 }) {
                     return Err(Error::BlankOutputAmount);
                 }

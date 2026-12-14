@@ -14,6 +14,7 @@ enum KeysetVersion {
     KEYSET_VERSION_V1 = 1;
     KEYSET_VERSION_V2 = 2;
     KEYSET_VERSION_V3 = 3;
+    KEYSET_VERSION_V4 = 4;
 }
 
 message RotateNextKeysetRequest {

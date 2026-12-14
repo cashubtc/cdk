@@ -47,6 +47,8 @@ impl From<ProofState> for CdkState {
 /// FFI-compatible Proof
 #[derive(Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct Proof {
+    /// Standalone NUT-501 proof, encoded as lowercase hex.
+    pub c_pq: Option<String>,
     /// Proof amount
     pub amount: Amount,
     /// Secret (as string)
@@ -87,6 +89,7 @@ impl fmt::Debug for Proof {
 impl From<cdk::nuts::Proof> for Proof {
     fn from(proof: cdk::nuts::Proof) -> Self {
         Self {
+            c_pq: proof.c_pq.map(|p| cdk::util::hex::encode(p.to_storage())),
             amount: proof.amount.into(),
             secret: proof.secret.to_string(),
             c: proof.c.to_string(),
@@ -110,6 +113,15 @@ impl TryFrom<Proof> for cdk::nuts::Proof {
         let keyset_id = Id::from_str(&proof.keyset_id)
             .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
         let cdk_proof = Self {
+            c_pq: proof
+                .c_pq
+                .map(|s| {
+                    cdk::nuts::nut00::pq::TransferProof::from_storage(
+                        cdk::util::hex::decode(s).map_err(|e| FfiError::internal(e.to_string()))?,
+                    )
+                    .map_err(FfiError::internal)
+                })
+                .transpose()?,
             amount: proof.amount.into(),
             secret: cdk::secret::Secret::from_str(&proof.secret)
                 .map_err(|e| FfiError::internal(format!("Invalid secret: {}", e)))?,
@@ -828,6 +840,7 @@ mod tests {
     #[test]
     fn proof_debug_redacts_spending_secret_and_dleq_scalars() {
         let proof = Proof {
+            c_pq: None,
             amount: Amount::new(1),
             secret: "spendable-proof-secret".to_string(),
             c: "public-signature".to_string(),
@@ -859,6 +872,7 @@ mod tests {
         let (v3_secret, _) = cdk::secret::Secret::generate_v3();
 
         let proof_without_dleq = Proof {
+            c_pq: None,
             amount: Amount::new(1),
             secret: v3_secret.to_string(),
             c: cdk::nuts::DhkePoint::from(bls_point).to_hex(),
@@ -886,6 +900,7 @@ mod tests {
     fn spend_info_round_trips_as_json() {
         let json = r#"{"k":"930c88ad9dc8531c147862d4ef9c0981200ff1f510c0a9e1c024db725a1d56c6"}"#;
         let proof = cdk::nuts::Proof {
+            c_pq: None,
             amount: 8.into(),
             keyset_id: cdk::nuts::Id::from_bytes(&[[2u8].as_slice(), &[1; 32]].concat()).unwrap(),
             secret: cdk::secret::Secret::new(

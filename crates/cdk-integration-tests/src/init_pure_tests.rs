@@ -50,7 +50,25 @@ pub async fn create_mint_with_fee(fee_ppk: u64) -> Result<Arc<Mint>> {
 /// Build and start a test mint whose sat keyset is v3 (BLS12-381, nutroot
 /// secrets)
 pub async fn create_and_start_v3_test_mint() -> Result<Arc<Mint>> {
-    build_and_start_mint_with(env_localstore().await?, None, None, true).await
+    build_and_start_mint_with(
+        env_localstore().await?,
+        None,
+        None,
+        Some(cdk::nuts::KeySetVersion::Version02),
+    )
+    .await
+}
+
+/// Start a hybrid V4 mint with the selected SQLite backend.
+#[cfg(feature = "nut501")]
+pub async fn create_and_start_v4_test_mint() -> Result<Arc<Mint>> {
+    build_and_start_mint_with(
+        env_localstore().await?,
+        None,
+        None,
+        Some(cdk::nuts::KeySetVersion::Version03),
+    )
+    .await
 }
 
 pub async fn create_mint_with_limits(limits: Option<(usize, usize)>) -> Result<Arc<Mint>> {
@@ -97,14 +115,14 @@ async fn build_and_start_mint(
     limits: Option<(usize, usize)>,
     fee: Option<u64>,
 ) -> Result<Arc<Mint>> {
-    build_and_start_mint_with(localstore, limits, fee, false).await
+    build_and_start_mint_with(localstore, limits, fee, None).await
 }
 
 async fn build_and_start_mint_with(
     localstore: Arc<cdk_sqlite::MintSqliteDatabase>,
     limits: Option<(usize, usize)>,
     fee: Option<u64>,
-    v3: bool,
+    version: Option<cdk::nuts::KeySetVersion>,
 ) -> Result<Arc<Mint>> {
     let mut mint_builder = MintBuilder::new(localstore.clone());
 
@@ -162,8 +180,8 @@ async fn build_and_start_mint_with(
         .with_urls(vec!["https://aaa".to_string()])
         .with_limits(max_inputs, max_outputs)
         .with_batch_minting(Some(100), Some(vec!["bolt11".to_string()]));
-    if v3 {
-        mint_builder = mint_builder.with_keyset_version(Some(cdk::nuts::KeySetVersion::Version02));
+    if version.is_some() {
+        mint_builder = mint_builder.with_keyset_version(version);
     }
 
     let quote_ttl = QuoteTTL::new(10000, 10000);

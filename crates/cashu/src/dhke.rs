@@ -20,6 +20,10 @@ const DOMAIN_SEPARATOR: &[u8; 28] = b"Secp256k1_HashToCurve_Cashu_";
 /// NUT00 Error
 #[derive(Debug, Error)]
 pub enum Error {
+    /// NUT-501 hybrid verification or issuance failure.
+    #[cfg(feature = "nut501")]
+    #[error(transparent)]
+    Hybrid(#[from] crate::nuts::nut501::Error),
     /// Token could not be validated
     #[error("Token not verified")]
     TokenNotVerified,
@@ -77,7 +81,9 @@ pub fn hash_to_curve(message: &[u8]) -> Result<PublicKey, Error> {
 fn hash_to_curve_for_version(message: &[u8], version: KeySetVersion) -> Result<DhkePoint, Error> {
     match version {
         KeySetVersion::Version00 | KeySetVersion::Version01 => Ok(hash_to_curve(message)?.into()),
-        KeySetVersion::Version02 => Ok(bls::BlsG1PublicKey::hash_to_curve(message).into()),
+        KeySetVersion::Version02 | KeySetVersion::Version03 => {
+            Ok(bls::BlsG1PublicKey::hash_to_curve(message).into())
+        }
     }
 }
 
@@ -140,9 +146,21 @@ fn blind_message_for_version(
             let r = blinding_factor.unwrap_or_else(BlindingFactor::generate);
             Ok((y.combine(&r.secp_public_key()?)?.into(), r))
         }
-        KeySetVersion::Version02 => {
+        KeySetVersion::Version02 | KeySetVersion::Version03 => {
             let r = match blinding_factor {
                 Some(r) => r,
+                #[cfg(feature = "nut501")]
+                None if version == KeySetVersion::Version03 => {
+                    use bitcoin::secp256k1::rand::RngCore;
+                    let mut bytes = [0; 32];
+                    bitcoin::secp256k1::rand::rngs::OsRng
+                        .try_fill_bytes(&mut bytes)
+                        .map_err(|_| crate::nuts::nut01::Error::RandomnessUnavailable)?;
+                    BlindingFactor::Hybrid(
+                        crate::nuts::nut01::BlsSecretKey::generate()?,
+                        bytes.into(),
+                    )
+                }
                 None => BlindingFactor::generate_bls()?,
             };
             let b = bls::BlsG1PublicKey::hash_to_curve(secret).mul(r.as_bls()?);
@@ -173,6 +191,8 @@ pub fn unblind_message(
             let a: PublicKey = a.negate(&SECP256K1);
             Ok(blinded_key.as_secp256k1()?.combine(&a)?.into()) // C_ + (-a)
         }
+        #[cfg(feature = "nut501")]
+        BlindingFactor::Hybrid(r, _) => Ok(blinded_key.as_bls()?.mul(&r.invert()?).into()),
         BlindingFactor::Bls(r) => Ok(blinded_key.as_bls()?.mul(&r.invert()?).into()),
     }
 }
@@ -213,9 +233,18 @@ pub fn construct_proofs(
         blinded_signature
             .ensure_dleq_allowed()
             .map_err(|_| Error::TokenNotVerified)?;
+        #[cfg(feature = "nut501")]
+        let c_pq = if blinded_signature.keyset_id.get_version() == KeySetVersion::Version03 {
+            Some(keys.finish_hybrid(&blinded_signature, &r, &secret)?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "nut501"))]
+        let c_pq = None;
         let dleq = blinded_signature.dleq.map(|d| ProofDleq::new(d.e, d.s, r));
 
         let proof = Proof {
+            c_pq,
             amount: blinded_signature.amount,
             keyset_id: blinded_signature.keyset_id,
             secret,
@@ -306,6 +335,9 @@ pub fn verify_proof_with_mint_key_and_y(
     proof: &Proof,
     mint_secret_key: &MintSecretKey,
 ) -> Result<ProofId, Error> {
+    if proof.keyset_id.get_version() == KeySetVersion::Version03 {
+        return Err(Error::TokenNotVerified);
+    }
     verify_message_and_y(
         mint_secret_key,
         proof.c,
@@ -617,6 +649,8 @@ mod tests {
         let keys = Keys::new(keys);
         let proof = construct_proofs(
             vec![BlindSignature {
+                c_pq: None,
+                issued_commitment: None,
                 amount: Amount::from(1),
                 keyset_id,
                 c: signed,
@@ -671,6 +705,8 @@ mod tests {
 
         let result = construct_proofs(
             vec![BlindSignature {
+                c_pq: None,
+                issued_commitment: None,
                 amount: Amount::from(1),
                 keyset_id,
                 c: signed,
@@ -922,6 +958,8 @@ mod tests {
 
         // Mismatched promises and rs lengths
         let promise = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             c: SecretKey::generate().public_key().into(),
             keyset_id: Id::from_str("00deadbeef123456").unwrap(),
@@ -964,6 +1002,8 @@ mod tests {
         let signature = sign_message(&secret_key, &blinded_message).unwrap();
 
         let promise = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             c: signature,
             keyset_id: Id::from_str("00deadbeef123456").unwrap(),

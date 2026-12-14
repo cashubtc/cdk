@@ -11,6 +11,8 @@ use crate::error::FfiError;
 /// FFI-compatible KeySetInfo
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct KeySetInfo {
+    /// Hybrid discovery metadata as NUT-02 JSON.
+    pub hybrid: Option<String>,
     pub id: String,
     pub unit: CurrencyUnit,
     pub active: bool,
@@ -24,6 +26,10 @@ pub struct KeySetInfo {
 impl From<cdk::nuts::KeySetInfo> for KeySetInfo {
     fn from(keyset: cdk::nuts::KeySetInfo) -> Self {
         Self {
+            hybrid: keyset
+                .hybrid
+                .as_ref()
+                .map(|h| serde_json::json!(h).to_string()),
             id: keyset.id.to_string(),
             unit: keyset.unit.into(),
             active: keyset.active,
@@ -47,6 +53,11 @@ impl TryFrom<KeySetInfo> for cdk::nuts::KeySetInfo {
             .map_err(|e| FfiError::internal(format!("Invalid keyset unit: {}", e)))?;
 
         Ok(Self {
+            hybrid: keyset
+                .hybrid
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| FfiError::internal(e.to_string()))?,
             id,
             unit,
             active: keyset.active,
@@ -491,6 +502,7 @@ mod tests {
             .to_hex();
 
         let bad_unit_info = KeySetInfo {
+            hybrid: None,
             id: v3_id.clone(),
             unit: CurrencyUnit::Custom {
                 unit: "bad unit".to_string(),

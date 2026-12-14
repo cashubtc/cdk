@@ -49,6 +49,8 @@ impl KeysetService for MintRPCServer {
                 Ok(KeysetVersion::V1) => Ok(KeySetVersion::Version00),
                 Ok(KeysetVersion::V2) => Ok(KeySetVersion::Version01),
                 Ok(KeysetVersion::V3) => Ok(KeySetVersion::Version02),
+                Ok(KeysetVersion::V4) => KeySetVersion::from_byte(&3)
+                    .map_err(|_| Status::invalid_argument("NUT-501 disabled")),
                 Ok(KeysetVersion::Unspecified) | Err(_) => Err(Status::invalid_argument(format!(
                     "Invalid keyset version: {raw}"
                 ))),

@@ -32,11 +32,11 @@
 //! | `[completed]` | Minting succeeded, new proofs saved to wallet |
 //! | `[compensated]` | Minting failed or rolled back, quote released |
 
-use cdk_common::nut00::transaction::MintQuoteState as QuoteInputState;
-use cdk_common::nuts::nut10::nutroot::sign_input_key_path;
 use std::collections::HashMap;
 
+use cdk_common::nut00::transaction::MintQuoteState as QuoteInputState;
 use cdk_common::nut00::KnownMethod;
+use cdk_common::nuts::nut10::nutroot::sign_input_key_path;
 use cdk_common::wallet::{
     IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction, TransactionDirection,
     TransactionStatus, WalletSaga, WalletSagaState,
@@ -49,7 +49,7 @@ use self::state::{Finalized, Initial, Prepared, PreparedMintRequest};
 use crate::amount::SplitTarget;
 use crate::dhke::{construct_proofs, hash_secret_to_curve};
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::nut02::{Id, KeySetVersion};
+use crate::nuts::nut02::Id;
 use crate::nuts::{MintRequest, PreMintSecrets, Proofs, SpendingConditions, State};
 use crate::util::unix_time;
 use crate::wallet::blind_signature::{
@@ -72,7 +72,7 @@ fn ensure_conditions_supported(
     keyset_id: Id,
     spending_conditions: Option<&SpendingConditions>,
 ) -> Result<(), Error> {
-    if spending_conditions.is_some() && keyset_id.get_version() == KeySetVersion::Version02 {
+    if spending_conditions.is_some() && keyset_id.get_version().uses_nutroot() {
         return Err(Error::InvalidSpendConditions(
             "spending conditions are not supported on v3 keysets".to_string(),
         ));
@@ -138,7 +138,7 @@ async fn post_unsigned_mint_fallback(
 fn v3_outputs(outputs: &[crate::nuts::BlindedMessage]) -> bool {
     outputs
         .iter()
-        .any(|output| output.keyset_id.get_version() == KeySetVersion::Version02)
+        .any(|output| output.keyset_id.get_version().uses_nutroot())
 }
 
 async fn post_mint_request_with_legacy_fallback(
@@ -483,7 +483,7 @@ impl<'a> MintSaga<'a, Initial> {
             signature: None,
         };
 
-        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+        if active_keyset_id.get_version().uses_nutroot() {
             // Minting onto v3 is a transaction: the locked quote signs its
             // input digest, which binds the quote's current amount_issued.
             let secret_key = self
@@ -879,7 +879,7 @@ impl<'a> MintSaga<'a, Initial> {
         // Build signatures for each quote (NUT-20)
         let mut signatures: Vec<Option<String>> = Vec::new();
 
-        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+        if active_keyset_id.get_version().uses_nutroot() {
             // A v3 batch is one transaction: every quote is locked and signs
             // its own input digest over the batch transcript.
             let mut keys = Vec::with_capacity(quote_infos.len());
@@ -915,7 +915,7 @@ impl<'a> MintSaga<'a, Initial> {
 
         for quote in quote_infos
             .iter()
-            .filter(|_| active_keyset_id.get_version() != KeySetVersion::Version02)
+            .filter(|_| !active_keyset_id.get_version().uses_nutroot())
         {
             let secret_key = match self.wallet.mint_quote_signing_key(quote).await? {
                 Some(secret_key) => Some(secret_key),
@@ -1330,7 +1330,6 @@ mod tests {
     use cdk_common::MintQuoteResponse;
 
     use super::*;
-
     use crate::nuts::{
         BatchMintRequest, BlindSignature, BlindedMessage, CurrencyUnit, Keys, MintResponse,
     };
@@ -1633,6 +1632,8 @@ mod tests {
         let bad_signatures = outputs
             .iter()
             .map(|blinded_message| BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id: blinded_message.keyset_id,
                 c: blinded_message.blinded_secret,

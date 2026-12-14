@@ -264,7 +264,7 @@ where
                 unit,
                 active,
                 input_fee_ppk,
-                final_expiry
+                final_expiry, hybrid
             FROM
                 keyset
             WHERE mint_url = :mint_url
@@ -296,7 +296,7 @@ where
                 unit,
                 active,
                 input_fee_ppk,
-                final_expiry
+                final_expiry, hybrid
             FROM
                 keyset
             WHERE id = :id
@@ -465,7 +465,7 @@ where
         .await?
         .map(|keys| {
             let keys = column_as_string!(keys);
-            serde_json::from_str(&keys).map_err(Error::from)
+            Keys::from_storage(&keys).map_err(Error::from)
         })
         .transpose()
     }
@@ -503,7 +503,7 @@ where
                 created_by_operation, \
                 derivation_index, \
                 p2pk_e, \
-                spend_info \
+                spend_info, c_pq \
              FROM proof"
             .to_owned();
 
@@ -581,7 +581,7 @@ where
                 created_by_operation,
                 derivation_index,
                 p2pk_e,
-                spend_info
+                spend_info, c_pq
             FROM proof
             WHERE y IN (:ys)
         "#,
@@ -766,9 +766,9 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<ProofId>,
     ) -> Result<(), database::Error> {
-        // 18 parameters per row keep each batch below SQLite's legacy
-        // 999-parameter limit (55 * 18 = 990) while reducing round trips.
-        const INSERT_BATCH_SIZE: usize = 55;
+        // 19 parameters per row keep each batch below SQLite's legacy
+        // 999-parameter limit (52 * 19 = 988) while reducing round trips.
+        const INSERT_BATCH_SIZE: usize = 52;
 
         let tx = self.pool.begin_transaction().await?;
 
@@ -805,10 +805,10 @@ where
             let mut sql = String::with_capacity(640 + chunk.len() * 72);
             sql.push_str(
                 "INSERT INTO proof \
-                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e, spend_info) \
+                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e, spend_info, c_pq) \
                  VALUES ",
             );
-            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 18);
+            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 19);
             let mut p = 1usize;
 
             for (idx, proof) in chunk.iter().enumerate() {
@@ -817,7 +817,7 @@ where
                 }
                 let _ = write!(
                     sql,
-                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                     p,
                     p + 1,
                     p + 2,
@@ -835,9 +835,10 @@ where
                     p + 14,
                     p + 15,
                     p + 16,
-                    p + 17
+                    p + 17,
+                    p+18
                 );
-                p += 18;
+                p += 19;
 
                 values.push(Value::from(proof.y.to_bytes().to_vec()));
                 values.push(Value::from(proof.mint_url.to_string()));
@@ -898,6 +899,9 @@ where
                         .as_ref()
                         .and_then(|info| serde_json::to_string(info).ok()),
                 ));
+                values.push(Value::from(
+                    proof.proof.c_pq.as_ref().map(|x| x.to_storage()),
+                ));
             }
 
             sql.push_str(
@@ -918,7 +922,7 @@ where
                     created_by_operation = excluded.created_by_operation, \
                     derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index), \
                     p2pk_e = excluded.p2pk_e, \
-                    spend_info = excluded.spend_info",
+                    spend_info = excluded.spend_info, c_pq = excluded.c_pq",
             );
 
             Statement::from_positional(sql, values).execute(&tx).await?;
@@ -1315,18 +1319,27 @@ where
             query(
                 r#"
         INSERT INTO keyset
-        (mint_url, id, unit, active, input_fee_ppk, final_expiry, keyset_u32)
+        (mint_url, id, unit, active, input_fee_ppk, final_expiry, keyset_u32, hybrid)
         VALUES
-        (:mint_url, :id, :unit, :active, :input_fee_ppk, :final_expiry, :keyset_u32)
+        (:mint_url, :id, :unit, :active, :input_fee_ppk, :final_expiry, :keyset_u32, :hybrid)
         ON CONFLICT(id) DO UPDATE SET
             unit = excluded.unit,
             active = excluded.active,
             input_fee_ppk = excluded.input_fee_ppk,
+            hybrid=excluded.hybrid,
             final_expiry = excluded.final_expiry
         "#,
             )?
             .bind("mint_url", mint_url.to_string())
             .bind("id", keyset.id.to_string())
+            .bind(
+                "hybrid",
+                keyset
+                    .hybrid
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            )
             .bind("unit", keyset.unit.to_string())
             .bind("active", keyset.active)
             .bind("input_fee_ppk", i64::try_from(keyset.input_fee_ppk)?)
@@ -1501,10 +1514,7 @@ where
             "#,
         )?
         .bind("id", keyset.id.to_string())
-        .bind(
-            "keys",
-            serde_json::to_string(&keyset.keys).map_err(Error::from)?,
-        )
+        .bind("keys", keyset.keys.to_storage().map_err(Error::from)?)
         .bind("keyset_u32", u32::from(keyset.id))
         .execute(&conn)
         .await?;
@@ -1775,7 +1785,7 @@ where
                 created_by_operation,
                 derivation_index,
                 p2pk_e,
-                spend_info
+                spend_info, c_pq
             FROM proof
             WHERE used_by_operation = :operation_id
             "#,
@@ -2074,11 +2084,14 @@ fn sql_row_to_keyset(row: Vec<Column>) -> Result<KeySetInfo, Error> {
             unit,
             active,
             input_fee_ppk,
-            final_expiry
+            final_expiry, hybrid
         ) = row
     );
 
     Ok(KeySetInfo {
+        hybrid: column_as_nullable_string!(hybrid)
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
         id: column_as_string!(id, Id::from_str, Id::from_bytes),
         unit: column_as_string!(unit, CurrencyUnit::from_str),
         active: matches!(active, Column::Integer(1)),
@@ -2203,7 +2216,7 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
             created_by_operation,
             derivation_index,
             p2pk_e,
-            spend_info
+            spend_info, c_pq
         ) = row
     );
 
@@ -2225,6 +2238,7 @@ fn sql_row_to_proof_info(row: Vec<Column>) -> Result<ProofInfo, Error> {
     let amount: u64 = column_as_number!(amount);
     let keyset_id = column_as_string!(keyset_id, Id::from_str);
     let proof = Proof {
+        c_pq: crate::common::column_as_transfer_proof(c_pq)?,
         amount: Amount::from(amount),
         keyset_id,
         secret: column_as_string!(secret, Secret::from_str),

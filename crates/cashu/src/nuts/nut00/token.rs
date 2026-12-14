@@ -32,7 +32,7 @@ fn token_value<'a>(
         // The two legacy keyset versions share the same hash-to-curve function.
         let bls = match version {
             KeySetVersion::Version00 | KeySetVersion::Version01 => false,
-            KeySetVersion::Version02 => true,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => true,
         };
         if !seen.insert((bls, secret)) {
             return Err(Error::DuplicateProofs);
@@ -54,12 +54,10 @@ pub enum Token {
 
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let token = match self {
-            Self::TokenV3(token) => token.to_string(),
-            Self::TokenV4(token) => token.to_string(),
-        };
-
-        write!(f, "{token}")
+        match self {
+            Self::TokenV3(token) => fmt::Display::fmt(token, f),
+            Self::TokenV4(token) => fmt::Display::fmt(token, f),
+        }
     }
 }
 
@@ -71,24 +69,49 @@ impl Token {
         memo: Option<String>,
         unit: CurrencyUnit,
     ) -> Self {
-        let proofs = proofs
-            .into_iter()
-            .fold(HashMap::new(), |mut acc, val| {
-                acc.entry(val.keyset_id)
-                    .and_modify(|p: &mut Vec<Proof>| p.push(val.clone()))
-                    .or_insert(vec![val.clone()]);
-                acc
-            })
-            .into_iter()
-            .map(|(id, proofs)| TokenV4Token::new(id, proofs))
-            .collect();
-
+        let mut proofs = proofs;
+        let aggregate = proofs
+            .iter()
+            .find_map(|p| p.c_pq.as_ref().filter(|p| !p.is_standalone()));
+        let pq = aggregate.map(|p| serde_bytes::ByteBuf::from(p.bytes().to_vec()));
+        let groups = if pq.is_some() {
+            // Preserve aggregate order even for interleaved keysets.
+            proofs.sort_by_key(|p| p.c_pq.as_ref().and_then(super::pq::TransferProof::position));
+            proofs
+                .chunk_by(|a, b| a.keyset_id == b.keyset_id)
+                .map(|chunk| TokenV4Token::new(chunk[0].keyset_id, chunk.to_vec()))
+                .collect()
+        } else {
+            let mut by_keyset = HashMap::<Id, Vec<Proof>>::new();
+            for proof in proofs {
+                by_keyset.entry(proof.keyset_id).or_default().push(proof);
+            }
+            by_keyset
+                .into_iter()
+                .map(|(id, proofs)| TokenV4Token::new(id, proofs))
+                .collect()
+        };
         Token::TokenV4(TokenV4 {
             mint_url,
             unit,
             memo,
-            token: proofs,
+            token: groups,
+            pq,
         })
+    }
+
+    /// Construct a transferable token and validate the aggregate coverage.
+    pub fn try_new(
+        mint_url: MintUrl,
+        proofs: Proofs,
+        memo: Option<String>,
+        unit: CurrencyUnit,
+    ) -> Result<Self, Error> {
+        let token = Self::new(mint_url, proofs, memo, unit);
+        if let Self::TokenV4(v4) = &token {
+            v4.validate_coverage()?;
+        }
+        Ok(token)
     }
 
     /// Proofs in [`Token`]
@@ -487,7 +510,7 @@ impl From<TokenV4> for TokenV3 {
             .token
             .into_iter()
             .flat_map(|token| {
-                let v3 = token.keyset_id.get_version() == KeySetVersion::Version02;
+                let v3 = token.keyset_id.get_version().uses_nutroot();
                 token.proofs.into_iter().map(move |p| ProofV3 {
                     amount: p.amount,
                     keyset_id: token.keyset_id.clone(),
@@ -518,7 +541,11 @@ impl From<TokenV4> for TokenV3 {
 
 /// Token V4
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EncodedTokenV4")]
 pub struct TokenV4 {
+    /// Aggregate covering every V4 entry which omits a standalone proof.
+    #[serde(rename = "pq", default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<serde_bytes::ByteBuf>,
     /// Mint Url
     #[serde(rename = "m")]
     pub mint_url: MintUrl,
@@ -533,13 +560,96 @@ pub struct TokenV4 {
     pub token: Vec<TokenV4Token>,
 }
 
+#[derive(Deserialize)]
+struct EncodedTokenV4 {
+    #[serde(rename = "m")]
+    mint_url: MintUrl,
+    #[serde(rename = "u")]
+    unit: CurrencyUnit,
+    #[serde(rename = "d")]
+    memo: Option<String>,
+    #[serde(rename = "t")]
+    token: Vec<TokenV4Token>,
+    #[serde(default, deserialize_with = "super::pq::present")]
+    pq: Option<serde_bytes::ByteBuf>,
+}
+impl TryFrom<EncodedTokenV4> for TokenV4 {
+    type Error = Error;
+    fn try_from(raw: EncodedTokenV4) -> Result<Self, Error> {
+        let token = Self {
+            mint_url: raw.mint_url,
+            unit: raw.unit,
+            memo: raw.memo,
+            token: raw.token,
+            pq: raw.pq,
+        };
+        token.validate_coverage()?;
+        Ok(token)
+    }
+}
+
 impl TokenV4 {
+    fn validate_coverage(&self) -> Result<(), Error> {
+        let mut covered = 0;
+        for group in &self.token {
+            let hybrid = group.keyset_id.get_version() == KeySetVersion::Version03;
+            for proof in &group.proofs {
+                match (hybrid, &proof.c_pq) {
+                    (false, Some(_)) => return Err(Error::UnsupportedToken),
+                    (false, None) => (),
+                    (true, Some(p)) if p.is_standalone() => (),
+                    (true, p) => {
+                        if let Some(p) = p {
+                            if p.position() != Some(covered)
+                                || self.pq.as_deref().map(|v| v.as_slice()) != Some(p.bytes())
+                            {
+                                return Err(Error::UnsupportedToken);
+                            }
+                        }
+                        covered += 1;
+                    }
+                }
+            }
+        }
+        if match &self.pq {
+            None => covered == 0,
+            Some(p) => (1..=16).contains(&covered) && p.len() == 2696 + 6413 * covered,
+        } {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedToken)
+        }
+    }
+
     /// Proofs from token
     pub fn proofs(&self, mint_keysets: &[KeySetInfo]) -> Result<Proofs, Error> {
+        self.validate_coverage()?;
         let mut proofs: Proofs = vec![];
         for t in self.token.iter() {
             let long_id = Id::from_short_keyset_id(&t.keyset_id, mint_keysets)?;
             proofs.extend(t.proofs.iter().map(|p| p.into_proof(&long_id)));
+        }
+        if let Some(pq) = &self.pq {
+            let indices = proofs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.keyset_id.get_version() == KeySetVersion::Version03
+                        && p.c_pq.as_ref().is_none_or(|a| !a.is_standalone())
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            for &i in &indices {
+                proofs[i].c_pq = None;
+            }
+            super::pq::attach(
+                &mut proofs,
+                Some(vec![super::pq::PqBatchProof {
+                    indices,
+                    proof: pq.to_vec(),
+                }]),
+            )
+            .map_err(|_| Error::UnsupportedToken)?;
         }
         Ok(proofs)
     }
@@ -569,6 +679,7 @@ impl TokenV4 {
 
     /// Serialize the token to raw binary
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.validate_coverage()?;
         let mut prefix = b"crawB".to_vec();
         let mut data = Vec::new();
         ciborium::into_writer(self, &mut data).map_err(Error::CiboriumSerError)?;
@@ -580,6 +691,7 @@ impl TokenV4 {
 impl fmt::Display for TokenV4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use serde::ser::Error;
+        self.validate_coverage().map_err(|_| fmt::Error)?;
         let mut data = Vec::new();
         ciborium::into_writer(self, &mut data).map_err(|e| fmt::Error::custom(e.to_string()))?;
         let encoded = general_purpose::URL_SAFE.encode(data);
@@ -630,7 +742,7 @@ impl TryFrom<TokenV3> for TokenV4 {
                 HashMap::<ShortKeysetId, Vec<ProofV4>>::new(),
                 |mut acc, val| {
                     let mut proof = ProofV4::from(val.clone());
-                    if val.keyset_id.get_version() == KeySetVersion::Version02 {
+                    if val.keyset_id.get_version().uses_nutroot() {
                         // v3 proofs in tokens never carry a witness (NUT-00).
                         proof.witness = None;
                     }
@@ -646,6 +758,7 @@ impl TryFrom<TokenV3> for TokenV4 {
             .collect();
 
         Ok(TokenV4 {
+            pq: None,
             mint_url: mint_url.clone(),
             token: proofs,
             memo: token.memo,
@@ -679,6 +792,8 @@ impl<'de> Deserialize<'de> for TokenV4Token {
         /// with it the curve, is known.
         #[derive(Deserialize)]
         struct EncodedProofV4 {
+            #[serde(rename = "cpq", default, deserialize_with = "super::pq::present")]
+            c_pq: Option<super::pq::TransferProof>,
             #[serde(rename = "a")]
             amount: Amount,
             #[serde(rename = "s")]
@@ -712,6 +827,11 @@ impl<'de> Deserialize<'de> for TokenV4Token {
             .proofs
             .into_iter()
             .map(|proof| {
+                if version != KeySetVersion::Version03 && proof.c_pq.is_some()
+                    || version == KeySetVersion::Version03 && proof.dleq.is_some()
+                {
+                    return Err(serde::de::Error::custom("unexpected proof authentication"));
+                }
                 let c = DhkePoint::from_slice_for_version(&proof.c, version).map_err(|err| {
                     serde::de::Error::custom(format!(
                         "invalid proof signature for keyset version {version}: {err}"
@@ -720,7 +840,7 @@ impl<'de> Deserialize<'de> for TokenV4Token {
                 // v3 proofs in tokens never carry a witness (NUT-00); ignore
                 // any `w` field without parsing it as a legacy witness.
                 let witness = match version {
-                    KeySetVersion::Version02 => None,
+                    KeySetVersion::Version02 | KeySetVersion::Version03 => None,
                     KeySetVersion::Version00 | KeySetVersion::Version01 => proof
                         .witness
                         .filter(|value| !value.is_null())
@@ -729,6 +849,7 @@ impl<'de> Deserialize<'de> for TokenV4Token {
                         .map_err(serde::de::Error::custom)?,
                 };
                 Ok(ProofV4 {
+                    c_pq: proof.c_pq,
                     amount: proof.amount,
                     secret: proof.secret,
                     c,
@@ -766,7 +887,7 @@ impl TokenV4Token {
     pub fn new(keyset_id: Id, proofs: Proofs) -> Self {
         // Create a short keyset id from id
         let short_id = ShortKeysetId::from(keyset_id);
-        let v3 = keyset_id.get_version() == KeySetVersion::Version02;
+        let v3 = keyset_id.get_version().uses_nutroot();
         Self {
             keyset_id: short_id,
             proofs: proofs
@@ -908,6 +1029,7 @@ mod tests {
         assert!(token.to_v3_string().starts_with("cashuA"));
 
         let token_v4 = TokenV4 {
+            pq: None,
             mint_url: MintUrl::from_str("https://example.com").unwrap(),
             unit: CurrencyUnit::Usd,
             memo: None,
@@ -999,6 +1121,7 @@ mod tests {
             Id::from_bytes(&[vec![KeySetVersion::Version02.to_byte()], vec![1; 32]].concat())
                 .expect("valid keyset id");
         let proof = Proof {
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             secret: Secret::generate(),
@@ -1091,6 +1214,7 @@ mod tests {
         let secret = Secret::generate();
         // Create two identical proofs
         let proof1 = Proof {
+            c_pq: None,
             amount: Amount::from(10),
             keyset_id,
             secret: secret.clone(),
@@ -1135,6 +1259,7 @@ mod tests {
 
         // Create a token with unique proofs
         let proof3 = Proof {
+            c_pq: None,
             amount: Amount::from(10),
             keyset_id,
             secret: Secret::generate(),
@@ -1162,6 +1287,7 @@ mod tests {
         let mint = MintUrl::from_str("https://example.com").unwrap();
         let (secret, _) = Secret::generate_v3();
         let legacy = Proof {
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             secret: secret.clone(),
@@ -1207,6 +1333,7 @@ mod tests {
                 rand::thread_rng().fill_bytes(&mut bytes[1..]);
                 let id = Id::from_bytes(&bytes).unwrap();
                 KeySetInfo {
+                    hybrid: None,
                     id,
                     unit: CurrencyUnit::Sat,
                     active: true,
@@ -1255,6 +1382,7 @@ mod tests {
                 rand::thread_rng().fill_bytes(&mut bytes[1..]);
                 let id = Id::from_bytes(&bytes).unwrap();
                 KeySetInfo {
+                    hybrid: None,
                     id,
                     unit: CurrencyUnit::Sat,
                     active: true,
@@ -1876,6 +2004,7 @@ mod tests {
             Id::from_str("022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701")
                 .unwrap();
         let keysets = [KeySetInfo {
+            hybrid: None,
             id: keyset,
             unit: CurrencyUnit::Sat,
             active: true,
@@ -1955,6 +2084,7 @@ mod tests {
             // makes padding optional, so compare without it.
             assert_eq!(decoded.to_string().trim_end_matches('='), token);
             let rebuilt = TokenV4 {
+                pq: None,
                 mint_url: decoded.mint_url.clone(),
                 unit: decoded.unit.clone(),
                 memo: None,
@@ -2076,6 +2206,7 @@ mod tests {
             NutrootWitness::from_str(r#"{"signatures":["3c2ce5dc36aea01a9b9f44287ef12e67a7fb0e0113720c3a000b5942835426e6635b09c087dbd30bde77ddf03b43b87858b3d2bf29d4b3ca7895f73e4839d3c2"]}"#).unwrap(),
         );
         let v3_proof = ProofV4 {
+            c_pq: None,
             amount: Amount::from(8),
             secret: Secret::from_str(
                 "0240c186f3e19f6f8cd00db81c5266d5c74ddca48ff848efd0e3e125b2846f30d9",
@@ -2093,6 +2224,7 @@ mod tests {
         };
         let v3_id = ShortKeysetId::from_str("022546ab0a2dee9f").unwrap();
         let token = TokenV4 {
+            pq: None,
             mint_url: MintUrl::from_str("https://mint.test").unwrap(),
             unit: CurrencyUnit::Sat,
             memo: None,
