@@ -556,15 +556,18 @@ impl MintMetadataCache {
     /// Checks the in-memory cache first. If not populated, loads from the
     /// database. Returns an error if neither source has data.
     ///
-    /// An auth keyset counts as data here, unlike in [`Self::load`], because
-    /// the auth wallet reads its keysets through this path and never fetches
-    /// regular mint metadata.
+    /// What the read supplies decides the result, not `status`, because the
+    /// auth wallet reads its keysets through this path. An auth fetch leaves
+    /// `status` unpopulated, so a gate on `status` alone would answer the auth
+    /// wallet with `UnknownKeySet`, and a gate that accepts `auth_status`
+    /// would hand a regular caller an auth-only snapshot and never reach the
+    /// keysets the database holds. The merge keeps the auth keysets, so the
+    /// read answers both callers.
     pub async fn load_cached(
         &self,
         storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
     ) -> Result<Arc<MintMetadata>, Error> {
-        let cached = self.metadata.load().clone();
-        if cached.status.is_populated || cached.auth_status.is_populated {
+        if let Some(cached) = self.get_cached() {
             return Ok(cached);
         }
 
@@ -2269,6 +2272,58 @@ mod tests {
         assert!(
             storage.get_keys(&auth_id).await.unwrap().is_some(),
             "the auth keys come with their keyset"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_auth_fetch_does_not_hide_the_stored_regular_keysets() {
+        let keyset = test_keyset();
+        let storage = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
+        storage.add_keys(keyset.clone()).await.unwrap();
+        let cache = MintMetadataCache::new(test_mint_url());
+        let auth_id = test_auth_keyset().id;
+
+        cache
+            .load_auth(&storage, &mock_auth_client())
+            .await
+            .unwrap();
+
+        let cached = cache.load_cached(&storage).await.unwrap();
+
+        assert!(
+            cached.keysets.contains_key(&keyset.id),
+            "the auth wallet can load first on a cache the regular wallet shares, \
+             and its fetch leaves the regular status unpopulated, so a regular \
+             caller must still read what the database holds"
+        );
+        assert_eq!(
+            cached.keysets.get(&keyset.id).unwrap().final_expiry,
+            OLD_EXPIRY,
+            "the stored row is what answers, not a keyset the auth fetch invented"
+        );
+        assert!(
+            cached.keysets.contains_key(&auth_id),
+            "the read merges, so the auth keyset survives the database read"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_auth_fetch_answers_a_cached_load_over_an_empty_database() {
+        let storage = storage_with(vec![]).await;
+        let cache = MintMetadataCache::new(test_mint_url());
+        let auth_id = test_auth_keyset().id;
+
+        cache
+            .load_auth(&storage, &mock_auth_client())
+            .await
+            .unwrap();
+
+        let cached = cache.load_cached(&storage).await.unwrap();
+
+        assert!(
+            cached.keysets.contains_key(&auth_id),
+            "an auth-only snapshot never reaches the database, so the merged read \
+             is the only thing that can answer the auth wallet"
         );
     }
 
