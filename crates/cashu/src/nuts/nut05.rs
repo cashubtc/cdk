@@ -93,6 +93,7 @@ pub struct MeltRequest<Q> {
     /// Quote ID
     quote: Q,
     /// Proofs
+    #[serde(flatten, with = "crate::nut00::pq::spend")]
     inputs: Proofs,
     /// Blinded Message that can be used to return change [NUT-08]
     /// Amount field of BlindedMessages `SHOULD` be set to zero

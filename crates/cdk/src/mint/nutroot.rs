@@ -4,7 +4,6 @@
 //! its input digest. Pre-v3 inputs keep the legacy NUT-10/11/14 rules.
 
 use cdk_common::nut00::transaction::{Digest, Transaction, TransactionInput};
-use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::nut10::nutroot::verify_proof_input;
 use cdk_common::nuts::{ProofId, Proofs};
 use cdk_common::util::unix_time;
@@ -19,7 +18,7 @@ pub(crate) const MAX_V3_WITNESS_LEN: usize = 4096;
 pub(crate) fn has_v3_inputs(proofs: &Proofs) -> bool {
     proofs
         .iter()
-        .any(|proof| proof.keyset_id.get_version() == KeySetVersion::Version02)
+        .any(|proof| proof.keyset_id.get_version().uses_nutroot())
 }
 
 impl Mint {
@@ -66,7 +65,7 @@ fn verify_v3_proof_inputs(
     let now = unix_time();
     let mut digests = Vec::new();
     for (index, proof) in proofs.iter().enumerate() {
-        if proof.keyset_id.get_version() != KeySetVersion::Version02 {
+        if !proof.keyset_id.get_version().uses_nutroot() {
             continue;
         }
         if proof.dleq.is_some() {

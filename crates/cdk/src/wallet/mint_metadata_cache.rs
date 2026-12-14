@@ -33,8 +33,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cdk_common::database::{self, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
-use cdk_common::nuts::nut02;
-use cdk_common::nuts::{KeySetInfo, Keys};
+use cdk_common::nuts::{nut02, KeySetInfo, Keys};
 use cdk_common::parking_lot::RwLock;
 use cdk_common::{CurrencyUnit, KeySet, MintInfo};
 use tokio::sync::Mutex;
@@ -411,6 +410,9 @@ impl MintMetadata {
 /// key curve match the keyset version, and that IDs that commit to metadata
 /// match it.
 fn verify_keyset_info(keyset_info: &KeySetInfo, keys: &Keys) -> Result<(), Error> {
+    if keyset_info.hybrid != keys.hybrid_commitment() {
+        return Err(nut02::Error::IncorrectKeysetId.into());
+    }
     KeySet::verify_parts(
         keyset_info.id,
         &keyset_info.unit,
@@ -1508,6 +1510,7 @@ mod tests {
             active: keyset.active.unwrap_or(true),
             input_fee_ppk: keyset.input_fee_ppk,
             final_expiry,
+            hybrid: None,
         }
     }
 
@@ -2944,6 +2947,7 @@ mod tests {
 
     fn keyset_info(keyset: &KeySet) -> KeySetInfo {
         KeySetInfo {
+            hybrid: None,
             id: keyset.id,
             unit: keyset.unit.clone(),
             active: keyset.active.unwrap_or(true),
@@ -3012,6 +3016,7 @@ mod tests {
 
         // v3 ID derived over secp256k1 keys
         let v3_with_secp = KeySetInfo {
+            hybrid: None,
             id: Id::v3_from_data(&secp_keys, &CurrencyUnit::Sat, 0),
             unit: CurrencyUnit::Sat,
             active: true,
@@ -3027,6 +3032,7 @@ mod tests {
 
         // v1 ID derived over BLS keys
         let v1_with_bls = KeySetInfo {
+            hybrid: None,
             id: Id::v1_from_keys(&bls_keys),
             unit: CurrencyUnit::Sat,
             active: true,
@@ -3042,6 +3048,7 @@ mod tests {
 
         // v2 ID derived over BLS keys
         let v2_with_bls = KeySetInfo {
+            hybrid: None,
             id: Id::v2_from_data(&bls_keys, &CurrencyUnit::Sat, 0, None),
             unit: CurrencyUnit::Sat,
             active: true,
@@ -3058,6 +3065,7 @@ mod tests {
         // v3 ID derived over an invalid unit
         let invalid_unit = CurrencyUnit::custom("usd cents");
         let v3_with_invalid_unit = KeySetInfo {
+            hybrid: None,
             id: Id::v3_from_data(&bls_keys, &invalid_unit, 0),
             unit: invalid_unit,
             active: true,

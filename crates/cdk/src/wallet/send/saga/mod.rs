@@ -77,6 +77,7 @@ use super::{split_proofs_for_send, SendMemo, SendOptions};
 use crate::amount::{Error as AmountError, SplitTarget};
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
+#[cfg(test)]
 use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
@@ -930,7 +931,7 @@ impl<'a> SendSaga<'a, Initial> {
         // fail before the saga is persisted and the proofs are reserved.
         if opts.conditions.is_some()
             && !split_result.proofs_to_swap.is_empty()
-            && basis.id.get_version() == KeySetVersion::Version02
+            && basis.id.get_version().uses_nutroot()
         {
             return Err(Error::InvalidSpendConditions(
                 "spending conditions are not supported on v3 keysets".to_string(),
@@ -1225,7 +1226,7 @@ impl<'a> SendSaga<'a, Prepared> {
 
                 let v3_spends: crate::wallet::nutroot::V3Spends = if proofs_to_swap
                     .iter()
-                    .any(|p| p.keyset_id.get_version() == KeySetVersion::Version02)
+                    .any(|p| p.keyset_id.get_version().uses_nutroot())
                 {
                     let all_signing_keys = self
                         .wallet
@@ -1283,7 +1284,7 @@ impl<'a> SendSaga<'a, Prepared> {
                     .iter()
                     .cloned()
                     .map(|mut proof| {
-                        if proof.keyset_id.get_version() == KeySetVersion::Version02 {
+                        if proof.keyset_id.get_version().uses_nutroot() {
                             proof.witness = None;
                         }
                         proof
@@ -1331,12 +1332,12 @@ impl<'a> SendSaga<'a, Prepared> {
                 })
                 .await?;
 
-            let token = Token::new(
+            let token = Token::try_new(
                 self.wallet.mint_url.clone(),
                 token_proofs,
                 token_memo,
                 self.wallet.unit.clone(),
-            );
+            )?;
 
             let mut saga = self.state_data.saga.clone();
             saga.data = OperationData::Send(SendOperationData {

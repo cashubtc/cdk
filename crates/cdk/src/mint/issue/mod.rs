@@ -1,7 +1,6 @@
 use cdk_common::database::mint::Acquired;
 use cdk_common::mint::{MintQuote, Operation};
 use cdk_common::nut00::transaction::{MintQuoteState as QuoteInputState, Transaction};
-use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::nut10::nutroot::verify_quote_input;
 use cdk_common::payment::{
     Bolt11IncomingPaymentOptions, Bolt12IncomingPaymentOptions, CustomIncomingPaymentOptions,
@@ -134,7 +133,7 @@ impl MintInput {
 fn v3_output_request(outputs: &[BlindedMessage]) -> Result<bool, Error> {
     let mut versions = outputs
         .iter()
-        .map(|output| output.keyset_id.get_version() == KeySetVersion::Version02);
+        .map(|output| output.keyset_id.get_version().uses_nutroot());
     let Some(first) = versions.next() else {
         return Ok(false);
     };

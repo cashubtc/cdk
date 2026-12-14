@@ -419,6 +419,7 @@ mod tests {
         let secret: SecretString = nut10_secret.try_into().unwrap();
 
         let mut proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -514,6 +515,7 @@ mod tests {
         let secret: SecretString = nut10_secret.try_into().unwrap();
 
         Proof {
+            c_pq: None,
             amount: crate::Amount::ONE,
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -554,6 +556,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -640,6 +643,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -865,6 +869,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -963,6 +968,7 @@ mod tests {
 
         // Create proof with wrong witness type (P2PKWitness instead of HTLCWitness)
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -1004,6 +1010,7 @@ mod tests {
         let secret: SecretString = nut10_secret.try_into().unwrap();
 
         let mut proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -1084,6 +1091,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -1136,6 +1144,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,
@@ -1172,6 +1181,7 @@ mod tests {
         };
 
         let proof = Proof {
+            c_pq: None,
             amount: crate::Amount::from(1),
             keyset_id: crate::nuts::nut02::Id::from_str("00deadbeef123456").unwrap(),
             secret,

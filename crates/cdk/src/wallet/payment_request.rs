@@ -1953,8 +1953,6 @@ impl Wallet {
         ),
         Error,
     > {
-        use crate::nuts::nut02::KeySetVersion;
-
         let active: Vec<_> = self
             .keysets(Default::default())
             .await?
@@ -1967,11 +1965,11 @@ impl Wallet {
 
         let cheapest_v3 = active
             .iter()
-            .filter(|k| k.id.get_version() == KeySetVersion::Version02)
+            .filter(|k| k.id.get_version().uses_nutroot())
             .min_by_key(|k| k.input_fee_ppk);
         let cheapest_pre_v3 = active
             .iter()
-            .filter(|k| k.id.get_version() != KeySetVersion::Version02)
+            .filter(|k| !k.id.get_version().uses_nutroot())
             .min_by_key(|k| k.input_fee_ppk);
 
         match (&payment_request.nut10, &payment_request.nutroot) {

@@ -30,7 +30,7 @@ pub(crate) const MAX_CUSTOM_PAYMENT_METHOD_LEN: usize =
 /// [`MAX_PROOF_CONTENT_LEN`].
 fn check_witness_len(keyset_id: Id, witness: &Witness) -> Result<(), Error> {
     let (witness_len, max) = match witness.as_nutroot() {
-        Some(raw) if keyset_id.get_version() == KeySetVersion::Version02 => {
+        Some(raw) if keyset_id.get_version().uses_nutroot() => {
             (raw.as_str().len(), MAX_V3_WITNESS_LEN)
         }
         _ => (serde_json::to_string(witness)?.len(), MAX_PROOF_CONTENT_LEN),
@@ -120,6 +120,18 @@ impl Mint {
     /// Verify that the outputs to are unique
     #[instrument(skip_all)]
     pub fn check_outputs_unique(outputs: &[BlindedMessage]) -> Result<(), Error> {
+        let mut seen_pq = HashSet::new();
+        for output in outputs {
+            if output.b_pq.is_some() != (output.keyset_id.get_version() == KeySetVersion::Version03)
+            {
+                return Err(Error::SignatureMissingOrInvalid);
+            }
+            if let Some(pq) = &output.b_pq {
+                if !seen_pq.insert(pq) {
+                    return Err(Error::DuplicateOutputs);
+                }
+            }
+        }
         let output_count = outputs.len();
 
         if outputs
@@ -151,15 +163,17 @@ impl Mint {
         }
     }
 
-    /// Whether every active, non-expired keyset for `unit` is v3 (`Version02`).
+    /// Whether every active, non-expired keyset for `unit` uses nutroot (`Version02` or `Version03`).
     pub(crate) fn unit_only_active_v3(&self, unit: &CurrencyUnit) -> bool {
         let keysets = self.keysets.load();
         let mut active_versions = keysets
             .iter()
             .filter(|keyset| keyset.active && !keyset.is_expired() && &keyset.unit == unit)
             .map(|keyset| keyset.id.get_version());
-        active_versions.next() == Some(KeySetVersion::Version02)
-            && active_versions.all(|version| version == KeySetVersion::Version02)
+        active_versions
+            .next()
+            .is_some_and(KeySetVersion::uses_nutroot)
+            && active_versions.all(KeySetVersion::uses_nutroot)
     }
 
     /// Verify output keyset
@@ -188,7 +202,7 @@ impl Mint {
                 Some(keyset) => {
                     if !keyset.active {
                         let legacy_redemption = allow_inactive_pre_v3_when_v3_only
-                            && keyset.id.get_version() != KeySetVersion::Version02
+                            && !keyset.id.get_version().uses_nutroot()
                             && self.unit_only_active_v3(&keyset.unit);
                         if !legacy_redemption {
                             tracing::debug!(
@@ -391,10 +405,7 @@ impl Mint {
         // duplicate secrets early.
         let mut seen_secrets = HashSet::with_capacity(inputs_count);
         for proof in inputs {
-            if !seen_secrets.insert((
-                proof.keyset_id.get_version() == KeySetVersion::Version02,
-                &proof.secret,
-            )) {
+            if !seen_secrets.insert((proof.keyset_id.get_version().uses_nutroot(), &proof.secret)) {
                 tracing::debug!("Transaction attempted with duplicate inputs");
                 return Err(Error::DuplicateInputs);
             }

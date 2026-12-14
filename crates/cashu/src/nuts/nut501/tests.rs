@@ -141,15 +141,93 @@ fn published_hybrid_roundtrip() {
         let inputs = coins
             .iter()
             .zip(digests)
-            .map(|(n, d)| TransactionInput::HybridProof {
-                note: n.note(),
-                proof_digest: d.unwrap(),
-            })
+            .map(|(n, d)| TransactionInput::from_hybrid_note(n.note(), d.unwrap()).unwrap())
             .collect();
-        let out = TransactionOutput::from_hybrid_output(pending(2, amount).output());
+        let out = TransactionOutput::from_hybrid_output(pending(2, amount).output()).unwrap();
         let tx = Transaction::new(inputs, vec![out]).unwrap();
         assert_eq!(hex::encode(tx.digest()), digest);
     }
     let fresh = prove(&[(&ks, &notes[0]), (&ks, &notes[1])]).unwrap();
     verify(&[(&ks, n0), (&ks, n1)], &fresh).unwrap();
+}
+
+#[test]
+fn published_tokens_through_wallet_and_spend_encodings() {
+    use crate::nuts::{KeySetInfo, SwapRequest, Token};
+    let templates: Vec<String> =
+        serde_json::from_str(include_str!("vectors/token-templates.json")).unwrap();
+    let vectors: Value = serde_json::from_str(include_str!("vectors/issuance.json")).unwrap();
+    let keys: Keys = serde_json::from_value(vectors["keys"]["bls_public_keys_g2"].clone()).unwrap();
+    let pk = PqSecretKey::from_seed(b"Cashu_NUT501_UOV_R3_TestSeed_v1!")
+        .unwrap()
+        .public_key_bytes()
+        .unwrap();
+    let keys = keys
+        .with_hybrid_key(CIPHER_SUITE, &URL_SAFE_NO_PAD.encode(pk))
+        .unwrap();
+    let info:KeySetInfo=serde_json::from_value(json!({"id":ID,"unit":"sat","active":true,"input_fee_ppk":0,"cipher_suite":CIPHER_SUITE,"pq_key_hash":HASH})).unwrap();
+    for (template, (proof, marker, digest)) in templates.into_iter().zip([
+        (
+            ONE,
+            0xab,
+            "da53b24d3ae65be13709f13c2155c443cfa055a3b65a025fbe13b5bef7ab5cc5",
+        ),
+        (
+            TWO,
+            0xcd,
+            "27c946420173a596e3faa04306ff0dfe9c8f99bc831ad0ef668dda9e31544466",
+        ),
+    ]) {
+        // Expand the placeholder byte string in the exact CBOR order of the vector.
+        let mut cbor = hex::decode(template).unwrap();
+        let offset = cbor.windows(32).position(|s| s == [marker; 32]).unwrap();
+        assert_eq!(cbor[offset - 2..offset], [0x58, 32]);
+        let size = (proof.len() as u16).to_be_bytes();
+        cbor.splice(
+            offset - 2..offset + 32,
+            [0x59, size[0], size[1]]
+                .into_iter()
+                .chain(proof.iter().copied()),
+        );
+        let encoded = format!("cashuB{}", URL_SAFE_NO_PAD.encode(cbor));
+        assert_eq!(sha256::Hash::hash(encoded.as_bytes()).to_string(), digest);
+        let token: Token = encoded.parse().unwrap();
+        let mut inputs = token.proofs(std::slice::from_ref(&info)).unwrap();
+        batch::verify_transfer_inputs(&inputs, |_| Some(keys.clone())).unwrap();
+        assert!(crate::nuts::verify_proof_signatures(
+            [(&inputs[0], keys.amount_key(inputs[0].amount).unwrap())],
+            crate::LegacyDleq::Optional
+        )
+        .is_err());
+        inputs.reverse();
+        let rebuilt = Token::try_new(
+            "https://mint.test".parse().unwrap(),
+            inputs.clone(),
+            None,
+            CurrencyUnit::Sat,
+        )
+        .unwrap()
+        .to_string();
+        let reparsed = rebuilt
+            .parse::<Token>()
+            .unwrap()
+            .proofs(std::slice::from_ref(&info))
+            .unwrap();
+        batch::verify_transfer_inputs(&reparsed, |_| Some(keys.clone())).unwrap();
+        let request = SwapRequest::new(inputs, vec![]);
+        let mut json = serde_json::to_value(&request).unwrap();
+        let parsed: SwapRequest = serde_json::from_value(json.clone()).unwrap();
+        batch::verify_transfer_inputs(parsed.inputs(), |_| Some(keys.clone())).unwrap();
+        if proof == TWO {
+            assert!(json["inputs"][0].get("C_pq").is_none());
+            assert_eq!(json["pq_proofs"][0]["indices"], json!([1, 0]));
+            json["pq_proofs"][0]["indices"] = json!([0, 1]);
+            let wrong: SwapRequest = serde_json::from_value(json.clone()).unwrap();
+            assert!(batch::verify_transfer_inputs(wrong.inputs(), |_| Some(keys.clone())).is_err());
+            json["pq_proofs"][0]["indices"] = json!([0, 0]);
+            assert!(serde_json::from_value::<SwapRequest>(json.clone()).is_err());
+            json["pq_proofs"] = Value::Null;
+            assert!(serde_json::from_value::<SwapRequest>(json).is_err());
+        }
+    }
 }

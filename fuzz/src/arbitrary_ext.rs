@@ -386,6 +386,7 @@ impl<'a> Arbitrary<'a> for ProofArb {
             None
         };
         Ok(Self(Proof {
+            c_pq: None,
             amount,
             keyset_id,
             secret,
@@ -500,6 +501,7 @@ impl<'a> Arbitrary<'a> for TokenV4Arb {
                 };
                 disambiguator = disambiguator.wrapping_add(1);
                 let pv4 = ProofV4 {
+                    c_pq: None,
                     amount: p.amount,
                     secret: disambiguated,
                     c: p.c,

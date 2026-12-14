@@ -29,7 +29,7 @@ impl DhkePoint {
                 }
                 Ok(Self::Secp256k1(PublicKey::from_slice(bytes)?))
             }
-            KeySetVersion::Version02 => {
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 if bytes.len() != 48 {
                     return Err(Error::InvalidPublicKeySize {
                         expected: 48,
@@ -52,7 +52,9 @@ impl DhkePoint {
             KeySetVersion::Version00 | KeySetVersion::Version01 => {
                 crate::util::hex::decode(hex.as_ref())?
             }
-            KeySetVersion::Version02 => bls::decode_point_hex(hex.as_ref())?,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                bls::decode_point_hex(hex.as_ref())?
+            }
         };
         Self::from_slice_for_version(&bytes, version)
     }
@@ -63,7 +65,7 @@ impl DhkePoint {
             KeySetVersion::Version00 | KeySetVersion::Version01 => {
                 matches!(self, Self::Secp256k1(_))
             }
-            KeySetVersion::Version02 => matches!(self, Self::Bls(_)),
+            KeySetVersion::Version02 | KeySetVersion::Version03 => matches!(self, Self::Bls(_)),
         }
     }
 

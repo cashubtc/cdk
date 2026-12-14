@@ -10,6 +10,7 @@ rust-version.workspace = true # MSRV
 license.workspace = true
 
 [features]
+nut501 = ["cdk-common/nut501"]
 default = ["grpc", "sqlite"]
 sqlite = ["cdk-sqlite"]
 sqlcipher = ["cdk-sqlite/sqlcipher"]

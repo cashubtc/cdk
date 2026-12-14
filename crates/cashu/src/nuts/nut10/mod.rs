@@ -288,7 +288,7 @@ pub trait SpendingConditionVerification {
     /// If any proof has this flag, we need to verify signatures on all proofs.
     fn has_at_least_one_sig_all(&self) -> Result<bool, Error> {
         for proof in self.inputs() {
-            if proof.keyset_id.get_version() == crate::nuts::nut02::KeySetVersion::Version02 {
+            if proof.keyset_id.get_version().uses_nutroot() {
                 // A v3 input's witness is a nutroot witness, verified by the
                 // NUT-00 signing rule rather than legacy NUT-10/11/14.
                 continue;
@@ -429,7 +429,7 @@ pub trait SpendingConditionVerification {
             "verify_inputs_individually() called on SIG_ALL. This shouldn't happen"
         );
         for proof in self.inputs() {
-            if proof.keyset_id.get_version() == crate::nuts::nut02::KeySetVersion::Version02 {
+            if proof.keyset_id.get_version().uses_nutroot() {
                 continue;
             }
             if !proof.secret.looks_like_nut10() {
@@ -499,6 +499,7 @@ mod tests {
         .unwrap();
 
         Proof {
+            c_pq: None,
             amount: Amount::ONE,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             secret,

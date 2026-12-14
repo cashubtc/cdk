@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::Json;
 use axum::response::Response;
-use cdk::nuts::{Id, KeySetVersion};
+use cdk::nuts::Id;
 use cdk_common::work_pool::Admission;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -79,7 +79,7 @@ where
         .into_iter()
         .chain(outputs)
         .map(|item| item.id)
-        .filter(|id| id.get_version() == KeySetVersion::Version02)
+        .filter(|id| id.get_version().uses_nutroot())
         .collect();
     let decode_body = move || {
         Json::<T>::from_bytes(raw.get().as_bytes())

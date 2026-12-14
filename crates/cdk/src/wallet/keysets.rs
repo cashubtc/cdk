@@ -315,12 +315,12 @@ impl Wallet {
         let family_match = match (has_nut10, has_nutroot) {
             (false, true) => active
                 .iter()
-                .filter(|k| k.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02)
+                .filter(|k| k.id.get_version().uses_nutroot())
                 .min_by_key(|k| k.input_fee_ppk)
                 .cloned(),
             (true, false) => active
                 .iter()
-                .filter(|k| k.id.get_version() != crate::nuts::nut02::KeySetVersion::Version02)
+                .filter(|k| !k.id.get_version().uses_nutroot())
                 .min_by_key(|k| k.input_fee_ppk)
                 .cloned(),
             _ => None,
@@ -370,12 +370,12 @@ impl Wallet {
             (false, true) => active
                 .iter()
                 .copied()
-                .filter(|k| k.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02)
+                .filter(|k| k.id.get_version().uses_nutroot())
                 .min_by_key(|k| k.input_fee_ppk),
             (true, false) => active
                 .iter()
                 .copied()
-                .filter(|k| k.id.get_version() != crate::nuts::nut02::KeySetVersion::Version02)
+                .filter(|k| !k.id.get_version().uses_nutroot())
                 .min_by_key(|k| k.input_fee_ppk),
             _ => None,
         };
@@ -650,6 +650,7 @@ mod tests {
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
+            hybrid: None,
         }
     }
 
@@ -1133,6 +1134,7 @@ mod tests {
             .into_iter()
             .filter(|k| k.active.unwrap_or(false))
             .map(|ks| KeySetInfo {
+                hybrid: None,
                 id: ks.id,
                 unit: ks.unit,
                 active: ks.active.unwrap_or(true),

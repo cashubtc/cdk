@@ -42,6 +42,7 @@ log = "0.4"
 [features]
 default = ["npubcash", "nwc", "bip353"]
 bip353 = ["cdk/bip353"]
+nut501 = ["cdk/nut501"]
 # Enable Postgres-backed wallet database support in FFI
 postgres = ["cdk-postgres"]
 # Enable Supabase-backed wallet database support in FFI

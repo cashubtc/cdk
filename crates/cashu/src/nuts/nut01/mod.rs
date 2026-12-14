@@ -96,7 +96,10 @@ pub const MAX_KEYS_RESPONSE_KEYSETS: usize = 64;
 ///
 /// See [NUT-01]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Keys(BTreeMap<Amount, MintPublicKey>);
+pub struct Keys(
+    BTreeMap<Amount, MintPublicKey>,
+    #[cfg(feature = "nut501")] pub(crate) Option<std::sync::Arc<super::nut501::PublicMaterial>>,
+);
 
 impl Serialize for Keys {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -144,7 +147,7 @@ impl<'de> Deserialize<'de> for Keys {
                     btree_map.insert(parsed_key, value);
                 }
 
-                Ok(Keys(btree_map))
+                Ok(Keys::new(btree_map))
             }
         }
 
@@ -167,15 +170,55 @@ impl From<MintKeys> for Keys {
                 .into_iter()
                 .map(|(amount, keypair)| (amount, keypair.public_key))
                 .collect(),
+            #[cfg(feature = "nut501")]
+            keys.1.map(|k| k.public.clone()),
         )
     }
 }
 
 impl Keys {
+    /// NUT-02 discovery metadata for these keys.
+    pub fn hybrid_commitment(&self) -> Option<super::nut02::HybridCommitment> {
+        #[cfg(feature = "nut501")]
+        return self
+            .hybrid_public_key()
+            .map(|(_, hash)| super::nut02::HybridCommitment {
+                cipher_suite: super::nut501::CIPHER_SUITE.to_owned(),
+                pq_key_hash: hash,
+            });
+        #[cfg(not(feature = "nut501"))]
+        None
+    }
+
+    /// Encode the wallet cache, preserving the V4 public key across restarts.
+    pub fn to_storage(&self) -> Result<String, serde_json::Error> {
+        #[cfg(feature = "nut501")]
+        if let Some((key, _)) = self.hybrid_public_key() {
+            return serde_json::to_string(&(self, key));
+        }
+        serde_json::to_string(self)
+    }
+
+    /// Load either the historical denomination map or the V4 key cache.
+    pub fn from_storage(data: &str) -> Result<Self, serde_json::Error> {
+        #[cfg(feature = "nut501")]
+        if data.trim_start().starts_with('[') {
+            let (keys, encoded): (Keys, String) = serde_json::from_str(data)?;
+            return keys
+                .with_hybrid_key(super::nut501::CIPHER_SUITE, &encoded)
+                .map_err(serde::de::Error::custom);
+        }
+        serde_json::from_str(data)
+    }
+
     /// Create new [`Keys`]
     #[inline]
     pub fn new(keys: BTreeMap<Amount, MintPublicKey>) -> Self {
-        Self(keys)
+        Self(
+            keys,
+            #[cfg(feature = "nut501")]
+            None,
+        )
     }
 
     /// Get [`Keys`]
@@ -222,7 +265,13 @@ pub struct KeysResponse {
 /// assert_serialize::<cashu::nuts::nut01::MintKeys>();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct MintKeys(BTreeMap<Amount, MintKeyPair>);
+#[serde(transparent)]
+pub struct MintKeys(
+    BTreeMap<Amount, MintKeyPair>,
+    #[cfg(feature = "nut501")]
+    #[serde(skip)]
+    pub(crate) Option<std::sync::Arc<super::nut501::MintMaterial>>,
+);
 
 impl Deref for MintKeys {
     type Target = BTreeMap<Amount, MintKeyPair>;
@@ -242,7 +291,11 @@ impl MintKeys {
     /// Create new [`MintKeys`]
     #[inline]
     pub fn new(map: BTreeMap<Amount, MintKeyPair>) -> Self {
-        Self(map)
+        Self(
+            map,
+            #[cfg(feature = "nut501")]
+            None,
+        )
     }
 }
 

@@ -395,12 +395,12 @@ impl Wallet {
                                 .unwrap_or(crate::Amount::ZERO)
                         });
                         let tx_metadata = send_data.metadata.clone();
-                        let token = Token::new(
+                        let token = Token::try_new(
                             self.mint_url.clone(),
                             locked_proofs.clone(),
                             token_memo.clone(),
                             self.unit.clone(),
-                        );
+                        )?;
                         let sent_ys = locked_proofs.ys()?;
 
                         // Persist the outgoing transaction BEFORE promoting the
@@ -726,6 +726,7 @@ mod tests {
             .iter()
             .map(|p| {
                 let proof = Proof {
+                    c_pq: None,
                     amount: Amount::from(50),
                     keyset_id,
                     secret: p.secret.clone(),

@@ -26,6 +26,8 @@ where
     blinded_messages.sort_unstable_by_key(|message| Reverse(message.to_bytes()));
 
     let sig1 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(100u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -33,6 +35,8 @@ where
     };
 
     let sig2 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(200u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -73,6 +77,8 @@ where
     // Create signatures for keyset 1
     let blinded_message1 = SecretKey::generate().public_key().into();
     let sig1 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(100u64),
         keyset_id: keyset_id1,
         c: SecretKey::generate().public_key().into(),
@@ -82,6 +88,8 @@ where
     // Create signatures for keyset 2
     let blinded_message2 = SecretKey::generate().public_key().into();
     let sig2 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(200u64),
         keyset_id: keyset_id2,
         c: SecretKey::generate().public_key().into(),
@@ -131,6 +139,8 @@ where
     ];
     blinded_messages.sort_unstable_by_key(|message| Reverse(message.to_bytes()));
     let sig1 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(100u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -138,6 +148,8 @@ where
     };
 
     let sig2 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(200u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -147,6 +159,8 @@ where
     // Create signature for quote 2
     let blinded_message3 = SecretKey::generate().public_key().into();
     let sig3 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(300u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -199,6 +213,8 @@ where
     let blinded_message3 = SecretKey::generate().public_key().into();
 
     let sig1 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(100u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -206,6 +222,8 @@ where
     };
 
     let sig2 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(200u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -213,6 +231,8 @@ where
     };
 
     let sig3 = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(300u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -262,6 +282,8 @@ where
     let blinded_message = SecretKey::generate().public_key().into();
 
     let sig = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(100u64),
         keyset_id,
         c: SecretKey::generate().public_key().into(),
@@ -293,6 +315,8 @@ where
     let blinded_message = SecretKey::generate().public_key().into();
 
     let sig = BlindSignature {
+        issued_commitment: None,
+        c_pq: None,
         amount: Amount::from(u64::MAX),
         keyset_id,
         c: SecretKey::generate().public_key().into(),

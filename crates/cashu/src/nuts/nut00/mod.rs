@@ -37,6 +37,7 @@ use crate::nuts::{Id, ProofDleq};
 use crate::secret::Secret;
 use crate::Amount;
 
+pub mod pq;
 pub mod spend_info;
 pub mod tlv;
 pub mod token;
@@ -297,6 +298,9 @@ pub struct BlindedMessage {
     /// <https://github.com/cashubtc/nuts/blob/main/11.md>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness: Option<Witness>,
+    /// V4 post-quantum blinded commitment.
+    #[serde(rename = "B_pq", default, skip_serializing_if = "Option::is_none")]
+    pub b_pq: Option<pq::Bytes<32>>,
 }
 
 impl<'de> Deserialize<'de> for BlindedMessage {
@@ -313,6 +317,8 @@ impl<'de> Deserialize<'de> for BlindedMessage {
             blinded_secret: String,
             #[serde(default)]
             witness: Option<Witness>,
+            #[serde(rename = "B_pq", default, deserialize_with = "pq::present")]
+            b_pq: Option<pq::Bytes<32>>,
         }
 
         let encoded = EncodedBlindedMessage::deserialize(deserializer)?;
@@ -321,7 +327,13 @@ impl<'de> Deserialize<'de> for BlindedMessage {
             encoded.keyset_id.get_version(),
         )
         .map_err(serde::de::Error::custom)?;
+        if encoded.b_pq.is_some() != (encoded.keyset_id.get_version() == KeySetVersion::Version03) {
+            return Err(serde::de::Error::custom(
+                "inconsistent NUT-501 signature fields",
+            ));
+        }
         Ok(Self {
+            b_pq: encoded.b_pq,
             amount: encoded.amount,
             keyset_id: encoded.keyset_id,
             blinded_secret,
@@ -338,11 +350,41 @@ impl BlindedMessage {
         P: Into<DhkePoint>,
     {
         Self {
+            b_pq: None,
             amount,
             keyset_id,
             blinded_secret: blinded_secret.into(),
             witness: None,
         }
+    }
+
+    /// Build an output and attach the independent commitment for V4 keysets.
+    pub fn from_blinding(
+        amount: Amount,
+        id: Id,
+        point: DhkePoint,
+        secret: &Secret,
+        r: &BlindingFactor,
+    ) -> Result<Self, crate::dhke::Error> {
+        let mut output = Self::new(amount, id, point);
+        if id.get_version() == KeySetVersion::Version03 {
+            #[cfg(feature = "nut501")]
+            {
+                let BlindingFactor::Hybrid(_, pq) = r else {
+                    return Err(super::nut501::Error::Structure.into());
+                };
+                let x = secret
+                    .v3_point()
+                    .map_err(|_| super::nut501::Error::Structure)?
+                    .to_bytes();
+                output.b_pq = Some(pq::Bytes(
+                    vole_mole_cashu::blind(&x, pq.bytes()).map_err(super::nut501::Error::from)?,
+                ));
+            }
+            #[cfg(not(feature = "nut501"))]
+            return Err(crate::dhke::Error::TokenNotVerified);
+        }
+        Ok(output)
     }
 
     /// Add witness
@@ -374,6 +416,12 @@ pub struct BlindSignature {
     /// <https://github.com/cashubtc/nuts/blob/main/12.md>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dleq: Option<BlindSignatureDleq>,
+    /// V4 post-quantum issuance signature.
+    #[serde(rename = "C_pq_", default, skip_serializing_if = "Option::is_none")]
+    pub c_pq: Option<pq::Bytes<119>>,
+    /// Original PQ commitment for atomic mint storage and exact restore.
+    #[serde(skip)]
+    pub issued_commitment: Option<pq::Bytes<32>>,
 }
 
 impl<'de> Deserialize<'de> for BlindSignature {
@@ -390,12 +438,21 @@ impl<'de> Deserialize<'de> for BlindSignature {
             c: String,
             #[serde(default)]
             dleq: Option<BlindSignatureDleq>,
+            #[serde(rename = "C_pq_", default, deserialize_with = "pq::present")]
+            c_pq: Option<pq::Bytes<119>>,
         }
 
         let encoded = EncodedBlindSignature::deserialize(deserializer)?;
         let c = DhkePoint::from_hex_for_version(encoded.c, encoded.keyset_id.get_version())
             .map_err(serde::de::Error::custom)?;
+        if encoded.c_pq.is_some() != (encoded.keyset_id.get_version() == KeySetVersion::Version03) {
+            return Err(serde::de::Error::custom(
+                "inconsistent NUT-501 signature fields",
+            ));
+        }
         Ok(Self {
+            issued_commitment: None,
+            c_pq: encoded.c_pq,
             amount: encoded.amount,
             keyset_id: encoded.keyset_id,
             c,
@@ -465,7 +522,9 @@ impl Witness {
     ) -> Result<Self, serde_json::Error> {
         match version {
             KeySetVersion::Version00 | KeySetVersion::Version01 => serde_json::from_value(value),
-            KeySetVersion::Version02 => Ok(Self::Nutroot(serde_json::from_value(value)?)),
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                Ok(Self::Nutroot(serde_json::from_value(value)?))
+            }
         }
     }
 
@@ -574,6 +633,9 @@ pub struct Proof {
     /// Spend info of a v3 proof, carried in tokens (NUT-00)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_info: Option<SpendInfo>,
+    /// V4 standalone transfer proof. An indexed aggregate may cover this input instead.
+    #[serde(rename = "C_pq", default, skip_serializing_if = "pq::omit_standalone")]
+    pub c_pq: Option<pq::TransferProof>,
 }
 
 impl<'de> Deserialize<'de> for Proof {
@@ -597,6 +659,8 @@ impl<'de> Deserialize<'de> for Proof {
             p2pk_e: Option<PublicKey>,
             #[serde(default)]
             spend_info: Option<serde_json::Value>,
+            #[serde(rename = "C_pq", default, deserialize_with = "pq::present")]
+            c_pq: Option<pq::TransferProof>,
         }
 
         let encoded = EncodedProof::deserialize(deserializer)?;
@@ -610,7 +674,7 @@ impl<'de> Deserialize<'de> for Proof {
             .transpose()
             .map_err(serde::de::Error::custom)?;
         let spend_info = match version {
-            KeySetVersion::Version02 => encoded
+            KeySetVersion::Version02 | KeySetVersion::Version03 => encoded
                 .spend_info
                 .filter(|value| !value.is_null())
                 .map(serde_json::from_value::<SpendInfo>)
@@ -618,7 +682,15 @@ impl<'de> Deserialize<'de> for Proof {
                 .map_err(serde::de::Error::custom)?,
             KeySetVersion::Version00 | KeySetVersion::Version01 => None,
         };
+        if (encoded.c_pq.is_some() && version != KeySetVersion::Version03)
+            || (version == KeySetVersion::Version03 && encoded.dleq.is_some())
+        {
+            return Err(serde::de::Error::custom(
+                "inconsistent NUT-501 signature fields",
+            ));
+        }
         Ok(Self {
+            c_pq: encoded.c_pq,
             amount: encoded.amount,
             keyset_id: encoded.keyset_id,
             secret: encoded.secret,
@@ -638,6 +710,7 @@ impl Proof {
         P: Into<DhkePoint>,
     {
         Proof {
+            c_pq: None,
             amount,
             keyset_id,
             secret,
@@ -727,12 +800,16 @@ pub struct ProofV4 {
         with = "spend_info::serde_v4"
     )]
     pub spend_info: Option<SpendInfo>,
+    /// Standalone V4 transfer proof.
+    #[serde(rename = "cpq", default, skip_serializing_if = "pq::omit_standalone")]
+    pub c_pq: Option<pq::TransferProof>,
 }
 
 impl ProofV4 {
     /// [`ProofV4`] into [`Proof`]
     pub fn into_proof(&self, keyset_id: &Id) -> Proof {
         Proof {
+            c_pq: self.c_pq.clone(),
             amount: self.amount,
             keyset_id: *keyset_id,
             secret: self.secret.clone(),
@@ -762,14 +839,16 @@ impl From<Proof> for ProofV4 {
             dleq,
             p2pk_e,
             spend_info,
+            c_pq,
         } = proof;
         ProofV4 {
+            c_pq,
             amount,
             secret,
             c,
             // v3 proofs in tokens never carry a witness (NUT-00).
             witness: match keyset_id.get_version() {
-                KeySetVersion::Version02 => None,
+                KeySetVersion::Version02 | KeySetVersion::Version03 => None,
                 _ => witness,
             },
             dleq,
@@ -782,10 +861,11 @@ impl From<Proof> for ProofV4 {
 impl From<ProofV3> for ProofV4 {
     fn from(proof: ProofV3) -> Self {
         let witness = match proof.keyset_id.get_version() {
-            KeySetVersion::Version02 => None,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => None,
             _ => proof.witness,
         };
         Self {
+            c_pq: None,
             amount: proof.amount,
             secret: proof.secret,
             c: proof.c,
@@ -848,7 +928,7 @@ impl<'de> Deserialize<'de> for ProofV3 {
             .map_err(serde::de::Error::custom)?;
         // ProofV3 only appears in tokens, where v3 proofs carry no witness.
         let witness = match version {
-            KeySetVersion::Version02 => None,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => None,
             _ => encoded
                 .witness
                 .filter(|value| !value.is_null())
@@ -857,7 +937,7 @@ impl<'de> Deserialize<'de> for ProofV3 {
                 .map_err(serde::de::Error::custom)?,
         };
         let spend_info = match version {
-            KeySetVersion::Version02 => encoded
+            KeySetVersion::Version02 | KeySetVersion::Version03 => encoded
                 .spend_info
                 .filter(|value| !value.is_null())
                 .map(serde_json::from_value::<SpendInfo>)
@@ -881,6 +961,7 @@ impl ProofV3 {
     /// [`ProofV3`] into [`Proof`]
     pub fn into_proof(&self, keyset_id: &Id) -> Proof {
         Proof {
+            c_pq: None,
             amount: self.amount,
             keyset_id: *keyset_id,
             secret: self.secret.clone(),
@@ -911,7 +992,7 @@ impl From<Proof> for ProofV3 {
             c,
             // v3 proofs in tokens never carry a witness (NUT-00).
             witness: match keyset_id.get_version() {
-                KeySetVersion::Version02 => None,
+                KeySetVersion::Version02 | KeySetVersion::Version03 => None,
                 _ => witness,
             },
             dleq,
@@ -1450,7 +1531,8 @@ impl PreMintSecrets {
             let (secret, _) = Secret::generate_for_version(keyset_id.get_version());
             let (blinded, r) = blind_secret(&secret, None, keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &r)?;
 
             output.push(PreMint {
                 secret,
@@ -1478,7 +1560,8 @@ impl PreMintSecrets {
         for (secret, amount) in secrets.into_iter().zip(amounts) {
             let (blinded, r) = blind_secret(&secret, None, keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &r)?;
 
             output.push(PreMint {
                 secret,
@@ -1498,7 +1581,7 @@ impl PreMintSecrets {
     /// Refuse a v3 keyset for constructors that keep no secret keys
     fn refuse_v3(keyset_id: Id) -> Result<(), Error> {
         match keyset_id.get_version() {
-            super::nut02::KeySetVersion::Version02 => {
+            super::nut02::KeySetVersion::Version02 | super::nut02::KeySetVersion::Version03 => {
                 Err(Error::RandomOutputsOnV3Keyset(keyset_id))
             }
             _ => Ok(()),
@@ -1520,7 +1603,8 @@ impl PreMintSecrets {
             let (secret, _) = Secret::generate_for_version(keyset_id.get_version());
             let (blinded, r) = blind_secret(&secret, None, keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(Amount::ZERO, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(Amount::ZERO, keyset_id, blinded, &secret, &r)?;
 
             output.push(PreMint {
                 secret,
@@ -1616,7 +1700,8 @@ impl PreMintSecrets {
             let secret: Secret = secret.try_into()?;
             let (blinded, rs) = blind_secret(&secret, None, keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &rs)?;
 
             output.push(PreMint {
                 secret,
@@ -1651,7 +1736,8 @@ impl PreMintSecrets {
             let secret: Secret = secret.try_into()?;
             let (blinded, r) = blind_secret(&secret, None, keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &r)?;
 
             output.push(PreMint {
                 secret,
@@ -1773,7 +1859,7 @@ pub(super) mod tests {
             KeySetVersion::Version00 => {
                 Id::from_bytes(&[vec![version.to_byte()], vec![1; 7]].concat())
             }
-            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 | KeySetVersion::Version03 => {
                 Id::from_bytes(&[vec![version.to_byte()], vec![1; 32]].concat())
             }
         }
@@ -2967,6 +3053,8 @@ pub(super) mod tests {
     #[test]
     fn test_blind_signature_partial_cmp() {
         let sig1 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(10),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             c: DhkePoint::from_hex_any_curve(
@@ -2976,6 +3064,8 @@ pub(super) mod tests {
             dleq: None,
         };
         let sig2 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(20),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             c: DhkePoint::from_hex_any_curve(
@@ -2985,6 +3075,8 @@ pub(super) mod tests {
             dleq: None,
         };
         let sig3 = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(10),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             c: DhkePoint::from_hex_any_curve(
@@ -3190,6 +3282,7 @@ pub(super) mod tests {
             dleq: None,
             p2pk_e: None,
             spend_info: None,
+            c_pq: None,
         };
         let v4_from_proof = ProofV4::from(proof);
         assert!(v4_from_proof.witness.is_none());

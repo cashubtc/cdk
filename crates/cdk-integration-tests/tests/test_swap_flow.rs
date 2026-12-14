@@ -42,6 +42,80 @@ fn v3_outputs(keyset_id: Id, amount: Amount) -> PreMintSecrets {
     PreMintSecrets::from_secrets(keyset_id, amounts, secrets).unwrap()
 }
 
+#[cfg(feature = "nut501")]
+#[tokio::test]
+async fn hybrid_issue_transfer_and_restore() {
+    use cdk::nuts::Token;
+    use cdk::wallet::ReceiveOptions;
+    let mint = create_and_start_v4_test_mint().await.unwrap();
+    let seed = [37; 64];
+    let alice = create_test_wallet_for_mint_with_seed(mint.clone(), seed)
+        .await
+        .unwrap();
+    let carol = create_test_wallet_for_mint(mint.clone()).await.unwrap();
+    fund_wallet(&alice, 64, Some(SplitTarget::Values(vec![64.into()])))
+        .await
+        .unwrap();
+    let inputs = alice.get_unspent_proofs().await.unwrap();
+    assert!(inputs
+        .iter()
+        .all(|p| p.keyset_id.get_version() == cashu::KeySetVersion::Version03 && p.c_pq.is_some()));
+    let send = alice
+        .swap(
+            Some(20.into()),
+            SplitTarget::default(),
+            inputs,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tampered = send.clone();
+    let mut bytes = tampered[0].c_pq.as_ref().unwrap().bytes().to_vec();
+    bytes[0] ^= 1;
+    tampered[0].c_pq = Some(cashu::nut00::pq::TransferProof::standalone(bytes).unwrap());
+    let mint_url = alice.mint_url.clone();
+    let unit = alice.unit.clone();
+    let bad = Token::try_new(mint_url.clone(), tampered, None, unit.clone())
+        .unwrap()
+        .to_string();
+    assert!(carol
+        .receive(&bad, ReceiveOptions::default())
+        .await
+        .is_err());
+    assert_eq!(carol.total_balance().await.unwrap(), Amount::ZERO);
+    let token = Token::try_new(mint_url, send, None, unit)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        carol
+            .receive(&token, ReceiveOptions::default())
+            .await
+            .unwrap(),
+        20.into()
+    );
+    let invoice = create_fake_invoice(10_000, String::new());
+    let quote = carol
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await
+        .unwrap();
+    let melt = carol
+        .prepare_melt(&quote.id, HashMap::new())
+        .await
+        .unwrap()
+        .confirm()
+        .await
+        .unwrap();
+    assert_eq!(melt.amount(), Amount::from(10));
+    let recovered = create_test_wallet_for_mint_with_seed(mint, seed)
+        .await
+        .unwrap();
+    recovered.restore().await.unwrap();
+    assert_eq!(recovered.total_balance().await.unwrap(), 44.into());
+}
+
 /// A script-path witness commits to the outputs, and a rejected mutation
 /// leaves both the proofs and the originally authorized swap usable.
 #[tokio::test]
@@ -81,6 +155,7 @@ async fn test_v3_script_path_swap_binds_outputs() {
         .unwrap();
     let keyset = mint.pubkeys().keysets.first().unwrap().clone();
     let infos = vec![cashu::KeySetInfo {
+        hybrid: None,
         id: keyset.id,
         unit: keyset.unit,
         active: true,

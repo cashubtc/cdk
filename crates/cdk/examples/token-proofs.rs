@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keysets_info: Vec<cdk::nuts::KeySetInfo> = keysets
         .iter()
         .map(|ks| cdk::nuts::KeySetInfo {
+            hybrid: None,
             id: ks.id,
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),

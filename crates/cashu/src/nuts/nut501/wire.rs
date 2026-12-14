@@ -84,17 +84,3 @@ impl core::fmt::Debug for BlindSignature {
             .finish_non_exhaustive()
     }
 }
-
-pub(super) fn encode_proof<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&hex::encode(bytes))
-}
-
-pub(super) fn decode_proof<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    let value = String::deserialize(d)?;
-    let max = vole_mole_cashu::proof_bytes(vole_mole_cashu::MAX_BATCH_NOTES)
-        .map_err(serde::de::Error::custom)?;
-    if value.len() > max * 2 || value.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err(serde::de::Error::custom("invalid NUT-501 proof encoding"));
-    }
-    hex::decode(value).map_err(serde::de::Error::custom)
-}

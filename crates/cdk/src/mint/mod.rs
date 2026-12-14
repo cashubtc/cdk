@@ -1168,7 +1168,7 @@ impl Mint {
             .keysets
             .load()
             .iter()
-            .any(|keyset| keyset.id.get_version() == cdk_common::nut02::KeySetVersion::Version02)
+            .any(|keyset| keyset.id.get_version().uses_nutroot())
         {
             mint_info.nuts.nut10.supported = true;
             for leaf in cdk_common::nuts::nut10::nutroot::LeafType::CORE {
@@ -1177,6 +1177,23 @@ impl Mint {
                     mint_info.nuts.nut10.leaves.push(signal);
                 }
             }
+        }
+
+        #[cfg(feature = "nut501")]
+        {
+            let suite = cdk_common::nuts::nut501::CIPHER_SUITE;
+            mint_info.nuts.nut501 = self
+                .keysets
+                .load()
+                .iter()
+                .any(|ks| {
+                    ks.active && ks.id.get_version() == cdk_common::nut02::KeySetVersion::Version03
+                })
+                .then(|| cdk_common::nut06::HybridSettings {
+                    supported: true,
+                    supported_suites: vec![suite.to_owned()],
+                    preferred_suite: suite.to_owned(),
+                });
         }
 
         Ok(mint_info)
@@ -1738,7 +1755,23 @@ impl Mint {
         #[cfg(feature = "prometheus")]
         let metrics = MintMetricGuard::new("blind_sign");
 
-        let result = self.signatory.blind_sign(blinded_message, admission).await;
+        let commitments: Vec<_> = blinded_message.iter().map(|b| b.b_pq.clone()).collect();
+        let result = self
+            .signatory
+            .blind_sign(blinded_message, admission)
+            .await
+            .and_then(|mut signatures| {
+                if signatures.len() != commitments.len() {
+                    return Err(Error::SignatureMissingOrInvalid);
+                }
+                for (sig, commitment) in signatures.iter_mut().zip(commitments) {
+                    if sig.c_pq.is_some() != commitment.is_some() {
+                        return Err(Error::SignatureMissingOrInvalid);
+                    }
+                    sig.issued_commitment = commitment;
+                }
+                Ok(signatures)
+            });
 
         #[cfg(feature = "prometheus")]
         {
@@ -1783,7 +1816,9 @@ impl Mint {
                     signatures.push(None);
                     legacy_args.push(arg);
                 }
-                KeySetVersion::Version02 => signatures.push(Some(arg.blind_signature)),
+                KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                    signatures.push(Some(arg.blind_signature))
+                }
             }
         }
 
@@ -1863,6 +1898,16 @@ impl Mint {
                 blinded_messages.into_iter().zip(blinded_signatures)
             {
                 if let Some(blinded_signature) = blinded_signature {
+                    if (blinded_message.keyset_id.get_version()
+                        == cdk_common::nut02::KeySetVersion::Version03
+                        || blinded_signature.keyset_id.get_version()
+                            == cdk_common::nut02::KeySetVersion::Version03)
+                        && (blinded_message.keyset_id != blinded_signature.keyset_id
+                            || blinded_message.b_pq.is_none()
+                            || blinded_message.b_pq != blinded_signature.issued_commitment)
+                    {
+                        continue;
+                    }
                     dleq_args.push(ReconstructDleqArguments {
                         blind_signature: blinded_signature,
                         blind_secret: blinded_message.blinded_secret,
@@ -2956,6 +3001,8 @@ mod tests {
                 SecretKey::generate().public_key(),
             );
             let signature = BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id,
                 c: SecretKey::generate().public_key().into(),
@@ -3003,6 +3050,8 @@ mod tests {
         };
         let output = BlindedMessage::new(Amount::from(1), keyset_id, point(b"output"));
         let signature = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             c: point(b"signature"),
@@ -3056,6 +3105,8 @@ mod tests {
             let blind_secret: DhkePoint = SecretKey::generate().public_key().into();
             ReconstructDleqArguments {
                 blind_signature: BlindSignature {
+                    issued_commitment: None,
+                    c_pq: None,
                     amount: Amount::from(amount),
                     keyset_id: Id::from_str("001711afb1de20cb").unwrap(),
                     c: SecretKey::generate().public_key().into(),

@@ -172,6 +172,7 @@ pub mod test_utils {
     /// Create a test proof with the given keyset ID and amount
     pub fn test_proof(keyset_id: Id, amount: u64) -> Proof {
         Proof {
+            c_pq: None,
             amount: Amount::from(amount),
             keyset_id,
             secret: Secret::generate(),

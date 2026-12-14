@@ -45,6 +45,8 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
 
     let mut cached_keys: Option<(Id, Arc<Keys>)> = None;
 
+    #[cfg(feature = "nut501")]
+    let mut hybrid = Vec::new();
     let mut checks = Vec::with_capacity(signatures.len());
     for (sig, blinded_message) in signatures.iter().zip(blinded_messages) {
         let amount_matches = match amount_validation {
@@ -77,12 +79,21 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
                 &cached_keys.insert((sig.keyset_id, loaded)).1
             }
         };
+        #[cfg(feature = "nut501")]
+        if sig.keyset_id.get_version() == crate::nuts::KeySetVersion::Version03 {
+            hybrid.push((keys.clone(), sig.clone(), blinded_message.clone()));
+            continue;
+        }
         let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
 
         checks.push((sig.clone(), key, blinded_message.blinded_secret));
     }
 
     super::receive::proof_work(move || {
+        #[cfg(feature = "nut501")]
+        for (keys, sig, output) in hybrid {
+            keys.verify_hybrid_promise(&sig, &output)?;
+        }
         verify_blind_signatures(
             checks
                 .iter()

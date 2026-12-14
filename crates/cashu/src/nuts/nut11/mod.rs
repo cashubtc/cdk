@@ -606,6 +606,7 @@ mod tests {
             .unwrap();
 
         Proof {
+            c_pq: None,
             amount: Amount::ONE,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             secret,
@@ -687,6 +688,7 @@ mod tests {
             .unwrap();
 
         let mut proof = Proof {
+            c_pq: None,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -766,6 +768,7 @@ mod tests {
         let secret: Secret = nut10_secret.try_into().unwrap();
 
         let proof = Proof {
+            c_pq: None,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -822,6 +825,7 @@ mod tests {
         let pubkey = secret_key.public_key();
 
         let mut blinded_message = BlindedMessage {
+            b_pq: None,
             amount: Amount::ZERO,
             blinded_secret: pubkey.into(),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
@@ -852,6 +856,7 @@ mod tests {
         let pubkey = secret_key.public_key();
 
         let mut blinded_message = BlindedMessage {
+            b_pq: None,
             amount: Amount::ZERO,
             blinded_secret: pubkey.into(),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
@@ -874,6 +879,7 @@ mod tests {
         let pubkey_alt = PublicKey::from_slice(&bytes).unwrap();
 
         let mut blinded_message = BlindedMessage {
+            b_pq: None,
             amount: Amount::ZERO,
             blinded_secret: pubkey.into(),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
@@ -923,6 +929,7 @@ mod tests {
         .unwrap();
 
         let mut proof = Proof {
+            c_pq: None,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -981,6 +988,7 @@ mod tests {
         .unwrap();
 
         let proof = Proof {
+            c_pq: None,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -1049,6 +1057,7 @@ mod tests {
             .unwrap();
 
         let mut proof = Proof {
+            c_pq: None,
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -1086,6 +1095,7 @@ mod tests {
     // Helper functions for melt request tests
     fn create_test_proof(secret: Secret, pubkey: PublicKey, id: &str) -> Proof {
         Proof {
+            c_pq: None,
             keyset_id: Id::from_str(id).unwrap(),
             amount: Amount::ZERO,
             secret,
@@ -1105,6 +1115,7 @@ mod tests {
 
     fn create_test_blinded_msg(pubkey: PublicKey) -> BlindedMessage {
         BlindedMessage {
+            b_pq: None,
             amount: Amount::ZERO,
             blinded_secret: pubkey.into(),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),

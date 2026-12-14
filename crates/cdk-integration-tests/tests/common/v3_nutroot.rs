@@ -363,6 +363,7 @@ async fn v3_nostr_wait_receives_requested_payments() {
             .unwrap()
             .iter()
             .map(|ks| cdk::nuts::KeySetInfo {
+                hybrid: None,
                 id: ks.id,
                 unit: ks.unit.clone(),
                 active: ks.active.unwrap_or(true),
@@ -435,7 +436,7 @@ async fn v3_mint_send_receive_and_melt() {
     let proofs = alice.get_unspent_proofs().await.unwrap();
     assert!(proofs
         .iter()
-        .all(|p| p.keyset_id.get_version() == KeySetVersion::Version02));
+        .all(|p| p.keyset_id.get_version().uses_nutroot()));
     assert!(proofs.iter().all(|p| p.secret.v3_point().is_ok()));
 
     // Send 40: the swap signs its v3 inputs; the token carries bearer keys.
@@ -453,6 +454,7 @@ async fn v3_mint_send_receive_and_melt() {
         .unwrap()
         .iter()
         .map(|ks| cdk::nuts::KeySetInfo {
+            hybrid: None,
             id: ks.id,
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),
@@ -1175,6 +1177,7 @@ async fn v3_cancelled_melt_preserves_receiver_spend_info_and_never_leaks_key() {
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
+            hybrid: None,
         })
         .collect();
     let sent_proofs = sent.proofs(&keysets).expect("decode sent token proofs");
@@ -1514,6 +1517,7 @@ async fn v3_failed_send_reverts_proof_to_unspent() {
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
+            hybrid: None,
         })
         .collect();
     let mut external_proof = token.proofs(&keysets).unwrap().remove(0);
@@ -1901,6 +1905,7 @@ async fn v3_nutroot_send_recovery_preserves_accounting_memo_and_survives_handoff
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
+            hybrid: None,
         })
         .collect();
     let locked_proofs = recovered_token.proofs(&keysets).unwrap();
@@ -2201,6 +2206,7 @@ async fn v3_unspendable_external_proof_does_not_block_send_or_melt() {
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
             final_expiry: ks.final_expiry,
+            hybrid: None,
         })
         .collect();
     let locked_proofs = locked_token.proofs(&keysets).unwrap();

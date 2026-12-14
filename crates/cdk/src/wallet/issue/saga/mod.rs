@@ -49,7 +49,7 @@ use self::state::{Finalized, Initial, Prepared, PreparedMintRequest};
 use crate::amount::SplitTarget;
 use crate::dhke::{construct_proofs, hash_secret_to_curve};
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::nut02::{Id, KeySetVersion};
+use crate::nuts::nut02::Id;
 use crate::nuts::{MintRequest, PreMintSecrets, Proofs, SpendingConditions, State};
 use crate::util::unix_time;
 use crate::wallet::blind_signature::{
@@ -72,7 +72,7 @@ fn ensure_conditions_supported(
     keyset_id: Id,
     spending_conditions: Option<&SpendingConditions>,
 ) -> Result<(), Error> {
-    if spending_conditions.is_some() && keyset_id.get_version() == KeySetVersion::Version02 {
+    if spending_conditions.is_some() && keyset_id.get_version().uses_nutroot() {
         return Err(Error::InvalidSpendConditions(
             "spending conditions are not supported on v3 keysets".to_string(),
         ));
@@ -138,7 +138,7 @@ async fn post_unsigned_mint_fallback(
 fn v3_outputs(outputs: &[crate::nuts::BlindedMessage]) -> bool {
     outputs
         .iter()
-        .any(|output| output.keyset_id.get_version() == KeySetVersion::Version02)
+        .any(|output| output.keyset_id.get_version().uses_nutroot())
 }
 
 async fn post_mint_request_with_legacy_fallback(
@@ -483,7 +483,7 @@ impl<'a> MintSaga<'a, Initial> {
             signature: None,
         };
 
-        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+        if active_keyset_id.get_version().uses_nutroot() {
             // Minting onto v3 is a transaction: the locked quote signs its
             // input digest, which binds the quote's current amount_issued.
             // Accounting was refreshed before reserving the quote so no network
@@ -634,7 +634,7 @@ impl<'a> MintSaga<'a, Initial> {
         // quote accounting before reserving the quote so no network await runs
         // while an unbacked reservation is held (preventing concurrent status
         // polling from releasing the reservation as orphaned).
-        if active_keyset_id.get_version() == KeySetVersion::Version02 && !refreshed {
+        if active_keyset_id.get_version().uses_nutroot() && !refreshed {
             self.wallet
                 .inner_check_mint_quote_status(quote_info)
                 .await?;
@@ -682,9 +682,7 @@ impl<'a> MintSaga<'a, Initial> {
         let keysets = self.wallet.keysets(keyset_policy).await?;
         if let Some(pre_v3) = keysets
             .iter()
-            .filter(|ks| {
-                ks.active.unwrap_or(false) && ks.id.get_version() != KeySetVersion::Version02
-            })
+            .filter(|ks| ks.active.unwrap_or(false) && !ks.id.get_version().uses_nutroot())
             .min_by_key(|ks| ks.input_fee_ppk)
         {
             return Ok(pre_v3.id);
@@ -756,7 +754,7 @@ impl<'a> MintSaga<'a, Initial> {
             .wallet
             .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
             .await?;
-        let is_v3 = active_keyset_id.get_version() == KeySetVersion::Version02;
+        let is_v3 = active_keyset_id.get_version().uses_nutroot();
 
         // Calculate total mintable amount and canonical per-quote amounts.
         // For v3 batches, also refresh each quote's accounting before reserving
@@ -948,7 +946,7 @@ impl<'a> MintSaga<'a, Initial> {
         // Build signatures for each quote (NUT-20)
         let mut signatures: Vec<Option<String>> = Vec::new();
 
-        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+        if active_keyset_id.get_version().uses_nutroot() {
             // A v3 batch is one transaction: every quote is locked and signs
             // its own input digest over the batch transcript. Accounting was
             // refreshed before reserving so no network await runs here.
@@ -978,7 +976,7 @@ impl<'a> MintSaga<'a, Initial> {
 
         for quote in quote_infos
             .iter()
-            .filter(|_| active_keyset_id.get_version() != KeySetVersion::Version02)
+            .filter(|_| !active_keyset_id.get_version().uses_nutroot())
         {
             let secret_key = match self.wallet.mint_quote_signing_key(quote).await? {
                 Some(secret_key) => Some(secret_key),
@@ -1423,7 +1421,6 @@ mod tests {
     use cdk_common::MintQuoteResponse;
 
     use super::*;
-
     use crate::nuts::{
         BatchMintRequest, BlindSignature, BlindedMessage, CurrencyUnit, Keys, MintResponse,
     };
@@ -1726,6 +1723,8 @@ mod tests {
         let bad_signatures = outputs
             .iter()
             .map(|blinded_message| BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id: blinded_message.keyset_id,
                 c: blinded_message.blinded_secret,

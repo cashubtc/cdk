@@ -1120,6 +1120,8 @@ mod tests {
         let signatures: Vec<_> = outputs
             .iter()
             .map(|output| BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount,
                 keyset_id,
                 c: crate::dhke::sign_message(
@@ -1254,6 +1256,8 @@ mod tests {
             let signatures: Vec<_> = outputs
                 .iter()
                 .map(|output| BlindSignature {
+                    issued_commitment: None,
+                    c_pq: None,
                     amount: output.amount,
                     keyset_id,
                     c: crate::dhke::sign_message(

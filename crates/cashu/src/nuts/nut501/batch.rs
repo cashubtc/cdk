@@ -8,7 +8,7 @@ fn public<'a>(keyset: &'a Keyset, note: &Note) -> Result<pq::NotePublic<'a>, Err
         return Err(Error::Keyset);
     }
     Ok(pq::NotePublic {
-        key: &keyset.pq,
+        key: &keyset.pq.key,
         keyset_id: *note.id.as_bytes(),
         amount: note.amount.to_u64(),
         secret: note.secret.to_bytes(),
@@ -47,18 +47,7 @@ pub fn verify(notes: &[(&Keyset, Note)], proof: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// An aggregate in an indexed swap, melt or NUT-18 payment request.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PqBatchProof {
-    /// Zero-based indices in proving order.
-    pub indices: Vec<usize>,
-    /// Decoded proof bytes, encoded as lowercase hex in JSON.
-    #[serde(
-        serialize_with = "super::wire::encode_proof",
-        deserialize_with = "super::wire::decode_proof"
-    )]
-    pub proof: Vec<u8>,
-}
+pub use crate::nut00::pq::PqBatchProof;
 
 /// Authentication data for an input at its position in a mixed transaction.
 #[derive(Debug, Clone, Copy)]
@@ -127,4 +116,51 @@ pub fn verify_inputs(
         verify(&notes, &batch.proof)?;
     }
     Ok(digests)
+}
+
+/// Verify all V4 inputs of a request, including aggregates crossing denominations
+/// and keysets. The caller supplies authenticated keys and verifies earlier inputs.
+pub fn verify_transfer_inputs(
+    proofs: &[crate::Proof],
+    mut keys: impl FnMut(crate::Id) -> Option<crate::Keys>,
+) -> Result<(), Error> {
+    use std::collections::HashMap;
+
+    use crate::nut00::pq as wire;
+    let batches = wire::batches(proofs).map_err(|_| Error::Structure)?;
+    let mut keysets = HashMap::new();
+    for p in proofs
+        .iter()
+        .filter(|p| p.keyset_id.get_version() == crate::KeySetVersion::Version03)
+    {
+        if let std::collections::hash_map::Entry::Vacant(entry) = keysets.entry(p.keyset_id) {
+            let keys = keys(p.keyset_id).ok_or(Error::Keyset)?;
+            entry.insert(keys.hybrid_keyset(p.keyset_id)?);
+        }
+    }
+    let inputs = proofs
+        .iter()
+        .map(|p| {
+            let Some(ks) = keysets.get(&p.keyset_id) else {
+                return Ok(Input::Earlier);
+            };
+            if p.dleq.is_some() {
+                return Err(Error::Structure);
+            }
+            let note = Note {
+                id: ks.id(),
+                amount: p.amount,
+                secret: p.secret.v3_point().map_err(|_| Error::Structure)?,
+                c: p.c.as_bls()?,
+            };
+            let standalone = p
+                .c_pq
+                .as_ref()
+                .filter(|a| a.is_standalone())
+                .map(wire::TransferProof::bytes);
+            Ok(Input::Hybrid(ks, note, standalone))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    verify_inputs(&inputs, (!batches.is_empty()).then_some(batches.as_slice()))?;
+    Ok(())
 }

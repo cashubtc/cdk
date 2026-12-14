@@ -101,12 +101,12 @@ impl Wallet {
                     } else {
                         None
                     };
-                    let token = Token::new(
+                    let token = Token::try_new(
                         self.mint_url.clone(),
                         locked_proofs.clone(),
                         token_memo.clone(),
                         self.unit.clone(),
-                    );
+                    )?;
                     let sent_ys = locked_proofs.ys()?;
 
                     // Persist the outgoing transaction BEFORE promoting the

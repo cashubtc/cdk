@@ -11,7 +11,7 @@ license.workspace = true
 
 
 [features]
-nut501 = ["cdk-common/nut501"]
+nut501 = ["cdk-common/nut501","cdk-signatory?/nut501"]
 default = ["mint", "wallet", "nostr", "bip353"]
 wallet = [
     "dep:cdk-http-client",

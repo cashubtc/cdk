@@ -13,6 +13,7 @@ name = "signatory_rotation"
 path = "tests/signatory_rotation.rs"
 
 [features]
+nut501 = ["cdk/nut501","cdk-mintd/nut501"]
 http_subscription = ["cdk/http_subscription"]
 bdk = ["cdk-mintd/bdk"]
 

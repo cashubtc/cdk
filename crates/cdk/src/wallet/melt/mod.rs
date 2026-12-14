@@ -4037,6 +4037,7 @@ mod tests {
                 active: true,
                 input_fee_ppk: keyset.input_fee_ppk,
                 final_expiry: keyset.final_expiry,
+                hybrid: None,
             }]);
 
         let error = wallet
