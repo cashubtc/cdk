@@ -2,6 +2,9 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::use_debug)]
 
+#[path = "tps_profiler/sqlite_history.rs"]
+mod sqlite_history;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::hint::black_box;
@@ -372,6 +375,15 @@ async fn build_test_mint(
         (Arc::new(db), None)
     };
 
+    let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+    let mint = build_bench_mint(localstore.clone(), &seed).await;
+    (mint, localstore, temp_dir)
+}
+
+async fn build_bench_mint(
+    localstore: Arc<cdk_sqlite::MintSqliteDatabase>,
+    seed: &[u8; 64],
+) -> Arc<Mint> {
     let mut mint_builder = MintBuilder::new(localstore.clone());
 
     let fee_reserve = FeeReserve {
@@ -397,7 +409,6 @@ async fn build_test_mint(
         .await
         .unwrap();
 
-    let mnemonic = Mnemonic::generate(12).unwrap();
     mint_builder = mint_builder
         .with_name("tps bench mint".to_string())
         .with_description("tps bench mint".to_string())
@@ -406,14 +417,14 @@ async fn build_test_mint(
         .with_batch_minting(Some(100), Some(vec!["bolt11".to_string()]));
 
     let mint = mint_builder
-        .build_with_seed(localstore.clone(), &mnemonic.to_seed_normalized(""))
+        .build_with_seed(localstore, seed)
         .await
         .unwrap();
 
     mint.set_quote_ttl(QuoteTTL::new(10000, 10000))
         .await
         .unwrap();
-    (mint, localstore, temp_dir)
+    mint
 }
 
 /// Pre-mint `count` batches of `denoms` proofs directly via mint blind_sign (bypassing quote setup)
@@ -797,10 +808,25 @@ async fn bench_mint_swap_case(
     ops_per_worker: usize,
 ) {
     let (mint, _db, temp_dir) = build_test_mint(file_backed).await;
+    time_swaps(&mint, label, denoms, conc, ops_per_worker).await;
+
+    drop(mint);
+    if let Some(dir) = temp_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+async fn time_swaps(
+    mint: &Arc<Mint>,
+    label: &str,
+    denoms: &[u64],
+    conc: usize,
+    ops_per_worker: usize,
+) {
     let total_ops = conc * ops_per_worker;
 
     // Pre-generate all SwapRequests upfront so timing measures pure Mint TPS
-    let (keyset_id, _keys, proof_batches) = premint_valid_proofs(&mint, total_ops, denoms).await;
+    let (keyset_id, _keys, proof_batches) = premint_valid_proofs(mint, total_ops, denoms).await;
     let mut worker_requests: Vec<Vec<SwapRequest>> = vec![Vec::with_capacity(ops_per_worker); conc];
     for (idx, proofs) in proof_batches.into_iter().enumerate() {
         let outputs = generate_blinded_outputs(keyset_id, denoms);
@@ -826,11 +852,6 @@ async fn bench_mint_swap_case(
         all_lats.extend(h.await.unwrap());
     }
     print_latency_tps(label, total_ops, start.elapsed(), all_lats);
-
-    drop(mint);
-    if let Some(dir) = temp_dir {
-        let _ = fs::remove_dir_all(dir);
-    }
 }
 
 async fn run_suite_mint_swap() {
@@ -1082,17 +1103,34 @@ async fn bench_mint_checkstate_case(label: &str, file_backed: bool, conc: usize,
     query_ys.extend(unspent_ys);
     let check_req = CheckStateRequest { ys: query_ys };
 
+    time_checkstate(&mint, label, vec![check_req], conc, ops_w).await;
+
+    drop(mint);
+    if let Some(dir) = temp_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+async fn time_checkstate(
+    mint: &Arc<Mint>,
+    label: &str,
+    requests: Vec<CheckStateRequest>,
+    conc: usize,
+    ops_w: usize,
+) {
+    let requests = Arc::new(requests);
     let total_ops = conc * ops_w;
     let start = Instant::now();
     let mut handles = Vec::with_capacity(conc);
-    for _ in 0..conc {
+    for worker in 0..conc {
         let mint = mint.clone();
-        let req = check_req.clone();
+        let requests = requests.clone();
+        let offset = worker * requests.len() / conc;
         handles.push(tokio::spawn(async move {
             let mut lats = Vec::with_capacity(ops_w);
-            for _ in 0..ops_w {
+            for req in requests.iter().cycle().skip(offset).take(ops_w) {
                 let t0 = Instant::now();
-                black_box(mint.check_state(&req).await.unwrap());
+                black_box(mint.check_state(req).await.unwrap());
                 lats.push(t0.elapsed().as_secs_f64() * 1e6);
             }
             lats
@@ -1103,11 +1141,6 @@ async fn bench_mint_checkstate_case(label: &str, file_backed: bool, conc: usize,
         all_lats.extend(h.await.unwrap());
     }
     print_latency_tps(label, total_ops, start.elapsed(), all_lats);
-
-    drop(mint);
-    if let Some(dir) = temp_dir {
-        let _ = fs::remove_dir_all(dir);
-    }
 }
 
 async fn run_suite_mint_ops() {
@@ -1304,6 +1337,21 @@ fn main() {
         .build()
         .unwrap();
 
+    if filter == "sqlite-history-seed" {
+        rt.block_on(sqlite_history::seed(
+            args.get(1)
+                .expect("expected a new fixture directory")
+                .as_ref(),
+        ));
+        return;
+    }
+    if filter == "sqlite-history" {
+        let dir = args.get(1).expect("expected a fixture directory").as_ref();
+        let workload = args.get(2).expect("expected swap or checkstate");
+        let concurrency = args.get(3).expect("expected 1 or 16").parse().unwrap();
+        rt.block_on(sqlite_history::measure(dir, workload, concurrency));
+        return;
+    }
     if filter == "all" || filter == "crypto" {
         run_suite_crypto();
     }
