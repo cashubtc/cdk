@@ -64,6 +64,9 @@ pub enum V3DerivationType {
     NumsOffset = 0x02,
     /// A wallet's own leaf key at an index. Keyset scope, suffix `u32_BE(i)`.
     LeafKey = 0x03,
+    /// V4 post-quantum blinding factor. Keyset scope, raw 32-byte output.
+    #[cfg(feature = "nut501")]
+    PqBlindingFactor = 0x05,
 }
 
 /// Build the V3 KDF message for one attempt
@@ -137,6 +140,31 @@ fn v3_keyset_scope(keyset_id: Id) -> Result<[u8; 33], Error> {
         .as_slice()
         .try_into()
         .map_err(|_| Error::InvalidV3Scope(bytes.len()))
+}
+
+/// Derive the two independent blinding factors and internal Nutroot key for a
+/// V4 proof counter. The PQ factor is the full type-0x05 HMAC at attempt zero.
+#[cfg(feature = "nut501")]
+pub fn derive_v4_output(
+    seed: &[u8; 64],
+    id: super::nut501::KeysetId,
+    counter: u64,
+) -> Result<(SecretKey, super::nut01::BlsSecretKey, [u8; 32]), Error> {
+    let scope = id.as_bytes();
+    let (secret, _) = v3_sample_secp(seed, scope, counter, V3DerivationType::SecretKey, &[])?;
+    let (r, _) = v3_sample(
+        seed,
+        scope,
+        counter,
+        V3DerivationType::BlindingFactor,
+        &[],
+        |digest| super::nut01::BlsSecretKey::from_bytes(digest).ok(),
+    )?;
+    let r_pq = hmac_sha256(
+        seed,
+        &v3_message(scope, counter, V3DerivationType::PqBlindingFactor, 0, &[]),
+    );
+    Ok((secret, r, r_pq))
 }
 
 /// Derive the V3 internal private key `k` (type `0x00`) for a proof counter

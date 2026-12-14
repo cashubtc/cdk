@@ -11,6 +11,7 @@ license.workspace = true
 readme = "README.md"
 
 [features]
+nut501 = ["cashu/nut501"]
 default = ["mint", "wallet"]
 test = []
 bench = []

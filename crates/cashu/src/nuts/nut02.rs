@@ -220,6 +220,35 @@ pub struct Id {
     id: IdBytes,
 }
 
+pub(crate) fn append_frame(target: &mut Vec<u8>, bytes: &[u8]) {
+    target.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    target.extend_from_slice(bytes);
+}
+
+pub(crate) fn framed_keyset_preimage(
+    map: &Keys,
+    unit: &CurrencyUnit,
+    input_fee_ppk: u64,
+) -> Vec<u8> {
+    fn minimal_be(value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        bytes[(value.leading_zeros() / 8) as usize..].to_vec()
+    }
+
+    let mut keys = Vec::new();
+    // Keys is a BTreeMap ordered by amount.
+    for (amount, key) in map.iter() {
+        append_frame(&mut keys, &minimal_be(amount.to_u64()));
+        append_frame(&mut keys, &key.to_bytes());
+    }
+    let mut preimage = Vec::new();
+    append_frame(&mut preimage, &keys);
+    append_frame(&mut preimage, unit.to_string().as_bytes());
+    append_frame(&mut preimage, &minimal_be(input_fee_ppk));
+
+    preimage
+}
+
 impl Id {
     const STRLEN_V1: usize = 14;
     const BYTELEN_V1: usize = 7;
@@ -328,27 +357,7 @@ impl Id {
     /// so it is not an input. This computes the hash of the supplied metadata.
     /// Use [`KeySet::verify_id`] to validate a received keyset.
     pub fn v3_from_data(map: &Keys, unit: &CurrencyUnit, input_fee_ppk: u64) -> Self {
-        fn append_frame(target: &mut Vec<u8>, bytes: &[u8]) {
-            target.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            target.extend_from_slice(bytes);
-        }
-
-        fn minimal_be(value: u64) -> Vec<u8> {
-            let bytes = value.to_be_bytes();
-            bytes[(value.leading_zeros() / 8) as usize..].to_vec()
-        }
-
-        let mut keys = Vec::new();
-        // Keys is a BTreeMap ordered by amount.
-        for (amount, key) in map.iter() {
-            append_frame(&mut keys, &minimal_be(amount.to_u64()));
-            append_frame(&mut keys, &key.to_bytes());
-        }
-        let mut preimage = Vec::new();
-        append_frame(&mut preimage, &keys);
-        append_frame(&mut preimage, unit.to_string().as_bytes());
-        append_frame(&mut preimage, &minimal_be(input_fee_ppk));
-
+        let preimage = framed_keyset_preimage(map, unit, input_fee_ppk);
         Self {
             version: KeySetVersion::Version02,
             id: IdBytes::V2(Sha256::hash(&preimage).to_byte_array()),
