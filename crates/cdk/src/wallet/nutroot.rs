@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use bitcoin::hashes::{sha256, Hash};
 use cdk_common::nut00::spend_info::Reconstruction;
 use cdk_common::nut00::transaction::Transaction;
-use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::nut10::nutroot::{
     merkle_path, script_digest, sign_digest, sign_proofs_key_path, verify_proof_input, Control,
     Leaf, NutrootWitness,
@@ -42,7 +41,7 @@ pub(crate) type V3Spends = HashMap<PublicKey, V3Spend>;
 pub(crate) const AFTER_LEAF_CLOCK_MARGIN: u64 = 60;
 
 fn is_v3(proof: &Proof) -> bool {
-    proof.keyset_id.get_version() == KeySetVersion::Version02
+    proof.keyset_id.get_version().uses_nutroot()
 }
 
 impl Wallet {
@@ -52,7 +51,7 @@ impl Wallet {
         keyset_id: cdk_common::Id,
         request: &cdk_common::nuts::nut18::NutrootOption,
     ) -> Result<(), Error> {
-        if keyset_id.get_version() != KeySetVersion::Version02 {
+        if !keyset_id.get_version().uses_nutroot() {
             return Err(Error::NutrootRequiresV3Keyset);
         }
         request.validate()?;

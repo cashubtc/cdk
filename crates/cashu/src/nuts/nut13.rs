@@ -64,6 +64,9 @@ pub enum V3DerivationType {
     NumsOffset = 0x02,
     /// A wallet's own leaf key at an index. Keyset scope, suffix `u32_BE(i)`.
     LeafKey = 0x03,
+    /// V4 post-quantum blinding factor. Keyset scope, raw 32-byte output.
+    #[cfg(feature = "nut501")]
+    PqBlindingFactor = 0x05,
 }
 
 /// Build the V3 KDF message for one attempt
@@ -139,6 +142,31 @@ fn v3_keyset_scope(keyset_id: Id) -> Result<[u8; 33], Error> {
         .map_err(|_| Error::InvalidV3Scope(bytes.len()))
 }
 
+/// Derive the two independent blinding factors and internal Nutroot key for a
+/// V4 proof counter. The PQ factor is the full type-0x05 HMAC at attempt zero.
+#[cfg(feature = "nut501")]
+pub fn derive_v4_output(
+    seed: &[u8; 64],
+    id: super::nut501::KeysetId,
+    counter: u64,
+) -> Result<(SecretKey, super::nut01::BlsSecretKey, [u8; 32]), Error> {
+    let scope = id.as_bytes();
+    let (secret, _) = v3_sample_secp(seed, scope, counter, V3DerivationType::SecretKey, &[])?;
+    let (r, _) = v3_sample(
+        seed,
+        scope,
+        counter,
+        V3DerivationType::BlindingFactor,
+        &[],
+        |digest| super::nut01::BlsSecretKey::from_bytes(digest).ok(),
+    )?;
+    let r_pq = hmac_sha256(
+        seed,
+        &v3_message(scope, counter, V3DerivationType::PqBlindingFactor, 0, &[]),
+    );
+    Ok((secret, r, r_pq))
+}
+
 /// Derive the V3 internal private key `k` (type `0x00`) for a proof counter
 pub fn derive_v3_secret_key(seed: &[u8], keyset_id: Id, counter: u32) -> Result<SecretKey, Error> {
     derive_v3_secret_key_with_attempt(seed, keyset_id, counter).map(|(key, _)| key)
@@ -196,7 +224,7 @@ impl Secret {
         match keyset_id.get_version() {
             KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
             KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
-            KeySetVersion::Version02 => Ok(Self::from_point(
+            KeySetVersion::Version02 | KeySetVersion::Version03 => Ok(Self::from_point(
                 &derive_v3_secret_key(seed, keyset_id, counter)?.public_key(),
             )),
         }
@@ -233,6 +261,17 @@ impl BlindingFactor {
         match keyset_id.get_version() {
             KeySetVersion::Version00 => Self::legacy_derive(seed, keyset_id, counter),
             KeySetVersion::Version01 => Self::derive(seed, keyset_id, counter),
+            KeySetVersion::Version03 => {
+                #[cfg(feature = "nut501")]
+                {
+                    let id = super::nut501::KeysetId::from_bytes(&keyset_id.to_bytes())
+                        .map_err(|_| super::nut02::Error::IncorrectKeysetId)?;
+                    let (_, r, pq) = derive_v4_output(seed, id, u64::from(counter))?;
+                    Ok(Self::Hybrid(r, pq.into()))
+                }
+                #[cfg(not(feature = "nut501"))]
+                Err(super::nut02::Error::UnknownVersion.into())
+            }
             KeySetVersion::Version02 => Self::derive_bls(seed, keyset_id, counter),
         }
     }
@@ -318,7 +357,9 @@ impl<'a> BatchDeriver<'a> {
                 base_hmac.input(&keyset_id.to_bytes());
                 Ok(Self::V01 { base_hmac })
             }
-            KeySetVersion::Version02 => Ok(Self::V02 { seed, keyset_id }),
+            KeySetVersion::Version02 | KeySetVersion::Version03 => {
+                Ok(Self::V02 { seed, keyset_id })
+            }
         }
     }
 
@@ -387,7 +428,8 @@ impl PreMintSecrets {
             let (blinded, r) =
                 blind_secret(&secret, Some(blinding_factor), keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &r)?;
 
             let pre_mint = PreMint {
                 blinded_message,
@@ -426,7 +468,8 @@ impl PreMintSecrets {
 
             let amount = Amount::ZERO;
 
-            let blinded_message = BlindedMessage::new(amount, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(amount, keyset_id, blinded, &secret, &r)?;
 
             let pre_mint = PreMint {
                 blinded_message,
@@ -462,7 +505,8 @@ impl PreMintSecrets {
             let (blinded, r) =
                 blind_secret(&secret, Some(blinding_factor), keyset_id.get_version())?;
 
-            let blinded_message = BlindedMessage::new(Amount::ZERO, keyset_id, blinded);
+            let blinded_message =
+                BlindedMessage::from_blinding(Amount::ZERO, keyset_id, blinded, &secret, &r)?;
 
             let pre_mint = PreMint {
                 blinded_message,

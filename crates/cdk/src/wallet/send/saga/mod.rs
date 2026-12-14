@@ -77,7 +77,6 @@ use super::{split_proofs_for_send, SendMemo, SendOptions};
 use crate::amount::SplitTarget;
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
 use crate::wallet::saga::{
@@ -667,7 +666,7 @@ impl<'a> SendSaga<'a, Initial> {
         // fail before the saga is persisted and the proofs are reserved.
         if opts.conditions.is_some()
             && !split_result.proofs_to_swap.is_empty()
-            && active_keyset_id.get_version() == KeySetVersion::Version02
+            && active_keyset_id.get_version().uses_nutroot()
         {
             return Err(Error::InvalidSpendConditions(
                 "spending conditions are not supported on v3 keysets".to_string(),
@@ -958,12 +957,12 @@ impl<'a> SendSaga<'a, Prepared> {
                 .with_bearer_spend_info(&final_proofs_to_send)
                 .await?;
 
-            let token = Token::new(
+            let token = Token::try_new(
                 self.wallet.mint_url.clone(),
                 token_proofs,
                 token_memo,
                 self.wallet.unit.clone(),
-            );
+            )?;
 
             let mut saga = self.state_data.saga.clone();
             saga.data = OperationData::Send(SendOperationData {

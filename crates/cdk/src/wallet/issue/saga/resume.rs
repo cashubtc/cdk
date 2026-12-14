@@ -1160,6 +1160,7 @@ mod tests {
 
         // An earlier, spent proof derived at counter 0
         let earlier = cdk_common::Proof {
+            c_pq: None,
             amount: Amount::from(2),
             keyset_id,
             secret: crate::secret::Secret::from_seed(&wallet.seed, keyset_id, 0).unwrap(),
@@ -1294,6 +1295,8 @@ mod tests {
         // The mock mint signs amount 2^n with the key [n + 1; 32]
         let key = crate::nuts::SecretKey::from_slice(&[4; 32]).unwrap().into();
         let signature = cdk_common::BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(8),
             keyset_id,
             c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).unwrap(),

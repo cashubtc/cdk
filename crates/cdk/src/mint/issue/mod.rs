@@ -134,7 +134,7 @@ impl MintInput {
 fn v3_output_request(outputs: &[BlindedMessage]) -> Result<bool, Error> {
     let mut versions = outputs
         .iter()
-        .map(|output| output.keyset_id.get_version() == KeySetVersion::Version02);
+        .map(|output| output.keyset_id.get_version().uses_nutroot());
     let Some(first) = versions.next() else {
         return Ok(false);
     };
@@ -261,8 +261,10 @@ impl Mint {
                 .iter()
                 .filter(|keyset| keyset.active && keyset.unit == unit)
                 .map(|keyset| keyset.id.get_version());
-            if active_versions.next() == Some(KeySetVersion::Version02)
-                && active_versions.all(|version| version == KeySetVersion::Version02)
+            if active_versions
+                .next()
+                .is_some_and(KeySetVersion::uses_nutroot)
+                && active_versions.all(|version| version.uses_nutroot())
             {
                 return Err(Error::PubkeyRequired);
             }

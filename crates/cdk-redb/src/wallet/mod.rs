@@ -389,7 +389,9 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
             .get(keyset_id.to_string().as_str())
             .map_err(Error::from)?
         {
-            return Ok(serde_json::from_str(mint_info.value()).map_err(Error::from)?);
+            return Ok(Some(
+                Keys::from_storage(mint_info.value()).map_err(Error::from)?,
+            ));
         }
 
         Ok(None)
@@ -1028,9 +1030,7 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
             let existing_keys = table
                 .insert(
                     keyset.id.to_string().as_str(),
-                    serde_json::to_string(&keyset.keys)
-                        .map_err(Error::from)?
-                        .as_str(),
+                    keyset.keys.to_storage().map_err(Error::from)?.as_str(),
                 )
                 .map_err(Error::from)?
                 .is_some();

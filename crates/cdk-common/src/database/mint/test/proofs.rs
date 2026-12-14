@@ -23,6 +23,7 @@ where
     let quote_id = QuoteId::new();
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -33,6 +34,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -88,6 +90,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -98,6 +101,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -143,6 +147,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -153,6 +158,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -202,6 +208,7 @@ where
     let keyset_id = setup_bls_keyset(&db).await;
     let raw_witness = "{ \"signatures\": [] }".to_owned();
     let proof = Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::from_point(&SecretKey::generate().public_key()),
@@ -308,6 +315,7 @@ where
     let keyset_id = setup_bls_keyset(&db).await;
     let proofs = (0..150u32)
         .map(|i| Proof {
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id,
             secret: Secret::from_point(&SecretKey::generate().public_key()),
@@ -345,6 +353,7 @@ where
 
     let unknown = BlsG1PublicKey::hash_to_curve(b"never stored");
     let unknown_y = Proof {
+        c_pq: None,
         amount: Amount::from(1),
         keyset_id,
         secret: Secret::from_point(&SecretKey::generate().public_key()),
@@ -378,6 +387,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -388,6 +398,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -455,6 +466,7 @@ where
 {
     let keyset_id = setup_keyset(&db).await;
     let proofs = vec![Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::generate(),
@@ -507,6 +519,7 @@ where
     let keyset_id = setup_keyset(&db).await;
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -517,6 +530,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -573,6 +587,7 @@ where
     let quote_id = QuoteId::new();
 
     let proofs = vec![Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::generate(),
@@ -635,6 +650,7 @@ pub async fn concurrent_multi_keyset_spends_use_consistent_lock_order(db: DynMin
     let second_keyset = Id::from_str("00916bbf7ef91a37").unwrap();
 
     let create_proof = |keyset_id| Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::generate(),
@@ -717,6 +733,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -727,6 +744,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -781,6 +799,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -791,6 +810,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -801,6 +821,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(300),
             keyset_id,
             secret: Secret::generate(),
@@ -863,6 +884,7 @@ where
 
     let proofs1 = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -873,6 +895,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -885,6 +908,7 @@ where
     ];
 
     let proofs2 = vec![Proof {
+        c_pq: None,
         amount: Amount::from(300),
         keyset_id,
         secret: Secret::generate(),
@@ -1057,6 +1081,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -1067,6 +1092,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -1150,6 +1176,7 @@ where
     let quote_id = QuoteId::new();
 
     let proof = Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::generate(),
@@ -1196,6 +1223,7 @@ where
     let quote_id = QuoteId::new();
 
     let proof = Proof {
+        c_pq: None,
         amount: Amount::from(100),
         keyset_id,
         secret: Secret::generate(),
@@ -1235,6 +1263,7 @@ where
 
     let proofs: Vec<_> = (0..10)
         .map(|i| Proof {
+            c_pq: None,
             amount: Amount::from((i + 1) * 100),
             keyset_id,
             secret: Secret::generate(),
@@ -1286,6 +1315,7 @@ where
 
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -1296,6 +1326,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -1414,6 +1445,7 @@ where
     // Create three proofs
     let proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -1424,6 +1456,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -1434,6 +1467,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(300),
             keyset_id,
             secret: Secret::generate(),
@@ -1513,6 +1547,7 @@ where
     // Create two proofs that will be stored
     let stored_proofs = vec![
         Proof {
+            c_pq: None,
             amount: Amount::from(100),
             keyset_id,
             secret: Secret::generate(),
@@ -1523,6 +1558,7 @@ where
             spend_info: None,
         },
         Proof {
+            c_pq: None,
             amount: Amount::from(200),
             keyset_id,
             secret: Secret::generate(),
@@ -1536,6 +1572,7 @@ where
 
     // Create a third proof that will NOT be stored
     let non_existent_proof = Proof {
+        c_pq: None,
         amount: Amount::from(300),
         keyset_id,
         secret: Secret::generate(),

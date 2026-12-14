@@ -1,0 +1,40 @@
+name: NUT-501
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - '.github/workflows/nut501.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hybrid:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 60
+    env:
+      CDK_TEST_DB_TYPE: memory
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Install native dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake curl git libclang-dev libssl-dev \
+            meson ninja-build pkg-config protobuf-compiler
+      - uses: actions/checkout@v5
+      - name: Install the workspace Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          "$HOME/.cargo/bin/rustup" toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - name: Check protocol vectors
+        run: cargo test --locked -p cashu --features nut501 --lib nut501
+      - name: Mint, transfer, melt and restore over HTTP
+        run: cargo test --locked -p cdk-integration-tests --features nut501 --test test_swap_flow hybrid_issue_transfer_and_restore

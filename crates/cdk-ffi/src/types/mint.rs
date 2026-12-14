@@ -489,6 +489,8 @@ impl TryFrom<ProtectedEndpoint> for cdk::nuts::ProtectedEndpoint {
 /// FFI-compatible Nuts settings (extended to include NUT-04 and NUT-05 settings)
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct Nuts {
+    /// NUT-501 capability object encoded as JSON.
+    pub nut501: Option<String>,
     /// NUT04 Settings
     pub nut04: Nut04Settings,
     /// NUT05 Settings
@@ -550,6 +552,10 @@ impl From<cdk::nuts::Nuts> for Nuts {
             nut20_supported: nuts.nut20.supported,
             nut21: nuts.nut21.map(Into::into),
             nut22: nuts.nut22.map(Into::into),
+            nut501: nuts
+                .nut501
+                .as_ref()
+                .map(|h| serde_json::json!(h).to_string()),
             nut29: nuts.nut29.into(),
             mint_units,
             melt_units,
@@ -562,6 +568,11 @@ impl TryFrom<Nuts> for cdk::nuts::Nuts {
 
     fn try_from(n: Nuts) -> Result<Self, Self::Error> {
         Ok(Self {
+            nut501: n
+                .nut501
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| FfiError::internal(e.to_string()))?,
             nut04: n.nut04.try_into()?,
             nut05: n.nut05.try_into()?,
             nut07: cdk::nuts::nut06::SupportedSettings {
@@ -722,6 +733,7 @@ mod tests {
     /// Helper function to create a sample cdk::nuts::Nuts for testing
     fn create_sample_cdk_nuts() -> cdk::nuts::Nuts {
         cdk::nuts::Nuts {
+            nut501: None,
             nut04: cdk::nuts::nut04::Settings {
                 methods: vec![cdk::nuts::nut04::MintMethodSettings {
                     method: cdk::nuts::PaymentMethod::Known(KnownMethod::Bolt11),
@@ -903,6 +915,7 @@ mod tests {
     #[test]
     fn test_nuts_without_auth() {
         let cdk_nuts = cdk::nuts::Nuts {
+            nut501: None,
             nut04: Default::default(),
             nut05: Default::default(),
             nut07: cdk::nuts::nut06::SupportedSettings { supported: true },
@@ -935,6 +948,7 @@ mod tests {
     #[test]
     fn test_ffi_nuts_to_cdk_with_defaults() {
         let ffi_nuts = Nuts {
+            nut501: None,
             nut04: Nut04Settings {
                 methods: vec![],
                 disabled: true,
@@ -1093,6 +1107,7 @@ mod tests {
             description_long: None,
             contact: None,
             nuts: Nuts {
+                nut501: None,
                 nut04: Nut04Settings {
                     methods: vec![],
                     disabled: false,

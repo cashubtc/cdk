@@ -579,6 +579,7 @@ mod tests {
             .iter()
             .map(|p| {
                 let proof = Proof {
+                    c_pq: None,
                     amount: Amount::from(50),
                     keyset_id,
                     secret: p.secret.clone(),

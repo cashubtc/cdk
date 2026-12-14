@@ -358,6 +358,7 @@ mod tests {
             .into_iter()
             .filter(|k| k.active.unwrap_or(false))
             .map(|ks| KeySetInfo {
+                hybrid: None,
                 id: ks.id,
                 unit: ks.unit,
                 active: ks.active.unwrap_or(true),

@@ -149,8 +149,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
             // Reconstruct each v3 secret and select a spend path for the swap.
             let mut v3_keys = crate::wallet::nutroot::V3Spends::new();
             for proof in proofs.iter() {
-                let v3 = proof.keyset_id.get_version()
-                    == cdk_common::nuts::nut02::KeySetVersion::Version02;
+                let v3 = proof.keyset_id.get_version().uses_nutroot();
                 let key = match (v3, lock) {
                     (false, None) => continue,
                     (false, Some(lock)) => {

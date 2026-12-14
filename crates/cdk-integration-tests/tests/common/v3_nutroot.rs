@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use cdk::nuts::nut00::ProofsMethods;
-use cdk::nuts::{CheckStateRequest, KeySetVersion, State, Witness};
+use cdk::nuts::{CheckStateRequest, State, Witness};
 use cdk::wallet::{ReceiveOptions, SendOptions};
 use cdk::Amount;
 use cdk_fake_wallet::create_fake_invoice;
@@ -335,6 +335,7 @@ async fn v3_nostr_wait_receives_requested_payments() {
             .unwrap()
             .iter()
             .map(|ks| cdk::nuts::KeySetInfo {
+                hybrid: None,
                 id: ks.id,
                 unit: ks.unit.clone(),
                 active: ks.active.unwrap_or(true),
@@ -407,7 +408,7 @@ async fn v3_mint_send_receive_and_melt() {
     let proofs = alice.get_unspent_proofs().await.unwrap();
     assert!(proofs
         .iter()
-        .all(|p| p.keyset_id.get_version() == KeySetVersion::Version02));
+        .all(|p| p.keyset_id.get_version().uses_nutroot()));
     assert!(proofs.iter().all(|p| p.secret.v3_point().is_ok()));
 
     // Send 40: the swap signs its v3 inputs; the token carries bearer keys.
@@ -425,6 +426,7 @@ async fn v3_mint_send_receive_and_melt() {
         .unwrap()
         .iter()
         .map(|ks| cdk::nuts::KeySetInfo {
+            hybrid: None,
             id: ks.id,
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),

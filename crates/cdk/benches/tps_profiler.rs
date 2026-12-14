@@ -510,6 +510,7 @@ fn run_suite_crypto() {
         BlindSignature::new(Amount::from(8), c_blind, keyset_id, &blinded_pt, &mint_sk).unwrap();
     let dleq = sig_with_dleq.dleq.clone().unwrap();
     let proof_with_dleq = Proof {
+        c_pq: None,
         amount: Amount::from(8),
         keyset_id,
         secret: secret.clone(),
@@ -611,6 +612,7 @@ fn run_suite_crypto() {
     let make_plain_swap = |n: usize| {
         let inputs: Vec<Proof> = (0..n)
             .map(|_| Proof {
+                c_pq: None,
                 amount: Amount::from(1),
                 keyset_id,
                 secret: Secret::generate(),
@@ -1211,6 +1213,7 @@ async fn run_suite_wallet() {
             let mut batch = Vec::with_capacity(spent_history);
             for _ in 0..spent_history {
                 let p = Proof {
+                    c_pq: None,
                     amount: Amount::from(1),
                     keyset_id,
                     secret: Secret::generate(),

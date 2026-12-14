@@ -279,9 +279,23 @@ impl MintInfo {
     }
 }
 
+/// NUT-501 capabilities of a mint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HybridSettings {
+    /// Whether V4 issuance is available.
+    pub supported: bool,
+    /// Supported cipher suites.
+    pub supported_suites: Vec<String>,
+    /// Preferred suite from the advertised list.
+    pub preferred_suite: String,
+}
+
 /// Supported nuts and settings
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Nuts {
+    /// NUT-501 hybrid signature settings.
+    #[serde(rename = "501", default, skip_serializing_if = "Option::is_none")]
+    pub nut501: Option<HybridSettings>,
     /// NUT04 Settings
     #[serde(default)]
     #[serde(rename = "4")]

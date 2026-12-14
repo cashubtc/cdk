@@ -20,6 +20,8 @@ pub enum KeysetVersion {
     V2,
     /// V3 BLS12-381 keyset (Version02)
     V3,
+    #[cfg(feature = "nut501")]
+    V4,
 }
 
 impl std::str::FromStr for KeysetVersion {
@@ -30,6 +32,8 @@ impl std::str::FromStr for KeysetVersion {
             "v1" => Ok(Self::V1),
             "v2" => Ok(Self::V2),
             "v3" => Ok(Self::V3),
+            #[cfg(feature = "nut501")]
+            "v4" => Ok(Self::V4),
             _ => Err(format!(
                 "Unknown keyset version: {s} (expected v1, v2 or v3)"
             )),
@@ -43,6 +47,8 @@ impl From<KeysetVersion> for cdk::nuts::KeySetVersion {
             KeysetVersion::V1 => Self::Version00,
             KeysetVersion::V2 => Self::Version01,
             KeysetVersion::V3 => Self::Version02,
+            #[cfg(feature = "nut501")]
+            KeysetVersion::V4 => Self::Version03,
         }
     }
 }
@@ -1476,7 +1482,7 @@ mod tests {
         let info: Info = toml::from_str(r#"keyset_version = "v3""#).expect("info");
         assert_eq!(info.keyset_version, Some(KeysetVersion::V3));
         assert_eq!(Info::default().keyset_version, None);
-        assert!(toml::from_str::<Info>(r#"keyset_version = "v4""#).is_err());
+        assert!(toml::from_str::<Info>(r#"keyset_version = "v5""#).is_err());
 
         for (input, expected) in [
             ("v1", cdk::nuts::KeySetVersion::Version00),

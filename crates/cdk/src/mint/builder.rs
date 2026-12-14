@@ -652,6 +652,14 @@ impl MintBuilder {
                 .or_insert((0, vec![1]));
         }
 
+        if self.auth_localstore.is_some()
+            && self.explicit_keyset_version() == Some(KeySetVersion::Version03)
+        {
+            return Err(Error::Custom(
+                "V4 blind authentication requires NUT-22 authB support".into(),
+            ));
+        }
+
         for (unit, (fee, amounts)) in &self.supported_units {
             // Check if we have an active keyset for this unit
             let keyset = active_keysets

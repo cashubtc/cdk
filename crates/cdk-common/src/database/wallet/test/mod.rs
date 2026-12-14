@@ -73,6 +73,7 @@ fn test_mint_url_2() -> MintUrl {
 /// Create test keyset info
 fn test_keyset_info(keyset_id: Id, _mint_url: &MintUrl) -> KeySetInfo {
     KeySetInfo {
+        hybrid: None,
         id: keyset_id,
         unit: CurrencyUnit::Sat,
         active: true,
@@ -84,6 +85,7 @@ fn test_keyset_info(keyset_id: Id, _mint_url: &MintUrl) -> KeySetInfo {
 /// Create a test proof
 fn test_proof(keyset_id: Id, amount: u64) -> Proof {
     Proof {
+        c_pq: None,
         amount: Amount::from(amount),
         keyset_id,
         secret: Secret::generate(),
@@ -309,6 +311,7 @@ where
         .unwrap();
 
     let updated = KeySetInfo {
+        hybrid: None,
         id: keyset_id,
         unit: CurrencyUnit::Msat,
         active: false,
@@ -792,6 +795,7 @@ where
         cashu::nut10::nutroot::RawNutrootWitness::new(r#"{"signatures":[]}"#.to_owned()).unwrap(),
     );
     let proof = Proof {
+        c_pq: None,
         amount: Amount::from(8),
         keyset_id,
         secret: Secret::from_point(&SecretKey::generate().public_key()),
@@ -830,6 +834,7 @@ where
     let k = SecretKey::generate();
     let spend_info = cashu::nuts::nut00::SpendInfo::bearer(k.clone());
     let proof = Proof {
+        c_pq: None,
         amount: Amount::from(8),
         keyset_id,
         secret: Secret::from_point(&k.public_key()),

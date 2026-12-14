@@ -11,6 +11,9 @@ pub enum BlindingFactor {
     Secp256k1(SecretKey),
     /// BLS12-381 scalar used by v3 keysets.
     Bls(BlsSecretKey),
+    /// Independent BLS and post-quantum blinding factors for one V4 output.
+    #[cfg(feature = "nut501")]
+    Hybrid(BlsSecretKey, super::super::nut501::PqBlinding),
 }
 
 impl BlindingFactor {
@@ -46,6 +49,8 @@ impl BlindingFactor {
     pub fn to_secret_bytes(&self) -> [u8; 32] {
         match self {
             Self::Secp256k1(key) => key.to_secret_bytes(),
+            #[cfg(feature = "nut501")]
+            Self::Hybrid(key, _) => key.to_bytes(),
             Self::Bls(key) => key.to_bytes(),
         }
     }
@@ -59,13 +64,15 @@ impl BlindingFactor {
     pub fn as_secp256k1(&self) -> Result<&SecretKey, Error> {
         match self {
             Self::Secp256k1(key) => Ok(key),
-            Self::Bls(_) => Err(Error::WrongKeyKind),
+            _ => Err(Error::WrongKeyKind),
         }
     }
 
     /// Return the BLS scalar.
     pub fn as_bls(&self) -> Result<&BlsSecretKey, Error> {
         match self {
+            #[cfg(feature = "nut501")]
+            Self::Hybrid(key, _) => Ok(key),
             Self::Bls(key) => Ok(key),
             Self::Secp256k1(_) => Err(Error::WrongKeyKind),
         }
@@ -105,17 +112,48 @@ impl FromStr for BlindingFactor {
 
 impl Serialize for BlindingFactor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(feature = "nut501")]
+        if let Self::Hybrid(r, pq) = self {
+            let mut bytes = zeroize::Zeroizing::new([0u8; 64]);
+            bytes[..32].copy_from_slice(&r.to_bytes());
+            bytes[32..].copy_from_slice(pq.bytes());
+            return if serializer.is_human_readable() {
+                serializer.serialize_str(&zeroize::Zeroizing::new(crate::util::hex::encode(
+                    &bytes[..],
+                )))
+            } else {
+                serializer.serialize_bytes(&bytes[..])
+            };
+        }
         serialize_scalar(self.to_secret_bytes(), serializer)
     }
 }
 
-/// Deserializes a secp256k1 scalar only.
-///
-/// The encoding has no curve tag, and the only deserialized scalars are
-/// legacy ones (NUT-12 DLEQ blinding factors), so a BLS scalar must be
-/// rebuilt with [`Self::bls_from_slice`] using its keyset version.
+/// A local V4 blinding pair has 64 bytes. Untagged 32-byte scalars retain
+/// the legacy DLEQ encoding and interpretation.
 impl<'de> Deserialize<'de> for BlindingFactor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[cfg(feature = "nut501")]
+        {
+            use serde::de::Error as _;
+            let bytes = zeroize::Zeroizing::new(if deserializer.is_human_readable() {
+                let value = zeroize::Zeroizing::new(String::deserialize(deserializer)?);
+                crate::util::hex::decode(value.as_str()).map_err(D::Error::custom)?
+            } else {
+                serde_bytes::ByteBuf::deserialize(deserializer)?.into_vec()
+            });
+            if bytes.len() == 64 {
+                let mut pq = [0; 32];
+                pq.copy_from_slice(&bytes[32..]);
+                Ok(Self::Hybrid(
+                    BlsSecretKey::from_bytes(&bytes[..32]).map_err(D::Error::custom)?,
+                    pq.into(),
+                ))
+            } else {
+                Self::from_slice(&bytes).map_err(D::Error::custom)
+            }
+        }
+        #[cfg(not(feature = "nut501"))]
         Ok(Self::Secp256k1(SecretKey::deserialize(deserializer)?))
     }
 }

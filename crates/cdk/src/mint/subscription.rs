@@ -706,6 +706,8 @@ mod tests {
             .expect("add melt quote");
         let change = if with_change {
             let signature = BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: 2.into(),
                 keyset_id: "009a1f293253e41e".parse().expect("keyset id"),
                 c: cdk_common::SecretKey::generate().public_key().into(),

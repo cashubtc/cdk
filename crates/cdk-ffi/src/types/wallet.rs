@@ -1185,6 +1185,7 @@ mod tests {
             state: super::super::quote::QuoteState::Paid,
             preimage: Some(preimage.to_string()),
             change: Some(vec![Proof {
+                c_pq: None,
                 amount: Amount::new(1),
                 secret: proof_secret.to_string(),
                 c: "public-signature".to_string(),

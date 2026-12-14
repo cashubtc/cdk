@@ -226,6 +226,7 @@ mod tests {
     fn dummy_blinded_message() -> BlindedMessage {
         let secret_key = SecretKey::generate();
         BlindedMessage {
+            b_pq: None,
             amount: Amount::from(1),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             blinded_secret: secret_key.public_key().into(),
@@ -235,6 +236,7 @@ mod tests {
 
     fn blinded_message(amount: u64, blinded_secret: &str) -> BlindedMessage {
         BlindedMessage {
+            b_pq: None,
             amount: Amount::from(amount),
             keyset_id: Id::from_str("009a1f293253e41e").expect("valid keyset id"),
             blinded_secret: DhkePoint::from_hex_any_curve(blinded_secret)

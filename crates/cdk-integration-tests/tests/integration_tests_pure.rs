@@ -52,6 +52,7 @@ fn to_keyset_infos(keysets: &[KeySet]) -> Vec<KeySetInfo> {
     keysets
         .iter()
         .map(|ks| KeySetInfo {
+            hybrid: None,
             id: ks.id,
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),

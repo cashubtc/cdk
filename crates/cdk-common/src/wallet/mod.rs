@@ -54,6 +54,7 @@ impl WalletKey {
 #[derive(Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofInfo {
     /// Proof
+    #[serde(with = "stored_proof")]
     pub proof: Proof,
     /// y
     pub y: ProofId,
@@ -74,6 +75,74 @@ pub struct ProofInfo {
     /// Operation ID that created this proof
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_operation: Option<Uuid>,
+}
+
+// Local proof records keep aggregate members recoverable outside a request.
+mod stored_proof {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Proof;
+    use crate::nut00::pq::TransferProof;
+    #[derive(Serialize)]
+    struct Record<'a> {
+        #[serde(flatten)]
+        proof: &'a Proof,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        indexed_pq: Option<String>,
+    }
+    pub(super) fn serialize<S: Serializer>(proof: &Proof, s: S) -> Result<S::Ok, S::Error> {
+        let indexed_pq = proof
+            .c_pq
+            .as_ref()
+            .filter(|p| !p.is_standalone())
+            .map(|p| crate::util::hex::encode(p.to_storage()));
+        Record { proof, indexed_pq }.serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Proof, D::Error> {
+        #[derive(Deserialize)]
+        struct Owned {
+            #[serde(flatten)]
+            proof: Proof,
+            indexed_pq: Option<String>,
+        }
+        let Owned {
+            mut proof,
+            indexed_pq,
+        } = Owned::deserialize(d)?;
+        if let Some(storage) = indexed_pq {
+            use serde::de::Error as _;
+            if proof.c_pq.is_some() {
+                return Err(D::Error::custom("duplicate local proof"));
+            }
+            let bytes = crate::util::hex::decode(storage).map_err(D::Error::custom)?;
+            proof.c_pq = Some(TransferProof::from_storage(bytes).map_err(D::Error::custom)?);
+        }
+        Ok(proof)
+    }
+    pub(super) mod optional_list {
+        use super::*;
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct Borrowed<'a>(#[serde(serialize_with = "super::serialize")] &'a Proof);
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Owned(#[serde(deserialize_with = "super::deserialize")] Proof);
+        pub(crate) fn serialize<S: Serializer>(
+            proofs: &Option<Vec<Proof>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            proofs
+                .as_ref()
+                .map(|ps| ps.iter().map(Borrowed).collect::<Vec<_>>())
+                .serialize(s)
+        }
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Vec<Proof>>, D::Error> {
+            Ok(Option::<Vec<Owned>>::deserialize(d)?
+                .map(|ps| ps.into_iter().map(|p| p.0).collect()))
+        }
+    }
 }
 
 impl fmt::Debug for ProofInfo {

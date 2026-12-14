@@ -105,6 +105,7 @@ mod tests {
 
     fn make_proof(keyset_id: Id, amount: u64) -> Proof {
         Proof {
+            c_pq: None,
             amount: Amount::from(amount),
             keyset_id,
             secret: Secret::generate(),

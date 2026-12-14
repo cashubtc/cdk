@@ -48,6 +48,7 @@ message BlindedMessage {
   uint64 amount = 1;
   bytes keyset_id = 2;
   bytes blinded_secret = 3;
+  optional bytes b_pq = 4;
 }
 
 message BooleanResponse {
@@ -81,6 +82,8 @@ message KeySet {
   optional uint64 final_expiry = 6;
   uint32 version = 7;
   optional string issuer_version = 8;
+  optional string pq_key = 9;
+  optional string cipher_suite = 10;
 }
 
 message Keys {
@@ -92,6 +95,7 @@ enum KeysetVersion {
   KEYSET_VERSION_V1 = 1;
   KEYSET_VERSION_V2 = 2;
   KEYSET_VERSION_V3 = 3;
+    KEYSET_VERSION_V4 = 4;
 }
 message RotationRequest {
   CurrencyUnit unit = 1;
@@ -126,6 +130,7 @@ message Proof {
   bytes keyset_id = 2;
   bytes secret = 3;
   bytes c = 4;
+  optional bytes c_pq = 5;
 }
 
 message BlindSignatures {
@@ -137,6 +142,7 @@ message BlindSignature {
   bytes keyset_id = 2;
   bytes blinded_secret = 3;
   optional BlindSignatureDLEQ dleq = 4;
+  optional bytes c_pq = 5;
 }
 
 message BlindSignatureDLEQ {
@@ -170,6 +176,10 @@ enum ErrorCode {
   ERROR_CODE_INVALID_PROOF = 8;
   ERROR_CODE_INVALID_BLIND_MESSAGE = 9;
   ERROR_CODE_UNIT_NOT_SUPPORTED = 10;
+  ERROR_CODE_HYBRID_PQ = 11;
+  ERROR_CODE_HYBRID_STRUCTURE = 12;
+  ERROR_CODE_HYBRID_CLASSICAL = 13;
+  ERROR_CODE_HYBRID_KEYSET = 14;
 }
 
 message Error {

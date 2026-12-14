@@ -36,6 +36,9 @@ pub type Digest = [u8; 32];
 /// Transaction error
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Missing or unexpected PQ authentication for a transaction element.
+    #[error("invalid NUT-501 transcript element")]
+    HybridStructure,
     /// A transaction needs at least one input
     #[error("Transaction has no inputs")]
     NoInputs,
@@ -97,6 +100,8 @@ pub enum TransactionInput {
         y: ProofId,
         /// Unblinded signature
         c: DhkePoint,
+        /// SHA-256 of the standalone or aggregate proof authenticating a V4 input.
+        pq_digest: Option<Digest>,
     },
     /// A paid mint quote (container `0x12`)
     MintQuote {
@@ -112,6 +117,21 @@ pub enum TransactionInput {
 }
 
 impl TransactionInput {
+    /// Build a V4 transcript input from verified standalone or aggregate coverage.
+    #[cfg(feature = "nut501")]
+    pub fn from_hybrid_note(
+        note: crate::nuts::nut501::Note,
+        proof_digest: Digest,
+    ) -> Result<Self, crate::nuts::nut02::Error> {
+        Ok(Self::Proof {
+            amount: note.amount,
+            keyset_id: Id::from_bytes(note.id.as_bytes())?,
+            y: note.y(),
+            c: note.c.into(),
+            pq_digest: Some(proof_digest),
+        })
+    }
+
     /// The input of a proof, computing its `Y`
     pub fn from_proof(proof: &Proof) -> Result<Self, Error> {
         Ok(Self::Proof {
@@ -120,6 +140,10 @@ impl TransactionInput {
             y: crate::dhke::hash_secret_to_curve(&proof.secret, proof.keyset_id.get_version())?
                 .into(),
             c: proof.c,
+            pq_digest: proof
+                .c_pq
+                .as_ref()
+                .map(|p| Sha256Hash::hash(p.bytes()).to_byte_array()),
         })
     }
 
@@ -130,6 +154,10 @@ impl TransactionInput {
             keyset_id: proof.keyset_id,
             y,
             c: proof.c,
+            pq_digest: proof
+                .c_pq
+                .as_ref()
+                .map(|p| Sha256Hash::hash(p.bytes()).to_byte_array()),
         }
     }
 
@@ -148,11 +176,21 @@ impl TransactionInput {
                 keyset_id,
                 y,
                 c,
+                pq_digest,
             } => {
+                if pq_digest.is_some()
+                    != (keyset_id.get_version() == crate::KeySetVersion::Version03)
+                {
+                    return Err(Error::HybridStructure);
+                }
+
                 write_record(&mut fields, 0x01, &encode_uint(amount.to_u64()))?;
                 write_record(&mut fields, 0x02, &keyset_id.to_bytes())?;
                 write_record(&mut fields, 0x03, y.as_bytes())?;
                 write_record(&mut fields, 0x04, &c.to_bytes())?;
+                if let Some(digest) = pq_digest {
+                    write_record(&mut fields, 0x05, digest)?;
+                }
             }
             Self::MintQuote {
                 amount,
@@ -181,6 +219,8 @@ pub enum TransactionOutput {
         keyset_id: Id,
         /// `SHA256(B_)` over the point in its keyset's encoding
         b_hash: Digest,
+        /// Raw PQ commitment for a V4 output.
+        b_pq: Option<[u8; 32]>,
     },
     /// A melt quote (container `0x22`)
     MeltQuote {
@@ -194,12 +234,26 @@ pub enum TransactionOutput {
 }
 
 impl TransactionOutput {
+    /// Commit to both halves of a hybrid output.
+    #[cfg(feature = "nut501")]
+    pub fn from_hybrid_output(
+        output: &crate::nuts::nut501::wire::BlindedMessage,
+    ) -> Result<Self, crate::nuts::nut02::Error> {
+        Ok(Self::BlindedMessage {
+            amount: output.amount,
+            keyset_id: Id::from_bytes(output.id.as_bytes())?,
+            b_hash: Sha256Hash::hash(&output.b.to_bytes()).to_byte_array(),
+            b_pq: Some(output.b_pq),
+        })
+    }
+
     /// The output of a blinded message, exactly as it appears in the request
     pub fn from_blinded_message(output: &BlindedMessage) -> Self {
         Self::BlindedMessage {
             amount: output.amount,
             keyset_id: output.keyset_id,
             b_hash: Sha256Hash::hash(&output.blinded_secret.to_bytes()).to_byte_array(),
+            b_pq: output.b_pq.as_ref().map(|b| b.0),
         }
     }
 
@@ -217,10 +271,18 @@ impl TransactionOutput {
                 amount,
                 keyset_id,
                 b_hash,
+                b_pq,
             } => {
+                if b_pq.is_some() != (keyset_id.get_version() == crate::KeySetVersion::Version03) {
+                    return Err(Error::HybridStructure);
+                }
+
                 write_record(&mut fields, 0x01, &encode_uint(amount.to_u64()))?;
                 write_record(&mut fields, 0x02, &keyset_id.to_bytes())?;
                 write_record(&mut fields, 0x03, b_hash)?;
+                if let Some(pq) = b_pq {
+                    write_record(&mut fields, 0x04, pq)?;
+                }
             }
             Self::MeltQuote {
                 amount,
@@ -323,9 +385,13 @@ impl Transaction {
             }
         }
         let mut b_hashes = HashSet::new();
+        let mut commitments = HashSet::new();
         for output in &outputs {
             match output {
-                TransactionOutput::BlindedMessage { b_hash, .. } => {
+                TransactionOutput::BlindedMessage { b_hash, b_pq, .. } => {
+                    if b_pq.as_ref().is_some_and(|b| !commitments.insert(b)) {
+                        return Err(Error::DuplicateOutput);
+                    }
                     if !b_hashes.insert(b_hash) {
                         return Err(Error::DuplicateOutput);
                     }
@@ -532,6 +598,7 @@ mod tests {
             panic!("a blinded message output");
         };
         let same_b = TransactionOutput::BlindedMessage {
+            b_pq: None,
             amount: Amount::from(8),
             keyset_id,
             b_hash,

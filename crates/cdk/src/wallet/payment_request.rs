@@ -317,8 +317,7 @@ impl Wallet {
             .ok_or(Error::AmountOverflow)?;
 
         // The locking policy is settled before any proofs are reserved.
-        let v3 = self.active_keyset().await?.id.get_version()
-            == crate::nuts::nut02::KeySetVersion::Version02;
+        let v3 = self.active_keyset().await?.id.get_version().uses_nutroot();
         let (conditions, nutroot) = payment_request_lock(&payment_request, v3)?;
 
         // Prefer Nostr to avoid revealing the payer's IP address, then fall back
@@ -2302,9 +2301,7 @@ impl WalletRepository {
                 // locking options covers (NUT-18).
                 if locked {
                     let v3 = match wallet.active_keyset().await {
-                        Ok(keyset) => {
-                            keyset.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02
-                        }
+                        Ok(keyset) => keyset.id.get_version().uses_nutroot(),
                         Err(err) => {
                             tracing::warn!(
                                 "Skipping mint {} after its active keyset could not be loaded: {}",

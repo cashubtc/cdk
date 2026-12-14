@@ -244,7 +244,7 @@ impl SupabaseWalletDatabase {
     /// This must match the latest `schema_version` value set in the migration files.
     /// When adding new migrations, update this constant and set the same value
     /// in the new migration's `INSERT INTO schema_info` statement.
-    pub const REQUIRED_SCHEMA_VERSION: u32 = 12;
+    pub const REQUIRED_SCHEMA_VERSION: u32 = 13;
 
     /// Get the full database schema SQL
     ///
@@ -2632,6 +2632,8 @@ impl TryInto<MintInfo> for MintTable {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct KeySetTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hybrid: Option<cdk_common::nut02::HybridCommitment>,
     mint_url: String,
     id: String,
     unit: String,
@@ -2647,6 +2649,7 @@ struct KeySetTable {
 impl KeySetTable {
     fn from_info(mint_url: MintUrl, info: KeySetInfo) -> Result<Self, DatabaseError> {
         Ok(Self {
+            hybrid: info.hybrid,
             mint_url: mint_url.to_string(),
             id: info.id.to_string(),
             unit: info.unit.to_string(),
@@ -2663,6 +2666,7 @@ impl TryInto<KeySetInfo> for KeySetTable {
     type Error = DatabaseError;
     fn try_into(self) -> Result<KeySetInfo, Self::Error> {
         Ok(KeySetInfo {
+            hybrid: self.hybrid,
             id: Id::from_str(&self.id).map_err(|_| DatabaseError::InvalidKeysetId)?,
             unit: CurrencyUnit::from_str(&self.unit)
                 .map_err(|_| DatabaseError::Internal("Invalid unit".into()))?,
@@ -2712,7 +2716,7 @@ impl KeyTable {
     fn from_keyset(keyset: &KeySet) -> Result<Self, DatabaseError> {
         Ok(Self {
             id: keyset.id.to_string(),
-            keys: serde_json::to_string(&keyset.keys)?,
+            keys: keyset.keys.to_storage()?,
             keyset_u32: Some(u32::from(keyset.id) as i64),
             _extra: Default::default(),
         })
@@ -2722,7 +2726,7 @@ impl KeyTable {
 impl TryInto<Keys> for KeyTable {
     type Error = DatabaseError;
     fn try_into(self) -> Result<Keys, Self::Error> {
-        Ok(serde_json::from_str(&self.keys)?)
+        Ok(Keys::from_storage(&self.keys)?)
     }
 }
 
@@ -2898,6 +2902,8 @@ impl TryFrom<wallet::MeltQuote> for MeltQuoteTable {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ProofTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    c_pq: Option<String>,
     y: String,
     mint_url: String,
     state: String,
@@ -2956,6 +2962,15 @@ impl TryInto<ProofInfo> for ProofTable {
                 .transpose()
                 .map_err(|_| DatabaseError::Internal("Invalid derivation index".to_owned()))?,
             proof: cdk_common::Proof {
+                c_pq: self
+                    .c_pq
+                    .map(|s| {
+                        let bytes =
+                            hex::decode(s).map_err(|e| DatabaseError::Internal(e.to_string()))?;
+                        cdk_common::nut00::pq::TransferProof::from_storage(bytes)
+                            .map_err(|e| DatabaseError::Internal(e.to_owned()))
+                    })
+                    .transpose()?,
                 amount: cdk_common::Amount::from(self.amount as u64),
                 keyset_id,
                 secret: Secret::from_str(&self.secret)
@@ -3042,6 +3057,7 @@ impl TryFrom<ProofInfo> for ProofTable {
             used_by_operation: p.used_by_operation.map(|u| u.to_string()),
             created_by_operation: p.created_by_operation.map(|u| u.to_string()),
             p2pk_e: p.proof.p2pk_e.map(|e| hex::encode(e.to_bytes())),
+            c_pq: p.proof.c_pq.map(|p| hex::encode(p.to_storage())),
             spend_info: p
                 .proof
                 .spend_info
@@ -3886,6 +3902,7 @@ mod tests {
         )
         .expect("keyset id should parse");
         let proof = cdk_common::Proof {
+            c_pq: None,
             amount: cdk_common::Amount::from(8),
             keyset_id,
             secret: Secret::from_point(&k.public_key()),

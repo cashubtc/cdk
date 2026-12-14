@@ -653,6 +653,7 @@ mod tests {
         async fn get_mint_blind_auth_keysets(&self) -> Result<KeysetResponse, Error> {
             let mut keysets = vec![
                 KeySetInfo {
+                    hybrid: None,
                     id: self.keyset_active.id,
                     unit: CurrencyUnit::Auth,
                     active: true,
@@ -660,6 +661,7 @@ mod tests {
                     final_expiry: None,
                 },
                 KeySetInfo {
+                    hybrid: None,
                     id: self.keyset_inactive.id,
                     unit: CurrencyUnit::Auth,
                     active: false,
@@ -695,6 +697,8 @@ mod tests {
                 .outputs
                 .into_iter()
                 .map(|output| BlindSignature {
+                    issued_commitment: None,
+                    c_pq: None,
                     amount: output.amount,
                     keyset_id: if self.respond_with_unrequested_keyset {
                         match output.keyset_id {
@@ -920,6 +924,7 @@ mod tests {
             async fn get_mint_blind_auth_keysets(&self) -> Result<KeysetResponse, Error> {
                 Ok(KeysetResponse {
                     keysets: vec![KeySetInfo {
+                        hybrid: None,
                         id: self.mint_keyset.id,
                         unit: CurrencyUnit::Auth,
                         active: true,

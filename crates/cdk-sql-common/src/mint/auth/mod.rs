@@ -179,15 +179,20 @@ where
                 r#"
                        INSERT
                        INTO blind_signature
-                       (blinded_message, amount, keyset_id, c)
+                       (blinded_message, amount, keyset_id, c, b_pq, c_pq)
                        VALUES
-                       (:blinded_message, :amount, :keyset_id, :c)
+                       (:blinded_message, :amount, :keyset_id, :c, :b_pq, :c_pq)
                    "#,
             )?
             .bind("blinded_message", message.to_bytes().to_vec())
             .bind("amount", i64::try_from(u64::from(signature.amount))?)
             .bind("keyset_id", signature.keyset_id.to_string())
             .bind("c", signature.c.to_bytes().to_vec())
+            .bind(
+                "b_pq",
+                signature.issued_commitment.as_ref().map(|b| b.0.to_vec()),
+            )
+            .bind("c_pq", signature.c_pq.as_ref().map(|b| b.0.to_vec()))
             .execute(&self.inner)
             .await?;
         }
@@ -355,8 +360,8 @@ where
             r#"SELECT
                 keyset_id,
                 amount,
-                c,
-                blinded_message,
+                c, b_pq, c_pq,
+                blinded_message
             FROM
                 blind_signature
             WHERE blinded_message IN (:blinded_message)

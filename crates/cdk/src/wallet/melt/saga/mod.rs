@@ -1243,7 +1243,7 @@ impl<'a> MeltSaga<'a, MeltRequested> {
         if request
             .inputs()
             .iter()
-            .any(|p| p.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02)
+            .any(|p| p.keyset_id.get_version().uses_nutroot())
         {
             let signed = async {
                 // The request drops spend info, so key from the saga's proofs.
@@ -2253,6 +2253,8 @@ mod tests {
         )
         .unwrap();
         let oversized_change = vec![BlindSignature {
+            c_pq: None,
+            issued_commitment: None,
             amount: Amount::from(1),
             keyset_id,
             c: premint_secrets.blinded_messages()[0].blinded_secret,
@@ -2290,6 +2292,8 @@ mod tests {
         let premint_secrets =
             PreMintSecrets::blank(keyset_id, Amount::from(8)).expect("blank premint secrets");
         let change = vec![BlindSignature {
+            c_pq: None,
+            issued_commitment: None,
             amount: Amount::from(8),
             keyset_id,
             c: premint_secrets.blinded_messages()[0].blinded_secret,
@@ -2373,6 +2377,8 @@ mod tests {
         let premint_secrets = PreMintSecrets::blank(change_keyset.id, Amount::from(8))
             .expect("blank premint secrets");
         let change = vec![BlindSignature {
+            c_pq: None,
+            issued_commitment: None,
             amount: Amount::from(8),
             keyset_id: change_keyset.id,
             c: premint_secrets.blinded_messages()[0].blinded_secret,
@@ -2434,6 +2440,8 @@ mod tests {
             PreMintSecrets::blank(change_keyset.id, Amount::from(8)).expect("blank premint");
         let blinded = premint_secrets.blinded_messages()[0].blinded_secret;
         let change = vec![BlindSignature {
+            c_pq: None,
+            issued_commitment: None,
             amount: Amount::from(8),
             keyset_id: change_keyset.id,
             c: blinded,
