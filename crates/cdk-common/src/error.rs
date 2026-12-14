@@ -822,6 +822,10 @@ impl Error {
     /// and the transaction state at the mint is unknown.
     pub fn is_definitive_failure(&self) -> bool {
         match self {
+            #[cfg(feature = "nut501")]
+            Self::Hybrid(e) | Self::DHKE(crate::dhke::Error::Hybrid(e)) => {
+                !matches!(e, cashu::nuts::nut501::Error::Backend(_))
+            }
             // Logic/Validation Errors (Safe to revert)
             Self::AmountKey
             | Self::NutrootRequiresV3Keyset
@@ -1223,19 +1227,19 @@ impl From<Error> for ErrorResponse {
             },
 
             // DHKE errors - TokenNotVerified for actual verification failures
-            #[cfg(feature="nut501")]
+            #[cfg(feature = "nut501")]
             Error::Hybrid(ref hybrid) | Error::DHKE(crate::dhke::Error::Hybrid(ref hybrid)) => {
                 use cashu::nuts::nut501::Error as Hybrid;
-                let code=match hybrid {
-                    Hybrid::PqSignature=>ErrorCode::InvalidPqSignature,
-                    Hybrid::ClassicalSignature=>ErrorCode::TokenNotVerified,
-                    Hybrid::UnsupportedSuite=>ErrorCode::UnsupportedCipherSuite,
-                    Hybrid::Keyset=>ErrorCode::KeysetNotFound,
-                    Hybrid::Structure|Hybrid::Curve(_)=>ErrorCode::MalformedHybridProof,
-                    Hybrid::Backend(_)=>ErrorCode::Unknown(50000)
+                let code = match hybrid {
+                    Hybrid::PqSignature => ErrorCode::InvalidPqSignature,
+                    Hybrid::ClassicalSignature => ErrorCode::TokenNotVerified,
+                    Hybrid::UnsupportedSuite => ErrorCode::UnsupportedCipherSuite,
+                    Hybrid::Keyset => ErrorCode::KeysetNotFound,
+                    Hybrid::Structure | Hybrid::Curve(_) => ErrorCode::MalformedHybridProof,
+                    Hybrid::Backend(_) => ErrorCode::Unknown(50000),
                 };
-                ErrorResponse{code,detail:hybrid.to_string()}
-            },
+                ErrorResponse { code, detail: hybrid.to_string() }
+            }
             Error::DHKE(crate::dhke::Error::TokenNotVerified) => ErrorResponse {
                 code: ErrorCode::TokenNotVerified,
                 detail: err.to_string(),
@@ -1404,6 +1408,14 @@ impl From<ErrorResponse> for Error {
         match err.code {
             // 10xxx - Proof/Token verification errors
             ErrorCode::TokenNotVerified => Self::DHKE(crate::dhke::Error::TokenNotVerified),
+            #[cfg(feature = "nut501")]
+            ErrorCode::InvalidPqSignature => cashu::nuts::nut501::Error::PqSignature.into(),
+            #[cfg(feature = "nut501")]
+            ErrorCode::MalformedHybridProof => cashu::nuts::nut501::Error::Structure.into(),
+            #[cfg(feature = "nut501")]
+            ErrorCode::UnsupportedCipherSuite => {
+                cashu::nuts::nut501::Error::UnsupportedSuite.into()
+            }
             // 11xxx - Input/Output errors
             ErrorCode::TokenAlreadySpent => Self::TokenAlreadySpent,
             ErrorCode::TokenPending => Self::TokenPending,

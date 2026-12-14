@@ -94,6 +94,20 @@ async fn hybrid_issue_transfer_and_restore() {
         .await
         .unwrap()
         .unwrap();
+    let valid_request = SwapRequest::new(send.clone(), vec![]);
+    let mut missing = serde_json::to_value(&valid_request).unwrap();
+    missing.as_object_mut().unwrap().remove("pq_proofs");
+    let response = cdk_http_client::HttpClient::new()
+        .post(&format!("{url}/v1/swap"))
+        .json(&missing)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap()["code"],
+        10003
+    );
     let mut tampered = send.clone();
     let mut batches = cashu::nut00::pq::batches(&tampered).unwrap();
     assert_eq!(batches.len(), 1);
