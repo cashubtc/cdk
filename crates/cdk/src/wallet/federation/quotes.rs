@@ -219,7 +219,9 @@ impl FederatedMintConnector {
                 "federation melt quote creation response omitted its quote id".to_string(),
             )
         })?;
-        let visible_response = self.fetch_melt_quote_status(method, quote_id).await?;
+        let visible_response = self
+            .fetch_melt_quote_status_inner(method, quote_id, false)
+            .await?;
         let visible_create = melt_quote_create_response_from_status(visible_response);
         validate_melt_quote_response(request, &visible_create)?;
         if !melt_quote_creation_matches_visible(response, &visible_create) {
@@ -269,6 +271,16 @@ impl FederatedMintConnector {
         method: PaymentMethod,
         quote_id: &str,
     ) -> Result<MeltQuoteResponse<String>, Error> {
+        self.fetch_melt_quote_status_inner(method, quote_id, true)
+            .await
+    }
+
+    async fn fetch_melt_quote_status_inner(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+        require_consensus_for_unpaid: bool,
+    ) -> Result<MeltQuoteResponse<String>, Error> {
         let retained_outputs = self.melt_change_outputs.read().await.get(quote_id).cloned();
         let mut verifier = RequestShareVerification::new(self, ShareAmountValidation::Change);
         let (response, evict_change, omitted_unverified_change) = self
@@ -292,6 +304,7 @@ impl FederatedMintConnector {
                         retained_outputs.as_deref(),
                         responses,
                         &mut verifier,
+                        require_consensus_for_unpaid,
                     )
                 },
             )
@@ -386,9 +399,16 @@ impl FederatedMintConnector {
         member_responses: &[(MemberId, MeltQuoteResponse<String>)],
         verifier: &mut RequestShareVerification<'_>,
     ) -> Result<MeltQuoteResponse<String>, Error> {
-        let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
-        let matching_responses = matching_melt_quote_status_group(member_responses, threshold)
-            .ok_or_else(|| Error::InvalidMintResponse("no matching threshold".to_string()))?;
+        let signature_threshold =
+            usize::from(self.public_config.threshold_params.signature_threshold);
+        let consensus_threshold =
+            usize::from(self.public_config.threshold_params.consensus_threshold);
+        let matching_responses = matching_melt_quote_status_group(
+            member_responses,
+            signature_threshold,
+            consensus_threshold,
+        )
+        .ok_or_else(|| Error::InvalidMintResponse("no matching threshold".to_string()))?;
         let first_response = matching_responses
             .first()
             .map(|(_, response)| *response)
@@ -449,15 +469,26 @@ impl FederatedMintConnector {
         retained_outputs: Option<&[BlindedMessage]>,
         member_responses: &[(MemberId, MeltQuoteResponse<String>)],
         verifier: &mut RequestShareVerification<'_>,
+        require_consensus_for_unpaid: bool,
     ) -> Result<(MeltQuoteResponse<String>, bool, bool), Error> {
-        let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
-        let matching_responses = matching_melt_quote_status_group(member_responses, threshold)
-            .ok_or_else(|| {
-                Error::InvalidMintResponse(format!(
-                    "insufficient matching federation melt quote status responses: required {}",
-                    threshold
-                ))
-            })?;
+        let signature_threshold =
+            usize::from(self.public_config.threshold_params.signature_threshold);
+        let consensus_threshold = if require_consensus_for_unpaid {
+            usize::from(self.public_config.threshold_params.consensus_threshold)
+        } else {
+            signature_threshold
+        };
+        let matching_responses = matching_melt_quote_status_group(
+            member_responses,
+            signature_threshold,
+            consensus_threshold,
+        )
+        .ok_or_else(|| {
+            Error::InvalidMintResponse(format!(
+                "insufficient matching federation melt quote status responses: required signature_threshold={}, consensus_threshold={}",
+                signature_threshold, consensus_threshold
+            ))
+        })?;
         let first_response = matching_responses
             .first()
             .map(|(_, response)| *response)
@@ -768,7 +799,8 @@ fn melt_quote_status_view(response: &MeltQuoteResponse<String>) -> MeltQuoteStat
 
 fn matching_melt_quote_status_group(
     responses: &[(MemberId, MeltQuoteResponse<String>)],
-    threshold: usize,
+    signature_threshold: usize,
+    consensus_threshold: usize,
 ) -> Option<Vec<(MemberId, &MeltQuoteResponse<String>)>> {
     let groups = group_by_view(
         responses
@@ -777,14 +809,24 @@ fn matching_melt_quote_status_group(
         |(_, response)| Ok(melt_quote_status_view(response)),
     );
 
+    let has_pending_quorum = groups.iter().any(|(view, members)| {
+        view.state == MeltQuoteState::Pending && members.len() >= signature_threshold
+    });
+
     groups
         .into_iter()
-        .filter(|(_, members)| members.len() >= threshold)
+        .filter(|(view, members)| match view.state {
+            MeltQuoteState::Paid | MeltQuoteState::Pending => members.len() >= signature_threshold,
+            MeltQuoteState::Failed | MeltQuoteState::Unpaid => {
+                !has_pending_quorum && members.len() >= consensus_threshold
+            }
+            MeltQuoteState::Unknown => members.len() >= consensus_threshold,
+        })
         .max_by_key(|(view, _)| match view.state {
             MeltQuoteState::Paid => 4,
             MeltQuoteState::Failed => 3,
-            MeltQuoteState::Unpaid => 2,
-            MeltQuoteState::Pending => 1,
+            MeltQuoteState::Pending => 2,
+            MeltQuoteState::Unpaid => 1,
             MeltQuoteState::Unknown => 0,
         })
         .map(|(_, members)| members)

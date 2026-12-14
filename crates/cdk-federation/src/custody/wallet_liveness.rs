@@ -528,6 +528,41 @@ impl FederationWalletLivenessWorker {
             ));
         }
 
+        let policy =
+            cdk::mint::FederationOnchainTransactionPolicy::for_version(batch.scope.policy_version)?;
+        let probe_change_script = wallet
+            .peek_federated_script(cdk_bitcoin_wallet::FederatedWalletKeychain::Internal, 0)
+            .await;
+        let target_blocks = batch
+            .intents
+            .iter()
+            .filter(|intent| policy.validate_onchain_payment_intent(intent).is_ok())
+            .map(|intent| intent.fee_target_blocks)
+            .min()
+            .ok_or_else(|| {
+                cdk::Error::Custom("transaction batch has no policy-valid intent".to_string())
+            })?;
+        let target_blocks = u16::try_from(target_blocks)
+            .map_err(|_| cdk::Error::Custom("fee target exceeds u16".to_string()))?;
+        let fee_timer = crate::latency::FederationLatencyTimer::start(
+            crate::latency::FederationLatencyCorrelation::Batch,
+            batch.batch_id.to_string(),
+            crate::latency::BDK_BACKEND,
+            crate::latency::FederationLatencyDirection::Outgoing,
+            crate::latency::BDK_FEE_ESTIMATION,
+        );
+        let fee_rate_sat_per_vb =
+            bounded_fee_rate(policy, wallet.fetch_fee_rate_sat_per_vb(target_blocks)).await;
+        fee_timer.finish(crate::latency::FederationLatencyOutcome::Success);
+        let (selected_batch, outpoints, fee_rate_sat_per_vb) = select_payable_onchain_batch(
+            policy,
+            batch,
+            &spendable,
+            fee_rate_sat_per_vb,
+            &probe_change_script,
+        )?;
+        let batch = &selected_batch;
+
         let change_key = cdk::federation::federation_onchain_change_allocation_key(batch.batch_id);
         let allocation_scope = FederationAddressAllocationScope {
             application_id: batch.scope.application_id,
@@ -578,33 +613,6 @@ impl FederationWalletLivenessWorker {
             .iter()
             .map(|intent| (intent.destination_script.clone(), intent.amount_sat))
             .collect::<Vec<_>>();
-        let policy =
-            cdk::mint::FederationOnchainTransactionPolicy::for_version(batch.scope.policy_version)?;
-        let target_blocks = batch
-            .intents
-            .iter()
-            .map(|intent| intent.fee_target_blocks)
-            .min()
-            .ok_or_else(|| cdk::Error::Custom("transaction batch has no fee target".to_string()))?;
-        let target_blocks = u16::try_from(target_blocks)
-            .map_err(|_| cdk::Error::Custom("fee target exceeds u16".to_string()))?;
-        let fee_timer = crate::latency::FederationLatencyTimer::start(
-            crate::latency::FederationLatencyCorrelation::Batch,
-            batch.batch_id.to_string(),
-            crate::latency::BDK_BACKEND,
-            crate::latency::FederationLatencyDirection::Outgoing,
-            crate::latency::BDK_FEE_ESTIMATION,
-        );
-        let fee_rate_sat_per_vb =
-            bounded_fee_rate(policy, wallet.fetch_fee_rate_sat_per_vb(target_blocks)).await;
-        fee_timer.finish(crate::latency::FederationLatencyOutcome::Success);
-        let (outpoints, fee_rate_sat_per_vb) = payment_inputs(
-            policy,
-            batch,
-            &spendable,
-            fee_rate_sat_per_vb,
-            &change_script,
-        )?;
         let fee_rate = FeeRate::from_sat_per_vb(fee_rate_sat_per_vb)
             .ok_or_else(|| cdk::Error::Custom("invalid first-release fee rate".to_string()))?;
         let psbt_timer = crate::latency::FederationLatencyTimer::start(
@@ -1059,6 +1067,83 @@ fn wallet_for_scope(
         wallet_scope.root_key_epoch() == scope.root_key_epoch
             && wallet_scope.application_id() == scope.application_id.to_bytes()
             && wallet_scope.application_key_epoch() == scope.application_key_epoch
+    })
+}
+
+/// Select the largest payable canonical subset of intents from `batch` so an
+/// oversized or temporarily unpayable intent cannot head-of-line block smaller
+/// withdrawals.
+fn select_payable_onchain_batch(
+    policy: cdk::mint::FederationOnchainTransactionPolicy,
+    batch: &FederationOnchainPaymentBatch,
+    spendable: &[&cdk::federation::FederationWalletUtxo],
+    fee_rate_sat_per_vb: u64,
+    change_script: &cdk_common::bitcoin::ScriptBuf,
+) -> Result<
+    (
+        FederationOnchainPaymentBatch,
+        Vec<cdk_common::bitcoin::OutPoint>,
+        u64,
+    ),
+    cdk::Error,
+> {
+    let valid_intents = batch
+        .intents
+        .iter()
+        .filter(|intent| policy.validate_onchain_payment_intent(intent).is_ok())
+        .cloned()
+        .collect::<Vec<_>>();
+    if valid_intents.is_empty() {
+        return Err(cdk::Error::Custom(
+            "no policy-valid pending on-chain payment intent is available".to_string(),
+        ));
+    }
+    let full_batch = if valid_intents.len() == batch.intents.len() {
+        batch.clone()
+    } else {
+        FederationOnchainPaymentBatch::new(valid_intents.clone(), batch.eligibility_cutoff)?
+    };
+    if let Ok((outpoints, effective_rate)) = payment_inputs(
+        policy,
+        &full_batch,
+        spendable,
+        fee_rate_sat_per_vb,
+        change_script,
+    ) {
+        return Ok((full_batch, outpoints, effective_rate));
+    }
+
+    let mut chosen = Vec::new();
+    let mut best: Option<(
+        FederationOnchainPaymentBatch,
+        Vec<cdk_common::bitcoin::OutPoint>,
+        u64,
+    )> = None;
+    for intent in valid_intents {
+        let mut candidate_intents = chosen.clone();
+        candidate_intents.push(intent.clone());
+        let Ok(candidate_batch) =
+            FederationOnchainPaymentBatch::new(candidate_intents, batch.eligibility_cutoff)
+        else {
+            continue;
+        };
+        if let Ok((outpoints, effective_rate)) = payment_inputs(
+            policy,
+            &candidate_batch,
+            spendable,
+            fee_rate_sat_per_vb,
+            change_script,
+        ) {
+            chosen.push(intent);
+            best = Some((candidate_batch, outpoints, effective_rate));
+        }
+    }
+
+    best.ok_or_else(|| {
+        cdk::Error::Custom(
+            "insufficient spendable UTXOs within accepted fee reserves for any pending intent"
+                .to_string(),
+        )
     })
 }
 

@@ -58,7 +58,7 @@ pub use cdk_common::mint_quote::{MintQuoteRequest, MintQuoteResponse};
 pub use federation::{
     is_definitive_federation_apply_rejection, FederationCpfpPolicy, FederationFeeRateSource,
     FederationMode, FederationOnchainTransactionPolicy, FederationRuntimeConfig,
-    FederationTransactionPolicyAudit,
+    FederationStateTransferInstaller, FederationTransactionPolicyAudit,
 };
 pub use issue::MintInput;
 pub use melt::PendingMelt;

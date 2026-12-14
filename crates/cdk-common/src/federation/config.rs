@@ -301,7 +301,7 @@ impl ThresholdParams {
         self.validate()?;
 
         let max_faulty = self.max_faulty_members();
-        let minimum_signature_threshold = max_faulty.saturating_add(1);
+        let minimum_signature_threshold = max_faulty.saturating_add(1).max(2);
         let minimum_consensus_threshold = self.member_count.saturating_sub(max_faulty);
         if self.signature_threshold < minimum_signature_threshold
             || self.consensus_threshold < minimum_consensus_threshold

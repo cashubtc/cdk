@@ -139,7 +139,7 @@ impl SendIntent<Pending> {
                 },
             )
             .await?;
-        storage
+        if let Err(err) = storage
             .add_failed_send_attempt(&FailedSendAttemptRecord {
                 attempt_id: Uuid::new_v4(),
                 intent_id: self.intent_id,
@@ -147,7 +147,14 @@ impl SendIntent<Pending> {
                 reason: reason.clone(),
                 failed_at,
             })
-            .await?;
+            .await
+        {
+            tracing::warn!(
+                intent_id = %self.intent_id,
+                error = %err,
+                "Failed to persist audit record for already-failed send intent"
+            );
+        }
 
         Ok(SendIntent {
             intent_id: self.intent_id,

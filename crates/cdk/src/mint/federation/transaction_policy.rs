@@ -143,6 +143,47 @@ impl FederationOnchainTransactionPolicy {
         self.minimum_fee_rate_sat_per_kwu.div_ceil(250).max(1)
     }
 
+    /// Minimum fee reserve a single on-chain payment intent must commit so it
+    /// can pay for at least a 1-input, 1-output transaction at the policy floor.
+    #[must_use]
+    pub fn minimum_intent_fee_reserve_sat(self) -> u64 {
+        Self::estimated_vbytes(1, 1).saturating_mul(self.minimum_fee_rate_sat_per_vb())
+    }
+
+    /// Validate that an on-chain payment intent satisfies this transaction
+    /// policy before it enters the pending batch queue.
+    pub fn validate_onchain_payment_intent(
+        self,
+        intent: &cdk_common::federation::FederationOnchainPaymentIntent,
+    ) -> Result<(), Error> {
+        intent.validate()?;
+        if intent.destination_script.is_op_return() {
+            return Err(invalid(
+                "on-chain payment intent destination script cannot be OP_RETURN",
+            ));
+        }
+        let recipient_output = TxOut {
+            value: cdk_common::bitcoin::Amount::from_sat(intent.amount_sat),
+            script_pubkey: intent.destination_script.clone(),
+        };
+        if is_dust(&recipient_output) {
+            return Err(invalid(
+                "on-chain payment intent amount is below the dust threshold",
+            ));
+        }
+        if !self.permits_fee_target(intent.fee_target_blocks) {
+            return Err(invalid(
+                "on-chain payment intent confirmation target is not permitted by policy",
+            ));
+        }
+        if intent.maximum_fee_sat < self.minimum_intent_fee_reserve_sat() {
+            return Err(invalid(
+                "on-chain payment intent fee reserve is below the policy minimum",
+            ));
+        }
+        Ok(())
+    }
+
     /// Fee reserve quoted for one payment at `rate_sat_per_vb`.
     ///
     /// A payment spends only the inputs it needs (see

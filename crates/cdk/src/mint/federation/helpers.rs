@@ -118,10 +118,8 @@ pub(super) fn validate_payment_method_name(method: &PaymentMethod) -> Result<(),
 pub(super) fn mint_quote_from_federation_operation(
     operation: &FederationMintQuoteOperation,
 ) -> Result<MintQuote, Error> {
+    operation.validate()?;
     let quote_id = quote_id_from_federation(&operation.quote)?;
-    if operation.response.quote() != &operation.quote {
-        return Err(Error::UnknownQuote);
-    }
 
     let method = operation.request.payment_method();
     let unit = operation.request.unit();
@@ -129,11 +127,7 @@ pub(super) fn mint_quote_from_federation_operation(
         .request
         .amount()
         .map(|amount| amount.with_unit(unit.clone()));
-    let MintQuoteAmounts {
-        amount_paid,
-        amount_issued,
-        extra_json,
-    } = mint_quote_response_amounts(&operation.response, &unit);
+    let extra_json = mint_quote_response_extra_json(&operation.response);
     let created_time = mint_quote_response_updated_at(&operation.response);
 
     Ok(MintQuote::new(
@@ -144,8 +138,8 @@ pub(super) fn mint_quote_from_federation_operation(
         operation.response.expiry().unwrap_or_default(),
         operation.request_lookup_id.clone(),
         operation.request.pubkey(),
-        amount_paid,
-        amount_issued,
+        Amount::new(0, unit.clone()),
+        Amount::new(0, unit),
         method,
         created_time,
         created_time,
@@ -169,32 +163,14 @@ fn mint_quote_response_updated_at(response: &MintQuoteResponse<String>) -> u64 {
     }
 }
 
-struct MintQuoteAmounts {
-    amount_paid: Amount<CurrencyUnit>,
-    amount_issued: Amount<CurrencyUnit>,
-    extra_json: Option<serde_json::Value>,
-}
-
-fn mint_quote_response_amounts(
+fn mint_quote_response_extra_json(
     response: &MintQuoteResponse<String>,
-    unit: &CurrencyUnit,
-) -> MintQuoteAmounts {
-    let (amount_paid, amount_issued, extra_json) = match response {
-        MintQuoteResponse::Bolt11(response) => (response.amount_paid, response.amount_issued, None),
-        MintQuoteResponse::Bolt12(response) => (response.amount_paid, response.amount_issued, None),
-        MintQuoteResponse::Onchain(response) => {
-            (response.amount_paid, response.amount_issued, None)
-        }
-        MintQuoteResponse::Custom { response, .. } => (
-            response.amount_paid,
-            response.amount_issued,
-            Some(response.extra.clone()),
-        ),
-    };
-    MintQuoteAmounts {
-        amount_paid: amount_paid.with_unit(unit.clone()),
-        amount_issued: amount_issued.with_unit(unit.clone()),
-        extra_json,
+) -> Option<serde_json::Value> {
+    match response {
+        MintQuoteResponse::Custom { response, .. } => Some(response.extra.clone()),
+        MintQuoteResponse::Bolt11(_)
+        | MintQuoteResponse::Bolt12(_)
+        | MintQuoteResponse::Onchain(_) => None,
     }
 }
 

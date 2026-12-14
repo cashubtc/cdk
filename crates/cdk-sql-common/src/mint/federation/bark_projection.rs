@@ -216,6 +216,48 @@ where
     .transpose()
 }
 
+pub(super) async fn get_action_by_quote<C>(
+    connection: &C,
+    quote: &str,
+) -> Result<Option<FederationBarkActionRecord>, Error>
+where
+    C: DatabaseExecutor,
+{
+    query(
+        r#"
+        SELECT record_json
+        FROM federation_bark_actions
+        WHERE quote = :quote
+        "#,
+    )?
+    .bind("quote", quote)
+    .fetch_one(connection)
+    .await?
+    .map(|row| decode_record(row, "Bark action"))
+    .transpose()
+}
+
+pub(super) async fn get_action_by_payment_hash<C>(
+    connection: &C,
+    payment_hash: cdk_federation_bark::FederationBarkDigest,
+) -> Result<Option<FederationBarkActionRecord>, Error>
+where
+    C: DatabaseExecutor,
+{
+    query(
+        r#"
+        SELECT record_json
+        FROM federation_bark_actions
+        WHERE payment_hash = :payment_hash
+        "#,
+    )?
+    .bind("payment_hash", payment_hash.to_string())
+    .fetch_one(connection)
+    .await?
+    .map(|row| decode_record(row, "Bark action"))
+    .transpose()
+}
+
 async fn ensure_action_bindings_unique<C>(
     connection: &C,
     action: &FederationBarkActionRecord,

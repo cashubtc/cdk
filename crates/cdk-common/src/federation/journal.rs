@@ -71,7 +71,8 @@ impl FederationMaterializedStateDigest {
         Self(Sha256Hash::hash(FEDERATION_MATERIALIZED_STATE_GENESIS_VERSION).to_byte_array())
     }
 
-    fn append_materialized_row(self, row: &FederationMaterializedStateRow) -> Result<Self> {
+    /// Fold one canonical materialized-state row into this rolling digest.
+    pub fn append_materialized_row(self, row: &FederationMaterializedStateRow) -> Result<Self> {
         let row = serde_json::to_vec(row)?;
         let mut transcript = Vec::new();
         append_hash_bytes(&mut transcript, FEDERATION_MATERIALIZED_STATE_ROW_VERSION);

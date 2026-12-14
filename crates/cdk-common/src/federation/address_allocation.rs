@@ -89,6 +89,13 @@ impl FederationAddressAllocationOperation {
                     "quote must be non-empty and bounded and application epoch must be non-zero",
             });
         }
+        if self.quote.starts_with("wallet-change-")
+            && self.keychain != FederationAddressKeychain::Internal
+        {
+            return Err(FederationError::AddressAllocationInvalid {
+                reason: "wallet change allocation keys must use the internal keychain",
+            });
+        }
         Ok(())
     }
 

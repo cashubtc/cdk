@@ -119,9 +119,11 @@ where
     RM: DatabasePool,
 {
     fn drop(&mut self) {
-        if let Some(resource) = self.resource.take() {
-            let mut active_resource = self.pool.queue.lock().expect("active_resource");
-            active_resource.push(resource);
+        if let Some((stale, resource)) = self.resource.take() {
+            if !stale.load(Ordering::SeqCst) {
+                let mut active_resource = self.pool.queue.lock().expect("active_resource");
+                active_resource.push((stale, resource));
+            }
 
             #[cfg(feature = "prometheus")]
             {

@@ -61,8 +61,8 @@ pub fn create_version_check_interceptor(
             }
             Ok(request)
         }
-        None => Err(Status::failed_precondition(
-            "Missing x-cdk-protocol-version header",
-        )),
+        None => Err(Status::failed_precondition(format!(
+            "Missing {header} header"
+        ))),
     }
 }

@@ -275,7 +275,9 @@ async fn advance_federated_bark_melt_quote_inner(
             plan_entry: &plan_entry,
         };
         return match effective_phase {
-            FederationBarkSemanticPhase::SendPlanned => advance_send_planned(&ctx).await,
+            FederationBarkSemanticPhase::SendPlanned => {
+                advance_send_planned(&ctx, observer_fallback_round).await
+            }
             FederationBarkSemanticPhase::SendHtlcsCosigned => {
                 advance_send_htlcs_cosigned(
                     &ctx,
@@ -288,13 +290,18 @@ async fn advance_federated_bark_melt_quote_inner(
             }
             FederationBarkSemanticPhase::PaymentSucceeded => advance_payment_succeeded(&ctx).await,
             FederationBarkSemanticPhase::PaymentFailed => {
-                advance_payment_failed(&ctx, failed_entry.as_ref().ok_or(cdk::Error::Internal)?)
-                    .await
+                advance_payment_failed(
+                    &ctx,
+                    failed_entry.as_ref().ok_or(cdk::Error::Internal)?,
+                    observer_fallback_round,
+                )
+                .await
             }
             FederationBarkSemanticPhase::RevocationPlanned => {
                 advance_revocation_planned(
                     &ctx,
                     revocation_plan_entry.as_ref().ok_or(cdk::Error::Internal)?,
+                    observer_fallback_round,
                 )
                 .await
             }
@@ -310,11 +317,20 @@ async fn advance_federated_bark_melt_quote_inner(
         };
     }
 
-    propose_new_lightning_send(state, runtime, quote_id, &quote, &projection).await
+    propose_new_lightning_send(
+        state,
+        runtime,
+        quote_id,
+        &quote,
+        &projection,
+        observer_fallback_round,
+    )
+    .await
 }
 
 async fn advance_send_planned(
     ctx: &OutgoingSendContext<'_>,
+    observer_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = ctx
         .state
@@ -322,7 +338,15 @@ async fn advance_send_planned(
         .federation_config()
         .ok_or(cdk::Error::Internal)?;
     if ctx.action.actor != federation.member_id() {
-        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        return super::custody_attempt::submit_bark_actor_failover(
+            ctx.state,
+            ctx.action,
+            ctx.plan_entry,
+            None,
+            observer_fallback_round,
+            "advance outgoing execution actor",
+        )
+        .await;
     }
     let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
         ctx.state.mint(),
@@ -453,8 +477,8 @@ async fn advance_send_htlcs_cosigned(
         None,
     );
     if failed_observer_count >= threshold {
-        if ctx.action.actor != federation.member_id() {
-            return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        if ctx.action.actor != federation.member_id() && observer_fallback_round == 0 {
+            return Ok(FederationPaymentAdvancement::AwaitingObserverFallback);
         }
         let transition = ctx
             .runtime
@@ -677,14 +701,15 @@ async fn advance_payment_succeeded(
 async fn advance_payment_failed(
     ctx: &OutgoingSendContext<'_>,
     failed_entry: &FederationJournalEntry,
+    observer_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = ctx
         .state
         .mint()
         .federation_config()
         .ok_or(cdk::Error::Internal)?;
-    if ctx.action.actor != federation.member_id() {
-        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    if ctx.action.actor != federation.member_id() && observer_fallback_round == 0 {
+        return Ok(FederationPaymentAdvancement::AwaitingObserverFallback);
     }
     let revocation = ctx
         .runtime
@@ -707,6 +732,7 @@ async fn advance_payment_failed(
 async fn advance_revocation_planned(
     ctx: &OutgoingSendContext<'_>,
     revocation_plan_entry: &FederationJournalEntry,
+    observer_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = ctx
         .state
@@ -714,7 +740,15 @@ async fn advance_revocation_planned(
         .federation_config()
         .ok_or(cdk::Error::Internal)?;
     if ctx.action.actor != federation.member_id() {
-        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        return super::custody_attempt::submit_bark_actor_failover(
+            ctx.state,
+            ctx.action,
+            revocation_plan_entry,
+            None,
+            observer_fallback_round,
+            "advance revocation execution actor",
+        )
+        .await;
     }
     let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
         ctx.state.mint(),
@@ -875,11 +909,15 @@ async fn propose_new_lightning_send(
     quote_id: &QuoteId,
     quote: &MeltQuote,
     projection: &IndexedBarkProjection,
+    observer_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = state
         .mint()
         .federation_config()
         .ok_or(cdk::Error::Internal)?;
+    if is_unplanned_bark_melt_expired(quote) {
+        return abort_expired_unplanned_bark_melt(state, federation, quote).await;
+    }
     // Recovery permission never authorizes planning a new external payment.
     runtime
         .ensure_ready(projection.frontier().unwrap_or(0))
@@ -902,7 +940,11 @@ async fn propose_new_lightning_send(
         .federation_melt_payment_actor(predecessor_operation_id)
         .await?;
     if actor != federation.member_id() {
-        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        return Ok(if observer_fallback_round == 0 {
+            FederationPaymentAdvancement::AwaitingObserverFallback
+        } else {
+            FederationPaymentAdvancement::AwaitingFederationEvidence
+        });
     }
     let signer_set = federation_bark_signer_set_for_attempt(federation.public_config(), 1)?;
     let plan_timer = super::latency::FederationLatencyTimer::start(
@@ -962,6 +1004,67 @@ async fn propose_new_lightning_send(
         );
     }
     Ok(FederationPaymentAdvancement::Progressed)
+}
+
+fn is_unplanned_bark_melt_expired(quote: &MeltQuote) -> bool {
+    let now = cdk_common::util::unix_time();
+    if quote.expiry > 0 && now >= quote.expiry {
+        return true;
+    }
+    if let cdk_common::mint::MeltPaymentRequest::Bolt11 { bolt11 } = &quote.request {
+        if bolt11
+            .expires_at()
+            .is_some_and(|expires_at| now >= expires_at.as_secs())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn abort_expired_unplanned_bark_melt(
+    state: &dyn FederatedBarkNode,
+    federation: &cdk::mint::FederationRuntimeConfig,
+    quote: &MeltQuote,
+) -> Result<FederationPaymentAdvancement, cdk::Error> {
+    let quote_key = quote.id.to_string();
+    let already_observed_failed = state
+        .mint()
+        .localstore()
+        .get_federation_payment_observations(
+            cdk_common::database::mint::FederationPaymentObservationSelection::Live {
+                context: FederationPaymentObservationContext::MeltQuote,
+                quote: &quote_key,
+            },
+        )
+        .await?
+        .into_iter()
+        .any(|stored| {
+            matches!(
+                stored.record.observation,
+                cdk::federation::FederationPaymentObservation::MeltQuote(obs)
+                    if obs.observer == federation.member_id()
+                        && obs.state == MeltQuoteState::Failed
+            )
+        });
+    if already_observed_failed {
+        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+    }
+    let observation = cdk::federation::FederationMeltQuotePaymentObservation {
+        quote: quote_key,
+        observer: federation.member_id(),
+        method: quote.payment_method.clone(),
+        state: MeltQuoteState::Failed,
+        amount: quote.amount().into(),
+        fee_reserve: quote.fee_reserve().into(),
+        total_spent: None,
+        payment_id: quote.request_lookup_id.clone(),
+        payment_proof: None,
+    };
+    let envelope = federation.operation_envelope(
+        cdk::federation::FederationOperation::MeltQuotePayment(observation),
+    );
+    submit_bark_operation(state, envelope).await
 }
 
 fn outgoing_evidence_collector_round(
@@ -1099,6 +1202,12 @@ pub async fn submit_federated_bark_melt_with_plan(
                     FederationBarkOperation::ActionPlan(plan),
                 )?),
             ),
+            Err(crate::Error::InsufficientAcceptedBalance) => {
+                return Err(cdk::Error::Custom(
+                    "federation Bark wallet has insufficient spendable balance for this melt"
+                        .to_string(),
+                ));
+            }
             Err(err) => {
                 tracing::debug!(
                     quote = %quote_id,

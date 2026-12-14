@@ -196,7 +196,7 @@ impl FederationNode {
             | Some(FederationBarkActionKind::FailedSendRevocation) => {
                 let quote = action_quote_id(action)?;
                 let outcome =
-                    crate::advance_federated_bark_melt_quote(self, &quote, 0, false).await?;
+                    crate::advance_federated_bark_melt_quote(self, &quote, 1, false).await?;
                 Ok(usize::from(matches!(
                     outcome,
                     FederationPaymentAdvancement::Progressed
@@ -209,7 +209,7 @@ impl FederationNode {
                 }
                 let quote = action_quote_id(action)?;
                 let outcome =
-                    crate::advance_federated_bark_mint_quote(self, &quote, 0, false).await?;
+                    crate::advance_federated_bark_mint_quote(self, &quote, 1, false).await?;
                 Ok(usize::from(matches!(
                     outcome,
                     FederationPaymentAdvancement::Progressed

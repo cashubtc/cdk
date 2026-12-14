@@ -2634,14 +2634,11 @@ struct ValidatedCdkAuthorization {
     bark_message: Option<[u8; 32]>,
 }
 
-#[cfg(any(test, feature = "federation-bdk", feature = "federation-bark"))]
 impl ValidatedCdkAuthorization {
-    #[cfg(any(test, feature = "federation-bdk"))]
     fn onchain(derivation: SigningDerivation) -> Self {
         Self::onchain_with_expected_signature(derivation, None)
     }
 
-    #[cfg(any(test, feature = "federation-bdk"))]
     fn onchain_with_expected_signature(
         derivation: SigningDerivation,
         expected_signed_signature: Option<Vec<u8>>,

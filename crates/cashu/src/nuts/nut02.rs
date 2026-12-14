@@ -92,10 +92,10 @@ impl KeySetVersion {
 
     /// Validate the unit string required by this keyset version.
     ///
-    /// V2 and V3 units must match `[a-z0-9_-]+`. V1 units retain their
-    /// historical behavior.
+    /// V3 units must match `[a-z0-9_-]+`. V1 and V2 units retain their
+    /// historical behavior for backward compatibility with existing keysets.
     pub fn validate_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
-        if *self == Self::Version00 {
+        if *self != Self::Version02 {
             return Ok(());
         }
         let unit = unit.to_string();
@@ -1114,15 +1114,20 @@ mod test {
 
     #[test]
     fn test_keyset_unit_rules_are_version_specific() {
-        for version in [KeySetVersion::Version01, KeySetVersion::Version02] {
-            for unit in ["", "usd cents", "usd:cent", "éuro", "usd/cent"] {
-                let unit = CurrencyUnit::Custom(unit.into());
-                assert!(matches!(
-                    version.validate_unit(&unit),
-                    Err(Error::InvalidUnit { .. })
-                ));
-                KeySetVersion::Version00.validate_unit(&unit).unwrap();
-            }
+        for unit in ["", "usd cents", "usd:cent", "éuro", "usd/cent"] {
+            let unit = CurrencyUnit::Custom(unit.into());
+            assert!(matches!(
+                KeySetVersion::Version02.validate_unit(&unit),
+                Err(Error::InvalidUnit { .. })
+            ));
+            KeySetVersion::Version00.validate_unit(&unit).unwrap();
+            KeySetVersion::Version01.validate_unit(&unit).unwrap();
+        }
+        for version in [
+            KeySetVersion::Version00,
+            KeySetVersion::Version01,
+            KeySetVersion::Version02,
+        ] {
             for unit in [
                 CurrencyUnit::Sat,
                 CurrencyUnit::custom("usd-cent_2"),
@@ -1135,27 +1140,32 @@ mod test {
 
     #[test]
     fn test_keyset_verification_rejects_invalid_unit_and_curve() {
-        for version in [KeySetVersion::Version01, KeySetVersion::Version02] {
-            let keys: Keys = serde_json::from_str(match version {
-                KeySetVersion::Version01 => SHORT_KEYSET,
-                _ => BLS_V3_KEYSET_VECTOR_1_KEYS,
-            })
-            .unwrap();
-            let unit = CurrencyUnit::custom("usd cents");
-            let id = match version {
-                KeySetVersion::Version01 => Id::v2_from_data(&keys, &unit, 0, None),
-                _ => Id::v3_from_data(&keys, &unit, 0, None),
-            };
-            let keyset = super::KeySet {
-                id,
-                unit,
-                active: Some(true),
-                keys,
-                input_fee_ppk: 0,
-                final_expiry: None,
-            };
-            assert!(matches!(keyset.verify_id(), Err(Error::InvalidUnit { .. })));
-        }
+        let v2_keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let unit = CurrencyUnit::custom("usd cents");
+        let v2_keyset = super::KeySet {
+            id: Id::v2_from_data(&v2_keys, &unit, 0, None),
+            unit: unit.clone(),
+            active: Some(true),
+            keys: v2_keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        v2_keyset.verify_id().unwrap();
+
+        let v3_keys: Keys = serde_json::from_str(BLS_V3_KEYSET_VECTOR_1_KEYS).unwrap();
+        let v3_keyset = super::KeySet {
+            id: Id::v3_from_data(&v3_keys, &unit, 0, None),
+            unit,
+            active: Some(true),
+            keys: v3_keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            v3_keyset.verify_id(),
+            Err(Error::InvalidUnit { .. })
+        ));
+
         let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
         let keyset = super::KeySet {
             id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0, None),

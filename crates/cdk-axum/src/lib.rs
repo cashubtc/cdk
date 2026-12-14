@@ -435,10 +435,15 @@ fn build_mint_router_from_state(
     };
 
     #[cfg(feature = "federation")]
-    let mint_router = mint_router.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        federation_invalid_operation_alert_middleware,
-    ));
+    let mint_router = mint_router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            federation::federation_public_route_guard_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            federation_invalid_operation_alert_middleware,
+        ));
 
     #[cfg(feature = "prometheus")]
     let mint_router = mint_router.layer(axum::middleware::from_fn_with_state(

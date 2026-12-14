@@ -93,6 +93,10 @@ where
     cache_support: Arc<StdRwLock<Cache>>,
     auth_wallet: Arc<RwLock<Option<AuthWallet>>>,
     preserve_error_responses: bool,
+    /// When set, marks state-mutating share-returning requests with the
+    /// federation share query flag so federated members can distinguish
+    /// federated connectors from standalone wallets.
+    federation_share_mode: bool,
     /// Set when this client configured the transport with certificate
     /// verification off, so delivery to a third-party receiver can refuse to
     /// run over it. A transport handed in pre-configured is asked directly
@@ -353,6 +357,7 @@ where
             auth_wallet: Arc::new(RwLock::new(auth_wallet)),
             cache_support: Default::default(),
             preserve_error_responses: false,
+            federation_share_mode: false,
             tls_verification_disabled: false,
         }
     }
@@ -368,6 +373,7 @@ where
             auth_wallet: Arc::new(RwLock::new(auth_wallet)),
             cache_support: Default::default(),
             preserve_error_responses: false,
+            federation_share_mode: false,
             tls_verification_disabled: false,
         }
     }
@@ -377,6 +383,21 @@ where
     pub(crate) fn with_preserved_error_responses(mut self) -> Self {
         self.preserve_error_responses = true;
         self
+    }
+
+    /// Mark share-returning requests as originating from a federated threshold
+    /// connector.
+    #[cfg(any(test, feature = "federation-wallet"))]
+    pub(crate) fn with_federation_share_mode(mut self) -> Self {
+        self.federation_share_mode = true;
+        self
+    }
+
+    fn apply_federation_share_query(&self, mut url: Url) -> Url {
+        if self.federation_share_mode {
+            url.query_pairs_mut().append_pair("federation_share", "1");
+        }
+        url
     }
 
     /// Get auth token for a protected endpoint
@@ -419,6 +440,7 @@ where
             auth_wallet: Arc::new(RwLock::new(None)),
             cache_support: Default::default(),
             preserve_error_responses: false,
+            federation_share_mode: false,
             tls_verification_disabled: accept_invalid_certs,
         })
     }
@@ -466,6 +488,7 @@ where
                     self.mint_url.join_paths(&parts)?
                 }
             };
+            let url = self.apply_federation_share_query(url);
 
             let request = async {
                 match method {
@@ -1124,7 +1147,7 @@ where
     /// Restore request [NUT-13]
     #[instrument(skip(self, request), fields(mint_url = %self.mint_url))]
     async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, Error> {
-        let url = self.mint_url.join_paths(&["v1", "restore"])?;
+        let url = self.apply_federation_share_query(self.mint_url.join_paths(&["v1", "restore"])?);
         let auth_token = self
             .get_auth_token(Method::Post, RoutePath::Restore)
             .await?;

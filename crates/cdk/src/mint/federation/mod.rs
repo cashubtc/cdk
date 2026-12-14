@@ -26,6 +26,7 @@ pub(super) use self::helpers::{
     federation_operation_uuid, federation_restore_share_matches_output,
     federation_share_signatures, federation_signature_share_to_blind_signature,
 };
+pub use self::state_install::FederationStateTransferInstaller;
 pub use self::transaction_policy::{
     FederationCpfpPolicy, FederationFeeRateSource, FederationOnchainTransactionPolicy,
 };

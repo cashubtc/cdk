@@ -523,7 +523,7 @@ mod test {
     use super::*;
 
     #[tokio::test]
-    async fn invalid_v2_v3_unit_does_not_mutate_keysets() {
+    async fn invalid_v3_unit_does_not_mutate_keysets() {
         let store = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
         let signatory = DbSignatory::new(
             store.clone(),
@@ -534,8 +534,25 @@ mod test {
         .await
         .unwrap();
         let epoch = store.keysets_epoch().await.unwrap();
-        for keyset_id_type in [KeySetVersion::Version01, KeySetVersion::Version02] {
-            let result = signatory
+        let result = signatory
+            .rotate_keyset(RotateKeyArguments {
+                unit: CurrencyUnit::custom("usd cents"),
+                amounts: vec![1, 2],
+                input_fee_ppk: 0,
+                keyset_id_type: KeySetVersion::Version02,
+                final_expiry: None,
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::NUT02(cdk_common::nut02::Error::InvalidUnit { .. },))
+        ));
+        assert_eq!(store.keysets_epoch().await.unwrap(), epoch);
+        assert!(signatory.keysets().await.unwrap().keysets.is_empty());
+
+        // V1 and V2 keep their historical unit policy.
+        for keyset_id_type in [KeySetVersion::Version00, KeySetVersion::Version01] {
+            signatory
                 .rotate_keyset(RotateKeyArguments {
                     unit: CurrencyUnit::custom("usd cents"),
                     amounts: vec![1, 2],
@@ -543,25 +560,9 @@ mod test {
                     keyset_id_type,
                     final_expiry: None,
                 })
-                .await;
-            assert!(matches!(
-                result,
-                Err(Error::NUT02(cdk_common::nut02::Error::InvalidUnit { .. },))
-            ));
-            assert_eq!(store.keysets_epoch().await.unwrap(), epoch);
-            assert!(signatory.keysets().await.unwrap().keysets.is_empty());
+                .await
+                .unwrap();
         }
-        // V1 keeps its historical unit policy.
-        signatory
-            .rotate_keyset(RotateKeyArguments {
-                unit: CurrencyUnit::custom("usd cents"),
-                amounts: vec![1, 2],
-                input_fee_ppk: 0,
-                keyset_id_type: KeySetVersion::Version00,
-                final_expiry: None,
-            })
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

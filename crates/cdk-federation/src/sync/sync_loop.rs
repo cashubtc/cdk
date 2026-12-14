@@ -1359,6 +1359,9 @@ where
         #[cfg(feature = "prometheus")]
         let mut peak_in_flight_bytes = 0u64;
         let mut page_count = 0u64;
+        let mut staged_entries = Vec::new();
+        let mut staged_finalized_items = Vec::new();
+        let mut last_page_template: Option<FederationJournalCatchUpResponse> = None;
         #[cfg(feature = "prometheus")]
         let metric_member = runtime_config.member_id().to_string();
         #[cfg(feature = "prometheus")]
@@ -1453,12 +1456,36 @@ where
             if let Some(last) = page.entries.last() {
                 known_order_digest = last.order_digest;
             }
-            state
-                .apply_federation_checkpoint_catch_up_response(&page, quorum)
-                .await?;
+            if next_journal_index > checkpoint.journal_next_index
+                || next_finalized_item_index > checkpoint.finalized_next_item_index
+            {
+                return Err(
+                    FederationError::Checkpoint(FederationCheckpointError::Invalid {
+                        reason: "checkpoint catch-up page crossed target checkpoint cursors",
+                    })
+                    .into(),
+                );
+            }
+            // Stage pages in memory without touching durable state until the
+            // full batch can be verified against the quorum-signed checkpoint.
+            let mut page = page;
+            staged_entries.append(&mut page.entries);
+            staged_finalized_items.append(&mut page.aleph_bft_finalized_items);
+            last_page_template = Some(page);
         }
 
-        if page_count == 0 {
+        if let Some(mut staged_response) = last_page_template {
+            staged_response.from_index = initial_journal_index;
+            staged_response.entries = staged_entries;
+            staged_response.complete = true;
+            staged_response.aleph_bft_from_item_index = initial_finalized_item_index;
+            staged_response.aleph_bft_finalized_items = staged_finalized_items;
+            staged_response.aleph_bft_finalized_items_complete = true;
+            staged_response.validate_checkpoint_binding(checkpoint)?;
+            state
+                .apply_federation_checkpoint_catch_up_response(&staged_response, quorum)
+                .await?;
+        } else if page_count == 0 {
             let response = FederationJournalCatchUpResponse::from_journal(
                 checkpoint.federation_id,
                 &cdk::federation::InMemoryFederationJournal::from_base(

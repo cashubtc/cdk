@@ -775,9 +775,15 @@ impl FederationRegistry {
     where
         T: HttpTransport,
     {
+        let source_is_corroborated = matches!(source, FederationSource::MemberUrl(_));
         let (public_config, discovery_mint_url) = load_source(source, transport).await?;
-        self.register_validated(public_config, discovery_mint_url, options)
-            .await
+        self.register_validated(
+            public_config,
+            discovery_mint_url,
+            options,
+            source_is_corroborated,
+        )
+        .await
     }
 
     /// Validate a federation source and return the entry a first import
@@ -844,8 +850,13 @@ impl FederationRegistry {
             Self::collect_threshold_config(transport, candidates, federation_id, None, threshold)
                 .await?;
 
-        self.register_validated(public_config, None, FederationImportOptions::default())
-            .await
+        self.register_validated(
+            public_config,
+            None,
+            FederationImportOptions::default(),
+            true,
+        )
+        .await
     }
 
     /// Validate wallet requirements and persist a fully validated config.
@@ -854,6 +865,7 @@ impl FederationRegistry {
         public_config: FederationConfig,
         discovery_mint_url: Option<MintUrl>,
         options: FederationImportOptions,
+        source_is_corroborated: bool,
     ) -> Result<RegisteredFederation, FederationRegistryError> {
         let federation_id = public_config.federation_id;
         let mut guard = self.entries.write().await;
@@ -864,6 +876,12 @@ impl FederationRegistry {
 
         let existing = entries.get(&federation_id);
         if let Some(existing) = existing {
+            if !source_is_corroborated && existing.public_config() != &public_config {
+                return Err(FederationRegistryError::ConfigDowngrade {
+                    federation_id,
+                    reason: "uncorroborated re-import cannot mutate a registered federation config; use refresh_with_transport instead".to_string(),
+                });
+            }
             validate_monotonic_config_upgrade(existing.public_config(), &public_config)?;
         }
         let local_mint_url = match (existing, options.local_mint_url) {

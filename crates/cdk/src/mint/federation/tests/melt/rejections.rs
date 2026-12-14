@@ -792,6 +792,7 @@ async fn duplicate_post_window_melt_with_fresh_operation_id_rejects_cleanly_in_b
         runtime_config.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
             request: MeltRequest::new(quote.to_string(), melt_request.inputs().to_vec(), None),
             evaluation_time: Some(1),
+            evaluation_time_attestations: Vec::new(),
         }));
     let op_2_id = op_2_env.operation_id().expect("op 2 id");
     assert_ne!(op_2_id, op_1_entry.operation_id);

@@ -81,6 +81,14 @@ pub trait MintConnector: Debug {
         false
     }
 
+    /// Whether this connector speaks the federated threshold-share protocol
+    /// (aggregating member shares and verifying against a registered federation
+    /// config). Plain single-mint connectors return `false` so wallets fail
+    /// fast instead of sending state-mutating requests directly to one member.
+    fn supports_federation(&self) -> bool {
+        false
+    }
+
     /// Create an auth connector using the same underlying transport when possible.
     fn auth_connector(
         &self,

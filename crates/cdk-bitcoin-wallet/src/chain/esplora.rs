@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use bdk_esplora::esplora_client::{AsyncClient, Builder};
 use bdk_esplora::EsploraAsyncExt;
 use bdk_wallet::bitcoin::Transaction;
@@ -9,13 +11,44 @@ use crate::chain::{
 use crate::error::Error;
 use crate::BdkWalletEngine;
 
+const MAX_CACHED_ESPLORA_CLIENTS: usize = 8;
+
+type EsploraClientCacheKey = (String, u64, usize);
+
+fn esplora_client_cache() -> &'static Mutex<Vec<(EsploraClientCacheKey, AsyncClient)>> {
+    static CACHE: OnceLock<Mutex<Vec<(EsploraClientCacheKey, AsyncClient)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn build_esplora_client(config: &EsploraConfig) -> Result<AsyncClient, Error> {
     config.validate()?;
-    Builder::new(&config.url)
+    let key = (
+        config.url.clone(),
+        config.request_timeout_secs,
+        config.max_retries,
+    );
+    if let Ok(cache) = esplora_client_cache().lock() {
+        if let Some((_, client)) = cache.iter().find(|(cached, _)| *cached == key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let client = Builder::new(&config.url)
         .timeout(config.request_timeout_secs)
         .max_retries(config.max_retries)
         .build_async()
-        .map_err(|err| Error::Esplora(err.to_string()))
+        .map_err(|err| Error::Esplora(err.to_string()))?;
+
+    if let Ok(mut cache) = esplora_client_cache().lock() {
+        if !cache.iter().any(|(cached, _)| *cached == key) {
+            if cache.len() >= MAX_CACHED_ESPLORA_CLIENTS {
+                cache.remove(0);
+            }
+            cache.push((key, client.clone()));
+        }
+    }
+
+    Ok(client)
 }
 
 pub(crate) async fn sync_esplora_once(

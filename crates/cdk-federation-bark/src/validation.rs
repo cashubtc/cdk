@@ -47,6 +47,7 @@ fn validate_transition_header_common(
     reason: &'static str,
 ) -> Result<()> {
     let expected_signers = action_custody_signers(action, plan)?;
+    let allow_any_actor = transition.phase == FederationBarkSemanticPhase::PaymentFailed;
     if plan.kind() != expected_kind
         || action.action_id != plan.action_id
         || action.quote.as_deref() != plan.quote()
@@ -55,7 +56,7 @@ fn validate_transition_header_common(
         || transition.quote.as_deref() != plan.quote()
         || transition.payment_hash != plan.payment_hash()
         || transition.plan_operation_id != plan_operation_id
-        || transition.actor != action.actor
+        || (!allow_any_actor && transition.actor != action.actor)
         || transition.attempt != action.attempt
         || transition.signer_set != expected_signers
     {

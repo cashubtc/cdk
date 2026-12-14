@@ -1099,21 +1099,47 @@ fn output_for_keyset(keyset: &FederatedKeyset, label: &[u8]) -> BlindedMessage {
 }
 
 fn proof_for_runtime(runtime_config: &FederationRuntimeConfig, label: &str) -> Proof {
+    proof_for_runtime_amount(runtime_config, 1, label)
+}
+
+fn proof_for_runtime_amount(
+    runtime_config: &FederationRuntimeConfig,
+    amount: u64,
+    label: &str,
+) -> Proof {
     let keyset = &runtime_config.public_config().keysets[0];
-    proof_for_keyset(keyset, 2, label)
+    proof_for_keyset_amount(keyset, 2, amount, label)
 }
 
 fn proof_for_keyset(keyset: &FederatedKeyset, aggregate_secret_seed: u8, label: &str) -> Proof {
+    proof_for_keyset_amount(keyset, aggregate_secret_seed, 1, label)
+}
+
+fn proof_for_keyset_amount(
+    keyset: &FederatedKeyset,
+    aggregate_secret_seed: u8,
+    amount: u64,
+    label: &str,
+) -> Proof {
     let secret = Secret::new(format!("federated-proof-{label}"));
-    proof_for_secret(keyset, aggregate_secret_seed, secret)
+    proof_for_secret_amount(keyset, aggregate_secret_seed, amount, secret)
 }
 
 fn proof_for_secret(keyset: &FederatedKeyset, aggregate_secret_seed: u8, secret: Secret) -> Proof {
+    proof_for_secret_amount(keyset, aggregate_secret_seed, 1, secret)
+}
+
+fn proof_for_secret_amount(
+    keyset: &FederatedKeyset,
+    aggregate_secret_seed: u8,
+    amount: u64,
+    secret: Secret,
+) -> Proof {
     let aggregate_secret = BlsSecretKey::from_reduced_bytes(&[aggregate_secret_seed; 32]);
     let signature = BlsG1PublicKey::hash_to_curve(secret.as_bytes()).mul(&aggregate_secret);
 
     Proof::new(
-        Amount::from(1),
+        Amount::from(amount),
         keyset.id,
         secret,
         PublicKey::from(signature),

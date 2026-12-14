@@ -17,6 +17,22 @@ where
         bark_projection::get_action(&*conn, action_id).await
     }
 
+    async fn bark_action_by_quote(
+        &self,
+        quote: &str,
+    ) -> Result<Option<FederationBarkActionRecord>, Error> {
+        let conn = self.conn().await?;
+        bark_projection::get_action_by_quote(&*conn, quote).await
+    }
+
+    async fn bark_action_by_payment_hash(
+        &self,
+        payment_hash: cdk_federation_bark::FederationBarkDigest,
+    ) -> Result<Option<FederationBarkActionRecord>, Error> {
+        let conn = self.conn().await?;
+        bark_projection::get_action_by_payment_hash(&*conn, payment_hash).await
+    }
+
     async fn bark_action_transitions(
         &self,
         action_id: FederationBarkActionId,

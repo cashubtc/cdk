@@ -359,23 +359,6 @@ impl FederationSuffixVerifier {
         )
     }
 
-    /// Finish one authenticated prefix page bounded by a verified checkpoint.
-    ///
-    /// The returned suffix may end before the target but can never cross any
-    /// target cursor or watermark. Callers must use [`Self::finish_for_checkpoint`]
-    /// before promoting the checkpoint.
-    pub fn finish_for_checkpoint_prefix(
-        self,
-        target: &VerifiedFederationCheckpointQuorum,
-    ) -> Result<VerifiedFederationSuffix> {
-        let verified = self.finish_current()?;
-        target
-            .checkpoint()
-            .committed_frontier()
-            .ensure_covers(verified.frontier())?;
-        Ok(verified)
-    }
-
     fn finish(
         self,
         target_journal: FederationJournalFrontier,

@@ -562,7 +562,22 @@ async fn run_aleph_bft_live_one_member_offline_value_window(member_count: u16) {
         &melt_quote_id,
     )
     .await;
-    expected_operation_ids.push(actor_observation.operation_id);
+    // Include any preceding consensus Pending dispatch claim emitted by the
+    // actor before its terminal Paid observation.
+    let actor_melt_records = session.states[payment_actor_index]
+        .mint
+        .localstore()
+        .get_federation_payment_observations(FederationPaymentObservationSelection::History {
+            context: cdk::federation::FederationPaymentObservationContext::MeltQuote,
+            quote: &melt_quote_id.to_string(),
+        })
+        .await
+        .expect("actor melt payment observation history");
+    for stored in actor_melt_records {
+        if stored.record.observation.observer() == payment_actor {
+            expected_operation_ids.push(stored.record.operation_id);
+        }
+    }
     melt_payment_operation_ids.push(actor_observation.operation_id);
     for state in &session.states[..offline_index] {
         wait_for_applied_operation_with_context(
@@ -652,7 +667,7 @@ async fn run_aleph_bft_live_one_member_offline_value_window(member_count: u16) {
             })
             .await
             .expect("connected melt payment observations");
-        assert!(!history.is_empty() && history.len() <= connected_member_count);
+        assert!(!history.is_empty() && history.len() <= connected_member_count + 1);
         assert!(history
             .iter()
             .all(|stored| stored.terminal_operation_index.is_some()));
@@ -2381,7 +2396,7 @@ async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consens
     .expect("mint test router");
     let seed_resp = post_router_json(
         &mint_router,
-        "/v1/swap",
+        "/v1/swap?federation_share=1",
         &cdk::nuts::SwapRequest::new(vec![p_spent.clone()], vec![already_signed_out.clone()]),
     )
     .await;
@@ -2394,7 +2409,7 @@ async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consens
     // 1. Public POST /v1/swap with [spent, fresh]
     let mixed_resp = post_router_json(
         &mint_router,
-        "/v1/swap",
+        "/v1/swap?federation_share=1",
         &cdk::nuts::SwapRequest::new(
             vec![p_spent, p_fresh_1.clone()],
             vec![
@@ -2412,7 +2427,7 @@ async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consens
     // 2. Public POST /v1/swap with [fresh] -> [already_signed]
     let reused_resp = post_router_json(
         &mint_router,
-        "/v1/swap",
+        "/v1/swap?federation_share=1",
         &cdk::nuts::SwapRequest::new(vec![p_fresh_1.clone()], vec![already_signed_out.clone()]),
     )
     .await;
@@ -2424,7 +2439,7 @@ async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consens
     // 3. Public POST /v1/swap with [fresh, fresh] -> [already_signed, fresh]
     let partial_resp = post_router_json(
         &mint_router,
-        "/v1/swap",
+        "/v1/swap?federation_share=1",
         &cdk::nuts::SwapRequest::new(
             vec![p_fresh_1.clone(), p_fresh_2],
             vec![
@@ -2518,7 +2533,7 @@ async fn aleph_bft_live_adversarial_swap_and_mint_reject_without_halting_consens
     let followup_out = swap_output(&session.states[0], "p2-01-followup-healthy");
     let followup_resp = post_router_json(
         &mint_router,
-        "/v1/swap",
+        "/v1/swap?federation_share=1",
         &cdk::nuts::SwapRequest::new(
             vec![p_fresh_1, p_fresh_3],
             vec![

@@ -139,9 +139,13 @@ where
         }
     }
 
-    /// Download `member`'s snapshot of the quorum's scheduled checkpoint and
-    /// its validity window, and install them into `mint`, which must hold no
+    /// Stream `member`'s snapshot of the quorum's scheduled checkpoint and
+    /// its validity window directly into `mint`, which must hold no
     /// federation state yet.
+    ///
+    /// Snapshot pages are streamed page-by-page into one database transaction
+    /// while updating a rolling materialized-state digest, keeping memory
+    /// bounded by page size without a fixed 1 GiB total snapshot ceiling.
     ///
     /// The federation runtime must be (re)started afterwards: it starts from
     /// the installed checkpoint.
@@ -151,14 +155,96 @@ where
         member: &MemberConfigPublic,
         quorum: &FederationCheckpointQuorum,
     ) -> anyhow::Result<()> {
-        let rows = self
-            .download_state_snapshot_from_member(member, quorum)
-            .await?;
-        let window = self
+        if quorum.checkpoint.kind != FederationCheckpointKind::Scheduled {
+            return Err(
+                transfer_invalid("state transfers install scheduled checkpoints only").into(),
+            );
+        }
+        let checkpoint_id = quorum.checkpoint.id()?;
+        let mut installer = mint.begin_federation_state_transfer_install(quorum).await?;
+
+        let stream_result: anyhow::Result<Option<(u64, u64)>> = async {
+            let mut next_row_index = 0_u64;
+            let mut row_count = None;
+            loop {
+                let request = FederationStateTransferRequest::new(checkpoint_id, next_row_index)
+                    .with_limit(self.sync_config.catch_up_limit);
+                let page = self.fetch_state_transfer_page(member, &request).await?;
+                match row_count {
+                    Some(count) if count != page.row_count => {
+                        return Err(
+                            transfer_invalid("snapshot row count changed between pages").into()
+                        );
+                    }
+                    Some(_) => {}
+                    None => row_count = Some(page.row_count),
+                }
+                let complete = page.is_complete()?;
+                let page_len = u64::try_from(page.rows.len())
+                    .map_err(|_| transfer_invalid("snapshot page row count exceeds u64"))?;
+                installer.push_snapshot_page(&page.rows).await?;
+                next_row_index = next_row_index
+                    .checked_add(page_len)
+                    .ok_or_else(|| transfer_invalid("snapshot row index overflow"))?;
+                if complete {
+                    break;
+                }
+            }
+            let blind_sig_range = installer.finish_snapshot_pass_one().await?;
+            if let Some((start, end)) = blind_sig_range {
+                let expected_row_count = row_count.unwrap_or(0);
+                let mut cursor = start;
+                while cursor < end {
+                    let remaining = end - cursor;
+                    let limit = u16::try_from(remaining)
+                        .unwrap_or(self.sync_config.catch_up_limit)
+                        .min(self.sync_config.catch_up_limit);
+                    let request = FederationStateTransferRequest::new(checkpoint_id, cursor)
+                        .with_limit(limit);
+                    let page = self.fetch_state_transfer_page(member, &request).await?;
+                    if page.row_count != expected_row_count {
+                        return Err(transfer_invalid(
+                            "snapshot row count changed during blind signature pass",
+                        )
+                        .into());
+                    }
+                    if page.rows.is_empty() {
+                        return Err(transfer_invalid(
+                            "snapshot page returned no rows during blind signature pass",
+                        )
+                        .into());
+                    }
+                    let take = usize::try_from(remaining)
+                        .unwrap_or(page.rows.len())
+                        .min(page.rows.len());
+                    installer
+                        .push_blind_signatures_page(&page.rows[..take])
+                        .await?;
+                    cursor = cursor
+                        .checked_add(take as u64)
+                        .ok_or_else(|| transfer_invalid("blind signature cursor overflow"))?;
+                }
+            }
+            Ok(blind_sig_range)
+        }
+        .await;
+
+        if let Err(err) = stream_result {
+            let _ = installer.abort().await;
+            return Err(err);
+        }
+
+        let window = match self
             .download_state_transfer_window_from_member(member, quorum)
-            .await?;
-        mint.install_federation_state_transfer(quorum, &rows, window)
-            .await?;
+            .await
+        {
+            Ok(window) => window,
+            Err(err) => {
+                let _ = installer.abort().await;
+                return Err(err);
+            }
+        };
+        installer.commit(window).await?;
         Ok(())
     }
 }

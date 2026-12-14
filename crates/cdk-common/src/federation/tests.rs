@@ -571,9 +571,14 @@ fn threshold_params_validate_bft_defaults() {
 
 #[test]
 fn threshold_params_reject_byzantine_unsafe_production_profiles() {
-    for (members, signature_threshold, consensus_threshold) in
-        [(4, 1, 3), (4, 2, 2), (5, 1, 4), (7, 2, 5)]
-    {
+    for (members, signature_threshold, consensus_threshold) in [
+        (2, 1, 2),
+        (3, 1, 3),
+        (4, 1, 3),
+        (4, 2, 2),
+        (5, 1, 4),
+        (7, 2, 5),
+    ] {
         let params = ThresholdParams::new(members, signature_threshold, consensus_threshold)
             .expect("structurally valid threshold profile");
         assert!(matches!(
@@ -588,9 +593,12 @@ fn accepted_bft_profiles_have_honest_quorum_intersection() {
     for members in FEDERATION_MIN_MEMBERS..=64 {
         let max_faulty = members.saturating_sub(1) / 3;
         let consensus_threshold = members.saturating_sub(max_faulty);
-        let params =
-            ThresholdParams::new(members, max_faulty.saturating_add(1), consensus_threshold)
-                .expect("structurally valid threshold profile");
+        let params = ThresholdParams::new(
+            members,
+            max_faulty.saturating_add(1).max(2),
+            consensus_threshold,
+        )
+        .expect("structurally valid threshold profile");
         params.validate_bft_safety().expect("safe BFT profile");
 
         let minimum_quorum_intersection = consensus_threshold

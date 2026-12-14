@@ -19,17 +19,17 @@ use cdk_common::Amount;
 use cdk_federation_bark::{
     ark_server_commitment, federation_bark_application, federation_bark_cpfp_allocation_quote,
     federation_bark_exit_allocation_quote, federation_bark_next_actor,
-    federation_bark_recovery_application, federation_bark_send_failed_result,
-    federation_bark_send_revocation_request_bytes, federation_bark_signer_set_for_attempt,
-    validate_federation_bark_operation, validate_federation_bark_send_failed_result,
-    validate_federation_bark_send_succeeded_result, DynFederationBarkStore,
-    FederationBarkActionKind, FederationBarkActionPlan, FederationBarkActionPlanPayload,
-    FederationBarkActionRecord, FederationBarkActionTransition, FederationBarkArtifactKind,
-    FederationBarkCpfpPackageSet, FederationBarkCpfpPublication, FederationBarkEvidencePhase,
-    FederationBarkObservationStatus, FederationBarkOperation, FederationBarkProjectionSnapshot,
-    FederationBarkReceiveIntent, FederationBarkSemanticPhase, FederationBarkTransitionRecord,
-    FederationBarkVtxoInput, FederationBarkVtxoLocator, FederationBarkVtxoRecord,
-    FederationBarkVtxoState, FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
+    federation_bark_next_actor_from_candidates, federation_bark_recovery_application,
+    federation_bark_send_failed_result, federation_bark_send_revocation_request_bytes,
+    federation_bark_signer_set_for_attempt, validate_federation_bark_operation,
+    validate_federation_bark_send_failed_result, validate_federation_bark_send_succeeded_result,
+    DynFederationBarkStore, FederationBarkActionKind, FederationBarkActionPlan,
+    FederationBarkActionPlanPayload, FederationBarkActionRecord, FederationBarkActionTransition,
+    FederationBarkArtifactKind, FederationBarkCpfpPackageSet, FederationBarkCpfpPublication,
+    FederationBarkEvidencePhase, FederationBarkObservationStatus, FederationBarkOperation,
+    FederationBarkProjectionSnapshot, FederationBarkReceiveIntent, FederationBarkSemanticPhase,
+    FederationBarkTransitionRecord, FederationBarkVtxoInput, FederationBarkVtxoLocator,
+    FederationBarkVtxoRecord, FederationBarkVtxoState, FEDERATION_BARK_EXIT_FEE_RATE_SAT_PER_KWU,
 };
 use tracing::instrument;
 
@@ -332,7 +332,24 @@ impl Mint {
             .checked_add(1)
             .ok_or_else(|| bark_state_error("signing retry attempt overflow"))?;
         let signer_set = federation_bark_signer_set_for_attempt(config.public_config(), attempt)?;
-        let fallback_actor = federation_bark_next_actor(config.public_config(), action.actor)?;
+        let fallback_actor = if matches!(
+            retry_phase,
+            FederationBarkSemanticPhase::ClaimPlanned
+                | FederationBarkSemanticPhase::ReceivePreimageDisclosed
+        ) {
+            let intent = self
+                .federation_bark_receive_intent(action.origin_operation_id)
+                .await?
+                .ok_or_else(|| bark_state_error("receive claim signing retry has no intent"))?;
+            let candidates = intent
+                .secret_acknowledgements
+                .iter()
+                .map(|ack| ack.member)
+                .collect::<Vec<_>>();
+            federation_bark_next_actor_from_candidates(&candidates, action.actor)?
+        } else {
+            federation_bark_next_actor(config.public_config(), action.actor)?
+        };
         if transition.actor != action.actor && transition.actor != fallback_actor {
             return Err(bark_state_error(
                 "signing retry actor is not the current or next canonical actor",
@@ -1010,7 +1027,7 @@ impl Mint {
                 if send.kind() != FederationBarkActionKind::LightningSend
                     || plan.action_id != send.action_id
                     || Some(quote.as_str()) != send.quote()
-                    || plan.actor != action.actor
+                    || !config.public_config().members.contains_key(&plan.actor)
                     || Some(*payment_hash) != send.payment_hash()
                     || plan.signer_set != failed.signer_set
                     || plan.attempt != failed.attempt

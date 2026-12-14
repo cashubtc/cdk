@@ -338,7 +338,8 @@ impl FederatedBarkRuntime {
         if custody_attempt.actor != self.member_id {
             return Err(Error::SendExecutionFailed);
         }
-        let bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
+        let mut bark_plan = self.validate_lightning_send_plan(quote, projection, &plan)?;
+        bark_plan.custody_attempt = custody_attempt.attempt;
         let plan_operation = FederationBarkOperation::ActionPlan(plan.clone());
         let plan_commitment = plan_operation
             .commitment()
@@ -646,9 +647,6 @@ impl FederatedBarkRuntime {
             FederationBarkSemanticPhase::SendHtlcsCosigned,
             Error::SendReconciliationFailed,
         )?;
-        if htlcs.actor != self.member_id {
-            return Err(Error::SendExecutionFailed);
-        }
         validate_send_transition_binding(&self.federation, accepted_plan_entry, &plan, &htlcs)?;
         let artifact = federation_bark_send_failed_result(&plan, htlcs.result_hash)
             .map_err(|_| Error::SendExecutionFailed)?;
@@ -721,9 +719,6 @@ impl FederatedBarkRuntime {
             FederationBarkSemanticPhase::PaymentFailed,
             Error::SendReconciliationFailed,
         )?;
-        if failed.actor != self.member_id {
-            return Err(Error::SendExecutionFailed);
-        }
         validate_send_transition_binding(&self.federation, send_plan_entry, &send, &failed)?;
         validate_federation_bark_send_failed_result(&send, &failed)
             .map_err(|_| Error::SendReconciliationFailed)?;
@@ -792,7 +787,7 @@ impl FederatedBarkRuntime {
         let plan = FederationBarkActionPlan {
             version: FEDERATION_BARK_OPERATION_VERSION,
             action_id: send.action_id,
-            actor: failed.actor,
+            actor: self.member_id,
             predecessor_operation_id: accepted_failed.operation_id,
             inputs,
             artifacts,

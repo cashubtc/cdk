@@ -6,7 +6,8 @@
 //! calls the apply path uses, and checked again by recomputing the digest
 //! from what was written inside that transaction.
 
-use std::collections::{BTreeMap, HashMap};
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 use cdk_common::database::mint::{
@@ -14,18 +15,18 @@ use cdk_common::database::mint::{
 };
 use cdk_common::error::Error;
 use cdk_common::federation::{
-    ensure_federation_state_snapshot_rows_sorted, federation_state_snapshot_digest,
-    sync_federation_state_indexes, FederatedKeyset, FederationAddressAllocationState,
-    FederationChainObservationState, FederationCheckpointError, FederationCheckpointKind,
-    FederationCheckpointQuorum, FederationError, FederationKeysetRotationOperation,
+    federation_state_snapshot_digest, sync_federation_state_indexes, FederatedKeyset,
+    FederationAddressAllocationState, FederationChainObservationState, FederationCheckpointError,
+    FederationCheckpointKind, FederationCheckpointQuorum, FederationError,
+    FederationKeysetRotationOperation, FederationMaterializedStateDigest,
     FederationMaterializedStateKey, FederationMaterializedStateKeyRecord,
     FederationMaterializedStateRow, FederationOperationId, FederationPaymentObservation,
     FederationPaymentObservationContext, FederationPaymentObservationRecord,
     FederationSignatureShareRecord, FederationStateRows, FederationStateSnapshotRow,
     FederationStateTable, FederationStateTransferWindow, FederationTransactionState,
-    FEDERATION_STATE_PRIMARY_NAMESPACE,
+    VerifiedFederationCheckpointQuorum, FEDERATION_STATE_PRIMARY_NAMESPACE,
 };
-use cdk_common::mint::{MeltQuote, MintQuote, Operation};
+use cdk_common::mint::{MeltQuote, MintQuote, Operation, OperationKind};
 use cdk_common::nuts::{BlindedMessage, MeltQuoteState, State};
 use cdk_common::{Amount, CurrencyUnit, Id, Proof, PublicKey};
 #[cfg(feature = "federation-bark")]
@@ -43,20 +44,51 @@ use super::state_transfer::{
 use super::FederationRuntimeConfig;
 use crate::mint::{Mint, QuoteId};
 
-/// Rows of a verified snapshot, grouped by what installs them.
-#[derive(Default)]
-struct InstallPlan {
-    frost_root_public_configs: Vec<cdk_common::federation::FederationFrostRootPublicConfig>,
-    frost_application_configs: Vec<cdk_common::federation::FederationFrostApplicationConfig>,
-    projections: BTreeMap<String, FederationStateRows>,
-    application_rows: Vec<FederationMaterializedStateRow>,
-    completed_operations: Vec<(FederationOperationId, Option<Operation>)>,
+/// Maximum snapshot row count for which `commit` re-reads the full transaction
+/// state into memory to double-check the materialized digest after writing.
+/// Larger snapshots rely on the streaming rolling digest verified before commit
+/// so memory stays bounded by page size.
+const FEDERATION_STATE_INSTALL_FULL_RECHECK_MAX_ROWS: u64 = 50_000;
+
+/// Streaming installer for a scheduled checkpoint's materialized state.
+///
+/// Pages are fed directly into one database transaction while updating a
+/// rolling materialized-state digest so large mints can install state without
+/// buffering the entire snapshot in memory.
+pub struct FederationStateTransferInstaller<'a> {
+    mint: &'a Mint,
+    runtime: FederationRuntimeConfig,
+    verified: VerifiedFederationCheckpointQuorum,
+    tx: DynMintTransaction,
+    base_operation_index: u64,
+    base_operation_id: FederationOperationId,
+    rolling_digest: FederationMaterializedStateDigest,
+    last_row: Option<FederationMaterializedStateRow>,
+    row_index: u64,
+    blind_sig_range: Option<(u64, u64)>,
+    blind_sig_digest: FederationMaterializedStateDigest,
     keysets: Vec<(u64, FederationOperationId, FederatedKeyset)>,
-    mint_quotes: Vec<(String, Option<MintQuoteInstall>)>,
-    melt_quotes: Vec<(String, Option<MeltQuote>)>,
-    payment_observations: Vec<FederationStoredPaymentObservation>,
-    proofs: Vec<(PublicKey, Option<ProofInstall>)>,
-    blind_signatures: Vec<(PublicKey, Option<BlindSignatureInstall>)>,
+    operation_kinds: HashMap<FederationOperationId, OperationKind>,
+    active_projection: Option<(String, FederationStateRows)>,
+    synced_projections: BTreeSet<String>,
+    pending_mint_quotes: HashMap<String, (Amount<CurrencyUnit>, Amount<CurrencyUnit>)>,
+    mint_quote_observations: HashMap<String, Vec<FederationPaymentObservationRecord>>,
+    effective: Option<FederationRuntimeConfig>,
+    pass_one_finished: bool,
+    pass_two_digest: FederationMaterializedStateDigest,
+    pass_two_last_row: Option<FederationMaterializedStateRow>,
+    pass_two_rows_seen: u64,
+}
+
+impl fmt::Debug for FederationStateTransferInstaller<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FederationStateTransferInstaller")
+            .field("row_index", &self.row_index)
+            .field("blind_sig_range", &self.blind_sig_range)
+            .field("pass_one_finished", &self.pass_one_finished)
+            .field("pass_two_rows_seen", &self.pass_two_rows_seen)
+            .finish()
+    }
 }
 
 struct MintQuoteInstall {
@@ -99,55 +131,11 @@ fn quote_id(value: &str) -> Result<QuoteId, Error> {
     QuoteId::from_str(value).map_err(|_| transfer_invalid("snapshot row has an invalid quote id"))
 }
 
-impl InstallPlan {
-    fn from_rows(rows: &[FederationStateSnapshotRow]) -> Result<Self, Error> {
-        let mut plan = Self::default();
-        for snapshot_row in rows {
-            let row = &snapshot_row.row;
-            if snapshot_row.attachment.is_some() && row.table != PAYMENT_OBSERVATIONS {
-                return Err(transfer_invalid(
-                    "only payment observations carry attachments",
-                ));
-            }
-            match row.table.as_str() {
-                FROST_ROOT_PUBLIC_CONFIG => {
-                    plan.frost_root_public_configs.push(decode_payload(row)?)
-                }
-                FROST_APPLICATION_CONFIG => {
-                    plan.frost_application_configs.push(decode_payload(row)?)
-                }
-                table
-                    if table == FederationAddressAllocationState::SECONDARY_NAMESPACE
-                        || table == FederationChainObservationState::SECONDARY_NAMESPACE
-                        || table == FederationTransactionState::SECONDARY_NAMESPACE
-                        || is_bark_recovery_namespace(table) =>
-                {
-                    plan.projections
-                        .entry(table.to_string())
-                        .or_default()
-                        .insert(row.key.clone(), field(row, "record")?.as_bytes().to_vec());
-                }
-                table if table.starts_with(BARK_TABLE_PREFIX) => {
-                    plan.application_rows.push(row.clone())
-                }
-                COMPLETED_OPERATIONS => plan.completed_operations.push(completed_operation(row)?),
-                FEDERATION_KEYSETS => plan.keysets.push(keyset(row)?),
-                MINT_QUOTES => plan.mint_quotes.push(mint_quote(row)?),
-                MELT_QUOTES => plan.melt_quotes.push(melt_quote(row)?),
-                PAYMENT_OBSERVATIONS => plan
-                    .payment_observations
-                    .push(payment_observation(snapshot_row)?),
-                PROOF_STATES => plan.proofs.push(proof(row)?),
-                BLIND_SIGNATURES => plan.blind_signatures.push(blind_signature(row)?),
-                _ => return Err(transfer_invalid("snapshot row names an unknown table")),
-            }
-        }
-        // Every projection must load as a valid whole.
-        for (namespace, rows) in &plan.projections {
-            validate_projection_rows(namespace, rows)?;
-        }
-        Ok(plan)
-    }
+fn is_projection_namespace(table: &str) -> bool {
+    table == FederationAddressAllocationState::SECONDARY_NAMESPACE
+        || table == FederationChainObservationState::SECONDARY_NAMESPACE
+        || table == FederationTransactionState::SECONDARY_NAMESPACE
+        || is_bark_recovery_namespace(table)
 }
 
 #[cfg(feature = "federation-bark")]
@@ -391,7 +379,625 @@ fn blind_signature(
     ))
 }
 
+impl<'a> FederationStateTransferInstaller<'a> {
+    fn base_key(
+        &self,
+        key: FederationMaterializedStateKey,
+    ) -> FederationMaterializedStateKeyRecord {
+        FederationMaterializedStateKeyRecord {
+            operation_index: self.base_operation_index,
+            operation_id: self.base_operation_id,
+            key,
+        }
+    }
+
+    async fn flush_active_projection(&mut self) -> Result<(), Error> {
+        let Some((namespace, rows)) = self.active_projection.take() else {
+            return Ok(());
+        };
+        validate_projection_rows(&namespace, &rows)?;
+        for (key, value) in &rows {
+            self.tx
+                .kv_write(FEDERATION_STATE_PRIMARY_NAMESPACE, &namespace, key, value)
+                .await?;
+        }
+        if namespace == FederationAddressAllocationState::SECONDARY_NAMESPACE {
+            sync_federation_state_indexes::<FederationAddressAllocationState>(&mut self.tx, &rows)
+                .await?;
+        } else if namespace == FederationChainObservationState::SECONDARY_NAMESPACE {
+            sync_federation_state_indexes::<FederationChainObservationState>(&mut self.tx, &rows)
+                .await?;
+        } else if namespace == FederationTransactionState::SECONDARY_NAMESPACE {
+            sync_federation_state_indexes::<FederationTransactionState>(&mut self.tx, &rows)
+                .await?;
+        }
+        self.synced_projections.insert(namespace);
+        Ok(())
+    }
+
+    /// Stream one sorted page of snapshot rows directly into the uncommitted
+    /// install transaction during Pass 1.
+    pub async fn push_snapshot_page(
+        &mut self,
+        rows: &[FederationStateSnapshotRow],
+    ) -> Result<(), Error> {
+        if self.pass_one_finished {
+            return Err(transfer_invalid(
+                "snapshot pass one already finished before page push",
+            ));
+        }
+
+        let mut page_state_keys = Vec::new();
+        let mut page_application_rows = Vec::new();
+        let mut page_proof_groups: BTreeMap<(Uuid, Option<String>), (Operation, Vec<Proof>)> =
+            BTreeMap::new();
+
+        for snapshot_row in rows {
+            let row = &snapshot_row.row;
+            if let Some(last) = &self.last_row {
+                if last >= row {
+                    return Err(transfer_invalid("snapshot rows are not strictly sorted"));
+                }
+            }
+            if snapshot_row.attachment.is_some() && row.table != PAYMENT_OBSERVATIONS {
+                return Err(transfer_invalid(
+                    "only payment observations carry attachments",
+                ));
+            }
+            self.rolling_digest = self.rolling_digest.append_materialized_row(row)?;
+            self.last_row = Some(row.clone());
+
+            if self
+                .active_projection
+                .as_ref()
+                .is_some_and(|(ns, _)| ns != &row.table)
+            {
+                self.flush_active_projection().await?;
+            }
+
+            let current_index = self.row_index;
+            self.row_index = self
+                .row_index
+                .checked_add(1)
+                .ok_or_else(|| transfer_invalid("snapshot row count exceeds u64"))?;
+
+            match row.table.as_str() {
+                BLIND_SIGNATURES => {
+                    let (blinded_message, install) = blind_signature(row)?;
+                    self.blind_sig_digest = self.blind_sig_digest.append_materialized_row(row)?;
+                    self.blind_sig_range = Some(match self.blind_sig_range {
+                        Some((start, _)) => (start, current_index + 1),
+                        None => (current_index, current_index + 1),
+                    });
+                    page_state_keys.push(match install {
+                        Some(install) => FederationMaterializedStateKeyRecord {
+                            operation_index: install
+                                .accepted_operation_index
+                                .unwrap_or(self.base_operation_index),
+                            operation_id: install.operation_id,
+                            key: FederationMaterializedStateKey::BlindSignature { blinded_message },
+                        },
+                        None => self.base_key(FederationMaterializedStateKey::BlindSignature {
+                            blinded_message,
+                        }),
+                    });
+                }
+                FROST_ROOT_PUBLIC_CONFIG => {
+                    let config = decode_payload(row)?;
+                    self.tx
+                        .add_federation_frost_root_public_config(&config)
+                        .await?;
+                }
+                FROST_APPLICATION_CONFIG => {
+                    let config = decode_payload(row)?;
+                    self.tx
+                        .add_federation_frost_application_config(&config)
+                        .await?;
+                }
+                table if is_projection_namespace(table) => {
+                    let (_, projection_rows) = self
+                        .active_projection
+                        .get_or_insert_with(|| (table.to_string(), FederationStateRows::new()));
+                    projection_rows
+                        .insert(row.key.clone(), field(row, "record")?.as_bytes().to_vec());
+                }
+                table if table.starts_with(BARK_TABLE_PREFIX) => {
+                    page_application_rows.push(row.clone());
+                }
+                COMPLETED_OPERATIONS => {
+                    let (operation_id, operation) = completed_operation(row)?;
+                    if let Some(operation) = operation {
+                        self.tx
+                            .add_completed_operation(&operation, &HashMap::new())
+                            .await?;
+                        self.operation_kinds.insert(operation_id, operation.kind());
+                    }
+                    page_state_keys.push(FederationMaterializedStateKeyRecord {
+                        operation_index: self.base_operation_index,
+                        operation_id,
+                        key: FederationMaterializedStateKey::CompletedOperation,
+                    });
+                }
+                FEDERATION_KEYSETS => {
+                    let (operation_index, operation_id, keyset) = keyset(row)?;
+                    page_state_keys.push(FederationMaterializedStateKeyRecord {
+                        operation_index,
+                        operation_id,
+                        key: FederationMaterializedStateKey::KeysetRotation {
+                            keyset: keyset.clone(),
+                        },
+                    });
+                    self.keysets.push((operation_index, operation_id, keyset));
+                }
+                MELT_QUOTES => {
+                    let (quote, install) = melt_quote(row)?;
+                    if let Some(install) = install {
+                        self.tx.add_melt_quote(install).await?;
+                    }
+                    page_state_keys
+                        .push(self.base_key(FederationMaterializedStateKey::MeltQuote { quote }));
+                }
+                MINT_QUOTES => {
+                    let (quote, install) = mint_quote(row)?;
+                    if let Some(install) = install {
+                        let mut stored = Acquired::from(install.quote.clone());
+                        self.tx.add_mint_quote(install.quote).await?;
+                        if !install.internal_settlements.is_empty() {
+                            let unit = stored.unit.clone();
+                            for (payment_id, amount) in &install.internal_settlements {
+                                stored.add_payment(
+                                    Amount::new(*amount, unit.clone()),
+                                    payment_id.clone(),
+                                    Some(0),
+                                )?;
+                            }
+                            self.tx.update_mint_quote(&mut stored).await?;
+                        }
+                        if install.amount_paid.value() > 0 || install.amount_issued.value() > 0 {
+                            self.pending_mint_quotes.insert(
+                                quote.clone(),
+                                (install.amount_paid, install.amount_issued),
+                            );
+                        }
+                    }
+                    page_state_keys
+                        .push(self.base_key(FederationMaterializedStateKey::MintQuote { quote }));
+                }
+                PAYMENT_OBSERVATIONS => {
+                    let stored = payment_observation(snapshot_row)?;
+                    self.tx
+                        .add_federation_payment_observation(
+                            &stored.record,
+                            stored.terminal_operation_index,
+                        )
+                        .await?;
+                    if stored.record.observation.context()
+                        == FederationPaymentObservationContext::MintQuote
+                    {
+                        self.mint_quote_observations
+                            .entry(stored.record.observation.quote().to_string())
+                            .or_default()
+                            .push(stored.record);
+                    }
+                }
+                PROOF_STATES => {
+                    let (y, install) = proof(row)?;
+                    if let Some(install) = install {
+                        page_proof_groups
+                            .entry((
+                                *install.operation.id(),
+                                install.quote_id.as_ref().map(ToString::to_string),
+                            ))
+                            .or_insert_with(|| {
+                                (
+                                    Operation::new(
+                                        *install.operation.id(),
+                                        install.operation.kind(),
+                                        Amount::ZERO,
+                                        Amount::ZERO,
+                                        Amount::ZERO,
+                                        None,
+                                        None,
+                                    ),
+                                    Vec::new(),
+                                )
+                            })
+                            .1
+                            .push(install.proof);
+                    }
+                    page_state_keys
+                        .push(self.base_key(FederationMaterializedStateKey::ProofState { y }));
+                }
+                _ => return Err(transfer_invalid("snapshot row names an unknown table")),
+            }
+        }
+
+        if !page_application_rows.is_empty() {
+            self.tx
+                .install_federation_application_rows(&page_application_rows)
+                .await?;
+        }
+        for ((_, quote), (operation, proofs)) in page_proof_groups {
+            let quote = quote.map(|quote| quote_id(&quote)).transpose()?;
+            let mut stored = self.tx.add_proofs(proofs, quote, &operation).await?;
+            Mint::update_proofs_state(&mut self.tx, &mut stored, State::Spent).await?;
+        }
+        if !page_state_keys.is_empty() {
+            self.tx
+                .add_federation_materialized_state_keys(&page_state_keys)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Verify the rolling digest over all Pass 1 rows, reconcile mint-quote
+    /// payment observations, and return the `[start, end)` row range of
+    /// `blind_signatures` rows that require Pass 2 signing (if any).
+    pub async fn finish_snapshot_pass_one(&mut self) -> Result<Option<(u64, u64)>, Error> {
+        if self.pass_one_finished {
+            return Err(transfer_invalid("snapshot pass one already finished"));
+        }
+        self.flush_active_projection().await?;
+        let empty_rows = FederationStateRows::new();
+        if !self
+            .synced_projections
+            .contains(FederationAddressAllocationState::SECONDARY_NAMESPACE)
+        {
+            sync_federation_state_indexes::<FederationAddressAllocationState>(
+                &mut self.tx,
+                &empty_rows,
+            )
+            .await?;
+        }
+        if !self
+            .synced_projections
+            .contains(FederationChainObservationState::SECONDARY_NAMESPACE)
+        {
+            sync_federation_state_indexes::<FederationChainObservationState>(
+                &mut self.tx,
+                &empty_rows,
+            )
+            .await?;
+        }
+        if !self
+            .synced_projections
+            .contains(FederationTransactionState::SECONDARY_NAMESPACE)
+        {
+            sync_federation_state_indexes::<FederationTransactionState>(&mut self.tx, &empty_rows)
+                .await?;
+        }
+
+        let checkpoint = self.verified.checkpoint();
+        if self.rolling_digest != checkpoint.materialized_state_digest {
+            return Err(FederationError::from(
+                FederationCheckpointError::StateTransferDigestMismatch {
+                    expected: checkpoint.materialized_state_digest,
+                    found: self.rolling_digest,
+                },
+            )
+            .into());
+        }
+
+        // Reconcile mint quotes after all payment observations have been written.
+        let pending_quotes = std::mem::take(&mut self.pending_mint_quotes);
+        let mut all_observations = std::mem::take(&mut self.mint_quote_observations);
+        let checkpoint_journal_next_index = checkpoint.journal_next_index;
+        for (quote_key, (amount_paid, amount_issued)) in pending_quotes {
+            let parsed_id = quote_id(&quote_key)?;
+            let mut stored =
+                self.tx.get_mint_quote(&parsed_id).await?.ok_or_else(|| {
+                    transfer_invalid("installed mint quote missing in transaction")
+                })?;
+            let observations = all_observations.remove(&quote_key).unwrap_or_default();
+            self.mint
+                .apply_mint_payment_observations_to_quote(
+                    &mut self.tx,
+                    &mut stored,
+                    &observations,
+                    Some(checkpoint_journal_next_index),
+                )
+                .await?;
+            if amount_paid > stored.amount_paid() {
+                let unrecorded = amount_paid
+                    .checked_sub(&stored.amount_paid())
+                    .map_err(|_| Error::AmountOverflow)?;
+                stored.add_payment(
+                    unrecorded,
+                    format!("federation:state-transfer:{quote_key}"),
+                    Some(0),
+                )?;
+                self.tx.update_mint_quote(&mut stored).await?;
+            }
+            if amount_issued.value() > 0 {
+                stored.add_issuance(amount_issued)?;
+                self.tx.update_mint_quote(&mut stored).await?;
+            }
+        }
+        // Apply any observations for zero-balance quotes (if any exist) so their
+        // payment state matches the apply path.
+        for (quote_key, observations) in all_observations {
+            let parsed_id = quote_id(&quote_key)?;
+            if let Some(mut stored) = self.tx.get_mint_quote(&parsed_id).await? {
+                self.mint
+                    .apply_mint_payment_observations_to_quote(
+                        &mut self.tx,
+                        &mut stored,
+                        &observations,
+                        Some(checkpoint_journal_next_index),
+                    )
+                    .await?;
+            }
+        }
+
+        self.effective = Some(effective_config_with_rotations(
+            &self.runtime,
+            &self.keysets,
+        )?);
+        self.pass_one_finished = true;
+        Ok(self.blind_sig_range)
+    }
+
+    /// Stream one sorted page of `blind_signatures` rows during Pass 2,
+    /// computing this member's signature shares with the rotated keyset config.
+    pub async fn push_blind_signatures_page(
+        &mut self,
+        rows: &[FederationStateSnapshotRow],
+    ) -> Result<(), Error> {
+        if !self.pass_one_finished {
+            return Err(transfer_invalid(
+                "snapshot pass one must finish before blind signature pass two",
+            ));
+        }
+        let Some((start, end)) = self.blind_sig_range else {
+            if rows.is_empty() {
+                return Ok(());
+            }
+            return Err(transfer_invalid(
+                "unexpected blind signatures page for snapshot with no blind signatures",
+            ));
+        };
+        let effective = self
+            .effective
+            .as_ref()
+            .ok_or_else(|| transfer_invalid("effective federation config missing in pass two"))?;
+
+        let mut signature_groups: BTreeMap<
+            (FederationOperationId, Option<String>),
+            Vec<BlindSignatureInstall>,
+        > = BTreeMap::new();
+
+        for snapshot_row in rows {
+            let row = &snapshot_row.row;
+            if row.table != BLIND_SIGNATURES {
+                return Err(transfer_invalid(
+                    "pass two received a non-blind-signature row",
+                ));
+            }
+            if snapshot_row.attachment.is_some() {
+                return Err(transfer_invalid(
+                    "only payment observations carry attachments",
+                ));
+            }
+            if let Some(last) = &self.pass_two_last_row {
+                if last >= row {
+                    return Err(transfer_invalid(
+                        "pass two blind signature rows are not strictly sorted",
+                    ));
+                }
+            }
+            self.pass_two_digest = self.pass_two_digest.append_materialized_row(row)?;
+            self.pass_two_last_row = Some(row.clone());
+            self.pass_two_rows_seen = self
+                .pass_two_rows_seen
+                .checked_add(1)
+                .ok_or_else(|| transfer_invalid("pass two row count overflow"))?;
+            if self.pass_two_rows_seen > end - start {
+                return Err(transfer_invalid(
+                    "pass two received more blind signature rows than pass one",
+                ));
+            }
+
+            let (_, install) = blind_signature(row)?;
+            if let Some(install) = install {
+                signature_groups
+                    .entry((
+                        install.operation_id,
+                        install.quote_id.as_ref().map(ToString::to_string),
+                    ))
+                    .or_default()
+                    .push(install);
+            }
+        }
+
+        for ((operation_id, quote), mut outputs) in signature_groups {
+            outputs.sort_by_key(|install| install.output_index);
+            let kind = self
+                .operation_kinds
+                .get(&operation_id)
+                .copied()
+                .ok_or_else(|| transfer_invalid("signed output names no completed operation"))?;
+            let operation = Operation::new(
+                operation_id.mint_operation_uuid(),
+                kind,
+                Amount::ZERO,
+                Amount::ZERO,
+                Amount::ZERO,
+                None,
+                None,
+            );
+            let mut records = Vec::with_capacity(outputs.len());
+            for install in &outputs {
+                let share_set = effective
+                    .private_config()
+                    .sign_transferred_blinded_messages(
+                        effective.public_config(),
+                        operation_id,
+                        std::slice::from_ref(&install.output),
+                    )?;
+                let share = share_set
+                    .shares
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| transfer_invalid("signing an output produced no share"))?;
+                records.push(FederationSignatureShareRecord {
+                    operation_id,
+                    accepted_operation_index: install.accepted_operation_index,
+                    consensus_evidence: None,
+                    output_index: install.output_index,
+                    member_id: share.member_id,
+                    keyset_id: share.keyset_id,
+                    amount: share.amount,
+                    blinded_secret: share.blinded_secret,
+                    share: share.share,
+                });
+            }
+            self.tx.add_federation_signature_shares(&records).await?;
+            let quote = quote.map(|quote| quote_id(&quote)).transpose()?;
+            let blinded_messages = outputs
+                .iter()
+                .map(|install| install.output.clone())
+                .collect::<Vec<_>>();
+            let signatures = records
+                .into_iter()
+                .map(super::federation_signature_share_to_blind_signature)
+                .collect::<Vec<_>>();
+            self.tx
+                .add_blinded_messages(quote.as_ref(), &blinded_messages, &operation)
+                .await?;
+            self.tx
+                .add_blind_signatures(
+                    &blinded_messages
+                        .iter()
+                        .map(|output| output.blinded_secret)
+                        .collect::<Vec<_>>(),
+                    &signatures,
+                    quote,
+                )
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Verify Pass 2 consistency (if applicable), install the validity window
+    /// and checkpoint frontier, and commit the transaction.
+    pub async fn commit(mut self, window: FederationStateTransferWindow) -> Result<(), Error> {
+        let outcome = async {
+            if !self.pass_one_finished {
+                return Err(transfer_invalid(
+                    "snapshot pass one must finish before committing state transfer",
+                ));
+            }
+            if let Some((start, end)) = self.blind_sig_range {
+                if self.pass_two_rows_seen != end - start
+                    || self.pass_two_digest != self.blind_sig_digest
+                {
+                    return Err(transfer_invalid(
+                        "pass two blind signature rows did not match pass one digest",
+                    ));
+                }
+            }
+            let checkpoint = self.verified.checkpoint();
+            let verified_window = window.verify(checkpoint)?;
+
+            if self.row_index <= FEDERATION_STATE_INSTALL_FULL_RECHECK_MAX_ROWS {
+                let installed = self.mint.state_rows_in_transaction(&mut self.tx).await?;
+                let installed_digest = federation_state_snapshot_digest(&installed)?;
+                if installed_digest != checkpoint.materialized_state_digest {
+                    return Err(Error::from(FederationError::from(
+                        FederationCheckpointError::StateTransferDigestMismatch {
+                            expected: checkpoint.materialized_state_digest,
+                            found: installed_digest,
+                        },
+                    )));
+                }
+            }
+            self.tx
+                .install_federation_state_transfer_frontier(&self.verified, &verified_window)
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        match outcome {
+            Ok(()) => self.tx.commit().await?,
+            Err(error) => {
+                self.tx.rollback().await?;
+                return Err(error);
+            }
+        }
+        let checkpoint = self.verified.checkpoint();
+        let checkpoint_id = checkpoint.id()?;
+        self.mint.rebuild_effective_federation_config(true).await?;
+        tracing::info!(
+            checkpoint = %checkpoint_id,
+            journal_next_index = checkpoint.journal_next_index,
+            rows = self.row_index,
+            "Installed federation state transfer"
+        );
+        Ok(())
+    }
+
+    /// Roll back the uncommitted state-transfer transaction on failure.
+    pub async fn abort(self) -> Result<(), Error> {
+        self.tx.rollback().await?;
+        Ok(())
+    }
+}
+
 impl Mint {
+    /// Open a streaming state-transfer install session for a quorum-signed
+    /// scheduled checkpoint on a member with no federation state yet.
+    #[instrument(skip_all)]
+    pub async fn begin_federation_state_transfer_install(
+        &self,
+        quorum: &FederationCheckpointQuorum,
+    ) -> Result<FederationStateTransferInstaller<'_>, Error> {
+        let runtime = self.federation_config().ok_or(Error::Internal)?.clone();
+        let verified = quorum.verify(runtime.public_config())?;
+        let checkpoint = verified.checkpoint();
+        if checkpoint.kind != FederationCheckpointKind::Scheduled {
+            return Err(transfer_invalid(
+                "state transfers install scheduled checkpoints only",
+            ));
+        }
+        let checkpoint_id = checkpoint.id()?;
+        let base_operation_index = checkpoint.journal_next_index.saturating_sub(1);
+        let base_operation_id = FederationOperationId::from_bytes(checkpoint_id.to_bytes());
+
+        let mut tx = self.localstore.begin_transaction().await?;
+        if let Err(err) = self.ensure_empty_federation_state(&mut tx).await {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
+        Ok(FederationStateTransferInstaller {
+            mint: self,
+            runtime,
+            verified,
+            tx,
+            base_operation_index,
+            base_operation_id,
+            rolling_digest: FederationMaterializedStateDigest::genesis(),
+            last_row: None,
+            row_index: 0,
+            blind_sig_range: None,
+            blind_sig_digest: FederationMaterializedStateDigest::genesis(),
+            keysets: Vec::new(),
+            operation_kinds: HashMap::new(),
+            active_projection: None,
+            synced_projections: BTreeSet::new(),
+            pending_mint_quotes: HashMap::new(),
+            mint_quote_observations: HashMap::new(),
+            effective: None,
+            pass_one_finished: false,
+            pass_two_digest: FederationMaterializedStateDigest::genesis(),
+            pass_two_last_row: None,
+            pass_two_rows_seen: 0,
+        })
+    }
+
     /// Install the materialized state of a scheduled checkpoint from its
     /// frozen snapshot rows, and make the checkpoint this member's trusted
     /// frontier.
@@ -403,10 +1009,10 @@ impl Mint {
     /// and conflict checks decide as the peers' do.
     /// The rows must hash to the quorum-signed materialized-state digest. They
     /// are written in one transaction, the digest is recomputed from what was
-    /// written inside that transaction, and the transaction commits only if it
-    /// equals the signed digest. The caller then restarts the federation
-    /// runtime, which starts from the checkpoint, and catches up the journal
-    /// suffix with the ordinary protocol.
+    /// written inside that transaction (for bounded snapshots), and the
+    /// transaction commits only if it equals the signed digest. The caller then
+    /// restarts the federation runtime, which starts from the checkpoint, and
+    /// catches up the journal suffix with the ordinary protocol.
     #[instrument(skip_all)]
     pub async fn install_federation_state_transfer(
         &self,
@@ -414,81 +1020,32 @@ impl Mint {
         rows: &[FederationStateSnapshotRow],
         window: FederationStateTransferWindow,
     ) -> Result<(), Error> {
-        let runtime = self.federation_config().ok_or(Error::Internal)?;
-        let verified = quorum.verify(runtime.public_config())?;
-        let checkpoint = verified.checkpoint();
-        if checkpoint.kind != FederationCheckpointKind::Scheduled {
-            return Err(transfer_invalid(
-                "state transfers install scheduled checkpoints only",
-            ));
+        let mut installer = self.begin_federation_state_transfer_install(quorum).await?;
+        if let Err(err) = installer.push_snapshot_page(rows).await {
+            let _ = installer.abort().await;
+            return Err(err);
         }
-        ensure_federation_state_snapshot_rows_sorted(rows)?;
-        let transferred = federation_state_snapshot_digest(rows)?;
-        if transferred != checkpoint.materialized_state_digest {
-            return Err(FederationError::from(
-                FederationCheckpointError::StateTransferDigestMismatch {
-                    expected: checkpoint.materialized_state_digest,
-                    found: transferred,
-                },
-            )
-            .into());
-        }
-        let window = window.verify(checkpoint)?;
-        let plan = InstallPlan::from_rows(rows)?;
-        let effective = effective_config_with_rotations(runtime, &plan.keysets)?;
-        let checkpoint_id = checkpoint.id()?;
-        // The operation that last wrote a quote, proof or signature lies
-        // below the checkpoint and is not part of the signed state. Installed
-        // registry entries name the checkpoint position instead.
-        let base_operation_index = checkpoint.journal_next_index.saturating_sub(1);
-        let base_operation_id = FederationOperationId::from_bytes(checkpoint_id.to_bytes());
-
-        let mut tx = self.localstore.begin_transaction().await?;
-        let outcome = async {
-            self.ensure_empty_federation_state(&mut tx).await?;
-            let state_keys = self
-                .write_install_plan(
-                    &mut tx,
-                    &plan,
-                    &effective,
-                    checkpoint.journal_next_index,
-                    base_operation_index,
-                    base_operation_id,
-                )
-                .await?;
-            tx.add_federation_materialized_state_keys(&state_keys)
-                .await?;
-
-            let installed = self.state_rows_in_transaction(&mut tx).await?;
-            let installed_digest = federation_state_snapshot_digest(&installed)?;
-            if installed_digest != checkpoint.materialized_state_digest {
-                return Err(Error::from(FederationError::from(
-                    FederationCheckpointError::StateTransferDigestMismatch {
-                        expected: checkpoint.materialized_state_digest,
-                        found: installed_digest,
-                    },
-                )));
+        let blind_sig_range = match installer.finish_snapshot_pass_one().await {
+            Ok(range) => range,
+            Err(err) => {
+                let _ = installer.abort().await;
+                return Err(err);
             }
-            tx.install_federation_state_transfer_frontier(&verified, &window)
-                .await?;
-            Ok(())
-        }
-        .await;
-        match outcome {
-            Ok(()) => tx.commit().await?,
-            Err(error) => {
-                tx.rollback().await?;
-                return Err(error);
+        };
+        if let Some((start, end)) = blind_sig_range {
+            let start = usize::try_from(start)
+                .map_err(|_| transfer_invalid("blind signature range start overflow"))?;
+            let end = usize::try_from(end)
+                .map_err(|_| transfer_invalid("blind signature range end overflow"))?;
+            if let Err(err) = installer
+                .push_blind_signatures_page(&rows[start..end])
+                .await
+            {
+                let _ = installer.abort().await;
+                return Err(err);
             }
         }
-        self.rebuild_effective_federation_config(true).await?;
-        tracing::info!(
-            checkpoint = %checkpoint_id,
-            journal_next_index = checkpoint.journal_next_index,
-            rows = rows.len(),
-            "Installed federation state transfer"
-        );
-        Ok(())
+        installer.commit(window).await
     }
 
     async fn ensure_empty_federation_state(
@@ -531,299 +1088,6 @@ impl Mint {
             ));
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn write_install_plan(
-        &self,
-        tx: &mut DynMintTransaction,
-        plan: &InstallPlan,
-        effective: &FederationRuntimeConfig,
-        checkpoint_journal_next_index: u64,
-        base_operation_index: u64,
-        base_operation_id: FederationOperationId,
-    ) -> Result<Vec<FederationMaterializedStateKeyRecord>, Error> {
-        let base_key = |key| FederationMaterializedStateKeyRecord {
-            operation_index: base_operation_index,
-            operation_id: base_operation_id,
-            key,
-        };
-        let mut state_keys = Vec::new();
-
-        // Member key material may already hold the FROST configs; inserting an
-        // identical config again is a no-op.
-        for config in &plan.frost_root_public_configs {
-            tx.add_federation_frost_root_public_config(config).await?;
-        }
-        for config in &plan.frost_application_configs {
-            tx.add_federation_frost_application_config(config).await?;
-        }
-        for (namespace, rows) in &plan.projections {
-            for (key, value) in rows {
-                tx.kv_write(FEDERATION_STATE_PRIMARY_NAMESPACE, namespace, key, value)
-                    .await?;
-            }
-        }
-        let empty_rows = FederationStateRows::new();
-        sync_federation_state_indexes::<FederationAddressAllocationState>(
-            tx,
-            plan.projections
-                .get(FederationAddressAllocationState::SECONDARY_NAMESPACE)
-                .unwrap_or(&empty_rows),
-        )
-        .await?;
-        sync_federation_state_indexes::<FederationChainObservationState>(
-            tx,
-            plan.projections
-                .get(FederationChainObservationState::SECONDARY_NAMESPACE)
-                .unwrap_or(&empty_rows),
-        )
-        .await?;
-        sync_federation_state_indexes::<FederationTransactionState>(
-            tx,
-            plan.projections
-                .get(FederationTransactionState::SECONDARY_NAMESPACE)
-                .unwrap_or(&empty_rows),
-        )
-        .await?;
-        if !plan.application_rows.is_empty() {
-            tx.install_federation_application_rows(&plan.application_rows)
-                .await?;
-        }
-
-        let mut operation_kinds = HashMap::new();
-        for (operation_id, operation) in &plan.completed_operations {
-            if let Some(operation) = operation {
-                tx.add_completed_operation(operation, &HashMap::new())
-                    .await?;
-                operation_kinds.insert(*operation_id, operation.kind());
-            }
-            state_keys.push(FederationMaterializedStateKeyRecord {
-                operation_index: base_operation_index,
-                operation_id: *operation_id,
-                key: FederationMaterializedStateKey::CompletedOperation,
-            });
-        }
-        for (operation_index, operation_id, keyset) in &plan.keysets {
-            state_keys.push(FederationMaterializedStateKeyRecord {
-                operation_index: *operation_index,
-                operation_id: *operation_id,
-                key: FederationMaterializedStateKey::KeysetRotation {
-                    keyset: keyset.clone(),
-                },
-            });
-        }
-
-        for stored in &plan.payment_observations {
-            tx.add_federation_payment_observation(&stored.record, stored.terminal_operation_index)
-                .await?;
-        }
-
-        // Install melt quotes before mint quotes so internal melt-to-mint
-        // settlements recorded on mint quotes resolve against their paid melt
-        // quotes while rebuilding external payment observations.
-        for (quote, install) in &plan.melt_quotes {
-            if let Some(install) = install {
-                tx.add_melt_quote(install.clone()).await?;
-            }
-            state_keys.push(base_key(FederationMaterializedStateKey::MeltQuote {
-                quote: quote.clone(),
-            }));
-        }
-
-        for (quote, install) in &plan.mint_quotes {
-            if let Some(install) = install {
-                let mut stored = Acquired::from(install.quote.clone());
-                tx.add_mint_quote(install.quote.clone()).await?;
-                if !install.internal_settlements.is_empty() {
-                    for (payment_id, amount) in &install.internal_settlements {
-                        stored.add_payment(
-                            Amount::new(*amount, install.quote.unit.clone()),
-                            payment_id.clone(),
-                            Some(0),
-                        )?;
-                    }
-                    tx.update_mint_quote(&mut stored).await?;
-                }
-                // External payments are rebuilt from the installed observations
-                // with the quorum rule the apply path uses, adding on top of
-                // any installed internal melt settlements. A terminal quote's
-                // observations may be retired below the checkpoint's floor and
-                // left out of the snapshot; the signed paid amount then stands
-                // for the external payments they recorded.
-                let observations = plan
-                    .payment_observations
-                    .iter()
-                    .filter(|stored| {
-                        stored.record.observation.context()
-                            == FederationPaymentObservationContext::MintQuote
-                            && stored.record.observation.quote() == quote
-                    })
-                    .map(|stored| stored.record.clone())
-                    .collect::<Vec<_>>();
-                self.apply_mint_payment_observations_to_quote(
-                    tx,
-                    &mut stored,
-                    &observations,
-                    Some(checkpoint_journal_next_index),
-                )
-                .await?;
-                if install.amount_paid > stored.amount_paid() {
-                    let unrecorded = install
-                        .amount_paid
-                        .checked_sub(&stored.amount_paid())
-                        .map_err(|_| Error::AmountOverflow)?;
-                    stored.add_payment(
-                        unrecorded,
-                        format!("federation:state-transfer:{quote}"),
-                        Some(0),
-                    )?;
-                    tx.update_mint_quote(&mut stored).await?;
-                }
-                // Issuing more than the rebuilt payments cover fails here.
-                if install.amount_issued.value() > 0 {
-                    stored.add_issuance(install.amount_issued.clone())?;
-                    tx.update_mint_quote(&mut stored).await?;
-                }
-            }
-            state_keys.push(base_key(FederationMaterializedStateKey::MintQuote {
-                quote: quote.clone(),
-            }));
-        }
-
-        // Proofs go in per operation, as the apply path stored them, then
-        // move to their spent state.
-        let mut proof_groups: BTreeMap<(Uuid, Option<String>), (Operation, Vec<Proof>)> =
-            BTreeMap::new();
-        for (y, install) in &plan.proofs {
-            if let Some(install) = install {
-                proof_groups
-                    .entry((
-                        *install.operation.id(),
-                        install.quote_id.as_ref().map(ToString::to_string),
-                    ))
-                    .or_insert_with(|| {
-                        (
-                            Operation::new(
-                                *install.operation.id(),
-                                install.operation.kind(),
-                                Amount::ZERO,
-                                Amount::ZERO,
-                                Amount::ZERO,
-                                None,
-                                None,
-                            ),
-                            Vec::new(),
-                        )
-                    })
-                    .1
-                    .push(install.proof.clone());
-            }
-            state_keys.push(base_key(FederationMaterializedStateKey::ProofState {
-                y: *y,
-            }));
-        }
-        for ((_, quote), (operation, proofs)) in proof_groups {
-            let quote = quote.map(|quote| quote_id(&quote)).transpose()?;
-            let mut stored = tx.add_proofs(proofs, quote, &operation).await?;
-            Mint::update_proofs_state(tx, &mut stored, State::Spent).await?;
-        }
-
-        // Each member stores its own share: recompute it from this member's
-        // key share for the output the signed rows name.
-        let mut signature_groups: BTreeMap<
-            (FederationOperationId, Option<String>),
-            Vec<&BlindSignatureInstall>,
-        > = BTreeMap::new();
-        for (blinded_message, install) in &plan.blind_signatures {
-            if let Some(install) = install {
-                signature_groups
-                    .entry((
-                        install.operation_id,
-                        install.quote_id.as_ref().map(ToString::to_string),
-                    ))
-                    .or_default()
-                    .push(install);
-            }
-            state_keys.push(match install {
-                Some(install) => FederationMaterializedStateKeyRecord {
-                    operation_index: install
-                        .accepted_operation_index
-                        .unwrap_or(base_operation_index),
-                    operation_id: install.operation_id,
-                    key: FederationMaterializedStateKey::BlindSignature {
-                        blinded_message: *blinded_message,
-                    },
-                },
-                None => base_key(FederationMaterializedStateKey::BlindSignature {
-                    blinded_message: *blinded_message,
-                }),
-            });
-        }
-        for ((operation_id, quote), mut outputs) in signature_groups {
-            outputs.sort_by_key(|install| install.output_index);
-            let kind = operation_kinds
-                .get(&operation_id)
-                .copied()
-                .ok_or_else(|| transfer_invalid("signed output names no completed operation"))?;
-            let operation = Operation::new(
-                operation_id.mint_operation_uuid(),
-                kind,
-                Amount::ZERO,
-                Amount::ZERO,
-                Amount::ZERO,
-                None,
-                None,
-            );
-            let mut records = Vec::with_capacity(outputs.len());
-            for install in &outputs {
-                let share_set = effective
-                    .private_config()
-                    .sign_transferred_blinded_messages(
-                        effective.public_config(),
-                        operation_id,
-                        std::slice::from_ref(&install.output),
-                    )?;
-                let share = share_set
-                    .shares
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| transfer_invalid("signing an output produced no share"))?;
-                records.push(FederationSignatureShareRecord {
-                    operation_id,
-                    accepted_operation_index: install.accepted_operation_index,
-                    consensus_evidence: None,
-                    output_index: install.output_index,
-                    member_id: share.member_id,
-                    keyset_id: share.keyset_id,
-                    amount: share.amount,
-                    blinded_secret: share.blinded_secret,
-                    share: share.share,
-                });
-            }
-            tx.add_federation_signature_shares(&records).await?;
-            let quote = quote.map(|quote| quote_id(&quote)).transpose()?;
-            let blinded_messages = outputs
-                .iter()
-                .map(|install| install.output.clone())
-                .collect::<Vec<_>>();
-            let signatures = records
-                .into_iter()
-                .map(super::federation_signature_share_to_blind_signature)
-                .collect::<Vec<_>>();
-            tx.add_blinded_messages(quote.as_ref(), &blinded_messages, &operation)
-                .await?;
-            tx.add_blind_signatures(
-                &blinded_messages
-                    .iter()
-                    .map(|output| output.blinded_secret)
-                    .collect::<Vec<_>>(),
-                &signatures,
-                quote,
-            )
-            .await?;
-        }
-        Ok(state_keys)
     }
 }
 

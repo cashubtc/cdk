@@ -7,10 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "federation-bark")]
 use crate::config::default_true;
-use crate::config::{
-    default_bdk_esplora_max_retries, default_bdk_esplora_parallel_requests,
-    default_bdk_request_timeout_secs, default_bdk_sync_interval_secs,
-};
+use crate::config::{default_bdk_esplora_max_retries, default_bdk_request_timeout_secs};
 
 /// Federation startup configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -172,7 +169,7 @@ pub struct FederationOnchainWallet {
     /// Esplora endpoint, required for the Esplora source.
     pub esplora_url: Option<String>,
     /// Maximum parallel Esplora requests.
-    #[serde(default = "default_bdk_esplora_parallel_requests")]
+    #[serde(default = "default_federation_onchain_esplora_parallel_requests")]
     pub esplora_parallel_requests: usize,
     /// Per-request chain backend timeout in seconds.
     #[serde(default = "default_bdk_request_timeout_secs")]
@@ -189,7 +186,7 @@ pub struct FederationOnchainWallet {
     /// Bitcoin Core RPC password.
     pub bitcoind_rpc_password: Option<String>,
     /// Seconds between local watch-only synchronization attempts.
-    #[serde(default = "default_bdk_sync_interval_secs")]
+    #[serde(default = "default_federation_onchain_sync_interval_secs")]
     pub sync_interval_secs: u64,
 }
 
@@ -219,16 +216,24 @@ impl Default for FederationOnchainWallet {
             chain_source_scope: default_federation_onchain_source_scope(),
             chain_source_id: None,
             esplora_url: None,
-            esplora_parallel_requests: default_bdk_esplora_parallel_requests(),
+            esplora_parallel_requests: default_federation_onchain_esplora_parallel_requests(),
             request_timeout_secs: default_bdk_request_timeout_secs(),
             esplora_max_retries: default_bdk_esplora_max_retries(),
             bitcoind_rpc_host: None,
             bitcoind_rpc_port: None,
             bitcoind_rpc_user: None,
             bitcoind_rpc_password: None,
-            sync_interval_secs: default_bdk_sync_interval_secs(),
+            sync_interval_secs: default_federation_onchain_sync_interval_secs(),
         }
     }
+}
+
+fn default_federation_onchain_sync_interval_secs() -> u64 {
+    5
+}
+
+fn default_federation_onchain_esplora_parallel_requests() -> usize {
+    4
 }
 
 fn default_federation_onchain_source_type() -> String {

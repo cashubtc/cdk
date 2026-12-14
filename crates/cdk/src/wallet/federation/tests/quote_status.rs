@@ -154,17 +154,7 @@ async fn federated_mint_connector_accepts_melt_quote_status_expiry_skew() {
     let advertised = advertised_keyset(&bundle);
     let mut connectors = BTreeMap::new();
 
-    let stale_member = MockMintConnector::new();
-    stale_member.set_active_keyset(advertised.clone());
-    stale_member.set_melt_quote_status_response(Ok(melt_response_without_change_with_state(
-        MeltQuoteState::Pending,
-    )));
-    connectors.insert(
-        member_id(1),
-        Arc::new(stale_member) as Arc<dyn MintConnector + Send + Sync>,
-    );
-
-    for (member_id, expiry) in [(member_id(2), 42), (member_id(3), 45)] {
+    for (member_id, expiry) in [(member_id(1), 40), (member_id(2), 42), (member_id(3), 45)] {
         let connector = MockMintConnector::new();
         connector.set_active_keyset(advertised.clone());
         let mut response = melt_response_without_change_with_state(MeltQuoteState::Unpaid);
@@ -185,6 +175,43 @@ async fn federated_mint_connector_accepts_melt_quote_status_expiry_skew() {
 
     assert_eq!(response.state(), MeltQuoteState::Unpaid);
     assert!(response.change().is_none());
+}
+
+#[tokio::test]
+async fn federated_mint_connector_prefers_pending_over_unpaid_on_split_melt_status() {
+    let bundle = threshold_bundle();
+    let advertised = advertised_keyset(&bundle);
+    let mut connectors = BTreeMap::new();
+
+    for id in [member_id(1), member_id(2)] {
+        let connector = MockMintConnector::new();
+        connector.set_active_keyset(advertised.clone());
+        connector.set_melt_quote_status_response(Ok(melt_response_without_change_with_state(
+            MeltQuoteState::Pending,
+        )));
+        connectors.insert(
+            id,
+            Arc::new(connector) as Arc<dyn MintConnector + Send + Sync>,
+        );
+    }
+    let unpaid_member = MockMintConnector::new();
+    unpaid_member.set_active_keyset(advertised);
+    unpaid_member.set_melt_quote_status_response(Ok(melt_response_without_change_with_state(
+        MeltQuoteState::Unpaid,
+    )));
+    connectors.insert(
+        member_id(3),
+        Arc::new(unpaid_member) as Arc<dyn MintConnector + Send + Sync>,
+    );
+
+    let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
+        .expect("federated mint connector");
+    let response = connector
+        .get_melt_quote_status(PaymentMethod::Known(KnownMethod::Bolt11), "melt-quote")
+        .await
+        .expect("melt quote status");
+
+    assert_eq!(response.state(), MeltQuoteState::Pending);
 }
 
 #[tokio::test]

@@ -936,4 +936,139 @@ impl FederationError {
     pub const fn too_large(kind: &'static str, actual: usize, max: usize) -> Self {
         Self::TooLarge { kind, actual, max }
     }
+
+    /// Return whether this federation error represents a deterministic
+    /// validation or state-conflict rejection rather than a transient or local
+    /// node fault.
+    ///
+    /// Every variant is matched explicitly so new variants must be classified
+    /// consciously instead of silently halting consensus apply.
+    #[must_use]
+    pub const fn is_definitive_failure(&self) -> bool {
+        match self {
+            // Deterministic validation, protocol, or ordered-state rejections.
+            Self::InvalidByteLength { .. }
+            | Self::VersionMismatch { .. }
+            | Self::TooLarge { .. }
+            | Self::InvalidSignature { .. }
+            | Self::AddressAllocationInvalid { .. }
+            | Self::AddressAllocationConflict { .. }
+            | Self::ChainObservationInvalid { .. }
+            | Self::ApplicationOperationInvalid { .. }
+            | Self::ApplicationStateInvalid { .. }
+            | Self::ApplicationInvalid { .. }
+            | Self::ApplicationFieldInvalid { .. }
+            | Self::ApplicationLabelInvalid { .. }
+            | Self::TransactionProposalInvalid { .. }
+            | Self::OperationStateInvalid { .. }
+            | Self::FrostConfigurationInvalid { .. }
+            | Self::FrostSigningInvalid { .. }
+            | Self::WalletLivenessInvalid { .. }
+            | Self::InvalidCheckpointPolicy { .. }
+            | Self::Dkg(_)
+            | Self::InvalidMemberId(_)
+            | Self::InsufficientMembers { .. }
+            | Self::InvalidThresholdParams { .. }
+            | Self::UnsafeThresholdProfile { .. }
+            | Self::InvalidPaymentObservationQuorum { .. }
+            | Self::InvalidConsensusLimit { .. }
+            | Self::MemberCountMismatch { .. }
+            | Self::MissingMember { .. }
+            | Self::UnknownMember { .. }
+            | Self::MemberIdMismatch { .. }
+            | Self::DuplicateMember { .. }
+            | Self::InvalidIdentityKeyKind { .. }
+            | Self::EmptyFederatedKeyset { .. }
+            | Self::InvalidFederatedKeysetVersion { .. }
+            | Self::UnknownFederatedKeyset { .. }
+            | Self::UnknownFederatedKeysetAmount { .. }
+            | Self::InactiveFederatedKeyset { .. }
+            | Self::EmptyTrustedDealerKeyset { .. }
+            | Self::InvalidTrustedDealerCoefficientCount { .. }
+            | Self::KeysetIdMismatch { .. }
+            | Self::FederationIdMismatch { .. }
+            | Self::MissingPublicShares { .. }
+            | Self::MissingPublicShareAmount { .. }
+            | Self::PublicShareSignerMismatch { .. }
+            | Self::AggregateKeyMismatch { .. }
+            | Self::InvalidFederationBlindedSecret { .. }
+            | Self::ConflictingOperation { .. }
+            | Self::OperationAuthorizationMissing
+            | Self::OperationSignatureVerificationFailed { .. }
+            | Self::OperationAuthorMismatch { .. }
+            | Self::UnknownOperation { .. }
+            | Self::RestReceiverMismatch { .. }
+            | Self::RestSignatureVerificationFailed { .. }
+            | Self::RestStaleSequence { .. }
+            | Self::InvalidSetup { .. }
+            | Self::InvalidSetupField { .. }
+            | Self::InvalidSetupMember { .. }
+            | Self::SetupSignatureVerificationFailed { .. }
+            | Self::SetupProposalHashMismatch { .. }
+            | Self::SetupManifestHashMismatch { .. }
+            | Self::InvalidFederationInvite { .. }
+            | Self::Hex(_)
+            | Self::Nut00(_)
+            | Self::Nut01(_)
+            | Self::Nut02(_) => true,
+
+            #[cfg(feature = "federation")]
+            Self::AddressDerivationExhausted { .. }
+            | Self::RejectedOperation { .. }
+            | Self::NegativeBalanceAudit { .. }
+            | Self::BalanceAuditAmountOverflow { .. }
+            | Self::RestBodyHashMismatch { .. }
+            | Self::RestMessageKindMismatch { .. } => true,
+
+            // Transient, transport, local-storage, or node-fault errors.
+            Self::StateRowsInvalid { .. }
+            | Self::ChainObservationStateInvalid { .. }
+            | Self::BackupManifestInvalid { .. }
+            | Self::PaymentObservationQuorumNotSatisfied { .. }
+            | Self::ConsensusQuorumUnavailable { .. }
+            | Self::RuntimeUnavailable { .. }
+            | Self::NodeAwaitingQuorum { .. }
+            | Self::NodeLagging { .. }
+            | Self::NodeCatchingUp { .. }
+            | Self::NodeHalted { .. }
+            | Self::PendingConsensusMempoolFull { .. }
+            | Self::ResponseWaiterLimitExceeded { .. }
+            | Self::PrivateIdentityMismatch { .. }
+            | Self::MissingAdvertisedFederatedKeyset { .. }
+            | Self::AdvertisedFederatedKeysetMismatch { .. }
+            | Self::MissingFederationMintInfo { .. }
+            | Self::FederationConfigDigestMismatch { .. }
+            | Self::KeysetProofOfPossessionFailed { .. }
+            | Self::UnknownPrivateKeyset { .. }
+            | Self::MissingPrivateKeyset { .. }
+            | Self::MissingSecretShare { .. }
+            | Self::SecretShareSignerMismatch { .. }
+            | Self::PrivateShareMismatch { .. }
+            | Self::SignatureShareVerificationFailed { .. }
+            | Self::SigningConfigChanged { .. }
+            | Self::CatchUpIndexMismatch { .. }
+            | Self::CatchUpNoProgress { .. }
+            | Self::JournalConflictKeysMismatch { .. }
+            | Self::JournalConsensusEvidenceMissing { .. }
+            | Self::JournalRejectionStateMismatch { .. }
+            | Self::CanonicalEncoding(_) => false,
+
+            #[cfg(feature = "federation")]
+            Self::FrostConfiguration(_)
+            | Self::FrostDerivation(_)
+            | Self::FrostSigning(_)
+            | Self::Checkpoint(_)
+            | Self::AlephBft(_)
+            | Self::BackendFailure { .. }
+            | Self::OperationPendingFinalization { .. }
+            | Self::SubmitOperationResponseMismatch { .. }
+            | Self::SignatureShareOperationMismatch { .. }
+            | Self::SigningRequiresAcceptedEntry { .. }
+            | Self::SigningOperationUnsupported { .. }
+            | Self::SigningOutputsMismatch { .. }
+            | Self::CatchUpDigestMismatch { .. }
+            | Self::CatchUpOperationIdMismatch { .. }
+            | Self::SetupPersistenceConflict { .. } => false,
+        }
+    }
 }

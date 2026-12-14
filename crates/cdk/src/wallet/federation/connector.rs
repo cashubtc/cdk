@@ -191,18 +191,18 @@ impl FederatedMintConnectorBuilder {
         if !self.pre_validated {
             self.public_config.validate()?;
         }
-        let (member_connectors, derive_cache) = match self.member_connectors {
-            Some(connectors) => (connectors, self.derive_member_cache_from_config_urls),
-            None => (
-                member_connectors_for_transport(&self.public_config, DefaultTransport::default()),
-                true,
-            ),
+        self.public_config.threshold_params.validate_bft_safety()?;
+        let member_connectors = match self.member_connectors {
+            Some(connectors) => connectors,
+            None => {
+                member_connectors_for_transport(&self.public_config, DefaultTransport::default())
+            }
         };
         FederatedMintConnector::new_with_validated_config_and_member_cache(
             self.public_config,
             member_connectors,
             self.config,
-            derive_cache,
+            false,
         )
     }
 }
@@ -226,7 +226,8 @@ where
                         transport.clone(),
                         None,
                     )
-                    .with_preserved_error_responses(),
+                    .with_preserved_error_responses()
+                    .with_federation_share_mode(),
                 ) as Arc<dyn MintConnector + Send + Sync>,
             )
         })
@@ -509,6 +510,10 @@ impl FederatedMintConnector {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl MintConnector for FederatedMintConnector {
     fn confirm_paid_melt_notification(&self) -> bool {
+        true
+    }
+
+    fn supports_federation(&self) -> bool {
         true
     }
 

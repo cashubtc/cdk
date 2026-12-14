@@ -312,32 +312,77 @@ impl FederatedMintConnector {
     ) -> Result<RestoreResponse, Error> {
         self.public_config
             .validate_blinded_restore_outputs(requested_outputs)?;
-        let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
-        let matching_responses =
-            matching_restore_response_group(requested_outputs, member_responses, threshold)?;
-        let first_response = matching_responses
-            .first()
-            .map(|(_, response)| *response)
-            .ok_or_else(|| {
-                Error::InvalidMintResponse("missing federation restore responses".to_string())
-            })?;
+        let signature_threshold =
+            usize::from(self.public_config.threshold_params.signature_threshold);
+        let consensus_threshold =
+            usize::from(self.public_config.threshold_params.consensus_threshold);
 
-        let restore_share_responses = matching_responses
-            .iter()
-            .map(|(member_id, response)| {
-                (
-                    *member_id,
-                    MintResponse {
-                        signatures: response.signatures.clone(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let aggregate = verifier.aggregate(&first_response.outputs, &restore_share_responses)?;
+        let mut valid_responders: Vec<(MemberId, &RestoreResponse)> = Vec::new();
+        let mut seen_members = std::collections::BTreeSet::new();
+        for (member_id, response) in member_responses {
+            if !seen_members.insert(*member_id) {
+                continue;
+            }
+            if validate_restore_response(requested_outputs, response, *member_id).is_ok() {
+                valid_responders.push((*member_id, response));
+            }
+        }
+
+        if valid_responders.len() < signature_threshold {
+            return Err(Error::InvalidMintResponse(format!(
+                "insufficient valid federation restore responses: required {}, received {}",
+                signature_threshold,
+                valid_responders.len()
+            )));
+        }
+
+        let mut restored_outputs = Vec::new();
+        let mut restored_signatures = Vec::new();
+        for requested_output in requested_outputs {
+            let mut per_output_shares = Vec::new();
+            for (member_id, response) in &valid_responders {
+                if let Some((_, signature)) = response
+                    .outputs
+                    .iter()
+                    .zip(response.signatures.iter())
+                    .find(|(out, _)| out.blinded_secret == requested_output.blinded_secret)
+                {
+                    per_output_shares.push((
+                        *member_id,
+                        MintResponse {
+                            signatures: vec![signature.clone()],
+                        },
+                    ));
+                }
+            }
+            if per_output_shares.len() >= signature_threshold {
+                if let Ok(aggregate) =
+                    verifier.aggregate(std::slice::from_ref(requested_output), &per_output_shares)
+                {
+                    if let Some(signature) = aggregate.signatures.into_iter().next() {
+                        restored_outputs.push(requested_output.clone());
+                        restored_signatures.push(signature);
+                    }
+                }
+            }
+        }
+
+        // Only stop early when every requested output has been cryptographically
+        // restored OR consensus_threshold distinct members have answered (so an
+        // empty/partial restore cannot be forged by a lagging/Byzantine minority).
+        let all_restored =
+            !requested_outputs.is_empty() && restored_outputs.len() == requested_outputs.len();
+        if !all_restored && valid_responders.len() < consensus_threshold {
+            return Err(Error::InvalidMintResponse(format!(
+                "awaiting consensus threshold for partial/empty federation restore: required {}, received {}",
+                consensus_threshold,
+                valid_responders.len()
+            )));
+        }
 
         Ok(RestoreResponse {
-            outputs: first_response.outputs.clone(),
-            signatures: aggregate.signatures,
+            outputs: restored_outputs,
+            signatures: restored_signatures,
         })
     }
 
@@ -346,20 +391,99 @@ impl FederatedMintConnector {
         request: &CheckStateRequest,
         member_responses: &[(MemberId, CheckStateResponse)],
     ) -> Result<CheckStateResponse, Error> {
-        let threshold = usize::from(self.public_config.threshold_params.signature_threshold);
-        let groups = group_by_view(member_responses, |(member_id, response)| {
-            validate_check_state_response(request, response, *member_id)?;
-            Ok(response.states.clone())
-        });
+        let signature_threshold =
+            usize::from(self.public_config.threshold_params.signature_threshold);
+        let consensus_threshold =
+            usize::from(self.public_config.threshold_params.consensus_threshold);
 
-        first_quorum(groups, threshold)
-            .and_then(|(_, members)| members.first().map(|(_, response)| response.clone()))
-            .ok_or_else(|| {
-                Error::InvalidMintResponse(format!(
-                    "insufficient matching federation check-state responses: required {}",
-                    threshold
-                ))
-            })
+        let mut valid_responses: Vec<&CheckStateResponse> = Vec::new();
+        let mut seen_members = std::collections::BTreeSet::new();
+        for (member_id, response) in member_responses {
+            if !seen_members.insert(*member_id) {
+                continue;
+            }
+            if validate_check_state_response(request, response, *member_id).is_ok() {
+                valid_responses.push(response);
+            }
+        }
+
+        if valid_responses.len() < consensus_threshold {
+            return Err(Error::InvalidMintResponse(format!(
+                "insufficient valid federation check-state responses: required {}, received {}",
+                consensus_threshold,
+                valid_responses.len()
+            )));
+        }
+
+        let mut states = Vec::with_capacity(request.ys.len());
+        for (idx, y) in request.ys.iter().enumerate() {
+            let mut spent_witness: Option<&cdk_common::ProofState> = None;
+            let mut spent_count = 0usize;
+            let mut pending_witness: Option<&cdk_common::ProofState> = None;
+            let mut pending_count = 0usize;
+            let mut unspent_witness: Option<&cdk_common::ProofState> = None;
+            let mut unspent_count = 0usize;
+
+            for response in &valid_responses {
+                if let Some(proof_state) = response.states.get(idx) {
+                    if proof_state.y != *y {
+                        continue;
+                    }
+                    match proof_state.state {
+                        cdk_common::State::Spent => {
+                            spent_count += 1;
+                            if spent_witness.is_none()
+                                || (spent_witness.is_some_and(|w| w.witness.is_none())
+                                    && proof_state.witness.is_some())
+                            {
+                                spent_witness = Some(proof_state);
+                            }
+                        }
+                        cdk_common::State::Pending => {
+                            pending_count += 1;
+                            if pending_witness.is_none() {
+                                pending_witness = Some(proof_state);
+                            }
+                        }
+                        cdk_common::State::Unspent
+                        | cdk_common::State::Reserved
+                        | cdk_common::State::PendingSpent => {
+                            unspent_count += 1;
+                            if unspent_witness.is_none() {
+                                unspent_witness = Some(proof_state);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Monotonic spend precedence: Spent > Pending > Unspent.
+            // Unspent requires consensus_threshold agreement so a stale/Byzantine
+            // minority cannot falsely mark spent proofs Unspent.
+            if spent_count >= signature_threshold {
+                if let Some(ps) = spent_witness {
+                    states.push(ps.clone());
+                    continue;
+                }
+            }
+            if pending_count >= signature_threshold {
+                if let Some(ps) = pending_witness {
+                    states.push(ps.clone());
+                    continue;
+                }
+            }
+            if unspent_count >= consensus_threshold {
+                if let Some(ps) = unspent_witness {
+                    states.push(ps.clone());
+                    continue;
+                }
+            }
+            return Err(Error::InvalidMintResponse(format!(
+                "insufficient matching federation check-state quorum for proof index {idx}: required consensus_threshold={consensus_threshold}"
+            )));
+        }
+
+        Ok(CheckStateResponse { states })
     }
 }
 
@@ -402,31 +526,6 @@ fn validate_signature_metadata(
     }
 
     Ok(())
-}
-
-fn matching_restore_response_group<'a>(
-    requested_outputs: &[BlindedMessage],
-    responses: &'a [(MemberId, RestoreResponse)],
-    threshold: usize,
-) -> Result<Vec<(MemberId, &'a RestoreResponse)>, Error> {
-    let groups = group_by_view(
-        responses
-            .iter()
-            .map(|(member_id, response)| (*member_id, response)),
-        |(member_id, response)| {
-            validate_restore_response(requested_outputs, response, *member_id)?;
-            Ok(response.outputs.clone())
-        },
-    );
-
-    first_quorum(groups, threshold)
-        .map(|(_, members)| members)
-        .ok_or_else(|| {
-            Error::InvalidMintResponse(format!(
-                "insufficient matching federation restore responses: required {}",
-                threshold
-            ))
-        })
 }
 
 fn validate_restore_response(

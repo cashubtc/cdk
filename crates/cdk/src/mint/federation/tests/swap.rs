@@ -1293,30 +1293,45 @@ async fn apply_federation_swap_locktime_evaluation_is_deterministic_across_wall_
             .expect("digest b"),
     );
 
-    // After locktime passes, building via swap_operation captures a
-    // deterministic evaluation_time so both members apply identically, whereas
-    // a future-forged evaluation_time is rejected at peer admission.
+    // After locktime passes, building via swap_operation_with_time_attestations
+    // captures a quorum-attested evaluation_time so both members apply
+    // identically, whereas an unattested or future-forged evaluation_time is
+    // rejected deterministically at authorization/finalization and admission.
     let future_forged = FederationSwapOperation {
         request: SwapRequest::new(
             vec![entry_input_clone(&entry)],
             vec![output_for_runtime(&runtime_config, b"future-forged-out")],
         ),
-        evaluation_time: Some(crate::util::unix_time() + 3_600),
+        evaluation_time: Some(u64::MAX),
+        evaluation_time_attestations: Vec::new(),
     };
     assert!(
         runtime_config
             .validate_federated_swap_operation_submission(&future_forged)
             .is_err(),
-        "peer admission must reject evaluation_time far in the future"
+        "peer admission must reject unattested or far-future evaluation_time"
+    );
+    let forged_env = runtime_config.operation_envelope(FederationOperation::Swap(future_forged));
+    assert!(
+        forged_env
+            .verify_authorization(runtime_config.public_config())
+            .is_err(),
+        "authorization/finalization must deterministically reject unattested evaluation_time"
     );
 
+    let peer_configs = runtime_configs();
+    let now = crate::util::unix_time();
+    let peer_attestations = peer_configs
+        .iter()
+        .map(|cfg| cfg.sign_time_attestation(now).expect("time attestation"))
+        .collect::<Vec<_>>();
     let after_output = output_for_runtime(&runtime_config, b"locktime-after-out");
     let after_env = runtime_config
-        .swap_operation(SwapRequest::new(
-            vec![entry_input_clone(&entry)],
-            vec![after_output],
-        ))
-        .expect("refund swap after locktime succeeds at builder");
+        .swap_operation_with_time_attestations(
+            SwapRequest::new(vec![entry_input_clone(&entry)], vec![after_output]),
+            peer_attestations,
+        )
+        .expect("refund swap after locktime succeeds with quorum time attestations");
     match &after_env.operation {
         FederationOperation::Swap(op) => assert!(
             op.evaluation_time.is_some(),

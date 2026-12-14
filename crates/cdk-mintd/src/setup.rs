@@ -673,9 +673,20 @@ impl crate::config::Bdk {
                 let esplora_url = self.esplora_url.clone().ok_or_else(|| {
                     anyhow::anyhow!("BDK esplora_url must be set when chain_source_type is esplora")
                 })?;
+                let parallel_requests = self
+                    .esplora_parallel_requests
+                    .clamp(1, cdk_bdk::MAX_ESPLORA_PARALLEL_REQUESTS);
+                if parallel_requests != self.esplora_parallel_requests {
+                    tracing::warn!(
+                        configured = self.esplora_parallel_requests,
+                        clamped = parallel_requests,
+                        max = cdk_bdk::MAX_ESPLORA_PARALLEL_REQUESTS,
+                        "Clamping BDK esplora_parallel_requests to supported range"
+                    );
+                }
                 cdk_bdk::ChainSource::Esplora(cdk_bdk::EsploraConfig {
                     url: esplora_url,
-                    parallel_requests: self.esplora_parallel_requests.max(1),
+                    parallel_requests,
                     request_timeout_secs: self.request_timeout_secs,
                     max_retries: self.esplora_max_retries,
                 })

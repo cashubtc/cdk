@@ -535,6 +535,9 @@ pub(super) async fn persist_pending_onchain_intent(
         ));
     }
     let application = runtime.cdk_onchain_application()?;
+    if quote.unit != cdk_common::CurrencyUnit::Sat {
+        return Err(invalid("FROST on-chain melt quotes must use sat units"));
+    }
     let unchecked = Address::<NetworkUnchecked>::from_str(address)
         .map_err(|_| invalid("on-chain melt destination address is invalid"))?;
     let destination = unchecked
@@ -563,6 +566,9 @@ pub(super) async fn persist_pending_onchain_intent(
             policy_version: application.fee_policy_version,
         },
     )?;
+    let policy =
+        super::FederationOnchainTransactionPolicy::for_version(application.fee_policy_version)?;
+    policy.validate_onchain_payment_intent(&intent)?;
     add_pending_federation_onchain_intent_in_tx(
         transaction,
         FederationOnchainPaymentIntentRecord::pending(intent)?,

@@ -89,6 +89,48 @@ pub struct FederationNode {
 }
 
 impl FederationNode {
+    /// Collect fresh member-signed wall-clock attestations from online peers
+    /// to support locktime-gated Swap/Melt operations without trusting a single
+    /// member's clock.
+    pub async fn collect_federation_time_attestations(
+        &self,
+    ) -> Result<Vec<cdk_common::federation::FederationTimeAttestation>, cdk::Error> {
+        let Some(runtime_config) = self.mint.federation_config() else {
+            return Ok(Vec::new());
+        };
+        let local_member = runtime_config.member_id();
+        let peers: Vec<_> = runtime_config
+            .public_config()
+            .members
+            .values()
+            .filter(|member| member.member_id != local_member)
+            .cloned()
+            .collect();
+        let Ok(client) = self.federation.peer_client() else {
+            return Ok(Vec::new());
+        };
+        let futures = peers.into_iter().map(|peer| {
+            let client = client.clone();
+            async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    client.peer_status(&peer),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => status.time_attestation,
+                    _ => None,
+                }
+            }
+        });
+        let attestations = futures::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(attestations)
+    }
+
     #[cfg(any(feature = "federation-bdk", feature = "federation-bark"))]
     fn local_descriptor_wallet(
         &self,

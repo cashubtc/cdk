@@ -766,14 +766,11 @@ impl Bdk {
             ));
         }
 
-        if !(1..=cdk_bdk::MAX_ESPLORA_PARALLEL_REQUESTS).contains(&self.esplora_parallel_requests) {
-            return Err(format!(
-                "BDK esplora_parallel_requests must be between 1 and {}",
-                cdk_bdk::MAX_ESPLORA_PARALLEL_REQUESTS
-            ));
-        }
-
-        if self.esplora_max_retries > cdk_bdk::MAX_ESPLORA_MAX_RETRIES {
+        let is_esplora = self
+            .chain_source_type
+            .as_deref()
+            .is_some_and(|source| source.eq_ignore_ascii_case("esplora"));
+        if is_esplora && self.esplora_max_retries > cdk_bdk::MAX_ESPLORA_MAX_RETRIES {
             return Err(format!(
                 "BDK esplora_max_retries must not exceed {}",
                 cdk_bdk::MAX_ESPLORA_MAX_RETRIES
@@ -801,14 +798,14 @@ fn default_bdk_min_send_amount_sat() -> u64 {
     546
 }
 
-#[cfg(any(feature = "bdk", feature = "federation"))]
-pub(crate) fn default_bdk_sync_interval_secs() -> u64 {
-    5
+#[cfg(feature = "bdk")]
+fn default_bdk_sync_interval_secs() -> u64 {
+    30
 }
 
-#[cfg(any(feature = "bdk", feature = "federation"))]
-pub(crate) fn default_bdk_esplora_parallel_requests() -> usize {
-    4
+#[cfg(feature = "bdk")]
+fn default_bdk_esplora_parallel_requests() -> usize {
+    1
 }
 
 #[cfg(feature = "bdk")]
@@ -3157,10 +3154,10 @@ fn federated_bark_maintenance_defaults_to_refresh_without_exit() {
 
 #[cfg(feature = "bdk")]
 #[test]
-fn bdk_config_defaults_use_tuned_sync_and_esplora_parallelism() {
+fn bdk_config_defaults_use_conservative_standalone_sync_and_esplora_parallelism() {
     let defaulted = Bdk::default();
-    assert_eq!(defaulted.esplora_parallel_requests, 4);
-    assert_eq!(defaulted.sync_interval_secs, 5);
+    assert_eq!(defaulted.esplora_parallel_requests, 1);
+    assert_eq!(defaulted.sync_interval_secs, 30);
     assert!(
         (1..=cdk_bdk::MAX_ESPLORA_PARALLEL_REQUESTS).contains(&defaulted.esplora_parallel_requests)
     );
@@ -3168,8 +3165,8 @@ fn bdk_config_defaults_use_tuned_sync_and_esplora_parallelism() {
 
     let deserialized =
         serde_json::from_value::<Bdk>(serde_json::json!({})).expect("minimal BDK config");
-    assert_eq!(deserialized.esplora_parallel_requests, 4);
-    assert_eq!(deserialized.sync_interval_secs, 5);
+    assert_eq!(deserialized.esplora_parallel_requests, 1);
+    assert_eq!(deserialized.sync_interval_secs, 30);
 }
 
 #[cfg(feature = "federation")]

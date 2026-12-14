@@ -32,9 +32,9 @@ use crate::consensus::aleph_bft_network::{
     run_cdk_aleph_bft_network_pump, CdkAlephBftNetworkInboundHandle, CdkAlephBftNetworkPumpConfig,
 };
 use crate::consensus::aleph_bft_runtime::{
-    CdkAlephBftActivityHint, CdkAlephBftFinalizedUnit, CdkAlephBftKeychain, CdkAlephBftNetwork,
-    CdkAlephBftNetworkData, CdkAlephBftReplayReadiness, CdkAlephBftSessionIo,
-    CdkAlephBftTokioSpawnHandle, CDK_ALEPH_BFT_NETWORK_ACTIVITY_GRACE,
+    aleph_bft_session_cut_round, CdkAlephBftActivityHint, CdkAlephBftFinalizedUnitsReceiver,
+    CdkAlephBftKeychain, CdkAlephBftNetwork, CdkAlephBftNetworkData, CdkAlephBftReplayReadiness,
+    CdkAlephBftSessionIo, CdkAlephBftTokioSpawnHandle, CDK_ALEPH_BFT_NETWORK_ACTIVITY_GRACE,
 };
 use crate::is_retryable_federation_apply_error;
 use crate::network::peer_client::FederationRestPeerClient;
@@ -191,30 +191,43 @@ impl Default for FederationAlephBftLiveSessionOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AlephBftSessionCompletion {
-    Completed,
+    /// The session finalized the deterministic cut round without backup I/O failure.
+    CompletedCutRound,
+    /// The supervisor explicitly requested shutdown (e.g., stop or catch-up).
+    StoppedByRequest,
+    /// The backup writer recorded a storage failure and AlephBFT exited early.
+    BackupWriteFailed(String),
+    /// The root session task or an essential spawned task panicked.
     Panicked,
-    /// The upstream session returned before termination was requested. Its
-    /// only early return is an undecodable or inconsistent stored backup, so
-    /// this must not be treated as a clean completion.
-    ExitedEarly,
+    /// The session exited before finalizing any units on a stored backup (or empty start).
+    ExitedEarlyUnusableBackup,
+    /// The session returned mid-session before reaching the deterministic cut round.
+    ExitedEarlyMidSession,
 }
 
 fn classify_aleph_bft_session_completion(
+    cut_round_reached: bool,
     termination_requested: bool,
+    backup_writer_error: Option<String>,
     backup_chunks_at_start: usize,
     persisted_chunks: usize,
     saw_finalized_unit: bool,
 ) -> AlephBftSessionCompletion {
-    if termination_requested
-        || persisted_chunks > backup_chunks_at_start
-        || (backup_chunks_at_start > 0 && saw_finalized_unit)
-    {
-        AlephBftSessionCompletion::Completed
-    } else {
-        AlephBftSessionCompletion::ExitedEarly
+    if termination_requested {
+        return AlephBftSessionCompletion::StoppedByRequest;
     }
+    if let Some(err) = backup_writer_error {
+        return AlephBftSessionCompletion::BackupWriteFailed(err);
+    }
+    if cut_round_reached {
+        return AlephBftSessionCompletion::CompletedCutRound;
+    }
+    if persisted_chunks == backup_chunks_at_start && !saw_finalized_unit {
+        return AlephBftSessionCompletion::ExitedEarlyUnusableBackup;
+    }
+    AlephBftSessionCompletion::ExitedEarlyMidSession
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -786,7 +799,8 @@ where
         options
     };
     let activity_hint = CdkAlephBftActivityHint::default();
-    let session_io = CdkAlephBftSessionIo::from_db(
+    let cut_round = aleph_bft_session_cut_round(options.max_round);
+    let session_io = CdkAlephBftSessionIo::from_db_with_cut_round(
         Arc::clone(&consensus),
         Arc::clone(&db),
         session_id,
@@ -794,9 +808,11 @@ where
         activity_hint.clone(),
         keychain.clone(),
         options.aleph_bft_channel_capacity,
+        cut_round,
     )
     .await?;
     let replay_readiness = session_io.replay_readiness();
+    let cut_round_reached = session_io.cut_round_reached();
     let pending_activity_operation_ids = pending_aleph_bft_operation_ids(&db, session_id).await?;
     let (local_io, finalized_units, backup_writer, backup_chunks_at_start) =
         session_io.into_parts();
@@ -867,7 +883,9 @@ where
                 AlephBftSessionCompletion::Panicked
             }
             Ok(()) => classify_aleph_bft_session_completion(
+                cut_round_reached.load(Ordering::Acquire),
                 session_termination_requested.load(Ordering::Acquire),
+                backup_writer.last_error(),
                 backup_chunks_at_start,
                 backup_writer.persisted_chunks(),
                 session_replay_readiness.saw_finalized_unit(),
@@ -1336,7 +1354,11 @@ fn aleph_bft_config(
             node_index,
             session_id,
             options.max_round,
-            cdk_aleph_bft_delay_config_with_activity(activity_hint, options.active_unit_interval),
+            cdk_aleph_bft_delay_config_with_activity(
+                activity_hint,
+                options.active_unit_interval,
+                aleph_bft_session_cut_round(options.max_round),
+            ),
             options.time_to_reach_max_round,
         ),
     };
@@ -1344,13 +1366,15 @@ fn aleph_bft_config(
 }
 
 fn aleph_bft_live_session_options_for_startup(
-    options: FederationAlephBftLiveSessionOptions,
+    mut options: FederationAlephBftLiveSessionOptions,
     session_id: u64,
-    has_existing_session_backup: bool,
+    _has_existing_session_backup: bool,
 ) -> FederationAlephBftLiveSessionOptions {
-    if options.automatic_rotation_limit.is_some() && (session_id > 0 || has_existing_session_backup)
-    {
-        return options.without_sync_warmup_round_cap();
+    if let Some(limit) = options.automatic_rotation_limit {
+        if session_id >= limit as u64 {
+            return options.without_sync_warmup_round_cap();
+        }
+        options.automatic_rotation_limit = Some(limit.saturating_sub(session_id as usize));
     }
 
     options
@@ -1361,19 +1385,22 @@ fn cdk_aleph_bft_delay_config() -> DelayConfig {
     cdk_aleph_bft_delay_config_with_activity(
         CdkAlephBftActivityHint::default(),
         FederationPeerSyncConfig::default().aleph_bft_active_unit_interval,
+        aleph_bft_session_cut_round(CDK_ALEPH_BFT_MAX_ROUND),
     )
 }
 
 fn cdk_aleph_bft_delay_config_with_activity(
     activity_hint: CdkAlephBftActivityHint,
     active_unit_interval: Duration,
+    cut_round: u16,
 ) -> DelayConfig {
     let mut delay_config = default_delay_config();
     let startup_unit_creation_delay = (delay_config.unit_creation_delay)(0);
+    let cut_round = usize::from(cut_round);
     delay_config.unit_creation_delay = Arc::new(move |round| {
         if round == 0 {
             startup_unit_creation_delay
-        } else if activity_hint.is_active() {
+        } else if round >= cut_round || activity_hint.is_active() {
             active_unit_interval
         } else if round > CDK_ALEPH_BFT_IDLE_SLOWDOWN_AFTER_ROUND {
             CDK_ALEPH_BFT_IDLE_UNIT_CREATION_DELAY
@@ -1427,7 +1454,7 @@ where
             }
         }
         match event {
-            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::Completed) => {
+            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::CompletedCutRound) => {
                 if !options.automatic_rotation_enabled() {
                     halt_federation_aleph_bft_generation(
                         &state,
@@ -1466,6 +1493,24 @@ where
                     .await;
                 }
             }
+            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::StoppedByRequest) => {
+                tracing::debug!(
+                    completed_session,
+                    generation,
+                    "AlephBFT live session stopped by explicit shutdown request"
+                );
+            }
+            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::BackupWriteFailed(err)) => {
+                let reason = format!("stopped after a session backup write failure: {err}");
+                halt_federation_aleph_bft_generation(
+                    &state,
+                    completed_session,
+                    FederationAlephBftHaltTarget::Generation(generation),
+                    &reason,
+                    true,
+                )
+                .await;
+            }
             AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::Panicked) => {
                 halt_federation_aleph_bft_generation(
                     &state,
@@ -1476,13 +1521,25 @@ where
                 )
                 .await;
             }
-            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::ExitedEarly) => {
+            AlephBftEssentialTaskEvent::Root(
+                AlephBftSessionCompletion::ExitedEarlyUnusableBackup,
+            ) => {
                 quarantine_federation_aleph_bft_session_backup(&state, completed_session).await;
                 stop_federation_aleph_bft_generation_for_backup_recovery(
                     &state,
                     completed_session,
                     generation,
                     "exited early on unusable stored backup; quarantined the bytes for peer recovery",
+                )
+                .await;
+            }
+            AlephBftEssentialTaskEvent::Root(AlephBftSessionCompletion::ExitedEarlyMidSession) => {
+                halt_federation_aleph_bft_generation(
+                    &state,
+                    completed_session,
+                    FederationAlephBftHaltTarget::Generation(generation),
+                    "exited before reaching the deterministic session cut round",
+                    true,
                 )
                 .await;
             }
@@ -1956,7 +2013,7 @@ where
 
 async fn run_federation_aleph_bft_finalized_unit_apply_loop(
     state: FederationNode,
-    mut finalized_units: tokio::sync::mpsc::Receiver<CdkAlephBftFinalizedUnit>,
+    mut finalized_units: CdkAlephBftFinalizedUnitsReceiver,
     fail_next_finalized_payload_apply: bool,
 ) -> Result<FinalizedUnitApplyLoopExit, cdk::Error> {
     while let Some(finalized_unit) = finalized_units.recv().await {
@@ -2240,7 +2297,7 @@ mod tests {
     }
 
     #[test]
-    fn aleph_bft_live_session_startup_round_cap_is_fresh_session_only() {
+    fn aleph_bft_live_session_startup_round_cap_preserves_in_flight_session_across_restart() {
         let options = FederationAlephBftLiveSessionOptions::default()
             .with_max_round(8)
             .with_automatic_rotation_limit(1);
@@ -2249,14 +2306,14 @@ mod tests {
         assert_eq!(fresh_options.max_round(), 8);
         assert_eq!(fresh_options.automatic_rotation_limit(), Some(1));
 
+        // Restarting mid-session with an existing backup must keep the same max_round
+        // so all members agree on the deterministic cut round.
         let backup_recovered_options =
             aleph_bft_live_session_options_for_startup(options.clone(), 0, true);
-        assert_eq!(
-            backup_recovered_options.max_round(),
-            CDK_ALEPH_BFT_MAX_ROUND
-        );
-        assert_eq!(backup_recovered_options.automatic_rotation_limit(), None);
+        assert_eq!(backup_recovered_options.max_round(), 8);
+        assert_eq!(backup_recovered_options.automatic_rotation_limit(), Some(1));
 
+        // Sessions at or past the warmup rotation limit use the production round cap.
         let later_session_options = aleph_bft_live_session_options_for_startup(options, 1, false);
         assert_eq!(later_session_options.max_round(), CDK_ALEPH_BFT_MAX_ROUND);
         assert_eq!(later_session_options.automatic_rotation_limit(), None);
@@ -2305,8 +2362,11 @@ mod tests {
     fn aleph_bft_live_session_activity_hint_keeps_tail_rounds_on_active_cadence() {
         let activity_hint = CdkAlephBftActivityHint::default();
         let active_unit_interval = Duration::from_millis(123);
-        let delay_config =
-            cdk_aleph_bft_delay_config_with_activity(activity_hint.clone(), active_unit_interval);
+        let delay_config = cdk_aleph_bft_delay_config_with_activity(
+            activity_hint.clone(),
+            active_unit_interval,
+            aleph_bft_session_cut_round(CDK_ALEPH_BFT_MAX_ROUND),
+        );
         let default_delay_config = default_delay_config();
         let early_round = CDK_ALEPH_BFT_IDLE_SLOWDOWN_AFTER_ROUND;
         let idle_early_delay = (delay_config.unit_creation_delay)(early_round);
@@ -2665,34 +2725,50 @@ mod tests {
     }
 
     #[test]
-    fn session_completion_classifier_distinguishes_completed_backup_replay_from_corrupt_early_exit()
-    {
-        // Explicit termination request always completes cleanly.
+    fn session_completion_classifier_distinguishes_cut_round_completion_from_early_exits() {
+        // Explicit termination request never rotates or halts.
         assert_eq!(
-            classify_aleph_bft_session_completion(true, 0, 0, false),
-            AlephBftSessionCompletion::Completed
+            classify_aleph_bft_session_completion(false, true, None, 0, 0, false),
+            AlephBftSessionCompletion::StoppedByRequest
         );
-        // Writing new backup chunks means the session ran to max_round.
+        // A recorded backup write error halts instead of rotating, even if chunks grew.
         assert_eq!(
-            classify_aleph_bft_session_completion(false, 4, 5, false),
-            AlephBftSessionCompletion::Completed
+            classify_aleph_bft_session_completion(
+                true,
+                false,
+                Some("disk full".to_string()),
+                4,
+                5,
+                true,
+            ),
+            AlephBftSessionCompletion::BackupWriteFailed("disk full".to_string())
         );
-        // Replaying a valid already-completed session backup emits finalized
-        // units without writing new chunks and must rotate instead of quarantining.
+        // Reaching the deterministic cut round without backup error completes cleanly.
         assert_eq!(
-            classify_aleph_bft_session_completion(false, 11, 11, true),
-            AlephBftSessionCompletion::Completed
+            classify_aleph_bft_session_completion(true, false, None, 4, 5, true),
+            AlephBftSessionCompletion::CompletedCutRound
+        );
+        // Replaying a valid already-completed session backup reaches cut_round without
+        // writing new chunks and rotates instead of quarantining.
+        assert_eq!(
+            classify_aleph_bft_session_completion(true, false, None, 11, 11, true),
+            AlephBftSessionCompletion::CompletedCutRound
+        );
+        // Writing new backup chunks without reaching cut_round must NOT rotate.
+        assert_eq!(
+            classify_aleph_bft_session_completion(false, false, None, 4, 5, true),
+            AlephBftSessionCompletion::ExitedEarlyMidSession
         );
         // Corrupted backup bytes fail inside backup load before any finalized
-        // unit is delivered and must remain ExitedEarly so quarantine runs.
+        // unit is delivered and must remain ExitedEarlyUnusableBackup so quarantine runs.
         assert_eq!(
-            classify_aleph_bft_session_completion(false, 1, 1, false),
-            AlephBftSessionCompletion::ExitedEarly
+            classify_aleph_bft_session_completion(false, false, None, 1, 1, false),
+            AlephBftSessionCompletion::ExitedEarlyUnusableBackup
         );
-        // Zero-chunk degenerate exit remains ExitedEarly.
+        // Zero-chunk degenerate exit remains ExitedEarlyUnusableBackup.
         assert_eq!(
-            classify_aleph_bft_session_completion(false, 0, 0, false),
-            AlephBftSessionCompletion::ExitedEarly
+            classify_aleph_bft_session_completion(false, false, None, 0, 0, false),
+            AlephBftSessionCompletion::ExitedEarlyUnusableBackup
         );
     }
 }

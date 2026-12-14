@@ -207,14 +207,33 @@ pub fn federation_bark_next_actor(
     current_actor: MemberId,
 ) -> Result<MemberId> {
     let members = config.members.keys().copied().collect::<Vec<_>>();
-    let current_index = members
-        .iter()
-        .position(|member| *member == current_actor)
-        .ok_or_else(|| invalid_bark("current Bark actor is not a federation member"))?;
-    if members.len() < 2 {
+    federation_bark_next_actor_from_candidates(&members, current_actor)
+}
+
+/// Select the next deterministic execution actor after `current_actor` from
+/// an explicit candidate subset (for example, members that acknowledged a
+/// receive preimage).
+pub fn federation_bark_next_actor_from_candidates(
+    candidates: &[MemberId],
+    current_actor: MemberId,
+) -> Result<MemberId> {
+    let mut members = candidates.to_vec();
+    members.sort_unstable();
+    members.dedup();
+    if members.is_empty() {
+        return Err(invalid_bark("Bark actor failover has no candidates"));
+    }
+    if members.len() == 1 && members[0] == current_actor {
         return Err(invalid_bark("Bark actor failover requires another member"));
     }
-    Ok(members[(current_index + 1) % members.len()])
+    match members.iter().position(|member| *member == current_actor) {
+        Some(current_index) => Ok(members[(current_index + 1) % members.len()]),
+        None => Ok(members
+            .iter()
+            .copied()
+            .find(|member| *member > current_actor)
+            .unwrap_or(members[0])),
+    }
 }
 
 /// Return whether one accepted action head authorizes the exact custody attempt.

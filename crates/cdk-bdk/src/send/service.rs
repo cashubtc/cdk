@@ -26,6 +26,7 @@ impl CdkBdk {
                     intent.intent_id,
                     err
                 );
+                continue;
             }
 
             if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {

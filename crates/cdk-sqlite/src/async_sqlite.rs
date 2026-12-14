@@ -1,10 +1,11 @@
 //! Simple SQLite
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cdk_common::database::Error;
 use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, DatabaseTransaction};
 use cdk_sql_common::run_db_operation_sync;
-use cdk_sql_common::stmt::{query, Column, SqlPart, Statement};
+use cdk_sql_common::stmt::{Column, SqlPart, Statement};
 use rusqlite::{ffi, CachedStatement, Connection, Error as SqliteError, ErrorCode};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -16,15 +17,21 @@ pub struct AsyncSqlite {
     inner: Mutex<Connection>,
     write_gate: Arc<Mutex<()>>,
     transaction_guard: Option<OwnedMutexGuard<()>>,
+    stale: Arc<AtomicBool>,
 }
 
 impl AsyncSqlite {
-    pub fn new(inner: Connection, write_gate: Arc<Mutex<()>>) -> Self {
+    pub fn new(inner: Connection, write_gate: Arc<Mutex<()>>, stale: Arc<AtomicBool>) -> Self {
         Self {
             inner: inner.into(),
             write_gate,
             transaction_guard: None,
+            stale,
         }
+    }
+
+    fn mark_stale(&self) {
+        self.stale.store(true, Ordering::SeqCst);
     }
 
     fn get_stmt<'a>(
@@ -93,33 +100,48 @@ pub struct SQLiteTransactionHandler;
 impl DatabaseTransaction<AsyncSqlite> for SQLiteTransactionHandler {
     /// Consumes the current transaction committing the changes
     async fn commit(conn: &mut AsyncSqlite) -> Result<(), Error> {
-        conn.execute_without_write_gate(query("COMMIT")?).await?;
-        conn.transaction_guard.take();
-        Ok(())
+        let sqlite = conn.inner.get_mut();
+        let result =
+            run_db_operation_sync("COMMIT", || sqlite.execute_batch("COMMIT"), to_sqlite_error);
+        if result.is_ok() || sqlite.is_autocommit() {
+            conn.transaction_guard.take();
+        }
+        result
     }
 
     /// Begin a transaction
     async fn begin(conn: &mut AsyncSqlite) -> Result<(), Error> {
         let guard = Arc::clone(&conn.write_gate).lock_owned().await;
+        let sqlite = conn.inner.get_mut();
+        run_db_operation_sync(
+            "BEGIN IMMEDIATE",
+            || sqlite.execute_batch("BEGIN IMMEDIATE"),
+            to_sqlite_error,
+        )?;
         conn.transaction_guard = Some(guard);
-
-        match conn
-            .execute_without_write_gate(query("BEGIN IMMEDIATE")?)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                conn.transaction_guard.take();
-                Err(err)
-            }
-        }
+        Ok(())
     }
 
     /// Consumes the transaction rolling back all changes
     async fn rollback(conn: &mut AsyncSqlite) -> Result<(), Error> {
-        conn.execute_without_write_gate(query("ROLLBACK")?).await?;
-        conn.transaction_guard.take();
-        Ok(())
+        let sqlite = conn.inner.get_mut();
+        if sqlite.is_autocommit() {
+            conn.transaction_guard.take();
+            return Ok(());
+        }
+
+        let result = run_db_operation_sync(
+            "ROLLBACK",
+            || sqlite.execute_batch("ROLLBACK"),
+            to_sqlite_error,
+        );
+        if result.is_ok() || sqlite.is_autocommit() {
+            conn.transaction_guard.take();
+        } else {
+            conn.mark_stale();
+            conn.transaction_guard.take();
+        }
+        result
     }
 
     fn rollback_on_drop(conn: &mut AsyncSqlite) -> Result<bool, Error> {
@@ -128,15 +150,24 @@ impl DatabaseTransaction<AsyncSqlite> for SQLiteTransactionHandler {
         }
 
         let sqlite = conn.inner.get_mut();
+        if sqlite.is_autocommit() {
+            conn.transaction_guard.take();
+            return Ok(true);
+        }
+
         let result = run_db_operation_sync(
             "ROLLBACK",
             || sqlite.execute_batch("ROLLBACK"),
             to_sqlite_error,
         );
-        if result.is_ok() {
+        if result.is_ok() || sqlite.is_autocommit() {
             conn.transaction_guard.take();
+            return Ok(true);
         }
-        result.map(|_| true)
+
+        conn.mark_stale();
+        conn.transaction_guard.take();
+        Ok(true)
     }
 }
 
@@ -273,5 +304,90 @@ mod tests {
     fn sqlite_non_contention_error_remains_database_error() {
         let error = SqliteError::SqliteFailure(ffi::Error::new(ffi::SQLITE_IOERR), None);
         assert!(matches!(to_sqlite_error(error), Error::Database(_)));
+    }
+
+    #[tokio::test]
+    async fn rollback_after_autocommit_releases_write_gate() {
+        let write_gate = Arc::new(Mutex::new(()));
+        let stale = Arc::new(AtomicBool::new(false));
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let mut async_conn = AsyncSqlite::new(conn, Arc::clone(&write_gate), stale);
+
+        SQLiteTransactionHandler::begin(&mut async_conn)
+            .await
+            .expect("begin succeeds");
+        // Simulate SQLite auto-rollback leaving the connection in autocommit mode.
+        async_conn
+            .inner
+            .get_mut()
+            .execute_batch("ROLLBACK")
+            .expect("raw rollback");
+
+        SQLiteTransactionHandler::rollback(&mut async_conn)
+            .await
+            .expect("rollback releases guard cleanly");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            SQLiteTransactionHandler::begin(&mut async_conn),
+        )
+        .await
+        .expect("begin should not deadlock")
+        .expect("subsequent begin succeeds");
+        SQLiteTransactionHandler::rollback(&mut async_conn)
+            .await
+            .expect("cleanup rollback");
+    }
+
+    #[tokio::test]
+    async fn rollback_on_drop_after_autocommit_releases_write_gate() {
+        let write_gate = Arc::new(Mutex::new(()));
+        let stale = Arc::new(AtomicBool::new(false));
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let mut async_conn = AsyncSqlite::new(conn, Arc::clone(&write_gate), stale);
+
+        SQLiteTransactionHandler::begin(&mut async_conn)
+            .await
+            .expect("begin succeeds");
+        async_conn
+            .inner
+            .get_mut()
+            .execute_batch("ROLLBACK")
+            .expect("raw rollback");
+
+        assert!(SQLiteTransactionHandler::rollback_on_drop(&mut async_conn)
+            .expect("rollback_on_drop succeeds"));
+        assert!(write_gate.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_begin_does_not_leak_write_gate() {
+        let write_gate = Arc::new(Mutex::new(()));
+        let stale = Arc::new(AtomicBool::new(false));
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let mut async_conn = AsyncSqlite::new(conn, Arc::clone(&write_gate), stale);
+
+        let held_guard = Arc::clone(&write_gate).lock_owned().await;
+        {
+            let begin_fut = SQLiteTransactionHandler::begin(&mut async_conn);
+            tokio::pin!(begin_fut);
+            // Poll once while write_gate is held, then drop to simulate cancellation.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(std::future::Future::poll(begin_fut.as_mut(), &mut cx).is_pending());
+        }
+        drop(held_guard);
+
+        assert!(async_conn.transaction_guard.is_none());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            SQLiteTransactionHandler::begin(&mut async_conn),
+        )
+        .await
+        .expect("begin should not deadlock")
+        .expect("begin succeeds after cancellation");
+        SQLiteTransactionHandler::rollback(&mut async_conn)
+            .await
+            .expect("cleanup rollback");
     }
 }

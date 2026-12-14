@@ -386,7 +386,15 @@ async fn advance_federated_bark_mint_quote_inner(
                 )
             }) =>
         {
-            advance_receive_claim_execution(state, &projection, &action, &intent, prepared).await
+            advance_receive_claim_execution(
+                state,
+                &projection,
+                &action,
+                &intent,
+                prepared,
+                observer_fallback_round,
+            )
+            .await
         }
         FederationBarkSemanticPhase::ReceiveClaimed => {
             advance_receive_claimed_evidence(
@@ -591,6 +599,7 @@ async fn advance_receive_claim_execution(
     action: &FederationBarkActionRecord,
     intent: &FederationBarkReceiveIntent,
     prepared: &FederationBarkReceivePrepared,
+    observer_fallback_round: u32,
 ) -> Result<FederationPaymentAdvancement, cdk::Error> {
     let federation = state
         .mint()
@@ -617,7 +626,20 @@ async fn advance_receive_claim_execution(
         return Err(cdk::Error::Internal);
     };
     if action.actor != federation.member_id() {
-        return Ok(FederationPaymentAdvancement::AwaitingFederationEvidence);
+        let candidates = intent
+            .secret_acknowledgements
+            .iter()
+            .map(|ack| ack.member)
+            .collect::<Vec<_>>();
+        return super::custody_attempt::submit_bark_actor_failover(
+            state,
+            action,
+            &plan_entry,
+            Some(&candidates),
+            observer_fallback_round,
+            "advance incoming claim execution actor",
+        )
+        .await;
     }
     let authorization_entry = super::custody_attempt::accepted_bark_custody_authorization(
         state.mint(),

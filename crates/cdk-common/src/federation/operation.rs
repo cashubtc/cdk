@@ -36,6 +36,7 @@ use crate::{
 const FEDERATION_OPERATION_HASH_VERSION: &[u8] = b"cdk-federation-operation-v1";
 const FEDERATION_OPERATION_AUTHORIZATION_VERSION: &[u8] =
     b"cdk-federation-operation-authorization-v2";
+const FEDERATION_TIME_ATTESTATION_VERSION: &[u8] = b"cdk-federation-time-attestation-v1";
 
 /// Number of AlephBFT sessions after its stamped session in which an operation
 /// envelope may still be ordered.
@@ -528,6 +529,56 @@ pub struct FederationMintQuoteOperation {
     pub request: MintQuoteRequest,
     /// Quote response produced by the proposing member, including the payment request.
     pub response: MintQuoteResponse<String>,
+}
+
+impl FederationMintQuoteOperation {
+    /// Validate pure, deterministic invariants for a newly proposed mint quote.
+    ///
+    /// A newly created quote must start unpaid with zero paid/issued amounts and
+    /// consistent quote/method/request metadata.
+    pub fn validate(&self) -> Result<()> {
+        if self.quote.is_empty() || self.response.quote() != &self.quote {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "mint quote response id does not match operation quote id",
+            });
+        }
+        if self.response.request().is_empty() {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "mint quote response has empty payment request",
+            });
+        }
+        if self.request.payment_method() != self.response.method() {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "mint quote request and response payment methods differ",
+            });
+        }
+
+        let (amount_paid, amount_issued, state_is_unpaid) = match &self.response {
+            MintQuoteResponse::Bolt11(response) => (
+                response.amount_paid,
+                response.amount_issued,
+                response.state == MintQuoteState::Unpaid,
+            ),
+            MintQuoteResponse::Bolt12(response) => {
+                (response.amount_paid, response.amount_issued, true)
+            }
+            MintQuoteResponse::Onchain(response) => {
+                (response.amount_paid, response.amount_issued, true)
+            }
+            MintQuoteResponse::Custom { response, .. } => {
+                (response.amount_paid, response.amount_issued, true)
+            }
+        };
+
+        if amount_paid != Amount::ZERO || amount_issued != Amount::ZERO || !state_is_unpaid {
+            return Err(FederationError::OperationStateInvalid {
+                reason:
+                    "newly proposed mint quote must start unpaid with zero paid and issued amounts",
+            });
+        }
+
+        Ok(())
+    }
 }
 
 /// Observed incoming mint quote payment state.
@@ -1632,6 +1683,123 @@ fn competing_terminal_state_observers(
         .collect()
 }
 
+/// Member-signed Unix timestamp attesting that the member's clock reached at
+/// least `timestamp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationTimeAttestation {
+    /// Federation member that produced this attestation.
+    pub member_id: MemberId,
+    /// Unix timestamp in seconds observed by `member_id`.
+    pub timestamp: u64,
+    /// Schnorr signature over `(domain, federation_id, member_id, timestamp)`.
+    pub signature: FederationOperationSignature,
+}
+
+impl FederationTimeAttestation {
+    /// Sign a timestamp attestation using `private_config`'s member identity key.
+    pub fn sign(
+        federation_id: FederationId,
+        private_config: &MemberConfigPrivate,
+        timestamp: u64,
+    ) -> Result<Self> {
+        if let Some(configured_federation_id) = private_config.federation_id {
+            if configured_federation_id != federation_id {
+                return Err(FederationError::FederationIdMismatch {
+                    expected: federation_id,
+                    found: configured_federation_id,
+                });
+            }
+        }
+        let transcript = Self::transcript(federation_id, private_config.member_id, timestamp);
+        let signature = private_config
+            .identity_secret_key
+            .sign_no_aux_rand(&transcript)?;
+        Ok(Self {
+            member_id: private_config.member_id,
+            timestamp,
+            signature: FederationOperationSignature(signature.serialize()),
+        })
+    }
+
+    /// Verify this time attestation against the federation roster.
+    pub fn verify(&self, public_config: &FederationConfig) -> Result<()> {
+        let member =
+            public_config
+                .member(self.member_id)
+                .ok_or(FederationError::UnknownMember {
+                    member_id: self.member_id,
+                })?;
+        let transcript =
+            Self::transcript(public_config.federation_id, self.member_id, self.timestamp);
+        let signature = self.signature.as_schnorr()?;
+        member
+            .identity_public_key
+            .verify(&transcript, &signature)
+            .map_err(|_| FederationError::OperationSignatureVerificationFailed {
+                member_id: self.member_id,
+            })?;
+        Ok(())
+    }
+
+    fn transcript(federation_id: FederationId, member_id: MemberId, timestamp: u64) -> [u8; 32] {
+        let mut payload =
+            Vec::with_capacity(FEDERATION_TIME_ATTESTATION_VERSION.len() + 32 + 2 + 8 + 16);
+        append_hash_bytes(&mut payload, FEDERATION_TIME_ATTESTATION_VERSION);
+        append_hash_bytes(&mut payload, &federation_id.to_bytes());
+        append_hash_bytes(&mut payload, &member_id.get().to_be_bytes());
+        append_hash_bytes(&mut payload, &timestamp.to_be_bytes());
+        Sha256Hash::hash(&payload).to_byte_array()
+    }
+}
+
+/// Deterministically verify quorum time attestations supporting an operation's
+/// `evaluation_time`.
+pub fn verify_evaluation_time_attestations(
+    public_config: &FederationConfig,
+    evaluation_time: Option<u64>,
+    attestations: &[FederationTimeAttestation],
+) -> Result<()> {
+    let Some(ts) = evaluation_time else {
+        if !attestations.is_empty() {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "evaluation_time_attestations must be empty when evaluation_time is unset",
+            });
+        }
+        return Ok(());
+    };
+
+    if attestations.len() > public_config.members.len() {
+        return Err(FederationError::OperationStateInvalid {
+            reason: "too many evaluation_time_attestations",
+        });
+    }
+
+    let required = usize::from(public_config.threshold_params.signature_threshold);
+    let mut seen_members = BTreeSet::new();
+    for attestation in attestations {
+        if !seen_members.insert(attestation.member_id) {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "duplicate member in evaluation_time_attestations",
+            });
+        }
+        if attestation.timestamp < ts {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "evaluation_time exceeds attested member timestamp",
+            });
+        }
+        attestation.verify(public_config)?;
+    }
+
+    if seen_members.len() < required {
+        return Err(FederationError::OperationStateInvalid {
+            reason: "insufficient member time attestations for evaluation_time",
+        });
+    }
+
+    Ok(())
+}
+
 /// Request to spend proofs against a melt quote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1643,6 +1811,10 @@ pub struct FederationMeltOperation {
     /// required (evaluating at `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluation_time: Option<u64>,
+    /// Member-signed time attestations proving a threshold of members observed
+    /// clocks at or beyond `evaluation_time`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evaluation_time_attestations: Vec<FederationTimeAttestation>,
 }
 
 impl FederationMeltOperation {
@@ -1652,6 +1824,7 @@ impl FederationMeltOperation {
         Self {
             request,
             evaluation_time: None,
+            evaluation_time_attestations: Vec::new(),
         }
     }
 
@@ -1673,6 +1846,10 @@ pub struct FederationSwapOperation {
     /// required (evaluating at `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluation_time: Option<u64>,
+    /// Member-signed time attestations proving a threshold of members observed
+    /// clocks at or beyond `evaluation_time`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evaluation_time_attestations: Vec<FederationTimeAttestation>,
 }
 
 impl FederationSwapOperation {
@@ -1682,6 +1859,7 @@ impl FederationSwapOperation {
         Self {
             request,
             evaluation_time: None,
+            evaluation_time_attestations: Vec::new(),
         }
     }
 
@@ -2026,8 +2204,8 @@ impl FederationOperation {
             Self::TransactionBroadcastIntent(intent) => intent.settlement_policy.validate()?,
             Self::TransactionBroadcastObservation(observation) => observation.validate()?,
             Self::Application(operation) => operation.validate()?,
-            Self::MintQuote(_)
-            | Self::MintQuotePayment(_)
+            Self::MintQuote(operation) => operation.validate()?,
+            Self::MintQuotePayment(_)
             | Self::Mint(_)
             | Self::MeltQuote(_)
             | Self::MeltQuotePayment(_)
@@ -2398,6 +2576,20 @@ impl FederationOperationEnvelope {
                     claimed_member: claimed_observer,
                 });
             }
+        }
+
+        match &self.operation {
+            FederationOperation::Swap(swap) => verify_evaluation_time_attestations(
+                public_config,
+                swap.evaluation_time,
+                &swap.evaluation_time_attestations,
+            )?,
+            FederationOperation::Melt(melt) => verify_evaluation_time_attestations(
+                public_config,
+                melt.evaluation_time,
+                &melt.evaluation_time_attestations,
+            )?,
+            _ => {}
         }
 
         Ok(authorization.author)

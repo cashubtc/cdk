@@ -56,7 +56,7 @@ async fn federated_mint_connector_accepts_threshold_matching_restore_views() {
 }
 
 #[tokio::test]
-async fn federated_mint_connector_rejects_restore_without_matching_threshold() {
+async fn federated_mint_connector_merges_partial_restore_sets_and_rejects_unverified_threshold() {
     let bundle = threshold_bundle();
     let advertised = advertised_keyset(&bundle);
     let restore_outputs = blinded_change_outputs(&bundle);
@@ -78,17 +78,19 @@ async fn federated_mint_connector_rejects_restore_without_matching_threshold() {
 
     let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
         .expect("federated mint connector");
-    let result = connector
+    let restored = connector
         .post_restore(RestoreRequest {
-            outputs: restore_outputs,
+            outputs: restore_outputs.clone(),
         })
-        .await;
+        .await
+        .expect("should merge per-output threshold shares across responders");
 
-    assert!(matches!(result, Err(crate::Error::InvalidMintResponse(_))));
+    assert_eq!(restored.outputs, restore_outputs[0..1].to_vec());
+    assert_eq!(restored.signatures.len(), 1);
 }
 
 #[tokio::test]
-async fn federated_mint_connector_collects_threshold_check_state_views() {
+async fn federated_mint_connector_collects_consensus_threshold_check_state_views() {
     let bundle = threshold_bundle();
     let advertised = advertised_keyset(&bundle);
     let ys = vec![
@@ -98,21 +100,7 @@ async fn federated_mint_connector_collects_threshold_check_state_views() {
     let expected = proof_state_response(&ys, &[State::Unspent, State::Pending]);
     let mut connectors = BTreeMap::new();
 
-    let failing_member = MockMintConnector::new();
-    set_member_advertisement_with_keyset(
-        &failing_member,
-        &bundle,
-        member_id(1),
-        advertised.clone(),
-    );
-    failing_member
-        .set_check_state_response(Err(crate::Error::Custom("member unavailable".to_string())));
-    connectors.insert(
-        member_id(1),
-        Arc::new(failing_member) as Arc<dyn MintConnector + Send + Sync>,
-    );
-
-    for member_id in [member_id(2), member_id(3)] {
+    for member_id in [member_id(1), member_id(2), member_id(3)] {
         let connector = MockMintConnector::new();
         set_member_advertisement_with_keyset(&connector, &bundle, member_id, advertised.clone());
         connector.set_check_state_response(Ok(expected.clone()));
@@ -125,11 +113,45 @@ async fn federated_mint_connector_collects_threshold_check_state_views() {
     let connector = FederatedMintConnector::new(bundle.public_config.clone(), connectors)
         .expect("federated mint connector");
     let response = connector
-        .post_check_state(CheckStateRequest { ys })
+        .post_check_state(CheckStateRequest { ys: ys.clone() })
         .await
         .expect("check-state response");
 
     assert_eq!(response, expected);
+
+    // Fewer than consensus_threshold responders must not return Unspent.
+    let mut partial_connectors = BTreeMap::new();
+    let failing_member = MockMintConnector::new();
+    set_member_advertisement_with_keyset(
+        &failing_member,
+        &bundle,
+        member_id(1),
+        advertised.clone(),
+    );
+    failing_member
+        .set_check_state_response(Err(crate::Error::Custom("member unavailable".to_string())));
+    partial_connectors.insert(
+        member_id(1),
+        Arc::new(failing_member) as Arc<dyn MintConnector + Send + Sync>,
+    );
+    for member_id in [member_id(2), member_id(3)] {
+        let connector = MockMintConnector::new();
+        set_member_advertisement_with_keyset(&connector, &bundle, member_id, advertised.clone());
+        connector.set_check_state_response(Ok(expected.clone()));
+        partial_connectors.insert(
+            member_id,
+            Arc::new(connector) as Arc<dyn MintConnector + Send + Sync>,
+        );
+    }
+    let partial_connector =
+        FederatedMintConnector::new(bundle.public_config.clone(), partial_connectors)
+            .expect("federated mint connector");
+    assert!(matches!(
+        partial_connector
+            .post_check_state(CheckStateRequest { ys })
+            .await,
+        Err(crate::Error::InvalidMintResponse(_))
+    ));
 }
 
 #[tokio::test]

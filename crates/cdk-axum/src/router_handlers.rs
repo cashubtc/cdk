@@ -240,7 +240,17 @@ async fn process_federation_swap(
     let Some(config) = state.mint.effective_federation_config().await? else {
         return Ok(None);
     };
-    let envelope = config.swap_operation_async(payload.clone()).await?;
+    let envelope =
+        if cdk_common::SpendingConditionVerification::verify_spending_conditions_at(payload, 0)
+            .is_ok()
+        {
+            config.swap_operation_async(payload.clone()).await?
+        } else {
+            let attestations = state.node.collect_federation_time_attestations().await?;
+            config
+                .swap_operation_with_time_attestations_async(payload.clone(), attestations)
+                .await?
+        };
     let operation_id = envelope.operation_id()?;
     let timer = cdk::federation::latency::FederationLatencyTimer::start(
         cdk::federation::latency::FederationLatencyCorrelation::Operation,
@@ -1112,13 +1122,17 @@ pub(crate) async fn get_index(
                             (maud::PreEscaped(r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#))
                         }
                         div class="info-tip-text" {
-                            "To use this mint, copy the mint URL above and add it to a Cashu-compatible wallet such as "
-                            a href="https://wallet.cashu.me" target="_blank" { "Cashu.me" }
-                            ", "
-                            a href="https://macadamia.cash" target="_blank" { "Macadamia" }
-                            ", or "
-                            a href="https://www.minibits.cash" target="_blank" { "Minibits" }
-                            "."
+                            @if mint_info.federation.is_some() {
+                                "This server is a member of a federated Cashu mint. Import the federation config or invite code into a federation-capable wallet instead of connecting to this member URL directly."
+                            } @else {
+                                "To use this mint, copy the mint URL above and add it to a Cashu-compatible wallet such as "
+                                a href="https://wallet.cashu.me" target="_blank" { "Cashu.me" }
+                                ", "
+                                a href="https://macadamia.cash" target="_blank" { "Macadamia" }
+                                ", or "
+                                a href="https://www.minibits.cash" target="_blank" { "Minibits" }
+                                "."
+                            }
                         }
                     }
 

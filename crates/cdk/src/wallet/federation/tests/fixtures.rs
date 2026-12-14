@@ -46,7 +46,7 @@ pub(super) fn bundle() -> cdk_common::federation::TrustedDealerConfigBundle {
     BUNDLE
         .get_or_init(|| {
             generate_trusted_dealer_configs(
-                ThresholdParams::with_bft_consensus(2, 1).expect("params"),
+                ThresholdParams::with_bft_consensus(2, 2).expect("params"),
                 vec![member(member_id(1)), member(member_id(2))],
                 vec![TrustedDealerKeysetSpec::new(
                     CurrencyUnit::Sat,
@@ -55,7 +55,10 @@ pub(super) fn bundle() -> cdk_common::federation::TrustedDealerConfigBundle {
                     None,
                     BTreeMap::from([(
                         Amount::from(1),
-                        vec![BlsSecretKey::from_reduced_bytes(&[2; 32])],
+                        vec![
+                            BlsSecretKey::from_reduced_bytes(&[2; 32]),
+                            BlsSecretKey::from_reduced_bytes(&[3; 32]),
+                        ],
                     )]),
                 )],
             )

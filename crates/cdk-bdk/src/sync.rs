@@ -82,8 +82,8 @@ impl CdkBdk {
                                 );
                             }
                             consecutive_failures = 0;
-                            ticker.reset_after(interval);
                             self.run_reconciliation().await;
+                            ticker.reset_after(interval);
                         }
                         Err(error) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);

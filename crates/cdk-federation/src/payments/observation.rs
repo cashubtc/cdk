@@ -1786,17 +1786,38 @@ impl FederationPaymentObserver {
                         .map(|observation| observation.map(FederationPaymentObservation::MintQuote))
                 }),
             ),
-            FederationPaymentQuoteKind::Melt => (
-                crate::latency::FederationLatencyDirection::Outgoing,
-                "melt",
-                Box::pin(async move {
-                    state
-                        .mint
-                        .probe_federation_melt_quote_payment(quote_id)
-                        .await
-                        .map(|observation| observation.map(FederationPaymentObservation::MeltQuote))
-                }),
-            ),
+            FederationPaymentQuoteKind::Melt => {
+                if let Ok(Some(claim)) = state
+                    .mint
+                    .federation_melt_payment_dispatch_claim(quote_id)
+                    .await
+                {
+                    if let Err(error) =
+                        submit_observation(state, FederationPaymentObservation::MeltQuote(claim))
+                            .await
+                    {
+                        tracing::debug!(
+                            quote = %quote_id,
+                            error = %error,
+                            "federation melt dispatch claim failed; quote left pending"
+                        );
+                        return Ok(FederationPaymentAdvancement::AwaitingExternalEvidence);
+                    }
+                }
+                (
+                    crate::latency::FederationLatencyDirection::Outgoing,
+                    "melt",
+                    Box::pin(async move {
+                        state
+                            .mint
+                            .probe_federation_melt_quote_payment(quote_id)
+                            .await
+                            .map(|observation| {
+                                observation.map(FederationPaymentObservation::MeltQuote)
+                            })
+                    }),
+                )
+            }
         };
         Self::probe_and_submit_quote(state, quote_id, probe_backend, direction, quote_kind, probe)
             .await

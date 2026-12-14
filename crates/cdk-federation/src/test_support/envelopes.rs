@@ -600,7 +600,7 @@ pub async fn submit_melt_payment_observation_from_backend(
                     .expect("melt payment observation lookup")
                     .into_iter()
                     .map(|stored| stored.record)
-                    .find(|record| record.observation.observer() == observer)
+                    .rfind(|record| record.observation.observer() == observer)
                     .expect("observer payment record");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

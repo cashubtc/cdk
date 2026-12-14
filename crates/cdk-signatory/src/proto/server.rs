@@ -4,7 +4,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use cdk_common::grpc::create_version_check_interceptor;
+use cdk_common::grpc::VERSION_SIGNATORY_HEADER;
+use cdk_common::nuts::KeySetVersion;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
@@ -44,6 +45,50 @@ where
             .await
             .map_err(|_| Status::internal("Failed to load signatory"))
     }
+
+    fn is_legacy_v2_client(metadata: &MetadataMap) -> bool {
+        metadata
+            .get(VERSION_SIGNATORY_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some("2")
+    }
+
+    fn reject_v2_if_bls_keysets_present(
+        metadata: &MetadataMap,
+        keysets: &crate::signatory::SignatoryKeysets,
+    ) -> Result<(), Status> {
+        if Self::is_legacy_v2_client(metadata)
+            && keysets
+                .keysets
+                .iter()
+                .any(|ks| ks.id.get_version() == KeySetVersion::Version02)
+        {
+            return Err(Status::failed_precondition(
+                "Signatory schema version 3 is required when Version02 (BLS) keysets are present",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn create_signatory_version_check_interceptor(
+) -> impl Fn(Request<()>) -> Result<Request<()>, Status> + Clone {
+    move |request: Request<()>| match request.metadata().get(VERSION_SIGNATORY_HEADER) {
+        Some(version) => {
+            let version = version
+                .to_str()
+                .map_err(|_| Status::invalid_argument("Invalid protocol version header"))?;
+            match version {
+                "2" | "3" => Ok(request),
+                other => Err(Status::failed_precondition(format!(
+                    "Protocol version mismatch: server=3 (compat=2), client={other}"
+                ))),
+            }
+        }
+        None => Err(Status::failed_precondition(format!(
+            "Missing {VERSION_SIGNATORY_HEADER} header"
+        ))),
+    }
 }
 
 #[tonic::async_trait]
@@ -57,13 +102,21 @@ where
         &self,
         request: Request<proto::BlindedMessages>,
     ) -> Result<Response<proto::BlindSignResponse>, Status> {
-        let metadata = request.metadata();
-        let signatory = self.load_signatory(metadata).await?;
+        let metadata = request.metadata().clone();
+        let signatory = self.load_signatory(&metadata).await?;
 
         let blinded_messages = request.into_inner().blinded_messages;
         let mut converted_messages = Vec::with_capacity(blinded_messages.len());
         for msg in blinded_messages {
-            converted_messages.push(msg.try_into()?);
+            let converted: cdk_common::nuts::BlindedMessage = msg.try_into()?;
+            if Self::is_legacy_v2_client(&metadata)
+                && converted.keyset_id.get_version() == KeySetVersion::Version02
+            {
+                return Err(Status::failed_precondition(
+                    "Signatory schema version 3 is required for Version02 (BLS) keysets",
+                ));
+            }
+            converted_messages.push(converted);
         }
 
         let result = match signatory.blind_sign(converted_messages).await {
@@ -90,14 +143,22 @@ where
         &self,
         request: Request<proto::Proofs>,
     ) -> Result<Response<proto::BooleanResponse>, Status> {
-        let metadata = request.metadata();
-        let signatory = self.load_signatory(metadata).await?;
+        let metadata = request.metadata().clone();
+        let signatory = self.load_signatory(&metadata).await?;
 
         let proofs = request.into_inner().proof;
 
         let mut converted_proofs = Vec::with_capacity(proofs.len());
         for p in proofs {
-            converted_proofs.push(p.try_into()?);
+            let converted: cdk_common::nuts::Proof = p.try_into()?;
+            if Self::is_legacy_v2_client(&metadata)
+                && converted.keyset_id.get_version() == KeySetVersion::Version02
+            {
+                return Err(Status::failed_precondition(
+                    "Signatory schema version 3 is required for Version02 (BLS) keysets",
+                ));
+            }
+            converted_proofs.push(converted);
         }
 
         let result = match signatory.verify_proofs(converted_proofs).await {
@@ -123,13 +184,16 @@ where
         &self,
         request: Request<proto::EmptyRequest>,
     ) -> Result<Response<proto::KeysResponse>, Status> {
-        let metadata = request.metadata();
-        let signatory = self.load_signatory(metadata).await?;
+        let metadata = request.metadata().clone();
+        let signatory = self.load_signatory(&metadata).await?;
         let result = match signatory.keysets().await {
-            Ok(result) => proto::KeysResponse {
-                keysets: Some(result.into()),
-                ..Default::default()
-            },
+            Ok(result) => {
+                Self::reject_v2_if_bls_keysets_present(&metadata, &result)?;
+                proto::KeysResponse {
+                    keysets: Some(result.into()),
+                    ..Default::default()
+                }
+            }
             Err(err) => proto::KeysResponse {
                 error: Some(err.into()),
                 ..Default::default()
@@ -146,8 +210,8 @@ where
         &self,
         request: Request<proto::EmptyRequest>,
     ) -> Result<Response<Self::SubscribeKeysetsStream>, Status> {
-        let metadata = request.metadata();
-        let signatory = self.load_signatory(metadata).await?;
+        let metadata = request.metadata().clone();
+        let signatory = self.load_signatory(&metadata).await?;
         let receiver = signatory
             .subscribe_keysets()
             .await
@@ -155,7 +219,8 @@ where
 
         // WatchStream yields the current value on subscribe, then each replaced
         // value, giving "snapshot first, then one per rotation".
-        let stream = WatchStream::new(receiver).map(|keysets| {
+        let stream = WatchStream::new(receiver).map(move |keysets| {
+            Self::reject_v2_if_bls_keysets_present(&metadata, &keysets)?;
             Ok(proto::KeysResponse {
                 keysets: Some(keysets.into()),
                 ..Default::default()
@@ -169,12 +234,15 @@ where
         &self,
         request: Request<proto::RotationRequest>,
     ) -> Result<Response<proto::KeyRotationResponse>, Status> {
-        let metadata = request.metadata();
-        let signatory = self.load_signatory(metadata).await?;
-        let mint_keyset_info = match signatory
-            .rotate_keyset(request.into_inner().try_into()?)
-            .await
-        {
+        let metadata = request.metadata().clone();
+        let signatory = self.load_signatory(&metadata).await?;
+        let args: crate::signatory::RotateKeyArguments = request.into_inner().try_into()?;
+        if Self::is_legacy_v2_client(&metadata) && args.keyset_id_type == KeySetVersion::Version02 {
+            return Err(Status::failed_precondition(
+                "Signatory schema version 3 is required to rotate to Version02 (BLS) keysets",
+            ));
+        }
+        let mint_keyset_info = match signatory.rotate_keyset(args).await {
             Ok(result) => proto::KeyRotationResponse {
                 keyset: Some(result.into()),
                 ..Default::default()
@@ -295,12 +363,10 @@ where
         }
     };
 
-    let version_str = (proto::Constants::SchemaVersion as u8).to_string();
-    let version: &'static str = Box::leak(version_str.into_boxed_str());
     server
         .add_service(signatory_server::SignatoryServer::with_interceptor(
             CdkSignatoryServer::new(signatory_loader),
-            create_version_check_interceptor(cdk_common::grpc::VERSION_SIGNATORY_HEADER, version),
+            create_signatory_version_check_interceptor(),
         ))
         .serve(addr)
         .await?;
@@ -319,12 +385,10 @@ where
     IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
     IE: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let version_str = (proto::Constants::SchemaVersion as u8).to_string();
-    let version: &'static str = Box::leak(version_str.into_boxed_str());
     Server::builder()
         .add_service(signatory_server::SignatoryServer::with_interceptor(
             CdkSignatoryServer::new(signatory_loader),
-            create_version_check_interceptor(cdk_common::grpc::VERSION_SIGNATORY_HEADER, version),
+            create_signatory_version_check_interceptor(),
         ))
         .serve_with_incoming(incoming)
         .await?;

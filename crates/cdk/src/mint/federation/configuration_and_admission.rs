@@ -8,18 +8,19 @@ use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::{Hash, HashEngine};
 use cdk_common::error::Error;
 use cdk_common::federation::{
-    BoundedFifoMap, FederationAcceptedSigningRequest, FederationAddressAllocationOperation,
-    FederationAddressKeychain, FederationBlindSignatureShareSet, FederationChainObservation,
-    FederationConfig, FederationConfigDigest, FederationError, FederationFrostApplicationId,
-    FederationId, FederationJournalEntry, FederationKeysetRotationOperation,
-    FederationMeltOperation, FederationMeltQuoteMetadata, FederationMeltQuoteOperation,
+    verify_evaluation_time_attestations, BoundedFifoMap, FederationAcceptedSigningRequest,
+    FederationAddressAllocationOperation, FederationAddressKeychain,
+    FederationBlindSignatureShareSet, FederationChainObservation, FederationConfig,
+    FederationConfigDigest, FederationError, FederationFrostApplicationId, FederationId,
+    FederationJournalEntry, FederationKeysetRotationOperation, FederationMeltOperation,
+    FederationMeltQuoteMetadata, FederationMeltQuoteOperation,
     FederationMeltQuotePaymentObservation, FederationMintOperation, FederationMintQuoteOperation,
     FederationMintQuotePaymentObservation, FederationOperation, FederationOperationEnvelope,
     FederationOperationId, FederationPaymentObservationContext, FederationSignatureShareRecord,
-    FederationSignedTransaction, FederationSwapOperation, FederationTransactionBroadcastIntent,
-    FederationTransactionBroadcastObservation, FederationTransactionProposal,
-    FederationTransactionScope, FederationTransactionSettlementPolicy, MemberConfigPrivate,
-    MemberId,
+    FederationSignedTransaction, FederationSwapOperation, FederationTimeAttestation,
+    FederationTransactionBroadcastIntent, FederationTransactionBroadcastObservation,
+    FederationTransactionProposal, FederationTransactionScope,
+    FederationTransactionSettlementPolicy, MemberConfigPrivate, MemberId,
 };
 use cdk_common::payment::PaymentIdentifier;
 use cdk_common::SpendingConditionVerification;
@@ -517,6 +518,27 @@ impl FederationRuntimeConfig {
             }
             .into());
         }
+        #[cfg(feature = "federation-bark")]
+        if bark_recovery_matches {
+            if (operation.quote.starts_with("bark-exit-")
+                || operation.quote.starts_with("bark-cpfp-"))
+                && operation.keychain != FederationAddressKeychain::Internal
+            {
+                return Err(FederationError::AddressAllocationInvalid {
+                    reason:
+                        "Bark recovery exit/CPFP allocation keys must use the internal keychain",
+                }
+                .into());
+            }
+            if operation.quote.starts_with("bark-recovery-reserve/")
+                && operation.keychain != FederationAddressKeychain::External
+            {
+                return Err(FederationError::AddressAllocationInvalid {
+                    reason: "Bark recovery reserve allocation keys must use the external keychain",
+                }
+                .into());
+            }
+        }
         Ok(())
     }
 
@@ -714,6 +736,7 @@ impl FederationRuntimeConfig {
                 "federation mint quote response has empty payment request".to_string(),
             ));
         }
+        operation.validate()?;
 
         Ok(())
     }
@@ -835,7 +858,71 @@ impl FederationRuntimeConfig {
         }
         let quote = operation.into_melt_quote(quote_id_from_federation(&operation.quote)?)?;
         ensure_melt_quote_matches_request(&quote, &operation.request)?;
+        self.validate_federated_onchain_melt_quote_policy(&quote, operation)?;
 
+        Ok(())
+    }
+
+    fn validate_federated_onchain_melt_quote_policy(
+        &self,
+        quote: &cdk_common::mint::MeltQuote,
+        operation: &FederationMeltQuoteOperation,
+    ) -> Result<(), Error> {
+        let cdk_common::mint::MeltPaymentRequest::Onchain { address } = &quote.request else {
+            return Ok(());
+        };
+        if self.public_config().frost_wallet.is_none() {
+            return Ok(());
+        }
+        let application = self.cdk_onchain_application()?;
+        if quote.unit != CurrencyUnit::Sat {
+            return Err(FederationError::TransactionProposalInvalid {
+                reason: "FROST on-chain melt quotes must use sat units",
+            }
+            .into());
+        }
+        let unchecked = cdk_common::bitcoin::Address::<
+            cdk_common::bitcoin::address::NetworkUnchecked,
+        >::from_str(address)
+        .map_err(|_| FederationError::TransactionProposalInvalid {
+            reason: "on-chain melt destination address is invalid",
+        })?;
+        let destination = unchecked
+            .require_network(application.network)
+            .map_err(|_| FederationError::TransactionProposalInvalid {
+                reason: "on-chain melt destination uses the wrong Bitcoin network",
+            })?;
+        if destination.script_pubkey().is_op_return() {
+            return Err(FederationError::TransactionProposalInvalid {
+                reason: "on-chain melt destination script cannot be OP_RETURN",
+            }
+            .into());
+        }
+        let policy =
+            super::FederationOnchainTransactionPolicy::for_version(application.fee_policy_version)?;
+        if let Some(blocks) = operation.metadata.estimated_blocks {
+            if !policy.permits_fee_target(blocks) {
+                return Err(FederationError::TransactionProposalInvalid {
+                    reason: "on-chain melt quote confirmation target is not permitted by policy",
+                }
+                .into());
+            }
+        }
+        for option in quote.fee_options() {
+            if option.fee_index > 255 {
+                return Err(FederationError::TransactionProposalInvalid {
+                    reason: "on-chain melt quote fee index exceeds maximum tier",
+                }
+                .into());
+            }
+            if !policy.permits_fee_target(option.estimated_blocks) {
+                return Err(FederationError::TransactionProposalInvalid {
+                    reason:
+                        "on-chain melt quote fee option confirmation target is not permitted by policy",
+                }
+                .into());
+            }
+        }
         Ok(())
     }
 
@@ -1378,22 +1465,99 @@ impl FederationRuntimeConfig {
         })
     }
 
+    /// Sign a wall-clock attestation with this member's identity key.
+    pub fn sign_time_attestation(
+        &self,
+        timestamp: u64,
+    ) -> Result<FederationTimeAttestation, Error> {
+        Ok(FederationTimeAttestation::sign(
+            self.public_config.federation_id,
+            &self.private_config,
+            timestamp,
+        )?)
+    }
+
+    fn resolve_evaluation_time_with_attestations(
+        &self,
+        now: u64,
+        peer_attestations: Vec<FederationTimeAttestation>,
+    ) -> Result<(u64, Vec<FederationTimeAttestation>), Error> {
+        const MAX_FUTURE_DRIFT_SECS: u64 = 60;
+        let max_allowed = now.saturating_add(MAX_FUTURE_DRIFT_SECS);
+        let required = usize::from(self.public_config.threshold_params.signature_threshold);
+
+        let mut by_member = std::collections::BTreeMap::new();
+        let self_attestation = self.sign_time_attestation(now)?;
+        by_member.insert(self_attestation.member_id, self_attestation);
+
+        for attestation in peer_attestations {
+            if attestation.timestamp > max_allowed {
+                continue;
+            }
+            if attestation.verify(&self.public_config).is_err() {
+                continue;
+            }
+            by_member
+                .entry(attestation.member_id)
+                .and_modify(|existing: &mut FederationTimeAttestation| {
+                    if attestation.timestamp > existing.timestamp {
+                        *existing = attestation.clone();
+                    }
+                })
+                .or_insert(attestation);
+        }
+
+        let mut valid: Vec<FederationTimeAttestation> = by_member.into_values().collect();
+        if valid.len() < required {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "insufficient member time attestations to unlock locktime",
+            }
+            .into());
+        }
+        valid.sort_by(|a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| a.member_id.cmp(&b.member_id))
+        });
+        valid.truncate(required);
+        let evaluation_time = valid
+            .iter()
+            .map(|attestation| attestation.timestamp)
+            .min()
+            .unwrap_or(now);
+        verify_evaluation_time_attestations(&self.public_config, Some(evaluation_time), &valid)?;
+        Ok((evaluation_time, valid))
+    }
+
     /// Build the consensus operation for spending proofs against a melt quote.
     pub fn melt_operation(
         &self,
         request: MeltRequest<QuoteId>,
     ) -> Result<FederationOperationEnvelope, Error> {
+        self.melt_operation_with_time_attestations(request, Vec::new())
+    }
+
+    /// Build the consensus melt operation with peer-signed time attestations
+    /// for locktime-gated inputs.
+    pub fn melt_operation_with_time_attestations(
+        &self,
+        request: MeltRequest<QuoteId>,
+        time_attestations: Vec<FederationTimeAttestation>,
+    ) -> Result<FederationOperationEnvelope, Error> {
         let now = crate::util::unix_time();
+        let (evaluation_time, evaluation_time_attestations) =
+            if request.verify_spending_conditions_at(0).is_ok() {
+                (None, Vec::new())
+            } else {
+                let (ts, attestations) =
+                    self.resolve_evaluation_time_with_attestations(now, time_attestations)?;
+                (Some(ts), attestations)
+            };
         self.validate_federated_melt_submission_with_context_at(
             &request,
             FederationProofVerificationContext::MeltBuilder,
-            now,
+            evaluation_time.unwrap_or(0),
         )?;
-        let evaluation_time = if request.verify_spending_conditions_at(0).is_ok() {
-            None
-        } else {
-            Some(now)
-        };
         let mut consensus_request = MeltRequest::new(
             request.quote().to_string(),
             request.inputs().clone(),
@@ -1408,6 +1572,7 @@ impl FederationRuntimeConfig {
             self.operation_envelope(FederationOperation::Melt(FederationMeltOperation {
                 request: consensus_request,
                 evaluation_time,
+                evaluation_time_attestations,
             }));
         let operation_id = envelope.operation_id()?;
         if let FederationOperation::Melt(ref melt) = envelope.operation {
@@ -1423,6 +1588,20 @@ impl FederationRuntimeConfig {
     ) -> Result<FederationOperationEnvelope, Error> {
         let config = Arc::clone(self);
         run_blocking(move || config.melt_operation(request)).await
+    }
+
+    /// Build the consensus melt operation with peer time attestations off the
+    /// async worker threads.
+    pub async fn melt_operation_with_time_attestations_async(
+        self: &Arc<Self>,
+        request: MeltRequest<QuoteId>,
+        time_attestations: Vec<FederationTimeAttestation>,
+    ) -> Result<FederationOperationEnvelope, Error> {
+        let config = Arc::clone(self);
+        run_blocking(move || {
+            config.melt_operation_with_time_attestations(request, time_attestations)
+        })
+        .await
     }
 
     /// Build an authorized consensus operation for a validated on-chain proposal.
@@ -1539,6 +1718,11 @@ impl FederationRuntimeConfig {
         operation: &FederationMeltOperation,
     ) -> Result<(), Error> {
         Self::validate_locktime_evaluation_time(operation.evaluation_time)?;
+        verify_evaluation_time_attestations(
+            &self.public_config,
+            operation.evaluation_time,
+            &operation.evaluation_time_attestations,
+        )?;
         let request: MeltRequest<QuoteId> = operation.request.clone().try_into()?;
         self.validate_federated_melt_submission_with_context_at(
             &request,
@@ -1561,21 +1745,35 @@ impl FederationRuntimeConfig {
         &self,
         request: SwapRequest,
     ) -> Result<FederationOperationEnvelope, Error> {
+        self.swap_operation_with_time_attestations(request, Vec::new())
+    }
+
+    /// Build the consensus swap operation with peer-signed time attestations
+    /// for locktime-gated inputs.
+    pub fn swap_operation_with_time_attestations(
+        &self,
+        request: SwapRequest,
+        time_attestations: Vec<FederationTimeAttestation>,
+    ) -> Result<FederationOperationEnvelope, Error> {
         let now = crate::util::unix_time();
+        let (evaluation_time, evaluation_time_attestations) =
+            if request.verify_spending_conditions_at(0).is_ok() {
+                (None, Vec::new())
+            } else {
+                let (ts, attestations) =
+                    self.resolve_evaluation_time_with_attestations(now, time_attestations)?;
+                (Some(ts), attestations)
+            };
         self.validate_federated_swap_submission_with_context_at(
             &request,
             FederationProofVerificationContext::SwapBuilder,
-            now,
+            evaluation_time.unwrap_or(0),
         )?;
-        let evaluation_time = if request.verify_spending_conditions_at(0).is_ok() {
-            None
-        } else {
-            Some(now)
-        };
         let envelope =
             self.operation_envelope(FederationOperation::Swap(FederationSwapOperation {
                 request,
                 evaluation_time,
+                evaluation_time_attestations,
             }));
         let operation_id = envelope.operation_id()?;
         if let FederationOperation::Swap(ref swap) = envelope.operation {
@@ -1591,6 +1789,20 @@ impl FederationRuntimeConfig {
     ) -> Result<FederationOperationEnvelope, Error> {
         let config = Arc::clone(self);
         run_blocking(move || config.swap_operation(request)).await
+    }
+
+    /// Build the consensus swap operation with peer time attestations off the
+    /// async worker threads.
+    pub async fn swap_operation_with_time_attestations_async(
+        self: &Arc<Self>,
+        request: SwapRequest,
+        time_attestations: Vec<FederationTimeAttestation>,
+    ) -> Result<FederationOperationEnvelope, Error> {
+        let config = Arc::clone(self);
+        run_blocking(move || {
+            config.swap_operation_with_time_attestations(request, time_attestations)
+        })
+        .await
     }
 
     /// Validate a federated swap submission before consensus admission.
@@ -1620,6 +1832,11 @@ impl FederationRuntimeConfig {
         operation: &FederationSwapOperation,
     ) -> Result<(), Error> {
         Self::validate_locktime_evaluation_time(operation.evaluation_time)?;
+        verify_evaluation_time_attestations(
+            &self.public_config,
+            operation.evaluation_time,
+            &operation.evaluation_time_attestations,
+        )?;
         self.validate_federated_swap_submission_with_context_at(
             &operation.request,
             FederationProofVerificationContext::SwapAdmission,

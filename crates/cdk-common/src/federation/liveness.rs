@@ -113,15 +113,21 @@ impl FederationWalletLivenessSchedule {
 
     /// Select a coordinator and threshold subset for a one-based signing attempt.
     ///
-    /// Signer subsets walk the complete lexicographic combination space from a
-    /// domain-separated offset. Thus any threshold-sized online subset is
-    /// eventually selected without allocating the full combination set.
+    /// Signer subsets walk a seeded bijective permutation of the complete
+    /// combination space without allocating the combination set. Consecutive
+    /// attempts mix across the roster instead of lingering on lexicographic
+    /// prefixes, while still visiting every threshold-sized online subset once
+    /// per cycle.
     pub fn signing_plan(&self, attempt: u32) -> Result<FederationWalletSigningPlan> {
         let attempt_index = checked_attempt(attempt)?;
         let coordinator_offset = domain_offset(COORDINATOR_OFFSET_DOMAIN, self.seed);
         let combination_count = binomial(self.members.len(), self.threshold);
-        let signer_offset = domain_offset(SIGNER_SET_OFFSET_DOMAIN, self.seed);
-        let rank = add_mod(signer_offset, attempt_index, combination_count);
+        let signer_key = domain_offset(SIGNER_SET_OFFSET_DOMAIN, self.seed);
+        let rank = permute_rank(
+            attempt_index % combination_count,
+            combination_count,
+            signer_key,
+        );
         let signer_set = unrank_combination(self.members.as_slice(), self.threshold, rank)?;
         let coordinator_index =
             add_mod(coordinator_offset, attempt_index, signer_set.len() as u128);
@@ -169,6 +175,52 @@ fn domain_offset(domain: &[u8], seed: [u8; 32]) -> u128 {
 
 fn add_mod(offset: u128, attempt_index: u128, modulus: u128) -> u128 {
     (offset % modulus + attempt_index % modulus) % modulus
+}
+
+/// Format-preserving bijection over `0..modulus` using a 4-round cycle-walking
+/// Feistel network. Preserves full coverage over `0..modulus` while breaking
+/// lexicographic prefix clustering across consecutive attempts.
+fn permute_rank(index: u128, modulus: u128, key: u128) -> u128 {
+    if modulus <= 1 {
+        return 0;
+    }
+    if modulus == 2 {
+        return (index ^ (key & 1)) & 1;
+    }
+    let bits = 128 - (modulus - 1).leading_zeros();
+    let left_bits = bits / 2;
+    let right_bits = bits - left_bits;
+    let left_mask = (1_u128 << left_bits) - 1;
+    let right_mask = (1_u128 << right_bits) - 1;
+
+    let mut x = index;
+    loop {
+        let mut l = (x >> right_bits) & left_mask;
+        let mut r = x & right_mask;
+        l ^= feistel_round_mix(0, r, key) & left_mask;
+        r ^= feistel_round_mix(1, l, key) & right_mask;
+        l ^= feistel_round_mix(2, r, key) & left_mask;
+        r ^= feistel_round_mix(3, l, key) & right_mask;
+        x = (l << right_bits) | r;
+        if x < modulus {
+            return x;
+        }
+    }
+}
+
+fn feistel_round_mix(round: u8, value: u128, key: u128) -> u128 {
+    let mut x = (value as u64)
+        ^ ((value >> 64) as u64).rotate_left(17)
+        ^ (key as u64).wrapping_add(u64::from(round).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((key >> 64) as u64).rotate_right(u32::from(round) * 7 + 13);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let mut y = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    y = (y ^ (y >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    y = (y ^ (y >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    y ^= y >> 31;
+    (u128::from(x) << 64) | u128::from(y)
 }
 
 fn binomial(n: usize, k: usize) -> u128 {
@@ -304,6 +356,30 @@ mod tests {
                     && online_pair.contains(&plan.coordinator)
                     && plan.signer_set.iter().all(|m| online_pair.contains(m))
             }));
+        }
+    }
+
+    #[test]
+    fn signing_plan_quickly_excludes_offline_signers_in_large_rosters() {
+        for (n, t) in [(10_u16, 7_u16), (16, 11), (22, 15)] {
+            let roster = members(n);
+            let schedule =
+                FederationWalletLivenessSchedule::new([42; 32], roster.clone(), t).expect("sched");
+            let start_attempt = federation_wallet_signing_attempt_at(1_750_000_000_000);
+            for offline in &roster {
+                let first_excluding = (0..32_u32)
+                    .find(|offset| {
+                        let plan = schedule
+                            .signing_plan(start_attempt + *offset)
+                            .expect("plan");
+                        !plan.signer_set.contains(offline)
+                    })
+                    .expect("offline member excluded within bounded attempts");
+                assert!(
+                    first_excluding < 32,
+                    "({n},{t}) offline member {offline} took {first_excluding} attempts"
+                );
+            }
         }
     }
 

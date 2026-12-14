@@ -621,6 +621,11 @@ impl CdkAlephBftActivityHint {
         }
     }
 
+    /// Wake the data provider without changing local/network pending flags.
+    pub fn wake_session(&self) {
+        self.changed.notify_one();
+    }
+
     /// Mark recent inbound AlephBFT network traffic from a peer.
     pub fn mark_network_activity(&self, activity_ids: impl IntoIterator<Item = [u8; 32]>) {
         let deadline = Instant::now() + CDK_ALEPH_BFT_NETWORK_ACTIVITY_GRACE;
@@ -677,11 +682,113 @@ impl CdkAlephBftActivityHint {
     }
 }
 
+/// Compute the deterministic session cut round strictly below `max_round`.
+///
+/// Every honest member applies finalized batch payloads only for batches whose
+/// elected head round is `<= cut_round`, stops proposing new data at
+/// `cut_round`, and lets the remaining empty tail rounds run so peers finalize
+/// `cut_round` before rotating to the next session.
+#[must_use]
+pub const fn aleph_bft_session_cut_round(max_round: u16) -> u16 {
+    if max_round >= 64 {
+        max_round.saturating_sub(32)
+    } else {
+        max_round.saturating_sub(5)
+    }
+}
+
+/// Shared async backpressure coordinator between the synchronous AlephBFT
+/// finalization callback and the async apply loop.
+#[derive(Debug)]
+pub struct CdkAlephBftFinalizedBackpressure {
+    capacity: usize,
+    in_flight: AtomicUsize,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl CdkAlephBftFinalizedBackpressure {
+    /// Create a backpressure controller with `capacity` in-flight finalized units.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            in_flight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn record_enqueued(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn record_dequeued(&self) {
+        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev <= self.capacity {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_full(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self.in_flight.load(Ordering::Acquire) >= self.capacity
+    }
+
+    async fn wait_for_capacity(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if !self.is_full() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Receiver for finalized AlephBFT units that releases backpressure as the
+/// apply loop drains units.
+#[derive(Debug)]
+pub struct CdkAlephBftFinalizedUnitsReceiver {
+    receiver: mpsc::UnboundedReceiver<CdkAlephBftFinalizedUnit>,
+    backpressure: Arc<CdkAlephBftFinalizedBackpressure>,
+}
+
+impl CdkAlephBftFinalizedUnitsReceiver {
+    /// Receive the next finalized unit, releasing one backpressure slot.
+    pub async fn recv(&mut self) -> Option<CdkAlephBftFinalizedUnit> {
+        let unit = self.receiver.recv().await;
+        if unit.is_some() {
+            self.backpressure.record_dequeued();
+        }
+        unit
+    }
+
+    /// Try to receive a finalized unit without awaiting.
+    pub fn try_recv(&mut self) -> Result<CdkAlephBftFinalizedUnit, mpsc::error::TryRecvError> {
+        let unit = self.receiver.try_recv()?;
+        self.backpressure.record_dequeued();
+        Ok(unit)
+    }
+}
+
+impl Drop for CdkAlephBftFinalizedUnitsReceiver {
+    fn drop(&mut self) {
+        self.backpressure.mark_closed();
+    }
+}
+
 /// Runtime-backed data provider for upstream AlephBFT sessions.
 #[derive(Debug, Clone)]
 pub struct CdkAlephBftDataProvider {
     consensus: Arc<tokio::sync::Mutex<FederationConsensusRuntime>>,
     activity_hint: CdkAlephBftActivityHint,
+    stop_proposing: Arc<AtomicBool>,
 }
 
 impl CdkAlephBftDataProvider {
@@ -690,9 +797,22 @@ impl CdkAlephBftDataProvider {
         consensus: Arc<tokio::sync::Mutex<FederationConsensusRuntime>>,
         activity_hint: CdkAlephBftActivityHint,
     ) -> Self {
+        Self::with_activity_hint_and_stop(
+            consensus,
+            activity_hint,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn with_activity_hint_and_stop(
+        consensus: Arc<tokio::sync::Mutex<FederationConsensusRuntime>>,
+        activity_hint: CdkAlephBftActivityHint,
+        stop_proposing: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             consensus,
             activity_hint,
+            stop_proposing,
         }
     }
 }
@@ -703,6 +823,9 @@ impl DataProvider for CdkAlephBftDataProvider {
 
     async fn get_data(&mut self) -> Option<Self::Output> {
         loop {
+            if self.stop_proposing.load(Ordering::Acquire) {
+                return None;
+            }
             let payload = {
                 let mut consensus = self.consensus.lock().await;
                 let payload = match consensus.next_aleph_bft_unit_payload() {
@@ -790,18 +913,23 @@ impl CdkAlephBftFinalizedUnit {
 /// Finalization handler that hands ordered CDK units back to the mint runtime.
 #[derive(Debug)]
 pub struct CdkAlephBftFinalizationHandler {
-    finalized_units: mpsc::Sender<CdkAlephBftFinalizedUnit>,
+    finalized_units: mpsc::UnboundedSender<CdkAlephBftFinalizedUnit>,
+    backpressure: Arc<CdkAlephBftFinalizedBackpressure>,
     activity_hint: CdkAlephBftActivityHint,
     keychain: CdkAlephBftKeychain,
     session: u64,
     replay_readiness: Arc<CdkAlephBftReplayReadiness>,
+    local_applied_next_unit_index_by_member: BTreeMap<MemberId, u64>,
+    cut_round: u16,
+    cut_round_reached: Arc<AtomicBool>,
+    stop_proposing: Arc<AtomicBool>,
 }
 
 impl CdkAlephBftFinalizationHandler {
     /// Create a handler that forwards finalized unit payloads to an async apply loop.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new(
-        finalized_units: mpsc::Sender<CdkAlephBftFinalizedUnit>,
+        finalized_units: mpsc::UnboundedSender<CdkAlephBftFinalizedUnit>,
         keychain: CdkAlephBftKeychain,
         session: u64,
     ) -> Self {
@@ -815,33 +943,51 @@ impl CdkAlephBftFinalizationHandler {
 
     #[cfg(any(test, feature = "test-utils"))]
     fn with_activity_hint(
-        finalized_units: mpsc::Sender<CdkAlephBftFinalizedUnit>,
+        finalized_units: mpsc::UnboundedSender<CdkAlephBftFinalizedUnit>,
         activity_hint: CdkAlephBftActivityHint,
         keychain: CdkAlephBftKeychain,
         session: u64,
     ) -> Self {
-        Self::with_activity_hint_and_replay_readiness(
+        Self::with_session_controls(
             finalized_units,
+            Arc::new(CdkAlephBftFinalizedBackpressure::new(
+                crate::federation_aleph_bft_channel_capacity(),
+            )),
             activity_hint,
             keychain,
             session,
             Arc::new(CdkAlephBftReplayReadiness::ready()),
+            BTreeMap::new(),
+            u16::MAX,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 
-    fn with_activity_hint_and_replay_readiness(
-        finalized_units: mpsc::Sender<CdkAlephBftFinalizedUnit>,
+    #[allow(clippy::too_many_arguments)]
+    fn with_session_controls(
+        finalized_units: mpsc::UnboundedSender<CdkAlephBftFinalizedUnit>,
+        backpressure: Arc<CdkAlephBftFinalizedBackpressure>,
         activity_hint: CdkAlephBftActivityHint,
         keychain: CdkAlephBftKeychain,
         session: u64,
         replay_readiness: Arc<CdkAlephBftReplayReadiness>,
+        local_applied_next_unit_index_by_member: BTreeMap<MemberId, u64>,
+        cut_round: u16,
+        cut_round_reached: Arc<AtomicBool>,
+        stop_proposing: Arc<AtomicBool>,
     ) -> Self {
         Self {
             finalized_units,
+            backpressure,
             activity_hint,
             keychain,
             session,
             replay_readiness,
+            local_applied_next_unit_index_by_member,
+            cut_round,
+            cut_round_reached,
+            stop_proposing,
         }
     }
 
@@ -860,23 +1006,14 @@ impl CdkAlephBftFinalizationHandler {
         );
     }
 
-    /// Queue one finalized unit into the bounded apply channel. When the
-    /// channel is full the session task panics so the supervisor tears the
-    /// generation down and rotates instead of growing memory without limit;
-    /// rotation replays the durable AlephBFT backup and journal, so no
-    /// finalized work is lost.
+    /// Enqueue one finalized unit for the apply loop without blocking or
+    /// panicking on the synchronous AlephBFT callback thread. Backpressure is
+    /// enforced asynchronously inside `CdkAlephBftDbBackupWriter::poll_flush`.
     fn queue_finalized_unit(&mut self, finalized_unit: CdkAlephBftFinalizedUnit) {
-        match self.finalized_units.try_send(finalized_unit) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                panic!(
-                    "AlephBFT finalized-unit apply backlog exceeded the bounded channel budget; \
-                     stopping the session so rotation can replay from durable history"
-                );
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::warn!("AlephBFT finalized CDK unit receiver is closed");
-            }
+        self.backpressure.record_enqueued();
+        if self.finalized_units.send(finalized_unit).is_err() {
+            self.backpressure.record_dequeued();
+            tracing::warn!("AlephBFT finalized CDK unit receiver is closed");
         }
     }
 }
@@ -899,6 +1036,11 @@ impl UnitFinalizationHandler for CdkAlephBftFinalizationHandler {
                 u64::try_from(units_without_data).unwrap_or(u64::MAX),
             );
         }
+        // In aleph-bft `Units::remove_batch`, the elected batch head is always
+        // placed last; its round advances strictly as 0, 1, 2, ... identically
+        // across all honest members.
+        let batch_head_round = batch.last().map(|unit| unit.round);
+        let past_cut_round = batch_head_round.is_some_and(|round| round > self.cut_round);
         for unit in batch {
             let Some(creator) = self.keychain.member_for_node(unit.creator) else {
                 tracing::warn!(
@@ -909,8 +1051,19 @@ impl UnitFinalizationHandler for CdkAlephBftFinalizationHandler {
             };
             self.replay_readiness
                 .record_finalized_round(creator, u64::from(unit.round));
+            if past_cut_round {
+                continue;
+            }
             if let Some(data) = unit.data {
                 self.record_finalized_data(&data);
+                let already_applied = self
+                    .local_applied_next_unit_index_by_member
+                    .get(&creator)
+                    .copied()
+                    .is_some_and(|next_index| u64::from(unit.round) < next_index);
+                if already_applied {
+                    continue;
+                }
                 let finalized_unit = CdkAlephBftFinalizedUnit {
                     payload: data.into_payload(),
                     federation_id: self.keychain.federation_id(),
@@ -920,6 +1073,13 @@ impl UnitFinalizationHandler for CdkAlephBftFinalizationHandler {
                 };
                 self.queue_finalized_unit(finalized_unit);
             }
+        }
+        if batch_head_round.is_some_and(|round| round >= self.cut_round) {
+            self.stop_proposing.store(true, Ordering::Release);
+            self.cut_round_reached.store(true, Ordering::Release);
+            // Wake an idle data provider so it immediately yields None and lets
+            // the empty tail rounds finish cleanly.
+            self.activity_hint.wake_session();
         }
     }
 }
@@ -1084,6 +1244,7 @@ impl CdkAlephBftDbBackup {
                 persisted_chunks,
                 ..CdkAlephBftDbBackupWriterState::default()
             })),
+            backpressure: None,
         }
     }
 
@@ -1198,12 +1359,14 @@ async fn load_bounded_aleph_bft_backup_chunks(
 struct CdkAlephBftDbBackupWriterState {
     pending: Vec<u8>,
     flush: Option<BoxFuture<'static, io::Result<()>>>,
+    backpressure_wait: Option<BoxFuture<'static, ()>>,
     replayed_bytes: Vec<u8>,
     replayed_position: usize,
     replay_match_active: bool,
     persisted_bytes: usize,
     persisted_chunks: usize,
     flush_bytes: usize,
+    last_error: Option<String>,
 }
 
 /// Append-only AlephBFT backup writer that commits flushed bytes to mint DB.
@@ -1212,6 +1375,7 @@ pub struct CdkAlephBftDbBackupWriter {
     db: DynMintDatabase,
     session_id: u64,
     state: Arc<Mutex<CdkAlephBftDbBackupWriterState>>,
+    backpressure: Option<Arc<CdkAlephBftFinalizedBackpressure>>,
 }
 
 impl fmt::Debug for CdkAlephBftDbBackupWriter {
@@ -1223,14 +1387,31 @@ impl fmt::Debug for CdkAlephBftDbBackupWriter {
 }
 
 impl CdkAlephBftDbBackupWriter {
+    /// Attach async finalized-unit backpressure to this backup writer.
+    pub fn with_backpressure(
+        mut self,
+        backpressure: Arc<CdkAlephBftFinalizedBackpressure>,
+    ) -> Self {
+        self.backpressure = Some(backpressure);
+        self
+    }
+
     /// Number of backup chunks persisted so far, including the replayed
-    /// prefix the writer was initialized with. A session that created units
-    /// grows this count; one that exited on an unusable backup never does.
+    /// prefix the writer was initialized with.
     pub fn persisted_chunks(&self) -> usize {
         self.state
             .lock()
             .map(|state| state.persisted_chunks)
             .unwrap_or_default()
+    }
+
+    /// Return the first fatal backup persistence or cap error observed by this
+    /// writer, if any.
+    pub fn last_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_error.clone())
     }
 }
 
@@ -1263,6 +1444,9 @@ impl AsyncWrite for CdkAlephBftDbBackupWriter {
                 Poll::Ready(Err(err)) => {
                     state.flush = None;
                     state.flush_bytes = 0;
+                    if state.last_error.is_none() {
+                        state.last_error = Some(err.to_string());
+                    }
                     return Poll::Ready(Err(err));
                 }
                 Poll::Pending => {
@@ -1290,6 +1474,23 @@ impl AsyncWrite for CdkAlephBftDbBackupWriter {
             }
         };
 
+        if let Some(backpressure) = &this.backpressure {
+            if backpressure.is_full() {
+                let wait = state.backpressure_wait.get_or_insert_with(|| {
+                    let bp = Arc::clone(backpressure);
+                    Box::pin(async move { bp.wait_for_capacity().await })
+                });
+                match wait.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        state.backpressure_wait = None;
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                state.backpressure_wait = None;
+            }
+        }
+
         poll_aleph_bft_db_backup_flush(&this.db, this.session_id, &mut state, cx)
     }
 
@@ -1316,6 +1517,9 @@ fn poll_aleph_bft_db_backup_flush(
                 Poll::Ready(Err(err)) => {
                     state.flush = None;
                     state.flush_bytes = 0;
+                    if state.last_error.is_none() {
+                        state.last_error = Some(err.to_string());
+                    }
                     return Poll::Ready(Err(err));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -1351,15 +1555,23 @@ fn poll_aleph_bft_db_backup_flush(
                     persisted_bytes
                 }
                 _ => {
-                    return Poll::Ready(Err(io::Error::other(format!(
+                    let err = io::Error::other(format!(
                         "AlephBFT session {session_id} backup exceeds the {MAX_ALEPH_BFT_SESSION_BACKUP_BYTES} byte limit"
-                    ))));
+                    ));
+                    if state.last_error.is_none() {
+                        state.last_error = Some(err.to_string());
+                    }
+                    return Poll::Ready(Err(err));
                 }
             };
             if state.persisted_chunks >= MAX_ALEPH_BFT_SESSION_BACKUP_CHUNKS {
-                return Poll::Ready(Err(io::Error::other(format!(
+                let err = io::Error::other(format!(
                     "AlephBFT session {session_id} backup exceeds the {MAX_ALEPH_BFT_SESSION_BACKUP_CHUNKS} chunk limit"
-                ))));
+                ));
+                if state.last_error.is_none() {
+                    state.last_error = Some(err.to_string());
+                }
+                return Poll::Ready(Err(err));
             }
 
             let db = Arc::clone(db);
@@ -1429,10 +1641,11 @@ pub type CdkAlephBftLocalIo = LocalIO<
 /// Local AlephBFT session IO plus the receiver used by CDK's apply loop.
 pub struct CdkAlephBftSessionIo {
     local_io: CdkAlephBftLocalIo,
-    finalized_units: mpsc::Receiver<CdkAlephBftFinalizedUnit>,
+    finalized_units: CdkAlephBftFinalizedUnitsReceiver,
     replay_readiness: Arc<CdkAlephBftReplayReadiness>,
     backup_writer: CdkAlephBftDbBackupWriter,
     backup_chunks_at_start: usize,
+    cut_round_reached: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for CdkAlephBftSessionIo {
@@ -1453,11 +1666,37 @@ impl CdkAlephBftSessionIo {
         keychain: CdkAlephBftKeychain,
         channel_capacity: usize,
     ) -> Result<Self, cdk::Error> {
-        let mut replay_frontier = consensus
+        Self::from_db_with_cut_round(
+            consensus,
+            db,
+            session_id,
+            replay_target_next_unit_index_by_member,
+            activity_hint,
+            keychain,
+            channel_capacity,
+            u16::MAX,
+        )
+        .await
+    }
+
+    /// Build local IO for a live session with an agreed consensus cut round.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_db_with_cut_round(
+        consensus: Arc<tokio::sync::Mutex<FederationConsensusRuntime>>,
+        db: DynMintDatabase,
+        session_id: u64,
+        replay_target_next_unit_index_by_member: BTreeMap<MemberId, u64>,
+        activity_hint: CdkAlephBftActivityHint,
+        keychain: CdkAlephBftKeychain,
+        channel_capacity: usize,
+        cut_round: u16,
+    ) -> Result<Self, cdk::Error> {
+        let local_applied_next_unit_index_by_member = consensus
             .lock()
             .await
             .aleph_bft_recovery_cursor()?
             .next_unit_index_by_member;
+        let mut replay_frontier = local_applied_next_unit_index_by_member.clone();
         for (member_id, target_next_unit_index) in replay_target_next_unit_index_by_member {
             replay_frontier
                 .entry(member_id)
@@ -1467,6 +1706,8 @@ impl CdkAlephBftSessionIo {
         let replay_readiness = Arc::new(CdkAlephBftReplayReadiness::new(replay_frontier));
         let backup = CdkAlephBftDbBackup::new(db, session_id);
         let (unit_loader, unit_saver, backup_chunks, backup_bytes) = backup.try_replay_io().await?;
+        let backpressure = Arc::new(CdkAlephBftFinalizedBackpressure::new(channel_capacity));
+        let unit_saver = unit_saver.with_backpressure(Arc::clone(&backpressure));
         #[cfg(feature = "prometheus")]
         {
             let member = keychain.private_config.member_id.to_string();
@@ -1483,17 +1724,30 @@ impl CdkAlephBftSessionIo {
         }
         #[cfg(not(feature = "prometheus"))]
         let _ = (backup_chunks, backup_bytes);
-        let data_provider =
-            CdkAlephBftDataProvider::with_activity_hint(consensus, activity_hint.clone());
-        let (sender, finalized_units) = mpsc::channel(channel_capacity);
-        let finalization_handler =
-            CdkAlephBftFinalizationHandler::with_activity_hint_and_replay_readiness(
-                sender,
-                activity_hint,
-                keychain,
-                session_id,
-                Arc::clone(&replay_readiness),
-            );
+        let cut_round_reached = Arc::new(AtomicBool::new(false));
+        let stop_proposing = Arc::new(AtomicBool::new(false));
+        let data_provider = CdkAlephBftDataProvider::with_activity_hint_and_stop(
+            consensus,
+            activity_hint.clone(),
+            Arc::clone(&stop_proposing),
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let finalized_units = CdkAlephBftFinalizedUnitsReceiver {
+            receiver,
+            backpressure: Arc::clone(&backpressure),
+        };
+        let finalization_handler = CdkAlephBftFinalizationHandler::with_session_controls(
+            sender,
+            backpressure,
+            activity_hint,
+            keychain,
+            session_id,
+            Arc::clone(&replay_readiness),
+            local_applied_next_unit_index_by_member,
+            cut_round,
+            Arc::clone(&cut_round_reached),
+            stop_proposing,
+        );
         let local_io = LocalIO::new_with_unit_finalization_handler(
             data_provider,
             finalization_handler,
@@ -1507,12 +1761,19 @@ impl CdkAlephBftSessionIo {
             replay_readiness,
             backup_writer: unit_saver,
             backup_chunks_at_start: backup_chunks,
+            cut_round_reached,
         })
     }
 
     /// Return the shared checkpoint replay-readiness tracker for this session.
     pub fn replay_readiness(&self) -> Arc<CdkAlephBftReplayReadiness> {
         Arc::clone(&self.replay_readiness)
+    }
+
+    /// Return the shared atomic flag indicating whether the agreed session cut
+    /// round has been reached.
+    pub fn cut_round_reached(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cut_round_reached)
     }
 
     /// Split the upstream session IO from the receiver consumed by the CDK
@@ -1522,7 +1783,7 @@ impl CdkAlephBftSessionIo {
         self,
     ) -> (
         CdkAlephBftLocalIo,
-        mpsc::Receiver<CdkAlephBftFinalizedUnit>,
+        CdkAlephBftFinalizedUnitsReceiver,
         CdkAlephBftDbBackupWriter,
         usize,
     ) {
@@ -2146,7 +2407,7 @@ mod tests {
             .expect("keychain");
         let payload = module_fact_payload(2);
         let data = CdkAlephBftData::try_from_payload(payload.clone()).expect("data");
-        let (sender, mut receiver) = mpsc::channel(crate::federation_aleph_bft_channel_capacity());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let activity_hint = CdkAlephBftActivityHint::default();
         activity_hint.mark_network_activity([payload.body_hash.to_bytes()]);
         let mut handler = CdkAlephBftFinalizationHandler::with_activity_hint(
@@ -2181,17 +2442,24 @@ mod tests {
         let (public_config, private_members) = keychain_fixture();
         let keychain = CdkAlephBftKeychain::try_new(&public_config, private_members[0].clone())
             .expect("keychain");
-        let (sender, mut receiver) = mpsc::channel(crate::federation_aleph_bft_channel_capacity());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let replay_readiness = Arc::new(CdkAlephBftReplayReadiness::new(BTreeMap::from([(
             member_id(2),
             8,
         )])));
-        let mut handler = CdkAlephBftFinalizationHandler::with_activity_hint_and_replay_readiness(
+        let mut handler = CdkAlephBftFinalizationHandler::with_session_controls(
             sender,
+            Arc::new(CdkAlephBftFinalizedBackpressure::new(
+                crate::federation_aleph_bft_channel_capacity(),
+            )),
             CdkAlephBftActivityHint::default(),
             keychain,
             9,
             Arc::clone(&replay_readiness),
+            BTreeMap::new(),
+            u16::MAX,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
 
         handler.batch_finalized(vec![ordered_unit_for_creator(None, NodeIndex(1), 7)]);
@@ -2216,7 +2484,7 @@ mod tests {
         )
         .expect("operation payload");
         let data = CdkAlephBftData::try_from_payload(payload).expect("data");
-        let (sender, mut receiver) = mpsc::channel(crate::federation_aleph_bft_channel_capacity());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let activity_hint = CdkAlephBftActivityHint::default();
         activity_hint.mark_network_activity([operation_id.to_bytes()]);
         let mut handler = CdkAlephBftFinalizationHandler::with_activity_hint(
@@ -2247,7 +2515,7 @@ mod tests {
         let second = module_fact_payload(4);
         let first_data = CdkAlephBftData::try_from_payload(first.clone()).expect("first data");
         let second_data = CdkAlephBftData::try_from_payload(second.clone()).expect("second data");
-        let (sender, mut receiver) = mpsc::channel(crate::federation_aleph_bft_channel_capacity());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let mut handler = CdkAlephBftFinalizationHandler::new(sender, keychain, 11);
 
         handler.batch_finalized(vec![
@@ -2296,7 +2564,7 @@ mod tests {
             FederationAlephBftUnitPayload::new(federation_id(99), member_id(4), 88, 77, Vec::new())
                 .expect("empty payload");
         let valid = module_fact_payload(6);
-        let (sender, mut receiver) = mpsc::channel(crate::federation_aleph_bft_channel_capacity());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let mut handler = CdkAlephBftFinalizationHandler::new(sender, keychain, 12);
 
         handler.batch_finalized(vec![
@@ -2327,6 +2595,90 @@ mod tests {
         assert_eq!(next.submitting_member, member_id(1));
         assert_eq!(next.session, 12);
         assert_eq!(next.unit_index, 4);
+    }
+
+    #[tokio::test]
+    async fn cdk_aleph_bft_finalization_handler_enforces_deterministic_cut_round_and_stops_proposing(
+    ) {
+        let (public_config, private_members) = keychain_fixture();
+        let keychain = CdkAlephBftKeychain::try_new(&public_config, private_members[0].clone())
+            .expect("keychain");
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let cut_round_reached = Arc::new(AtomicBool::new(false));
+        let stop_proposing = Arc::new(AtomicBool::new(false));
+        let mut handler = CdkAlephBftFinalizationHandler::with_session_controls(
+            sender,
+            Arc::new(CdkAlephBftFinalizedBackpressure::new(4)),
+            CdkAlephBftActivityHint::default(),
+            keychain,
+            5,
+            Arc::new(CdkAlephBftReplayReadiness::ready()),
+            BTreeMap::new(),
+            10,
+            Arc::clone(&cut_round_reached),
+            Arc::clone(&stop_proposing),
+        );
+
+        let before_cut = CdkAlephBftData::try_from_payload(module_fact_payload(1)).expect("data");
+        let at_cut = CdkAlephBftData::try_from_payload(module_fact_payload(2)).expect("data");
+        let after_cut = CdkAlephBftData::try_from_payload(module_fact_payload(3)).expect("data");
+
+        handler.batch_finalized(vec![
+            ordered_unit(Some(before_cut), 9),
+            ordered_unit(Some(at_cut), 10),
+        ]);
+        assert!(cut_round_reached.load(Ordering::Acquire));
+        assert!(stop_proposing.load(Ordering::Acquire));
+
+        // Any batch whose elected head is past cut_round must not forward payloads.
+        handler.batch_finalized(vec![ordered_unit(Some(after_cut), 11)]);
+
+        let u1 = receiver.recv().await.expect("unit 9");
+        let u2 = receiver.recv().await.expect("unit 10");
+        assert_eq!(u1.round(), 9);
+        assert_eq!(u2.round(), 10);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cdk_aleph_bft_finalization_handler_does_not_panic_past_backpressure_capacity() {
+        let (public_config, private_members) = keychain_fixture();
+        let keychain = CdkAlephBftKeychain::try_new(&public_config, private_members[0].clone())
+            .expect("keychain");
+        let (sender, raw_receiver) = mpsc::unbounded_channel();
+        let backpressure = Arc::new(CdkAlephBftFinalizedBackpressure::new(2));
+        let mut receiver = CdkAlephBftFinalizedUnitsReceiver {
+            receiver: raw_receiver,
+            backpressure: Arc::clone(&backpressure),
+        };
+        let mut handler = CdkAlephBftFinalizationHandler::with_session_controls(
+            sender,
+            Arc::clone(&backpressure),
+            CdkAlephBftActivityHint::default(),
+            keychain,
+            6,
+            Arc::new(CdkAlephBftReplayReadiness::ready()),
+            BTreeMap::new(),
+            u16::MAX,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let batch = (0..5_u16)
+            .map(|round| {
+                let data = CdkAlephBftData::try_from_payload(module_fact_payload(u64::from(round)))
+                    .expect("data");
+                ordered_unit(Some(data), round)
+            })
+            .collect::<Vec<_>>();
+        handler.batch_finalized(batch);
+        assert!(backpressure.is_full());
+
+        for expected_round in 0..5_u16 {
+            let unit = receiver.recv().await.expect("unit");
+            assert_eq!(unit.round(), expected_round);
+        }
+        assert!(!backpressure.is_full());
     }
 
     #[test]
@@ -2600,6 +2952,7 @@ mod tests {
                 persisted_bytes: MAX_ALEPH_BFT_SESSION_BACKUP_BYTES,
                 ..CdkAlephBftDbBackupWriterState::default()
             })),
+            backpressure: None,
         };
         byte_limited
             .write_all(b"x")
@@ -2614,6 +2967,7 @@ mod tests {
                 persisted_chunks: MAX_ALEPH_BFT_SESSION_BACKUP_CHUNKS,
                 ..CdkAlephBftDbBackupWriterState::default()
             })),
+            backpressure: None,
         };
         chunk_limited
             .write_all(b"x")

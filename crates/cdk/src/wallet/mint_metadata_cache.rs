@@ -687,6 +687,12 @@ impl MintMetadataCache {
                 );
             })?;
 
+            if new_metadata.mint_info.federation.is_some() && !client.supports_federation() {
+                return Err(Error::Custom(
+                    "Mint is a federation member; import the federation instead of connecting with a standalone wallet connector".to_string(),
+                ));
+            }
+
             // Get list of keysets
             regular_keysets_to_fetch.extend(
                 client

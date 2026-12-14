@@ -816,6 +816,17 @@ async fn submit_federation_mint_quote_operation(
     let Some(config) = state.mint.federation_config() else {
         return Ok(());
     };
+    if ordered_predecessor.is_none()
+        && state
+            .mint
+            .localstore()
+            .get_mint_quote(response.quote())
+            .await?
+            .is_some()
+    {
+        observe_federation_mint_quote_immediately(state, response.quote()).await;
+        return Ok(());
+    }
     let request_lookup_id = request_lookup_id.ok_or(cdk::Error::Internal)?;
     let envelope = config.mint_quote_operation_with_lookup_id(
         response.quote().clone(),
@@ -1429,7 +1440,17 @@ async fn process_federation_melt_request(
     let Some(config) = state.mint.effective_federation_config().await? else {
         return Ok(None);
     };
-    let envelope = config.melt_operation_async(payload.clone()).await?;
+    let envelope =
+        if cdk_common::SpendingConditionVerification::verify_spending_conditions_at(payload, 0)
+            .is_ok()
+        {
+            config.melt_operation_async(payload.clone()).await?
+        } else {
+            let attestations = state.node.collect_federation_time_attestations().await?;
+            config
+                .melt_operation_with_time_attestations_async(payload.clone(), attestations)
+                .await?
+        };
     let timer = cdk::federation::latency::FederationLatencyTimer::start(
         cdk::federation::latency::FederationLatencyCorrelation::Quote,
         payload.quote().to_string(),

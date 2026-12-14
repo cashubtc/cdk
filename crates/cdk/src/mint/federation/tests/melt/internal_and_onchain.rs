@@ -18,7 +18,37 @@ async fn setup_frost_onchain_pending_melt() -> FrostOnchainPendingMeltFixture {
         MeltQuoteOnchainFeeOption, MeltQuoteOnchainRequest, MeltQuoteOnchainResponse,
     };
 
-    let (runtime_config, _) = address_allocation::runtime_with_address_application();
+    let (public_config, mut private_configs) =
+        cdk_common::federation::test_support::TestFederationBuilder::new(3)
+            .with_threshold(ThresholdParams::with_bft_consensus(3, 2).expect("params"))
+            .with_api_url_suffix("")
+            .with_coefficient_seed(2)
+            .with_keysets(vec![cdk_common::federation::TrustedDealerKeysetSpec::new(
+                CurrencyUnit::Sat,
+                true,
+                0,
+                None,
+                std::collections::BTreeMap::from([
+                    (
+                        Amount::from(1),
+                        vec![
+                            BlsSecretKey::from_reduced_bytes(&[2; 32]),
+                            BlsSecretKey::from_reduced_bytes(&[3; 32]),
+                        ],
+                    ),
+                    (
+                        Amount::from(512),
+                        vec![
+                            BlsSecretKey::from_reduced_bytes(&[2; 32]),
+                            BlsSecretKey::from_reduced_bytes(&[3; 32]),
+                        ],
+                    ),
+                ]),
+            )])
+            .build();
+    let mut runtime_config = FederationRuntimeConfig::new(public_config, private_configs.remove(0))
+        .expect("runtime config");
+    address_allocation::attach_address_application(&mut runtime_config);
     let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
     let destination_script = runtime_config
         .public_config()
@@ -43,16 +73,16 @@ async fn setup_frost_onchain_pending_melt() -> FrostOnchainPendingMeltFixture {
     let request = MeltQuoteRequest::Onchain(MeltQuoteOnchainRequest {
         request: destination.clone(),
         unit: CurrencyUnit::Sat,
-        amount: Amount::from(1),
+        amount: Amount::from(512),
     });
     let fee_option = MeltQuoteOnchainFeeOption {
         fee_index: 7,
-        fee_reserve: Amount::from(1),
+        fee_reserve: Amount::from(512),
         estimated_blocks: 6,
     };
     let response = MeltQuoteCreateResponse::Onchain(MeltQuoteOnchainResponse {
         quote: quote.clone(),
-        amount: Amount::from(1),
+        amount: Amount::from(512),
         unit: CurrencyUnit::Sat,
         method: PaymentMethod::Known(KnownMethod::Onchain),
         state: MeltQuoteState::Unpaid,
@@ -77,8 +107,8 @@ async fn setup_frost_onchain_pending_melt() -> FrostOnchainPendingMeltFixture {
     persist_and_apply_entry(&mint, &quote_entry).await;
 
     let proofs = vec![
-        proof_for_runtime(&runtime_config, "frost-onchain-input-one"),
-        proof_for_runtime(&runtime_config, "frost-onchain-input-two"),
+        proof_for_runtime_amount(&runtime_config, 512, "frost-onchain-input-one"),
+        proof_for_runtime_amount(&runtime_config, 512, "frost-onchain-input-two"),
     ];
     let input_ys = proofs.ys().expect("on-chain melt input ys");
     let melt = MeltRequest::new(quote.clone(), proofs, None).fee_index(7);
@@ -103,8 +133,8 @@ async fn setup_frost_onchain_pending_melt() -> FrostOnchainPendingMeltFixture {
     let intent = state
         .intent_for_quote(&quote.to_string())
         .expect("pending payment intent");
-    assert_eq!(intent.intent.amount_sat, 1);
-    assert_eq!(intent.intent.maximum_fee_sat, 1);
+    assert_eq!(intent.intent.amount_sat, 512);
+    assert_eq!(intent.intent.maximum_fee_sat, 512);
     assert_eq!(intent.intent.fee_tier, 7);
     assert_eq!(
         intent.state,

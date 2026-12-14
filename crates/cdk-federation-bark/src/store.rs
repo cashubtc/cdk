@@ -26,6 +26,30 @@ pub trait FederationBarkStore: fmt::Debug + Send + Sync {
         action_id: FederationBarkActionId,
     ) -> Result<Option<FederationBarkActionRecord>, Error>;
 
+    /// One action head looked up by its bound Cashu quote id.
+    async fn bark_action_by_quote(
+        &self,
+        quote: &str,
+    ) -> Result<Option<FederationBarkActionRecord>, Error> {
+        let snapshot = self.bark_projection_snapshot().await?;
+        Ok(snapshot
+            .actions
+            .into_iter()
+            .find(|action| action.quote.as_deref() == Some(quote)))
+    }
+
+    /// One action head looked up by its bound Lightning payment hash.
+    async fn bark_action_by_payment_hash(
+        &self,
+        payment_hash: crate::FederationBarkDigest,
+    ) -> Result<Option<FederationBarkActionRecord>, Error> {
+        let snapshot = self.bark_projection_snapshot().await?;
+        Ok(snapshot
+            .actions
+            .into_iter()
+            .find(|action| action.payment_hash == Some(payment_hash)))
+    }
+
     /// One action's accepted transitions, in consensus order.
     async fn bark_action_transitions(
         &self,

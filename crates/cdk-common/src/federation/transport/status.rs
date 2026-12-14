@@ -276,6 +276,10 @@ pub struct FederationPeerStatus {
     /// Digest of deterministic materialized database state, when computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialized_state_digest: Option<FederationMaterializedStateDigest>,
+    /// Optional member-signed wall-clock attestation used to bound consensus
+    /// locktime evaluation timestamps without trusting a single member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_attestation: Option<super::super::FederationTimeAttestation>,
 }
 
 impl FederationPeerStatus {
@@ -336,6 +340,7 @@ impl FederationPeerStatus {
             application_digest: None,
             latest_audited_checkpoint_id: None,
             materialized_state_digest: None,
+            time_attestation: None,
         }
     }
 
@@ -362,7 +367,18 @@ impl FederationPeerStatus {
             application_digest: None,
             latest_audited_checkpoint_id: None,
             materialized_state_digest: Some(materialized_state_digest),
+            time_attestation: None,
         }
+    }
+
+    /// Attach a member-signed wall-clock attestation to this peer status.
+    #[must_use]
+    pub fn with_time_attestation(
+        mut self,
+        time_attestation: super::super::FederationTimeAttestation,
+    ) -> Self {
+        self.time_attestation = Some(time_attestation);
+        self
     }
 
     /// Return this status with an explicit AlephBFT finalized-item cursor.

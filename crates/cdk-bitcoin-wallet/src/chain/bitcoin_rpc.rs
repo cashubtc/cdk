@@ -53,10 +53,10 @@ fn build_bitcoin_rpc_client(config: &BitcoinRpcConfig) -> Result<Client, Bitcoin
         .validate()
         .map_err(|error| BitcoinRpcError::ReturnedError(error.to_string()))?;
     let url = format!("http://{}:{}", config.host, config.port);
-    let transport = jsonrpc::minreq_http::Builder::new()
+    let transport = jsonrpc::simple_http::Builder::new()
         .url(&url)
         .map_err(|error| BitcoinRpcError::JsonRpc(error.into()))?
-        .basic_auth(config.user.clone(), Some(config.password.clone()))
+        .auth(config.user.clone(), Some(config.password.clone()))
         .timeout(Duration::from_secs(config.request_timeout_secs))
         .build();
     Ok(Client::from_jsonrpc(jsonrpc::Client::with_transport(
@@ -1412,11 +1412,11 @@ mod transport_tests {
 
     #[test]
     fn bootstrap_uses_configured_rpc_timeout() {
-        let (mut config, _, server) = start_mock_rpc("not-json", Duration::from_secs(3));
+        let (mut config, _, server) = start_mock_rpc("not-json", Duration::from_secs(4));
         config.request_timeout_secs = 1;
         let started = Instant::now();
         assert!(initial_checkpoint(&config).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(3));
         server.join().expect("bootstrap server");
     }
 

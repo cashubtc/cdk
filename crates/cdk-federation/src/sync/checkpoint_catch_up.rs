@@ -90,45 +90,23 @@ impl FederationNodeRuntime {
             .into());
         }
 
+        if !(response.complete && response.aleph_bft_finalized_items_complete) {
+            return Err(FederationCheckpointError::Invalid {
+                reason: "checkpoint catch-up must stage the complete batch before applying",
+            }
+            .into());
+        }
+
         let applied = self
             .apply_verified_checkpoint_catch_up_response_under_application_lock(
                 response,
                 &frontier,
                 current_verified.as_ref(),
                 &verified_quorum,
-                response.complete && response.aleph_bft_finalized_items_complete,
             )
             .await?;
 
         let frontier = db.get_federation_checkpoint_frontier().await?;
-        let target_reached = response.complete && response.aleph_bft_finalized_items_complete;
-        if !target_reached {
-            checkpoint.committed_frontier().ensure_covers(
-                &frontier.committed_frontier(
-                    self.consensus()
-                        .ok_or_else(|| runtime_unavailable("consensus"))?
-                        .lock()
-                        .await
-                        .aleph_bft_recovery_cursor()?,
-                )?,
-            )?;
-            #[cfg(feature = "prometheus")]
-            {
-                let member = runtime_config.member_id().to_string();
-                let page_bytes = response.ensure_within_checkpoint_page_limit()? as u64;
-                cdk_prometheus::METRICS.record_federation_checkpoint_work(
-                    &member,
-                    cdk_prometheus::FederationCheckpointWork::CatchUpPagesApplied,
-                    1,
-                );
-                cdk_prometheus::METRICS.record_federation_checkpoint_work(
-                    &member,
-                    cdk_prometheus::FederationCheckpointWork::CatchUpAppliedBytes,
-                    page_bytes,
-                );
-            }
-            return Ok(applied);
-        }
         if !frontier.exactly_matches_checkpoint(checkpoint) {
             return Err(FederationCheckpointError::Invalid {
                 reason: "durable catch-up frontiers do not equal the target checkpoint",
@@ -197,7 +175,9 @@ impl FederationNodeRuntime {
             cdk_prometheus::METRICS.record_federation_checkpoint_work(
                 &member,
                 cdk_prometheus::FederationCheckpointWork::CatchUpAppliedBytes,
-                response.ensure_within_checkpoint_page_limit()? as u64,
+                serde_json::to_vec(response)
+                    .map(|bytes| bytes.len() as u64)
+                    .unwrap_or_default(),
             );
             cdk_prometheus::METRICS.record_federation_checkpoint_duration(
                 &member,
@@ -214,7 +194,6 @@ impl FederationNodeRuntime {
         durable_frontier: &FederationCheckpointFrontier,
         base_checkpoint: Option<&VerifiedFederationCheckpointQuorum>,
         target_checkpoint: &VerifiedFederationCheckpointQuorum,
-        target_reached: bool,
     ) -> Result<Vec<FederationJournalEntry>, cdk::Error> {
         #[cfg(feature = "prometheus")]
         let runtime_config = self
@@ -259,11 +238,7 @@ impl FederationNodeRuntime {
         verifier.register_historical_entries(historical_entries)?;
         verifier.push_finalized_items(&response.aleph_bft_finalized_items)?;
         verifier.push_catch_up_operations(&response.entries)?;
-        let verified_suffix = if target_reached {
-            verifier.finish_for_checkpoint(target_checkpoint)?
-        } else {
-            verifier.finish_for_checkpoint_prefix(target_checkpoint)?
-        };
+        let verified_suffix = verifier.finish_for_checkpoint(target_checkpoint)?;
         let recovered_entries = verified_suffix.journal_entries().to_vec();
         if recovered_entries.len() < local_entry_count {
             return Err(cdk::Error::from(
@@ -288,7 +263,9 @@ impl FederationNodeRuntime {
         cdk_prometheus::METRICS.record_federation_checkpoint_work(
             &runtime_config.member_id().to_string(),
             cdk_prometheus::FederationCheckpointWork::CatchUpStagedBytes,
-            response.ensure_within_checkpoint_page_limit()? as u64,
+            serde_json::to_vec(response)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or_default(),
         );
         *consensus = next_consensus;
         drop(consensus);

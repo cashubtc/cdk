@@ -28,6 +28,11 @@ pub async fn local_peer_status(state: &FederationNode) -> anyhow::Result<Federat
     status.application_digest = Some(frontier.application_digest);
     status.latest_audited_checkpoint_id = frontier.latest_audited_checkpoint_id;
     status.materialized_state_digest = frontier.latest_materialized_state_digest;
+    if let Some(runtime_config) = state.mint.federation_config() {
+        if let Ok(attestation) = runtime_config.sign_time_attestation(cdk::util::unix_time()) {
+            status.time_attestation = Some(attestation);
+        }
+    }
     Ok(status)
 }
 

@@ -153,7 +153,7 @@ fn runtime_config_admission_validates_quote_and_payment_observation_submissions(
 }
 
 #[test]
-fn mint_quote_conversion_preserves_bolt11_accounting() {
+fn mint_quote_conversion_rejects_non_zero_initial_bolt11_accounting() {
     let quote = QuoteId::new();
     let mut response = bolt11_quote_response(&quote, 10);
     let MintQuoteResponse::Bolt11(response) = &mut response else {
@@ -166,22 +166,36 @@ fn mint_quote_conversion_preserves_bolt11_accounting() {
 
     let operation = FederationMintQuoteOperation {
         quote: quote.to_string(),
-        request_lookup_id: PaymentIdentifier::QuoteId(quote),
+        request_lookup_id: PaymentIdentifier::QuoteId(quote.clone()),
         request: bolt11_quote_request(10),
         response: MintQuoteResponse::Bolt11(response.clone()),
     };
-    let converted = super::super::helpers::mint_quote_from_federation_operation(&operation)
-        .expect("convert mint quote");
+    assert!(operation.validate().is_err());
+    assert!(super::super::helpers::mint_quote_from_federation_operation(&operation).is_err());
 
+    // Zero initial accounting with Unpaid state succeeds and preserves created_time.
+    let mut clean_response = bolt11_quote_response(&quote, 10);
+    let MintQuoteResponse::Bolt11(clean) = &mut clean_response else {
+        panic!("expected bolt11 response");
+    };
+    clean.updated_at = 1_700_000_123;
+    let clean_operation = FederationMintQuoteOperation {
+        quote: quote.to_string(),
+        request_lookup_id: PaymentIdentifier::QuoteId(quote),
+        request: bolt11_quote_request(10),
+        response: clean_response,
+    };
+    let converted = super::super::helpers::mint_quote_from_federation_operation(&clean_operation)
+        .expect("convert clean mint quote");
     assert_eq!(
         converted.amount_paid(),
-        Amount::from(7).with_unit(CurrencyUnit::Sat)
+        Amount::from(0).with_unit(CurrencyUnit::Sat)
     );
     assert_eq!(
         converted.amount_issued(),
-        Amount::from(3).with_unit(CurrencyUnit::Sat)
+        Amount::from(0).with_unit(CurrencyUnit::Sat)
     );
-    assert_eq!(converted.created_time, response.updated_at);
+    assert_eq!(converted.created_time, 1_700_000_123);
 }
 
 #[tokio::test]

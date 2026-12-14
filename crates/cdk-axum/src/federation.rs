@@ -597,6 +597,63 @@ fn anyhow_response(err: anyhow::Error) -> Response {
         .into_response()
 }
 
+pub(crate) async fn federation_public_route_guard_middleware(
+    axum::extract::State(state): axum::extract::State<MintState>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if state.mint.federation_config().is_some() {
+        let method = req.method();
+        let path = req.uri().path();
+        if is_federation_share_returning_path(method, path)
+            && !request_has_federation_share_flag(req.uri().query())
+        {
+            return crate::router_handlers::into_response(cdk::Error::Custom(
+                "This mint is a federation member and returns threshold shares; use a federated wallet connector".to_string(),
+            ));
+        }
+        if is_federation_authoritative_quote_read_path(method, path) {
+            if let Err(err) = state.ensure_federation_ready_for_authoritative_read().await {
+                return crate::router_handlers::into_response(err);
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+fn is_federation_share_returning_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::POST {
+        return false;
+    }
+    if path == "/v1/swap" || path == "/v1/restore" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/mint/") {
+        return !rest.starts_with("quote/");
+    }
+    if let Some(rest) = path.strip_prefix("/v1/melt/") {
+        return !rest.starts_with("quote/");
+    }
+    false
+}
+
+fn request_has_federation_share_flag(query: Option<&str>) -> bool {
+    query
+        .map(|q| q.split('&').any(|pair| pair == "federation_share=1"))
+        .unwrap_or(false)
+}
+
+fn is_federation_authoritative_quote_read_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method == axum::http::Method::GET {
+        return path.starts_with("/v1/mint/quote/") || path.starts_with("/v1/melt/quote/");
+    }
+    if *method == axum::http::Method::POST {
+        return path.starts_with("/v1/mint/quote/") && path.ends_with("/check");
+    }
+    false
+}
+
 pub(crate) async fn federation_invalid_operation_alert_middleware(
     axum::extract::State(state): axum::extract::State<MintState>,
     req: axum::http::Request<axum::body::Body>,

@@ -201,7 +201,8 @@ async fn lagging_member_refuses_public_restore_and_checkstate_reads_until_health
         "check-state should fail closed on federation lag, got: {check_body}"
     );
 
-    let restore_error = post_router_json(&router, "/v1/restore", &restore_request).await;
+    let restore_error =
+        post_router_json(&router, "/v1/restore?federation_share=1", &restore_request).await;
     assert!(
         !restore_error.status().is_success(),
         "lagging member must not serve authoritative restore"
@@ -224,7 +225,8 @@ async fn lagging_member_refuses_public_restore_and_checkstate_reads_until_health
         StatusCode::OK,
         "healthy member can serve check-state"
     );
-    let restore_ok = post_router_json(&router, "/v1/restore", &restore_request).await;
+    let restore_ok =
+        post_router_json(&router, "/v1/restore?federation_share=1", &restore_request).await;
     assert_eq!(
         restore_ok.status(),
         StatusCode::OK,

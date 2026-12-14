@@ -686,6 +686,22 @@ impl FederatedBarkRuntime {
         self.advance_attempt_inner(action, accepted_plan, next_actor, None)
     }
 
+    /// Advance an accepted action to the next canonical execution actor from an
+    /// explicit candidate subset (such as members holding a receive preimage).
+    pub fn advance_actor_attempt_from_candidates(
+        &self,
+        action: &FederationBarkActionRecord,
+        accepted_plan: &FederationJournalEntry,
+        candidates: &[MemberId],
+    ) -> Result<FederationBarkActionTransition, Error> {
+        let next_actor = cdk_federation_bark::federation_bark_next_actor_from_candidates(
+            candidates,
+            action.actor,
+        )
+        .map_err(|_| Error::InvalidCustodyAuthorization)?;
+        self.advance_attempt_inner(action, accepted_plan, next_actor, None)
+    }
+
     fn advance_attempt_inner(
         &self,
         action: &FederationBarkActionRecord,

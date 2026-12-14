@@ -960,9 +960,17 @@ impl Error {
             | Self::MaxOutputsExceeded { .. }
             | Self::DuplicateQuoteIds
             | Self::BatchSizeExceeded { .. }
+            | Self::ProofContentTooLarge { .. }
+            | Self::RequestFieldTooLarge { .. }
             | Self::MultipleUnits
             | Self::UnitMismatch
             | Self::SigAllUsedInMelt
+            | Self::MissingPubkey
+            | Self::PaymentMethodRequired
+            | Self::CouldNotVerifyDleq
+            | Self::UnitStringCollision(_)
+            | Self::UrlPathSegments
+            | Self::TransactionNotFound
             | Self::P2PKConditionsNotMet(_)
             | Self::DuplicateSignatureError
             | Self::LocktimeNotProvided
@@ -992,6 +1000,9 @@ impl Error {
             | Self::Bip321Encode(_)
             | Self::LightningAddressParse(_) => true,
 
+            #[cfg(feature = "wallet")]
+            Self::UnknownWallet(_) => true,
+
             #[cfg(feature = "mint")]
             Self::OnchainQuoteLookupIdMismatch { .. }
             | Self::OnchainFeeOptionsEmpty
@@ -999,30 +1010,7 @@ impl Error {
             | Self::OnchainFeeIndexNotFound { .. } => true,
 
             #[cfg(feature = "federation-wallet")]
-            Self::Federation(
-                crate::federation::FederationError::InactiveFederatedKeyset { .. }
-                | crate::federation::FederationError::UnknownFederatedKeyset { .. }
-                | crate::federation::FederationError::UnknownFederatedKeysetAmount { .. }
-                | crate::federation::FederationError::InvalidFederatedKeysetVersion { .. }
-                | crate::federation::FederationError::InvalidFederationBlindedSecret { .. }
-                | crate::federation::FederationError::OperationStateInvalid { .. }
-                | crate::federation::FederationError::ChainObservationInvalid { .. }
-                | crate::federation::FederationError::AddressAllocationInvalid { .. }
-                | crate::federation::FederationError::AddressAllocationConflict { .. }
-                | crate::federation::FederationError::TransactionProposalInvalid { .. }
-                | crate::federation::FederationError::ApplicationOperationInvalid { .. }
-                | crate::federation::FederationError::ApplicationStateInvalid { .. }
-                | crate::federation::FederationError::ApplicationInvalid { .. }
-                | crate::federation::FederationError::ApplicationFieldInvalid { .. }
-                | crate::federation::FederationError::ApplicationLabelInvalid { .. }
-                | crate::federation::FederationError::UnknownMember { .. },
-            ) => true,
-
-            #[cfg(feature = "federation")]
-            Self::Federation(
-                crate::federation::FederationError::RejectedOperation { .. }
-                | crate::federation::FederationError::AddressDerivationExhausted { .. },
-            ) => true,
+            Self::Federation(err) => err.is_definitive_failure(),
 
             Self::MintErrorResponse(response) => {
                 Self::from(response.clone()).is_definitive_failure()
@@ -1036,17 +1024,25 @@ impl Error {
                 (400..500).contains(status) && *status != 429
             }
 
-            // Ambiguous Errors (Unsafe to revert)
+            // Ambiguous / Non-revertible Errors
             Self::Timeout
             | Self::Internal
             | Self::UnknownPaymentState
             | Self::PendingQuote
+            | Self::PendingMeltTimeout { .. }
             | Self::FederationCatchUp { .. }
+            | Self::PaymentFailed
+            | Self::PaymentPending
+            | Self::TokenAlreadySpent
             | Self::TokenPending
+            | Self::BlindedMessageAlreadySigned
+            | Self::MintTimeExceedsTolerance
+            | Self::CatNotSet
             | Self::CouldNotGetMintInfo
             | Self::UnknownErrorResponse(_)
             | Self::InvalidMintResponse(_)
             | Self::ConcurrentUpdate
+            | Self::SubscriptionError(_)
             | Self::SendError(_)
             | Self::RecvError(_)
             | Self::TransferTimeout { .. }
@@ -1098,6 +1094,7 @@ impl Error {
             Self::NUT03(_) => true,
             Self::NUT04(_) => true,
             Self::NUT05(_) => true,
+            Self::NUT10(_) => true,
             Self::NUT11(_) => true,
             Self::NUT12(_) => true,
             #[cfg(feature = "wallet")]
@@ -1112,10 +1109,7 @@ impl Error {
             Self::QuoteId(_) => true,
             Self::TryFromSliceError(_) => true,
             #[cfg(feature = "mint")]
-            Self::Payment(_) => false, // Payment errors could be ambiguous? assume ambiguous to be safe
-
-            // Catch-all
-            _ => false,
+            Self::Payment(_) => false, // Payment errors could be ambiguous; assume ambiguous to be safe
         }
     }
 

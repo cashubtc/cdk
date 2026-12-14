@@ -626,6 +626,112 @@ impl Mint {
         }))
     }
 
+    /// Return the member that first claimed external payment dispatch in
+    /// consensus for the active melt saga, if any.
+    async fn earliest_federation_melt_dispatch_claimer(
+        &self,
+        quote: &str,
+        melt_operation_index: u64,
+    ) -> Result<Option<MemberId>, Error> {
+        let observations = self
+            .localstore
+            .get_federation_payment_observations(FederationPaymentObservationSelection::Live {
+                context: FederationPaymentObservationContext::MeltQuote,
+                quote,
+            })
+            .await?;
+        Ok(observations
+            .into_iter()
+            .filter(|entry| entry.record.operation_index > melt_operation_index)
+            .filter_map(|entry| match entry.record.observation {
+                FederationPaymentObservation::MeltQuote(obs)
+                    if matches!(
+                        obs.state,
+                        cdk_common::MeltQuoteState::Pending | cdk_common::MeltQuoteState::Paid
+                    ) =>
+                {
+                    Some((entry.record.operation_index, obs.observer))
+                }
+                _ => None,
+            })
+            .min_by_key(|(operation_index, _)| *operation_index)
+            .map(|(_, observer)| observer))
+    }
+
+    /// Build a consensus-ordered `Pending` dispatch claim when this member is
+    /// the current lease actor for a generic melt saga and no member has
+    /// claimed external payment dispatch yet.
+    pub async fn federation_melt_payment_dispatch_claim(
+        &self,
+        quote_id: &QuoteId,
+    ) -> Result<Option<FederationMeltQuotePaymentObservation>, Error> {
+        let config = self
+            .effective_federation_config()
+            .await?
+            .ok_or(Error::Internal)?;
+        if config
+            .public_config()
+            .payment_observation_policy
+            .melt_quotes
+            .required_matching_observations()
+            <= 1
+        {
+            return Ok(None);
+        }
+        let Some(quote) = self.localstore.get_melt_quote(quote_id).await? else {
+            return Ok(None);
+        };
+        if quote.state != cdk_common::MeltQuoteState::Pending {
+            return Ok(None);
+        }
+        if quote.payment_method.is_onchain() && config.public_config().frost_wallet.is_some() {
+            return Ok(None);
+        }
+        let Some(saga) = self.localstore.get_melt_saga_by_quote_id(quote_id).await? else {
+            return Ok(None);
+        };
+        if saga.state != SagaStateEnum::Melt(MeltSagaState::SetupComplete) {
+            return Ok(None);
+        }
+        let operation_id = saga
+            .federation_operation_id
+            .as_deref()
+            .ok_or(Error::Internal)?
+            .parse::<FederationOperationId>()?;
+        let entry = self
+            .localstore
+            .get_federation_journal_entry(FederationJournalEntryKey::Operation(operation_id), None)
+            .await?
+            .ok_or(Error::Internal)?;
+        let author = entry
+            .envelope
+            .verify_authorization(config.public_config())?;
+        let lease_actor = self
+            .federation_external_action_lease_actor(&config, author, entry.index)
+            .await?;
+        if lease_actor != config.member_id() {
+            return Ok(None);
+        }
+        if self
+            .earliest_federation_melt_dispatch_claimer(&quote.id.to_string(), entry.index)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(FederationMeltQuotePaymentObservation {
+            quote: quote.id.to_string(),
+            observer: config.member_id(),
+            method: quote.payment_method.clone(),
+            state: cdk_common::MeltQuoteState::Pending,
+            amount: quote.amount().into(),
+            fee_reserve: quote.fee_reserve().into(),
+            total_spent: None,
+            payment_id: quote.request_lookup_id.clone(),
+            payment_proof: None,
+        }))
+    }
+
     /// Probe or initiate an outgoing federated payment without finalizing its saga.
     pub async fn probe_federation_melt_quote_payment(
         &self,
@@ -695,7 +801,14 @@ impl Mint {
             .federation_external_action_lease_actor(&config, author, entry.index)
             .await?;
         let is_payment_actor = lease_actor == config.member_id();
-        let _active_payment = if is_payment_actor {
+        let earliest_dispatch_claimer = self
+            .earliest_federation_melt_dispatch_claimer(&quote.id.to_string(), entry.index)
+            .await?;
+        let can_dispatch_external_payment = match earliest_dispatch_claimer {
+            Some(claimer) => claimer == config.member_id(),
+            None => is_payment_actor,
+        };
+        let _active_payment = if can_dispatch_external_payment {
             let Some(active_payment) = self.claim_active_federation_melt_payment(quote_id) else {
                 return Ok(None);
             };
@@ -705,14 +818,41 @@ impl Mint {
         };
 
         let payment = match saga.state {
-            SagaStateEnum::Melt(MeltSagaState::SetupComplete) if is_payment_actor => {
-                let Some(payment) = self
-                    .attempt_federation_external_melt_payment(quote.clone(), saga)
-                    .await?
-                else {
-                    return Ok(None);
+            SagaStateEnum::Melt(MeltSagaState::SetupComplete) if can_dispatch_external_payment => {
+                // On a lease takeover with no prior consensus claim recorded,
+                // probe read-only status first so we never re-dispatch an
+                // already-in-flight or settled payment on shared backends.
+                let prior_status = if earliest_dispatch_claimer.is_none()
+                    && lease_actor != author
+                    && quote.request_lookup_id.is_some()
+                {
+                    match self.check_melt_payment_status(&quote).await {
+                        Ok(status)
+                            if matches!(
+                                status.status,
+                                cdk_common::MeltQuoteState::Paid
+                                    | cdk_common::MeltQuoteState::Pending
+                            ) =>
+                        {
+                            Some(status)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                payment
+                match prior_status {
+                    Some(status) => status,
+                    None => {
+                        let Some(payment) = self
+                            .attempt_federation_external_melt_payment(quote.clone(), saga)
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        payment
+                    }
+                }
             }
             SagaStateEnum::Melt(
                 MeltSagaState::SetupComplete
@@ -1285,6 +1425,7 @@ impl Mint {
             }
             FederationOperation::MeltQuote(operation) => {
                 let prepared = (|| {
+                    config.validate_federated_melt_quote_submission(operation)?;
                     let quote_id = quote_id_from_federation(&operation.quote)?;
                     let quote = operation.into_melt_quote(quote_id)?;
                     ensure_melt_quote_matches_request(&quote, &operation.request)?;
@@ -1955,6 +2096,9 @@ impl Mint {
             ) => {
                 self.validate_federation_onchain_mint_quote_allocation_in_tx(tx, operation)
                     .await?;
+                #[cfg(feature = "federation-bark")]
+                self.validate_federation_bark_mint_quote_binding(operation)
+                    .await?;
                 let proposed_quote = prepared?;
                 let mut quote = match tx.get_mint_quote(&proposed_quote.id).await? {
                     Some(existing) => {
@@ -2571,6 +2715,158 @@ impl Mint {
         Ok(())
     }
 
+    #[cfg(feature = "federation-bark")]
+    async fn validate_federation_bark_mint_quote_binding(
+        &self,
+        operation: &FederationMintQuoteOperation,
+    ) -> Result<(), Error> {
+        let Some(runtime) = self.federation_config() else {
+            return Ok(());
+        };
+        if cdk_federation_bark::federation_bark_application(runtime.public_config())?.is_none()
+            || !matches!(operation.request, MintQuoteRequest::Bolt11(_))
+        {
+            return Ok(());
+        }
+        let (MintQuoteRequest::Bolt11(request), MintQuoteResponse::Bolt11(response)) =
+            (&operation.request, &operation.response)
+        else {
+            return Err(Error::InvalidPaymentMethod);
+        };
+        let action_id = cdk_federation_bark::FederationBarkActionId::derive_receive_intent(
+            runtime.federation_id(),
+            &operation.quote,
+        )?;
+        let store = self.federation_bark_store()?;
+        let action =
+            store
+                .bark_action(action_id)
+                .await?
+                .ok_or(FederationError::OperationStateInvalid {
+                    reason: "federated Bark mint quote has no accepted receive preparation",
+                })?;
+        let prepared = match &action.operation {
+            cdk_federation_bark::FederationBarkOperation::ReceivePrepared(prepared) => {
+                prepared.clone()
+            }
+            _ => {
+                let transitions = store.bark_action_transitions(action_id).await?;
+                transitions
+                    .into_iter()
+                    .find_map(|record| match record.operation {
+                        cdk_federation_bark::FederationBarkOperation::ReceivePrepared(prepared) => {
+                            Some(prepared)
+                        }
+                        _ => None,
+                    })
+                    .ok_or(FederationError::OperationStateInvalid {
+                        reason: "federated Bark mint quote has no accepted receive preparation",
+                    })?
+            }
+        };
+        let intent = self
+            .federation_bark_receive_intent(prepared.intent_operation_id)
+            .await?
+            .ok_or(FederationError::OperationStateInvalid {
+                reason: "federated Bark mint quote is missing its accepted receive intent",
+            })?;
+        prepared.validate_against_intent(&intent)?;
+        let description_hash =
+            cdk_federation_bark::federation_bark_description_hash(request.description.as_deref())?;
+        if prepared.quote != operation.quote
+            || response.request != prepared.invoice
+            || response.expiry != Some(prepared.expires_at)
+            || operation.request_lookup_id
+                != PaymentIdentifier::PaymentHash(prepared.payment_hash.to_bytes())
+            || intent.unit != cdk_federation_bark::FederationBarkUnit::Sat
+            || request.unit != CurrencyUnit::Sat
+            || response.unit.as_ref() != Some(&CurrencyUnit::Sat)
+            || request.amount != intent.cashu_amount
+            || response.amount != Some(intent.cashu_amount)
+            || description_hash != intent.description_hash
+        {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "federated Bark mint quote does not match its accepted receive preparation",
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "federation-bark")]
+    async fn ensure_no_prior_federation_bark_send_action(
+        &self,
+        config: &FederationRuntimeConfig,
+        quote: &MeltQuote,
+    ) -> Result<(), Error> {
+        if cdk_federation_bark::federation_bark_application(config.public_config())?.is_none() {
+            return Ok(());
+        }
+        let cdk_common::mint::MeltPaymentRequest::Bolt11 { bolt11 } = &quote.request else {
+            return Ok(());
+        };
+        let store = self.federation_bark_store()?;
+        if store
+            .bark_action_by_quote(&quote.id.to_string())
+            .await?
+            .is_some()
+        {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "Bark lightning send action already exists for this melt quote",
+            }
+            .into());
+        }
+        let payment_hash = cdk_federation_bark::FederationBarkDigest::from_bytes(
+            bitcoin::hashes::Hash::to_byte_array(*bolt11.payment_hash()),
+        )?;
+        if store
+            .bark_action_by_payment_hash(payment_hash)
+            .await?
+            .is_some()
+        {
+            return Err(FederationError::OperationStateInvalid {
+                reason: "Bark lightning send action already exists for this payment hash",
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "federation-bark")]
+    async fn validate_federation_bark_melt_payment_observation(
+        &self,
+        config: &FederationRuntimeConfig,
+        quote: &MeltQuote,
+        observation: &FederationMeltQuotePaymentObservation,
+    ) -> Result<(), Error> {
+        if cdk_federation_bark::federation_bark_application(config.public_config())?.is_none() {
+            return Ok(());
+        }
+        if !matches!(
+            quote.request,
+            cdk_common::mint::MeltPaymentRequest::Bolt11 { .. }
+        ) {
+            return Ok(());
+        }
+        if matches!(
+            observation.state,
+            cdk_common::MeltQuoteState::Failed | cdk_common::MeltQuoteState::Unpaid
+        ) {
+            let store = self.federation_bark_store()?;
+            if let Some(action) = store.bark_action_by_quote(&quote.id.to_string()).await? {
+                if action.phase
+                    != cdk_federation_bark::FederationBarkSemanticPhase::RevocationCompleted
+                {
+                    return Err(FederationError::OperationStateInvalid {
+                        reason: "Bark melt failure observation requires no active send action or completed revocation",
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn publish_federation_mint_quote_created(&self, quote: &MintQuote) -> Result<(), Error> {
         match quote.payment_method {
             cdk_common::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Bolt11) => {
@@ -2827,6 +3123,9 @@ impl Mint {
                 &quote,
                 observation,
             )
+            .await?;
+        #[cfg(feature = "federation-bark")]
+        self.validate_federation_bark_melt_payment_observation(config, &quote, observation)
             .await?;
 
         tx.add_federation_payment_observation(record, None).await?;
@@ -3169,6 +3468,9 @@ impl Mint {
                         .get_melt_quote(request.quote())
                         .await?
                         .ok_or(Error::UnknownQuote)?;
+                    #[cfg(feature = "federation-bark")]
+                    self.ensure_no_prior_federation_bark_send_action(&config, &quote)
+                        .await?;
                     persist_pending_onchain_intent(
                         &mut transaction,
                         &config,
