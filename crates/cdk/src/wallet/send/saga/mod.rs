@@ -77,8 +77,6 @@ use super::{split_proofs_for_send, SendMemo, SendOptions};
 use crate::amount::SplitTarget;
 use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
-#[cfg(test)]
-use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
 use crate::wallet::saga::{

@@ -119,6 +119,30 @@ mod stored_proof {
         }
         Ok(proof)
     }
+    pub(super) mod optional_list {
+        use super::*;
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct Borrowed<'a>(#[serde(serialize_with = "super::serialize")] &'a Proof);
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Owned(#[serde(deserialize_with = "super::deserialize")] Proof);
+        pub(crate) fn serialize<S: Serializer>(
+            proofs: &Option<Vec<Proof>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            proofs
+                .as_ref()
+                .map(|ps| ps.iter().map(Borrowed).collect::<Vec<_>>())
+                .serialize(s)
+        }
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Vec<Proof>>, D::Error> {
+            Ok(Option::<Vec<Owned>>::deserialize(d)?
+                .map(|ps| ps.into_iter().map(|p| p.0).collect()))
+        }
+    }
 }
 
 impl fmt::Debug for ProofInfo {

@@ -355,6 +355,7 @@ mod tests {
 
     fn native_key_set_info(final_expiry: Option<u64>) -> CdkKeySetInfo {
         CdkKeySetInfo {
+            hybrid: None,
             id: KEYSET_ID.parse().unwrap(),
             unit: CdkCurrencyUnit::Sat,
             active: true,

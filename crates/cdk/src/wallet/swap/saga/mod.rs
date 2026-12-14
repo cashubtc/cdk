@@ -338,6 +338,25 @@ impl<'a> SwapSaga<'a, Prepared> {
         )
         .await?;
 
+        #[cfg(feature = "nut501")]
+        let mut issuance = HashMap::new();
+        #[cfg(feature = "nut501")]
+        if active_keyset_id.get_version() == crate::nuts::KeySetVersion::Version03
+            && self.state_data.send_amount.is_some()
+            && self.state_data.proof_reservation == ProofReservation::Reserve
+        {
+            for (output, promise) in self
+                .state_data
+                .pre_swap
+                .pre_mint_secrets
+                .secrets
+                .iter()
+                .zip(&swap_response.signatures)
+            {
+                issuance.insert(output.secret.clone(), (output.r.clone(), promise.clone()));
+            }
+        }
+
         let post_swap_proofs = construct_proofs(
             swap_response.signatures,
             self.state_data.pre_swap.pre_mint_secrets.rs(),
@@ -451,6 +470,39 @@ impl<'a> SwapSaga<'a, Prepared> {
                         }
                         proof.witness = None;
                     }
+                }
+
+                #[cfg(feature = "nut501")]
+                if !issuance.is_empty() && proofs_to_send.len() > 1 {
+                    use crate::nuts::nut00::pq::{attach, PqBatchProof};
+                    // A cashuB token carries one batch. Extra outputs retain
+                    // their individually transferable proofs, as do all local copies.
+                    let count = proofs_to_send.len().min(16);
+                    let selected = proofs_to_send[..count]
+                        .iter()
+                        .map(|p| {
+                            let (r, sig) = issuance.remove(&p.secret).ok_or(Error::Internal)?;
+                            Ok((sig, r, p.secret.clone()))
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    let keys = active_keys.clone();
+                    let bytes = crate::wallet::receive::proof_work(move || {
+                        Ok(keys.prove_hybrid_outputs(
+                            selected.iter().map(|(sig, r, secret)| (sig, r, secret)),
+                        )?)
+                    })
+                    .await?;
+                    for p in &mut proofs_to_send[..count] {
+                        p.c_pq = None;
+                    }
+                    attach(
+                        &mut proofs_to_send,
+                        Some(vec![PqBatchProof {
+                            indices: (0..count).collect(),
+                            proof: bytes,
+                        }]),
+                    )
+                    .map_err(|e| Error::Custom(e.to_owned()))?;
                 }
 
                 change_proofs = proofs_to_keep;

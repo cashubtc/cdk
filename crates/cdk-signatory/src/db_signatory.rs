@@ -443,6 +443,13 @@ impl Signatory for DbSignatory {
     #[tracing::instrument(skip(self))]
     async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
         args.keyset_id_type.validate_unit(&args.unit)?;
+        if args.unit == CurrencyUnit::Auth
+            && args.keyset_id_type == cdk_common::nut02::KeySetVersion::Version03
+        {
+            return Err(Error::Custom(
+                "V4 blind authentication requires NUT-22 authB support".into(),
+            ));
+        }
         // Serialize local rotations. The standalone signatory gRPC server
         // invokes this directly (no embedded single-runner), so without this two
         // concurrent local rotations could open nested transactions on a

@@ -192,6 +192,7 @@ fn published_tokens_through_wallet_and_spend_encodings() {
         let encoded = format!("cashuB{}", URL_SAFE_NO_PAD.encode(cbor));
         assert_eq!(sha256::Hash::hash(encoded.as_bytes()).to_string(), digest);
         let token: Token = encoded.parse().unwrap();
+        assert!(token.to_v3_string().is_err());
         let mut inputs = token.proofs(std::slice::from_ref(&info)).unwrap();
         batch::verify_transfer_inputs(&inputs, |_| Some(keys.clone())).unwrap();
         assert!(crate::nuts::verify_proof_signatures(

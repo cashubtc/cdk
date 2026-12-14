@@ -161,13 +161,13 @@ impl Token {
     }
 
     /// To v3 string
-    pub fn to_v3_string(&self) -> String {
+    pub fn to_v3_string(&self) -> Result<String, Error> {
         let v3_token = match self {
             Self::TokenV3(token) => token.clone(),
-            Self::TokenV4(token) => token.clone().into(),
+            Self::TokenV4(token) => token.clone().try_into()?,
         };
 
-        v3_token.to_string()
+        Ok(v3_token.to_string())
     }
 
     /// Serialize the token to raw binary
@@ -504,8 +504,16 @@ impl fmt::Display for TokenV3 {
     }
 }
 
-impl From<TokenV4> for TokenV3 {
-    fn from(token: TokenV4) -> Self {
+impl TryFrom<TokenV4> for TokenV3 {
+    type Error = Error;
+    fn try_from(token: TokenV4) -> Result<Self, Error> {
+        if token
+            .token
+            .iter()
+            .any(|group| group.keyset_id.get_version() == KeySetVersion::Version03)
+        {
+            return Err(Error::UnsupportedToken);
+        }
         let proofs: Vec<ProofV3> = token
             .token
             .into_iter()
@@ -531,11 +539,11 @@ impl From<TokenV4> for TokenV3 {
             mint: token.mint_url,
             proofs,
         };
-        TokenV3 {
+        Ok(TokenV3 {
             token: vec![token_v3_token],
             memo: token.memo,
             unit: Some(token.unit),
-        }
+        })
     }
 }
 
@@ -1007,7 +1015,7 @@ mod tests {
         assert_eq!(token.memo(), &Some("Thank you.".to_string()));
         assert_eq!(token.unit(), Some(CurrencyUnit::Sat));
         assert_eq!(
-            TokenV3::from_str(&token.to_v3_string()).unwrap(),
+            TokenV3::from_str(&token.to_v3_string().unwrap()).unwrap(),
             TokenV3::from_str(token_v3_str).unwrap()
         );
 
@@ -1026,7 +1034,7 @@ mod tests {
         let token = Token::TokenV4(token_v4);
         assert_eq!(token.memo(), &Some("Thank you".to_string()));
         assert_eq!(token.unit(), Some(CurrencyUnit::Sat));
-        assert!(token.to_v3_string().starts_with("cashuA"));
+        assert!(token.to_v3_string().unwrap().starts_with("cashuA"));
 
         let token_v4 = TokenV4 {
             pq: None,
@@ -2233,7 +2241,7 @@ mod tests {
                 proofs: vec![v3_proof],
             }],
         };
-        let v3_token = TokenV3::from(token);
+        let v3_token = TokenV3::try_from(token).unwrap();
         assert!(v3_token.token[0].proofs[0].witness.is_none());
 
         // A hand-built v3 ProofV3 with a witness loses it on the way to V4.
@@ -2247,7 +2255,7 @@ mod tests {
         let Token::TokenV4(legacy) = legacy else {
             panic!("expected a V4 token");
         };
-        let legacy_v3 = TokenV3::from(legacy);
+        let legacy_v3 = TokenV3::try_from(legacy).unwrap();
         assert_eq!(
             legacy_v3.token[0].proofs[0].witness,
             Some(legacy_witness.clone())

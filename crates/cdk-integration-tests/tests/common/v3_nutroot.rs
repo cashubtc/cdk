@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use cdk::nuts::nut00::ProofsMethods;
-use cdk::nuts::{CheckStateRequest, KeySetVersion, State, Witness};
+use cdk::nuts::{CheckStateRequest, State, Witness};
 use cdk::wallet::{ReceiveOptions, SendOptions};
 use cdk::Amount;
 use cdk_fake_wallet::create_fake_invoice;
