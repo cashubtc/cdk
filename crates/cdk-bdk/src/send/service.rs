@@ -220,6 +220,16 @@ impl CdkBdk {
 
         tracing::info!("Starting send saga batch processor");
 
+        if self.requires_shrincs_startup_sync() {
+            tracing::info!(
+                "Waiting for initial chain sync and SHRINCS counter safety check before processing outgoing batches"
+            );
+            if !self.wait_for_shrincs_startup_sync(&cancel_token).await {
+                tracing::info!("Batch processor cancelled while waiting for initial SHRINCS sync");
+                return Ok(());
+            }
+        }
+
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -243,6 +253,13 @@ impl CdkBdk {
     }
 
     pub(crate) async fn process_ready_intents(&self) -> Result<(), Error> {
+        if !self.is_shrincs_startup_sync_verified() {
+            tracing::debug!(
+                "Deferring outgoing batch processing until initial SHRINCS counter sync check finishes"
+            );
+            return Ok(());
+        }
+
         let pending = self.storage.get_pending_send_intents().await?;
         if pending.is_empty() {
             return Ok(());

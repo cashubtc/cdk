@@ -1,24 +1,324 @@
 //! Hashcover BIP 360 P2MR key derivation and SHRINCS stateful/stateless signing.
 
-use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use bdk_wallet::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::{Network, Psbt};
 use bdk_wallet::p2mr::{self, P2mrSigned};
 use bdk_wallet::shrincs::{
-    self, FileStateStore, KeyState, MemoryStateStore, PublicKey, SecretKey, Shape, ShrincsSigner,
-    SignatureKind, StateStore, Structure, STATELESS_SIGNATURE_SIZE,
+    self, KeyState, MemoryStateStore, PublicKey, SecretKey, Shape, ShrincsSigner, SignatureKind,
+    StateStore, Structure, STATELESS_SIGNATURE_SIZE,
 };
 use bip39::Mnemonic;
+use cdk_common::database::KVStore;
+use thiserror::Error;
 
 use crate::error::Error;
+use crate::storage::{BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE};
 use crate::types::{ShrincsConfig, ShrincsSigningMode, ShrincsTreeShape};
 
 /// Remaining-signature thresholds at which operators receive escalating warnings.
 const LOW_CAPACITY_WARNING_RATIO: f64 = 0.20;
 const CRITICAL_CAPACITY_WARNING_COUNT: u64 = 10;
+
+/// Maximum CAS retry attempts when reserving or resuming a counter under contention.
+const MAX_KV_CAS_RETRIES: usize = 16;
+
+/// Binary encoding version and variant tags for persisted SHRINCS `KeyState` values.
+const KV_STATE_FORMAT_VERSION: u8 = 0x01;
+const KV_STATE_TAG_NEXT: u8 = 0x00;
+const KV_STATE_TAG_EXHAUSTED: u8 = 0x01;
+
+/// Errors produced by [`KvStateStore`].
+#[derive(Debug, Error)]
+pub(crate) enum KvStateStoreError {
+    /// The key is already registered in the KV store.
+    #[error("the KV store already holds state for this SHRINCS key")]
+    AlreadyRegistered,
+    /// Stored bytes do not match any recognized SHRINCS state encoding.
+    #[error("corrupt SHRINCS state in KV store: {0}")]
+    Corrupt(String),
+    /// Compare-and-swap could not complete within the retry bound.
+    #[error("SHRINCS counter reservation failed due to concurrent KV store contention")]
+    Contention,
+    /// Underlying KV store error.
+    #[error("KV store error: {0}")]
+    KvStore(#[from] cdk_common::database::Error),
+}
+
+fn encode_key_state(state: KeyState) -> Vec<u8> {
+    match state {
+        KeyState::Next(counter) => {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(KV_STATE_FORMAT_VERSION);
+            buf.push(KV_STATE_TAG_NEXT);
+            buf.extend_from_slice(&counter.to_be_bytes());
+            buf
+        }
+        KeyState::Exhausted => vec![KV_STATE_FORMAT_VERSION, KV_STATE_TAG_EXHAUSTED],
+    }
+}
+
+fn decode_key_state(bytes: &[u8]) -> Result<KeyState, KvStateStoreError> {
+    match bytes {
+        [KV_STATE_FORMAT_VERSION, KV_STATE_TAG_NEXT, b0, b1, b2, b3, b4, b5, b6, b7] => {
+            Ok(KeyState::Next(u64::from_be_bytes([
+                *b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7,
+            ])))
+        }
+        [KV_STATE_FORMAT_VERSION, KV_STATE_TAG_EXHAUSTED] => Ok(KeyState::Exhausted),
+        _ => Err(KvStateStoreError::Corrupt(format!(
+            "unrecognized encoding ({} bytes)",
+            bytes.len()
+        ))),
+    }
+}
+
+fn next_state_after(counter: u64, structure: Structure) -> KeyState {
+    match counter.checked_add(1) {
+        Some(next) if structure.leaf_position(next).is_some() => KeyState::Next(next),
+        _ => KeyState::Exhausted,
+    }
+}
+
+fn resumed_state(current: Option<KeyState>, structure: Structure, next: u64) -> KeyState {
+    let candidate = match current {
+        None => KeyState::Next(next),
+        Some(KeyState::Next(cur)) => KeyState::Next(cur.max(next)),
+        Some(KeyState::Exhausted) => KeyState::Exhausted,
+    };
+    match candidate.usable_counter(structure) {
+        Some(counter) => KeyState::Next(counter),
+        None => KeyState::Exhausted,
+    }
+}
+
+/// A `bdk_shrincs::StateStore` persisted in CDK's transactional [`KVStore`].
+///
+/// Every counter mutation commits atomically via `kv_write_if_absent` or
+/// compare-and-swap (`kv_write_if_equals`) before returning ("store, then sign"),
+/// preventing concurrent counter reuse across threads or processes sharing the
+/// same mint database.
+///
+/// The synchronous [`StateStore`] implementation bridges into the captured
+/// Tokio runtime handle and must only be invoked from a blocking thread (such as
+/// inside `tokio::task::spawn_blocking` during `sign_and_finalize_psbt`). Async
+/// callers should use the `*_async` methods directly.
+#[derive(Clone)]
+pub(crate) struct KvStateStore {
+    kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl KvStateStore {
+    pub(crate) fn new(
+        kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self { kv_store, runtime }
+    }
+
+    pub(crate) async fn state_async(
+        &self,
+        key: &PublicKey,
+    ) -> Result<Option<KeyState>, KvStateStoreError> {
+        let key_str = key.to_string();
+        let bytes = self
+            .kv_store
+            .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &key_str)
+            .await?;
+        bytes.as_deref().map(decode_key_state).transpose()
+    }
+
+    pub(crate) async fn register_async(&self, key: &PublicKey) -> Result<(), KvStateStoreError> {
+        let key_str = key.to_string();
+        let encoded = encode_key_state(KeyState::Next(0));
+        let mut tx = self.kv_store.begin_transaction().await?;
+        let inserted = tx
+            .kv_write_if_absent(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &key_str, &encoded)
+            .await?;
+        if !inserted {
+            let _ = tx.rollback().await;
+            return Err(KvStateStoreError::AlreadyRegistered);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn reserve_async(
+        &self,
+        key: &PublicKey,
+        structure: Structure,
+    ) -> Result<Option<u64>, KvStateStoreError> {
+        let key_str = key.to_string();
+
+        for _ in 0..MAX_KV_CAS_RETRIES {
+            let mut tx = self.kv_store.begin_transaction().await?;
+            let Some(current_bytes) = tx
+                .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &key_str)
+                .await?
+            else {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            };
+            let current = decode_key_state(&current_bytes)?;
+
+            let Some(counter) = current.usable_counter(structure) else {
+                if current == KeyState::Exhausted {
+                    let _ = tx.rollback().await;
+                    return Ok(None);
+                }
+                let exhausted_bytes = encode_key_state(KeyState::Exhausted);
+                let swapped = tx
+                    .kv_write_if_equals(
+                        BDK_NAMESPACE,
+                        SHRINCS_STATE_NAMESPACE,
+                        &key_str,
+                        &current_bytes,
+                        &exhausted_bytes,
+                    )
+                    .await?;
+                if swapped {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+                let _ = tx.rollback().await;
+                continue;
+            };
+
+            let next_bytes = encode_key_state(next_state_after(counter, structure));
+            let swapped = tx
+                .kv_write_if_equals(
+                    BDK_NAMESPACE,
+                    SHRINCS_STATE_NAMESPACE,
+                    &key_str,
+                    &current_bytes,
+                    &next_bytes,
+                )
+                .await?;
+            if swapped {
+                tx.commit().await?;
+                return Ok(Some(counter));
+            }
+            let _ = tx.rollback().await;
+        }
+
+        Err(KvStateStoreError::Contention)
+    }
+
+    pub(crate) async fn mark_exhausted_async(
+        &self,
+        key: &PublicKey,
+    ) -> Result<(), KvStateStoreError> {
+        let key_str = key.to_string();
+        let exhausted_bytes = encode_key_state(KeyState::Exhausted);
+        let mut tx = self.kv_store.begin_transaction().await?;
+        tx.kv_write(
+            BDK_NAMESPACE,
+            SHRINCS_STATE_NAMESPACE,
+            &key_str,
+            &exhausted_bytes,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn resume_async(
+        &self,
+        key: &PublicKey,
+        structure: Structure,
+        next: u64,
+    ) -> Result<KeyState, KvStateStoreError> {
+        let key_str = key.to_string();
+
+        for _ in 0..MAX_KV_CAS_RETRIES {
+            let mut tx = self.kv_store.begin_transaction().await?;
+            let current_bytes = tx
+                .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &key_str)
+                .await?;
+            let current = current_bytes.as_deref().map(decode_key_state).transpose()?;
+            let target = resumed_state(current, structure, next);
+            let target_bytes = encode_key_state(target);
+
+            match current_bytes {
+                None => {
+                    let inserted = tx
+                        .kv_write_if_absent(
+                            BDK_NAMESPACE,
+                            SHRINCS_STATE_NAMESPACE,
+                            &key_str,
+                            &target_bytes,
+                        )
+                        .await?;
+                    if inserted {
+                        tx.commit().await?;
+                        return Ok(target);
+                    }
+                    let _ = tx.rollback().await;
+                }
+                Some(old_bytes) if old_bytes == target_bytes => {
+                    let _ = tx.rollback().await;
+                    return Ok(target);
+                }
+                Some(old_bytes) => {
+                    let swapped = tx
+                        .kv_write_if_equals(
+                            BDK_NAMESPACE,
+                            SHRINCS_STATE_NAMESPACE,
+                            &key_str,
+                            &old_bytes,
+                            &target_bytes,
+                        )
+                        .await?;
+                    if swapped {
+                        tx.commit().await?;
+                        return Ok(target);
+                    }
+                    let _ = tx.rollback().await;
+                }
+            }
+        }
+
+        Err(KvStateStoreError::Contention)
+    }
+}
+
+impl StateStore for KvStateStore {
+    type Error = KvStateStoreError;
+
+    fn register(&mut self, key: &PublicKey) -> Result<(), Self::Error> {
+        self.runtime.block_on(self.register_async(key))
+    }
+
+    fn state(&self, key: &PublicKey) -> Result<Option<KeyState>, Self::Error> {
+        self.runtime.block_on(self.state_async(key))
+    }
+
+    fn reserve(
+        &mut self,
+        key: &PublicKey,
+        structure: Structure,
+    ) -> Result<Option<u64>, Self::Error> {
+        self.runtime.block_on(self.reserve_async(key, structure))
+    }
+
+    fn mark_exhausted(&mut self, key: &PublicKey) -> Result<(), Self::Error> {
+        self.runtime.block_on(self.mark_exhausted_async(key))
+    }
+
+    fn resume(
+        &mut self,
+        key: &PublicKey,
+        structure: Structure,
+        next: u64,
+    ) -> Result<KeyState, Self::Error> {
+        self.runtime
+            .block_on(self.resume_async(key, structure, next))
+    }
+}
 
 /// Read-only status snapshot of a P2MR wallet's SHRINCS signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +341,6 @@ pub struct ShrincsStatus {
     pub remaining_stateful_signatures: Option<u64>,
     /// Whether stateful exhaustion falls back to stateless signatures automatically.
     pub fallback_to_stateless_on_exhaustion: bool,
-    /// State store directory, when configured for stateful mode.
-    pub state_dir: Option<PathBuf>,
 }
 
 /// Deterministic Hashcover P2MR descriptors and SHRINCS keypair derived from a mnemonic.
@@ -99,12 +397,11 @@ impl P2mrWalletKeys {
     }
 }
 
-/// Active SHRINCS signing backend holding either a persistent stateful signer
-/// or a pure stateless signer.
+/// Active SHRINCS signing backend holding either a persistent KV-backed stateful
+/// signer or a pure stateless signer.
 pub(crate) enum ShrincsSignerBackend {
     Stateful {
-        signer: ShrincsSigner<FileStateStore>,
-        state_dir: PathBuf,
+        signer: ShrincsSigner<KvStateStore>,
         fallback_to_stateless_on_exhaustion: bool,
     },
     Stateless {
@@ -116,28 +413,26 @@ impl ShrincsSignerBackend {
     /// Open or initialize the SHRINCS signer according to operator configuration.
     ///
     /// For `Stateful` mode:
-    /// - A brand-new wallet (`wallet_is_new == true`) with no state file is
+    /// - A brand-new wallet (`wallet_is_new == true`) with no KV state entry is
     ///   registered at counter `0`.
-    /// - An existing wallet (`wallet_is_new == false`) whose state file is
+    /// - An existing wallet (`wallet_is_new == false`) whose KV state entry is
     ///   missing is **rejected** (`Error::ShrincsStateMissing`) so a counter is
     ///   never silently reset to `0`.
-    pub(crate) fn open(
+    pub(crate) async fn open(
         keys: &P2mrWalletKeys,
         config: &ShrincsConfig,
-        default_state_dir: PathBuf,
+        kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
         wallet_is_new: bool,
     ) -> Result<Self, Error> {
-        let state_dir = config.state_dir.clone().unwrap_or(default_state_dir);
         let pk = keys.shrincs_public_key;
+        let store = KvStateStore::new(kv_store, tokio::runtime::Handle::current());
 
         match config.signing_mode {
             ShrincsSigningMode::Stateless => {
-                let existing_state_file = state_dir.join(format!("{pk}.state"));
-                if existing_state_file.exists() {
+                if let Ok(Some(_)) = store.state_async(&pk).await {
                     tracing::info!(
                         shrincs_pk = %pk,
-                        state_file = %existing_state_file.display(),
-                        "SHRINCS configured in stateless mode; existing stateful counter file is left untouched"
+                        "SHRINCS configured in stateless mode; existing stateful counter in KV store is left untouched"
                     );
                 }
 
@@ -146,10 +441,9 @@ impl ShrincsSignerBackend {
                 })
             }
             ShrincsSigningMode::Stateful => {
-                let mut store = FileStateStore::open(&state_dir)
-                    .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
                 let existing_state = store
-                    .state(&pk)
+                    .state_async(&pk)
+                    .await
                     .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
 
                 match (existing_state, wallet_is_new) {
@@ -157,8 +451,7 @@ impl ShrincsSignerBackend {
                         tracing::info!(
                             shrincs_pk = %pk,
                             next_counter = next,
-                            state_dir = %state_dir.display(),
-                            "Loaded existing SHRINCS stateful counter store"
+                            "Loaded existing SHRINCS stateful counter from KV store"
                         );
                         log_remaining_capacity(pk, keys.structure, Some(KeyState::Next(next)));
                     }
@@ -166,36 +459,37 @@ impl ShrincsSignerBackend {
                         tracing::error!(
                             shrincs_pk = %pk,
                             fallback_to_stateless = config.fallback_to_stateless_on_exhaustion,
-                            state_dir = %state_dir.display(),
-                            "SHRINCS stateful counter store is permanently exhausted"
+                            "SHRINCS stateful counter in KV store is permanently exhausted"
                         );
                     }
                     (None, true) => {
                         store
-                            .register(&pk)
+                            .register_async(&pk)
+                            .await
                             .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
                         tracing::info!(
                             shrincs_pk = %pk,
-                            state_dir = %state_dir.display(),
                             capacity = keys.structure.capacity().unwrap_or(u64::MAX),
-                            "Registered new SHRINCS key in stateful counter store"
+                            "Registered new SHRINCS key in KV stateful counter store"
                         );
                     }
                     (None, false) => {
                         return Err(Error::ShrincsStateMissing {
                             public_key: pk.to_string(),
-                            state_dir,
                         });
                     }
                 }
 
                 Ok(Self::Stateful {
                     signer: ShrincsSigner::new(keys.shrincs_secret_key.clone(), store),
-                    state_dir,
                     fallback_to_stateless_on_exhaustion: config.fallback_to_stateless_on_exhaustion,
                 })
             }
         }
+    }
+
+    pub(crate) fn is_stateful(&self) -> bool {
+        matches!(self, Self::Stateful { .. })
     }
 
     pub(crate) fn public_key(&self) -> PublicKey {
@@ -213,7 +507,7 @@ impl ShrincsSignerBackend {
     }
 
     /// Return a read-only status snapshot of this SHRINCS signer.
-    pub(crate) fn status(&self) -> Result<ShrincsStatus, Error> {
+    pub(crate) async fn status(&self) -> Result<ShrincsStatus, Error> {
         let structure = self.structure();
         let tree_shape = match structure.shape() {
             Shape::Balanced => ShrincsTreeShape::Balanced,
@@ -233,17 +527,16 @@ impl ShrincsSignerBackend {
                 exhausted: false,
                 remaining_stateful_signatures: None,
                 fallback_to_stateless_on_exhaustion: true,
-                state_dir: None,
             }),
             Self::Stateful {
                 signer,
-                state_dir,
                 fallback_to_stateless_on_exhaustion,
             } => {
                 let pk = signer.public_key();
                 let key_state = match signer.store() {
                     Some(store) => store
-                        .state(&pk)
+                        .state_async(&pk)
+                        .await
                         .map_err(|e| Error::ShrincsStateStore(e.to_string()))?,
                     None => None,
                 };
@@ -265,7 +558,6 @@ impl ShrincsSignerBackend {
                     exhausted,
                     remaining_stateful_signatures: remaining,
                     fallback_to_stateless_on_exhaustion: *fallback_to_stateless_on_exhaustion,
-                    state_dir: Some(state_dir.clone()),
                 })
             }
         }
@@ -273,20 +565,23 @@ impl ShrincsSignerBackend {
 
     /// Estimate the maximum SHRINCS signature size (in bytes) required to sign
     /// `input_count` inputs, without consuming state.
-    pub(crate) fn signature_size_for_inputs(&self, input_count: usize) -> Result<usize, Error> {
+    pub(crate) async fn signature_size_for_inputs(
+        &self,
+        input_count: usize,
+    ) -> Result<usize, Error> {
         let count = input_count.max(1);
         match self {
             Self::Stateless { .. } => Ok(STATELESS_SIGNATURE_SIZE),
             Self::Stateful {
                 signer,
                 fallback_to_stateless_on_exhaustion,
-                ..
             } => {
                 let pk = signer.public_key();
                 let structure = signer.structure();
                 let state = match signer.store() {
                     Some(store) => store
-                        .state(&pk)
+                        .state_async(&pk)
+                        .await
                         .map_err(|e| Error::ShrincsStateStore(e.to_string()))?,
                     None => None,
                 };
@@ -304,15 +599,16 @@ impl ShrincsSignerBackend {
 
                 // Use the exact signature size (no sighash byte) since cdk-bdk
                 // always signs with SIGHASH_DEFAULT.
-                let sizes = signer
-                    .next_signature_sizes(count)
-                    .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
-                Ok(sizes.into_iter().max().unwrap_or(STATELESS_SIGNATURE_SIZE))
+                Ok(max_signature_size_for_next(state, structure, count))
             }
         }
     }
 
     /// Sign all P2MR SHRINCS inputs in `psbt`.
+    ///
+    /// Must only be called from a blocking thread (e.g., `tokio::task::spawn_blocking`)
+    /// because the underlying `KvStateStore` implements synchronous `StateStore`
+    /// by bridging onto the captured Tokio runtime handle.
     ///
     /// In stateful mode with `fallback_to_stateless_on_exhaustion == false`,
     /// verifies up front that enough stateful counters remain for every input
@@ -333,7 +629,6 @@ impl ShrincsSignerBackend {
             Self::Stateful {
                 signer,
                 fallback_to_stateless_on_exhaustion,
-                ..
             } => {
                 let pk = signer.public_key();
                 let structure = signer.structure();
@@ -394,11 +689,11 @@ impl ShrincsSignerBackend {
         }
     }
 
-    /// Compare the highest stateful counter observed on chain against the local
+    /// Compare the highest stateful counter observed on chain against the KV
     /// store. If `highest_on_chain >= local_next`, immediately mark the key
-    /// permanently exhausted to prevent one-time key reuse after a rollback or
-    /// concurrent signer incident.
-    pub(crate) fn check_on_chain_counter(
+    /// permanently exhausted to prevent one-time key reuse after a DB restore,
+    /// rollback, or concurrent signer incident.
+    pub(crate) async fn check_on_chain_counter(
         &mut self,
         highest_on_chain: Option<u64>,
     ) -> Result<(), Error> {
@@ -406,34 +701,31 @@ impl ShrincsSignerBackend {
             return Ok(());
         };
 
-        let Self::Stateful {
-            signer, state_dir, ..
-        } = self
-        else {
+        let Self::Stateful { signer, .. } = self else {
             return Ok(());
         };
 
         let pk = signer.public_key();
-        let current_state = match signer.store() {
-            Some(store) => store
-                .state(&pk)
-                .map_err(|e| Error::ShrincsStateStore(e.to_string()))?,
-            None => None,
+        let Some(store) = signer.store() else {
+            return Ok(());
         };
+        let current_state = store
+            .state_async(&pk)
+            .await
+            .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
 
         if let Some(KeyState::Next(local_next_counter)) = current_state {
             if on_chain_counter >= local_next_counter {
-                let mut store = FileStateStore::open(state_dir.as_path())
-                    .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
                 store
-                    .mark_exhausted(&pk)
+                    .mark_exhausted_async(&pk)
+                    .await
                     .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
 
                 tracing::error!(
                     shrincs_pk = %pk,
                     on_chain_counter,
                     local_next_counter,
-                    "SHRINCS counter rollback or dual-signer detected; key permanently marked exhausted"
+                    "SHRINCS counter rollback or dual-signer detected; key permanently marked exhausted in KV store"
                 );
 
                 return Err(Error::ShrincsStateRollbackDetected {
@@ -449,26 +741,40 @@ impl ShrincsSignerBackend {
 
     /// Permanently mark the stateful SHRINCS key exhausted so all future spends
     /// either fall back to stateless signing or fail closed.
-    pub(crate) fn mark_exhausted(&mut self) -> Result<(), Error> {
+    pub(crate) async fn mark_exhausted(&mut self) -> Result<(), Error> {
         match self {
             Self::Stateless { .. } => Ok(()),
-            Self::Stateful {
-                signer, state_dir, ..
-            } => {
+            Self::Stateful { signer, .. } => {
                 let pk = signer.public_key();
-                let mut store = FileStateStore::open(state_dir.as_path())
-                    .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
-                store
-                    .mark_exhausted(&pk)
-                    .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
+                if let Some(store) = signer.store() {
+                    store
+                        .mark_exhausted_async(&pk)
+                        .await
+                        .map_err(|e| Error::ShrincsStateStore(e.to_string()))?;
+                }
                 tracing::warn!(
                     shrincs_pk = %pk,
-                    "SHRINCS key permanently marked exhausted by operator action"
+                    "SHRINCS key permanently marked exhausted in KV store by operator action"
                 );
                 Ok(())
             }
         }
     }
+}
+
+fn max_signature_size_for_next(
+    mut state: Option<KeyState>,
+    structure: Structure,
+    count: usize,
+) -> usize {
+    (0..count.max(1))
+        .map(|_| {
+            let counter = state.and_then(|s| s.usable_counter(structure));
+            state = counter.map(|c| next_state_after(c, structure));
+            structure.signature_size(counter)
+        })
+        .max()
+        .unwrap_or(STATELESS_SIGNATURE_SIZE)
 }
 
 fn log_remaining_capacity(pk: PublicKey, structure: Structure, state: Option<KeyState>) {
@@ -516,9 +822,10 @@ fn log_remaining_capacity(pk: PublicKey, structure: Structure, state: Option<Key
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::collections::BTreeSet;
     use std::str::FromStr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use bdk_wallet::bitcoin::hashes::Hash as _;
     use bdk_wallet::bitcoin::{
@@ -528,8 +835,10 @@ mod tests {
     use bdk_wallet::KeychainKind;
     use bip39::Mnemonic;
     use cdk_common::common::FeeReserve;
+    use cdk_common::database::KVStore;
     use cdk_common::payment::{MintPayment, OnchainOutgoingPaymentOptions, OutgoingPaymentOptions};
     use cdk_common::{Amount, CurrencyUnit, MeltQuoteState, QuoteId};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
@@ -542,15 +851,21 @@ mod tests {
     const OTHER_TEST_MNEMONIC: &str =
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
-    async fn build_p2mr_backend(
+    async fn new_kv_store() -> Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync> {
+        Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        )
+    }
+
+    async fn build_p2mr_backend_with_kv(
         storage_dir: &std::path::Path,
         network: Network,
         shrincs_config: ShrincsConfig,
+        kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
     ) -> Result<CdkBdk, Error> {
         let mnemonic = Mnemonic::from_str(TEST_MNEMONIC).expect("valid test mnemonic");
-        let kv = cdk_sqlite::mint::memory::empty()
-            .await
-            .expect("in-memory kv store");
         let chain_source = ChainSource::Esplora(EsploraConfig {
             url: "http://127.0.0.1:1".to_string(),
             parallel_requests: 1,
@@ -566,7 +881,7 @@ mod tests {
             chain_source,
             storage_dir.to_string_lossy().into_owned(),
             fee_reserve,
-            Arc::new(kv),
+            kv_store,
             None,
             1,
             0,
@@ -576,6 +891,16 @@ mod tests {
             None,
             WalletDescriptorConfig::P2mr(shrincs_config),
         )
+        .await
+    }
+
+    async fn build_p2mr_backend(
+        storage_dir: &std::path::Path,
+        network: Network,
+        shrincs_config: ShrincsConfig,
+    ) -> Result<CdkBdk, Error> {
+        let kv_store = new_kv_store().await;
+        build_p2mr_backend_with_kv(storage_dir, network, shrincs_config, kv_store).await
     }
 
     async fn fund_wallet(backend: &CdkBdk, amounts_sat: &[u64]) -> Vec<String> {
@@ -613,13 +938,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kv_state_store_contract_and_concurrent_reservations() {
+        let kv_store = new_kv_store().await;
+        let store = KvStateStore::new(Arc::clone(&kv_store), tokio::runtime::Handle::current());
+        let mnemonic = Mnemonic::from_str(TEST_MNEMONIC).expect("mnemonic");
+        let structure = Structure::balanced(3).expect("balanced(3)"); // capacity = 8
+        let keys = P2mrWalletKeys::derive(&mnemonic, Network::Signet, structure).expect("derive");
+        let pk = keys.shrincs_public_key;
+
+        // Unknown key starts empty and cannot reserve.
+        assert_eq!(store.state_async(&pk).await.expect("state"), None);
+        assert_eq!(
+            store.reserve_async(&pk, structure).await.expect("reserve"),
+            None
+        );
+
+        // Register once; duplicate registration fails closed.
+        store.register_async(&pk).await.expect("register");
+        assert!(matches!(
+            store.register_async(&pk).await,
+            Err(KvStateStoreError::AlreadyRegistered)
+        ));
+        assert_eq!(
+            store.state_async(&pk).await.expect("state"),
+            Some(KeyState::Next(0))
+        );
+
+        // Concurrent reservations must hand out unique counters 0..8 and then None.
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                s.reserve_async(&pk, structure).await
+            }));
+        }
+        let mut issued = BTreeSet::new();
+        let mut exhausted_returns = 0usize;
+        for h in handles {
+            match h.await.expect("join").expect("reserve ok") {
+                Some(counter) => {
+                    assert!(
+                        issued.insert(counter),
+                        "duplicate counter {counter} issued under concurrency"
+                    );
+                }
+                None => exhausted_returns += 1,
+            }
+        }
+        assert_eq!(issued, (0..8).collect::<BTreeSet<_>>());
+        assert_eq!(exhausted_returns, 2);
+        assert_eq!(
+            store.state_async(&pk).await.expect("state"),
+            Some(KeyState::Exhausted)
+        );
+
+        // Resume cannot un-exhaust an exhausted key.
+        assert_eq!(
+            store.resume_async(&pk, structure, 2).await.expect("resume"),
+            KeyState::Exhausted
+        );
+
+        // Separate key verifies monotonic resume and permanent exhaustion.
+        let other_mnemonic = Mnemonic::from_str(OTHER_TEST_MNEMONIC).expect("other mnemonic");
+        let other_keys =
+            P2mrWalletKeys::derive(&other_mnemonic, Network::Signet, structure).expect("derive");
+        let pk2 = other_keys.shrincs_public_key;
+        assert_eq!(
+            store
+                .resume_async(&pk2, structure, 5)
+                .await
+                .expect("resume"),
+            KeyState::Next(5)
+        );
+        // Lower resume value never rolls back.
+        assert_eq!(
+            store
+                .resume_async(&pk2, structure, 2)
+                .await
+                .expect("resume"),
+            KeyState::Next(5)
+        );
+        store.mark_exhausted_async(&pk2).await.expect("exhaust");
+        assert_eq!(
+            store.state_async(&pk2).await.expect("state"),
+            Some(KeyState::Exhausted)
+        );
+
+        // Corrupt bytes fail closed.
+        let mut tx = kv_store.begin_transaction().await.expect("tx");
+        tx.kv_write(
+            BDK_NAMESPACE,
+            SHRINCS_STATE_NAMESPACE,
+            &pk2.to_string(),
+            b"bad",
+        )
+        .await
+        .expect("write corrupt");
+        tx.commit().await.expect("commit");
+        assert!(matches!(
+            store.state_async(&pk2).await,
+            Err(KvStateStoreError::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn p2mr_wallet_generates_bech32m_v2_addresses_and_validates_existing_wallet() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let stateful_cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateful,
             tree_shape: ShrincsTreeShape::Balanced,
             tree_depth: 3,
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: true,
         };
         let backend = build_p2mr_backend(tempdir.path(), Network::Signet, stateful_cfg.clone())
@@ -723,16 +1151,24 @@ mod tests {
     #[tokio::test]
     async fn stateful_shrincs_signs_verifies_advances_counter_and_survives_reload() {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
         let cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateful,
             tree_shape: ShrincsTreeShape::Balanced,
             tree_depth: 3, // 8 stateful signatures, 579 bytes each
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: false,
         };
-        let backend = build_p2mr_backend(tempdir.path(), Network::Signet, cfg.clone())
-            .await
-            .expect("create stateful P2MR wallet");
+        let backend = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            cfg.clone(),
+            Arc::clone(&kv_store),
+        )
+        .await
+        .expect("create stateful P2MR wallet");
+
+        // No filesystem state directory should be created when using KVStore.
+        assert!(!tempdir.path().join("bdk_wallet/shrincs_state").exists());
 
         let initial_status = backend
             .shrincs_status()
@@ -793,7 +1229,7 @@ mod tests {
             min_fee1 + one_vb
         );
 
-        // Apply tx1 so its UTXO is spent, then reload wallet from disk
+        // Apply tx1 so its UTXO is spent, then reload wallet against the same KV store
         {
             let mut wallet_with_db = backend.wallet_with_db.lock().await;
             wallet_with_db
@@ -811,9 +1247,10 @@ mod tests {
         drop(backend);
 
         // Reload wallet and confirm counter continues from 1 -> 2
-        let reloaded = build_p2mr_backend(tempdir.path(), Network::Signet, cfg)
-            .await
-            .expect("reload stateful P2MR wallet");
+        let reloaded =
+            build_p2mr_backend_with_kv(tempdir.path(), Network::Signet, cfg, Arc::clone(&kv_store))
+                .await
+                .expect("reload stateful P2MR wallet");
         let reloaded_status = reloaded
             .shrincs_status()
             .await
@@ -848,18 +1285,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_shrincs_signs_5777_byte_witness_without_state_store() {
+    async fn stateless_shrincs_signs_5777_byte_witness_without_kv_state_entry() {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
         let cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateless,
             tree_shape: ShrincsTreeShape::Balanced,
             tree_depth: 3,
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: true,
         };
-        let backend = build_p2mr_backend(tempdir.path(), Network::Signet, cfg)
-            .await
-            .expect("create stateless P2MR wallet");
+        let backend =
+            build_p2mr_backend_with_kv(tempdir.path(), Network::Signet, cfg, Arc::clone(&kv_store))
+                .await
+                .expect("create stateless P2MR wallet");
 
         let status = backend
             .shrincs_status()
@@ -868,7 +1306,13 @@ mod tests {
             .expect("P2MR status");
         assert_eq!(status.signing_mode, ShrincsSigningMode::Stateless);
         assert_eq!(status.next_counter, None);
-        assert!(!tempdir.path().join("bdk_wallet/shrincs_state").exists());
+        assert_eq!(
+            kv_store
+                .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &status.public_key)
+                .await
+                .expect("kv read"),
+            None
+        );
 
         let addrs = fund_wallet(&backend, &[100_000]).await;
         let recipient = Address::from_str(&addrs[0])
@@ -902,31 +1346,45 @@ mod tests {
             tx.input[0].witness.nth(0).expect("sig witness").len(),
             STATELESS_SIGNATURE_SIZE
         );
-        assert!(!tempdir.path().join("bdk_wallet/shrincs_state").exists());
+        assert_eq!(
+            kv_store
+                .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &status.public_key)
+                .await
+                .expect("kv read"),
+            None
+        );
     }
 
     #[tokio::test]
-    async fn stateful_missing_state_dir_on_existing_wallet_is_rejected() {
+    async fn stateful_missing_kv_state_on_existing_wallet_is_rejected() {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
         let cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateful,
             tree_shape: ShrincsTreeShape::Unbalanced,
             tree_depth: 4,
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: true,
         };
-        let backend = build_p2mr_backend(tempdir.path(), Network::Signet, cfg.clone())
-            .await
-            .expect("create stateful P2MR wallet");
+        let backend = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            cfg.clone(),
+            Arc::clone(&kv_store),
+        )
+        .await
+        .expect("create stateful P2MR wallet");
         drop(backend);
 
-        // Simulate state loss (e.g., restored SQLite without live state directory).
-        fs::remove_dir_all(tempdir.path().join("bdk_wallet/shrincs_state"))
-            .expect("remove state dir");
-
-        let err = build_p2mr_backend(tempdir.path(), Network::Signet, cfg.clone())
-            .await
-            .expect_err("reopening existing wallet without state must fail");
+        // Simulate state loss (e.g., existing BDK wallet opened against a fresh/empty KV store).
+        let empty_kv = new_kv_store().await;
+        let err = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            cfg.clone(),
+            Arc::clone(&empty_kv),
+        )
+        .await
+        .expect_err("reopening existing wallet without KV state must fail");
         assert!(
             matches!(err, Error::ShrincsStateMissing { .. }),
             "expected ShrincsStateMissing, got {err}"
@@ -937,9 +1395,10 @@ mod tests {
             signing_mode: ShrincsSigningMode::Stateless,
             ..cfg
         };
-        let recovered = build_p2mr_backend(tempdir.path(), Network::Signet, stateless_cfg)
-            .await
-            .expect("stateless recovery should succeed");
+        let recovered =
+            build_p2mr_backend_with_kv(tempdir.path(), Network::Signet, stateless_cfg, empty_kv)
+                .await
+                .expect("stateless recovery should succeed");
         assert_eq!(
             recovered
                 .shrincs_status()
@@ -954,16 +1413,21 @@ mod tests {
     #[tokio::test]
     async fn stateful_rollback_detected_on_chain_marks_key_exhausted() {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
         let cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateful,
             tree_shape: ShrincsTreeShape::Unbalanced,
             tree_depth: 4,
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: false,
         };
-        let backend = build_p2mr_backend(tempdir.path(), Network::Signet, cfg.clone())
-            .await
-            .expect("create stateful P2MR wallet");
+        let backend = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            cfg.clone(),
+            Arc::clone(&kv_store),
+        )
+        .await
+        .expect("create stateful P2MR wallet");
         let pk = backend
             .shrincs_status()
             .await
@@ -1005,20 +1469,23 @@ mod tests {
         }
         drop(backend);
 
-        // Simulate filesystem rollback of shrincs_state back to counter 0
-        let state_dir = tempdir.path().join("bdk_wallet/shrincs_state");
-        fs::remove_dir_all(&state_dir).expect("clear state dir");
-        let mut rolled_back_store = FileStateStore::open(&state_dir).expect("reopen store");
-        let parsed_pk = PublicKey::from_str(&pk).expect("parse pk");
-        rolled_back_store
-            .register(&parsed_pk)
-            .expect("register rolled-back state at 0");
-        drop(rolled_back_store);
+        // Simulate DB backup restore rolling KV state back to counter 0
+        let mut tx = kv_store.begin_transaction().await.expect("tx");
+        tx.kv_write(
+            BDK_NAMESPACE,
+            SHRINCS_STATE_NAMESPACE,
+            &pk,
+            &encode_key_state(KeyState::Next(0)),
+        )
+        .await
+        .expect("write rolled back state");
+        tx.commit().await.expect("commit");
 
         // Reopening must detect on-chain counter 0 >= local next 0 and permanently exhaust key
-        let err = build_p2mr_backend(tempdir.path(), Network::Signet, cfg)
-            .await
-            .expect_err("rollback must be detected at startup");
+        let err =
+            build_p2mr_backend_with_kv(tempdir.path(), Network::Signet, cfg, Arc::clone(&kv_store))
+                .await
+                .expect_err("rollback must be detected at startup");
         assert!(
             matches!(
                 err,
@@ -1030,25 +1497,89 @@ mod tests {
             ),
             "expected ShrincsStateRollbackDetected, got {err}"
         );
-        assert!(
-            state_dir.join(format!("{pk}.exhausted")).exists(),
-            "rollback must write permanent .exhausted marker"
+
+        let persisted_bytes = kv_store
+            .kv_read(BDK_NAMESPACE, SHRINCS_STATE_NAMESPACE, &pk)
+            .await
+            .expect("kv read")
+            .expect("state present");
+        assert_eq!(
+            decode_key_state(&persisted_bytes).expect("decode"),
+            KeyState::Exhausted,
+            "rollback must persist permanent Exhausted marker in KV store"
         );
+    }
+
+    #[tokio::test]
+    async fn stateful_startup_sync_gate_blocks_until_reconciliation_runs() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
+        let cfg = ShrincsConfig {
+            signing_mode: ShrincsSigningMode::Stateful,
+            tree_shape: ShrincsTreeShape::Balanced,
+            tree_depth: 3,
+            fallback_to_stateless_on_exhaustion: true,
+        };
+        let backend =
+            build_p2mr_backend_with_kv(tempdir.path(), Network::Signet, cfg, Arc::clone(&kv_store))
+                .await
+                .expect("create stateful P2MR wallet");
+
+        assert!(backend.requires_shrincs_startup_sync());
+        assert!(!backend.is_shrincs_startup_sync_verified());
+
+        let cancel = CancellationToken::new();
+        let waiter_backend = backend.clone();
+        let waiter_cancel = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_backend
+                .wait_for_shrincs_startup_sync(&waiter_cancel)
+                .await
+        });
+
+        // Gate stays closed before initial sync reconciliation.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        // Running reconciliation checks on-chain counters and opens the gate.
+        backend.run_reconciliation().await;
+        assert!(backend.is_shrincs_startup_sync_verified());
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should wake")
+            .expect("join"));
+
+        // Stateless backend does not require the startup sync gate.
+        let dir_sl = tempfile::tempdir().expect("tempdir stateless");
+        let stateless_backend = build_p2mr_backend(
+            dir_sl.path(),
+            Network::Signet,
+            ShrincsConfig::new(ShrincsSigningMode::Stateless),
+        )
+        .await
+        .expect("stateless backend");
+        assert!(!stateless_backend.requires_shrincs_startup_sync());
+        assert!(stateless_backend.is_shrincs_startup_sync_verified());
     }
 
     #[tokio::test]
     async fn stateful_exhaustion_respects_fallback_config() {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let kv_store = new_kv_store().await;
         let cfg = ShrincsConfig {
             signing_mode: ShrincsSigningMode::Stateful,
             tree_shape: ShrincsTreeShape::Unbalanced,
             tree_depth: 1, // capacity = 2 (counters 0 and 1)
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: true,
         };
-        let backend = build_p2mr_backend(tempdir.path(), Network::Signet, cfg.clone())
-            .await
-            .expect("create wallet");
+        let backend = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            cfg.clone(),
+            Arc::clone(&kv_store),
+        )
+        .await
+        .expect("create wallet");
         let addrs = fund_wallet(&backend, &[100_000, 100_000, 100_000]).await;
         let recipient = Address::from_str(&addrs[0])
             .expect("recipient")
@@ -1136,9 +1667,14 @@ mod tests {
             fallback_to_stateless_on_exhaustion: false,
             ..cfg
         };
-        let fail_closed = build_p2mr_backend(tempdir.path(), Network::Signet, fail_closed_cfg)
-            .await
-            .expect("reopen fail-closed wallet");
+        let fail_closed = build_p2mr_backend_with_kv(
+            tempdir.path(),
+            Network::Signet,
+            fail_closed_cfg,
+            Arc::clone(&kv_store),
+        )
+        .await
+        .expect("reopen fail-closed wallet");
         assert!(matches!(
             fail_closed.shrincs_signature_size_for_inputs(1).await,
             Err(Error::ShrincsStateExhausted { .. })
@@ -1157,7 +1693,6 @@ mod tests {
                 signing_mode: ShrincsSigningMode::Stateful,
                 tree_shape: ShrincsTreeShape::Balanced,
                 tree_depth: 3,
-                state_dir: None,
                 fallback_to_stateless_on_exhaustion: true,
             },
         )
@@ -1171,7 +1706,6 @@ mod tests {
                 signing_mode: ShrincsSigningMode::Stateless,
                 tree_shape: ShrincsTreeShape::Balanced,
                 tree_depth: 3,
-                state_dir: None,
                 fallback_to_stateless_on_exhaustion: true,
             },
         )

@@ -31,6 +31,9 @@ impl CdkBdk {
     /// have been applied. Each helper's failure is logged but does not
     /// tear down the sync task; a subsequent tick will retry naturally.
     pub(crate) async fn run_reconciliation(&self) {
+        if let Err(e) = self.check_shrincs_counter_safety().await {
+            tracing::error!("check_shrincs_counter_safety failed during reconciliation: {e}");
+        }
         if let Err(e) = self.scan_for_new_payments().await {
             tracing::warn!(
                 transient = e.is_transient(),
@@ -54,9 +57,6 @@ impl CdkBdk {
                 transient = e.is_transient(),
                 "rebroadcast_stuck_batches failed during reconciliation: {e}"
             );
-        }
-        if let Err(e) = self.check_shrincs_counter_safety().await {
-            tracing::error!("check_shrincs_counter_safety failed during reconciliation: {e}");
         }
     }
 

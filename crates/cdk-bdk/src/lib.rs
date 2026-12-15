@@ -253,6 +253,13 @@ pub struct CdkBdk {
     pub(crate) sync_config: SyncConfig,
     /// Cache for fee rate estimation: Tier -> (sat_per_vb, timestamp)
     pub(crate) fee_rate_cache: Arc<Mutex<std::collections::HashMap<PaymentTier, (f64, u64)>>>,
+    /// Whether stateful SHRINCS signing must wait for an initial chain sync and
+    /// on-chain counter check before signing outgoing batches.
+    pub(crate) requires_shrincs_startup_sync: bool,
+    /// Set to `true` once the startup on-chain SHRINCS counter check has completed.
+    pub(crate) shrincs_startup_sync_verified: Arc<AtomicBool>,
+    /// Notifies waiters (such as the batch processor) once startup sync finishes.
+    pub(crate) shrincs_startup_sync_notify: Arc<Notify>,
 }
 
 impl fmt::Debug for CdkBdk {
@@ -272,7 +279,7 @@ impl CdkBdk {
             WalletSigner::Bip84(_) => Ok(None),
             WalletSigner::P2mr(shrincs) => {
                 let guard = shrincs.lock().await;
-                guard.status().map(Some)
+                guard.status().await.map(Some)
             }
         }
     }
@@ -284,7 +291,7 @@ impl CdkBdk {
             WalletSigner::Bip84(_) => Ok(()),
             WalletSigner::P2mr(shrincs) => {
                 let mut guard = shrincs.lock().await;
-                guard.mark_exhausted()
+                guard.mark_exhausted().await
             }
         }
     }
@@ -299,13 +306,60 @@ impl CdkBdk {
             WalletSigner::Bip84(_) => Ok(None),
             WalletSigner::P2mr(shrincs) => {
                 let guard = shrincs.lock().await;
-                guard.signature_size_for_inputs(input_count).map(Some)
+                guard.signature_size_for_inputs(input_count).await.map(Some)
+            }
+        }
+    }
+
+    /// Returns `true` when stateful SHRINCS signing requires an initial chain
+    /// sync + on-chain counter safety check before signing batches.
+    pub(crate) fn requires_shrincs_startup_sync(&self) -> bool {
+        self.requires_shrincs_startup_sync
+    }
+
+    /// Returns `true` when startup SHRINCS counter verification is not needed
+    /// or has already completed.
+    pub(crate) fn is_shrincs_startup_sync_verified(&self) -> bool {
+        !self.requires_shrincs_startup_sync
+            || self.shrincs_startup_sync_verified.load(Ordering::Acquire)
+    }
+
+    /// Mark the startup SHRINCS counter safety check complete and wake any
+    /// waiting batch processor.
+    pub(crate) fn mark_shrincs_startup_sync_verified(&self) {
+        if !self
+            .shrincs_startup_sync_verified
+            .swap(true, Ordering::AcqRel)
+        {
+            tracing::info!("Initial SHRINCS on-chain counter safety check complete");
+        }
+        self.shrincs_startup_sync_notify.notify_waiters();
+    }
+
+    /// Wait until the startup SHRINCS counter safety check completes or
+    /// `cancel_token` is cancelled. Returns `true` if verified, `false` if cancelled.
+    pub(crate) async fn wait_for_shrincs_startup_sync(
+        &self,
+        cancel_token: &CancellationToken,
+    ) -> bool {
+        loop {
+            if self.is_shrincs_startup_sync_verified() {
+                return true;
+            }
+            let notified = self.shrincs_startup_sync_notify.notified();
+            // Re-check after registering the notification to prevent lost wakeups.
+            if self.is_shrincs_startup_sync_verified() {
+                return true;
+            }
+            tokio::select! {
+                _ = cancel_token.cancelled() => return false,
+                _ = notified => {}
             }
         }
     }
 
     /// Scan the wallet's transaction graph for any on-chain stateful SHRINCS
-    /// signature whose counter is at or above the local store's next counter.
+    /// signature whose counter is at or above the KV store's next counter.
     /// If detected, permanently marks the key exhausted to prevent key reuse.
     pub(crate) async fn check_shrincs_counter_safety(&self) -> Result<(), Error> {
         let WalletSigner::P2mr(shrincs) = &self.signer else {
@@ -322,8 +376,24 @@ impl CdkBdk {
             p2mr::highest_used_counter(&wallet_with_db.wallet, &pk, structure)
         };
 
-        let mut guard = shrincs.lock().await;
-        guard.check_on_chain_counter(highest_on_chain)
+        let result = {
+            let mut guard = shrincs.lock().await;
+            guard.check_on_chain_counter(highest_on_chain).await
+        };
+
+        match &result {
+            Ok(()) | Err(Error::ShrincsStateRollbackDetected { .. }) => {
+                // Either the counter is clean or the key has been permanently
+                // marked exhausted in KVStore (so stateful signing is disabled).
+                self.mark_shrincs_startup_sync_verified();
+            }
+            Err(_) => {
+                // Transient KV store failure: keep the startup sync gate closed
+                // until a check succeeds.
+            }
+        }
+
+        result
     }
 
     /// Sign a PSBT outside the wallet mutex (offloading CPU-bound SHRINCS signing
@@ -533,11 +603,75 @@ impl CdkBdk {
         shutdown_timeout_secs: Option<u64>,
         sync_config: Option<SyncConfig>,
     ) -> Result<Self, Error> {
-        Self::new_with_descriptor(
-            mnemonic,
+        chain_source.validate()?;
+
+        let storage_dir_path = PathBuf::from(storage_dir_path).join("bdk_wallet");
+        fs::create_dir_all(&storage_dir_path)?;
+
+        let mut db = Connection::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
+
+        let seed = mnemonic.to_seed("");
+        let xprv = Xpriv::new_master(network, &seed)?;
+
+        let secp = Secp256k1::new();
+        let (descriptor, mut external_keys) = Bip84(xprv, KeychainKind::External)
+            .into_wallet_descriptor(&secp, network.into())
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+        let (change_descriptor, internal_keys) = Bip84(xprv, KeychainKind::Internal)
+            .into_wallet_descriptor(&secp, network.into())
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+
+        let wallet_opt = Wallet::load()
+            .descriptor(KeychainKind::External, Some(descriptor.clone()))
+            .descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
+            .check_network(network)
+            .load_wallet(&mut db)
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+
+        // A fresh Bitcoin Core wallet should start at the current tip rather
+        // than scanning from genesis. An explicit rescan height overrides the
+        // tip for seed recovery. Fetch this before creating the wallet so an
+        // unreachable or misconfigured node cannot persist a genesis-pinned
+        // wallet by accident.
+        let initial_checkpoint = match wallet_opt.is_none() {
+            true => chain_source.initial_checkpoint()?,
+            false => None,
+        };
+
+        let mut wallet = match wallet_opt {
+            Some(wallet) => wallet,
+            None => {
+                let mut wallet = Wallet::create(descriptor, change_descriptor)
+                    .network(network)
+                    .create_wallet(&mut db)
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                if let Some(block_id) = initial_checkpoint {
+                    let checkpoint = wallet.latest_checkpoint().insert(block_id);
+                    wallet
+                        .apply_update(Update {
+                            chain: Some(checkpoint),
+                            ..Default::default()
+                        })
+                        .map_err(|e| Error::Wallet(e.to_string()))?;
+                }
+
+                wallet
+            }
+        };
+
+        wallet.persist(&mut db)?;
+
+        // Keep signing keys outside the wallet and reconstruct them from the mnemonic on restart.
+        external_keys.extend(internal_keys);
+        let signer = WalletSigner::Bip84(Arc::new(KeyMapWrapper::from(external_keys)));
+
+        Self::assemble(
+            WalletWithDb::new(wallet, db),
+            signer,
+            false,
             network,
             chain_source,
-            storage_dir_path,
             fee_reserve,
             kv_store,
             batch_config,
@@ -547,14 +681,13 @@ impl CdkBdk {
             sync_interval_secs,
             shutdown_timeout_secs,
             sync_config,
-            WalletDescriptorConfig::Bip84,
         )
     }
 
     /// Create a new CdkBdk instance with an explicit descriptor configuration
     /// (BIP 84 Native SegWit or Hashcover BIP 360 P2MR with SHRINCS).
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_descriptor(
+    pub async fn new_with_descriptor(
         mnemonic: Mnemonic,
         network: Network,
         chain_source: ChainSource,
@@ -570,75 +703,31 @@ impl CdkBdk {
         sync_config: Option<SyncConfig>,
         descriptor_config: WalletDescriptorConfig,
     ) -> Result<Self, Error> {
-        chain_source.validate()?;
-        descriptor_config.validate().map_err(Error::InvalidConfig)?;
-
-        let storage_dir_path = PathBuf::from(storage_dir_path);
-        let storage_dir_path = storage_dir_path.join("bdk_wallet");
-        fs::create_dir_all(&storage_dir_path)?;
-
-        let mut db = Connection::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
-
-        let (wallet, signer) = match descriptor_config {
-            WalletDescriptorConfig::Bip84 => {
-                let seed = mnemonic.to_seed("");
-                let xprv = Xpriv::new_master(network, &seed)?;
-
-                let secp = Secp256k1::new();
-                let (descriptor, mut external_keys) = Bip84(xprv, KeychainKind::External)
-                    .into_wallet_descriptor(&secp, network.into())
-                    .map_err(|e| Error::Wallet(e.to_string()))?;
-                let (change_descriptor, internal_keys) = Bip84(xprv, KeychainKind::Internal)
-                    .into_wallet_descriptor(&secp, network.into())
-                    .map_err(|e| Error::Wallet(e.to_string()))?;
-
-                let wallet_opt = Wallet::load()
-                    .descriptor(KeychainKind::External, Some(descriptor.clone()))
-                    .descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
-                    .check_network(network)
-                    .load_wallet(&mut db)
-                    .map_err(|e| Error::Wallet(e.to_string()))?;
-
-                // A fresh Bitcoin Core wallet should start at the current tip rather
-                // than scanning from genesis. An explicit rescan height overrides the
-                // tip for seed recovery. Fetch this before creating the wallet so an
-                // unreachable or misconfigured node cannot persist a genesis-pinned
-                // wallet by accident.
-                let initial_checkpoint = match wallet_opt.is_none() {
-                    true => chain_source.initial_checkpoint()?,
-                    false => None,
-                };
-
-                let mut wallet = match wallet_opt {
-                    Some(wallet) => wallet,
-                    None => {
-                        let mut wallet = Wallet::create(descriptor, change_descriptor)
-                            .network(network)
-                            .create_wallet(&mut db)
-                            .map_err(|e| Error::Wallet(e.to_string()))?;
-
-                        if let Some(block_id) = initial_checkpoint {
-                            let checkpoint = wallet.latest_checkpoint().insert(block_id);
-                            wallet
-                                .apply_update(Update {
-                                    chain: Some(checkpoint),
-                                    ..Default::default()
-                                })
-                                .map_err(|e| Error::Wallet(e.to_string()))?;
-                        }
-
-                        wallet
-                    }
-                };
-
-                wallet.persist(&mut db)?;
-
-                // Keep signing keys outside the wallet and reconstruct them from the mnemonic on restart.
-                external_keys.extend(internal_keys);
-                let signer = WalletSigner::Bip84(Arc::new(KeyMapWrapper::from(external_keys)));
-                (wallet, signer)
-            }
+        match descriptor_config {
+            WalletDescriptorConfig::Bip84 => Self::new(
+                mnemonic,
+                network,
+                chain_source,
+                storage_dir_path,
+                fee_reserve,
+                kv_store,
+                batch_config,
+                num_confs,
+                min_receive_amount_sat,
+                min_send_amount_sat,
+                sync_interval_secs,
+                shutdown_timeout_secs,
+                sync_config,
+            ),
             WalletDescriptorConfig::P2mr(shrincs_config) => {
+                chain_source.validate()?;
+                shrincs_config.validate().map_err(Error::InvalidConfig)?;
+
+                let storage_dir_path = PathBuf::from(storage_dir_path).join("bdk_wallet");
+                fs::create_dir_all(&storage_dir_path)?;
+
+                let mut db = Connection::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
+
                 let structure = shrincs_config.structure().map_err(Error::InvalidConfig)?;
                 let keys = crate::shrincs::P2mrWalletKeys::derive(&mnemonic, network, structure)?;
 
@@ -653,13 +742,13 @@ impl CdkBdk {
                     .map_err(|e| Error::Wallet(e.to_string()))?;
 
                 let wallet_is_new = wallet_opt.is_none();
-                let default_state_dir = storage_dir_path.join("shrincs_state");
                 let mut shrincs_backend = crate::shrincs::ShrincsSignerBackend::open(
                     &keys,
                     &shrincs_config,
-                    default_state_dir,
+                    Arc::clone(&kv_store),
                     wallet_is_new,
-                )?;
+                )
+                .await?;
 
                 let initial_checkpoint = match wallet_is_new {
                     true => chain_source.initial_checkpoint()?,
@@ -694,20 +783,56 @@ impl CdkBdk {
                 // Detect rollback / dual-signer reuse immediately against already-synced history.
                 let highest_on_chain =
                     p2mr::highest_used_counter(&wallet, &keys.shrincs_public_key, keys.structure);
-                if let Err(err) = shrincs_backend.check_on_chain_counter(highest_on_chain) {
+                if let Err(err) = shrincs_backend
+                    .check_on_chain_counter(highest_on_chain)
+                    .await
+                {
                     tracing::error!("SHRINCS counter safety check failed at startup: {err}");
                     return Err(err);
                 }
 
                 wallet.persist(&mut db)?;
 
+                let requires_shrincs_startup_sync = shrincs_backend.is_stateful();
                 let signer = WalletSigner::P2mr(Arc::new(Mutex::new(shrincs_backend)));
-                (wallet, signer)
+
+                Self::assemble(
+                    WalletWithDb::new(wallet, db),
+                    signer,
+                    requires_shrincs_startup_sync,
+                    network,
+                    chain_source,
+                    fee_reserve,
+                    kv_store,
+                    batch_config,
+                    num_confs,
+                    min_receive_amount_sat,
+                    min_send_amount_sat,
+                    sync_interval_secs,
+                    shutdown_timeout_secs,
+                    sync_config,
+                )
             }
-        };
+        }
+    }
 
-        let wallet_with_db = WalletWithDb::new(wallet, db);
-
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        wallet_with_db: WalletWithDb,
+        signer: WalletSigner,
+        requires_shrincs_startup_sync: bool,
+        network: Network,
+        chain_source: ChainSource,
+        fee_reserve: FeeReserve,
+        kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
+        batch_config: Option<BatchConfig>,
+        num_confs: u32,
+        min_receive_amount_sat: u64,
+        min_send_amount_sat: u64,
+        sync_interval_secs: u64,
+        shutdown_timeout_secs: Option<u64>,
+        sync_config: Option<SyncConfig>,
+    ) -> Result<Self, Error> {
         let batch_config = batch_config.unwrap_or_default();
         if batch_config.poll_interval.is_zero() {
             return Err(Error::InvalidConfig(
@@ -745,6 +870,11 @@ impl CdkBdk {
             sync_interval_secs,
             sync_config: sync_config.unwrap_or_default(),
             fee_rate_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            requires_shrincs_startup_sync,
+            shrincs_startup_sync_verified: Arc::new(AtomicBool::new(
+                !requires_shrincs_startup_sync,
+            )),
+            shrincs_startup_sync_notify: Arc::new(Notify::new()),
         })
     }
 }

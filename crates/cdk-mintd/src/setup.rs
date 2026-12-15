@@ -890,7 +890,8 @@ impl OnchainBackendSetup for crate::config::Bdk {
             None,
             None,
             descriptor_config,
-        )?;
+        )
+        .await?;
 
         if let Ok(Some(status)) = bdk.shrincs_status().await {
             tracing::info!(

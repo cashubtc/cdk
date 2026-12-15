@@ -235,17 +235,15 @@ pub enum Error {
     ShrincsStateStore(String),
 
     /// Existing P2MR wallet is configured for stateful SHRINCS signing, but no
-    /// live state file exists for its key. Refusing to reset counter to 0 to
-    /// prevent catastrophic one-time key reuse.
+    /// live state entry exists in the KV store for its key. Refusing to reset
+    /// counter to 0 to prevent catastrophic one-time key reuse.
     #[error(
-        "Missing SHRINCS state for existing wallet key {public_key} in {state_dir}; \
-         refusing to reset counter to 0 (switch to stateless mode or attach the live state store)"
+        "Missing SHRINCS state for existing wallet key {public_key} in KV store; \
+         refusing to reset counter to 0 (switch to stateless mode or attach the live mint database)"
     )]
     ShrincsStateMissing {
         /// Hex-encoded 48-byte SHRINCS public key.
         public_key: String,
-        /// Directory where the state store was opened.
-        state_dir: PathBuf,
     },
 
     /// Stateful SHRINCS capacity is exhausted and stateless fallback is disabled.

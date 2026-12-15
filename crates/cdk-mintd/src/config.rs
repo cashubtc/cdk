@@ -414,10 +414,6 @@ pub struct BdkShrincsConfig {
     /// FXMSS stateful tree depth (default 10; balanced: 1..=16, unbalanced: 1..=255).
     #[serde(default = "default_bdk_shrincs_tree_depth")]
     pub tree_depth: u8,
-    /// Optional override directory for the SHRINCS stateful counter store.
-    /// Defaults to `<work_dir>/bdk_wallet/shrincs_state`.
-    #[serde(default)]
-    pub state_dir: Option<PathBuf>,
     /// Whether stateful exhaustion automatically falls back to stateless
     /// signatures (5,777 bytes) instead of failing outgoing melts.
     #[serde(default = "default_bdk_shrincs_fallback_on_exhaustion")]
@@ -431,7 +427,6 @@ impl Default for BdkShrincsConfig {
             signing_mode: None,
             tree_shape: default_bdk_shrincs_tree_shape(),
             tree_depth: default_bdk_shrincs_tree_depth(),
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: default_bdk_shrincs_fallback_on_exhaustion(),
         }
     }
@@ -636,7 +631,6 @@ impl Bdk {
             signing_mode,
             tree_shape,
             tree_depth: shrincs.tree_depth,
-            state_dir: shrincs.state_dir.clone(),
             fallback_to_stateless_on_exhaustion: shrincs.fallback_to_stateless_on_exhaustion,
         };
         config.validate()?;
@@ -1887,7 +1881,6 @@ keyset_refresh_interval_ms = 5000
         std::env::remove_var(crate::env_vars::BDK_SHRINCS_SIGNING_MODE_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_SHRINCS_TREE_SHAPE_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_SHRINCS_TREE_DEPTH_ENV_VAR);
-        std::env::remove_var(crate::env_vars::BDK_SHRINCS_STATE_DIR_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_CHAIN_SOURCE_TYPE_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_ESPLORA_URL_ENV_VAR);

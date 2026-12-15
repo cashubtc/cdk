@@ -1,7 +1,6 @@
 //! BDK environment variables
 
 use std::env;
-use std::path::PathBuf;
 
 use crate::config::{Bdk, BdkShrincsConfig};
 
@@ -11,7 +10,6 @@ pub const BDK_DESCRIPTOR_TYPE_ENV_VAR: &str = "CDK_MINTD_BDK_DESCRIPTOR_TYPE";
 pub const BDK_SHRINCS_SIGNING_MODE_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_SIGNING_MODE";
 pub const BDK_SHRINCS_TREE_SHAPE_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_TREE_SHAPE";
 pub const BDK_SHRINCS_TREE_DEPTH_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_TREE_DEPTH";
-pub const BDK_SHRINCS_STATE_DIR_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_STATE_DIR";
 pub const BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR: &str =
     "CDK_MINTD_BDK_SHRINCS_FALLBACK_ON_EXHAUSTION";
 pub const BDK_BITCOIND_RPC_HOST_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_HOST";
@@ -76,12 +74,6 @@ impl Bdk {
                     .get_or_insert_with(BdkShrincsConfig::default)
                     .tree_depth = tree_depth;
             }
-        }
-
-        if let Ok(state_dir) = env::var(BDK_SHRINCS_STATE_DIR_ENV_VAR) {
-            self.shrincs
-                .get_or_insert_with(BdkShrincsConfig::default)
-                .state_dir = Some(PathBuf::from(state_dir));
         }
 
         if let Ok(fallback) = env::var(BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR) {

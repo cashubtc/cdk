@@ -84,6 +84,9 @@ pub fn finalized_receive_intent_by_quote_namespace(quote_id: &str) -> String {
 /// Secondary namespace for finalized send intent quote id index (quote_id -> intent_id)
 pub const FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE: &str = "finalized_send_intent_quote_id";
 
+/// Secondary namespace for stateful SHRINCS signature counters (`<hex-pk>` -> encoded `KeyState`).
+pub const SHRINCS_STATE_NAMESPACE: &str = "shrincs_state";
+
 /// Encode an outpoint string for use as a KV store key.
 ///
 /// The KV store only allows ASCII letters, numbers, underscore, and

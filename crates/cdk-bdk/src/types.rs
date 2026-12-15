@@ -1,5 +1,4 @@
 use core::fmt;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use bdk_wallet::shrincs::Structure;
@@ -19,7 +18,7 @@ pub const MAX_BALANCED_SHRINCS_TREE_DEPTH: u8 = 16;
 #[serde(rename_all = "lowercase")]
 pub enum ShrincsSigningMode {
     /// Compact FXMSS stateful signatures (548–4,619 bytes), persisted via a
-    /// store-then-sign counter file.
+    /// store-then-sign counter in the BDK KV store.
     Stateful,
     /// Stateless SLH-DSA signatures (5,777 bytes), requiring no mutable state.
     Stateless,
@@ -98,8 +97,6 @@ pub struct ShrincsConfig {
     pub tree_shape: ShrincsTreeShape,
     /// Depth of the FXMSS stateful tree (`1..=16` for balanced, `1..=255` for unbalanced).
     pub tree_depth: u8,
-    /// Optional directory for `FileStateStore`. Defaults to `<storage_dir>/bdk_wallet/shrincs_state`.
-    pub state_dir: Option<PathBuf>,
     /// When `signing_mode` is `Stateful`, whether exhausting the stateful counter
     /// automatically falls back to stateless signatures (5,777 bytes) instead of failing spends.
     pub fallback_to_stateless_on_exhaustion: bool,
@@ -113,7 +110,6 @@ impl ShrincsConfig {
             signing_mode,
             tree_shape: ShrincsTreeShape::Balanced,
             tree_depth: DEFAULT_SHRINCS_TREE_DEPTH,
-            state_dir: None,
             fallback_to_stateless_on_exhaustion: true,
         }
     }

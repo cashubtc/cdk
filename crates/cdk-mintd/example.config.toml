@@ -201,17 +201,16 @@ onchain_backend = "fakewallet"
 # #   # or chain_source_type = "esplora" with esplora_url = "https://hashcover.space/api"
 # #
 # # [bdk.shrincs]
-# # REQUIRED for P2MR wallets: "stateful" (compact ~691B sigs, requires live counter store)
-# # or "stateless" (5,777B SLH-DSA sigs, no mutable state needed).
+# # REQUIRED for P2MR wallets: "stateful" (compact ~691B sigs, counter stored atomically in
+# # the mint KV store) or "stateless" (5,777B SLH-DSA sigs, no mutable state needed).
 # # signing_mode = "stateful"
 # # FXMSS tree structure (committed in the SHRINCS pubkey; immutable for an existing wallet):
 # # tree_shape = "balanced"   # "balanced" (default, 2^depth capacity) or "unbalanced" (depth+1)
 # # tree_depth = 10           # default 10 (balanced: 1..=16, unbalanced: 1..=255)
-# # Optional state directory override (defaults to <work_dir>/bdk_wallet/shrincs_state).
-# # WARNING: NEVER copy, snapshot-restore, or sync state_dir across machines. Reusing a
-# # stateful SHRINCS counter leaks the signing key. Switch to signing_mode = "stateless"
-# # when restoring a wallet from its mnemonic alone.
-# # state_dir = "/var/lib/cdk-mintd/shrincs_state"
+# # WARNING: In stateful mode, counters are persisted in the mint database KV store with
+# # compare-and-swap durability and checked against on-chain history before signing on startup.
+# # NEVER restore the mint database from an older backup and resume stateful signing on the same
+# # key — switch to signing_mode = "stateless" (or rotate keys) after any DB backup restore.
 # # When stateful capacity reaches 0, fall back to stateless (5,777B) signatures instead of
 # # failing outgoing melts (default: true).
 # # fallback_to_stateless_on_exhaustion = true
