@@ -484,7 +484,7 @@
               ${lib.concatMapStringsSep "\n" (
                 args: "cargo build --profile ci ${args} --target wasm32-unknown-unknown"
               ) (builtins.attrValues wasmChecks)}
-              cargo test --profile ci -p cdk-common --lib --target wasm32-unknown-unknown --no-run
+              cargo test --profile ci -p cdk-common -p cdk-http-client --lib --target wasm32-unknown-unknown --no-run
             '';
             doCheck = false;
             doInstallCargoArtifacts = true;
@@ -1174,7 +1174,7 @@
             pname = "cdk-wasm-tests";
             CARGO_PROFILE = "ci";
             cargoArtifacts = workspaceDepsWasm;
-            cargoExtraArgs = "-p cdk-common --target wasm32-unknown-unknown";
+            cargoExtraArgs = "-p cdk-common -p cdk-http-client --target wasm32-unknown-unknown";
             cargoTestExtraArgs = "--lib";
             nativeBuildInputs = [
               pkgs.pkg-config

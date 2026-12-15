@@ -1,4 +1,5 @@
 //! Integration tests for cdk-http-client using mockito
+#![cfg(not(target_arch = "wasm32"))]
 
 use cdk_http_client::{HttpClient, HttpClientBuilder, HttpError};
 use serde::{Deserialize, Serialize};

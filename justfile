@@ -818,7 +818,7 @@ check-wasm *ARGS="--target wasm32-unknown-unknown":
     echo
   done
 
-# Run the cdk-common wasm unit tests under Node. The flake provides the matching
+# Run the wasm unit tests under Node. The flake provides the matching
 # wasm-bindgen-cli, so run this from `nix develop`.
 test-wasm *ARGS:
   #!/usr/bin/env bash
@@ -841,7 +841,7 @@ test-wasm *ARGS:
   fi
 
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
-  cargo test -p cdk-common --lib --target wasm32-unknown-unknown {{ARGS}}
+  cargo test -p cdk-common -p cdk-http-client --lib --target wasm32-unknown-unknown {{ARGS}}
 
 # Publish release crates; --skip-ci overrides the green-CI requirement.
 release *ARGS:

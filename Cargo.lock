@@ -1279,6 +1279,7 @@ dependencies = [
  "sqlite-thin",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -1520,6 +1521,7 @@ dependencies = [
  "dnssec-prover",
  "futures",
  "futures-channel",
+ "getrandom 0.2.17",
  "getrandom 0.4.3",
  "http 0.2.12",
  "hyper 0.14.32",
@@ -1543,6 +1545,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "web-sys",
 ]
 

@@ -65,17 +65,28 @@ tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-nativ
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# cashu -> bitcoin -> secp256k1 -> rand 0.8 pulls getrandom 0.2, which refuses
+# to build for wasm32 until something enables `js`. The cdk crate does that
+# through ring, but this crate has to build on its own too.
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType", "Request", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Headers"] }
+web-sys = { version = "0.3", features = ["WebSocket", "Event", "EventTarget", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType", "Request", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Headers"] }
 js-sys = "0.3"
 futures-channel = "0.3"
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+serde = { workspace = true }
+
+# tokio's `rt` pulls mio and mockito binds a socket, and neither builds for
+# wasm32. The tests that need them are native-only.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
 mockito = "1"
-serde = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true
