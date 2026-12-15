@@ -378,20 +378,59 @@ impl Wallet {
             // Still need to filter to minimum set, not return all of them
             let mut inactive_selected = selected_proofs.into_iter().collect::<Vec<_>>();
             Self::sort_proofs_by_amount_and_age(&mut inactive_selected, derivation_indices);
-            let selected =
-                Self::select_least_amount_over(inactive_selected, amount, derivation_indices)?;
-            return if include_fees {
+            let selected = Self::select_least_amount_over(
+                inactive_selected.clone(),
+                amount,
+                derivation_indices,
+                None,
+            )?;
+            if !include_fees {
+                return Ok(selected);
+            }
+            let selected = Self::include_fees(
+                amount,
+                proofs.clone(),
+                selected,
+                active_keyset_ids,
+                fees_and_keyset_amounts,
+                derivation_indices,
+            )?;
+
+            // Also try breaking equal-value ties by input fee. The fee top-up that follows
+            // can undo that saving, so keep the result only if it pays no more fee and
+            // spends no more value than the selection above, and is not the same cost.
+            let keyset_fees: HashMap<Id, u64> = fees_and_keyset_amounts
+                .iter()
+                .map(|(id, fee_and_amounts)| (*id, fee_and_amounts.fee()))
+                .collect();
+            let cost = |proofs: &Proofs| -> Option<(Amount, Amount)> {
+                let fee = calculate_fee(&proofs.count_by_keyset(), &keyset_fees).ok()?;
+                Some((fee.total, proofs.total_amount().ok()?))
+            };
+            let candidate = Self::select_least_amount_over(
+                inactive_selected,
+                amount,
+                derivation_indices,
+                Some(&keyset_fees),
+            )
+            .and_then(|candidate| {
                 Self::include_fees(
                     amount,
                     proofs,
-                    selected,
+                    candidate,
                     active_keyset_ids,
                     fees_and_keyset_amounts,
                     derivation_indices,
                 )
-            } else {
-                Ok(selected)
-            };
+            });
+            let candidate =
+                candidate
+                    .ok()
+                    .filter(|candidate| match (cost(candidate), cost(&selected)) {
+                        (Some(new), Some(old)) => new != old && new.0 <= old.0 && new.1 <= old.1,
+                        _ => false,
+                    });
+            return Ok(candidate.unwrap_or(selected));
         }
         let mut remaining_amounts: Vec<Amount> = Vec::new();
 
@@ -521,7 +560,7 @@ impl Wallet {
         if !used_fallback && selected_amount != amount {
             Self::sort_proofs_by_amount_and_age(&mut selected_proofs, derivation_indices);
             selected_proofs =
-                Self::select_least_amount_over(selected_proofs, amount, derivation_indices)?;
+                Self::select_least_amount_over(selected_proofs, amount, derivation_indices, None)?;
         }
 
         if include_fees {
@@ -538,10 +577,14 @@ impl Wallet {
         Ok(selected_proofs)
     }
 
+    /// Between two candidate subsets of equal value, prefers the one with the lower input
+    /// fee when `keyset_fees` is given and both fees can be computed, and otherwise the
+    /// one with older derivation indices.
     fn select_least_amount_over(
         proofs: Proofs,
         amount: Amount,
         derivation_indices: &HashMap<Proof, u32>,
+        keyset_fees: Option<&HashMap<Id, u64>>,
     ) -> Result<Vec<Proof>, Error> {
         let total_amount = proofs.total_amount()?;
         if total_amount < amount {
@@ -560,19 +603,28 @@ impl Wallet {
 
             if left_amount >= amount && right_amount >= amount {
                 match (
-                    Self::select_least_amount_over(left, amount, derivation_indices),
-                    Self::select_least_amount_over(right, amount, derivation_indices),
+                    Self::select_least_amount_over(left, amount, derivation_indices, keyset_fees),
+                    Self::select_least_amount_over(right, amount, derivation_indices, keyset_fees),
                 ) {
                     (Ok(left_proofs), Ok(right_proofs)) => {
                         let left_total_amount = left_proofs.total_amount()?;
                         let right_total_amount = right_proofs.total_amount()?;
+                        let fee = |proofs: &Proofs| {
+                            let keyset_fees = keyset_fees?;
+                            calculate_fee(&proofs.count_by_keyset(), keyset_fees).ok()
+                        };
+                        let prefer_left = || match (fee(&left_proofs), fee(&right_proofs)) {
+                            (Some(left), Some(right)) if left.total != right.total => {
+                                left.total < right.total
+                            }
+                            _ => Self::is_older_selection(
+                                &left_proofs,
+                                &right_proofs,
+                                derivation_indices,
+                            ),
+                        };
                         if left_total_amount < right_total_amount
-                            || (left_total_amount == right_total_amount
-                                && Self::is_older_selection(
-                                    &left_proofs,
-                                    &right_proofs,
-                                    derivation_indices,
-                                ))
+                            || (left_total_amount == right_total_amount && prefer_left())
                         {
                             return Ok(left_proofs);
                         } else {
@@ -584,9 +636,19 @@ impl Wallet {
                     (Err(_), Err(_)) => return Err(Error::InsufficientFunds),
                 }
             } else if left_amount >= amount {
-                return Self::select_least_amount_over(left, amount, derivation_indices);
+                return Self::select_least_amount_over(
+                    left,
+                    amount,
+                    derivation_indices,
+                    keyset_fees,
+                );
             } else if right_amount >= amount {
-                return Self::select_least_amount_over(right, amount, derivation_indices);
+                return Self::select_least_amount_over(
+                    right,
+                    amount,
+                    derivation_indices,
+                    keyset_fees,
+                );
             }
         }
 
