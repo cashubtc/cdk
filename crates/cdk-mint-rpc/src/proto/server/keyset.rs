@@ -86,10 +86,58 @@ impl KeysetService for MintRPCServer {
             input_fee_ppk: keyset_info.input_fee_ppk,
         }))
     }
+
+    /// Retrieves the cumulative issued and redeemed ecash totals of each keyset
+    async fn get_keyset_totals(
+        &self,
+        _request: Request<crate::keyset::GetKeysetTotalsRequest>,
+    ) -> Result<Response<crate::keyset::GetKeysetTotalsResponse>, Status> {
+        let total_issued = self
+            .mint
+            .total_issued()
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?;
+        let total_redeemed = self
+            .mint
+            .total_redeemed()
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?;
+
+        let mut keyset_totals: Vec<_> = self
+            .mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .map(|keyset| crate::keyset::KeysetTotal {
+                keyset_id: keyset.id.to_string(),
+                unit: keyset.unit.to_string(),
+                total_issued: total_issued
+                    .get(&keyset.id)
+                    .map_or(0, |amount| amount.to_u64()),
+                total_redeemed: total_redeemed
+                    .get(&keyset.id)
+                    .map_or(0, |amount| amount.to_u64()),
+            })
+            .collect();
+        keyset_totals.sort_by(|a, b| {
+            a.unit
+                .cmp(&b.unit)
+                .then_with(|| a.keyset_id.cmp(&b.keyset_id))
+        });
+
+        Ok(Response::new(crate::keyset::GetKeysetTotalsResponse {
+            keyset_totals,
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use cdk::nuts::{BlindSignature, Id, Proof, SecretKey, State};
+    use cdk::secret::Secret;
+    use cdk::Amount;
+    use cdk_common::mint::Operation;
+
     use super::super::test_utils::create_test_rpc_server;
     use super::*;
 
@@ -222,5 +270,112 @@ mod tests {
             assert_eq!(keyset.id.get_version(), expected);
             assert!(server.mint.keyset(&keyset.id).is_some());
         }
+    }
+
+    /// Records issued signatures and spent proofs on a keyset
+    async fn record_totals(server: &MintRPCServer, keyset_id: Id, issued: u64, redeemed: u64) {
+        let signature = BlindSignature {
+            amount: Amount::from(issued),
+            keyset_id,
+            c: SecretKey::generate().public_key(),
+            dleq: None,
+        };
+        let proof = Proof {
+            amount: Amount::from(redeemed),
+            keyset_id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+        let operation =
+            Operation::new_swap(Amount::from(issued), Amount::from(redeemed), Amount::ZERO);
+
+        let mut tx = server.mint.localstore().begin_transaction().await.unwrap();
+        tx.add_blind_signatures(&[SecretKey::generate().public_key()], &[signature], None)
+            .await
+            .unwrap();
+        let mut proofs = tx.add_proofs(vec![proof], None, &operation).await.unwrap();
+        tx.update_proofs_state(&mut proofs, State::Spent)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn get_keyset_totals(server: &MintRPCServer) -> Vec<crate::keyset::KeysetTotal> {
+        KeysetService::get_keyset_totals(
+            server,
+            Request::new(crate::keyset::GetKeysetTotalsRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .keyset_totals
+    }
+
+    #[tokio::test]
+    async fn test_keyset_service_get_keyset_totals_reports_each_keyset() {
+        let server = create_test_rpc_server().await;
+        let inactive_sat = server.mint.keysets().keysets[0].id;
+        let active_sat = server
+            .mint
+            .rotate_keyset(CurrencyUnit::Sat, vec![1, 2, 4, 8], 0, true, None)
+            .await
+            .unwrap()
+            .id;
+        let usd = server
+            .mint
+            .rotate_keyset(CurrencyUnit::Usd, vec![1, 2, 4, 8], 0, true, None)
+            .await
+            .unwrap()
+            .id;
+
+        record_totals(&server, inactive_sat, 300, 100).await;
+        record_totals(&server, active_sat, 40, 15).await;
+        record_totals(&server, usd, 50, 20).await;
+
+        // Unit first, so sorting gives the documented order: unit, then keyset ID.
+        let mut expected = vec![
+            ("sat".to_owned(), inactive_sat.to_string(), 300, 100),
+            ("sat".to_owned(), active_sat.to_string(), 40, 15),
+            ("usd".to_owned(), usd.to_string(), 50, 20),
+        ];
+        expected.sort();
+        let actual: Vec<_> = get_keyset_totals(&server)
+            .await
+            .into_iter()
+            .map(|k| (k.unit, k.keyset_id, k.total_issued, k.total_redeemed))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_keyset_service_get_keyset_totals_reports_zeros_without_activity() {
+        let server = create_test_rpc_server().await;
+
+        let keyset_totals = get_keyset_totals(&server).await;
+
+        assert_eq!(keyset_totals.len(), 1);
+        assert_eq!(keyset_totals[0].total_issued, 0);
+        assert_eq!(keyset_totals[0].total_redeemed, 0);
+    }
+
+    #[tokio::test]
+    async fn test_keyset_service_get_keyset_totals_leaves_out_auth_keysets() {
+        let server = create_test_rpc_server().await;
+        let auth = server
+            .mint
+            .rotate_keyset(CurrencyUnit::Auth, vec![1], 0, true, None)
+            .await
+            .unwrap()
+            .id;
+        record_totals(&server, auth, 5, 2).await;
+
+        let keyset_totals = get_keyset_totals(&server).await;
+
+        let auth = auth.to_string();
+        assert!(!keyset_totals.is_empty());
+        assert!(keyset_totals.iter().all(|k| k.keyset_id != auth));
     }
 }

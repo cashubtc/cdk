@@ -23,7 +23,7 @@ versioned package under `src/proto/` and is served on the same port.
 | Service | Package | Scope |
 |---|---|---|
 | `MintInfoService` | `cdk_mint_info_v1` | Mint metadata: name, descriptions, MOTD, icon and terms-of-service URLs, mint URLs, contacts |
-| `KeysetService` | `cdk_mint_keyset_v1` | Keyset rotation |
+| `KeysetService` | `cdk_mint_keyset_v1` | Keyset rotation, and issued and redeemed ecash totals per keyset |
 | `PaymentMethodService` | `cdk_mint_payment_method_v1` | Mint (NUT-04) and melt (NUT-05) method settings, and the mint-wide disabled flags |
 | `QuoteService` | `cdk_mint_quote_v1` | Quote time-to-live settings and mint quote state overrides |
 | `WalletService` | `cdk_mint_wallet_v1` | On-chain wallet balance, deposit addresses, and transactions |
@@ -60,6 +60,9 @@ cdk-mint-cli update-motd "Maintenance tonight at 22:00 UTC"
 
 # Rotate to the next keyset for a unit
 cdk-mint-cli rotate-next-keyset --unit sat
+
+# Show issued and redeemed ecash totals per keyset
+cdk-mint-cli get-keyset-totals
 
 # Point at a specific mint
 cdk-mint-cli --addr https://127.0.0.1:8086 get-info
