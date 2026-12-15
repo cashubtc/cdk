@@ -12,8 +12,20 @@ use crate::{ensure_cdk, Error, Wallet};
 #[derive(Debug)]
 pub(crate) struct KeysetSnapshot {
     pub(crate) metadata: Arc<MintMetadata>,
-    pub(crate) keysets: Vec<KeySet>,
+    pub(crate) keysets: Vec<Arc<KeySetInfo>>,
     pub(crate) active_keyset: Result<KeySet, Error>,
+}
+
+impl KeysetSnapshot {
+    pub(super) fn fees_and_amounts(&self) -> KeysetFeeAndAmounts {
+        self.keysets
+            .iter()
+            .filter_map(|info| {
+                let keys = self.metadata.keys.get(&info.id)?;
+                Some((info.id, fee_and_amounts_from_keys(info.input_fee_ppk, keys)))
+            })
+            .collect()
+    }
 }
 
 impl Wallet {
@@ -219,12 +231,21 @@ impl Wallet {
                     || self.has_missing_keys(metadata, |ks| require_all_unit_keys || is_active(ks))
             })
             .await?;
-        let keysets = self.keysets_from_metadata(&metadata);
+        let keysets: Vec<_> = metadata
+            .keysets
+            .values()
+            .filter(|ks| ks.unit == self.unit && metadata.keys.contains_key(&ks.id))
+            .cloned()
+            .collect();
         if keysets.is_empty() {
             return Err(refresh_err.unwrap_or(Error::UnknownKeySet));
         }
-        let active_keyset = match select_active_keyset(&keysets).cloned() {
-            Ok(keyset) => Ok(keyset),
+        let active_keyset = match select_active_keyset(&keysets) {
+            Ok(info) => metadata
+                .keys
+                .get(&info.id)
+                .map(|keys| keyset_from_parts(info, keys))
+                .ok_or(Error::UnknownKeySet),
             Err(err) => match refresh_err {
                 Some(refresh_err) if self.has_missing_keys(&metadata, is_active) => {
                     Err(refresh_err)
@@ -442,7 +463,7 @@ fn keyset_from_parts(ks: &KeySetInfo, keys: &Keys) -> KeySet {
     }
 }
 
-fn fee_and_amounts_from_keys(input_fee_ppk: u64, keys: &Keys) -> FeeAndAmounts {
+pub(super) fn fee_and_amounts_from_keys(input_fee_ppk: u64, keys: &Keys) -> FeeAndAmounts {
     (
         input_fee_ppk,
         keys.iter()
@@ -453,32 +474,21 @@ fn fee_and_amounts_from_keys(input_fee_ppk: u64, keys: &Keys) -> FeeAndAmounts {
 }
 
 /// Active, unexpired keyset IDs from a loaded snapshot.
-pub(crate) fn active_keyset_ids(keysets: &[KeySet]) -> Vec<Id> {
+pub(crate) fn active_keyset_ids(keysets: &[Arc<KeySetInfo>]) -> Vec<Id> {
     keysets
         .iter()
-        .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
+        .filter(|k| k.active && !k.is_expired())
         .map(|k| k.id)
         .collect()
 }
 
-/// Map each keyset in a loaded snapshot to its fee and supported denominations.
-pub(crate) fn keysets_fee_and_amounts(keysets: &[KeySet]) -> KeysetFeeAndAmounts {
-    keysets
-        .iter()
-        .map(|ks| (ks.id, fee_and_amounts_from_keys(ks.input_fee_ppk, &ks.keys)))
-        .collect()
-}
-
 /// Pick the cheapest active keyset the mint would still sign outputs on.
-pub(crate) fn select_active_keyset(keysets: &[KeySet]) -> Result<&KeySet, Error> {
-    ensure_cdk!(
-        keysets.iter().any(|k| k.active.unwrap_or(false)),
-        Error::NoActiveKeyset
-    );
+fn select_active_keyset(keysets: &[Arc<KeySetInfo>]) -> Result<&Arc<KeySetInfo>, Error> {
+    ensure_cdk!(keysets.iter().any(|k| k.active), Error::NoActiveKeyset);
 
     keysets
         .iter()
-        .filter(|k| k.active.unwrap_or(false) && !k.is_expired())
+        .filter(|k| k.active && !k.is_expired())
         .min_by_key(|k| k.input_fee_ppk)
         .ok_or(Error::ExpiredKeyset)
 }

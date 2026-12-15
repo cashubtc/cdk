@@ -55,7 +55,7 @@ use crate::util::unix_time;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
-use crate::wallet::keysets::{active_keyset_ids, keysets_fee_and_amounts};
+use crate::wallet::keysets::active_keyset_ids;
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
 };
@@ -375,12 +375,12 @@ impl<'a> MeltSaga<'a, Initial> {
         let keyset_policy = self.state_data.keyset_policy;
 
         let snapshot = self.wallet.load_keysets_with_active(keyset_policy).await?;
+        let keyset_fees_and_amounts = snapshot.fees_and_amounts();
         let all_keysets = &snapshot.keysets;
         let signable_keyset = snapshot.active_keyset;
         let signable_keyset_id = signable_keyset.map(|keyset| keyset.id);
 
         let active_keyset_ids = active_keyset_ids(all_keysets);
-        let keyset_fees_and_amounts = keysets_fee_and_amounts(all_keysets);
         // Input fees need keyset information, not cached public keys.
         let fee_metadata = snapshot.metadata;
 

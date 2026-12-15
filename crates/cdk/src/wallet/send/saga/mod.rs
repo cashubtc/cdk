@@ -79,7 +79,7 @@ use crate::fees::calculate_fee;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut11::{enforce_sig_flag, SigFlag};
 use crate::nuts::{Proof, Proofs, State, Token};
-use crate::wallet::keysets::{active_keyset_ids, keysets_fee_and_amounts};
+use crate::wallet::keysets::active_keyset_ids;
 use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
     RevertProofReservation,
@@ -616,6 +616,7 @@ impl<'a> SendSaga<'a, Initial> {
         let keyset_policy = self.state_data.keyset_policy;
 
         let snapshot = self.wallet.load_keysets_with_active(keyset_policy).await?;
+        let keyset_fees = snapshot.fees_and_amounts();
         let all_keysets = &snapshot.keysets;
         let signable_keyset = snapshot.active_keyset;
 
@@ -638,7 +639,6 @@ impl<'a> SendSaga<'a, Initial> {
             }
         };
 
-        let keyset_fees = keysets_fee_and_amounts(all_keysets);
         let active_keyset_ids = active_keyset_ids(all_keysets);
 
         let fee_and_amounts = keyset_fees
@@ -2529,8 +2529,9 @@ mod tests {
             .expect("the 1024 proof pays for 1012 in eleven outputs");
 
         let token_value = amount + prepared.send_fee();
-        let fees = crate::wallet::keysets::keysets_fee_and_amounts(std::slice::from_ref(&rotated));
-        let outputs = token_value.split(fees.get(&rotated.id).unwrap()).unwrap();
+        let fees =
+            crate::wallet::keysets::fee_and_amounts_from_keys(rotated.input_fee_ppk, &rotated.keys);
+        let outputs = token_value.split(&fees).unwrap();
         assert!(prepared.send_fee() >= Amount::from(outputs.len() as u64));
         assert_eq!(prepared.proofs_to_send(), &Proofs::new());
         let swap_net = prepared.proofs_to_swap().total_amount().unwrap() - prepared.swap_fee();
