@@ -55,6 +55,9 @@ impl CdkBdk {
                 "rebroadcast_stuck_batches failed during reconciliation: {e}"
             );
         }
+        if let Err(e) = self.check_shrincs_counter_safety().await {
+            tracing::error!("check_shrincs_counter_safety failed during reconciliation: {e}");
+        }
     }
 
     pub(crate) fn sync_wallet(

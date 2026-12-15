@@ -1,11 +1,19 @@
 //! BDK environment variables
 
 use std::env;
+use std::path::PathBuf;
 
-use crate::config::Bdk;
+use crate::config::{Bdk, BdkShrincsConfig};
 
 pub const BDK_MNEMONIC_ENV_VAR: &str = "CDK_MINTD_BDK_MNEMONIC";
 pub const BDK_NETWORK_ENV_VAR: &str = "CDK_MINTD_BDK_NETWORK";
+pub const BDK_DESCRIPTOR_TYPE_ENV_VAR: &str = "CDK_MINTD_BDK_DESCRIPTOR_TYPE";
+pub const BDK_SHRINCS_SIGNING_MODE_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_SIGNING_MODE";
+pub const BDK_SHRINCS_TREE_SHAPE_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_TREE_SHAPE";
+pub const BDK_SHRINCS_TREE_DEPTH_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_TREE_DEPTH";
+pub const BDK_SHRINCS_STATE_DIR_ENV_VAR: &str = "CDK_MINTD_BDK_SHRINCS_STATE_DIR";
+pub const BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR: &str =
+    "CDK_MINTD_BDK_SHRINCS_FALLBACK_ON_EXHAUSTION";
 pub const BDK_BITCOIND_RPC_HOST_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_HOST";
 pub const BDK_BITCOIND_RPC_PORT_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_PORT";
 pub const BDK_BITCOIND_RPC_USER_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_USER";
@@ -44,6 +52,44 @@ impl Bdk {
 
         if let Ok(network) = env::var(BDK_NETWORK_ENV_VAR) {
             self.network = Some(network);
+        }
+
+        if let Ok(descriptor_type) = env::var(BDK_DESCRIPTOR_TYPE_ENV_VAR) {
+            self.descriptor_type = Some(descriptor_type);
+        }
+
+        if let Ok(signing_mode) = env::var(BDK_SHRINCS_SIGNING_MODE_ENV_VAR) {
+            self.shrincs
+                .get_or_insert_with(BdkShrincsConfig::default)
+                .signing_mode = Some(signing_mode);
+        }
+
+        if let Ok(tree_shape) = env::var(BDK_SHRINCS_TREE_SHAPE_ENV_VAR) {
+            self.shrincs
+                .get_or_insert_with(BdkShrincsConfig::default)
+                .tree_shape = tree_shape;
+        }
+
+        if let Ok(tree_depth) = env::var(BDK_SHRINCS_TREE_DEPTH_ENV_VAR) {
+            if let Ok(tree_depth) = tree_depth.parse::<u8>() {
+                self.shrincs
+                    .get_or_insert_with(BdkShrincsConfig::default)
+                    .tree_depth = tree_depth;
+            }
+        }
+
+        if let Ok(state_dir) = env::var(BDK_SHRINCS_STATE_DIR_ENV_VAR) {
+            self.shrincs
+                .get_or_insert_with(BdkShrincsConfig::default)
+                .state_dir = Some(PathBuf::from(state_dir));
+        }
+
+        if let Ok(fallback) = env::var(BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR) {
+            if let Ok(fallback) = fallback.parse::<bool>() {
+                self.shrincs
+                    .get_or_insert_with(BdkShrincsConfig::default)
+                    .fallback_to_stateless_on_exhaustion = fallback;
+            }
         }
 
         if let Ok(bitcoind_rpc_host) = env::var(BDK_BITCOIND_RPC_HOST_ENV_VAR) {

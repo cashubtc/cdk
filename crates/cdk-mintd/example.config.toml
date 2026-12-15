@@ -184,11 +184,37 @@ onchain_backend = "fakewallet"
 
 # [bdk]
 # mnemonic = "env:CDK_MINTD_BDK_MNEMONIC"
-# network = "regtest"  # REQUIRED: mainnet, testnet, signet, regtest (no default)
+# network = "regtest"  # REQUIRED: mainnet, testnet, signet, shrincsnet, regtest (no default)
+# # Wallet descriptor type: "bip84" (default, legacy P2WPKH) or "p2mr" (Hashcover BIP 360
+# # Pay-to-Merkle-Root with SHRINCS post-quantum signatures). Automatically defaults to
+# # "p2mr" when network = "shrincsnet" or [bdk.shrincs] is configured.
+# # descriptor_type = "p2mr"
 # num_confs = 3        # Number of confirmations required (must be >= 1; 0 is rejected)
 # min_receive_amount_sat = 1000  # Minimum inbound amount that counts toward minting
 # min_send_amount_sat = 546      # Minimum outbound melt/send amount (must be >= 1)
 # chain_source_type = "bitcoinrpc"  # esplora, electrum, bitcoinrpc
+#
+# # === Hashcover SHRINCS post-quantum signing (experimental, SHRINCSnet / regtest) ===
+# # Targets Hashcover SHRINCSnet (https://hashcover.space):
+# #   network = "shrincsnet"
+# #   chain_source_type = "electrum"  # electrum_url = "ssl://hashcover.space:50002"
+# #   # or chain_source_type = "esplora" with esplora_url = "https://hashcover.space/api"
+# #
+# # [bdk.shrincs]
+# # REQUIRED for P2MR wallets: "stateful" (compact ~691B sigs, requires live counter store)
+# # or "stateless" (5,777B SLH-DSA sigs, no mutable state needed).
+# # signing_mode = "stateful"
+# # FXMSS tree structure (committed in the SHRINCS pubkey; immutable for an existing wallet):
+# # tree_shape = "balanced"   # "balanced" (default, 2^depth capacity) or "unbalanced" (depth+1)
+# # tree_depth = 10           # default 10 (balanced: 1..=16, unbalanced: 1..=255)
+# # Optional state directory override (defaults to <work_dir>/bdk_wallet/shrincs_state).
+# # WARNING: NEVER copy, snapshot-restore, or sync state_dir across machines. Reusing a
+# # stateful SHRINCS counter leaks the signing key. Switch to signing_mode = "stateless"
+# # when restoring a wallet from its mnemonic alone.
+# # state_dir = "/var/lib/cdk-mintd/shrincs_state"
+# # When stateful capacity reaches 0, fall back to stateless (5,777B) signatures instead of
+# # failing outgoing melts (default: true).
+# # fallback_to_stateless_on_exhaustion = true
 #
 # # Bitcoin RPC configuration (when chain_source_type = "bitcoinrpc")
 # # If omitted, defaults to 127.0.0.1:18443 with user/pass

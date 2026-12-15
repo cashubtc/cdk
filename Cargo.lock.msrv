@@ -771,6 +771,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdk_shrincs"
+version = "0.1.0"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=30a15c6995f0318682f0fbda78baf60ad2d5305c#30a15c6995f0318682f0fbda78baf60ad2d5305c"
+dependencies = [
+ "bitcoin_hashes 0.14.101",
+]
+
+[[package]]
 name = "bdk_tx"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -799,13 +807,12 @@ dependencies = [
 
 [[package]]
 name = "bdk_wallet"
-version = "3.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "163ec032e0a5a795ded2a7e47fc40a887c75743326483147e4465159c53abdc4"
+version = "4.0.0-alpha.0"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=30a15c6995f0318682f0fbda78baf60ad2d5305c#30a15c6995f0318682f0fbda78baf60ad2d5305c"
 dependencies = [
  "bdk_chain",
+ "bdk_shrincs",
  "bdk_tx",
- "bip39",
  "bitcoin",
  "miniscript",
  "rand_core 0.6.4",
@@ -1323,7 +1330,8 @@ dependencies = [
  "bdk_bitcoind_rpc",
  "bdk_electrum 0.24.1",
  "bdk_esplora",
- "bdk_wallet 3.2.0",
+ "bdk_wallet 4.0.0-alpha.0",
+ "bip39",
  "cdk-common",
  "cdk-sqlite",
  "futures",
@@ -4777,8 +4785,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miniscript"
 version = "12.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06a2f93613888f7d069f00cb94f83dab82f01f78a50c9935814a2547fa30ceba"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=6db34cb14f8b40e9a9603f52b5036f554a472d39#6db34cb14f8b40e9a9603f52b5036f554a472d39"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",

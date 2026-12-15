@@ -225,6 +225,60 @@ pub enum Error {
     /// Database
     #[error("Database error")]
     BdkPersist,
+
+    /// SHRINCS cryptographic or key generation error
+    #[error("SHRINCS error: {0}")]
+    Shrincs(String),
+
+    /// SHRINCS state store I/O, lock, or corruption error
+    #[error("SHRINCS state store error: {0}")]
+    ShrincsStateStore(String),
+
+    /// Existing P2MR wallet is configured for stateful SHRINCS signing, but no
+    /// live state file exists for its key. Refusing to reset counter to 0 to
+    /// prevent catastrophic one-time key reuse.
+    #[error(
+        "Missing SHRINCS state for existing wallet key {public_key} in {state_dir}; \
+         refusing to reset counter to 0 (switch to stateless mode or attach the live state store)"
+    )]
+    ShrincsStateMissing {
+        /// Hex-encoded 48-byte SHRINCS public key.
+        public_key: String,
+        /// Directory where the state store was opened.
+        state_dir: PathBuf,
+    },
+
+    /// Stateful SHRINCS capacity is exhausted and stateless fallback is disabled.
+    #[error("SHRINCS stateful capacity exhausted for key {public_key} and stateless fallback is disabled")]
+    ShrincsStateExhausted {
+        /// Hex-encoded 48-byte SHRINCS public key.
+        public_key: String,
+    },
+
+    /// On-chain history revealed a stateful SHRINCS counter at or above the
+    /// local next counter, indicating a state rollback or concurrent signer.
+    #[error(
+        "SHRINCS counter rollback or dual-signer detected for key {public_key}: \
+         observed on-chain counter {on_chain_counter} >= local next counter {local_next_counter}; \
+         key has been permanently marked exhausted"
+    )]
+    ShrincsStateRollbackDetected {
+        /// Hex-encoded 48-byte SHRINCS public key.
+        public_key: String,
+        /// Highest counter observed in wallet transaction history.
+        on_chain_counter: u64,
+        /// Next counter stored locally.
+        local_next_counter: u64,
+    },
+
+    /// Finalized P2MR spend failed local Hashcover consensus verification.
+    #[error("P2MR spend verification failed for input {input_index}: {reason}")]
+    P2mrVerificationFailed {
+        /// Index of the input that failed verification.
+        input_index: usize,
+        /// Underlying verification failure description.
+        reason: String,
+    },
 }
 
 impl From<Error> for cdk_common::payment::Error {

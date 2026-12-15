@@ -602,14 +602,23 @@ impl PaymentBackendSetup for config::LdkNode {
 
 #[cfg(feature = "bdk")]
 impl crate::config::Bdk {
-    fn wallet_identity(&self) -> Result<(bip39::Mnemonic, bitcoin::Network), cdk_bdk::Error> {
+    fn wallet_identity(
+        &self,
+    ) -> Result<
+        (
+            bip39::Mnemonic,
+            bitcoin::Network,
+            cdk_bdk::WalletDescriptorConfig,
+        ),
+        cdk_bdk::Error,
+    > {
         let network_str = self.network.as_ref().ok_or_else(|| {
             cdk_bdk::Error::InvalidConfig("BDK network must be set in [bdk].network".to_string())
         })?;
         let network = match network_str.to_lowercase().as_str() {
             "mainnet" | "bitcoin" => bitcoin::Network::Bitcoin,
             "testnet" => bitcoin::Network::Testnet,
-            "signet" => bitcoin::Network::Signet,
+            "signet" | "shrincsnet" => bitcoin::Network::Signet,
             "regtest" => bitcoin::Network::Regtest,
             _ => {
                 return Err(cdk_bdk::Error::InvalidConfig(format!(
@@ -623,8 +632,11 @@ impl crate::config::Bdk {
             .ok_or_else(|| cdk_bdk::Error::InvalidConfig("BDK mnemonic must be set".to_string()))?;
         let mnemonic = bip39::Mnemonic::parse(mnemonic)
             .map_err(|error| cdk_bdk::Error::InvalidConfig(error.to_string()))?;
+        let descriptor_config = self
+            .descriptor_config()
+            .map_err(cdk_bdk::Error::InvalidConfig)?;
 
-        Ok((mnemonic, network))
+        Ok((mnemonic, network, descriptor_config))
     }
 
     pub(crate) fn validate_wallet_identity(&self) -> Result<(), cdk_bdk::Error> {
@@ -632,8 +644,13 @@ impl crate::config::Bdk {
     }
 
     pub(crate) fn validate_existing_wallet(&self, work_dir: &Path) -> Result<(), cdk_bdk::Error> {
-        let (mnemonic, network) = self.wallet_identity()?;
-        cdk_bdk::validate_existing_wallet(mnemonic, network, work_dir)?;
+        let (mnemonic, network, descriptor_config) = self.wallet_identity()?;
+        cdk_bdk::validate_existing_wallet_with_descriptor(
+            mnemonic,
+            network,
+            work_dir,
+            &descriptor_config,
+        )?;
         Ok(())
     }
 
@@ -800,6 +817,28 @@ mod bdk_tests {
 
         assert_eq!(error.to_string(), "Unknown BDK chain_source_type: unknown");
     }
+
+    #[test]
+    fn shrincsnet_network_maps_to_signet_with_p2mr_descriptor() {
+        let config = config::Bdk {
+            network: Some("shrincsnet".to_string()),
+            mnemonic: Some(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+                    .to_string(),
+            ),
+            shrincs: Some(config::BdkShrincsConfig {
+                signing_mode: Some("stateful".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let (_, network, descriptor) = config
+            .wallet_identity()
+            .expect("shrincsnet wallet identity should parse");
+        assert_eq!(network, bitcoin::Network::Signet);
+        assert!(descriptor.is_p2mr());
+    }
 }
 
 #[cfg(feature = "bdk")]
@@ -820,7 +859,13 @@ impl OnchainBackendSetup for crate::config::Bdk {
             percent_fee_reserve: self.fee_percent,
         };
 
-        let (mnemonic, network) = self.wallet_identity()?;
+        let (mnemonic, network, descriptor_config) = self.wallet_identity()?;
+
+        if descriptor_config.is_p2mr() && network == bitcoin::Network::Bitcoin {
+            tracing::warn!(
+                "BDK P2MR/SHRINCS is experimental and unaudited; running on mainnet is not recommended"
+            );
+        }
 
         let chain_source = self.chain_source()?;
 
@@ -830,7 +875,7 @@ impl OnchainBackendSetup for crate::config::Bdk {
             .map(|onchain| onchain.min_mint.to_u64().max(self.min_receive_amount_sat))
             .unwrap_or(self.min_receive_amount_sat);
 
-        let bdk = cdk_bdk::CdkBdk::new(
+        let bdk = cdk_bdk::CdkBdk::new_with_descriptor(
             mnemonic,
             network,
             chain_source,
@@ -844,7 +889,20 @@ impl OnchainBackendSetup for crate::config::Bdk {
             self.sync_interval_secs,
             None,
             None,
+            descriptor_config,
         )?;
+
+        if let Ok(Some(status)) = bdk.shrincs_status().await {
+            tracing::info!(
+                signing_mode = %status.signing_mode,
+                shrincs_pk = %status.public_key,
+                tree_shape = %status.tree_shape,
+                tree_depth = status.tree_depth,
+                remaining_stateful_signatures = status.remaining_stateful_signatures,
+                fallback_to_stateless_on_exhaustion = status.fallback_to_stateless_on_exhaustion,
+                "Initialized BDK P2MR/SHRINCS on-chain backend"
+            );
+        }
 
         Ok(bdk)
     }

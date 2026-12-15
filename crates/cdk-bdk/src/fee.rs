@@ -28,8 +28,6 @@ use crate::error::Error;
 use crate::types::{FeeEstimationConfig, PaymentTier};
 use crate::CdkBdk;
 
-const P2WPKH_CHANGE_OUTPUT_VBYTES: u64 = 31;
-
 pub(crate) fn fee_rate_from_sat_per_vb(sat_per_vb: f64) -> Result<FeeRate, Error> {
     if !sat_per_vb.is_finite() || sat_per_vb <= 0.0 {
         return Err(Error::FeeEstimationFailed(format!(
@@ -260,40 +258,56 @@ impl CdkBdk {
             .map_err(|e| Error::Wallet(e.to_string()))?
             .script_pubkey();
 
-        let (weighted_utxos, change_script) = {
+        let max_inputs = self
+            .batch_config
+            .fee_estimation
+            .quote_max_input_count
+            .max(1);
+
+        let (sampled_utxos, change_script) = {
             let wallet_with_db = self.wallet_with_db.lock().await;
-            let max_inputs = self
-                .batch_config
-                .fee_estimation
-                .quote_max_input_count
-                .max(1);
-            let weighted_utxos = wallet_with_db
+            let sampled_utxos: Vec<_> = wallet_with_db
                 .wallet
                 .list_unspent()
                 .take(max_inputs)
-                .map(|utxo| {
-                    Ok(WeightedUtxo {
-                        satisfaction_weight: wallet_with_db
-                            .wallet
-                            .public_descriptor(utxo.keychain)
-                            .max_weight_to_satisfy()
-                            .map_err(|e| Error::Wallet(e.to_string()))?,
-                        utxo: Utxo::Local(utxo),
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
+                .collect();
             let change_script = wallet_with_db
                 .wallet
                 .peek_address(KeychainKind::Internal, 0)
                 .address
                 .script_pubkey();
-            (weighted_utxos, change_script)
+            (sampled_utxos, change_script)
         };
 
-        if weighted_utxos.is_empty() {
+        if sampled_utxos.is_empty() {
             return Err(Error::NoSpendableUtxos);
         }
-        let sampled_utxo_count = weighted_utxos.len();
+        let sampled_utxo_count = sampled_utxos.len();
+        let shrincs_sig_size = self
+            .shrincs_signature_size_for_inputs(sampled_utxo_count)
+            .await?;
+
+        let weighted_utxos = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            sampled_utxos
+                .into_iter()
+                .map(|utxo| {
+                    let descriptor = wallet_with_db.wallet.public_descriptor(utxo.keychain);
+                    let satisfaction_weight = match shrincs_sig_size {
+                        Some(sig_size) => {
+                            descriptor.max_weight_to_satisfy_with_shrincs_sig_size(sig_size)
+                        }
+                        None => descriptor.max_weight_to_satisfy(),
+                    }
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                    Ok(WeightedUtxo {
+                        satisfaction_weight,
+                        utxo: Utxo::Local(utxo),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        };
 
         let base_fee = base_transaction_fee(fee_rate, recipient_script.as_script(), amount_sat);
         let target_amount = BitcoinAmount::from_sat(amount_sat)
@@ -304,7 +318,12 @@ impl CdkBdk {
             fallback: PessimisticFallback,
             used: &fallback_used,
         };
-        let selector = BranchAndBoundCoinSelection::new(P2WPKH_CHANGE_OUTPUT_VBYTES, fallback);
+        let change_output_vbytes = TxOut {
+            value: BitcoinAmount::ZERO,
+            script_pubkey: change_script.clone(),
+        }
+        .size() as u64;
+        let selector = BranchAndBoundCoinSelection::new(change_output_vbytes, fallback);
         let mut rng = bdk_wallet::bitcoin::key::rand::thread_rng();
         let result = selector
             .coin_select(

@@ -13,15 +13,16 @@ use std::time::{Duration, Instant};
 use std::{fmt, fs};
 
 use async_trait::async_trait;
+use bdk_wallet::bitcoin::bip32::Xpriv;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::{Network, Psbt};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
-use bdk_wallet::keys::bip39::Mnemonic;
-use bdk_wallet::keys::{DerivableKey, ExtendedKey};
+use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
+use bdk_wallet::p2mr;
 use bdk_wallet::rusqlite::{Connection, OpenFlags};
-use bdk_wallet::signer::{SignerError, SignersContainer};
 use bdk_wallet::template::Bip84;
 use bdk_wallet::{ChangeSet, KeychainKind, PersistedWallet, Update, Wallet};
+use bip39::Mnemonic;
 use cdk_common::amount::MSAT_IN_SAT;
 use cdk_common::common::FeeReserve;
 use cdk_common::database::KVStore;
@@ -40,10 +41,12 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::chain::{BitcoinRpcConfig, ChainSource, ElectrumConfig, EsploraConfig};
 pub use crate::error::Error;
+pub use crate::shrincs::ShrincsStatus;
 pub use crate::storage::{BdkStorage, FinalizedReceiveIntentRecord, FinalizedSendIntentRecord};
 pub use crate::types::{
-    BatchConfig, FeeEstimationConfig, PaymentMetadata, PaymentTier, SyncConfig,
-    DEFAULT_TARGET_BLOCK_TIME_SECS,
+    BatchConfig, FeeEstimationConfig, PaymentMetadata, PaymentTier, ShrincsConfig,
+    ShrincsSigningMode, ShrincsTreeShape, SyncConfig, WalletDescriptorConfig,
+    DEFAULT_SHRINCS_TREE_DEPTH, DEFAULT_TARGET_BLOCK_TIME_SECS, MAX_BALANCED_SHRINCS_TREE_DEPTH,
 };
 
 /// Blockchain data sources and connection settings.
@@ -53,6 +56,8 @@ pub(crate) mod fee;
 pub mod receive;
 pub(crate) mod recovery;
 pub mod send;
+/// Hashcover BIP 360 P2MR and SHRINCS post-quantum signing support.
+pub mod shrincs;
 pub mod storage;
 pub(crate) mod sync;
 /// Configuration and payment types for the onchain backend.
@@ -67,13 +72,31 @@ pub use crate::wallet_info::{
 
 const MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS: usize = 100;
 
-/// Verify that an existing BDK wallet is present and belongs to the configured
-/// mnemonic and network without modifying its database.
+/// Verify that an existing BIP 84 BDK wallet is present and belongs to the
+/// configured mnemonic and network without modifying its database.
 pub fn validate_existing_wallet(
     mnemonic: Mnemonic,
     network: Network,
     storage_dir_path: &Path,
 ) -> Result<(), Error> {
+    validate_existing_wallet_with_descriptor(
+        mnemonic,
+        network,
+        storage_dir_path,
+        &WalletDescriptorConfig::Bip84,
+    )
+}
+
+/// Verify that an existing BDK wallet is present and belongs to the configured
+/// mnemonic, network, and descriptor configuration without modifying its database.
+pub fn validate_existing_wallet_with_descriptor(
+    mnemonic: Mnemonic,
+    network: Network,
+    storage_dir_path: &Path,
+    descriptor_config: &WalletDescriptorConfig,
+) -> Result<(), Error> {
+    descriptor_config.validate().map_err(Error::InvalidConfig)?;
+
     let wallet_path = storage_dir_path.join("bdk_wallet/bdk_wallet.sqlite");
     match fs::metadata(&wallet_path) {
         Ok(metadata) if metadata.is_file() => {}
@@ -99,16 +122,30 @@ pub fn validate_existing_wallet(
         ChangeSet::from_sqlite(&transaction)?
     };
 
-    let xkey: ExtendedKey = mnemonic.into_extended_key()?;
-    let xprv = xkey.into_xprv(network.into()).ok_or(Error::Path)?;
-    let descriptor = Bip84(xprv, KeychainKind::External);
-    let change_descriptor = Bip84(xprv, KeychainKind::Internal);
-    let wallet = Wallet::load()
-        .descriptor(KeychainKind::External, Some(descriptor))
-        .descriptor(KeychainKind::Internal, Some(change_descriptor))
-        .check_network(network)
-        .load_wallet_no_persist(changeset)
-        .map_err(|e| Error::Wallet(e.to_string()))?;
+    let wallet = match descriptor_config {
+        WalletDescriptorConfig::Bip84 => {
+            let seed = mnemonic.to_seed("");
+            let xprv = Xpriv::new_master(network, &seed)?;
+            let descriptor = Bip84(xprv, KeychainKind::External);
+            let change_descriptor = Bip84(xprv, KeychainKind::Internal);
+            Wallet::load()
+                .descriptor(KeychainKind::External, Some(descriptor))
+                .descriptor(KeychainKind::Internal, Some(change_descriptor))
+                .check_network(network)
+                .load_wallet_no_persist(changeset)
+                .map_err(|e| Error::Wallet(e.to_string()))?
+        }
+        WalletDescriptorConfig::P2mr(shrincs_config) => {
+            let structure = shrincs_config.structure().map_err(Error::InvalidConfig)?;
+            let keys = crate::shrincs::P2mrWalletKeys::derive(&mnemonic, network, structure)?;
+            Wallet::load()
+                .descriptor(KeychainKind::External, Some(keys.receive_descriptor))
+                .descriptor(KeychainKind::Internal, Some(keys.change_descriptor))
+                .check_network(network)
+                .load_wallet_no_persist(changeset)
+                .map_err(|e| Error::Wallet(e.to_string()))?
+        }
+    };
 
     match wallet {
         Some(_) => Ok(()),
@@ -180,6 +217,12 @@ impl WalletWithDb {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum WalletSigner {
+    Bip84(Arc<KeyMapWrapper>),
+    P2mr(Arc<Mutex<crate::shrincs::ShrincsSignerBackend>>),
+}
+
 /// CDK onchain payment backend using BDK (Bitcoin Development Kit)
 #[derive(Clone)]
 pub struct CdkBdk {
@@ -190,7 +233,7 @@ pub struct CdkBdk {
     pub(crate) tasks: Arc<Mutex<Option<BackgroundTasks>>>,
     pub(crate) shutdown_timeout: Duration,
     pub(crate) wallet_with_db: Arc<Mutex<WalletWithDb>>,
-    pub(crate) signers: [SignersContainer; 2],
+    pub(crate) signer: WalletSigner,
     pub(crate) chain_source: ChainSource,
     pub(crate) storage: BdkStorage,
     pub(crate) network: Network,
@@ -222,12 +265,117 @@ impl fmt::Debug for CdkBdk {
 }
 
 impl CdkBdk {
-    pub(crate) fn sign_psbt(&self, wallet: &Wallet, psbt: &mut Psbt) -> Result<bool, SignerError> {
-        wallet.sign_with_signers(
-            psbt,
-            &[&self.signers[0], &self.signers[1]],
-            Default::default(),
-        )
+    /// Return a read-only snapshot of the SHRINCS signer status, or `None` for
+    /// legacy BIP 84 wallets.
+    pub async fn shrincs_status(&self) -> Result<Option<ShrincsStatus>, Error> {
+        match &self.signer {
+            WalletSigner::Bip84(_) => Ok(None),
+            WalletSigner::P2mr(shrincs) => {
+                let guard = shrincs.lock().await;
+                guard.status().map(Some)
+            }
+        }
+    }
+
+    /// Permanently mark the stateful SHRINCS key exhausted. No-op for BIP 84 or
+    /// stateless SHRINCS wallets.
+    pub async fn mark_shrincs_exhausted(&self) -> Result<(), Error> {
+        match &self.signer {
+            WalletSigner::Bip84(_) => Ok(()),
+            WalletSigner::P2mr(shrincs) => {
+                let mut guard = shrincs.lock().await;
+                guard.mark_exhausted()
+            }
+        }
+    }
+
+    /// Estimate the SHRINCS signature size budget for `input_count` inputs, or
+    /// `None` for legacy BIP 84 wallets.
+    pub(crate) async fn shrincs_signature_size_for_inputs(
+        &self,
+        input_count: usize,
+    ) -> Result<Option<usize>, Error> {
+        match &self.signer {
+            WalletSigner::Bip84(_) => Ok(None),
+            WalletSigner::P2mr(shrincs) => {
+                let guard = shrincs.lock().await;
+                guard.signature_size_for_inputs(input_count).map(Some)
+            }
+        }
+    }
+
+    /// Scan the wallet's transaction graph for any on-chain stateful SHRINCS
+    /// signature whose counter is at or above the local store's next counter.
+    /// If detected, permanently marks the key exhausted to prevent key reuse.
+    pub(crate) async fn check_shrincs_counter_safety(&self) -> Result<(), Error> {
+        let WalletSigner::P2mr(shrincs) = &self.signer else {
+            return Ok(());
+        };
+
+        let (pk, structure) = {
+            let guard = shrincs.lock().await;
+            (guard.public_key(), guard.structure())
+        };
+
+        let highest_on_chain = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            p2mr::highest_used_counter(&wallet_with_db.wallet, &pk, structure)
+        };
+
+        let mut guard = shrincs.lock().await;
+        guard.check_on_chain_counter(highest_on_chain)
+    }
+
+    /// Sign a PSBT outside the wallet mutex (offloading CPU-bound SHRINCS signing
+    /// to a blocking thread), then finalize and locally verify every P2MR input.
+    pub(crate) async fn sign_and_finalize_psbt(&self, psbt: &mut Psbt) -> Result<bool, Error> {
+        let is_p2mr = match &self.signer {
+            WalletSigner::Bip84(keymap) => {
+                let secp = Secp256k1::new();
+                psbt.sign(keymap.as_ref(), &secp).map_err(|(_, errors)| {
+                    let details = errors
+                        .into_iter()
+                        .map(|(idx, err)| format!("input {idx}: {err}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Error::Wallet(format!("failed to sign PSBT: {details}"))
+                })?;
+                false
+            }
+            WalletSigner::P2mr(shrincs) => {
+                let mut guard = Arc::clone(shrincs).lock_owned().await;
+                let mut owned_psbt = psbt.clone();
+                let signed_psbt = tokio::task::spawn_blocking(move || {
+                    guard.sign_psbt(&mut owned_psbt)?;
+                    Ok::<Psbt, Error>(owned_psbt)
+                })
+                .await
+                .map_err(|e| Error::Shrincs(format!("SHRINCS signing task panicked: {e}")))??;
+                *psbt = signed_psbt;
+                true
+            }
+        };
+
+        let finalized = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            wallet_with_db
+                .wallet
+                .finalize_psbt(psbt)
+                .map_err(|e| Error::Wallet(e.to_string()))?
+        };
+
+        if finalized && is_p2mr {
+            for input_index in 0..psbt.inputs.len() {
+                p2mr::verify_finalized_psbt_input(psbt, input_index).map_err(|e| {
+                    Error::P2mrVerificationFailed {
+                        input_index,
+                        reason: e.to_string(),
+                    }
+                })?;
+            }
+        }
+
+        Ok(finalized)
     }
 
     fn outgoing_payment_failure_response(
@@ -368,7 +516,7 @@ impl CdkBdk {
         }
     }
 
-    /// Create a new CdkBdk instance
+    /// Create a new CdkBdk instance using the default BIP 84 descriptor.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         mnemonic: Mnemonic,
@@ -385,7 +533,45 @@ impl CdkBdk {
         shutdown_timeout_secs: Option<u64>,
         sync_config: Option<SyncConfig>,
     ) -> Result<Self, Error> {
+        Self::new_with_descriptor(
+            mnemonic,
+            network,
+            chain_source,
+            storage_dir_path,
+            fee_reserve,
+            kv_store,
+            batch_config,
+            num_confs,
+            min_receive_amount_sat,
+            min_send_amount_sat,
+            sync_interval_secs,
+            shutdown_timeout_secs,
+            sync_config,
+            WalletDescriptorConfig::Bip84,
+        )
+    }
+
+    /// Create a new CdkBdk instance with an explicit descriptor configuration
+    /// (BIP 84 Native SegWit or Hashcover BIP 360 P2MR with SHRINCS).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_descriptor(
+        mnemonic: Mnemonic,
+        network: Network,
+        chain_source: ChainSource,
+        storage_dir_path: String,
+        fee_reserve: FeeReserve,
+        kv_store: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
+        batch_config: Option<BatchConfig>,
+        num_confs: u32,
+        min_receive_amount_sat: u64,
+        min_send_amount_sat: u64,
+        sync_interval_secs: u64,
+        shutdown_timeout_secs: Option<u64>,
+        sync_config: Option<SyncConfig>,
+        descriptor_config: WalletDescriptorConfig,
+    ) -> Result<Self, Error> {
         chain_source.validate()?;
+        descriptor_config.validate().map_err(Error::InvalidConfig)?;
 
         let storage_dir_path = PathBuf::from(storage_dir_path);
         let storage_dir_path = storage_dir_path.join("bdk_wallet");
@@ -393,71 +579,133 @@ impl CdkBdk {
 
         let mut db = Connection::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
 
-        let xkey: ExtendedKey = mnemonic.into_extended_key()?;
-        let xprv = xkey.into_xprv(network.into()).ok_or(Error::Path)?;
+        let (wallet, signer) = match descriptor_config {
+            WalletDescriptorConfig::Bip84 => {
+                let seed = mnemonic.to_seed("");
+                let xprv = Xpriv::new_master(network, &seed)?;
 
-        let secp = Secp256k1::new();
-        let (descriptor, external_keys) = Bip84(xprv, KeychainKind::External)
-            .into_wallet_descriptor(&secp, network.into())
-            .map_err(|e| Error::Wallet(e.to_string()))?;
-        let (change_descriptor, internal_keys) = Bip84(xprv, KeychainKind::Internal)
-            .into_wallet_descriptor(&secp, network.into())
-            .map_err(|e| Error::Wallet(e.to_string()))?;
-
-        let wallet_opt = Wallet::load()
-            .descriptor(KeychainKind::External, Some(descriptor.clone()))
-            .descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
-            .check_network(network)
-            .load_wallet(&mut db)
-            .map_err(|e| Error::Wallet(e.to_string()))?;
-
-        // A fresh Bitcoin Core wallet should start at the current tip rather
-        // than scanning from genesis. An explicit rescan height overrides the
-        // tip for seed recovery. Fetch this before creating the wallet so an
-        // unreachable or misconfigured node cannot persist a genesis-pinned
-        // wallet by accident.
-        let initial_checkpoint = match wallet_opt.is_none() {
-            true => chain_source.initial_checkpoint()?,
-            false => None,
-        };
-
-        let mut wallet = match wallet_opt {
-            Some(wallet) => wallet,
-            None => {
-                let mut wallet = Wallet::create(descriptor, change_descriptor)
-                    .network(network)
-                    .create_wallet(&mut db)
+                let secp = Secp256k1::new();
+                let (descriptor, mut external_keys) = Bip84(xprv, KeychainKind::External)
+                    .into_wallet_descriptor(&secp, network.into())
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+                let (change_descriptor, internal_keys) = Bip84(xprv, KeychainKind::Internal)
+                    .into_wallet_descriptor(&secp, network.into())
                     .map_err(|e| Error::Wallet(e.to_string()))?;
 
-                if let Some(block_id) = initial_checkpoint {
-                    let checkpoint = wallet.latest_checkpoint().insert(block_id);
-                    wallet
-                        .apply_update(Update {
-                            chain: Some(checkpoint),
-                            ..Default::default()
-                        })
+                let wallet_opt = Wallet::load()
+                    .descriptor(KeychainKind::External, Some(descriptor.clone()))
+                    .descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
+                    .check_network(network)
+                    .load_wallet(&mut db)
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                // A fresh Bitcoin Core wallet should start at the current tip rather
+                // than scanning from genesis. An explicit rescan height overrides the
+                // tip for seed recovery. Fetch this before creating the wallet so an
+                // unreachable or misconfigured node cannot persist a genesis-pinned
+                // wallet by accident.
+                let initial_checkpoint = match wallet_opt.is_none() {
+                    true => chain_source.initial_checkpoint()?,
+                    false => None,
+                };
+
+                let mut wallet = match wallet_opt {
+                    Some(wallet) => wallet,
+                    None => {
+                        let mut wallet = Wallet::create(descriptor, change_descriptor)
+                            .network(network)
+                            .create_wallet(&mut db)
+                            .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                        if let Some(block_id) = initial_checkpoint {
+                            let checkpoint = wallet.latest_checkpoint().insert(block_id);
+                            wallet
+                                .apply_update(Update {
+                                    chain: Some(checkpoint),
+                                    ..Default::default()
+                                })
+                                .map_err(|e| Error::Wallet(e.to_string()))?;
+                        }
+
+                        wallet
+                    }
+                };
+
+                wallet.persist(&mut db)?;
+
+                // Keep signing keys outside the wallet and reconstruct them from the mnemonic on restart.
+                external_keys.extend(internal_keys);
+                let signer = WalletSigner::Bip84(Arc::new(KeyMapWrapper::from(external_keys)));
+                (wallet, signer)
+            }
+            WalletDescriptorConfig::P2mr(shrincs_config) => {
+                let structure = shrincs_config.structure().map_err(Error::InvalidConfig)?;
+                let keys = crate::shrincs::P2mrWalletKeys::derive(&mnemonic, network, structure)?;
+
+                let wallet_opt = Wallet::load()
+                    .descriptor(
+                        KeychainKind::External,
+                        Some(keys.receive_descriptor.clone()),
+                    )
+                    .descriptor(KeychainKind::Internal, Some(keys.change_descriptor.clone()))
+                    .check_network(network)
+                    .load_wallet(&mut db)
+                    .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                let wallet_is_new = wallet_opt.is_none();
+                let default_state_dir = storage_dir_path.join("shrincs_state");
+                let mut shrincs_backend = crate::shrincs::ShrincsSignerBackend::open(
+                    &keys,
+                    &shrincs_config,
+                    default_state_dir,
+                    wallet_is_new,
+                )?;
+
+                let initial_checkpoint = match wallet_is_new {
+                    true => chain_source.initial_checkpoint()?,
+                    false => None,
+                };
+
+                let mut wallet = match wallet_opt {
+                    Some(wallet) => wallet,
+                    None => {
+                        let mut wallet = Wallet::create(
+                            keys.receive_descriptor.clone(),
+                            keys.change_descriptor.clone(),
+                        )
+                        .network(network)
+                        .create_wallet(&mut db)
                         .map_err(|e| Error::Wallet(e.to_string()))?;
+
+                        if let Some(block_id) = initial_checkpoint {
+                            let checkpoint = wallet.latest_checkpoint().insert(block_id);
+                            wallet
+                                .apply_update(Update {
+                                    chain: Some(checkpoint),
+                                    ..Default::default()
+                                })
+                                .map_err(|e| Error::Wallet(e.to_string()))?;
+                        }
+
+                        wallet
+                    }
+                };
+
+                // Detect rollback / dual-signer reuse immediately against already-synced history.
+                let highest_on_chain =
+                    p2mr::highest_used_counter(&wallet, &keys.shrincs_public_key, keys.structure);
+                if let Err(err) = shrincs_backend.check_on_chain_counter(highest_on_chain) {
+                    tracing::error!("SHRINCS counter safety check failed at startup: {err}");
+                    return Err(err);
                 }
 
-                wallet
+                wallet.persist(&mut db)?;
+
+                let signer = WalletSigner::P2mr(Arc::new(Mutex::new(shrincs_backend)));
+                (wallet, signer)
             }
         };
 
-        wallet.persist(&mut db)?;
-
-        // Keep signing keys outside the wallet and reconstruct them from the mnemonic on restart.
-        let signers = [
-            SignersContainer::build(
-                external_keys,
-                wallet.public_descriptor(KeychainKind::External),
-                wallet.secp_ctx(),
-            ),
-            SignersContainer::build(
-                internal_keys,
-                wallet.public_descriptor(KeychainKind::Internal),
-                wallet.secp_ctx(),
-            ),
-        ];
         let wallet_with_db = WalletWithDb::new(wallet, db);
 
         let batch_config = batch_config.unwrap_or_default();
@@ -485,7 +733,7 @@ impl CdkBdk {
             tasks: Arc::new(Mutex::new(None)),
             shutdown_timeout: Duration::from_secs(shutdown_timeout_secs.unwrap_or(30)),
             wallet_with_db: Arc::new(Mutex::new(wallet_with_db)),
-            signers,
+            signer,
             chain_source,
             storage: BdkStorage::new(kv_store),
             network,
@@ -772,16 +1020,16 @@ impl MintPayment for CdkBdk {
             ));
         }
 
-        let max_fee_sat = match onchain_options.max_fee_amount {
+        let explicit_max_fee_sat = match onchain_options.max_fee_amount {
             Some(max_fee) => match Self::fee_limit_to_sat(unit, &max_fee) {
-                Ok(max_fee_sat) => max_fee_sat,
+                Ok(max_fee_sat) => Some(max_fee_sat),
                 Err(err) => {
                     return Ok(Self::outgoing_payment_failure_response(
                         unit, &quote_id, err,
                     ));
                 }
             },
-            None => 1_000,
+            None => None,
         };
         // Resolve the wallet-selected `fee_index` back to a configured tier.
         // Older callers that omit `fee_index` continue to default to
@@ -810,6 +1058,8 @@ impl MintPayment for CdkBdk {
                 ));
             }
         };
+        let max_fee_sat =
+            explicit_max_fee_sat.unwrap_or_else(|| fee_estimate.fee_reserve_sat.max(1_000));
         if fee_estimate.raw_fee_sat > max_fee_sat {
             let err = Error::EstimatedFeeTooHigh {
                 estimated_fee: fee_estimate.raw_fee_sat,
@@ -1041,7 +1291,7 @@ mod tests {
     use bdk_wallet::bitcoin::{
         absolute, transaction, Network, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
     };
-    use bdk_wallet::keys::bip39::Mnemonic;
+    use bip39::Mnemonic;
     use cdk_common::common::FeeReserve;
     use cdk_common::payment::{MintPayment, OnchainIncomingPaymentOptions};
     use futures::StreamExt;
@@ -1088,9 +1338,9 @@ mod tests {
         };
         let unsigned_psbt = psbt.clone();
         {
-            let wallet_with_db = backend.wallet_with_db.lock().await;
             assert!(backend
-                .sign_psbt(&wallet_with_db.wallet, &mut psbt)
+                .sign_and_finalize_psbt(&mut psbt)
+                .await
                 .expect("sign fresh wallet"));
             assert!(psbt
                 .inputs
@@ -1124,10 +1374,10 @@ mod tests {
             None,
         )
         .expect("reload persisted wallet");
-        let wallet_with_db = backend.wallet_with_db.lock().await;
         let mut reloaded_psbt = unsigned_psbt;
         assert!(backend
-            .sign_psbt(&wallet_with_db.wallet, &mut reloaded_psbt)
+            .sign_and_finalize_psbt(&mut reloaded_psbt)
+            .await
             .expect("sign reloaded wallet"));
         assert_eq!(
             psbt.extract_tx().expect("fresh signed transaction"),
