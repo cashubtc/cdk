@@ -573,6 +573,12 @@ pub(crate) fn validate_settings(settings: &config::Settings) -> Result<()> {
     validate_auth_config(settings)?;
     validate_management_rpc_config(settings)?;
     validate_prometheus_config(settings)?;
+    cdk::mint::KeysetAccountingConfig {
+        interval: Duration::from_millis(settings.info.keyset_accounting_interval_ms),
+        batch_size: settings.info.keyset_accounting_batch_size,
+    }
+    .validate()
+    .map_err(|err| anyhow!("Invalid keyset accounting configuration: {err}"))?;
 
     Ok(())
 }
@@ -1187,6 +1193,10 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
     builder = builder
         .with_keyset_v2(settings.info.use_keyset_v2)
         .with_keyset_version(settings.info.keyset_version.map(Into::into));
+    builder = builder.with_keyset_accounting(cdk::mint::KeysetAccountingConfig {
+        interval: Duration::from_millis(settings.info.keyset_accounting_interval_ms),
+        batch_size: settings.info.keyset_accounting_batch_size,
+    });
 
     builder = builder.with_keyset_refresh_interval(
         settings
@@ -2885,6 +2895,66 @@ pub async fn stored_configuration_document(
     Ok(configuration_service(configuration_store, &bootstrap)
         .document()
         .await?)
+}
+
+/// Drains committed keyset accounting events into materialized totals.
+///
+/// Repeatedly calls `MintDatabase::flush_keyset_accounting` with `batch_size`
+/// until a pass applies zero events, returning the total number of events
+/// applied.
+///
+/// Stop request processing and accounting workers on every instance before
+/// relying on this drain for a downgrade, and verify
+/// `SELECT COUNT(*) FROM keyset_accounting` is zero in the mint database.
+pub async fn flush_keyset_accounting(
+    work_dir: &Path,
+    batch_size: usize,
+    db_password: Option<String>,
+) -> Result<usize> {
+    cdk::mint::KeysetAccountingConfig {
+        batch_size,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(anyhow::Error::from)?;
+
+    let bootstrap = load_database_bootstrap_settings()?;
+    let database = PrimaryDatabase::select(&bootstrap.database, db_password)?;
+    #[cfg(feature = "sqlite")]
+    if matches!(database, PrimaryDatabase::Sqlite(_)) {
+        let db_path = work_dir.join("cdk-mintd.sqlite");
+        if !db_path.is_file() {
+            bail!(
+                "SQLite mint database does not exist at {}; pass --work-dir for the mint database directory",
+                db_path.display()
+            );
+        }
+    }
+
+    let (localstore, _keystore, _kv, _configuration_store) =
+        initial_setup(work_dir, &database).await?;
+
+    let mut total_flushed = 0usize;
+    let flush_result = async {
+        loop {
+            let flushed = localstore.flush_keyset_accounting(batch_size).await?;
+            if flushed == 0 {
+                break;
+            }
+            total_flushed = total_flushed
+                .checked_add(flushed)
+                .ok_or_else(|| anyhow!("Flushed accounting event count overflowed"))?;
+        }
+        Ok(total_flushed)
+    }
+    .await;
+
+    let close_result = localstore.close().await;
+    match (flush_result, close_result) {
+        (Ok(total), Ok(())) => Ok(total),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err.into()),
+    }
 }
 
 /// Runs mintd using only the configuration stored in its primary database.
@@ -5701,5 +5771,106 @@ backend = "fakewallet"
         .expect("config with env port override should load");
 
         assert_eq!(settings.info.listen_port, 9090);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn flush_keyset_accounting_drains_sqlite_journal_and_validates_inputs() {
+        use std::str::FromStr;
+
+        use cdk::nuts::{BlindSignature, Id, SecretKey};
+        use cdk::Amount;
+
+        let _env_lock = crate::test_utils::env_lock();
+        clear_mintd_env();
+        std::env::remove_var(env_vars::DATABASE_ENV_VAR);
+
+        #[cfg(feature = "sqlcipher")]
+        let password = Some("test-password".to_string());
+        #[cfg(not(feature = "sqlcipher"))]
+        let password: Option<String> = None;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime should start");
+
+        rt.block_on(async {
+            let missing_dir = crate::test_utils::unique_temp_path("cdk_mintd_flush_missing");
+            fs::create_dir_all(&missing_dir).expect("create missing dir");
+
+            let zero_err = flush_keyset_accounting(&missing_dir, 0, password.clone())
+                .await
+                .expect_err("zero batch size must be rejected");
+            assert!(zero_err.to_string().contains("positive"), "{zero_err}");
+
+            let missing_err = flush_keyset_accounting(&missing_dir, 10, password.clone())
+                .await
+                .expect_err("missing sqlite database must be rejected");
+            assert!(
+                missing_err.to_string().contains("does not exist"),
+                "{missing_err}"
+            );
+            assert!(
+                !missing_dir.join("cdk-mintd.sqlite").exists(),
+                "flush must not create a new empty database"
+            );
+            let _ = fs::remove_dir_all(&missing_dir);
+
+            let work_dir = crate::test_utils::unique_temp_path("cdk_mintd_flush_drain");
+            fs::create_dir_all(&work_dir).expect("create work dir");
+            let bootstrap = load_database_bootstrap_settings().expect("bootstrap settings");
+            let (localstore, _keystore, _kv, _configuration_store) = initial_setup(
+                &work_dir,
+                &PrimaryDatabase::select(&bootstrap.database, password.clone())
+                    .expect("database selection"),
+            )
+            .await
+            .expect("initialize database");
+
+            let keyset_id = Id::from_str("00916bbf7ef91a36").expect("valid keyset id");
+            for amount in [1_u64, 2, 4, 8, 16] {
+                let mut tx = localstore.begin_transaction().await.expect("begin tx");
+                tx.add_blind_signatures(
+                    &[SecretKey::generate().public_key()],
+                    &[BlindSignature {
+                        amount: Amount::from(amount),
+                        keyset_id,
+                        c: SecretKey::generate().public_key(),
+                        dleq: None,
+                    }],
+                    None,
+                )
+                .await
+                .expect("add signature");
+                tx.commit().await.expect("commit tx");
+            }
+            localstore.close().await.expect("close initial db");
+
+            let flushed = flush_keyset_accounting(&work_dir, 2, password.clone())
+                .await
+                .expect("flush should drain all batches");
+            assert_eq!(flushed, 5);
+            assert_eq!(
+                flush_keyset_accounting(&work_dir, 2, password.clone())
+                    .await
+                    .expect("second flush should find empty journal"),
+                0
+            );
+
+            let (reopened, _, _, _) = initial_setup(
+                &work_dir,
+                &PrimaryDatabase::select(&bootstrap.database, password)
+                    .expect("database selection"),
+            )
+            .await
+            .expect("reopen database");
+            assert_eq!(
+                reopened.get_total_issued().await.expect("read totals")[&keyset_id],
+                Amount::from(31)
+            );
+            reopened.close().await.expect("close reopened db");
+            let _ = fs::remove_dir_all(&work_dir);
+        });
     }
 }
