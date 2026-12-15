@@ -422,8 +422,9 @@ impl Wallet {
         // We only need to split once - iterating over all keysets would cause duplicate selections
         let fee_and_amounts = active_keyset_ids
             .iter()
-            .find_map(|id| fees_and_keyset_amounts.get(id))
-            .or_else(|| fees_and_keyset_amounts.values().next());
+            .filter_map(|id| fees_and_keyset_amounts.get(id))
+            .chain(fees_and_keyset_amounts.values())
+            .find(|entry| !entry.amounts().is_empty());
 
         // Select proofs with the optimal amounts (only split once, not per keyset)
         if let Some(fee_and_amounts) = fee_and_amounts {

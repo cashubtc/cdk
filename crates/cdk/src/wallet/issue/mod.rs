@@ -277,7 +277,7 @@ impl Wallet {
             }
         }
 
-        self.keysets(Default::default()).await?;
+        self.active_keyset().await?;
 
         let secret_key = self.next_mint_quote_signing_key().await?;
 
@@ -1045,6 +1045,31 @@ mod tests {
     use cdk_common::nuts::CurrencyUnit;
 
     use super::*;
+
+    #[tokio::test]
+    async fn mint_quote_only_requests_the_cheapest_active_keyset() {
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock, make_inactive_keyset,
+            test_keyset_with_fee, test_mint_quote, test_mint_url, MockMintConnector,
+        };
+
+        let client = Arc::new(MockMintConnector::new());
+        let cheapest = test_keyset_with_fee(10);
+        client.set_mint_keys_response(Ok(vec![
+            test_keyset_with_fee(20),
+            make_inactive_keyset(),
+            cheapest.clone(),
+        ]));
+        let quote = test_mint_quote(test_mint_url());
+        client.push_post_mint_quote_response(Ok(paid_bolt11_quote_response(&quote)));
+        let wallet = create_test_wallet_with_mock(create_test_db().await, client.clone()).await;
+
+        wallet
+            .mint_quote(PaymentMethod::BOLT11, quote.amount, None, None)
+            .await
+            .unwrap();
+        assert_eq!(client.get_mint_keyset_requests(), vec![cheapest.id]);
+    }
 
     #[tokio::test]
     async fn quote_status_returns_persisted_onchain_quote() {

@@ -438,11 +438,19 @@ impl Wallet {
         &self,
         proofs_per_keyset: HashMap<Id, u64>,
     ) -> Result<crate::fees::ProofsFeeBreakdown, Error> {
-        let metadata = self
-            .metadata_cache
-            .load(&self.localstore, &self.client)
+        let (metadata, refresh_err) = self
+            .load_metadata_or_refresh(KeysetLoadPolicy::CacheThenNetwork, |metadata| {
+                !metadata.status.fetched_from_mint()
+                    && proofs_per_keyset
+                        .keys()
+                        .any(|id| !metadata.keysets.contains_key(id))
+            })
             .await?;
-        metadata.proofs_fee(&proofs_per_keyset)
+        match metadata.proofs_fee(&proofs_per_keyset) {
+            Ok(fee) => Ok(fee),
+            Err(Error::UnknownKeySet) => Err(refresh_err.unwrap_or(Error::UnknownKeySet)),
+            Err(err) => Err(err),
+        }
     }
 
     /// Get fee for count of proofs in a keyset
@@ -697,8 +705,6 @@ impl Wallet {
     /// Scans each keyset in batches of `opts.batch_size` blinded messages
     /// and stops after `opts.max_gap` consecutive empty batches. Lowering
     /// `batch_size` trades scan latency for a gentler request pattern.
-    /// If cached keysets lack public keys and refreshing them fails, returns
-    /// the refresh error before scanning any keyset.
     ///
     /// Proofs the wallet already stores are left as they are, so restoring
     /// into a wallet in use does not release proofs held by a pending send or
@@ -712,24 +718,30 @@ impl Wallet {
         let batch_size = opts.batch_size;
         let max_gap = opts.max_gap;
 
-        // Check that mint is in store of mints
-        if self
+        // Storage only holds keysets whose keys were requested. Restore must
+        // also scan historical keysets the wallet has never used locally, so
+        // refresh directly without falling back to a partial cached subset.
+        let metadata = if self
             .localstore
             .get_mint(self.mint_url.clone())
             .await?
             .is_none()
         {
             self.fetch_mint_info().await?;
+            self.metadata_cache.load_cached(&self.localstore).await?
+        } else {
+            self.metadata_cache
+                .load_from_mint(&self.localstore, &self.client)
+                .await?
+        };
+        let mut keysets = metadata.keysets_for_unit(&self.unit).peekable();
+        if keysets.peek().is_none() {
+            return Err(Error::UnknownKeySet);
         }
-
-        let keysets = self
-            .load_keysets(KeysetLoadPolicy::CacheThenNetwork, true)
-            .await?;
 
         let mut restored_result = Restored::default();
 
         for keyset in keysets {
-            let keys = keyset.keys;
             let mut empty_batch: u32 = 0;
             let mut start_counter: u32 = 0;
             // Track the highest counter value that had a signature
@@ -839,6 +851,11 @@ impl Wallet {
                     );
                 })?;
 
+                // Signature validation resolved these keys. Empty restore
+                // batches never need public keys.
+                let keys = self
+                    .keyset_keys_with_policy(keyset.id, KeysetLoadPolicy::CacheOnly)
+                    .await?;
                 // Extract signatures, rs, and secrets in matching order
                 // Each tuple (idx, premint, signature) ensures correct pairing
                 let proofs = construct_proofs(
@@ -1888,6 +1905,65 @@ mod tests {
             matches!(result, Err(Error::AmountOverflow)),
             "expected amount overflow, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_restore_batch_needs_no_public_keys() {
+        use crate::nuts::RestoreResponse;
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock, test_mint_url, MockMintConnector,
+        };
+
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+        let client = Arc::new(MockMintConnector::new());
+        client._set_restore_response(Ok(RestoreResponse {
+            outputs: Vec::new(),
+            signatures: Vec::new(),
+        }));
+        let wallet = create_test_wallet_with_mock(db, client.clone()).await;
+        wallet
+            .restore_with_opts(NUT13Options::new(1, 1).unwrap())
+            .await
+            .unwrap();
+        assert!(client.get_mint_keyset_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_surfaces_refresh_failure_instead_of_scanning_partial_cache() {
+        use crate::nuts::RestoreResponse;
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock, make_inactive_keyset, test_keyset,
+            MockMintConnector,
+        };
+
+        let db = create_test_db().await;
+        let active = test_keyset();
+        let inactive = make_inactive_keyset();
+        let client = Arc::new(MockMintConnector::new());
+        client.set_mint_keys_response(Ok(vec![active.clone(), inactive]));
+        client._set_restore_response(Ok(RestoreResponse {
+            outputs: Vec::new(),
+            signatures: Vec::new(),
+        }));
+
+        // Persist only the active keyset in local storage, then reopen so the
+        // in-memory cache holds that partial subset.
+        let first = create_test_wallet_with_mock(db.clone(), client.clone()).await;
+        first.active_keyset().await.unwrap();
+
+        let wallet = create_test_wallet_with_mock(db, client.clone()).await;
+        wallet
+            .active_keyset_with_policy(KeysetLoadPolicy::CacheOnly)
+            .await
+            .unwrap();
+        client.set_keysets_unavailable(true);
+
+        let result = wallet
+            .restore_with_opts(NUT13Options::new(1, 1).unwrap())
+            .await;
+        assert!(matches!(result, Err(Error::HttpError(Some(503), _))));
+        assert!(client.restore_response.lock().unwrap().is_some());
     }
 
     #[tokio::test]
