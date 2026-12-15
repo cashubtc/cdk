@@ -360,15 +360,21 @@ impl Wallet {
     /// not persisted can still be resolved.
     ///
     /// If the token is from this wallet's mint and uses a keyset the wallet
-    /// has not saved, refreshes the keysets from the mint once, unless they
-    /// were just fetched: the mint may have added the keyset since then.
+    /// has not saved, fetches the keysets once, unless they were just fetched,
+    /// since the mint may have added it. Returns the error if that fetch fails.
     #[instrument(skip(self, token))]
     pub(crate) async fn token_proofs(&self, token: &Token) -> Result<Proofs, Error> {
-        let (metadata, _) = self
+        let (metadata, refresh_err) = self
             .load_metadata_or_refresh(KeysetLoadPolicy::CacheThenNetwork, |metadata| {
                 self.token_has_unknown_keyset(token, metadata)
             })
             .await?;
+
+        if let Some(err) = refresh_err {
+            if self.token_has_unknown_keyset(token, &metadata) {
+                return Err(err);
+            }
+        }
 
         let keysets = self.unit_keyset_infos(&metadata);
         ensure_cdk!(!keysets.is_empty(), Error::UnknownKeySet);
@@ -1354,8 +1360,10 @@ mod tests {
 
     /// A wallet that fetched keysets while its mint had only keyset A. The
     /// mint has since added keyset B, which it signs with, and made A inactive.
+    /// The mint's request counters start at zero after the wallet's fetch.
     struct RotatedMint {
         wallet: Wallet,
+        mock: Arc<MockMintConnector>,
         keyset_a: Id,
         keyset_b: Id,
     }
@@ -1408,12 +1416,14 @@ mod tests {
 
         let rotated = RotatedMint {
             wallet,
+            mock: mock.clone(),
             keyset_a: keyset_a.id,
             keyset_b: keyset_b.id,
         };
 
         keyset_a.active = Some(false);
         mock.set_mint_keys_response(Ok(vec![keyset_a, keyset_b]));
+        mock.keyset_list_requests.store(0, Ordering::Relaxed);
 
         rotated
     }
@@ -1470,12 +1480,61 @@ mod tests {
         }
     }
 
+    /// With the mint's keyset list down, a token on a keyset the wallet has
+    /// not saved fails with the mint's error, while one on a saved keyset
+    /// still decodes.
+    #[tokio::test]
+    async fn failed_refresh_is_returned_only_for_unknown_keyset() {
+        for version in [
+            nut02::KeySetVersion::Version00,
+            nut02::KeySetVersion::Version01,
+        ] {
+            let RotatedMint {
+                wallet,
+                mock,
+                keyset_a,
+                keyset_b,
+            } = wallet_before_keyset_rotation(version, CurrencyUnit::Sat).await;
+            mock.set_keysets_unavailable(true);
+
+            let unknown = Token::new(
+                test_mint_url(),
+                vec![test_proof(keyset_b, 2)],
+                None,
+                CurrencyUnit::Sat,
+            );
+            let err = wallet
+                .receive(&unknown.to_string(), Default::default())
+                .await
+                .expect_err("keyset B cannot be fetched");
+            assert!(
+                matches!(err, Error::HttpError(Some(503), _)),
+                "{version}: expected the mint's error, got {err}"
+            );
+            assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
+
+            // Expire the saved keysets so loading them tries the mint and fails
+            wallet.set_metadata_cache_ttl(Some(std::time::Duration::ZERO));
+            let known = Token::new(
+                test_mint_url(),
+                vec![test_proof(keyset_a, 2)],
+                None,
+                CurrencyUnit::Sat,
+            );
+            wallet
+                .token_proofs(&known)
+                .await
+                .unwrap_or_else(|e| panic!("{version}: saved keyset A should decode: {e}"));
+        }
+    }
+
     #[tokio::test]
     async fn token_proofs_does_not_refresh_for_known_keyset() {
         let RotatedMint {
             wallet,
+            mock,
             keyset_a,
-            keyset_b,
+            ..
         } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
 
         let token = Token::new(
@@ -1489,12 +1548,7 @@ mod tests {
             .token_proofs(&token)
             .await
             .expect("token should decode");
-        assert!(matches!(
-            wallet
-                .keyset_with_policy(keyset_b, KeysetLoadPolicy::CacheOnly)
-                .await,
-            Err(Error::UnknownKeySet)
-        ));
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
