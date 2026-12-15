@@ -290,3 +290,88 @@ fn inactive_selection_keeps_age_preferred_selection_when_the_cost_is_equal() {
         HashSet::from(twos)
     );
 }
+
+// The search picks the 8 from the 500 ppk keyset over the equal free 8 without comparing
+// them, and the top-up then adds the free 8 to pay its fee (value 17, fee 1). Swapping
+// before the top-up spends 8 + 1 with no fee.
+#[test]
+fn inactive_selection_swaps_a_proof_for_a_same_amount_lower_fee_one() {
+    let (free, paid) = (test_keyset_with_fee(0).id, test_keyset_with_fee(500).id);
+    let fees = rates(&[(free, 0), (paid, 500), (test_keyset_id(), 0)]);
+    let free_8 = test_proof(free, 8);
+    let one = test_proof(free, 1);
+    let paid_8 = test_proof(paid, 8);
+    let indices = HashMap::from([(free_8.clone(), 1), (paid_8.clone(), 2), (one.clone(), 3)]);
+
+    let selected = Wallet::select_proofs_with_derivation_indices(
+        9.into(),
+        vec![free_8.clone(), one.clone(), paid_8],
+        &vec![test_keyset_id()],
+        &fees,
+        true,
+        &indices,
+    )
+    .unwrap();
+    assert_eq!(
+        selected.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([free_8, one])
+    );
+}
+
+// The fee top-up adds the older 2 from the 1500 ppk keyset although a free 2 is available.
+// Swapping after the top-up keeps the value at 6 and lowers the fee from 2 to 1.
+#[test]
+fn inactive_selection_swaps_a_top_up_proof_for_a_same_amount_lower_fee_one() {
+    let (k0, k500, k1500) = (
+        test_keyset_with_fee(0).id,
+        test_keyset_with_fee(500).id,
+        test_keyset_with_fee(1500).id,
+    );
+    let fees = rates(&[(k0, 0), (k500, 500), (k1500, 1500), (test_keyset_id(), 0)]);
+    let four = test_proof(k500, 4);
+    let older_dear_2 = test_proof(k1500, 2);
+    let newer_dear_2 = test_proof(k1500, 2);
+    let free_2 = test_proof(k0, 2);
+    let indices = HashMap::from([
+        (four.clone(), 1),
+        (older_dear_2.clone(), 2),
+        (free_2.clone(), 3),
+        (newer_dear_2.clone(), 4),
+    ]);
+
+    let selected = Wallet::select_proofs_with_derivation_indices(
+        4.into(),
+        vec![four.clone(), older_dear_2, newer_dear_2, free_2.clone()],
+        &vec![test_keyset_id()],
+        &fees,
+        true,
+        &indices,
+    )
+    .unwrap();
+    assert_eq!(
+        selected.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([four, free_2])
+    );
+}
+
+// A swap that lowers the keyset rate but not the rounded fee (1 either way) is not worth
+// giving up the older proof for.
+#[test]
+fn inactive_selection_keeps_the_older_proof_when_a_swap_does_not_lower_the_fee() {
+    let (k600, k500) = (test_keyset_with_fee(600).id, test_keyset_with_fee(500).id);
+    let fees = rates(&[(k600, 600), (k500, 500), (test_keyset_id(), 0)]);
+    let older = test_proof(k600, 2);
+    let newer = test_proof(k500, 2);
+    let indices = HashMap::from([(older.clone(), 1), (newer.clone(), 2)]);
+
+    let selected = Wallet::select_proofs_with_derivation_indices(
+        1.into(),
+        vec![newer, older.clone()],
+        &vec![test_keyset_id()],
+        &fees,
+        true,
+        &indices,
+    )
+    .unwrap();
+    assert_eq!(selected, vec![older]);
+}

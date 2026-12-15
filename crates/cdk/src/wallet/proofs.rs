@@ -396,7 +396,8 @@ impl Wallet {
                 derivation_indices,
             )?;
 
-            // Also try breaking equal-value ties by input fee. The fee top-up that follows
+            // Also try breaking equal-value ties by input fee, and swapping proofs for
+            // same-amount ones from cheaper inactive keysets. The fee top-up that follows
             // can undo that saving, so keep the result only if it pays no more fee and
             // spends no more value than the selection above, and is not the same cost.
             let keyset_fees: HashMap<Id, u64> = fees_and_keyset_amounts
@@ -414,6 +415,12 @@ impl Wallet {
                 Some(&keyset_fees),
             )
             .and_then(|candidate| {
+                let candidate = Self::swap_for_lower_fee_proofs(
+                    candidate,
+                    &inactive_proofs,
+                    &keyset_fees,
+                    derivation_indices,
+                );
                 Self::include_fees(
                     amount,
                     proofs,
@@ -430,7 +437,14 @@ impl Wallet {
                         (Some(new), Some(old)) => new != old && new.0 <= old.0 && new.1 <= old.1,
                         _ => false,
                     });
-            return Ok(candidate.unwrap_or(selected));
+            // The top-up can add proofs that have cheaper same-amount alternatives too.
+            // Swapping keeps the value and lowers the fee, so the amount stays covered.
+            return Ok(Self::swap_for_lower_fee_proofs(
+                candidate.unwrap_or(selected),
+                &inactive_proofs,
+                &keyset_fees,
+                derivation_indices,
+            ));
         }
         let mut remaining_amounts: Vec<Amount> = Vec::new();
 
@@ -744,6 +758,45 @@ impl Wallet {
                     .cmp(&derivation_indices.get(b).copied())
             })
         });
+    }
+
+    /// Replace each selected proof with an unselected inactive proof of the same amount
+    /// whose keyset charges a lower input fee, preferring the lowest fee and then the
+    /// oldest proof. Proofs whose keyset fee is unknown are left alone. The swapped
+    /// selection is returned only if it lowers the rounded fee; otherwise `selected` is.
+    fn swap_for_lower_fee_proofs(
+        selected: Proofs,
+        inactive_proofs: &Proofs,
+        keyset_fees: &HashMap<Id, u64>,
+        derivation_indices: &HashMap<Proof, u32>,
+    ) -> Proofs {
+        let mut swapped = selected.clone();
+        for i in 0..swapped.len() {
+            let Some(current_fee) = keyset_fees.get(&swapped[i].keyset_id).copied() else {
+                continue;
+            };
+            let replacement = inactive_proofs
+                .iter()
+                .filter(|proof| proof.amount == swapped[i].amount && !swapped.contains(proof))
+                .filter_map(|proof| {
+                    let fee = keyset_fees.get(&proof.keyset_id).copied()?;
+                    (fee < current_fee).then_some((fee, derivation_indices.get(proof), proof))
+                })
+                .min_by_key(|(fee, index, _)| (*fee, *index));
+            if let Some((_, _, proof)) = replacement {
+                swapped[i] = proof.clone();
+            }
+        }
+
+        let fee = |proofs: &Proofs| {
+            calculate_fee(&proofs.count_by_keyset(), keyset_fees)
+                .ok()
+                .map(|fee| fee.total)
+        };
+        match (fee(&swapped), fee(&selected)) {
+            (Some(new), Some(old)) if new < old => swapped,
+            _ => selected,
+        }
     }
 
     fn is_older_selection(
