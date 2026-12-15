@@ -27,19 +27,17 @@ use cdk_common::ensure_cdk;
 use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
-    MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
-    WaitPaymentResponse,
+    self, ActivePaymentEventStream, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions,
+    MakePaymentResponse, MintPayment, OutgoingPaymentOptions, PaymentIdentifier,
+    PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use error::Error;
-use futures::stream::StreamExt;
 use futures::Stream;
 use lightning::offers::offer::OfferBuilder;
 use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use uuid::Uuid;
@@ -342,16 +340,32 @@ impl SecondaryRepaymentQueue {
     }
 }
 
+struct ReceiverGuard {
+    receiver: Option<tokio::sync::mpsc::Receiver<WaitPaymentResponse>>,
+    slot: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<WaitPaymentResponse>>>>,
+}
+
+impl Drop for ReceiverGuard {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(receiver);
+            }
+        }
+    }
+}
+
 /// Fake Wallet
 #[derive(Clone, Debug)]
 pub struct FakeWallet {
     fee_reserve: FeeReserve,
     sender: tokio::sync::mpsc::Sender<WaitPaymentResponse>,
-    receiver: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<WaitPaymentResponse>>>>,
+    receiver: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<WaitPaymentResponse>>>>,
     payment_states: Arc<Mutex<HashMap<String, PaymentStateEntry>>>,
     failed_payment_check: Arc<Mutex<HashSet<String>>>,
     payment_delay: u64,
-    wait_invoice_cancel_token: CancellationToken,
+    wait_invoice_cancel_token: Arc<std::sync::Mutex<CancellationToken>>,
     wait_invoice_is_active: Arc<AtomicBool>,
     incoming_payments: Arc<RwLock<HashMap<PaymentIdentifier, Vec<WaitPaymentResponse>>>>,
     unit: CurrencyUnit,
@@ -397,11 +411,11 @@ impl FakeWallet {
         Self {
             fee_reserve,
             sender,
-            receiver: Arc::new(Mutex::new(Some(receiver))),
+            receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
             payment_states: Arc::new(Mutex::new(payment_states)),
             failed_payment_check: Arc::new(Mutex::new(fail_payment_check)),
             payment_delay,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             incoming_payments,
             unit,
@@ -540,7 +554,12 @@ impl MintPayment for FakeWallet {
 
     #[instrument(skip_all)]
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel()
+        let mut cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancel_token.cancel();
+        *cancel_token = CancellationToken::new();
     }
 
     #[instrument(skip_all)]
@@ -548,11 +567,39 @@ impl MintPayment for FakeWallet {
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
         tracing::info!("Starting stream for fake invoices");
-        let receiver = self.receiver.lock().await.take().ok_or(Error::NoReceiver)?;
-        let receiver_stream = ReceiverStream::new(receiver);
-        Ok(Box::pin(receiver_stream.map(move |wait_response| {
-            Event::PaymentReceived(wait_response)
-        })))
+        let cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(Error::NoReceiver)?;
+        let guard = ReceiverGuard {
+            receiver: Some(receiver),
+            slot: Arc::clone(&self.receiver),
+        };
+        let stream = futures::stream::unfold(
+            (guard, cancel_token),
+            |(mut guard, cancel_token)| async move {
+                let receiver = guard.receiver.as_mut()?;
+                tokio::select! {
+                    _ = cancel_token.cancelled() => None,
+                    response = receiver.recv() => {
+                        response.map(|wait_response| {
+                            (Event::PaymentReceived(wait_response), (guard, cancel_token))
+                        })
+                    }
+                }
+            },
+        );
+        Ok(ActivePaymentEventStream::boxed(
+            stream,
+            Arc::clone(&self.wait_invoice_is_active),
+        ))
     }
 
     #[instrument(skip_all)]
@@ -1466,5 +1513,73 @@ mod tests {
             wallet.exchange_rate_cache.rates.lock().await.is_none(),
             "fixed rates must not populate the live rate cache"
         );
+    }
+
+    #[tokio::test]
+    async fn payment_event_stream_resumes_after_drop_and_cancel() {
+        use futures::StreamExt;
+
+        let wallet = test_wallet();
+        let mut stream = wallet
+            .wait_payment_event()
+            .await
+            .expect("first payment event stream");
+        assert!(wallet.is_payment_event_stream_active());
+
+        wallet
+            .sender
+            .send(WaitPaymentResponse {
+                payment_identifier: PaymentIdentifier::CustomId("first".to_string()),
+                payment_amount: Amount::new(10, CurrencyUnit::Sat),
+                payment_id: "pay-1".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Event::PaymentReceived(payment)) if payment.payment_id == "pay-1"
+        ));
+
+        drop(stream);
+        assert!(
+            !wallet.is_payment_event_stream_active(),
+            "dropping the stream must clear the active flag and return the receiver"
+        );
+        wallet.cancel_payment_event_stream();
+
+        let mut stream = wallet
+            .wait_payment_event()
+            .await
+            .expect("second payment event stream after drop and cancel");
+        assert!(wallet.is_payment_event_stream_active());
+
+        wallet
+            .sender
+            .send(WaitPaymentResponse {
+                payment_identifier: PaymentIdentifier::CustomId("second".to_string()),
+                payment_amount: Amount::new(20, CurrencyUnit::Sat),
+                payment_id: "pay-2".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Event::PaymentReceived(payment)) if payment.payment_id == "pay-2"
+        ));
+
+        wallet.cancel_payment_event_stream();
+        assert!(stream.next().await.is_none());
+        assert!(!wallet.is_payment_event_stream_active());
+
+        // Reassigning after termination evaluates the new subscription before
+        // dropping the old stream; the receiver must already be returned and
+        // the old Drop must not clobber the new active flag.
+        stream = wallet
+            .wait_payment_event()
+            .await
+            .expect("third payment event stream via reassignment");
+        assert!(wallet.is_payment_event_stream_active());
+        drop(stream);
+        assert!(!wallet.is_payment_event_stream_active());
     }
 }

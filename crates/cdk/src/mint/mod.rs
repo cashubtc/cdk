@@ -38,6 +38,7 @@ mod check_spendable;
 mod issue;
 mod keysets;
 mod melt;
+mod melt_events;
 mod payment_backend;
 mod proofs;
 mod saga_recovery;
@@ -109,6 +110,9 @@ pub struct Mint {
     max_inputs: usize,
     /// Maximum number of outputs allowed per transaction
     max_outputs: usize,
+    /// Test hooks for observing and fault-injecting deferred melt event retries.
+    #[cfg(test)]
+    pub(crate) melt_event_test_hooks: melt_events::MeltEventTestHooks,
 }
 
 impl std::fmt::Debug for Mint {
@@ -166,10 +170,11 @@ struct TaskState {
 struct PaymentWaiter {
     /// Identifies the processor in the supervisor's logs (unit and method).
     name: String,
-    mint: Arc<Mint>,
     processor: DynMintPayment,
     localstore: DynMintDatabase,
     pubsub_manager: Arc<PubSubManager>,
+    melt_retries: melt_events::MeltEventRetries,
+    shutdown: CancellationToken,
 }
 
 #[async_trait::async_trait]
@@ -205,14 +210,23 @@ impl SupervisedStream for PaymentWaiter {
     async fn on_message(&mut self, event: Self::Item) {
         match event {
             cdk_common::payment::Event::PaymentReceived(wait_payment_response) => {
-                if let Err(e) = Mint::handle_payment_notification(
-                    &self.localstore,
-                    &self.pubsub_manager,
-                    wait_payment_response,
-                )
-                .await
-                {
-                    tracing::warn!("Payment notification error: {:?}", e);
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => {
+                        tracing::debug!(
+                            name = self.name,
+                            "Cancelling in-flight payment notification on shutdown"
+                        );
+                    }
+                    result = Mint::handle_payment_notification(
+                        &self.localstore,
+                        &self.pubsub_manager,
+                        wait_payment_response,
+                    ) => {
+                        if let Err(e) = result {
+                            tracing::warn!("Payment notification error: {:?}", e);
+                        }
+                    }
                 }
             }
             cdk_common::payment::Event::PaymentSuccessful { quote_id, details } => {
@@ -221,48 +235,21 @@ impl SupervisedStream for PaymentWaiter {
                     quote_id,
                     details.status,
                 );
-
-                if let Err(e) = Mint::handle_successful_melt_payment_event(
-                    &self.mint,
-                    &self.localstore,
-                    &self.pubsub_manager,
-                    &quote_id,
-                    details,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "Failed to process successful payment event for quote {}: {}",
-                        quote_id,
-                        e
-                    );
-                }
+                self.melt_retries.handle_successful(quote_id, details).await;
             }
             cdk_common::payment::Event::PaymentFailed { quote_id, reason } => {
                 tracing::warn!("Outgoing payment failed for quote {}: {}", quote_id, reason,);
-
-                if let Err(e) = Mint::handle_failed_melt_payment_event(
-                    &self.mint,
-                    &self.localstore,
-                    &self.pubsub_manager,
-                    &quote_id,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "Failed to process failed payment event for quote {}: {}",
-                        quote_id,
-                        e
-                    );
-                }
+                self.melt_retries.handle_failed(quote_id).await;
             }
         }
     }
 
     async fn on_shutdown(&mut self) {
-        // The loop stopped because shutdown fired; run the teardown the old
-        // inner and outer shutdown arms performed.
+        // The loop stopped because shutdown fired; cancel the backend stream
+        // and join the retry scheduler (which aborts and joins in-flight retry
+        // attempts, dropping any active melt leases).
         self.processor.cancel_payment_event_stream();
+        self.melt_retries.shutdown().await;
     }
 }
 
@@ -460,6 +447,8 @@ impl Mint {
             connections,
             max_inputs,
             max_outputs,
+            #[cfg(test)]
+            melt_event_test_hooks: melt_events::MeltEventTestHooks::default(),
         })
     }
 
@@ -1308,7 +1297,14 @@ impl Mint {
             }
         }
 
-        join_set.shutdown().await;
+        // Wait for each processor supervisor to finish `on_shutdown` and join
+        // its retry scheduler (including dropping any active melt leases)
+        // rather than aborting them prematurely.
+        while let Some(result) = join_set.join_next().await {
+            if let Err(e) = result {
+                tracing::warn!("Task panicked: {:?}", e);
+            }
+        }
         Ok(())
     }
 
@@ -1324,154 +1320,17 @@ impl Mint {
     ) -> Result<(), Error> {
         let mut waiter = PaymentWaiter {
             name,
-            mint,
             processor,
             localstore,
             pubsub_manager,
+            melt_retries: melt_events::MeltEventRetries::new(mint, shutdown.clone()),
+            shutdown: shutdown.clone(),
         };
         // `supervise` owns the reconnect/backoff/shutdown loop and runs
-        // `on_shutdown` (which cancels the backend stream) on the way out.
+        // `on_shutdown` (cancelling the backend stream and joining the retry
+        // scheduler) on the way out.
         waiter.supervise(shutdown.cancelled_owned()).await;
         Ok(())
-    }
-
-    #[instrument(skip_all)]
-    pub(crate) async fn handle_successful_melt_payment_event(
-        mint: &Arc<Mint>,
-        localstore: &DynMintDatabase,
-        pubsub_manager: &Arc<PubSubManager>,
-        quote_id: &QuoteId,
-        payment_response: cdk_common::payment::MakePaymentResponse,
-    ) -> Result<(), Error> {
-        let quote_lock = mint.melt_quote_lock(quote_id).await;
-        let _quote_guard = quote_lock.lock_owned().await;
-
-        let Some(mut quote) = localstore.get_melt_quote(quote_id).await? else {
-            tracing::warn!("Outgoing payment event for unknown quote {}", quote_id);
-            return Ok(());
-        };
-
-        let saga = localstore.get_melt_saga_by_quote_id(quote_id).await?;
-
-        match quote.state {
-            MeltQuoteState::Paid => {
-                if saga.is_none() {
-                    tracing::info!(
-                        "Ignoring successful payment event for already finalized melt quote {}",
-                        quote_id
-                    );
-                    return Ok(());
-                }
-            }
-            MeltQuoteState::Unpaid | MeltQuoteState::Failed => {
-                tracing::info!(
-                    "Ignoring successful payment event for already resolved melt quote {} in state {}",
-                    quote_id,
-                    quote.state
-                );
-                return Ok(());
-            }
-            MeltQuoteState::Pending => {}
-            MeltQuoteState::Unknown => {
-                tracing::warn!(
-                    "Ignoring outgoing payment event for melt quote {} in unexpected state {}",
-                    quote_id,
-                    quote.state
-                );
-                return Ok(());
-            }
-        }
-
-        let Some(saga) = saga else {
-            tracing::warn!(
-                "Successful payment event for quote {} but finalization saga metadata is missing",
-                quote_id
-            );
-            return Ok(());
-        };
-
-        saga_recovery::process_melt_saga_outcome(
-            &saga,
-            &mut quote,
-            &payment_response,
-            localstore,
-            pubsub_manager,
-            mint,
-        )
-        .await
-    }
-
-    #[instrument(skip_all)]
-    pub(crate) async fn handle_failed_melt_payment_event(
-        mint: &Arc<Mint>,
-        localstore: &DynMintDatabase,
-        pubsub_manager: &Arc<PubSubManager>,
-        quote_id: &QuoteId,
-    ) -> Result<(), Error> {
-        let quote_lock = mint.melt_quote_lock(quote_id).await;
-        let _quote_guard = quote_lock.lock_owned().await;
-
-        let Some(mut quote) = localstore.get_melt_quote(quote_id).await? else {
-            tracing::warn!("Outgoing payment event for unknown quote {}", quote_id);
-            return Ok(());
-        };
-
-        match quote.state {
-            MeltQuoteState::Pending => {}
-            MeltQuoteState::Paid => {
-                tracing::info!(
-                    "Ignoring failed payment event for already paid melt quote {}",
-                    quote_id
-                );
-                return Ok(());
-            }
-            MeltQuoteState::Unpaid | MeltQuoteState::Failed => {
-                tracing::info!(
-                    "Ignoring failed payment event for already resolved melt quote {} in state {}",
-                    quote_id,
-                    quote.state
-                );
-                return Ok(());
-            }
-            MeltQuoteState::Unknown => {
-                tracing::warn!(
-                    "Ignoring failed payment event for melt quote {} in unexpected state {}",
-                    quote_id,
-                    quote.state
-                );
-                return Ok(());
-            }
-        }
-
-        let Some(saga) = localstore.get_melt_saga_by_quote_id(quote_id).await? else {
-            tracing::warn!(
-                "Failed payment event for quote {} but rollback saga metadata is missing",
-                quote_id
-            );
-            return Ok(());
-        };
-
-        let Some(mut lease) =
-            melt::lease::MeltLease::claim(localstore, &mut quote, &mint.operations).await?
-        else {
-            return Ok(());
-        };
-        let result = lease
-            .run(async {
-                let payment_response = mint.check_melt_payment_status(&quote).await?;
-                saga_recovery::process_melt_saga_outcome_with_lease(
-                    &saga,
-                    &mut quote,
-                    &payment_response,
-                    localstore,
-                    pubsub_manager,
-                    mint,
-                )
-                .await
-            })
-            .await;
-        lease.release().await;
-        result
     }
 
     /// Handle payment notification without needing full Mint instance
@@ -2864,15 +2723,9 @@ mod tests {
         .await
         .unwrap();
 
-        Mint::handle_successful_melt_payment_event(
-            &mint,
-            &mint.localstore,
-            &mint.pubsub_manager,
-            &quote.id,
-            payment_result,
-        )
-        .await
-        .unwrap();
+        mint.handle_successful_melt_payment_event(&quote.id, payment_result)
+            .await
+            .unwrap();
 
         let persisted_quote = mint
             .localstore
@@ -2913,15 +2766,9 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        Mint::handle_successful_melt_payment_event(
-            &mint,
-            &mint.localstore,
-            &mint.pubsub_manager,
-            &quote.id,
-            payment_result,
-        )
-        .await
-        .unwrap();
+        mint.handle_successful_melt_payment_event(&quote.id, payment_result)
+            .await
+            .unwrap();
 
         let sagas = mint
             .localstore
@@ -2968,14 +2815,9 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
 
-        Mint::handle_failed_melt_payment_event(
-            &mint,
-            &mint.localstore,
-            &mint.pubsub_manager,
-            &quote.id,
-        )
-        .await
-        .unwrap();
+        mint.handle_failed_melt_payment_event(&quote.id)
+            .await
+            .unwrap();
 
         let persisted_quote = mint
             .localstore
@@ -3330,6 +3172,7 @@ mod tests {
         stops: AtomicUsize,
         stops_finished: AtomicUsize,
         stop_gate: Option<(Notify, Notify)>,
+        events: Option<tokio::sync::broadcast::Sender<payment::Event>>,
     }
 
     #[async_trait::async_trait]
@@ -3387,7 +3230,25 @@ mod tests {
         async fn wait_payment_event(
             &self,
         ) -> Result<Pin<Box<dyn Stream<Item = payment::Event> + Send>>, Self::Err> {
-            Ok(Box::pin(futures::stream::pending()))
+            match &self.events {
+                Some(events) => {
+                    let rx = events.subscribe();
+                    Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(event) => return Some((event, rx)),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    return None
+                                }
+                            }
+                        }
+                    })))
+                }
+                None => Ok(Box::pin(futures::stream::pending())),
+            }
         }
 
         fn is_payment_event_stream_active(&self) -> bool {
@@ -3683,6 +3544,435 @@ mod tests {
         release.notify_one();
         restart.await.unwrap();
         assert_eq!(backend.starts.load(Ordering::SeqCst), 2);
+        mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn payment_delivery_resumes_after_stop_start_cycle() {
+        use std::collections::HashSet;
+
+        use cdk_fake_wallet::FakeWallet;
+
+        use crate::types::FeeReserve;
+
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let backend = Arc::new(FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 1.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::new(),
+            HashSet::new(),
+            0,
+            CurrencyUnit::Sat,
+        ));
+
+        let mut mint_builder = MintBuilder::new(db.clone());
+        mint_builder
+            .add_payment_processor(
+                CurrencyUnit::Sat,
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                MintMeltLimits::new(1, 10_000),
+                backend.clone(),
+            )
+            .await
+            .unwrap();
+
+        let mint = mint_builder
+            .build_with_seed(db, b"payment-delivery-stop-start-cycle-seed")
+            .await
+            .unwrap();
+        mint.set_quote_ttl(QuoteTTL::new(10_000, 10_000))
+            .await
+            .unwrap();
+
+        for amount in [10, 20] {
+            mint.start().await.unwrap();
+
+            let quote = mint
+                .get_mint_quote(
+                    MintQuoteBolt11Request {
+                        amount: Amount::from(amount),
+                        unit: CurrencyUnit::Sat,
+                        description: None,
+                        pubkey: None,
+                    }
+                    .into(),
+                )
+                .await
+                .unwrap();
+            let quote_id = match quote {
+                MintQuoteResponse::Bolt11(response) => response.quote,
+                other => panic!("expected bolt11 quote response, got {other:?}"),
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(quote) = mint.localstore.get_mint_quote(&quote_id).await.unwrap() {
+                        if quote.state() == MintQuoteState::Paid {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("payment must be delivered via event stream");
+            assert!(backend.is_payment_event_stream_active());
+
+            mint.stop().await.unwrap();
+            assert!(
+                !backend.is_payment_event_stream_active(),
+                "stopping the mint must clear the backend active stream flag"
+            );
+        }
+    }
+
+    struct BlockingMintDatabase {
+        inner: DynMintDatabase,
+        block_begin_tx: std::sync::atomic::AtomicBool,
+        tx_blocked: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::KVStoreDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn kv_read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> Result<Option<Vec<u8>>, Self::Err> {
+            self.inner
+                .kv_read(primary_namespace, secondary_namespace, key)
+                .await
+        }
+
+        async fn kv_list(&self, _: &str, _: &str) -> Result<Vec<String>, Self::Err> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::QuotesDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn get_mint_quote(&self, quote_id: &QuoteId) -> Result<Option<MintQuote>, Self::Err> {
+            self.inner.get_mint_quote(quote_id).await
+        }
+
+        async fn try_update_mint_quote_last_checked(
+            &self,
+            _: &QuoteId,
+            _: u64,
+            _: u64,
+        ) -> Result<bool, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_mint_quotes_by_ids(
+            &self,
+            _: &[QuoteId],
+        ) -> Result<Vec<Option<MintQuote>>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_mint_quote_by_request(&self, _: &str) -> Result<Option<MintQuote>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_mint_quote_by_request_lookup_id(
+            &self,
+            _: &PaymentIdentifier,
+        ) -> Result<Option<MintQuote>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_mint_quotes(&self) -> Result<Vec<MintQuote>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_melt_quote(&self, _: &QuoteId) -> Result<Option<MeltQuote>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_melt_quotes(&self) -> Result<Vec<MeltQuote>, Self::Err> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::ProofsDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn get_proofs_by_ys(&self, _: &[PublicKey]) -> Result<Vec<Option<Proof>>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_proof_ys_by_quote_id(&self, _: &QuoteId) -> Result<Vec<PublicKey>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_proofs_states(
+            &self,
+            _: &[PublicKey],
+        ) -> Result<Vec<Option<State>>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_proofs_by_keyset_id(
+            &self,
+            _: &Id,
+        ) -> Result<(Proofs, Vec<Option<State>>), Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_total_redeemed(&self) -> Result<HashMap<Id, Amount>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_proof_ys_by_operation_id(
+            &self,
+            _: &uuid::Uuid,
+        ) -> Result<Vec<PublicKey>, Self::Err> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::SignaturesDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn get_blind_signatures(
+            &self,
+            _: &[PublicKey],
+        ) -> Result<Vec<Option<BlindSignature>>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_blind_signatures_for_keyset(
+            &self,
+            _: &Id,
+        ) -> Result<Vec<BlindSignature>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_blind_signatures_for_quote(
+            &self,
+            _: &QuoteId,
+        ) -> Result<Vec<BlindSignature>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_blind_signatures_and_secret_for_quote(
+            &self,
+            _: &QuoteId,
+        ) -> Result<Vec<(BlindSignature, PublicKey)>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_total_issued(&self) -> Result<HashMap<Id, Amount>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_blinded_secrets_by_operation_id(
+            &self,
+            _: &uuid::Uuid,
+        ) -> Result<Vec<PublicKey>, Self::Err> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::SagaDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn get_melt_saga_by_quote_id(
+            &self,
+            _: &QuoteId,
+        ) -> Result<Option<cdk_common::mint::Saga>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_incomplete_sagas(
+            &self,
+            operation_kind: OperationKind,
+        ) -> Result<Vec<cdk_common::mint::Saga>, Self::Err> {
+            self.inner.get_incomplete_sagas(operation_kind).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::CompletedOperationsDatabase for BlockingMintDatabase {
+        type Err = database::Error;
+
+        async fn get_completed_operation(
+            &self,
+            _: &uuid::Uuid,
+        ) -> Result<Option<cdk_common::mint::Operation>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_completed_operations_by_kind(
+            &self,
+            _: OperationKind,
+        ) -> Result<Vec<cdk_common::mint::Operation>, Self::Err> {
+            unimplemented!()
+        }
+
+        async fn get_completed_operations(
+            &self,
+        ) -> Result<Vec<cdk_common::mint::Operation>, Self::Err> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl database::mint::Database<database::Error> for BlockingMintDatabase {
+        async fn begin_transaction(
+            &self,
+        ) -> Result<
+            Box<dyn database::mint::Transaction<database::Error> + Send + Sync>,
+            database::Error,
+        > {
+            if self.block_begin_tx.load(Ordering::SeqCst) {
+                self.tx_blocked.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner.begin_transaction().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_blocked_incoming_payment_database_operation() {
+        let sqlite = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let blocking_db = Arc::new(BlockingMintDatabase {
+            inner: sqlite.clone(),
+            block_begin_tx: std::sync::atomic::AtomicBool::new(false),
+            tx_blocked: Notify::new(),
+        });
+
+        let mut supported_units = HashMap::new();
+        supported_units.insert(CurrencyUnit::Sat, (0, vec![1, 2, 4, 8]));
+        let signatory = Arc::new(
+            DbSignatory::new(
+                sqlite,
+                b"blocked-incoming-payment-shutdown-test",
+                supported_units,
+                HashMap::new(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let backend = Arc::new(LifecycleBackend {
+            events: Some(events.clone()),
+            ..Default::default()
+        });
+        let mut payment_processors: HashMap<PaymentProcessorKey, DynMintPayment> = HashMap::new();
+        payment_processors.insert(
+            PaymentProcessorKey::new(CurrencyUnit::Sat, PaymentMethod::Known(KnownMethod::Bolt11)),
+            backend.clone(),
+        );
+
+        let mint = Arc::new(
+            Mint::new(
+                MintInfo::default(),
+                signatory,
+                blocking_db.clone(),
+                payment_processors,
+                1000,
+                1000,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let lookup_id = PaymentIdentifier::PaymentHash([7u8; 32]);
+        let mint_quote = MintQuote::new(
+            None,
+            "lnbc10n1test".to_string(),
+            CurrencyUnit::Sat,
+            Some(cdk_common::Amount::new(10, CurrencyUnit::Sat)),
+            9_999_999_999,
+            lookup_id.clone(),
+            None,
+            cdk_common::Amount::new(0, CurrencyUnit::Sat),
+            cdk_common::Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+        let quote_id = mint_quote.id.clone();
+        {
+            let mut tx = blocking_db.inner.begin_transaction().await.unwrap();
+            tx.add_mint_quote(mint_quote).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let wait_for_subscriber = |events: tokio::sync::broadcast::Sender<payment::Event>| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events.receiver_count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("payment waiter must subscribe to event stream");
+        };
+
+        mint.start().await.unwrap();
+        wait_for_subscriber(events.clone()).await;
+
+        blocking_db.block_begin_tx.store(true, Ordering::SeqCst);
+        let payment_event = payment::Event::PaymentReceived(WaitPaymentResponse {
+            payment_identifier: lookup_id,
+            payment_amount: Amount::new(10, CurrencyUnit::Sat),
+            payment_id: "pay-blocked-db".to_string(),
+        });
+        events.send(payment_event.clone()).unwrap();
+
+        // Wait until PaymentWaiter::on_message is blocked in begin_transaction().
+        tokio::time::timeout(Duration::from_secs(2), blocking_db.tx_blocked.notified())
+            .await
+            .expect("incoming payment handler must reach begin_transaction");
+
+        // Shutdown must cancel the stalled incoming payment handler well before
+        // STOP_GRACE (5s) and succeed without leaving `stopping = true`.
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            mint.stop_with_timeout(Duration::ZERO),
+        )
+        .await
+        .expect("stop_with_timeout must not stall on a blocked incoming DB operation")
+        .expect("stop_with_timeout must succeed cleanly");
+        assert_eq!(report.aborted, 0);
+
+        // Unblock the DB, restart the mint, and verify payment delivery works.
+        blocking_db.block_begin_tx.store(false, Ordering::SeqCst);
+        mint.start()
+            .await
+            .expect("mint must restart cleanly after cancelled incoming payment");
+        wait_for_subscriber(events.clone()).await;
+
+        events.send(payment_event).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(quote) = blocking_db.inner.get_mint_quote(&quote_id).await.unwrap() {
+                    if quote.state() == MintQuoteState::Paid {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("incoming payment must be recorded after restart");
+
         mint.stop().await.unwrap();
     }
 
