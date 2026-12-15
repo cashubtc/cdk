@@ -460,10 +460,7 @@ impl Wallet {
         count: u64,
         policy: KeysetLoadPolicy,
     ) -> Result<Amount, Error> {
-        let input_fee_ppk = self
-            .get_keyset_fees_and_amounts_by_id_with_policy(*keyset_id, policy)
-            .await?
-            .fee();
+        let input_fee_ppk = self.keyset_fee_rate(*keyset_id, policy).await?;
 
         let fee = input_fee_ppk
             .checked_mul(count)
@@ -700,6 +697,8 @@ impl Wallet {
     /// Scans each keyset in batches of `opts.batch_size` blinded messages
     /// and stops after `opts.max_gap` consecutive empty batches. Lowering
     /// `batch_size` trades scan latency for a gentler request pattern.
+    /// If cached keysets lack public keys and refreshing them fails, returns
+    /// the refresh error before scanning any keyset.
     ///
     /// Proofs the wallet already stores are left as they are, so restoring
     /// into a wallet in use does not release proofs held by a pending send or
@@ -723,12 +722,14 @@ impl Wallet {
             self.fetch_mint_info().await?;
         }
 
-        let keysets = self.keysets(Default::default()).await?;
+        let keysets = self
+            .load_keysets(KeysetLoadPolicy::CacheThenNetwork, true)
+            .await?;
 
         let mut restored_result = Restored::default();
 
         for keyset in keysets {
-            let keys = self.keyset(keyset.id).await?.keys;
+            let keys = keyset.keys;
             let mut empty_batch: u32 = 0;
             let mut start_counter: u32 = 0;
             // Track the highest counter value that had a signature

@@ -526,6 +526,7 @@ pub async fn create_test_wallet_with_mock_http_subscription(
 pub struct MockMintConnector {
     /// Mock mint keyset state
     pub keysets: Mutex<Vec<KeySet>>,
+    pub mint_info_requests: AtomicUsize,
     pub keyset_list_requests: AtomicUsize,
     /// Captured get_mint_keyset requests, so a test can count the round trips
     /// a single metadata fetch makes.
@@ -639,6 +640,7 @@ impl MockMintConnector {
 
         Self {
             keysets: Mutex::new(vec![keyset]),
+            mint_info_requests: AtomicUsize::new(0),
             keyset_list_requests: AtomicUsize::new(0),
             get_mint_keyset_requests: Mutex::new(Vec::new()),
             mint_info: Mutex::new(mint_info),
@@ -1164,6 +1166,7 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_info(&self) -> Result<crate::nuts::MintInfo, Error> {
+        self.mint_info_requests.fetch_add(1, Ordering::Relaxed);
         Ok(self.mint_info.lock().unwrap().clone())
     }
 
@@ -1392,25 +1395,34 @@ pub struct GatedWalletDatabase {
     release: Option<Arc<Notify>>,
     gate_used: AtomicBool,
     rejecting: AtomicBool,
+    ops: Mutex<Vec<String>>,
+    fail_add_keys_once: Mutex<Option<Id>>,
 }
 
 impl GatedWalletDatabase {
+    fn base(inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>) -> Self {
+        Self {
+            inner,
+            gated: None,
+            suspended: Arc::new(Notify::new()),
+            release: None,
+            gate_used: AtomicBool::new(false),
+            rejecting: AtomicBool::new(false),
+            ops: Mutex::new(Vec::new()),
+            fail_add_keys_once: Mutex::new(None),
+        }
+    }
+
     /// Pairs the database with the notify that fires once its first keyset
     /// write has been reached and parked for good.
     pub fn new(
         inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
     ) -> (Arc<Self>, Arc<Notify>) {
-        let suspended = Arc::new(Notify::new());
-        let gated = Arc::new(Self {
-            inner,
-            gated: Some(GatedCall::KeysetWrite),
-            suspended: suspended.clone(),
-            release: None,
-            gate_used: AtomicBool::new(false),
-            rejecting: AtomicBool::new(false),
-        });
+        let mut gated = Self::base(inner);
+        let suspended = gated.suspended.clone();
+        gated.gated = Some(GatedCall::KeysetWrite);
 
-        (gated, suspended)
+        (Arc::new(gated), suspended)
     }
 
     /// Gates `call` and returns the notify that fires once it has been reached
@@ -1419,31 +1431,35 @@ impl GatedWalletDatabase {
         inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
         call: GatedCall,
     ) -> (Arc<Self>, Arc<Notify>, Arc<Notify>) {
-        let suspended = Arc::new(Notify::new());
+        let mut gated = Self::base(inner);
+        let suspended = gated.suspended.clone();
         let release = Arc::new(Notify::new());
-        let gated = Arc::new(Self {
-            inner,
-            gated: Some(call),
-            suspended: suspended.clone(),
-            release: Some(release.clone()),
-            gate_used: AtomicBool::new(false),
-            rejecting: AtomicBool::new(false),
-        });
+        gated.gated = Some(call);
+        gated.release = Some(release.clone());
 
-        (gated, suspended, release)
+        (Arc::new(gated), suspended, release)
     }
 
     /// Fails every keyset write until [`Self::set_rejecting`] turns it off,
     /// which fails a persist without needing a foreign key to do it.
     pub fn rejecting(inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            gated: None,
-            suspended: Arc::new(Notify::new()),
-            release: None,
-            gate_used: AtomicBool::new(false),
-            rejecting: AtomicBool::new(true),
-        })
+        let mut gated = Self::base(inner);
+        gated.rejecting = AtomicBool::new(true);
+        Arc::new(gated)
+    }
+
+    /// Fails the first `add_keys` write for `keyset_id` and records metadata write order.
+    pub fn failing_key_write_once(
+        inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        keyset_id: Id,
+    ) -> Arc<Self> {
+        let mut gated = Self::base(inner);
+        gated.fail_add_keys_once = Mutex::new(Some(keyset_id));
+        Arc::new(gated)
+    }
+
+    pub fn ops(&self) -> Vec<String> {
+        self.ops.lock().unwrap().clone()
     }
 
     pub fn set_rejecting(&self, rejecting: bool) {
@@ -1472,6 +1488,10 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         mint_url: MintUrl,
         keysets: Vec<KeySetInfo>,
     ) -> Result<(), database::Error> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push("add_mint_keysets".to_string());
         self.pass_gate(GatedCall::KeysetWrite).await;
 
         if self.rejecting.load(Ordering::SeqCst) {
@@ -1643,6 +1663,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         mint_url: MintUrl,
         mint_info: Option<MintInfo>,
     ) -> Result<(), database::Error> {
+        self.ops.lock().unwrap().push("add_mint".to_string());
         self.inner.add_mint(mint_url, mint_info).await
     }
 
@@ -1667,6 +1688,24 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     }
 
     async fn add_keys(&self, keyset: KeySet) -> Result<(), database::Error> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(format!("add_keys:{}", keyset.id));
+        let should_fail = {
+            let mut fail = self.fail_add_keys_once.lock().unwrap();
+            if *fail == Some(keyset.id) {
+                *fail = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_fail {
+            return Err(database::Error::Database(
+                "injected add_keys failure".into(),
+            ));
+        }
         self.inner.add_keys(keyset).await
     }
 

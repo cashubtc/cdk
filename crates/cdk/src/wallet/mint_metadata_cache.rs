@@ -45,6 +45,14 @@ use crate::wallet::util::escape_log_value;
 use crate::wallet::{AuthMintConnector, AuthWallet, MintConnector};
 use crate::{Error, Wallet};
 
+/// Outcome of an optional network refresh attempt during cache loading.
+#[derive(Debug)]
+pub(super) enum RefreshOutcome {
+    NotAttempted,
+    Succeeded,
+    Failed(Error),
+}
+
 /// Metadata freshness and versioning information
 ///
 /// Tracks when data was last fetched and which version is currently cached.
@@ -59,6 +67,14 @@ pub struct FreshnessStatus {
 
     /// Monotonically increasing version number (for database sync tracking)
     version: usize,
+}
+
+impl FreshnessStatus {
+    /// Whether this data has been fetched from the mint in this cache
+    /// (as opposed to only loaded from local storage).
+    pub(crate) fn fetched_from_mint(&self) -> bool {
+        self.version > 0
+    }
 }
 
 impl Default for FreshnessStatus {
@@ -882,12 +898,12 @@ impl MintMetadataCache {
             .map(|(metadata, _)| metadata)
     }
 
-    /// Return metadata and whether this load already attempted a network refresh.
+    /// Return metadata and the outcome of any network refresh attempt.
     pub(super) async fn load_with_refresh_status(
         &self,
         storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
         client: &Arc<dyn MintConnector + Send + Sync>,
-    ) -> Result<(Arc<MintMetadata>, bool), Error> {
+    ) -> Result<(Arc<MintMetadata>, RefreshOutcome), Error> {
         let cached_metadata = self.metadata.load().clone();
         let storage_id = Self::arc_pointer_id(storage);
         let ttl = *self.ttl.read();
@@ -910,7 +926,7 @@ impl MintMetadataCache {
                 self.database_sync(storage.clone(), cached_metadata.clone())
                     .await;
             }
-            return Ok((cached_metadata, false));
+            return Ok((cached_metadata, RefreshOutcome::NotAttempted));
         }
 
         // In-memory cache was empty (not just stale) — try database before network
@@ -918,7 +934,7 @@ impl MintMetadataCache {
             match self.load_from_db(storage).await {
                 Ok(metadata) if metadata.status.is_populated => {
                     self.database_sync(storage.clone(), metadata.clone()).await;
-                    return Ok((metadata, false));
+                    return Ok((metadata, RefreshOutcome::NotAttempted));
                 }
                 Ok(_) => {}
                 Err(err) => tracing::debug!(
@@ -931,15 +947,15 @@ impl MintMetadataCache {
 
         // Cache was stale (TTL expired) or neither cache nor DB had data — fetch from mint
         match self.load_from_mint(storage, client).await {
-            Ok(metadata) => Ok((metadata, true)),
+            Ok(metadata) => Ok((metadata, RefreshOutcome::Succeeded)),
             Err(e) if cached_metadata.status.is_populated => {
-                // Network failed but we have usable stale data — return it
+                // Network failed but we have usable stale data — return it with the error
                 tracing::warn!(
                     "Failed to refresh metadata from mint {}, using stale cache: {}",
                     self.mint_url,
                     e
                 );
-                Ok((cached_metadata, true))
+                Ok((cached_metadata, RefreshOutcome::Failed(e)))
             }
             Err(e) => Err(e),
         }
@@ -1037,7 +1053,9 @@ impl MintMetadataCache {
 
     /// Persist metadata to database
     ///
-    /// Saves mint info, keysets, and keys to the database. Checks version
+    /// Saves mint info, keys, and keysets to the database, writing keys before
+    /// keyset metadata and skipping keyset rows if any key write fails so
+    /// storage is never left with keyless keyset rows. Checks version
     /// before writing to avoid redundant work if a newer version has already
     /// been persisted. The version is claimed before the writes start, so a
     /// concurrent persist of the same snapshot does not duplicate them. A
@@ -1104,7 +1122,7 @@ impl MintMetadataCache {
 
         let mut persisted = true;
 
-        // Save mint info
+        // Save mint info first because `keyset.mint_url` references `mint.mint_url`
         match &metadata.mint_info {
             Some(mint_info) => {
                 persisted &= storage
@@ -1118,61 +1136,79 @@ impl MintMetadataCache {
             None => persisted &= Self::seed_mint_row(&mint_url, &storage).await,
         }
 
-        // Save all keysets
-        let keysets: Vec<_> = metadata.keysets.values().map(|ks| (**ks).clone()).collect();
+        // Persist keys before keyset metadata so an interrupted write or failed
+        // key insert cannot leave a keyset row without its public keys.
+        let mut all_keys_persisted = true;
+        for (keyset_id, keys) in &metadata.keys {
+            let Some(keyset_info) = metadata.keysets.get(keyset_id) else {
+                continue;
+            };
 
-        if !keysets.is_empty() {
-            persisted &= storage
-                .add_mint_keysets(mint_url.clone(), keysets)
-                .await
-                .inspect_err(|e| tracing::warn!("Failed to save keysets for {}: {}", mint_url, e))
-                .is_ok();
+            // Check if keys already exist in database to avoid duplicate insertion
+            match storage.get_keys(keyset_id).await {
+                Ok(Some(_)) => {
+                    tracing::trace!(
+                        "Keys for keyset {} already in database, skipping insert",
+                        keyset_id
+                    );
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to read back keys for keyset {} at {}: {}",
+                        keyset_id,
+                        mint_url,
+                        e
+                    );
+                    all_keys_persisted = false;
+                    continue;
+                }
+            }
+
+            let keyset = KeySet {
+                id: *keyset_id,
+                unit: keyset_info.unit.clone(),
+                active: Some(keyset_info.active),
+                input_fee_ppk: keyset_info.input_fee_ppk,
+                final_expiry: keyset_info.final_expiry,
+                keys: (**keys).clone(),
+            };
+
+            if let Err(e) = storage.add_keys(keyset).await {
+                // Another cache instance sharing this database may have inserted
+                // the same immutable keys concurrently.
+                if storage.get_keys(keyset_id).await.ok().flatten().is_none() {
+                    tracing::warn!(
+                        "Failed to save keys for keyset {} at {}: {}",
+                        keyset_id,
+                        mint_url,
+                        e
+                    );
+                    all_keys_persisted = false;
+                }
+            }
         }
 
-        // Save keys for each keyset
-        for (keyset_id, keys) in &metadata.keys {
-            if let Some(keyset_info) = metadata.keysets.get(keyset_id) {
-                // Check if keys already exist in database to avoid duplicate insertion
-                match storage.get_keys(keyset_id).await {
-                    Ok(Some(_)) => {
-                        tracing::trace!(
-                            "Keys for keyset {} already in database, skipping insert",
-                            keyset_id
-                        );
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to read back keys for keyset {} at {}: {}",
-                            keyset_id,
-                            mint_url,
-                            e
-                        );
-                        persisted = false;
-                        continue;
-                    }
-                }
+        persisted &= all_keys_persisted;
 
-                let keyset = KeySet {
-                    id: *keyset_id,
-                    unit: keyset_info.unit.clone(),
-                    active: Some(keyset_info.active),
-                    input_fee_ppk: keyset_info.input_fee_ppk,
-                    final_expiry: keyset_info.final_expiry,
-                    keys: (**keys).clone(),
-                };
+        // Only commit keyset metadata once every key in the snapshot is present
+        // in storage, so a failed key write cannot persist a partial snapshot or
+        // a keyset row without its public keys.
+        if all_keys_persisted {
+            let keysets: Vec<_> = metadata
+                .keysets
+                .values()
+                .filter(|ks| metadata.keys.contains_key(&ks.id))
+                .map(|ks| (**ks).clone())
+                .collect();
 
+            if !keysets.is_empty() {
                 persisted &= storage
-                    .add_keys(keyset)
+                    .add_mint_keysets(mint_url.clone(), keysets)
                     .await
                     .inspect_err(|e| {
-                        tracing::warn!(
-                            "Failed to save keys for keyset {} at {}: {}",
-                            keyset_id,
-                            mint_url,
-                            e
-                        )
+                        tracing::warn!("Failed to save keysets for {}: {}", mint_url, e)
                     })
                     .is_ok();
             }
@@ -1469,6 +1505,9 @@ mod tests {
     fn unpersisted_snapshot(keyset: &KeySet, version: usize) -> Arc<MintMetadata> {
         let mut snapshot = MintMetadata {
             keysets: [(keyset.id, Arc::new(info(keyset, OLD_EXPIRY)))]
+                .into_iter()
+                .collect(),
+            keys: [(keyset.id, Arc::new(keyset.keys.clone()))]
                 .into_iter()
                 .collect(),
             ..Default::default()
@@ -2472,6 +2511,7 @@ mod tests {
     async fn a_persisted_snapshot_is_not_written_twice() {
         let keyset = test_keyset();
         let source = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
+        source.add_keys(keyset.clone()).await.unwrap();
         let target = storage_with(vec![]).await;
         let cache = MintMetadataCache::new(test_mint_url());
         let client = mock_client(OLD_EXPIRY);
@@ -2554,6 +2594,7 @@ mod tests {
     async fn a_snapshot_without_mint_info_reaches_a_database_with_no_mint_row() {
         let keyset = test_keyset();
         let bare = storage_with(vec![info(&keyset, OLD_EXPIRY)]).await;
+        bare.add_keys(keyset.clone()).await.unwrap();
         let fresh = create_test_db().await;
         let cache = MintMetadataCache::new(test_mint_url());
 
@@ -3364,5 +3405,80 @@ mod tests {
             Some(keyset_info(&keyset))
         );
         assert!(metadata.keys.contains_key(&keyset.id));
+    }
+
+    #[tokio::test]
+    async fn persist_writes_keys_before_keysets_and_retries_after_key_write_failure() {
+        let active = test_keyset();
+        let inactive = make_inactive_keyset();
+        let raw_db = create_test_db().await;
+        let gated = GatedWalletDatabase::failing_key_write_once(raw_db.clone(), inactive.id);
+        let storage: Storage = gated.clone();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![active.clone(), inactive.clone()]));
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+        let cache = MintMetadataCache::new(test_mint_url());
+
+        cache.load_from_mint(&storage, &client).await.unwrap();
+
+        // When any key write fails, keyset metadata is not committed yet so a
+        // partial snapshot cannot be persisted.
+        assert!(stored_keysets(&raw_db).await.is_empty());
+        assert!(raw_db.get_keys(&active.id).await.unwrap().is_some());
+        assert!(raw_db.get_keys(&inactive.id).await.unwrap().is_none());
+
+        // Reopening immediately after the failed write (even with TTL disabled)
+        // must detect the uncommitted state and fetch the complete snapshot.
+        let reopened_cache = MintMetadataCache::new(test_mint_url());
+        reopened_cache.set_ttl(None);
+        let reopened_metadata = reopened_cache.load(&raw_db, &client).await.unwrap();
+        assert_eq!(reopened_metadata.keysets.len(), 2);
+        assert_eq!(reopened_metadata.keys.len(), 2);
+        assert_eq!(stored_keysets(&raw_db).await.len(), 2);
+        assert!(raw_db.get_keys(&inactive.id).await.unwrap().is_some());
+
+        // Also verify write ordering and in-memory retry without restart on a fresh DB.
+        let retry_raw_db = create_test_db().await;
+        let retry_gated =
+            GatedWalletDatabase::failing_key_write_once(retry_raw_db.clone(), inactive.id);
+        let retry_storage: Storage = retry_gated.clone();
+        let retry_mock = Arc::new(MockMintConnector::new());
+        retry_mock.set_mint_keys_response(Ok(vec![active.clone(), inactive.clone()]));
+        let retry_client: Arc<dyn MintConnector + Send + Sync> = retry_mock.clone();
+        let retry_cache = MintMetadataCache::new(test_mint_url());
+
+        retry_cache
+            .load_from_mint(&retry_storage, &retry_client)
+            .await
+            .unwrap();
+        assert!(stored_keysets(&retry_raw_db).await.is_empty());
+
+        // Because the failed sync gave its claim back with backoff, once the
+        // backoff expires the next cache hit retries DB sync without making
+        // another HTTP request, persisting keys strictly before keysets.
+        expire_backoff(&retry_cache, &retry_storage);
+        retry_cache
+            .load(&retry_storage, &retry_client)
+            .await
+            .unwrap();
+        assert_eq!(
+            retry_mock
+                .keyset_list_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let ops = retry_gated.ops();
+        let keysets_pos = ops
+            .iter()
+            .position(|op| op == "add_mint_keysets")
+            .expect("add_mint_keysets should have been called on retry");
+        let last_key_pos = ops
+            .iter()
+            .rposition(|op| op.starts_with("add_keys:"))
+            .expect("keys should have been persisted");
+        assert!(last_key_pos < keysets_pos);
+        assert_eq!(stored_keysets(&retry_raw_db).await.len(), 2);
+        assert!(retry_raw_db.get_keys(&inactive.id).await.unwrap().is_some());
     }
 }
