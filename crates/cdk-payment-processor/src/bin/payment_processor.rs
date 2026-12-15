@@ -15,8 +15,6 @@ use cdk_common::payment::{self, MintPayment};
 use cdk_common::Amount;
 #[cfg(feature = "fake")]
 use cdk_fake_wallet::FakeWallet;
-#[cfg(feature = "cln")]
-use cdk_sqlite::MintSqliteDatabase;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "cln", feature = "lnd", feature = "fake"))]
@@ -63,6 +61,8 @@ pub const ENV_PAYMENT_BACKEND: &str = "CDK_PAYMENT_PROCESSOR_BACKEND";
 pub const ENV_LISTEN_HOST: &str = "CDK_PAYMENT_PROCESSOR_LISTEN_HOST";
 pub const ENV_LISTEN_PORT: &str = "CDK_PAYMENT_PROCESSOR_LISTEN_PORT";
 pub const ENV_PAYMENT_PROCESSOR_TLS_DIR: &str = "CDK_PAYMENT_PROCESSOR_TLS_DIR";
+#[cfg(any(feature = "cln", feature = "lnd"))]
+pub use cdk_payment_processor::kv_store::ENV_DB_PATH;
 
 // CLN
 pub const ENV_CLN_RPC_PATH: &str = "CDK_PAYMENT_PROCESSOR_CLN_RPC_PATH";
@@ -110,7 +110,14 @@ async fn main() -> anyhow::Result<()> {
                         percent_fee_reserve: cln_settings.fee_percent,
                     };
 
-                    let kv_store = Arc::new(MintSqliteDatabase::new(":memory:").await?);
+                    let env_db_path = env::var_os(ENV_DB_PATH);
+                    let db_path = cdk_payment_processor::kv_store::resolve_db_path_os(
+                        env_db_path.as_deref(),
+                        cdk_payment_processor::kv_store::DEFAULT_CLN_DB_PATH,
+                    )?;
+                    let kv_store =
+                        cdk_payment_processor::kv_store::open_durable_sqlite_store(&db_path)
+                            .await?;
                     Arc::new(
                         cdk_cln::Cln::new(cln_settings.rpc_path, fee_reserve, false, kv_store)
                             .await?
@@ -145,7 +152,14 @@ async fn main() -> anyhow::Result<()> {
                         percent_fee_reserve: lnd_settings.fee_percent,
                     };
 
-                    let kv_store = Arc::new(MintSqliteDatabase::new(":memory:").await?);
+                    let env_db_path = env::var_os(ENV_DB_PATH);
+                    let db_path = cdk_payment_processor::kv_store::resolve_db_path_os(
+                        env_db_path.as_deref(),
+                        cdk_payment_processor::kv_store::DEFAULT_LND_DB_PATH,
+                    )?;
+                    let kv_store =
+                        cdk_payment_processor::kv_store::open_durable_sqlite_store(&db_path)
+                            .await?;
                     Arc::new(
                         cdk_lnd::Lnd::new(
                             lnd_settings.address,
