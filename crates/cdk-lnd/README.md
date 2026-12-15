@@ -17,8 +17,16 @@ partial self-payments through the separate MPP routing path.
 Backend initialization calls LND's `GetInfo` once and caches the node pubkey
 and invoice network. LND must be reachable and the macaroon must permit
 `info:read` (or `/lnrpc.Lightning/GetInfo` for an RPC-restricted macaroon).
-`admin.macaroon` already permits this. Restricted macaroons must be updated
-before upgrading; otherwise initialization returns an error.
+Incoming invoice reconciliation before the first settled invoice also calls
+`ListInvoices`, which requires `invoices:read` (or
+`/lnrpc.Lightning/ListInvoices` for an RPC-restricted macaroon).
+`admin.macaroon` already permits both. Restricted macaroons must be updated
+before upgrading; otherwise initialization, invoice creation, or incoming
+invoice streaming returns an error.
+
+The backend persists incoming settlement cursors and pending replay records in
+the configured `kv_store`. Callers that require durability across restarts must
+supply a persistent `kv_store` rather than an in-memory database.
 
 Invoices for another network are rejected when quoting and before dispatch.
 When `allow_self_payment` is false, self-payments are rejected locally before

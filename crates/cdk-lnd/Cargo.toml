@@ -31,5 +31,11 @@ rustls.workspace = true
 [build-dependencies]
 tonic-prost-build.workspace = true
 
+[dev-dependencies]
+cdk-sqlite.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1.6.0", features = ["server"] }
+tokio = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true
