@@ -18,15 +18,15 @@ use std::time::Duration;
 use cdk_common::pub_sub::{
     Bus, BusContext, DemandHandle, Error as PubsubError, LocalDelivery, ShutdownSignal,
 };
-use cdk_common::task::{sleep, spawn};
+use cdk_common::task::{sleep, spawn, Instant};
 
 use super::stream::Outcome;
 use super::{poll, stream, MintSubTopics};
 use crate::mint_url::MintUrl;
 use crate::wallet::MintConnector;
 
-/// Wait before the first stream retry. The first drop of a socket the mint
-/// answered on resets the backoff to this floor.
+/// Wait before the first stream retry. The drop of a socket that lasted
+/// [`HEALTHY_FOR`] resets the backoff to this floor.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(2_000);
 
 /// Cap on the stream retry backoff.
@@ -34,6 +34,11 @@ const MAX_BACKOFF: Duration = Duration::from_millis(30_000);
 
 /// Gap between polls while no stream is up.
 const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
+
+/// How long an open socket has to last for its drop to count as the failure of
+/// a connection that worked. A socket that outlived the longest retry gap was
+/// carrying notifications, whether or not the mint sent any.
+const HEALTHY_FOR: Duration = MAX_BACKOFF;
 
 /// The wallet's connection to one mint, carrying its notifications into this
 /// process and nothing outward.
@@ -74,14 +79,22 @@ fn permanent(err: &PubsubError) -> bool {
     matches!(err, PubsubError::NotSupported | PubsubError::Terminal(_))
 }
 
-/// Poll wake-ups to let pass before the stream is worth another attempt.
+/// A stream attempt that failed, and the gap before the next one is worth
+/// taking.
 ///
-/// The loop can only retry at a wake-up, so a backoff is counted in wake-ups
-/// rather than measured against a clock, which a wasm wallet does not have.
-fn wakes_to_skip(backoff: Duration) -> u32 {
-    let interval = POLL_INTERVAL.as_millis().max(1);
-    let wakes = backoff.as_millis().div_ceil(interval);
-    u32::try_from(wakes.saturating_sub(1)).unwrap_or(u32::MAX)
+/// A deadline rather than a count of poll wake-ups, because the loop parks on
+/// demand: a wallet with nothing subscribed wakes for nothing, and a gap
+/// counted in wake-ups would then survive an idle hour and make the next
+/// subscriber poll over HTTP for a mint that has been reachable all along.
+struct Retry {
+    failed_at: Instant,
+    after: Duration,
+}
+
+impl Retry {
+    fn due(&self) -> bool {
+        self.failed_at.elapsed() >= self.after
+    }
 }
 
 /// Keep one connection to the mint for as long as anything is subscribed.
@@ -90,10 +103,11 @@ fn wakes_to_skip(backoff: Duration) -> u32 {
 /// and wakes for nothing. Polling covers the gaps between stream attempts,
 /// which is why a failed stream schedules its retry rather than sleeping here.
 ///
-/// A drop of a socket the mint answered on gets one retry at the floor, and
-/// every drop after that backs off like a failed connect: nothing here can
-/// measure how long a socket lasted, so a mint that accepts the upgrade and
-/// closes at once would otherwise hold the wallet at the floor forever.
+/// A socket that lasted [`HEALTHY_FOR`] reconnects at the floor every time it
+/// drops, because a connection that worked says nothing about how reachable the
+/// mint is now. A shorter one backs off like a failed connect, so a mint or a
+/// proxy that accepts the upgrade and closes at once cannot hold the wallet in
+/// a two-second reconnect loop.
 async fn supervise(
     bus: Arc<MintBus>,
     prefer_http: bool,
@@ -104,8 +118,7 @@ async fn supervise(
     let mut stream_supported = true;
     let mut poll_supported = true;
     let mut backoff = INITIAL_BACKOFF;
-    let mut skip_wakes = 0;
-    let mut fast_retry_spent = false;
+    let mut retry: Option<Retry> = None;
 
     let stop = shutdown.clone().wait();
     tokio::pin!(stop);
@@ -126,30 +139,33 @@ async fn supervise(
             return;
         }
 
-        if stream_supported && !prefer_http && skip_wakes == 0 {
+        if stream_supported && !prefer_http && retry.as_ref().is_none_or(Retry::due) {
             match stream::run(&bus, &mut demand, &delivery, shutdown.clone()).await {
                 Outcome::Done => {
                     backoff = INITIAL_BACKOFF;
-                    fast_retry_spent = false;
+                    retry = None;
                 }
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. } if permanent(&err) => {
                     tracing::debug!("Falling back to polling the mint: {err}");
                     stream_supported = false;
                 }
-                Outcome::Dropped { err, served: true } if !fast_retry_spent => {
+                Outcome::Dropped { err, lasted } if lasted >= HEALTHY_FOR => {
                     tracing::warn!("The notification stream dropped, reconnecting: {err}");
                     backoff = INITIAL_BACKOFF;
-                    skip_wakes = wakes_to_skip(backoff);
-                    fast_retry_spent = true;
+                    retry = Some(Retry {
+                        failed_at: Instant::now(),
+                        after: backoff,
+                    });
                 }
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. } => {
                     tracing::warn!("The notification stream failed, retrying: {err}");
-                    skip_wakes = wakes_to_skip(backoff);
+                    retry = Some(Retry {
+                        failed_at: Instant::now(),
+                        after: backoff,
+                    });
                     backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                 }
             }
-        } else {
-            skip_wakes = skip_wakes.saturating_sub(1);
         }
 
         if demand.is_idle() {
@@ -267,6 +283,22 @@ mod tests {
         }
     }
 
+    /// Wake-ups the bus let pass before it dialled the mint again.
+    async fn wakes_until_the_next_attempt(harness: &Harness) -> usize {
+        let before = harness.streams();
+
+        for wake in 1..=32 {
+            tokio::time::advance(POLL_INTERVAL).await;
+            settle().await;
+
+            if harness.streams() > before {
+                return wake;
+            }
+        }
+
+        panic!("the bus never dialled the mint again");
+    }
+
     /// Let the bus task run to its next await point.
     async fn settle() {
         for _ in 0..32 {
@@ -366,34 +398,70 @@ mod tests {
         assert_eq!(harness.streams(), 4);
     }
 
-    /// A socket the mint answered on reconnects at the floor, so a wallet that
-    /// streams for hours does not inherit the backoff of a reconnect it
-    /// recovered from long before.
+    /// A socket that lasted drops the grown backoff back to the floor, and it
+    /// does so every time: a wallet subscribed for hours is never left at the
+    /// maximum gap by reconnects it recovered from long before.
     ///
-    /// The attempt lands on the next wake-up, because the floor and the poll
-    /// interval are both two seconds.
+    /// Each round grows the gap with failed connects first, so the reconnect
+    /// landing on the next wake-up is the floor and not the gap in force.
     #[tokio::test(start_paused = true)]
-    async fn a_socket_the_mint_answered_reconnects_at_the_floor() {
-        let (mint, pair) = socket_pair().await;
+    async fn a_socket_that_lasted_reconnects_at_the_floor() {
         let harness = Harness::with_websocket_error(|| {
-            WsError::Transient("the test staged one socket".to_string())
+            WsError::Transient("the test staged no socket".to_string())
         });
-        harness.connector.set_websocket_pair(pair);
 
         let _subscription = harness.subscribe();
-
         settle().await;
         assert_eq!(harness.streams(), 1, "the first attempt is immediate");
 
-        answer_the_subscribe_then_close(mint).await;
+        for round in 1..=3usize {
+            wakes_until_the_next_attempt(&harness).await;
+            let grown = wakes_until_the_next_attempt(&harness).await;
+            assert!(grown > 1, "round {round}: the gap never grew");
 
+            let (mint, pair) = socket_pair().await;
+            harness.connector.set_websocket_pair(pair);
+            wakes_until_the_next_attempt(&harness).await;
+            answer_the_subscribe_hold_then_close(mint).await;
+
+            assert_eq!(
+                wakes_until_the_next_attempt(&harness).await,
+                1,
+                "round {round}: a socket that worked waited out a backoff it never earned"
+            );
+        }
+    }
+
+    /// A backoff elapses while the wallet holds no subscription, so a mint that
+    /// was unreachable an hour ago is reached over the socket at once rather
+    /// than polled over HTTP until a gap nobody waited on runs out.
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_elapses_while_the_wallet_is_idle() {
+        let harness =
+            Harness::with_websocket_error(|| WsError::Transient("disconnected".to_string()));
+        let subscription = harness.subscribe();
+
+        settle().await;
         tokio::time::advance(POLL_INTERVAL).await;
+        settle().await;
+        assert_eq!(
+            harness.streams(),
+            2,
+            "the gap after the second failure is longer than one wake-up"
+        );
+
+        drop(subscription);
+        settle().await;
+        tokio::time::advance(MAX_BACKOFF).await;
+        settle().await;
+
+        let _resubscribed = harness.subscribe();
         settle().await;
 
         assert_eq!(
             harness.streams(),
-            2,
-            "a socket that worked waited out a backoff it never earned"
+            3,
+            "the new subscriber was polled over HTTP for a gap that had elapsed"
         );
     }
 
@@ -431,14 +499,11 @@ mod tests {
         );
     }
 
-    /// The floor is granted once, so a mint that answers the subscribe and then
-    /// closes every time is backed off like any other failure.
-    ///
-    /// Answering is all the bus has to tell a working socket from this one, and
-    /// a wasm wallet has no clock to measure how long either lasted, so the
-    /// second drop in a row has to be treated as the failure it is.
+    /// A mint that answers the subscribe and closes at once is backed off like
+    /// any other failure, because the socket carried nothing for long enough to
+    /// count as a connection that worked.
     #[tokio::test(start_paused = true)]
-    async fn repeated_drops_back_off_even_when_the_mint_answered() {
+    async fn sockets_closed_right_after_the_answer_back_off() {
         let (mint, pair) = socket_pair().await;
         let harness = Harness::with_websocket_error(|| {
             WsError::Transient("the test staged no socket".to_string())
@@ -468,7 +533,7 @@ mod tests {
 
         assert_eq!(
             attempts_at,
-            vec![1, 2, 4],
+            vec![1, 3, 7],
             "attempts landed on wake-ups {attempts_at:?}"
         );
     }
@@ -515,20 +580,38 @@ mod tests {
     }
 
     /// Answer the wallet's subscribe request and then close the socket, so the
-    /// attempt counts as one the mint answered before it failed.
+    /// attempt counts as one that failed before it was worth anything.
     ///
     /// The mint closes with a handshake rather than a reset, because a reset
     /// reaches the wallet as a protocol error, which is terminal and retires
     /// the stream instead of retrying it.
     async fn answer_the_subscribe_then_close(mut mint: WebSocketStream<DuplexStream>) {
-        let request = next_request(&mut mint).await;
+        answer_the_subscribe(&mut mint).await;
+        close_the_socket(mint).await;
+    }
+
+    /// Answer the subscribe, hold the socket past [`HEALTHY_FOR`], and then
+    /// close it, so the attempt counts as a connection that worked.
+    async fn answer_the_subscribe_hold_then_close(mut mint: WebSocketStream<DuplexStream>) {
+        answer_the_subscribe(&mut mint).await;
+
+        tokio::time::advance(HEALTHY_FOR).await;
+        settle().await;
+
+        close_the_socket(mint).await;
+    }
+
+    async fn answer_the_subscribe(mint: &mut WebSocketStream<DuplexStream>) {
+        let request = next_request(mint).await;
         let WsMethodRequest::Subscribe(params) = request.method else {
             panic!("the wallet's first frame must be a subscribe");
         };
 
-        send(&mut mint, subscribe_ok(request.id, &params.id)).await;
+        send(mint, subscribe_ok(request.id, &params.id)).await;
         settle().await;
+    }
 
+    async fn close_the_socket(mut mint: WebSocketStream<DuplexStream>) {
         mint.close(None)
             .await
             .expect("the wallet's end is still open");

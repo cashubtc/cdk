@@ -87,6 +87,20 @@ where
     tokio::task::spawn_local(future)
 }
 
+/// A monotonic clock reading, so a deadline survives a wall clock that jumps.
+///
+/// Tokio's own `Instant` on native, because that is the one its paused test
+/// clock moves; `std::time::Instant` would ignore `tokio::time::advance` and
+/// leave a timed test waiting for real seconds.
+#[cfg(not(target_arch = "wasm32"))]
+pub use tokio::time::Instant;
+/// A monotonic clock reading, so a deadline survives a wall clock that jumps.
+///
+/// `tokio::time` has no clock under wasm, where only the `sync` feature is
+/// enabled, so this comes from `web-time` and reads `performance.now`.
+#[cfg(target_arch = "wasm32")]
+pub use web_time::Instant;
+
 /// Sleeps for the given duration.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn sleep(duration: Duration) {

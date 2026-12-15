@@ -17,7 +17,7 @@ use cdk_common::nut17::ws::{
 use cdk_common::nut17::{deserialize_payload_for_kind, Kind, NotificationId};
 use cdk_common::pub_sub::{DemandHandle, Error as PubsubError, LocalDelivery, ShutdownSignal};
 use cdk_common::subscription::WalletParams;
-use cdk_common::task::sleep;
+use cdk_common::task::{sleep, Instant};
 use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
 use cdk_common::{Method, RoutePath};
 use uuid::Uuid;
@@ -48,7 +48,7 @@ struct Upstream {
 
 /// Why one stream attempt ended, and on which side of the connect.
 ///
-/// A socket that carried notifications and then dropped says nothing about how
+/// A socket that was open for a while and then dropped says nothing about how
 /// reachable the mint is, so the two failures cannot share a retry backoff.
 pub(super) enum Outcome {
     /// Nothing is subscribed any more, or the bus is shutting down.
@@ -59,10 +59,10 @@ pub(super) enum Outcome {
     Dropped {
         /// Why the open socket failed.
         err: PubsubError,
-        /// Whether the mint answered anything on it, which is all a wallet
-        /// with no clock has to separate a socket that worked from one that
-        /// was accepted and closed at once.
-        served: bool,
+        /// How long the socket was open, which separates one that worked from
+        /// one a mint or a proxy accepted and closed at once. The caller owns
+        /// the threshold, because it owns the retry policy.
+        lasted: Duration,
     },
 }
 
@@ -105,25 +105,24 @@ pub(super) async fn run(
 
     tracing::debug!("Connected to {}", url);
 
-    let mut served = false;
+    let connected_at = Instant::now();
 
-    match serve(sender, receiver, demand, delivery, shutdown, &mut served).await {
+    match serve(sender, receiver, demand, delivery, shutdown).await {
         Ok(()) => Outcome::Done,
-        Err(err) => Outcome::Dropped { err, served },
+        Err(err) => Outcome::Dropped {
+            err,
+            lasted: connected_at.elapsed(),
+        },
     }
 }
 
 /// Carry one open socket until nothing is subscribed, it fails, or shutdown.
-///
-/// `served` is an out parameter rather than part of the return, because the
-/// caller needs it exactly when this returns an error.
 async fn serve(
     mut sender: WsSender,
     mut receiver: WsReceiver,
     demand: &mut DemandHandle<MintSubTopics>,
     delivery: &LocalDelivery<MintSubTopics>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
-    served: &mut bool,
 ) -> Result<(), PubsubError> {
     let mut subscribed: Subscribed = HashMap::new();
     let mut sub_id_to_kind = HashMap::new();
@@ -183,11 +182,8 @@ async fn serve(
                     };
                     match handle_server_message(&msg, &sub_id_to_kind, &mut pending_requests) {
                         ServerMessageAction::Fail(err) => return Err(err),
-                        ServerMessageAction::Ignore => {
-                            *served = true;
-                        }
+                        ServerMessageAction::Ignore => {}
                         ServerMessageAction::Deliver(payload) => {
-                            *served = true;
                             delivery.deliver(MintEvent::new(*payload));
                         }
                     }
