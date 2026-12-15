@@ -494,6 +494,10 @@ pub struct MintMetadataCache {
     /// Mutex to ensure only one fetch operation runs at a time
     /// Other callers wait for the lock, then re-read the updated cache
     fetch_lock: Arc<Mutex<()>>,
+
+    /// Listing version last prefetched for each currency unit, so a failed
+    /// best-effort prefetch is not retried on every cached `load_mint_info`.
+    prefetched_unit_versions: Arc<RwLock<HashMap<CurrencyUnit, usize>>>,
 }
 
 impl std::fmt::Debug for MintMetadataCache {
@@ -564,7 +568,27 @@ impl MintMetadataCache {
             ttl: Arc::new(RwLock::new(Some(Duration::from_secs(3600)))),
             db_sync_versions: Arc::new(Default::default()),
             fetch_lock: Arc::new(Mutex::new(())),
+            prefetched_unit_versions: Arc::new(Default::default()),
         }
+    }
+
+    /// Returns whether active-key prefetch has already been attempted for
+    /// `unit` at or above `version`.
+    fn is_unit_prefetched(&self, unit: &CurrencyUnit, version: usize) -> bool {
+        self.prefetched_unit_versions
+            .read()
+            .get(unit)
+            .is_some_and(|prefetched| *prefetched >= version)
+    }
+
+    /// Record that active-key prefetch completed (or failed) for `unit` at
+    /// `version`.
+    fn mark_unit_prefetched(&self, unit: &CurrencyUnit, version: usize) {
+        let mut versions = self.prefetched_unit_versions.write();
+        versions
+            .entry(unit.clone())
+            .and_modify(|prefetched| *prefetched = (*prefetched).max(version))
+            .or_insert(version);
     }
 
     /// Set the TTL for cached metadata.
@@ -1274,6 +1298,43 @@ impl MintMetadataCache {
         }
     }
 
+    /// Warm missing public keys for active, unexpired keysets in `unit` at
+    /// most once per listing version, coordinated under `fetch_lock`.
+    pub(super) async fn prefetch_unit_active_keys(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+        unit: &CurrencyUnit,
+        version: usize,
+    ) {
+        if self.is_unit_prefetched(unit, version) {
+            return;
+        }
+
+        let _guard = self.fetch_lock.lock().await;
+        if self.is_unit_prefetched(unit, version) {
+            return;
+        }
+
+        let current = self.metadata.load_full();
+        let target_version = current.status.version().max(version);
+
+        let mut missing: Vec<_> = current
+            .keysets_for_unit(unit)
+            .filter(|ks| ks.active && !ks.is_expired() && !current.keys.contains_key(&ks.id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            // A bulk lookup preserves verified keys up to the first failure.
+            // Request the preferred output keyset first.
+            missing.sort_unstable_by_key(|ks| ks.input_fee_ppk);
+            if let Err(err) = self.load_keys_locked(storage, client, &missing).await {
+                tracing::warn!("Could not prefetch active wallet keys: {}", err);
+            }
+        }
+        self.mark_unit_prefetched(unit, target_version);
+    }
+
     /// Resolve the requested regular keysets without advancing metadata freshness.
     /// Recheck under the fetch lock so concurrent misses share the verified keys.
     pub(super) async fn load_keys(
@@ -1283,6 +1344,15 @@ impl MintMetadataCache {
         requested: &[Arc<KeySetInfo>],
     ) -> Result<Arc<MintMetadata>, Error> {
         let _guard = self.fetch_lock.lock().await;
+        self.load_keys_locked(storage, client, requested).await
+    }
+
+    async fn load_keys_locked(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+        requested: &[Arc<KeySetInfo>],
+    ) -> Result<Arc<MintMetadata>, Error> {
         let current = self.metadata.load_full();
         let mut fetched = HashMap::new();
         let result = async {
@@ -3119,6 +3189,39 @@ mod tests {
             resolved.keys.get(&active.id).map(|k| (**k).clone()),
             Some(active.keys)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_prefetches_do_not_repeat_network_requests() {
+        let storage = create_test_db().await;
+        let active = test_keyset();
+        let (cache, mock) = cache_and_mock(active.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+        let listing = cache.load_from_mint(&storage, &client).await.unwrap();
+        mock.set_keysets_unavailable(true);
+
+        // Hold `fetch_lock` so both callers pass the lock-free fast path
+        // before either runs `load_keys_locked` or marks the version prefetched.
+        let gate = cache.fetch_lock.lock().await;
+        let mut first = Box::pin(cache.prefetch_unit_active_keys(
+            &storage,
+            &client,
+            &CurrencyUnit::Sat,
+            listing.status.version(),
+        ));
+        let mut second = Box::pin(cache.prefetch_unit_active_keys(
+            &storage,
+            &client,
+            &CurrencyUnit::Sat,
+            listing.status.version(),
+        ));
+
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(gate);
+
+        tokio::join!(first, second);
+        assert_eq!(mock.get_mint_keyset_requests(), vec![active.id]);
     }
 
     #[tokio::test]

@@ -498,16 +498,14 @@ impl Wallet {
         Ok(())
     }
 
-    /// Query mint for current mint information
+    /// Query the mint for current information and prefetch active keys for this unit.
     #[instrument(skip(self))]
     pub async fn fetch_mint_info(&self) -> Result<Option<MintInfo>, Error> {
-        let Some(mint_info) = self
+        let metadata = self
             .metadata_cache
             .load_from_mint(&self.localstore, &self.client)
-            .await?
-            .mint_info
-            .clone()
-        else {
+            .await?;
+        let Some(mint_info) = metadata.mint_info.clone() else {
             return Ok(None);
         };
 
@@ -583,6 +581,7 @@ impl Wallet {
             }
         }
 
+        self.prefetch_active_keys(&metadata).await;
         tracing::trace!("Mint info updated for {}", self.mint_url);
 
         Ok(Some(mint_info))
@@ -590,9 +589,9 @@ impl Wallet {
 
     /// Load mint info from cache
     ///
-    /// This is a helper function that loads the mint info from the metadata cache
-    /// using the configured TTL. Unlike `fetch_mint_info()`, this does not make
-    /// a network call if the cache is fresh.
+    /// Uses the configured TTL for mint information. A listing fetched online
+    /// also warms missing active keys for this unit, including when another
+    /// wallet sharing this cache fetched the listing.
     ///
     /// A snapshot counts as loaded on its keysets alone, so one assembled out
     /// of a database holding keysets but no mint info is refreshed here rather
@@ -606,22 +605,25 @@ impl Wallet {
     /// supports nothing.
     #[instrument(skip(self))]
     pub async fn load_mint_info(&self) -> Result<MintInfo, Error> {
-        if let Some(mint_info) = self
+        let (metadata, outcome) = self
             .metadata_cache
-            .load(&self.localstore, &self.client)
-            .await?
-            .mint_info
-            .clone()
-        {
+            .load_with_refresh_status(&self.localstore, &self.client)
+            .await?;
+        if let Some(mint_info) = metadata.mint_info.clone() {
+            if metadata.status.fetched_from_mint()
+                && !matches!(outcome, mint_metadata_cache::RefreshOutcome::Failed(_))
+            {
+                self.prefetch_active_keys(&metadata).await;
+            }
             return Ok(mint_info);
         }
 
-        self.metadata_cache
+        let fresh = self
+            .metadata_cache
             .load_from_mint(&self.localstore, &self.client)
-            .await?
-            .mint_info
-            .clone()
-            .ok_or(Error::CouldNotGetMintInfo)
+            .await?;
+        self.prefetch_active_keys(&fresh).await;
+        fresh.mint_info.clone().ok_or(Error::CouldNotGetMintInfo)
     }
 
     /// Get amounts needed to refill proof state

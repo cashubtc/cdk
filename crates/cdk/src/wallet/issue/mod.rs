@@ -1047,7 +1047,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mint_quote_only_requests_the_cheapest_active_keyset() {
+    async fn mint_quote_prefetches_active_keysets_and_uses_the_cheapest() {
         use crate::wallet::test_utils::{
             create_test_db, create_test_wallet_with_mock, make_inactive_keyset,
             test_keyset_with_fee, test_mint_quote, test_mint_url, MockMintConnector,
@@ -1055,8 +1055,9 @@ mod tests {
 
         let client = Arc::new(MockMintConnector::new());
         let cheapest = test_keyset_with_fee(10);
+        let other = test_keyset_with_fee(20);
         client.set_mint_keys_response(Ok(vec![
-            test_keyset_with_fee(20),
+            other.clone(),
             make_inactive_keyset(),
             cheapest.clone(),
         ]));
@@ -1068,7 +1069,11 @@ mod tests {
             .mint_quote(PaymentMethod::BOLT11, quote.amount, None, None)
             .await
             .unwrap();
-        assert_eq!(client.get_mint_keyset_requests(), vec![cheapest.id]);
+        assert_eq!(wallet.active_keyset().await.unwrap().id, cheapest.id);
+        assert_eq!(
+            client.get_mint_keyset_requests(),
+            vec![cheapest.id, other.id]
+        );
     }
 
     #[tokio::test]

@@ -35,6 +35,20 @@ impl KeysetSnapshot {
 }
 
 impl Wallet {
+    /// Warm only this wallet's unit, even when another wallet supplied the listing.
+    /// A failed prefetch must not hide usable mint info or a verified output keyset.
+    /// Runs at most once per listing version for each unit.
+    pub(super) async fn prefetch_active_keys(&self, metadata: &MintMetadata) {
+        self.metadata_cache
+            .prefetch_unit_active_keys(
+                &self.localstore,
+                &self.client,
+                &self.unit,
+                metadata.status.version(),
+            )
+            .await;
+    }
+
     async fn refresh_or_fallback(
         &self,
         fallback: Option<Arc<MintMetadata>>,
@@ -629,6 +643,87 @@ mod tests {
             unit: CurrencyUnit::Msat,
             ..base.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn mint_info_prefetch_is_scoped_to_each_wallet_sharing_the_listing() {
+        let db = create_test_db().await;
+        let sat = test_keyset();
+        let msat = msat_keyset(&sat);
+        let inactive = make_inactive_keyset();
+        let mock = Arc::new(MockMintConnector::new());
+        mock.mint_info.lock().unwrap().time = None;
+        mock.set_mint_keys_response(Ok(vec![
+            sat.clone(),
+            msat.clone(),
+            inactive.clone(),
+            make_expired_keyset(),
+        ]));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        let other = crate::wallet::WalletBuilder::new()
+            .mint_url(test_mint_url())
+            .unit(CurrencyUnit::Msat)
+            .localstore(db.clone())
+            .seed([7; 64])
+            .shared_client(mock.clone())
+            .metadata_cache(wallet.metadata_cache.clone())
+            .build()
+            .unwrap();
+
+        wallet.fetch_mint_info().await.unwrap();
+        wallet.load_mint_info().await.unwrap();
+        assert_eq!(mock.get_mint_keyset_requests(), vec![sat.id]);
+        assert!(wallet
+            .keyset_with_policy(inactive.id, KeysetLoadPolicy::CacheOnly)
+            .await
+            .is_err());
+        assert!(other
+            .active_keyset_with_policy(KeysetLoadPolicy::CacheOnly)
+            .await
+            .is_err());
+        assert_eq!(mock.get_mint_keyset_requests(), vec![sat.id]);
+
+        other.load_mint_info().await.unwrap();
+        assert_eq!(mock.get_mint_keyset_requests(), vec![sat.id, msat.id]);
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            other
+                .active_keyset_with_policy(KeysetLoadPolicy::CacheOnly)
+                .await
+                .unwrap()
+                .id,
+            msat.id
+        );
+        assert!(db.get_keys(&inactive.id).await.unwrap().is_none());
+        wallet.keyset(inactive.id).await.unwrap();
+        assert_eq!(
+            mock.get_mint_keyset_requests(),
+            vec![sat.id, msat.id, inactive.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_prefetch_leaves_mint_info_and_verified_active_keys_usable() {
+        let db = create_test_db().await;
+        let mock = Arc::new(MockMintConnector::new());
+        let preferred = test_keyset_with_fee(1);
+        let other = test_keyset_with_fee(2);
+        mock.set_mint_keys_response(Ok(vec![other.clone(), preferred.clone()]));
+        mock.set_mint_keyset_override(Some(preferred.clone()));
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+
+        wallet.load_mint_info().await.unwrap();
+        // Repeated cached `load_mint_info` calls must not retry a failed
+        // prefetch for the same listing version.
+        wallet.load_mint_info().await.unwrap();
+        assert_eq!(wallet.active_keyset().await.unwrap().id, preferred.id);
+        assert_eq!(
+            mock.get_mint_keyset_requests(),
+            vec![preferred.id, other.id]
+        );
+        assert!(db.get_keys(&other.id).await.unwrap().is_none());
+        mock.set_mint_keyset_override(None);
+        assert_eq!(wallet.keyset(other.id).await.unwrap().keys, other.keys);
     }
 
     #[tokio::test]
