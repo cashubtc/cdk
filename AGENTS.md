@@ -43,13 +43,19 @@ just mint-test       # Run the full integration test suite against the environme
 
 ## Build / Check / Test / Lint Commands
 
+If `cargo` is not on `PATH` (e.g., non-interactive shells that skip `.envrc`),
+prefix commands with `nix develop -c ...`. For formatting, prefer nightly
+`rustfmt` (`nix develop .#nightly -c cargo fmt ...`, or `cargo +nightly fmt`
+with rustup) so `rustfmt.toml`'s nightly options are applied cleanly without
+stable `rustfmt` warning spam.
+
 ```bash
 # Build
 cargo build --workspace --all-targets          # or: just build (alias: just b)
 cargo check --workspace --all-targets          # or: just check (alias: just c)
 
 # Lint
-cargo fmt --all -- --check                     # format check
+nix develop .#nightly -c cargo fmt --all -- --check    # format check (or: cargo +nightly fmt --all -- --check)
 cargo clippy --workspace --all-targets -- -D warnings  # or: just clippy
 typos                                          # spell checker
 
@@ -105,7 +111,7 @@ These are enforced workspace-wide:
 - 4-space indentation
 - `imports_granularity = "Module"` -- merge imports from same module
 - `group_imports = "StdExternalCrate"` -- blank lines between std/external/local groups
-- Run `cargo fmt --all` before committing
+- Run `nix develop .#nightly -c cargo fmt --all` (or `cargo +nightly fmt --all`) before committing
 
 ### Import Order
 
