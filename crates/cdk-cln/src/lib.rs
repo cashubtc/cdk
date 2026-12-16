@@ -170,7 +170,19 @@ impl MintPayment for Cln {
                 is_active.store(true, Ordering::SeqCst);
                 tracing::debug!("CLN: Stream is now active, waiting for invoice events with lastpay_index: {:?}", last_pay_idx);
 
+                // The index of an invoice is stored once the consumer asks for
+                // the next event, so a crash before the mint handled it
+                // replays the invoice instead of skipping it.
+                let mut persisted_idx = None;
                 loop {
+                    if last_pay_idx != persisted_idx {
+                        if let Some(pay_index) = last_pay_idx {
+                            if let Err(e) = advance_last_pay_index(&kv_store, pay_index).await {
+                                tracing::warn!("CLN: Failed to store last pay index {}: {}", pay_index, e);
+                            }
+                        }
+                        persisted_idx = last_pay_idx;
+                    }
                     tokio::select! {
                         _ = cancel_token.cancelled() => {
                             // Set the stream as inactive
@@ -223,22 +235,6 @@ impl MintPayment for Cln {
                             last_pay_idx = wait_any_response.pay_index;
                             tracing::debug!("CLN: Updated last_pay_idx to {:?}", last_pay_idx);
 
-
-                            // Store the updated pay index in KV store for persistence
-                            if let Some(pay_index) = last_pay_idx {
-                                let index_str = pay_index.to_string();
-                                if let Ok(mut tx) = kv_store.begin_transaction().await {
-                                    if let Err(e) = tx.kv_write(CLN_KV_PRIMARY_NAMESPACE, CLN_KV_SECONDARY_NAMESPACE, LAST_PAY_INDEX_KV_KEY, index_str.as_bytes()).await {
-                                        tracing::warn!("CLN: Failed to write last pay index {} to KV store: {}", pay_index, e);
-                                    } else if let Err(e) = tx.commit().await {
-                                        tracing::warn!("CLN: Failed to commit last pay index {} to KV store: {}", pay_index, e);
-                                    } else {
-                                        tracing::debug!("CLN: Stored last pay index {} in KV store", pay_index);
-                                    }
-                                } else {
-                                    tracing::warn!("CLN: Failed to begin KV transaction for storing pay index {}", pay_index);
-                                }
-                            }
 
                             let payment_hash = wait_any_response.payment_hash;
                             tracing::debug!("CLN: Payment hash: {}", payment_hash);
@@ -1414,6 +1410,82 @@ fn xpay_error_is_explicit_terminal_failure(error: &cln_rpc::RpcError) -> bool {
     )
 }
 
+/// Attempts before giving up on storing the pay index under contention.
+const LAST_PAY_INDEX_WRITE_ATTEMPTS: usize = 8;
+
+/// Moves the stored `last_pay_index` forward to `pay_index`.
+///
+/// Every mint replica follows the same CLN node and stores the index it
+/// reached. A replica that lags behind must not move the shared index back,
+/// so the write only happens while the stored value is lower, checked and
+/// written atomically. Returns `true` when this call stored `pay_index`.
+async fn advance_last_pay_index(kv_store: &DynKVStore, pay_index: u64) -> Result<bool, Error> {
+    let replacement = pay_index.to_string();
+    for _ in 0..LAST_PAY_INDEX_WRITE_ATTEMPTS {
+        let mut tx = kv_store
+            .begin_transaction()
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        let current = tx
+            .kv_read(
+                CLN_KV_PRIMARY_NAMESPACE,
+                CLN_KV_SECONDARY_NAMESPACE,
+                LAST_PAY_INDEX_KV_KEY,
+            )
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        let stored = current
+            .as_deref()
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<u64>().ok());
+
+        let written = match (current, stored) {
+            (_, Some(stored)) if stored >= pay_index => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Error::Database(e.to_string()))?;
+                return Ok(false);
+            }
+            (None, _) => tx
+                .kv_write_if_absent(
+                    CLN_KV_PRIMARY_NAMESPACE,
+                    CLN_KV_SECONDARY_NAMESPACE,
+                    LAST_PAY_INDEX_KV_KEY,
+                    replacement.as_bytes(),
+                )
+                .await
+                .map_err(|e| Error::Database(e.to_string()))?,
+            // A lower or unreadable value is replaced only if no other
+            // replica changed it since it was read.
+            (Some(expected), _) => tx
+                .kv_write_if_equals(
+                    CLN_KV_PRIMARY_NAMESPACE,
+                    CLN_KV_SECONDARY_NAMESPACE,
+                    LAST_PAY_INDEX_KV_KEY,
+                    &expected,
+                    replacement.as_bytes(),
+                )
+                .await
+                .map_err(|e| Error::Database(e.to_string()))?,
+        };
+
+        if written {
+            tx.commit()
+                .await
+                .map_err(|e| Error::Database(e.to_string()))?;
+            tracing::debug!("CLN: Stored last pay index {} in KV store", pay_index);
+            return Ok(true);
+        }
+        tx.rollback()
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+    }
+
+    Err(Error::Database(format!(
+        "last pay index {pay_index} kept changing under concurrent writers"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
@@ -1825,11 +1897,14 @@ mod tests {
             let (event, ()) = tokio::join!(stream.next(), send_paid_invoice(&mut connection, 41));
             assert!(matches!(event, Some(Event::PaymentReceived(_))));
             assert!(cln.is_payment_event_stream_active());
-            assert_eq!(cln.get_last_pay_index().await.unwrap(), Some(42));
+            // The index is stored only once the consumer asks for the next
+            // event, so an invoice the mint never handled is replayed.
+            assert_eq!(cln.get_last_pay_index().await.unwrap(), Some(41));
 
             // Simulate CLN going away while waitanyinvoice is outstanding.
             let (event, ()) = tokio::join!(stream.next(), async {
                 receive_wait_request(&mut connection, 42).await;
+                assert_eq!(cln.get_last_pay_index().await.unwrap(), Some(42));
                 drop(connection);
                 drop(listener);
                 std::fs::remove_file(&socket.0).unwrap();
@@ -1859,7 +1934,7 @@ mod tests {
                 event => panic!("expected a payment after reconnect, got {event:?}"),
             }
             assert!(cln.is_payment_event_stream_active());
-            assert_eq!(cln.get_last_pay_index().await.unwrap(), Some(43));
+            assert_eq!(cln.get_last_pay_index().await.unwrap(), Some(42));
 
             cln.cancel_payment_event_stream();
             assert!(stream.next().await.is_none());
@@ -1872,6 +1947,88 @@ mod tests {
     fn test_invoice() -> Bolt11Invoice {
         Bolt11Invoice::from_str("lnbc100n1pnvpufspp5djn8hrq49r8cghwye9kqw752qjncwyfnrprhprpqk43mwcy4yfsqdq5g9kxy7fqd9h8vmmfvdjscqzzsxqyz5vqsp5uhpjt36rj75pl7jq2sshaukzfkt7uulj456s4mh7uy7l6vx7lvxs9qxpqysgqedwz08acmqwtk8g4vkwm2w78suwt2qyzz6jkkwcgrjm3r3hs6fskyhvud4fan3keru7emjm8ygqpcrwtlmhfjfmer3afs5hhwamgr4cqtactdq")
             .expect("test invoice must parse")
+    }
+
+    async fn stored_last_pay_index(kv_store: &DynKVStore) -> Option<Vec<u8>> {
+        kv_store
+            .kv_read(
+                CLN_KV_PRIMARY_NAMESPACE,
+                CLN_KV_SECONDARY_NAMESPACE,
+                LAST_PAY_INDEX_KV_KEY,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn last_pay_index_only_moves_forward() {
+        let kv_store: DynKVStore = Arc::new(MemoryKvStore::default());
+
+        assert!(advance_last_pay_index(&kv_store, 10).await.unwrap());
+        assert_eq!(stored_last_pay_index(&kv_store).await, Some(b"10".to_vec()));
+
+        // A replica that lags behind reports an older index.
+        assert!(!advance_last_pay_index(&kv_store, 9).await.unwrap());
+        assert!(!advance_last_pay_index(&kv_store, 10).await.unwrap());
+        assert_eq!(stored_last_pay_index(&kv_store).await, Some(b"10".to_vec()));
+
+        assert!(advance_last_pay_index(&kv_store, 12).await.unwrap());
+        assert_eq!(stored_last_pay_index(&kv_store).await, Some(b"12".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn last_pay_index_replaces_an_unreadable_value() {
+        let kv_store: DynKVStore = Arc::new(MemoryKvStore::default());
+        let mut tx = kv_store.begin_transaction().await.unwrap();
+        tx.kv_write(
+            CLN_KV_PRIMARY_NAMESPACE,
+            CLN_KV_SECONDARY_NAMESPACE,
+            LAST_PAY_INDEX_KV_KEY,
+            b"not-a-number",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert!(advance_last_pay_index(&kv_store, 3).await.unwrap());
+        assert_eq!(stored_last_pay_index(&kv_store).await, Some(b"3".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn lagging_replica_stream_does_not_rewind_shared_index() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let socket = TestRpcSocket::new();
+            let listener = UnixListener::bind(&socket.0).unwrap();
+            let kv_store: DynKVStore = Arc::new(MemoryKvStore::default());
+            let mut lagging = test_cln_with_kv(kv_store.clone());
+            lagging.rpc_socket = socket.0.clone();
+            assert!(advance_last_pay_index(&kv_store, 41).await.unwrap());
+
+            let mut stream = lagging.wait_payment_event().await.unwrap();
+            let (connection, _) = listener.accept().await.unwrap();
+            let mut connection = Framed::new(connection, cln_rpc::codec::JsonCodec::default());
+
+            // Another replica handles later invoices while this stream still
+            // waits from index 41.
+            assert!(advance_last_pay_index(&kv_store, 50).await.unwrap());
+
+            let (event, ()) = tokio::join!(stream.next(), send_paid_invoice(&mut connection, 41));
+            assert!(matches!(event, Some(Event::PaymentReceived(_))));
+            assert_eq!(lagging.get_last_pay_index().await.unwrap(), Some(50));
+
+            // Asking for the next event stores this stream's index of 42,
+            // which must not replace the newer shared value.
+            let (_, request) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(200), stream.next()),
+                receive_wait_request(&mut connection, 42)
+            );
+            assert_eq!(request["params"]["lastpay_index"], 42);
+            assert_eq!(lagging.get_last_pay_index().await.unwrap(), Some(50));
+
+            lagging.cancel_payment_event_stream();
+        })
+        .await
+        .expect("lagging replica test must complete promptly");
     }
 
     #[tokio::test]

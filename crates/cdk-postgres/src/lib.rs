@@ -8,6 +8,7 @@ use cdk_sql_common::{SQLMintDatabase, SQLWalletDatabase};
 use tokio_postgres::NoTls;
 
 mod backend;
+mod bus;
 mod config;
 mod connection;
 mod db;
@@ -15,6 +16,7 @@ mod tls;
 mod value;
 
 pub use self::backend::PostgresBackend;
+pub use self::bus::{PgBus, MAX_NOTIFY_PAYLOAD};
 pub use self::config::PgConfig;
 pub use self::connection::{PostgresConnection, PostgresTransaction};
 
@@ -68,22 +70,50 @@ mod test {
 
     use super::*;
 
-    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+    fn test_db_config(schema: &str) -> String {
         let db_url = std::env::var("CDK_MINTD_DATABASE_URL")
             .or_else(|_| std::env::var("PG_DB_URL")) // Fallback for compatibility
-            .unwrap_or(
+            .unwrap_or_else(|_| {
                 "host=localhost user=cdk_user password=cdk_password dbname=cdk_mint port=5432"
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
+        format!("{db_url} schema={schema}")
+    }
 
-        let db_url = format!("{db_url} schema={test_id}");
-
-        MintPgDatabase::new(db_url.as_str())
+    async fn provide_mint_db(test_id: String) -> MintPgDatabase {
+        MintPgDatabase::new(test_db_config(&test_id).as_str())
             .await
             .expect("database")
     }
 
     mint_db_test!(provide_mint_db);
+
+    /// The stores ask the backend's connection and transaction types, so both
+    /// have to report the shared-access support.
+    #[test]
+    fn connections_report_shared_access() {
+        use cdk_sql_common::database::DatabaseExecutor;
+
+        assert!(<PostgresConnection as DatabaseExecutor>::supports_shared_access());
+        assert!(<PostgresConnection as DatabaseExecutor>::migration_lock_statement().is_some());
+        assert!(<PostgresTransaction as DatabaseExecutor>::supports_shared_access());
+        assert!(<PostgresTransaction as DatabaseExecutor>::migration_lock_statement().is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_auth_database_initialization_shares_one_migration_ledger() {
+        let schema = format!("test_auth_bootstrap_{}", uuid::Uuid::new_v4().simple());
+        let config = test_db_config(&schema);
+        let (first, second, third, fourth) = tokio::join!(
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+            MintPgAuthDatabase::new(config.as_str()),
+        );
+        for res in [first, second, third, fourth] {
+            res.expect("auth database initialization");
+        }
+    }
 
     #[tokio::test]
     async fn mint_pool_accepts_single_connection_configuration() {
