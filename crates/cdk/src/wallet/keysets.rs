@@ -396,8 +396,7 @@ impl Wallet {
             return false;
         }
 
-        // A v2 short ID cannot be decoded without its keyset, while a v1 ID
-        // decodes whether the wallet knows the keyset or not
+        // A v2 short ID needs its keyset to decode; a v1 ID decodes either way
         match token.proofs(&self.unit_keyset_infos(metadata)) {
             Ok(proofs) => proofs
                 .iter()
@@ -1372,6 +1371,11 @@ mod tests {
         keyset_b: Id,
     }
 
+    const KEYSET_VERSIONS: [nut02::KeySetVersion; 2] = [
+        nut02::KeySetVersion::Version00,
+        nut02::KeySetVersion::Version01,
+    ];
+
     /// Give `keyset` an ID of `version` derived from its keys.
     fn with_id_version(mut keyset: KeySet, version: nut02::KeySetVersion) -> KeySet {
         keyset.id = match version {
@@ -1439,65 +1443,38 @@ mod tests {
 
     #[tokio::test]
     async fn receive_token_from_keyset_added_after_last_fetch() {
-        for version in [
-            nut02::KeySetVersion::Version00,
-            nut02::KeySetVersion::Version01,
-        ] {
+        for version in KEYSET_VERSIONS {
             let RotatedMint {
                 wallet, keyset_b, ..
             } = wallet_before_keyset_rotation(version, CurrencyUnit::Sat).await;
 
-            let token = Token::new(
-                test_mint_url(),
-                vec![test_proof(keyset_b, 2)],
-                None,
-                CurrencyUnit::Sat,
-            );
-
             let received = wallet
-                .receive(&token.to_string(), Default::default())
+                .receive(&token_on(keyset_b).to_string(), Default::default())
                 .await
                 .unwrap_or_else(|e| panic!("{version}: receive should succeed: {e}"));
             assert_eq!(received, Amount::from(2));
         }
     }
 
-    /// The mint had no sat keyset when the wallet fetched, so the wallet has
-    /// none for its unit when the token arrives.
+    /// The wallet has no keyset in its unit when the token arrives.
     #[tokio::test]
     async fn receive_token_from_keyset_in_unit_added_after_last_fetch() {
-        for version in [
-            nut02::KeySetVersion::Version00,
-            nut02::KeySetVersion::Version01,
-        ] {
+        for version in KEYSET_VERSIONS {
             let RotatedMint {
                 wallet, keyset_b, ..
             } = wallet_before_keyset_rotation(version, CurrencyUnit::Usd).await;
 
-            let token = Token::new(
-                test_mint_url(),
-                vec![test_proof(keyset_b, 2)],
-                None,
-                CurrencyUnit::Sat,
-            );
-
             let received = wallet
-                .receive(&token.to_string(), Default::default())
+                .receive(&token_on(keyset_b).to_string(), Default::default())
                 .await
                 .unwrap_or_else(|e| panic!("{version}: receive should succeed: {e}"));
             assert_eq!(received, Amount::from(2));
         }
     }
 
-    /// With the mint's keyset list down, a token on a keyset the wallet has
-    /// not saved fails with the mint's error, while one on a saved keyset
-    /// still decodes.
     #[tokio::test]
     async fn failed_refresh_is_returned_only_for_unknown_keyset() {
-        for version in [
-            nut02::KeySetVersion::Version00,
-            nut02::KeySetVersion::Version01,
-        ] {
+        for version in KEYSET_VERSIONS {
             let RotatedMint {
                 wallet,
                 mock,
@@ -1506,14 +1483,8 @@ mod tests {
             } = wallet_before_keyset_rotation(version, CurrencyUnit::Sat).await;
             mock.set_keysets_unavailable(true);
 
-            let unknown = Token::new(
-                test_mint_url(),
-                vec![test_proof(keyset_b, 2)],
-                None,
-                CurrencyUnit::Sat,
-            );
             let err = wallet
-                .receive(&unknown.to_string(), Default::default())
+                .receive(&token_on(keyset_b).to_string(), Default::default())
                 .await
                 .expect_err("keyset B cannot be fetched");
             assert!(
@@ -1523,15 +1494,9 @@ mod tests {
             assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
 
             // Expire the saved keysets so loading them tries the mint and fails
-            wallet.set_metadata_cache_ttl(Some(std::time::Duration::ZERO));
-            let known = Token::new(
-                test_mint_url(),
-                vec![test_proof(keyset_a, 2)],
-                None,
-                CurrencyUnit::Sat,
-            );
+            wallet.set_metadata_cache_ttl(Some(Duration::ZERO));
             wallet
-                .token_proofs(&known)
+                .token_proofs(&token_on(keyset_a))
                 .await
                 .unwrap_or_else(|e| panic!("{version}: saved keyset A should decode: {e}"));
         }
@@ -1559,15 +1524,8 @@ mod tests {
             ..
         } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
 
-        let token = Token::new(
-            test_mint_url(),
-            vec![test_proof(keyset_a, 2)],
-            None,
-            CurrencyUnit::Sat,
-        );
-
         wallet
-            .token_proofs(&token)
+            .token_proofs(&token_on(keyset_a))
             .await
             .expect("token should decode");
         assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 0);
@@ -1588,8 +1546,7 @@ mod tests {
             CurrencyUnit::Sat,
         );
 
-        // A refresh would find keyset B on this wallet's mint and resolve the
-        // short ID against the wrong mint
+        // Refreshing would wrongly resolve the short ID to keyset B on this wallet's mint
         let err = wallet
             .token_proofs(&token)
             .await
