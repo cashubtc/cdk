@@ -400,9 +400,13 @@ a 30 second TCP user timeout unless the connection string sets
 `keepalives_idle` or `tcp_user_timeout` (in seconds).
 
 With PostgreSQL, mint replicas renew a recovery lease for swaps while the
-signatory is working. A surviving replica periodically recovers abandoned
-swaps after their leases expire. Use the same lease-aware build on every
-replica sharing the database.
+signatory is working, and for melts while the payment is in flight. A surviving
+replica periodically recovers abandoned swaps after their leases expire, and
+every 30 seconds checks melts that no replica holds a lease for: it finalizes a
+payment the backend reports paid and returns the inputs of one it reports
+failed. A melt whose outcome the backend cannot report stays pending and is
+logged once per replica. Use the same lease-aware build on every replica sharing
+the database.
 
 Use the same Redis HTTP cache on each replica when clients need to replay a
 cached NUT-19 request through a different replica. Redis calls time out after

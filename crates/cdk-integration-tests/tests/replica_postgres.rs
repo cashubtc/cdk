@@ -902,3 +902,79 @@ async fn quote_paid_on_one_replica_reaches_a_subscriber_on_another() -> Result<(
     mint_b.stop().await?;
     Ok(())
 }
+
+/// A running replica settles a melt whose owner stopped in the middle of the
+/// payment, without a restart and without anyone asking for the quote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a PostgreSQL test database"]
+async fn running_peer_settles_a_melt_its_owner_abandoned() -> Result<()> {
+    let config = fresh_schema("replica_melt_abandoned")?;
+    let backend = Arc::new(GatedBackend {
+        inner: fake_wallet(),
+        dispatch_gate: Arc::new(Notify::new()),
+        dispatch_entered: Arc::new(Notify::new()),
+        check_status: StdMutex::new(MeltQuoteState::Pending),
+    });
+    let db_a = Arc::new(MintPgDatabase::new(config.as_str()).await?);
+    let db_b = Arc::new(MintPgDatabase::new(config.as_str()).await?);
+    let owner = build_mint(db_a, "http://replica", backend.clone()).await?;
+    let peer = build_mint(db_b, "http://replica", backend.clone()).await?;
+    owner.set_quote_ttl(QuoteTTL::new(10_000, 10_000)).await?;
+    owner.start().await?;
+    peer.start().await?;
+
+    let proofs = mint_proofs(&owner, Amount::from(1_000)).await?;
+    let input_ys = proofs.ys()?;
+    let quote_id = owner
+        .get_melt_quote(MeltQuoteRequest::Bolt11(MeltQuoteBolt11Request {
+            request: create_fake_invoice(100_000, String::new()),
+            unit: CurrencyUnit::Sat,
+            options: None,
+        }))
+        .await?
+        .quote()
+        .context("single quote")?
+        .clone();
+    let entered = backend.dispatch_entered.notified();
+    let melt = owner
+        .melt(&MeltRequest::new(quote_id.clone(), proofs, None))
+        .await?;
+    timeout(Duration::from_secs(10), entered).await?;
+
+    // The owner stops while the payment is in flight: its drain gives up at
+    // once and releases the melt's lease, leaving the saga for a peer.
+    owner.stop_with_timeout(Duration::from_millis(100)).await?;
+    drop(melt);
+    *backend.check_status.lock().expect("status lock") = MeltQuoteState::Failed;
+
+    // Nobody asks the peer about the quote; its periodic recovery has to
+    // find the melt, see the failed payment and return the inputs.
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let states = peer.localstore().get_proofs_states(&input_ys).await?;
+            if states.iter().all(Option::is_none) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .context("the running peer never settled the abandoned melt")??;
+    let quote = peer
+        .localstore()
+        .get_melt_quote(&quote_id)
+        .await?
+        .context("quote")?;
+    ensure!(
+        quote.state == MeltQuoteState::Unpaid,
+        "quote is {}",
+        quote.state
+    );
+    ensure!(peer
+        .localstore()
+        .get_incomplete_sagas(OperationKind::Melt)
+        .await?
+        .is_empty());
+    peer.stop().await?;
+    Ok(())
+}
