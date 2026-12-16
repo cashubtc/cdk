@@ -239,6 +239,8 @@ test:
 
   # Unit/lib tests always run from source (not included in the nextest archive)
   cargo test --lib --workspace --exclude cdk-postgres
+  cargo test --tests -p cdk-http-client
+  cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
 
   # Run the mint integration test (from the pre-built nextest archive when
@@ -253,6 +255,8 @@ test-units:
     cd {{invocation_directory()}}
   fi
   cargo test --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests
+  cargo test --tests -p cdk-http-client
+  cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
 
   # run doc tests
@@ -274,6 +278,8 @@ coverage:
   # Run unit tests with coverage (all workspace crates including cdk-postgres)
   echo "Running unit tests coverage..."
   cargo llvm-cov --no-report --lib --workspace --exclude cdk-integration-tests
+  cargo llvm-cov --no-report --tests -p cdk-http-client
+  cargo llvm-cov --no-report --bins -p cdk-cli
   cargo llvm-cov --no-report --tests -p cdk-mint-rpc
 
   # Run cdk-nostr tests with all features; its npubcash/nwc modules are
@@ -284,10 +290,18 @@ coverage:
   # Run pure integration tests with coverage (memory backend)
   echo "Running pure integration tests coverage (memory)..."
   CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test integration_tests_pure
+  CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test test_swap_flow -- --test-threads 1
+  CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test wallet_saga -- --test-threads 1
 
   # Run pure integration tests with coverage (sqlite backend)
   echo "Running pure integration tests coverage (sqlite)..."
   CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test integration_tests_pure
+  CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test test_swap_flow -- --test-threads 1
+  CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test wallet_saga -- --test-threads 1
+
+  # Run mint integration tests with coverage
+  echo "Running mint integration tests coverage..."
+  cargo llvm-cov --no-report -p cdk-integration-tests --test mint
 
   # Run NWC e2e tests with coverage (requires nostr-rs-relay on PATH)
   echo "Running NWC e2e tests coverage (memory)..."
@@ -421,11 +435,7 @@ mutants-all:
   cargo mutants -vV
 
 # Quick mutation test for current work (alias for mutants-diff)
-mutants-quick:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  echo "Running mutations on changed files since HEAD..."
-  cargo mutants --in-diff HEAD -vV
+alias mutants-quick := mutants-diff
 
 # Fuzzing Commands
 
@@ -784,7 +794,7 @@ run-examples:
   cargo r --example p2pk
   cargo r --example mint-token
   cargo r --example melt-token
-  cargo r --example proof_selection
+  cargo r --example proof-selection
   cargo r --example wallet
 
 check-wasm *ARGS="--target wasm32-unknown-unknown":

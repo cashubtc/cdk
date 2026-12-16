@@ -327,7 +327,7 @@ fi
 
 # Run cargo test
 if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
-    echo "Running regtest test with CLN mint and CLN client"
+    echo "Running regtest test with CLN mint and LND client"
     export CDK_TEST_LIGHTNING_CLIENT="lnd"
     run_test regtest
     if [ $? -ne 0 ]; then
@@ -335,7 +335,7 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
         exit 1
     fi
 
-    echo "Running happy_path_mint_wallet test with CLN mint and CLN client"
+    echo "Running happy_path_mint_wallet test with CLN mint and LND client"
     run_test happy_path_mint_wallet -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "happy_path_mint_wallet with cln mint test failed, exiting"
@@ -365,7 +365,7 @@ fi
 
 if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with CLN mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest with cln mint test failed, exiting"
         exit 1
@@ -396,9 +396,9 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
     fi
 fi
 
-if [[ "$SUITE" == "all" || "$SUITE" == "onchain" ]]; then
+if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with LND mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest test with LND mint failed, exiting"
         exit 1
@@ -407,10 +407,8 @@ fi
 
 
 
-if [[ "$SUITE" != "onchain" ]]; then
-    export CDK_TEST_MINT_URL="http://127.0.0.1:8089"
-    wait_for_http_ready "$CDK_TEST_MINT_URL/v1/info" 100 ensure_regtest_running || exit 1
-fi
+export CDK_TEST_MINT_URL="http://127.0.0.1:8089"
+wait_for_http_ready "$CDK_TEST_MINT_URL/v1/info" 100 ensure_regtest_running || exit 1
 
 
 if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
@@ -439,9 +437,9 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
     fi
 fi
 
-if [[ "$SUITE" == "all" || "$SUITE" == "onchain" ]]; then
+if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with LDK mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest test with LDK mint failed, exiting"
         exit 1

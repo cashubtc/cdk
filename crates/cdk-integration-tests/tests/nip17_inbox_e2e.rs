@@ -183,6 +183,11 @@ async fn recv_until(
 #[tokio::test]
 async fn nip17_inbox_receives_unwrapped_rumor_and_survives_restart() {
     let Some(relay) = NostrRelay::start() else {
+        // In CI a missing relay means a broken devShell — fail loudly
+        // instead of silently passing.
+        if std::env::var("CI").is_ok() {
+            panic!("nostr-rs-relay not on PATH in CI; the regtest devShell must provide it");
+        }
         eprintln!("nostr-rs-relay not on PATH; skipping nip17_inbox_e2e");
         return;
     };
