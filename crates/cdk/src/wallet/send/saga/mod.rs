@@ -629,8 +629,9 @@ impl<'a> SendSaga<'a, Initial> {
                 let fallback_id = all_keysets
                     .iter()
                     .filter(|k| !k.is_expired())
-                    .min_by_key(|k| k.input_fee_ppk)
+                    .min_by_key(|k| k.keyset.input_fee_ppk)
                     .ok_or(Error::ExpiredKeyset)?
+                    .keyset
                     .id;
                 SplitBasis {
                     id: fallback_id,

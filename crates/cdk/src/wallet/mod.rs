@@ -86,7 +86,7 @@ pub use builder::WalletBuilder;
 pub use cdk_common::wallet as types;
 pub use cdk_common::wallet::{
     MeltPrepareOptions, NUT13Options, P2PKLockedProofSendMode, ReceiveOptions, SendMemo,
-    SendOptions,
+    SendOptions, WalletKeySetInfo,
 };
 pub use melt::{MeltConfirmOptions, MeltOutcome, PendingMelt, PreparedMelt};
 pub use mint_connector::transport::Transport as HttpTransport;
@@ -1335,15 +1335,15 @@ mod tests {
         }
     }
 
-    fn test_keyset_info() -> KeySetInfo {
+    fn test_keyset_info() -> WalletKeySetInfo {
         let keyset = test_keyset();
-        KeySetInfo {
+        WalletKeySetInfo::listed(KeySetInfo {
             id: keyset.id,
             unit: keyset.unit.clone(),
             active: true,
             input_fee_ppk: keyset.input_fee_ppk,
             final_expiry: keyset.final_expiry,
-        }
+        })
     }
 
     /// Wallet over a database holding the mint row, with `stored` as its mint
@@ -2043,20 +2043,20 @@ mod tests {
         db.add_mint_keysets(
             test_mint_url(),
             vec![
-                KeySetInfo {
+                WalletKeySetInfo::listed(KeySetInfo {
                     id: active.id,
                     unit: active.unit.clone(),
                     active: true,
                     input_fee_ppk: 100,
                     final_expiry: None,
-                },
-                KeySetInfo {
+                }),
+                WalletKeySetInfo::listed(KeySetInfo {
                     id: inactive_id,
                     unit: active.unit.clone(),
                     active: false,
                     input_fee_ppk: 1500,
                     final_expiry: None,
-                },
+                }),
             ],
         )
         .await
