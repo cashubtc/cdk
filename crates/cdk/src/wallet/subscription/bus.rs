@@ -40,6 +40,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 /// carrying notifications, whether or not the mint sent any.
 const HEALTHY_FOR: Duration = MAX_BACKOFF;
 
+/// How long the bus polls before it asks a mint that served no stream whether
+/// it will serve one now.
+///
+/// A browser cannot read the status of the refusal, so a mint that is only at
+/// capacity looks exactly like one with no websocket route, and the refusal
+/// cannot be final. A mint that really has none pays one handshake per
+/// interval.
+const STREAM_UNSUPPORTED_REPROBE: Duration = Duration::from_millis(300_000);
+
 /// The wallet's connection to one mint, carrying its notifications into this
 /// process and nothing outward.
 #[derive(Debug)]
@@ -80,7 +89,8 @@ fn permanent(err: &PubsubError) -> bool {
 }
 
 /// A stream attempt that failed, and the gap before the next one is worth
-/// taking.
+/// taking. A mint that served no stream at all takes one of these too, over
+/// [`STREAM_UNSUPPORTED_REPROBE`].
 ///
 /// A deadline rather than a count of poll wake-ups, because the loop parks on
 /// demand: a wallet with nothing subscribed wakes for nothing, and a gap
@@ -119,12 +129,19 @@ async fn supervise(
     let mut poll_supported = true;
     let mut backoff = INITIAL_BACKOFF;
     let mut retry: Option<Retry> = None;
+    let mut reprobe: Option<Retry> = None;
 
     let stop = shutdown.clone().wait();
     tokio::pin!(stop);
 
     loop {
-        if !stream_supported && !poll_supported {
+        if reprobe.as_ref().is_some_and(Retry::due) {
+            reprobe = None;
+            retry = None;
+            stream_supported = true;
+        }
+
+        if !stream_supported && reprobe.is_none() && !poll_supported {
             tracing::warn!("The mint serves notifications neither way; giving up");
             return;
         }
@@ -144,6 +161,16 @@ async fn supervise(
                 Outcome::Done => {
                     backoff = INITIAL_BACKOFF;
                     retry = None;
+                }
+                Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. }
+                    if matches!(&err, PubsubError::NotSupported) =>
+                {
+                    tracing::debug!("Falling back to polling the mint for now: {err}");
+                    stream_supported = false;
+                    reprobe = Some(Retry {
+                        failed_at: Instant::now(),
+                        after: STREAM_UNSUPPORTED_REPROBE,
+                    });
                 }
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. } if permanent(&err) => {
                     tracing::debug!("Falling back to polling the mint: {err}");
@@ -173,7 +200,7 @@ async fn supervise(
         }
 
         if poll_supported {
-            let wanted = demand.topics();
+            let wanted: Vec<_> = demand.topics().keys().cloned().collect();
             let polled = tokio::select! {
                 biased;
                 _ = &mut stop => return,
@@ -328,7 +355,7 @@ mod tests {
         assert_eq!(harness.polls(), 1);
     }
 
-    /// A mint serving no websocket is asked once, then polled.
+    /// A mint serving no websocket is polled, and not asked again for a while.
     #[tokio::test(start_paused = true)]
     async fn falls_back_to_polling_when_the_mint_serves_no_websocket() {
         let harness = Harness::new();
@@ -346,6 +373,31 @@ mod tests {
             "a mint that serves no websocket must not be asked twice"
         );
         assert!(harness.polls() >= 3, "polled {} times", harness.polls());
+    }
+
+    /// A mint that served no stream is asked again once the reprobe elapses.
+    ///
+    /// A wallet in a browser cannot tell a mint with no websocket route from
+    /// one that was merely full, so it must not retire the stream for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_mint_that_served_no_stream_is_asked_again_much_later() {
+        let harness = Harness::new();
+        let _subscription = harness.subscribe();
+
+        settle().await;
+        assert_eq!(harness.streams(), 1, "the first attempt is immediate");
+
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE / 2).await;
+        settle().await;
+        assert_eq!(
+            harness.streams(),
+            1,
+            "the mint was dialled again before the reprobe elapsed"
+        );
+
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE).await;
+        settle().await;
+        assert_eq!(harness.streams(), 2, "the mint was never asked again");
     }
 
     /// A terminal failure is never retried, however long the bus runs.

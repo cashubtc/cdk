@@ -109,12 +109,29 @@ pub(crate) async fn get_keysets(
     Ok(Json(state.mint.keysets()))
 }
 
+/// Refuses a connection the mint has no slot for before the upgrade, so the
+/// client reads a plain HTTP error instead of a socket closed a moment later.
+///
+/// The slot is claimed before the auth check, because the permit returns on an
+/// error path and a blind-auth token does not. A client that burns a token and
+/// then reads the capacity refusal pays one more token on every retry, and the
+/// unauthenticated client this order lets through holds the slot only for the
+/// length of its own auth check.
 #[instrument(skip_all)]
 pub(crate) async fn ws_handler(
     auth: AuthHeader,
     State(state): State<MintState>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Response> {
+    let slot = state.claim_ws_connection().ok_or_else(|| {
+        tracing::warn!("Refusing a WebSocket connection, the mint is at capacity");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "websocket capacity reached",
+        )
+            .into_response()
+    })?;
+
     state
         .mint
         .verify_auth(
@@ -128,7 +145,10 @@ pub(crate) async fn ws_handler(
     // stopped mint refuses it and a stopping mint can close it.
     let connection = state.mint.track_connection().map_err(into_response)?;
 
-    Ok(ws.on_upgrade(|ws| main_websocket(ws, state, connection)))
+    Ok(ws.on_upgrade(move |ws| async move {
+        let _slot = slot;
+        main_websocket(ws, state, connection).await
+    }))
 }
 
 /// Check whether a proof is spent already or is pending in a transaction

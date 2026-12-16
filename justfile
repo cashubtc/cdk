@@ -301,6 +301,7 @@ coverage:
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_connector_direct
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_connector_http
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_ws_shutdown
+  cargo llvm-cov --no-report -p cdk-integration-tests --test mint_ws_limits
 
   # Generate report
   echo "Generating coverage report..."
@@ -326,6 +327,7 @@ test-pure db="memory":
       run_test mint_connector_direct -j 1
       run_test mint_connector_http -j 1
       run_test mint_ws_shutdown -j 1
+      run_test mint_ws_limits -j 1
     fi
   else
     # Run pure integration tests (cargo test will only build what's needed for the test)
@@ -344,6 +346,7 @@ test-pure db="memory":
       cargo test -p cdk-integration-tests --test mint_connector_direct -- --test-threads 1
       cargo test -p cdk-integration-tests --test mint_connector_http -- --test-threads 1
       cargo test -p cdk-integration-tests --test mint_ws_shutdown -- --test-threads 1
+      cargo test -p cdk-integration-tests --test mint_ws_limits -- --test-threads 1
     fi
   fi
 

@@ -18,11 +18,12 @@ use tokio::sync::{mpsc, watch};
 use crate::MintState;
 
 mod error;
+mod limits;
 mod subscribe;
 mod unsubscribe;
 
-pub(crate) const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
-pub(crate) const MAX_FILTERS_PER_SUBSCRIPTION: usize = 1000;
+pub(crate) use limits::{WsConnectionGuard, WsConnectionLimiter};
+pub use limits::{WsLimits, WsLimitsError, WsLimitsField};
 
 /// How many notifications a connection queues for its client. A subscription
 /// forwarder drops what does not fit, except while the connection is closing.
@@ -396,12 +397,14 @@ mod tests {
     use cdk::mint::{Mint, QuoteId};
     use cdk::nuts::nut02::KeySetVersion;
     use cdk::nuts::nut17::{MAX_CUSTOM_KIND_LEN, MAX_FILTER_LEN, MAX_SUBSCRIPTION_ID_LEN};
-    use cdk::nuts::{CurrencyUnit, MintInfo, SecretKey, State};
+    use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
+    use cdk::nuts::{AuthRequired, CurrencyUnit, MintInfo, SecretKey, State};
     use cdk::subscription::{Params, SubId};
     use cdk::ws::WsUnsubscribeRequest;
+    use cdk_common::database::MintAuthDatabase;
     use cdk_signatory::db_signatory::DbSignatory;
     use cdk_signatory::signatory::{RotateKeyArguments, Signatory};
-    use cdk_sqlite::mint::memory;
+    use cdk_sqlite::mint::{memory, MintSqliteAuthDatabase, MintSqliteDatabase};
 
     use super::*;
     use crate::cache::HttpCache;
@@ -660,7 +663,7 @@ mod tests {
         }
     }
 
-    async fn create_test_mint_with_limits(max_inputs: usize, max_outputs: usize) -> Arc<Mint> {
+    async fn test_mint_backing() -> (Arc<MintSqliteDatabase>, Arc<DbSignatory>) {
         let localstore = Arc::new(memory::empty().await.expect("in-memory db"));
 
         let seed = [0u8; 32];
@@ -692,6 +695,12 @@ mod tests {
                 .expect("rotate keyset");
         }
 
+        (localstore, signatory)
+    }
+
+    async fn create_test_mint_with_limits(max_inputs: usize, max_outputs: usize) -> Arc<Mint> {
+        let (localstore, signatory) = test_mint_backing().await;
+
         Arc::new(
             Mint::new(
                 MintInfo::default(),
@@ -710,6 +719,43 @@ mod tests {
         create_test_mint_with_limits(1000, 1000).await
     }
 
+    /// A mint whose websocket route needs clear auth, so a request without the
+    /// header fails the auth check with no token and no identity provider.
+    async fn create_test_mint_with_protected_ws() -> Arc<Mint> {
+        let (localstore, signatory) = test_mint_backing().await;
+        let auth_localstore = Arc::new(
+            MintSqliteAuthDatabase::new(":memory:")
+                .await
+                .expect("in-memory auth db"),
+        );
+
+        let mut tx = auth_localstore
+            .begin_transaction()
+            .await
+            .expect("an auth transaction");
+        tx.add_protected_endpoints(HashMap::from([(
+            ProtectedEndpoint::new(Method::Get, RoutePath::Ws),
+            AuthRequired::Clear,
+        )]))
+        .await
+        .expect("protect the websocket route");
+        tx.commit().await.expect("commit the protected endpoint");
+
+        Arc::new(
+            Mint::new_with_auth(
+                MintInfo::default(),
+                signatory,
+                localstore,
+                auth_localstore,
+                HashMap::new(),
+                1000,
+                1000,
+            )
+            .await
+            .expect("mint with auth"),
+        )
+    }
+
     fn make_params(sub_id: &str) -> Params {
         // A non-empty filter is required so the subscription is registered in
         // the TopicTree and the internal channel stays open.  Without a filter
@@ -723,17 +769,18 @@ mod tests {
     }
 
     fn make_context(mint: Arc<Mint>) -> WsContext {
-        make_context_with_queue(mint).0
+        make_context_with_limits(mint, WsLimits::default()).0
     }
 
     /// The receiving end of a connection's notification queue.
     type Queue = mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>;
 
     /// A context together with the receiving end of its notification queue.
-    fn make_context_with_queue(mint: Arc<Mint>) -> (WsContext, Queue) {
+    fn make_context_with_limits(mint: Arc<Mint>, limits: WsLimits) -> (WsContext, Queue) {
         let state = MintState {
             mint,
             cache: Arc::new(HttpCache::default()),
+            ws_limiter: Arc::new(WsConnectionLimiter::new(limits)),
         };
         let (publisher, receiver) = mpsc::channel(QUEUE_SIZE);
         let (flush, _) = watch::channel(false);
@@ -746,12 +793,24 @@ mod tests {
         (context, receiver)
     }
 
+    /// More notifications than a connection queues.
+    const PENDING: usize = QUEUE_SIZE * 2 + 50;
+
+    /// A context whose filter ceiling leaves room for [`PENDING`] proofs in
+    /// one subscription, so a queue test is not cut short by the ceiling.
+    fn make_context_for_pending(mint: Arc<Mint>) -> (WsContext, Queue) {
+        make_context_with_limits(
+            mint,
+            WsLimits {
+                max_filters_per_subscription: PENDING,
+                ..WsLimits::default()
+            },
+        )
+    }
+
     /// Subscribe to the state of `PENDING` proofs and publish each as spent
     /// without letting the forwarder run in between.
     async fn publish_more_than_the_queue_holds(mint: &Arc<Mint>, context: &mut WsContext) -> usize {
-        // More than the notifications a connection queues.
-        const PENDING: usize = QUEUE_SIZE * 2 + 50;
-
         let ys: Vec<_> = (0..PENDING)
             .map(|_| SecretKey::generate().public_key())
             .collect();
@@ -781,7 +840,7 @@ mod tests {
     #[tokio::test]
     async fn flush_delivers_more_notifications_than_the_queue_holds() {
         let mint = create_test_mint().await;
-        let (mut context, mut receiver) = make_context_with_queue(Arc::clone(&mint));
+        let (mut context, mut receiver) = make_context_for_pending(Arc::clone(&mint));
         let pending = publish_more_than_the_queue_holds(&mint, &mut context).await;
 
         let mut spent = 0;
@@ -811,7 +870,7 @@ mod tests {
     #[tokio::test]
     async fn forwarding_drops_what_the_queue_has_no_room_for() {
         let mint = create_test_mint().await;
-        let (mut context, mut receiver) = make_context_with_queue(Arc::clone(&mint));
+        let (mut context, mut receiver) = make_context_for_pending(Arc::clone(&mint));
         publish_more_than_the_queue_holds(&mint, &mut context).await;
 
         // Nothing takes from the queue here, as with a client that does not
@@ -926,11 +985,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_per_connection_subscription_count_limit() {
+        let cap = 2;
         let mint = create_test_mint().await;
         let pubsub = mint.pubsub_manager();
-        let mut context = make_context(mint);
+        let (mut context, _queue) = make_context_with_limits(
+            mint,
+            WsLimits {
+                max_subscriptions_per_connection: cap,
+                ..WsLimits::default()
+            },
+        );
 
-        for i in 0..MAX_SUBSCRIPTIONS_PER_CONNECTION {
+        for i in 0..cap {
             subscribe::handle(&mut context, make_params(&format!("sub-cap-{i}")))
                 .await
                 .expect("subscribe before cap should succeed");
@@ -939,25 +1005,43 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(
             pubsub.active_subscribers(),
-            MAX_SUBSCRIPTIONS_PER_CONNECTION,
+            cap,
             "should have subscribers up to the per-connection cap"
         );
 
-        let over_cap = subscribe::handle(
-            &mut context,
-            make_params(&format!("sub-cap-{MAX_SUBSCRIPTIONS_PER_CONNECTION}")),
-        )
-        .await;
+        let over_cap =
+            subscribe::handle(&mut context, make_params(&format!("sub-cap-{cap}"))).await;
 
-        assert!(
-            over_cap.is_err(),
-            "subscription over the per-connection cap should be rejected"
-        );
+        let err = over_cap.expect_err("subscription over the per-connection cap is rejected");
+        assert_eq!(WsErrorBody::from(err).code, -32000);
         assert_eq!(
             pubsub.active_subscribers(),
-            MAX_SUBSCRIPTIONS_PER_CONNECTION,
+            cap,
             "rejected subscription should not allocate a pub/sub subscriber"
         );
+    }
+
+    #[tokio::test]
+    async fn test_per_subscription_filter_count_limit() {
+        let mint = create_test_mint().await;
+        let (mut context, _queue) = make_context_with_limits(
+            mint,
+            WsLimits {
+                max_filters_per_subscription: 1,
+                ..WsLimits::default()
+            },
+        );
+
+        let params = Params {
+            kind: cdk::nuts::nut17::Kind::Bolt11MintQuote,
+            filters: (0..2).map(|_| QuoteId::new().to_string()).collect(),
+            id: Arc::new(SubId::from("sub-over-filters")),
+        };
+
+        let err = subscribe::handle(&mut context, params)
+            .await
+            .expect_err("subscription over the filter cap is rejected");
+        assert_eq!(WsErrorBody::from(err).code, -32602);
     }
 
     #[tokio::test]
@@ -1000,5 +1084,145 @@ mod tests {
             let body: WsErrorBody = err.into();
             assert_eq!(body.code, -32602, "{name} filter should be invalid params");
         }
+    }
+
+    /// Opens a websocket handshake and returns the status line plus the socket,
+    /// which has to stay open for the connection to keep holding its slot.
+    async fn handshake(addr: std::net::SocketAddr) -> (u16, tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the mint");
+        socket
+            .write_all(
+                format!(
+                    "GET /v1/ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send the handshake");
+
+        let mut response = [0u8; 15];
+        socket
+            .read_exact(&mut response)
+            .await
+            .expect("read the status line");
+        let status = String::from_utf8_lossy(&response[9..12])
+            .parse()
+            .expect("status code");
+
+        (status, socket)
+    }
+
+    fn ws_state(mint: Arc<Mint>, max_connections: usize) -> MintState {
+        MintState {
+            mint,
+            cache: Arc::new(HttpCache::default()),
+            ws_limiter: Arc::new(WsConnectionLimiter::new(WsLimits {
+                max_connections,
+                ..WsLimits::default()
+            })),
+        }
+    }
+
+    /// Serves the route on an ephemeral port, so a test drives the handler
+    /// through a real handshake and reads the status a client would read.
+    async fn serve_ws(state: MintState) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::routing::get;
+
+        let router = axum::Router::new()
+            .route("/v1/ws", get(crate::router_handlers::ws_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral port");
+        let addr = listener.local_addr().expect("listen address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve the router");
+        });
+
+        (addr, server)
+    }
+
+    /// The refusal has to be an HTTP error, so a client reads why it was turned
+    /// away instead of a socket closed right after a successful handshake.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_past_the_budget_is_refused_before_the_upgrade() {
+        let state = ws_state(create_test_mint().await, 1);
+        let (addr, server) = serve_ws(state).await;
+
+        let (accepted, _held) = handshake(addr).await;
+        assert_eq!(accepted, 101);
+
+        let (refused, _) = handshake(addr).await;
+        assert_eq!(refused, 503);
+
+        server.abort();
+    }
+
+    /// The mint burns a blind-auth token inside the auth check, and the client
+    /// cannot get that token back. A mint at capacity answers before the burn,
+    /// so a client that retries against a full mint keeps its tokens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_mint_answers_before_the_auth_check() {
+        let state = ws_state(create_test_mint_with_protected_ws().await, 1);
+        let _held = state.claim_ws_connection().expect("the only slot");
+        let (addr, server) = serve_ws(state.clone()).await;
+
+        let (refused, _) = handshake(addr).await;
+        assert_eq!(
+            refused, 503,
+            "an unauthenticated request past the budget read the auth error, so the check ran"
+        );
+
+        server.abort();
+    }
+
+    /// The permit comes back on the error path, which is what lets the claim
+    /// sit before the auth check at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_authentication_gives_the_slot_back() {
+        let state = ws_state(create_test_mint_with_protected_ws().await, 1);
+        let (addr, server) = serve_ws(state.clone()).await;
+
+        let (refused, _) = handshake(addr).await;
+        assert_eq!(refused, 400, "a request with no auth header is refused");
+
+        assert!(
+            state.claim_ws_connection().is_some(),
+            "the refused request kept its slot"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_router_is_not_built_from_limits_that_cannot_be_served() {
+        let mint = create_test_mint().await;
+
+        let err = crate::create_mint_router_with_custom_cache(
+            mint,
+            HttpCache::default(),
+            vec![],
+            false,
+            WsLimits {
+                max_connections: 0,
+                ..WsLimits::default()
+            },
+        )
+        .await
+        .expect_err("unservable limits must not build a router");
+
+        assert_eq!(
+            err.downcast_ref::<WsLimitsError>(),
+            Some(&WsLimitsError::Zero {
+                field: WsLimitsField::MaxConnections,
+            })
+        );
     }
 }

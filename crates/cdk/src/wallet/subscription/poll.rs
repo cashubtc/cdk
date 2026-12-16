@@ -3,8 +3,6 @@
 //! One pass asks the mint for the current state of every subscribed topic. It
 //! is the less efficient path, so the bus only takes it while no stream is up.
 
-use std::collections::BTreeMap;
-
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nut17::NotificationId;
 use cdk_common::pub_sub::{Error as PubsubError, LocalDelivery};
@@ -20,11 +18,11 @@ use crate::event::MintEvent;
 /// below passes over them.
 pub(super) async fn run(
     bus: &MintBus,
-    topics: &BTreeMap<NotificationId<String>, u64>,
+    topics: &[NotificationId<String>],
     delivery: &LocalDelivery<MintSubTopics>,
 ) -> Result<(), PubsubError> {
     let proofs = topics
-        .keys()
+        .iter()
         .filter_map(|topic| match topic {
             NotificationId::ProofState(p) => Some(*p),
             _ => None,
@@ -43,7 +41,7 @@ pub(super) async fn run(
         }
     }
 
-    for topic in topics.keys().cloned() {
+    for topic in topics.iter().cloned() {
         match topic {
             NotificationId::ProofState(_) => {}
             NotificationId::MintQuoteBolt11(id) => {
