@@ -8,6 +8,8 @@ service MintInfoService {
     rpc GetInfo(GetInfoRequest) returns (GetInfoResponse) {}
     // Enroll the primary's proof-state feed.
     rpc EnrollFirehose(EnrollFirehoseRequest) returns (EnrollFirehoseResponse) {}
+    // Enroll an issuer and its verified keysets on a delegate.
+    rpc EnrollDelegate(EnrollDelegateRequest) returns (EnrollDelegateResponse) {}
     // Sets the mint's name. An empty name clears it.
     rpc UpdateName(UpdateNameRequest) returns (UpdateNameResponse) {}
     // Sets the mint's message of the day. An empty message clears it.
@@ -37,6 +39,13 @@ message EnrollFirehoseRequest {
 }
 
 message EnrollFirehoseResponse {}
+
+message EnrollDelegateRequest {
+    // A CDK DelegateEnrollment object. Contains an issuer-specific credential.
+    string enrollment_json = 1;
+}
+
+message EnrollDelegateResponse {}
 
 message ContactInfo {
     // Contact method, e.g. "email" or "nostr".

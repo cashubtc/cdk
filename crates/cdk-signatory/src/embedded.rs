@@ -29,6 +29,14 @@ enum Request {
             oneshot::Sender<Result<SignatoryKeySet, Error>>,
         ),
     ),
+    StageKeyset(
+        RotateKeyArguments,
+        oneshot::Sender<Result<SignatoryKeySet, Error>>,
+    ),
+    ActivateKeyset(
+        cdk_common::Id,
+        oneshot::Sender<Result<SignatoryKeySet, Error>>,
+    ),
     ReconstructDleq(
         (
             Vec<ReconstructDleqArguments>,
@@ -134,6 +142,12 @@ impl Service {
                         tracing::error!("Error sending keyset-rotation response: receiver dropped");
                     }
                 }
+                Request::StageKeyset(args, response) => {
+                    Self::respond(response, handler.stage_keyset(args)).await;
+                }
+                Request::ActivateKeyset(id, response) => {
+                    Self::respond(response, handler.activate_keyset(id)).await;
+                }
                 Request::ReconstructDleq((args, response)) => {
                     let handler = handler.clone();
                     jobs.spawn(async move {
@@ -222,6 +236,24 @@ impl Signatory for Service {
             .await
             .map_err(|e| Error::SendError(e.to_string()))?;
 
+        rx.await.map_err(|e| Error::RecvError(e.to_string()))?
+    }
+
+    async fn stage_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.pipeline
+            .send(Request::StageKeyset(args, tx))
+            .await
+            .map_err(|e| Error::SendError(e.to_string()))?;
+        rx.await.map_err(|e| Error::RecvError(e.to_string()))?
+    }
+
+    async fn activate_keyset(&self, id: cdk_common::Id) -> Result<SignatoryKeySet, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.pipeline
+            .send(Request::ActivateKeyset(id, tx))
+            .await
+            .map_err(|e| Error::SendError(e.to_string()))?;
         rx.await.map_err(|e| Error::RecvError(e.to_string()))?
     }
 

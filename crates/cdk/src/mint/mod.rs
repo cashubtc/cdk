@@ -36,6 +36,7 @@ use crate::{Amount, OidcClient};
 pub(crate) mod auth;
 mod builder;
 mod check_spendable;
+mod delegation;
 mod firehose;
 mod issue;
 mod keysets;
@@ -54,6 +55,8 @@ mod verification;
 pub use builder::{KeysetRotation, MintBuilder, MintMeltLimits, UnitConfig};
 pub use cdk_common::mint::{MeltQuote, MintKeySetInfo, MintQuote};
 pub use cdk_common::mint_quote::{MintQuoteRequest, MintQuoteResponse};
+#[cfg(not(target_arch = "wasm32"))]
+pub use delegation::DelegateEnrollment;
 pub use firehose::{FirehoseDelegate, FirehoseEnrollment};
 pub use issue::MintInput;
 pub use melt::PendingMelt;
@@ -656,14 +659,23 @@ impl Mint {
         // recording the handles below: a caller that drops this future would
         // detach a supervisor that no `stop()` can reach.
         let supervisor_handle = tokio::spawn(async move {
-            Self::wait_for_paid_invoices(
-                mint_clone,
-                &payment_processors,
-                localstore,
-                pubsub_manager,
-                shutdown_clone,
-            )
-            .await
+            #[cfg(not(target_arch = "wasm32"))]
+            let mirror = mint_clone.clone().run_delegation(shutdown_clone.clone());
+            #[cfg(target_arch = "wasm32")]
+            let mirror = std::future::ready(());
+            let payments = async {
+                let result = Self::wait_for_paid_invoices(
+                    mint_clone,
+                    &payment_processors,
+                    localstore,
+                    pubsub_manager,
+                    shutdown_clone.clone(),
+                )
+                .await;
+                shutdown_clone.cancel();
+                result
+            };
+            tokio::join!(payments, mirror).0
         });
 
         // Store the handles

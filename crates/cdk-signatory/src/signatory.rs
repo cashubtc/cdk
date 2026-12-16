@@ -195,6 +195,20 @@ pub trait Signatory {
     /// Generate new keyset
     async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error>;
 
+    /// Derive a keyset without activating it for issuance.
+    async fn stage_keyset(&self, _args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+        Err(Error::Custom(
+            "Signatory does not support staged rotation".to_owned(),
+        ))
+    }
+
+    /// Activate a staged keyset after the mint has checked coverage.
+    async fn activate_keyset(&self, _id: Id) -> Result<SignatoryKeySet, Error> {
+        Err(Error::Custom(
+            "Signatory does not support staged rotation".to_owned(),
+        ))
+    }
+
     /// Reconstruct DLEQ proofs
     ///
     /// Reconstruction only reads, so an overloaded signatory may refuse it

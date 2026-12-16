@@ -675,6 +675,7 @@ impl MintBuilder {
     ) -> Result<Mint, Error> {
         // Check active keysets and rotate if necessary
         let active_keysets = signatory.keysets().await?;
+        let delegated = self.localstore.firehose_registration().await?.is_some();
 
         // Ensure Auth keyset is created when auth is enabled
         if self.auth_localstore.is_some() {
@@ -732,6 +733,16 @@ impl MintBuilder {
                 rotate = true;
             }
 
+            if rotate && delegated && *unit != CurrencyUnit::Auth {
+                if keyset.is_none() {
+                    return Err(Error::Custom(
+                        "An enrolled primary requires an active covered keyset".to_owned(),
+                    ));
+                }
+                tracing::warn!(%unit, "Leaving the active keyset in place until nominees cover its replacement");
+                continue;
+            }
+
             if rotate {
                 signatory
                     .rotate_keyset(RotateKeyArguments {
@@ -747,6 +758,11 @@ impl MintBuilder {
 
         // Execute configured keyset rotations (e.g. for test keysets)
         for rotation in &self.keyset_rotations {
+            if delegated && rotation.unit != CurrencyUnit::Auth {
+                return Err(Error::Custom(
+                    "An enrolled primary must stage keyset rotations".to_owned(),
+                ));
+            }
             signatory
                 .rotate_keyset(RotateKeyArguments {
                     unit: rotation.unit.clone(),

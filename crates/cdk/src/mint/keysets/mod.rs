@@ -99,6 +99,11 @@ impl Mint {
         keyset_id_type: cdk_common::nut02::KeySetVersion,
         final_expiry: Option<u64>,
     ) -> Result<MintKeySetInfo, Error> {
+        if unit != CurrencyUnit::Auth && self.localstore.firehose_registration().await?.is_some() {
+            return Err(Error::Custom(
+                "An enrolled primary must stage keyset rotations".to_owned(),
+            ));
+        }
         let result = self
             .signatory
             .rotate_keyset(RotateKeyArguments {
@@ -110,6 +115,53 @@ impl Mint {
             })
             .await?;
 
+        self.refresh_rotated_keysets().await?;
+        Ok(result.into())
+    }
+
+    /// Create an inactive v3 keyset for the nominees to enroll.
+    pub async fn stage_delegated_keyset(
+        &self,
+        unit: CurrencyUnit,
+        amounts: Vec<u64>,
+        input_fee_ppk: u64,
+        final_expiry: Option<u64>,
+    ) -> Result<MintKeySetInfo, Error> {
+        if unit != CurrencyUnit::Sat || self.localstore.firehose_registration().await?.is_none() {
+            return Err(Error::Custom(
+                "Staging requires a sat keyset on an enrolled primary".to_owned(),
+            ));
+        }
+        let result = self
+            .signatory
+            .stage_keyset(RotateKeyArguments {
+                unit,
+                amounts,
+                input_fee_ppk,
+                keyset_id_type: cdk_common::KeySetVersion::Version02,
+                final_expiry,
+            })
+            .await?;
+        self.refresh_rotated_keysets().await?;
+        Ok(result.into())
+    }
+
+    /// Activate a staged keyset once all nominees advertise it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn activate_delegated_keyset(&self, id: Id) -> Result<MintKeySetInfo, Error> {
+        let keyset = self.keyset(&id).ok_or(Error::UnknownKeySet)?;
+        if id.get_version() != cdk_common::KeySetVersion::Version02
+            || keyset.unit != CurrencyUnit::Sat
+        {
+            return Err(Error::DelegationKeyset);
+        }
+        self.check_nominee_coverage(id).await?;
+        let result = self.signatory.activate_keyset(id).await?;
+        self.refresh_rotated_keysets().await?;
+        Ok(result.into())
+    }
+
+    async fn refresh_rotated_keysets(&self) -> Result<(), Error> {
         // Read the freshest snapshot and store it under the shared lock. The
         // subscription drain task writes the same ArcSwap; serializing the
         // read-then-store here keeps the last write the newest one, so a
@@ -117,7 +169,6 @@ impl Mint {
         let _store = self.keyset_store_lock.lock().await;
         let new_keyset = self.signatory.keysets().await?;
         self.keysets.store(new_keyset.keysets.into());
-
-        Ok(result.into())
+        Ok(())
     }
 }

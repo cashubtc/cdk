@@ -20,6 +20,7 @@ use crate::stmt::query;
 
 mod auth;
 mod completed_operations;
+mod delegation;
 mod firehose;
 mod keys;
 mod keyvalue;

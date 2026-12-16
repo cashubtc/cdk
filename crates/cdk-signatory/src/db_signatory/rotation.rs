@@ -45,6 +45,7 @@ impl DbSignatory {
         &'a self,
         mut tx: Box<dyn MintKeyDatabaseTransaction<'a, database::Error> + Send + Sync + 'a>,
         args: RotateKeyArguments,
+        activate: bool,
     ) -> Result<SignatoryKeySet, Error> {
         let default_amounts = {
             let keysets = self.keysets.load();
@@ -73,7 +74,7 @@ impl DbSignatory {
             args.amounts
         };
 
-        let (keyset, info) = create_new_keyset(
+        let (keyset, mut info) = create_new_keyset(
             &SECP256K1,
             self.xpriv,
             derivation_path,
@@ -86,16 +87,23 @@ impl DbSignatory {
         )?;
 
         let keysets = self.keysets_snapshot();
+        if !activate && keysets.keysets.iter().any(|keyset| keyset.id == info.id) {
+            return Err(Error::Custom("Staging requires a new keyset ID".to_owned()));
+        }
         check_unit_string_collision(keysets.keysets, &info)?;
 
         let id = info.id;
 
+        info.active = false;
         tx.add_keyset_info(info.clone()).await?;
-        tx.set_active_keyset(args.unit.clone(), id).await?;
+        if activate {
+            tx.set_active_keyset(args.unit.clone(), id).await?;
+        } else {
+            tx.stage_keyset(id).await?;
+        }
         tx.commit().await?;
 
-        let mut info = info;
-        info.active = true;
+        info.active = activate;
         let signatory_keyset: SignatoryKeySet = (&(info, keyset)).into();
 
         // Refresh from the full database state rather than patching memory by
@@ -139,7 +147,7 @@ impl DbSignatory {
             final_expiry: active.final_expiry,
         };
 
-        self.commit_rotation(tx, args)
+        self.commit_rotation(tx, args, true)
             .await
             .map(|replacement| Some(replacement.id))
     }
@@ -536,6 +544,14 @@ mod test {
 
         async fn add_keyset_info(&mut self, keyset: MintKeySetInfo) -> Result<(), database::Error> {
             self.inner.add_keyset_info(keyset).await
+        }
+
+        async fn stage_keyset(&mut self, id: Id) -> Result<(), database::Error> {
+            self.inner.stage_keyset(id).await
+        }
+
+        async fn is_staged_keyset(&mut self, id: Id) -> Result<bool, database::Error> {
+            self.inner.is_staged_keyset(id).await
         }
 
         async fn next_derivation_index(

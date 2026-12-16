@@ -97,6 +97,25 @@ impl MintInfoService for MintRPCServer {
         Ok(Response::new(crate::info::EnrollFirehoseResponse {}))
     }
 
+    async fn enroll_delegate(
+        &self,
+        request: Request<crate::info::EnrollDelegateRequest>,
+    ) -> Result<Response<crate::info::EnrollDelegateResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        if request.peer_certs().is_none() {
+            return Err(Status::failed_precondition(
+                "Delegate enrollment requires mutual TLS",
+            ));
+        }
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|_| Status::invalid_argument("Invalid delegate enrollment JSON"))?;
+        self.mint
+            .enroll_delegate(enrollment)
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(crate::info::EnrollDelegateResponse {}))
+    }
+
     /// Sets the mint's name
     async fn update_name(
         &self,

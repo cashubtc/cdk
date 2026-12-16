@@ -323,6 +323,26 @@ impl Signatory for SignatoryRpcClient {
             .map_err(|e| Error::Custom(e.to_string()))?
     }
 
+    async fn stage_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+        self.client
+            .clone()
+            .stage_keyset(tonic::Request::new(args.into()))
+            .await
+            .map(|response| handle_error!(response, keyset).try_into())
+            .map_err(status_to_error)?
+    }
+
+    async fn activate_keyset(&self, id: cdk_common::Id) -> Result<SignatoryKeySet, Error> {
+        self.client
+            .clone()
+            .activate_keyset(tonic::Request::new(super::ActivateKeysetRequest {
+                id: id.to_bytes(),
+            }))
+            .await
+            .map(|response| handle_error!(response, keyset).try_into())
+            .map_err(status_to_error)?
+    }
+
     #[tracing::instrument(skip_all)]
     async fn reconstruct_dleq(
         &self,
@@ -362,6 +382,37 @@ mod tests {
     /// Serves a fresh `DbSignatory` over gRPC on a local port and returns it with a client.
     async fn remote_signatory() -> (Arc<DbSignatory>, SignatoryRpcClient) {
         remote_signatory_with_pool(Arc::new(WorkPool::sized_to_host())).await
+    }
+
+    #[tokio::test]
+    async fn staged_remote_keyset_activates_by_full_id() {
+        let (_, client) = remote_signatory().await;
+        let args = RotateKeyArguments {
+            unit: CurrencyUnit::Sat,
+            amounts: vec![1, 2, 4],
+            input_fee_ppk: 0,
+            keyset_id_type: KeySetVersion::Version02,
+            final_expiry: None,
+        };
+        let initial = client.rotate_keyset(args.clone()).await.unwrap();
+        let staged = client.stage_keyset(args.clone()).await.unwrap();
+        let replacement = client.stage_keyset(args).await.unwrap();
+        assert_ne!(staged.id, initial.id);
+        assert!(!staged.active);
+        assert_eq!(
+            client
+                .keysets()
+                .await
+                .unwrap()
+                .keysets
+                .into_iter()
+                .find(|keyset| keyset.active)
+                .unwrap()
+                .id,
+            initial.id
+        );
+        assert!(client.activate_keyset(replacement.id).await.unwrap().active);
+        assert!(client.activate_keyset(staged.id).await.is_err());
     }
 
     /// Like [`remote_signatory`], with the signatory running its work on `work_pool`.

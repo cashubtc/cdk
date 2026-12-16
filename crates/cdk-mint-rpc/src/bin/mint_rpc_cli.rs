@@ -78,6 +78,16 @@ enum Commands {
         /// File containing the issuer, reserve hints and delegates' public keys.
         enrollment: PathBuf,
     },
+    /// Enroll a primary mint on this delegate.
+    EnrollDelegate {
+        /// File with the issuer enrollment and its private feed credential.
+        enrollment: PathBuf,
+    },
+    /// Activate a staged v3 keyset when all nominees advertise coverage.
+    ActivateDelegatedKeyset {
+        /// Full staged keyset ID.
+        id: String,
+    },
     /// Update motd
     UpdateMotd(subcommands::UpdateMotdCommand),
     /// Update short description
@@ -189,6 +199,25 @@ async fn main() -> Result<()> {
                 .enroll_firehose(cdk_mint_rpc::info::EnrollFirehoseRequest { enrollment_json })
                 .await?;
             println!("Primary mint proof-state feed enrolled");
+        }
+        Commands::EnrollDelegate { enrollment } => {
+            if !work_dir.join("tls").is_dir() || !cli.addr.starts_with("https://") {
+                anyhow::bail!("Delegate enrollment requires management mutual TLS");
+            }
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_delegate(cdk_mint_rpc::info::EnrollDelegateRequest { enrollment_json })
+                .await?;
+            println!("Delegate enrollment saved");
+        }
+        Commands::ActivateDelegatedKeyset { id } => {
+            let result = KeysetServiceClient::new(channel)
+                .activate_delegated_keyset(cdk_mint_rpc::keyset::ActivateDelegatedKeysetRequest {
+                    id,
+                })
+                .await?
+                .into_inner();
+            println!("{}", result.id);
         }
         Commands::UpdateMotd(sub_command_args) => {
             let mut info_client = MintInfoServiceClient::new(channel);

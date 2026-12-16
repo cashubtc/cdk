@@ -415,16 +415,17 @@ async fn primary_firehose_serves_enrolled_delegate() {
     drop(resumed);
 
     let old_id = mint.pubkeys().keysets[0].id;
-    mint.rotate_keyset_by_version(
-        CurrencyUnit::Sat,
-        (0..32).map(|n| 1_u64 << n).collect(),
-        0,
-        KeySetVersion::Version02,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_ne!(old_id, mint.pubkeys().keysets[0].id);
+    let staged = mint
+        .stage_delegated_keyset(
+            CurrencyUnit::Sat,
+            (0..32).map(|n| 1_u64 << n).collect(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(old_id, staged.id);
+    assert_eq!(old_id, mint.pubkeys().keysets[0].id);
     fund_wallet(&alice, 16, None).await.unwrap();
 
     let description = FakeInvoiceDescription {

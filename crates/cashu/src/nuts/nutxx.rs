@@ -17,6 +17,34 @@ pub struct PrimarySettings {
     pub firehose: FirehoseUrls,
 }
 
+/// Public NUT-XX settings. A mint can enroll as either or both roles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Settings {
+    /// Whether this mint supports NUT-XX.
+    pub supported: bool,
+    /// The reserve advertised by a primary mint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserves: Option<[Reserve; 1]>,
+    /// The delegates nominated by a primary mint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegates: Vec<Delegate>,
+    /// The primary mint's proof-state feed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firehose: Option<FirehoseUrls>,
+    /// Issuers and v3 keysets covered by this delegate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegate_for: Vec<DelegateFor>,
+}
+
+/// One issuer covered by a delegate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DelegateFor {
+    /// The identity of the issuer.
+    pub mint_url: MintUrl,
+    /// Full IDs of the issuer's covered v3 keysets.
+    pub keysets: Vec<crate::Id>,
+}
+
 /// Public hints for the enrolled on-chain reserve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Reserve {

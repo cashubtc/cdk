@@ -153,7 +153,7 @@ impl Mint {
         }))
     }
 
-    async fn firehose_enrollment(&self) -> Result<Option<FirehoseEnrollment>, Error> {
+    pub(super) async fn firehose_enrollment(&self) -> Result<Option<FirehoseEnrollment>, Error> {
         self.localstore
             .firehose_registration()
             .await?
@@ -191,13 +191,17 @@ impl Mint {
                 .into_iter()
                 .map(|event| ProofStateEvent {
                     seq: event.seq,
-                    proof_hash: cdk_common::util::hex::encode(tagged_hash_parts(
-                        "Cashu_DelegationProof",
-                        &[issuer.as_bytes(), event.y.as_bytes()],
-                    )),
+                    proof_hash: proof_hash(&issuer, &event.y),
                     state: event.state,
                 })
                 .collect(),
         }))
     }
+}
+
+pub(super) fn proof_hash(issuer: &str, y: &cdk_common::ProofId) -> String {
+    cdk_common::util::hex::encode(tagged_hash_parts(
+        "Cashu_DelegationProof",
+        &[issuer.as_bytes(), y.as_bytes()],
+    ))
 }

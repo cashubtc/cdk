@@ -77,7 +77,7 @@ impl KeysetService for MintRPCServer {
         let unit = CurrencyUnit::from_str(&request.unit)
             .map_err(|_| Status::invalid_argument("Invalid unit".to_string()))?;
 
-        let keyset_info = self
+        let keyset = self
             .rotate_keyset(
                 unit,
                 request.amounts,
@@ -86,13 +86,54 @@ impl KeysetService for MintRPCServer {
                 request.final_expiry,
             )
             .await?;
+        Ok(Response::new(keyset_response(keyset)))
+    }
 
-        Ok(Response::new(crate::keyset::RotateNextKeysetResponse {
-            id: keyset_info.id.to_string(),
-            unit: keyset_info.unit.to_string(),
-            amounts: keyset_info.amounts,
-            input_fee_ppk: keyset_info.input_fee_ppk,
-        }))
+    async fn stage_delegated_keyset(
+        &self,
+        request: Request<crate::keyset::RotateNextKeysetRequest>,
+    ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let request = request.into_inner();
+        if request.keyset_version != Some(KeysetVersion::V3 as i32)
+            || request.use_keyset_v2.is_some()
+        {
+            return Err(Status::invalid_argument("Delegation staging requires v3"));
+        }
+        KeySetVersion::Version02
+            .validate_unit_str(&request.unit)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let unit = CurrencyUnit::from_str(&request.unit)
+            .map_err(|_| Status::invalid_argument("Invalid unit"))?;
+        let keyset = self
+            .mint
+            .stage_delegated_keyset(
+                unit,
+                request.amounts,
+                request.input_fee_ppk.unwrap_or(0),
+                request.final_expiry,
+            )
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(keyset_response(keyset)))
+    }
+
+    async fn activate_delegated_keyset(
+        &self,
+        request: Request<crate::keyset::ActivateDelegatedKeysetRequest>,
+    ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let id = request
+            .into_inner()
+            .id
+            .parse()
+            .map_err(|_| Status::invalid_argument("Invalid keyset ID"))?;
+        let keyset = self
+            .mint
+            .activate_delegated_keyset(id)
+            .await
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(keyset_response(keyset)))
     }
 
     /// Rotates to the next keyset requiring an explicit `keyset_version`.
@@ -148,6 +189,15 @@ impl KeysetService for MintRPCServer {
         Ok(Response::new(crate::keyset::GetKeysetTotalsResponse {
             keyset_totals,
         }))
+    }
+}
+
+fn keyset_response(keyset: MintKeySetInfo) -> crate::keyset::RotateNextKeysetResponse {
+    crate::keyset::RotateNextKeysetResponse {
+        id: keyset.id.to_string(),
+        unit: keyset.unit.to_string(),
+        amounts: keyset.amounts,
+        input_fee_ppk: keyset.input_fee_ppk,
     }
 }
 
@@ -491,6 +541,20 @@ mod tests {
             async fn rotate_next_keyset_with_version(
                 &self,
                 _request: Request<crate::keyset::RotateNextKeysetRequest>,
+            ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+                Err(Status::unimplemented("Method not found"))
+            }
+
+            async fn stage_delegated_keyset(
+                &self,
+                _request: Request<crate::keyset::RotateNextKeysetRequest>,
+            ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+                Err(Status::unimplemented("Method not found"))
+            }
+
+            async fn activate_delegated_keyset(
+                &self,
+                _request: Request<crate::keyset::ActivateDelegatedKeysetRequest>,
             ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
                 Err(Status::unimplemented("Method not found"))
             }

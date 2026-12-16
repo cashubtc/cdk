@@ -33,7 +33,14 @@ pub async fn init_keysets(
         let mut keysets = tx.get_keyset_infos_by_unit(unit).await?;
         keysets.sort_by_key(|b| std::cmp::Reverse(b.derivation_path_index));
 
-        let Some(highest_index_keyset) = keysets.first() else {
+        let mut highest_issued = None;
+        for keyset in &keysets {
+            if !tx.is_staged_keyset(keyset.id).await? {
+                highest_issued = Some(keyset);
+                break;
+            }
+        }
+        let Some(highest_index_keyset) = highest_issued else {
             continue;
         };
 

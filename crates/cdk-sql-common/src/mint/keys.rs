@@ -195,9 +195,28 @@ where
             .execute(&self.inner)
             .await?;
 
+        query("DELETE FROM staged_keyset WHERE id = :id")?
+            .bind("id", id.to_string())
+            .execute(&self.inner)
+            .await?;
         self.bump_keyset_epoch().await?;
-
         Ok(())
+    }
+
+    async fn stage_keyset(&mut self, id: Id) -> Result<(), Error> {
+        query("INSERT INTO staged_keyset (id) VALUES (:id)")?
+            .bind("id", id.to_string())
+            .execute(&self.inner)
+            .await?;
+        Ok(())
+    }
+
+    async fn is_staged_keyset(&mut self, id: Id) -> Result<bool, Error> {
+        Ok(query("SELECT 1 FROM staged_keyset WHERE id = :id")?
+            .bind("id", id.to_string())
+            .pluck(&self.inner)
+            .await?
+            .is_some())
     }
 
     async fn next_derivation_index(&mut self, unit: &CurrencyUnit) -> Result<u32, Error> {

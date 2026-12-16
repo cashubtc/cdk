@@ -12,6 +12,10 @@ service Signatory {
   rpc SubscribeKeysets(EmptyRequest) returns (stream KeysResponse);
   // rotates the keysets
   rpc RotateKeyset(RotationRequest) returns (KeyRotationResponse);
+  // Stage a new keyset without changing the active keyset.
+  rpc StageKeyset(RotationRequest) returns (KeyRotationResponse);
+  // Activate a previously staged keyset.
+  rpc ActivateKeyset(ActivateKeysetRequest) returns (KeyRotationResponse);
   // reconstruct DLEQ proof
   rpc ReconstructDleq(ReconstructDleqRequest) returns (ReconstructDleqResponse);
 }
@@ -93,6 +97,10 @@ enum KeysetVersion {
   KEYSET_VERSION_V2 = 2;
   KEYSET_VERSION_V3 = 3;
 }
+message ActivateKeysetRequest {
+  bytes id = 1;
+}
+
 message RotationRequest {
   CurrencyUnit unit = 1;
   uint64 input_fee_ppk = 2;

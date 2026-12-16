@@ -361,7 +361,7 @@ pub struct Nuts {
     pub nut29: nut29::Settings,
     /// Draft primary mint delegation settings.
     #[serde(rename = "xx", default, skip_serializing_if = "Option::is_none")]
-    pub nutxx: Option<super::nutxx::PrimarySettings>,
+    pub nutxx: Option<super::nutxx::Settings>,
 }
 
 impl Nuts {
