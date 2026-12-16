@@ -33,7 +33,7 @@ struct SchemaSetup {
 impl SchemaSetup {
     /// Prepare a new connection: refuse a legacy schema, create the configured
     /// one if missing, and select it for the whole session.
-    async fn apply(&self, client: &Client) -> Result<(), HookError> {
+    async fn apply(&self, client: &mut Client) -> Result<(), HookError> {
         if let Some(legacy_schema) = self.legacy_schema.as_deref() {
             // Never start against a new, empty schema while existing data
             // remains under the name earlier releases used.
@@ -49,13 +49,48 @@ impl SchemaSetup {
                 return Err(HookError::message(ConfigError::LegacySchema.to_string()));
             }
         }
-        let identifier = format!("\"{}\"", self.schema.replace('"', "\"\""));
-        client
-            .batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {identifier}; SET search_path TO {identifier}"
-            ))
+        let missing = client
+            .query_opt(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text",
+                &[&self.schema],
+            )
             .await
-            .map_err(HookError::Backend)
+            .map_err(HookError::Backend)?
+            .is_none();
+        if missing {
+            // Concurrent `CREATE SCHEMA IF NOT EXISTS` can still fail on the
+            // catalog's unique index, so processes starting together on a new
+            // schema create it one at a time.
+            let tx = client.transaction().await.map_err(HookError::Backend)?;
+            tx.execute(
+                "SELECT pg_catalog.pg_advisory_xact_lock(\
+                 pg_catalog.hashtextextended('cdk:schema:' || $1::text, 0))",
+                &[&self.schema],
+            )
+            .await
+            .map_err(HookError::Backend)?;
+            let create: String = tx
+                .query_one(
+                    "SELECT pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', $1::text)",
+                    &[&self.schema],
+                )
+                .await
+                .map_err(HookError::Backend)?
+                .try_get(0)
+                .map_err(HookError::Backend)?;
+            tx.batch_execute(&create)
+                .await
+                .map_err(HookError::Backend)?;
+            tx.commit().await.map_err(HookError::Backend)?;
+        }
+        client
+            .execute(
+                "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), false)",
+                &[&self.schema],
+            )
+            .await
+            .map_err(HookError::Backend)?;
+        Ok(())
     }
 }
 
