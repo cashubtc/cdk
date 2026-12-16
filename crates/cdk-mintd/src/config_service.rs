@@ -1989,6 +1989,7 @@ url = "file:{}"
             r#"
 [info]
 seed = "env:{SEED_ENV}"
+keyset_rotation_interval_seconds = 3600
 
 [mint_info]
 name = "pruned"
@@ -2028,6 +2029,10 @@ allow_insecure = true
         assert!(resolved.settings.auth.is_none());
         assert!(resolved.settings.auth_database.is_none());
         assert!(resolved.settings.signatory.is_none());
+        assert_eq!(
+            resolved.settings.info.keyset_rotation_interval_seconds, 3600,
+            "pruning the disabled [signatory] section must not touch [info]"
+        );
         assert!(format!("{resolved:?}").contains("redacted"));
 
         let identity = discover_signing_identity(&resolved.settings).expect("seed identity");

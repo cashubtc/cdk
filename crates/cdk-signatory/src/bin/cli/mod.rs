@@ -108,6 +108,12 @@ struct Cli {
     /// another's rotations without a restart.
     #[arg(long, default_value = "0")]
     keyset_refresh_interval_ms: u64,
+    /// Age, in seconds, at which the signatory rotates an active keyset
+    /// automatically. The default is 0, and 0 is off, as on the embedded mint,
+    /// so an upgrade rotates no keyset of an existing signatory. A reasonable
+    /// interval is 7776000, which is 90 days.
+    #[arg(long, default_value = "0")]
+    rotation_interval_secs: u64,
 }
 
 /// Main function for the signatory standalone binary
@@ -208,6 +214,11 @@ pub async fn cli_main() -> Result<()> {
     let refresh_interval = (args.keyset_refresh_interval_ms != 0)
         .then(|| Duration::from_millis(args.keyset_refresh_interval_ms));
     signatory.spawn_keyset_refresh(refresh_interval);
+
+    // No shutdown future: the loop runs until the process exits.
+    let rotation_interval = (args.rotation_interval_secs != 0)
+        .then(|| Duration::from_secs(args.rotation_interval_secs));
+    let _rotation_task = signatory.spawn_auto_rotation(rotation_interval, std::future::pending());
 
     let socket_addr = SocketAddr::from_str(&format!("{}:{}", args.listen_addr, args.listen_port))?;
 

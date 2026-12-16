@@ -107,6 +107,15 @@ pub struct Info {
     /// because stopping the services and closing the database come after it.
     pub shutdown_timeout_seconds: Option<u64>,
 
+    /// Age, in seconds, at which the mint rotates an active keyset
+    /// automatically.
+    ///
+    /// The default is `0`, and `0` keeps auto-rotation off, so an upgrade
+    /// changes no keyset of an existing mint. The value applies to the embedded
+    /// signatory that the mint runs for itself. A remote `[signatory]` keeps
+    /// its own rotation schedule, and it ignores this value.
+    pub keyset_rotation_interval_seconds: u64,
+
     pub http_cache: cache::Config,
 
     /// Logging configuration
@@ -139,6 +148,7 @@ impl Default for Info {
             keyset_version: None,
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
+            keyset_rotation_interval_seconds: 0,
             http_cache: cache::Config::default(),
             enable_info_page: Some(true),
             logging: LoggingConfig::default(),
@@ -172,6 +182,10 @@ impl std::fmt::Debug for Info {
                 &self.keyset_refresh_interval_ms,
             )
             .field("shutdown_timeout_seconds", &self.shutdown_timeout_seconds)
+            .field(
+                "keyset_rotation_interval_seconds",
+                &self.keyset_rotation_interval_seconds,
+            )
             .field("http_cache", &self.http_cache)
             .field("logging", &self.logging)
             .field("enable_info_page", &self.enable_info_page)

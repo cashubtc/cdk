@@ -83,6 +83,9 @@ pub struct MintBuilder {
     /// deployment that owns its database; set an interval only to run several
     /// mints/signatories against one shared database.
     keyset_refresh_interval: Option<std::time::Duration>,
+    /// Age at which the embedded signatory rotates an active keyset
+    /// automatically. The default is `None`, and `None` is off.
+    keyset_rotation_interval: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for MintBuilder {
@@ -128,6 +131,7 @@ impl MintBuilder {
             max_outputs: 1000,
             max_batch_size: None,
             keyset_refresh_interval: None,
+            keyset_rotation_interval: None,
         }
     }
 
@@ -167,6 +171,21 @@ impl MintBuilder {
     /// rotations without a restart. A few seconds is a reasonable cadence.
     pub fn with_keyset_refresh_interval(mut self, interval: Option<std::time::Duration>) -> Self {
         self.keyset_refresh_interval = interval;
+        self
+    }
+
+    /// Rotate an active keyset automatically at the age `interval`.
+    ///
+    /// Only the embedded signatory from [`MintBuilder::build_with_seed`] runs
+    /// the loop. A remote signatory keeps its own schedule. `None` and an
+    /// interval below one second are both off, so an upgrade rotates no keyset
+    /// of an existing mint. The rotation compares whole seconds of age, so a
+    /// sub-second interval would make every active keyset due on every tick.
+    ///
+    /// [`Mint::start`] spawns the loop and [`Mint::stop`] halts it. A later
+    /// `start()` spawns it again, like the other background services.
+    pub fn with_keyset_rotation_interval(mut self, interval: Option<std::time::Duration>) -> Self {
+        self.keyset_rotation_interval = interval.filter(|i| i.as_secs() > 0);
         self
     }
 
@@ -347,6 +366,10 @@ impl MintBuilder {
     }
 
     /// Set custom derivation paths for mint units
+    ///
+    /// Keyset auto-rotation excludes a unit with a pin. The path is fixed, so a
+    /// rotation derives the keys that the unit has. Rotate such a unit
+    /// explicitly, or remove the pin.
     pub fn with_custom_derivation_paths(
         mut self,
         custom_paths: HashMap<CurrencyUnit, DerivationPath>,
@@ -805,10 +828,15 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
+        let keyset_rotation = self
+            .keyset_rotation_interval
+            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
+
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 
         let mut mint = self.build_mint_with_signatory(signatory).await?;
         mint.keyset_refresh = keyset_refresh;
+        mint.keyset_rotation = keyset_rotation;
         Ok(Arc::new(mint))
     }
 }
@@ -1726,5 +1754,18 @@ mod tests {
         // Should have both methods in NUT04 and NUT05
         assert_eq!(mint_info.nuts.nut04.methods.len(), 2);
         assert_eq!(mint_info.nuts.nut05.methods.len(), 2);
+    }
+
+    /// The rotation compares whole seconds of age, so a sub-second interval
+    /// would make every active keyset due on every tick. The builder keeps it
+    /// off.
+    #[tokio::test]
+    async fn sub_second_rotation_interval_is_off() {
+        let localstore = Arc::new(memory::empty().await.unwrap());
+
+        let builder = MintBuilder::new(localstore)
+            .with_keyset_rotation_interval(Some(std::time::Duration::from_millis(500)));
+
+        assert!(builder.keyset_rotation_interval.is_none());
     }
 }
