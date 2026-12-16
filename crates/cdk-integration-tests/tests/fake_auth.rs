@@ -603,7 +603,6 @@ async fn test_melt_with_invalid_auth() {
     println!("{:#?}", proofs);
     let proof = proofs.first().expect("wallet has one proof");
 
-    let client = HttpClient::new(MintUrl::from_str(MINT_URL).expect("Valid mint url"), None);
     {
         let invalid_auth_proof = AuthProof {
             keyset_id: proof.keyset_id,
@@ -612,7 +611,7 @@ async fn test_melt_with_invalid_auth() {
             dleq: proof.dleq.clone(),
         };
 
-        let _auth_token = AuthToken::BlindAuth(BlindAuthToken::new(invalid_auth_proof));
+        let auth_token = AuthToken::BlindAuth(BlindAuthToken::new(invalid_auth_proof));
 
         let request = MintQuoteBolt11Request {
             unit: CurrencyUnit::Sat,
@@ -621,12 +620,31 @@ async fn test_melt_with_invalid_auth() {
             pubkey: None,
         };
 
-        let quote_res = client.post_mint_quote(request.into()).await;
+        let quote_url = format!("{MINT_URL}/v1/mint/quote/bolt11");
+        let http_client = CommonHttpClient::new();
+        let response = http_client
+            .post(&quote_url)
+            .header(auth_token.header_key(), auth_token.to_string())
+            .json(&request)
+            .send()
+            .await
+            .expect("mint should respond");
 
         assert!(
-            matches!(quote_res, Err(Error::BlindAuthRequired)),
-            "Expected AuthRequired error, got {:?}",
-            quote_res
+            !response.is_success(),
+            "Expected mint quote with invalid blind auth proof to fail, got status {}",
+            response.status()
+        );
+        let error_response: cdk::error::ErrorResponse = response
+            .json()
+            .await
+            .expect("error response should be valid ErrorResponse JSON");
+        let quote_err = Error::from(error_response);
+
+        assert!(
+            matches!(quote_err, Error::BlindAuthFailed),
+            "Expected BlindAuthFailed error, got {:?}",
+            quote_err
         );
     }
 

@@ -37,7 +37,6 @@ cleanup() {
     unset CDK_ITESTS_MINT_PORT_0
     unset CDK_REGTEST_PID
     unset PAYMENT_BACKEND
-    unset MINT_DATABASE
     unset CDK_TEST_REGTEST
     unset CDK_TEST_MINT_URL
     unset CDK_PAYMENT_PROCESSOR_CLN_RPC_PATH
@@ -110,7 +109,6 @@ if [[ ! -d "$CDK_ITESTS_DIR" ]]; then
 fi
 
 echo "Temp directory created: $CDK_ITESTS_DIR"
-export MINT_DATABASE="$1";
 
 # Build integration test binaries only if not available as pre-built
 if ! command -v start_regtest &>/dev/null; then
