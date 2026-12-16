@@ -10,6 +10,8 @@ service MintInfoService {
     rpc EnrollFirehose(EnrollFirehoseRequest) returns (EnrollFirehoseResponse) {}
     // Enroll an issuer and its verified keysets on a delegate.
     rpc EnrollDelegate(EnrollDelegateRequest) returns (EnrollDelegateResponse) {}
+    // Enroll the agreed Bitcoin reserve for either delegation role.
+    rpc EnrollReserve(EnrollReserveRequest) returns (EnrollReserveResponse) {}
     // Sets the mint's name. An empty name clears it.
     rpc UpdateName(UpdateNameRequest) returns (UpdateNameResponse) {}
     // Sets the mint's message of the day. An empty message clears it.
@@ -46,6 +48,13 @@ message EnrollDelegateRequest {
 }
 
 message EnrollDelegateResponse {}
+
+message EnrollReserveRequest {
+    // The public reserve policy and the local descriptor-wallet name.
+    string enrollment_json = 1;
+}
+
+message EnrollReserveResponse {}
 
 message ContactInfo {
     // Contact method, e.g. "email" or "nostr".

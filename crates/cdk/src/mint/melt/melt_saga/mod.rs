@@ -321,6 +321,11 @@ impl MeltSaga<Initial> {
             false => None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = self
+            .mint
+            .check_reserve_authority(input_amount.unit())
+            .await?;
         let mut tx = self.db.begin_transaction().await?;
 
         let mut quote =
@@ -331,6 +336,9 @@ impl MeltSaga<Initial> {
                     return Err(err);
                 }
             };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        authority.lock(&mut tx).await?;
 
         // Calculate fee to create Operation with actual amounts
         let fee_breakdown = self.mint.get_proofs_fee(melt_request.inputs()).await?;

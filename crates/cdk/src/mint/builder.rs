@@ -65,6 +65,10 @@ pub struct KeysetRotation {
 pub struct MintBuilder {
     mint_info: MintInfo,
     pub(super) firehose_enrollment: Option<super::FirehoseEnrollment>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reserve_rpc: Option<super::ReserveBitcoinRpc>,
+    #[cfg(not(target_arch = "wasm32"))]
+    require_reserves: bool,
     localstore: DynMintDatabase,
     auth_localstore: Option<DynMintAuthDatabase>,
     clear_auth_endpoints: Vec<ProtectedEndpoint>,
@@ -118,6 +122,10 @@ impl MintBuilder {
         MintBuilder {
             mint_info,
             firehose_enrollment: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            reserve_rpc: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            require_reserves: false,
             localstore,
             auth_localstore: None,
             clear_auth_endpoints: Vec::new(),
@@ -659,6 +667,15 @@ impl MintBuilder {
         Ok(())
     }
 
+    /// Require verified Bitcoin reserves before advertising delegation or accepting
+    /// operations against an enrolled primary's backing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_delegation_reserves(mut self, rpc: Option<super::ReserveBitcoinRpc>) -> Self {
+        self.reserve_rpc = rpc;
+        self.require_reserves = true;
+        self
+    }
+
     /// Build the mint with the provided signatory
     pub async fn build_with_signatory(
         self,
@@ -783,7 +800,8 @@ impl MintBuilder {
             ));
         }
 
-        let mint = if let Some(auth_localstore) = self.auth_localstore {
+        #[allow(unused_mut)]
+        let mut mint = if let Some(auth_localstore) = self.auth_localstore {
             let mut protected_endpoints = HashMap::new();
             for endpoint in self.clear_auth_endpoints {
                 protected_endpoints.insert(endpoint, AuthRequired::Clear);
@@ -819,6 +837,11 @@ impl MintBuilder {
             )
             .await?
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mint.reserve_rpc = self.reserve_rpc;
+            mint.require_reserves = self.require_reserves;
+        }
         if let Some(enrollment) = self.firehose_enrollment {
             mint.enroll_firehose(enrollment).await?;
         }

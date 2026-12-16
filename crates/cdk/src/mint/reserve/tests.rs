@@ -1,0 +1,435 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+use bitcoin::{PrivateKey, Txid};
+use cdk_common::nutxx::Reserve;
+use cdk_common::{KeySetVersion, PaymentMethod};
+use cdk_fake_wallet::FakeWallet;
+use cdk_sqlite::mint::memory;
+use serde_json::json;
+
+use super::*;
+use crate::mint::{FirehoseDelegate, FirehoseEnrollment, MintBuilder, MintMeltLimits};
+use crate::nuts::{MintQuoteBolt11Request, SwapRequest};
+use crate::test_helpers::mint::mint_v3_test_proofs;
+use crate::types::FeeReserve;
+
+struct Fixture {
+    rpc: ReserveBitcoinRpc,
+    miner: String,
+    primary: ReserveEnrollment,
+    dave: ReserveEnrollment,
+    frank: ReserveEnrollment,
+    hints: Reserve,
+}
+
+fn provision() -> Fixture {
+    let port = std::env::var("CDK_RESERVE_TEST_RPC_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rpc = ReserveBitcoinRpc::new(
+        "127.0.0.1",
+        port,
+        "cdktest".into(),
+        "cdk-test-only".into(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        rpc.0.node.get_blockchain_info().unwrap().chain,
+        Network::Regtest
+    );
+    let node = &rpc.0.node;
+    let address = |wallet: &str| -> String {
+        rpc.0
+            .wallet(wallet)
+            .unwrap()
+            .call("getnewaddress", &[])
+            .unwrap()
+    };
+    for name in ["miner", "bob", "dave", "frank"] {
+        let _: serde_json::Value = node.call("createwallet", &[json!(name)]).unwrap();
+    }
+    let miner = address("miner");
+    mine(&rpc.0, &miner, 101);
+    let keys = [11, 12, 13].map(|byte| {
+        let key = SecretKey::from_slice(&[byte; 32]).unwrap();
+        let pair = Keypair::from_secret_key(&Secp256k1::signing_only(), &key);
+        (
+            PrivateKey::new(key, Network::Regtest).to_wif(),
+            pair.x_only_public_key().0.to_string(),
+        )
+    });
+    let [(bob_wif, bob), (dave_wif, dave), (frank_wif, frank)] = keys;
+    let descriptor = |bob: &str, dave: &str, frank: &str| {
+        format!("tr({bob},{{and_v(v:older(8),pk({dave})),and_v(v:older(12),pk({frank}))}})")
+    };
+    let public = node
+        .get_descriptor_info(&descriptor(&bob, &dave, &frank))
+        .unwrap()
+        .descriptor;
+    for (wallet, private) in [
+        ("bob", descriptor(&bob_wif, &dave, &frank)),
+        ("dave", descriptor(&bob, &dave_wif, &frank)),
+        ("frank", descriptor(&bob, &dave, &frank_wif)),
+    ] {
+        let checksum = node
+            .get_descriptor_info(&private)
+            .unwrap()
+            .checksum
+            .unwrap();
+        let result: Vec<serde_json::Value> = rpc
+            .0
+            .wallet(wallet)
+            .unwrap()
+            .call(
+                "importdescriptors",
+                &[json!([{"desc":format!("{private}#{checksum}"),"timestamp":"now"}])],
+            )
+            .unwrap();
+        assert_eq!(result[0]["success"], true, "{result:?}");
+    }
+    let reserve_address: Vec<String> = node.call("deriveaddresses", &[json!(public)]).unwrap();
+    let funder = rpc.0.wallet("miner").unwrap();
+    let txid: Txid = funder
+        .call("sendtoaddress", &[json!(reserve_address[0]), json!(0.01)])
+        .unwrap();
+    let [block] = mine(&rpc.0, &miner, 1).try_into().unwrap();
+    let tx = node.get_raw_transaction(&txid, Some(&block)).unwrap();
+    let script = reserve_address[0]
+        .parse::<Address<_>>()
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let index = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == script)
+        .unwrap();
+    let issuer = "https://bob.example".parse().unwrap();
+    let primary = ReserveEnrollment {
+        issuer,
+        network: Network::Regtest,
+        funding: OutPoint::new(txid, index as u32),
+        internal_key: bob.parse().unwrap(),
+        wallet: "bob".into(),
+        role: ReserveRole::Primary,
+        delegates: vec![
+            Delegate {
+                mint_url: "https://dave.example".parse().unwrap(),
+                pubkey: dave,
+                delay: 8,
+            },
+            Delegate {
+                mint_url: "https://frank.example".parse().unwrap(),
+                pubkey: frank,
+                delay: 12,
+            },
+        ],
+    };
+    let dave = ReserveEnrollment {
+        wallet: "dave".into(),
+        role: ReserveRole::Delegate {
+            mint_url: primary.delegates[0].mint_url.clone(),
+            destination: address("dave"),
+        },
+        ..primary.clone()
+    };
+    let frank = ReserveEnrollment {
+        wallet: "frank".into(),
+        role: ReserveRole::Delegate {
+            mint_url: primary.delegates[1].mint_url.clone(),
+            destination: address("frank"),
+        },
+        ..primary.clone()
+    };
+    let hints = Reserve {
+        method: "onchain".into(),
+        descriptor: Some(public),
+        address: Some(reserve_address[0].clone()),
+    };
+    assert_eq!(primary.address().unwrap().script_pubkey(), script);
+    Fixture {
+        rpc,
+        miner,
+        primary,
+        dave,
+        frank,
+        hints,
+    }
+}
+
+fn mine(core: &Core, miner: &str, blocks: u64) -> Vec<BlockHash> {
+    // Each block stays inside the same short RPC timeout as normal chain reads.
+    (0..blocks)
+        .flat_map(|_| {
+            core.node
+                .call::<Vec<BlockHash>>("generatetoaddress", &[json!(1), json!(miner)])
+                .unwrap()
+        })
+        .collect()
+}
+
+async fn mint(
+    db: Arc<cdk_sqlite::mint::MintSqliteDatabase>,
+    rpc: &ReserveBitcoinRpc,
+    seed: u8,
+) -> Arc<Mint> {
+    let mut builder = MintBuilder::new(db.clone())
+        .with_keyset_version(Some(KeySetVersion::Version02))
+        .with_delegation_reserves(Some(rpc.clone()));
+    builder
+        .add_payment_processor(
+            CurrencyUnit::Sat,
+            PaymentMethod::BOLT11,
+            MintMeltLimits::new(1, 10000),
+            Arc::new(FakeWallet::new(
+                FeeReserve {
+                    min_fee_reserve: 1.into(),
+                    percent_fee_reserve: 0.0,
+                },
+                HashMap::new(),
+                HashSet::new(),
+                1,
+                CurrencyUnit::Sat,
+            )),
+        )
+        .await
+        .unwrap();
+    builder.build_with_seed(db, &[seed; 32]).await.unwrap()
+}
+
+async fn sync(mint: &Mint, enrollment: &ReserveEnrollment, core: &Core) {
+    mint.sync_reserve(&enrollment.key(), core, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh Bitcoin Core regtest node on CDK_RESERVE_TEST_RPC_PORT"]
+async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
+    let Fixture {
+        rpc,
+        miner,
+        primary,
+        dave,
+        frank,
+        hints,
+    } = tokio::task::spawn_blocking(provision).await.unwrap();
+    let core = &rpc.0;
+    let bob_store = Arc::new(memory::empty().await.unwrap());
+    let bob = mint(bob_store.clone(), &rpc, 31).await;
+    let dave_mint = mint(Arc::new(memory::empty().await.unwrap()), &rpc, 32).await;
+    let frank_mint = mint(Arc::new(memory::empty().await.unwrap()), &rpc, 33).await;
+
+    bob.enroll_firehose(FirehoseEnrollment {
+        mint_url: primary.issuer.clone(),
+        reserve: hints.clone(),
+        delegates: primary
+            .delegates
+            .iter()
+            .map(|delegate| FirehoseDelegate {
+                delegate: delegate.clone(),
+                feed_key: cdk_common::SecretKey::generate().public_key(),
+            })
+            .collect(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        bob.check_reserve_authority(&CurrencyUnit::Sat).await,
+        Err(Error::DelegationInactive)
+    ));
+    bob.enroll_reserve(primary.clone()).await.unwrap();
+    for (mint, enrollment) in [(&dave_mint, &dave), (&frank_mint, &frank)] {
+        let ReserveRole::Delegate { mint_url, .. } = &enrollment.role else {
+            unreachable!()
+        };
+        let nominee = nominee(&enrollment.delegates, mint_url).unwrap().1;
+        let source = json!({
+            "delegate_url":mint_url, "reserve_key":nominee.pubkey, "delay":nominee.delay,
+            "nominees":enrollment.delegates, "reserve":hints, "feed_secret":cdk_common::SecretKey::generate(),
+            "leaves":["0001","0002","0003"],
+            "firehose":{"http":"https://bob.example/v1/firehose/batch","sse":"https://bob.example/v1/firehose/sse"},
+        });
+        let keysets = bob.pubkeys().keysets;
+        mint.localstore
+            .enroll_source(&enrollment.issuer, &source.to_string(), None, &keysets)
+            .await
+            .unwrap();
+        mint.localstore
+            .apply_mirror_events(&enrollment.issuer, &source.to_string(), &[], true)
+            .await
+            .unwrap();
+        mint.enroll_reserve(enrollment.clone()).await.unwrap();
+        sync(mint, enrollment, core).await;
+        assert!(mint.reserve_claim(&primary.issuer).await.unwrap().is_none());
+    }
+    bob.check_reserve_authority(&CurrencyUnit::Sat)
+        .await
+        .unwrap();
+    let (proofs, _) = mint_v3_test_proofs(&bob, 4.into()).await.unwrap();
+    dave_mint.start().await.unwrap();
+    let foreign = SwapRequest::new(proofs, vec![]);
+    assert!(matches!(
+        dave_mint.process_swap_request(foreign.clone()).await,
+        Err(Error::DelegationInactive)
+    ));
+    dave_mint.stop().await.unwrap();
+
+    let (record, stored) = bob.load_reserve(PRIMARY).await.unwrap().unwrap();
+    let initial = record.current().unwrap().clone();
+    let signed = core
+        .signed_spend(&dave, &Policy::new(&dave).unwrap(), &initial)
+        .unwrap();
+    assert!(core.node.send_raw_transaction(&signed).is_err());
+
+    // Persist a renewal, send it, and restart without recording the response.
+    mine(core, &miner, 3);
+    let (record, pending) = reconcile(core, record, CancellationToken::new()).unwrap();
+    let pending = pending.unwrap();
+    assert!(bob
+        .replace_reserve(PRIMARY, &stored, &record)
+        .await
+        .unwrap());
+    core.node.send_raw_transaction(&pending).unwrap();
+    let bob = mint(bob_store.clone(), &rpc, 31).await;
+    sync(&bob, &primary, core).await;
+    assert_eq!(
+        core.node.get_raw_mempool().unwrap(),
+        vec![pending.compute_txid()]
+    );
+    mine(core, &miner, 1);
+    sync(&bob, &primary, core).await;
+    sync(&dave_mint, &dave, core).await;
+    sync(&frank_mint, &frank, core).await;
+    let renewed = bob.load_reserve(PRIMARY).await.unwrap().unwrap().0;
+    assert_eq!(
+        renewed.current().unwrap().outpoint.txid,
+        pending.compute_txid()
+    );
+    bob.check_reserve_authority(&CurrencyUnit::Sat)
+        .await
+        .unwrap();
+
+    // Leave Bob's HTTP acceptance path up while its renewal worker is stopped.
+    mine(core, &miner, 6);
+    bob.check_reserve_authority(&CurrencyUnit::Sat)
+        .await
+        .unwrap();
+    mine(core, &miner, 1);
+    assert!(matches!(
+        bob.check_reserve_authority(&CurrencyUnit::Sat).await,
+        Err(Error::DelegationInactive)
+    ));
+    let quote = MintQuoteBolt11Request {
+        amount: 4.into(),
+        unit: CurrencyUnit::Sat,
+        description: None,
+        pubkey: Some(cdk_common::SecretKey::generate().public_key()),
+    };
+    assert!(matches!(
+        bob.get_mint_quote(quote.into()).await,
+        Err(Error::DelegationInactive)
+    ));
+    let competing = core
+        .signed_spend(
+            &frank,
+            &Policy::new(&frank).unwrap(),
+            renewed.current().unwrap(),
+        )
+        .unwrap();
+    let _: serde_json::Value = core.node.call("unloadwallet", &[json!("bob")]).unwrap();
+    assert!(core.node.send_raw_transaction(&competing).is_err());
+    let reserve_address = primary.address().unwrap();
+    let unrelated: Txid = core
+        .wallet("miner")
+        .unwrap()
+        .call(
+            "sendtoaddress",
+            &[json!(reserve_address.to_string()), json!(0.01)],
+        )
+        .unwrap();
+    sync(&dave_mint, &dave, core).await;
+    sync(&frank_mint, &frank, core).await;
+    let [claim_block] = mine(core, &miner, 1).try_into().unwrap();
+    sync(&dave_mint, &dave, core).await;
+    sync(&frank_mint, &frank, core).await;
+    sync(&bob, &primary, core).await;
+    let claim = dave_mint
+        .reserve_claim(&primary.issuer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(claim.confirmed);
+    let received = core
+        .node
+        .get_tx_out(&claim.outpoint.txid, claim.outpoint.vout, Some(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.value.to_sat(), claim.amount_sat);
+    dave_mint.start().await.unwrap();
+    assert!(matches!(
+        dave_mint.process_swap_request(foreign).await,
+        Err(Error::DelegationInactive)
+    ));
+    dave_mint.stop().await.unwrap();
+    assert!(claim.amount_sat < renewed.current().unwrap().value.to_sat());
+    assert!(frank_mint
+        .reserve_claim(&primary.issuer)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Check stale confirmation at read time, then re-confirm the same spend.
+    core.node.invalidate_block(&claim_block).unwrap();
+    assert!(
+        !dave_mint
+            .reserve_claim(&primary.issuer)
+            .await
+            .unwrap()
+            .unwrap()
+            .confirmed
+    );
+    sync(&dave_mint, &dave, core).await;
+    let alternate: String = core
+        .wallet("miner")
+        .unwrap()
+        .call("getnewaddress", &[])
+        .unwrap();
+    mine(core, &alternate, 1);
+    sync(&dave_mint, &dave, core).await;
+    assert_eq!(
+        dave_mint.reserve_claim(&primary.issuer).await.unwrap(),
+        Some(claim)
+    );
+
+    mine(core, &miner, 4);
+    sync(&frank_mint, &frank, core).await;
+    assert!(core.node.send_raw_transaction(&competing).is_err());
+    assert!(frank_mint
+        .reserve_claim(&primary.issuer)
+        .await
+        .unwrap()
+        .is_none());
+    let deposit = core
+        .node
+        .get_tx_out(&unrelated, 0, Some(false))
+        .unwrap()
+        .is_some()
+        || core
+            .node
+            .get_tx_out(&unrelated, 1, Some(false))
+            .unwrap()
+            .is_some();
+    assert!(deposit);
+
+    let bob = mint(bob_store, &rpc, 31).await;
+    assert!(matches!(
+        bob.check_reserve_authority(&CurrencyUnit::Sat).await,
+        Err(Error::DelegationInactive)
+    ));
+}

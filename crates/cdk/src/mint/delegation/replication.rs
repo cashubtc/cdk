@@ -30,6 +30,8 @@ struct Source {
     delegate_url: MintUrl,
     reserve_key: XOnlyPublicKey,
     delay: u16,
+    #[serde(default)]
+    nominees: Vec<cdk_common::nutxx::Delegate>,
     reserve: Reserve,
     feed_secret: SecretKey,
     leaves: Vec<String>,
@@ -114,7 +116,11 @@ impl Mint {
         let mut leaves: Vec<_> = historical_leaves
             .into_iter()
             .chain(current_leaves.leaves)
-            .chain(previous.into_iter().flat_map(|source| source.leaves))
+            .chain(
+                previous
+                    .iter()
+                    .flat_map(|source| source.leaves.iter().cloned()),
+            )
             .map(|leaf| leaf.to_ascii_lowercase())
             .collect();
         leaves.sort_unstable();
@@ -144,6 +150,13 @@ impl Mint {
         {
             return Err(precondition(
                 "Issuer reserve or nomination does not match enrollment",
+            ));
+        }
+        if previous.as_ref().is_some_and(|source| {
+            !source.nominees.is_empty() && source.nominees != settings.delegates
+        }) {
+            return Err(precondition(
+                "The enrolled nominee policy is fixed for this issuer",
             ));
         }
         let firehose = settings
@@ -216,6 +229,7 @@ impl Mint {
             delegate_url,
             reserve_key,
             delay,
+            nominees: settings.delegates,
             reserve,
             feed_secret,
             leaves,
@@ -241,6 +255,25 @@ impl Mint {
             return Err(Error::DelegationKeyset);
         }
         Ok(())
+    }
+
+    pub(in crate::mint) async fn reserve_nomination(
+        &self,
+        issuer: &MintUrl,
+        delegate: &MintUrl,
+    ) -> Result<(Reserve, Vec<cdk_common::nutxx::Delegate>), Error> {
+        let encoded = self
+            .localstore
+            .delegation_source(issuer)
+            .await?
+            .ok_or_else(|| precondition("Enroll the issuer's feed first"))?;
+        let source: Source = serde_json::from_str(&encoded)?;
+        if &source.delegate_url != delegate {
+            return Err(precondition(
+                "Reserve delegate differs from the issuer enrollment",
+            ));
+        }
+        Ok((source.reserve, source.nominees))
     }
 
     pub(in crate::mint) async fn check_nominee_coverage(&self, id: Id) -> Result<(), Error> {

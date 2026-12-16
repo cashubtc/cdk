@@ -83,6 +83,11 @@ enum Commands {
         /// File with the issuer enrollment and its private feed credential.
         enrollment: PathBuf,
     },
+    /// Enroll the Bitcoin reserve and its local descriptor wallet.
+    EnrollReserve {
+        /// File containing the agreed reserve policy and wallet name.
+        enrollment: PathBuf,
+    },
     /// Activate a staged v3 keyset when all nominees advertise coverage.
     ActivateDelegatedKeyset {
         /// Full staged keyset ID.
@@ -209,6 +214,13 @@ async fn main() -> Result<()> {
                 .enroll_delegate(cdk_mint_rpc::info::EnrollDelegateRequest { enrollment_json })
                 .await?;
             println!("Delegate enrollment saved");
+        }
+        Commands::EnrollReserve { enrollment } => {
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_reserve(cdk_mint_rpc::info::EnrollReserveRequest { enrollment_json })
+                .await?;
+            println!("Bitcoin reserve enrolled");
         }
         Commands::ActivateDelegatedKeyset { id } => {
             let result = KeysetServiceClient::new(channel)

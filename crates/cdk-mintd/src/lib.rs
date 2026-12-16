@@ -2784,7 +2784,31 @@ async fn run_mintd_with_database_and_shutdown(
     activation: Option<ConfigurationActivation>,
     validated_signing_source: Option<ValidatedSigningSource>,
 ) -> Result<()> {
-    let mint_builder = MintBuilder::new(localstore);
+    #[cfg(feature = "bdk")]
+    let reserve_rpc = match &settings.bdk {
+        Some(bdk)
+            if bdk
+                .chain_source_type
+                .as_deref()
+                .is_none_or(|value| value.eq_ignore_ascii_case("bitcoinrpc")) =>
+        {
+            let cdk_bdk::ChainSource::BitcoinRpc(rpc) = bdk.chain_source()? else {
+                anyhow::bail!("Expected the BDK Bitcoin RPC chain source");
+            };
+            Some(cdk::mint::ReserveBitcoinRpc::new(
+                &rpc.host,
+                rpc.port,
+                rpc.user,
+                rpc.password,
+                bdk.num_confs,
+            )?)
+        }
+        _ => None,
+    };
+    #[cfg(not(feature = "bdk"))]
+    let reserve_rpc = None;
+
+    let mint_builder = MintBuilder::new(localstore).with_delegation_reserves(reserve_rpc);
 
     // If RPC is enabled and DB contains mint_info already, initialize the builder from DB.
     // This ensures subsequent builder modifications (like version injection) can respect stored values.

@@ -1281,6 +1281,7 @@ dependencies = [
  "bip39",
  "bitcoin",
  "bitcoin-payment-instructions",
+ "bitcoincore-rpc",
  "cdk-common",
  "cdk-fake-wallet",
  "cdk-http-client",

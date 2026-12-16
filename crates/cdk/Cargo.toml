@@ -22,7 +22,7 @@ wallet = [
 nostr = ["wallet", "dep:nostr", "dep:nostr-sdk", "cdk-common/nostr"]
 npubcash = ["wallet", "nostr", "dep:cdk-nostr", "cdk-nostr/npubcash"]
 nwc = ["wallet", "nostr", "dep:cdk-nostr", "cdk-nostr/nwc"]
-mint = ["dep:futures", "dep:reqwest", "cdk-common/mint", "cdk-common/http", "cdk-signatory"]
+mint = ["dep:futures", "dep:reqwest", "dep:bitcoincore-rpc", "cdk-common/mint", "cdk-common/http", "cdk-signatory"]
 bip353 = ["wallet", "cdk-common/bip353", "cdk-http-client?/bip353"]
 bench = []
 http_subscription = []
@@ -58,6 +58,7 @@ zeroize = "1"
 tokio-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bitcoincore-rpc = { version = "0.19", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
 cdk-http-client = { workspace = true, default-features = false, optional = true }
 tokio = { workspace = true, features = [

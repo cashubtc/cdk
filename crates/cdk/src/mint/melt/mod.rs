@@ -325,6 +325,16 @@ impl Mint {
         &self,
         melt_quote_request: MeltQuoteRequest,
     ) -> Result<MeltQuoteCreateResponse<QuoteId>, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unit = match &melt_quote_request {
+                MeltQuoteRequest::Bolt11(request) => &request.unit,
+                MeltQuoteRequest::Bolt12(request) => &request.unit,
+                MeltQuoteRequest::Onchain(request) => &request.unit,
+                MeltQuoteRequest::Custom(request) => &request.unit,
+            };
+            self.check_reserve_authority(unit).await?;
+        }
         match melt_quote_request {
             MeltQuoteRequest::Bolt11(bolt11_request) => Ok(MeltQuoteCreateResponse::Bolt11(
                 self.get_melt_bolt11_quote_impl(&bolt11_request).await?,
@@ -1060,6 +1070,8 @@ impl Mint {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_delegated_inputs(melt_request.inputs()).await?;
         let verification = self.verify_inputs(melt_request.inputs()).await?;
 
         // Fetch the quote to get payment_method for operation tracking

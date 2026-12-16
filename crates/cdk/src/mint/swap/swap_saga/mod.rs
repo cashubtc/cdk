@@ -203,7 +203,14 @@ impl<'a> SwapSaga<'a, Initial> {
             None, // payment_method (not applicable for swap)
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = self
+            .mint
+            .check_reserve_authority(total_issued.unit())
+            .await?;
         let mut tx = self.db.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        authority.lock(&mut tx).await?;
 
         // Add input proofs to DB
         let mut new_proofs = match tx

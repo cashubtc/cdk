@@ -14,12 +14,27 @@ pub use replication::DelegateEnrollment;
 
 impl Mint {
     pub(super) async fn delegation_settings(&self) -> Result<Option<Settings>, Error> {
-        let primary = self.firehose_settings().await?;
+        #[allow(unused_mut)]
+        let mut primary = self.firehose_settings().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.require_reserves && !self.has_primary_reserve().await? {
+            primary = None;
+        }
         let mut delegate_for = self.localstore.delegate_coverage().await?;
         for source in &mut delegate_for {
             source
                 .keysets
                 .retain(|id| self.get_keyset_info(id).is_none());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.require_reserves {
+            let mut verified = Vec::new();
+            for source in delegate_for {
+                if self.has_delegate_reserve(&source.mint_url).await? {
+                    verified.push(source);
+                }
+            }
+            delegate_for = verified;
         }
         delegate_for.retain(|source| !source.keysets.is_empty());
         Ok(

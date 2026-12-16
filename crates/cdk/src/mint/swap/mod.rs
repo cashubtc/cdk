@@ -66,6 +66,9 @@ impl Mint {
                 ));
             }
 
+            #[cfg(not(target_arch = "wasm32"))]
+            self.check_delegated_inputs(input_proofs).await?;
+
             // Verify inputs (cryptographic verification, no DB needed)
             let input_verification = self.verify_inputs(input_proofs).await.map_err(|err| {
                 tracing::debug!("Input verification failed: {:?}", err);

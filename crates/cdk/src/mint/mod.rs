@@ -44,6 +44,8 @@ mod melt;
 mod nutroot;
 mod payment_backend;
 mod proofs;
+#[cfg(not(target_arch = "wasm32"))]
+mod reserve;
 mod saga_recovery;
 mod server;
 mod start_up_check;
@@ -60,6 +62,8 @@ pub use delegation::DelegateEnrollment;
 pub use firehose::{FirehoseDelegate, FirehoseEnrollment};
 pub use issue::MintInput;
 pub use melt::PendingMelt;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reserve::{ReserveBitcoinRpc, ReserveClaim, ReserveEnrollment, ReserveRole};
 pub use server::MintServer;
 pub use tasks::ConnectionGuard;
 pub use verification::Verification;
@@ -112,6 +116,10 @@ pub struct Mint {
     /// mint's background services. The interval is both the cadence of the
     /// sweep and the age at which a keyset is due.
     keyset_rotation: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reserve_rpc: Option<ReserveBitcoinRpc>,
+    #[cfg(not(target_arch = "wasm32"))]
+    require_reserves: bool,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -474,6 +482,10 @@ impl Mint {
             })),
             keyset_refresh: None,
             keyset_rotation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            reserve_rpc: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            require_reserves: false,
             operations: tasks::Operations::new(),
             connections,
             max_inputs,
@@ -663,6 +675,12 @@ impl Mint {
             let mirror = mint_clone.clone().run_delegation(shutdown_clone.clone());
             #[cfg(target_arch = "wasm32")]
             let mirror = std::future::ready(());
+            #[cfg(not(target_arch = "wasm32"))]
+            let reserve_mint = mint_clone.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let reserves = reserve_mint.run_reserves(shutdown_clone.clone());
+            #[cfg(target_arch = "wasm32")]
+            let reserves = std::future::ready(());
             let payments = async {
                 let result = Self::wait_for_paid_invoices(
                     mint_clone,
@@ -675,7 +693,7 @@ impl Mint {
                 shutdown_clone.cancel();
                 result
             };
-            tokio::join!(payments, mirror).0
+            tokio::join!(payments, mirror, reserves).0
         });
 
         // Store the handles

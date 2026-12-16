@@ -353,6 +353,9 @@ pub enum Error {
     /// An unknown or ambiguous delegated keyset.
     #[error("Unknown or ambiguous delegated keyset")]
     DelegationKeyset,
+    /// Delegation backing is inactive.
+    #[error("Delegation not active")]
+    DelegationInactive,
     /// BlindedMessage is already signed
     #[error("Blinded Message is already signed")]
     BlindedMessageAlreadySigned,
@@ -857,6 +860,7 @@ impl Error {
             | Self::MeltingDisabled
             | Self::UnknownKeySet
             | Self::DelegationKeyset
+            | Self::DelegationInactive
             | Self::InactiveKeyset
             | Self::ExpiredKeyset
             | Self::TransactionUnbalanced(_, _, _)
@@ -1186,6 +1190,9 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::TokensAlreadyIssued,
                 detail: err.to_string(),
             },
+            Error::DelegationInactive => ErrorResponse {
+                code: ErrorCode::DelegationInactive, detail: err.to_string(),
+            },
             Error::DelegationKeyset => ErrorResponse {
                 code: ErrorCode::DelegationKeyset,
                 detail: err.to_string(),
@@ -1425,6 +1432,7 @@ impl From<ErrorResponse> for Error {
             ErrorCode::UnsupportedUnit => Self::UnsupportedUnit,
             // 12xxx - Keyset errors
             ErrorCode::DelegationKeyset => Self::DelegationKeyset,
+            ErrorCode::DelegationInactive => Self::DelegationInactive,
             ErrorCode::KeysetNotFound => Self::UnknownKeySet,
             ErrorCode::KeysetInactive => Self::InactiveKeyset,
             ErrorCode::KeysetExpired => Self::ExpiredKeyset,
@@ -1551,6 +1559,8 @@ pub enum ErrorCode {
 
     /// Unknown or ambiguous delegated keyset (33001)
     DelegationKeyset,
+    /// Delegation backing is inactive (33002).
+    DelegationInactive,
 
     /// Concurrent update detected
     ConcurrentUpdate,
@@ -1606,6 +1616,7 @@ impl ErrorCode {
             31003 => Self::BatMintMaxExceeded,
             31004 => Self::BatRateLimitExceeded,
             33001 => Self::DelegationKeyset,
+            33002 => Self::DelegationInactive,
             _ => Self::Unknown(code),
         }
     }
@@ -1656,6 +1667,7 @@ impl ErrorCode {
             Self::BatMintMaxExceeded => 31003,
             Self::BatRateLimitExceeded => 31004,
             Self::DelegationKeyset => 33001,
+            Self::DelegationInactive => 33002,
             Self::ConcurrentUpdate => 50000,
             Self::Unknown(code) => *code,
         }

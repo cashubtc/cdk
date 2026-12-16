@@ -116,6 +116,20 @@ impl MintInfoService for MintRPCServer {
         Ok(Response::new(crate::info::EnrollDelegateResponse {}))
     }
 
+    async fn enroll_reserve(
+        &self,
+        request: Request<crate::info::EnrollReserveRequest>,
+    ) -> Result<Response<crate::info::EnrollReserveResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|_| Status::invalid_argument("Invalid reserve enrollment JSON"))?;
+        self.mint
+            .enroll_reserve(enrollment)
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(crate::info::EnrollReserveResponse {}))
+    }
+
     /// Sets the mint's name
     async fn update_name(
         &self,
