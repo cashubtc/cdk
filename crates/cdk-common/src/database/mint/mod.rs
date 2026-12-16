@@ -778,6 +778,14 @@ pub trait Database<Error>:
     + SagaDatabase<Err = Error>
     + CompletedOperationsDatabase<Err = Error>
 {
+    /// Whether swap recovery must coordinate with other running mint instances.
+    ///
+    /// Backends that return true must use the database clock for swap saga
+    /// timestamps and provide transaction-scoped locking of saga rows.
+    fn uses_swap_recovery_leases(&self) -> bool {
+        false
+    }
+
     /// Release database resources after stopping all services that use them.
     ///
     /// The default does nothing. SQL backends permanently close the shared pool,

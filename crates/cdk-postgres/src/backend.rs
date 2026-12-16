@@ -39,7 +39,7 @@ struct SchemaSetup {
 impl SchemaSetup {
     /// Prepare a new connection: refuse a legacy schema, create the configured
     /// one if missing, and select it for the whole session.
-    async fn apply(&self, client: &Client) -> Result<(), HookError> {
+    async fn apply(&self, client: &mut Client) -> Result<(), HookError> {
         if let Some(legacy_schema) = self.legacy_schema.as_deref() {
             // Never start against a new, empty schema while existing data
             // remains under the name earlier releases used.
@@ -55,11 +55,33 @@ impl SchemaSetup {
                 return Err(HookError::message(ConfigError::LegacySchema.to_string()));
             }
         }
+        let missing: bool = client
+            .query_one(
+                "SELECT pg_catalog.to_regnamespace($1::text) IS NULL",
+                &[&self.identifier.as_ref()],
+            )
+            .await
+            .map_err(HookError::Backend)?
+            .get(0);
+        if missing {
+            // Concurrent `CREATE SCHEMA IF NOT EXISTS` can still fail on the
+            // catalog's unique index, so processes starting together on a new
+            // schema create it one at a time.
+            let tx = client.transaction().await.map_err(HookError::Backend)?;
+            tx.execute(
+                "SELECT pg_catalog.pg_advisory_xact_lock(\
+                 pg_catalog.hashtextextended('cdk:schema:' || $1::text, 0))",
+                &[&self.identifier.as_ref()],
+            )
+            .await
+            .map_err(HookError::Backend)?;
+            tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", self.identifier))
+                .await
+                .map_err(HookError::Backend)?;
+            tx.commit().await.map_err(HookError::Backend)?;
+        }
         client
-            .batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {0}; SET search_path TO {0}",
-                self.identifier
-            ))
+            .batch_execute(&format!("SET search_path TO {}", self.identifier))
             .await
             .map_err(HookError::Backend)
     }
