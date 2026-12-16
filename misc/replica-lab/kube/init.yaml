@@ -1,0 +1,16 @@
+apiVersion: batch/v1
+kind: Job
+metadata: {name: mint-init, namespace: buslab}
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: init
+        image: cdk-lab/mintd:local
+        imagePullPolicy: Never
+        command: [sh, -c, "mkdir -p /tmp/w && cdk-mintd --work-dir /tmp/w config init --new-mint --file /config/config.toml"]
+        envFrom: [{secretRef: {name: mint-env}}]
+        volumeMounts: [{name: config, mountPath: /config}]
+      volumes: [{name: config, configMap: {name: mint-config}}]
