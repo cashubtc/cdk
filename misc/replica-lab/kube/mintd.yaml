@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: mintd, namespace: buslab}
+spec:
+  serviceName: mintd
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: mintd}}
+  template:
+    metadata: {labels: {app: mintd}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions: [{key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}]
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm: {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app: mintd}}}
+      containers:
+      - name: mintd
+        image: cdk-lab/mintd:local
+        imagePullPolicy: Never
+        command: [sh, -c, "mkdir -p /data && cdk-mintd --work-dir /data config apply --file /config/config.toml && exec cdk-mintd --work-dir /data"]
+        envFrom: [{secretRef: {name: mint-env}}]
+        ports: [{containerPort: 8085}]
+        readinessProbe: {httpGet: {path: /v1/info, port: 8085}, periodSeconds: 2}
+        volumeMounts: [{name: config, mountPath: /config}]
+      volumes: [{name: config, configMap: {name: mint-config}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mintd-0, namespace: buslab}
+spec:
+  type: NodePort
+  selector: {statefulset.kubernetes.io/pod-name: mintd-0}
+  ports: [{port: 8085, targetPort: 8085, nodePort: 30185}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mintd-1, namespace: buslab}
+spec:
+  type: NodePort
+  selector: {statefulset.kubernetes.io/pod-name: mintd-1}
+  ports: [{port: 8085, targetPort: 8085, nodePort: 30195}]

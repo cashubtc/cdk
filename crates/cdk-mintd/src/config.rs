@@ -106,6 +106,9 @@ pub struct Info {
     /// the shutdown begins. The shutdown as a whole takes longer than this,
     /// because stopping the services and closing the database come after it.
     pub shutdown_timeout_seconds: Option<u64>,
+    /// Share WebSocket state updates with the other replicas over a PostgreSQL
+    /// `LISTEN`/`NOTIFY` session.
+    pub postgres_state_notifications: bool,
 
     /// Age, in seconds, at which the mint rotates an active keyset
     /// automatically.
@@ -149,6 +152,7 @@ impl Default for Info {
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
             keyset_rotation_interval_seconds: 0,
+            postgres_state_notifications: false,
             http_cache: cache::Config::default(),
             enable_info_page: Some(true),
             logging: LoggingConfig::default(),
