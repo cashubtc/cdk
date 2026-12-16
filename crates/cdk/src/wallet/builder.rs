@@ -13,7 +13,7 @@ use crate::nuts::CurrencyUnit;
 use crate::wallet::auth::{AuthMintConnector, AuthWallet};
 use crate::wallet::mint_connector::transport::{Async, RateLimitedTransport};
 use crate::wallet::mint_connector::{RateLimitedAuthHttpClient, RateLimitedHttpClient};
-use crate::wallet::mint_metadata_cache::MintMetadataCache;
+use crate::wallet::mint_metadata_cache::{MintMetadataCache, DEFAULT_METADATA_CACHE_TTL};
 use crate::wallet::{
     AuthHttpClient, HttpClient, MintConnector, RateLimitConfig, RateLimiterManager,
     SubscriptionManager, Wallet,
@@ -69,7 +69,7 @@ impl Default for WalletBuilder {
             auth_connector: None,
             seed: None,
             client: None,
-            metadata_cache_ttl: Some(Duration::from_secs(3600)),
+            metadata_cache_ttl: Some(DEFAULT_METADATA_CACHE_TTL),
             use_http_subscription: false,
             metadata_cache: None,
             metadata_caches: HashMap::new(),

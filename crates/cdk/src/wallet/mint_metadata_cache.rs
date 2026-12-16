@@ -138,6 +138,9 @@ struct SnapshotVersions {
     local: usize,
 }
 
+/// How long mint data is used before it is fetched again, unless the app sets its own TTL.
+pub(crate) const DEFAULT_METADATA_CACHE_TTL: Duration = Duration::from_secs(3600);
+
 /// First wait a database earns by rejecting a write, doubled on each further
 /// rejection up to [`MAX_PERSIST_RETRY_DELAY`].
 const FIRST_PERSIST_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -539,7 +542,7 @@ impl MintMetadataCache {
         Self {
             mint_url,
             metadata: Arc::new(ArcSwap::default()),
-            ttl: Arc::new(RwLock::new(Some(Duration::from_secs(3600)))),
+            ttl: Arc::new(RwLock::new(Some(DEFAULT_METADATA_CACHE_TTL))),
             db_sync_versions: Arc::new(Default::default()),
             fetch_lock: Arc::new(Mutex::new(())),
         }
