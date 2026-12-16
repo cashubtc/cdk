@@ -626,7 +626,62 @@ fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+/// Share NUT-17 notifications with the other replicas of this mint.
+///
+/// Replicas exchange the events they publish over PostgreSQL `LISTEN`/`NOTIFY`
+/// on a channel derived from the mint's schema.
+fn configure_notification_bus(
+    settings: &config::Settings,
+    database: &PrimaryDatabase,
+    mint_builder: MintBuilder,
+) -> Result<MintBuilder> {
+    if !settings.replication.enabled {
+        return Ok(mint_builder);
+    }
+    match database {
+        #[cfg(feature = "postgres")]
+        PrimaryDatabase::Postgres(pg_config) => {
+            let config = PgConfig::new(
+                pg_config.url.as_str(),
+                pg_config.tls_mode.as_deref(),
+                None,
+                pg_config.connection_timeout_seconds,
+            );
+            config.validate()?;
+            Ok(
+                mint_builder.with_notification_bus(cdk::mint::NotificationBus::new(
+                    move |context| {
+                        let bus = cdk_postgres::PgBus::start(config, "mint", context);
+                        let connected = bus.connected();
+                        let bus: Arc<dyn cdk_common::pub_sub::Bus<cdk::mint::MintPubSubSpec>> = bus;
+                        (bus, connected)
+                    },
+                )),
+            )
+        }
+        #[allow(unreachable_patterns)]
+        _ => bail!("replication.enabled requires the PostgreSQL database engine"),
+    }
+}
+
 fn validate_database_config(settings: &config::Settings) -> Result<()> {
+    if settings.replication.enabled && settings.database.engine != DatabaseEngine::Postgres {
+        bail!("replication.enabled requires the PostgreSQL database engine");
+    }
+    if settings.replication.enabled
+        && matches!(
+            settings.info.http_cache.backend,
+            cdk_axum::cache::Backend::Memory
+        )
+    {
+        // Each replica would keep its own NUT-19 cache, so a retried swap,
+        // mint or melt that reaches another replica is executed again instead
+        // of answered from the cache, and fails as already spent or issued.
+        tracing::warn!(
+            "replication.enabled is set with the in-memory HTTP cache; \
+             replicas do not share cached NUT-19 responses. Use the Redis cache backend."
+        );
+    }
     if settings.database.engine == DatabaseEngine::Postgres {
         let pg_config = settings.database.postgres.as_ref().ok_or_else(|| {
             anyhow!("PostgreSQL configuration is required when using PostgreSQL engine")
@@ -2831,6 +2886,7 @@ async fn run_mintd_with_database_and_shutdown(
     .await?;
     let (mint_builder, auth_localstore) =
         setup_authentication(settings, work_dir, mint_builder, database).await?;
+    let mint_builder = configure_notification_bus(settings, database, mint_builder)?;
 
     let config_mint_info = mint_builder.current_mint_info();
 
@@ -4943,6 +4999,7 @@ backend = "fakewallet"
             "CDK_MINTD_PROMETHEUS_ENABLED",
             "CDK_MINTD_PROMETHEUS_ADDRESS",
             "CDK_MINTD_PROMETHEUS_PORT",
+            "CDK_MINTD_REPLICATION_ENABLED",
             "CDK_MINTD_MINT_MANAGEMENT_ENABLED",
             "CDK_MINTD_MANAGEMENT_ADDRESS",
             "CDK_MINTD_MANAGEMENT_PORT",
@@ -5754,6 +5811,54 @@ openid_client_id = "mintd"
         let _ = fs::remove_dir_all(&temp_dir);
         clear_mintd_env();
         result
+    }
+
+    #[cfg(feature = "fakewallet")]
+    #[test]
+    fn replication_is_read_from_its_section_and_the_environment() {
+        let enabled = format!(
+            r#"
+[info]
+mnemonic = "{TEST_MNEMONIC}"
+
+[database]
+engine = "sqlite"
+
+[replication]
+enabled = true
+
+[payment_backend]
+backend = "fakewallet"
+"#
+        );
+        let requires_postgres = "replication.enabled requires the PostgreSQL database engine";
+
+        let error = load_settings_with_env("cdk_mintd_replication_section", &enabled, || {})
+            .expect_err("replication needs a shared PostgreSQL database");
+        assert!(
+            format!("{error:#}").contains(requires_postgres),
+            "{error:#}"
+        );
+
+        let settings = load_settings_with_env("cdk_mintd_replication_env_off", &enabled, || {
+            std::env::set_var(crate::env_vars::ENV_REPLICATION_ENABLED, "false");
+        })
+        .expect("the environment turns replication off");
+        assert!(!settings.replication.enabled);
+
+        let default = enabled.replace("[replication]\nenabled = true\n", "");
+        let settings = load_settings_with_env("cdk_mintd_replication_default", &default, || {})
+            .expect("replication is off by default");
+        assert!(!settings.replication.enabled);
+
+        let error = load_settings_with_env("cdk_mintd_replication_env_on", &default, || {
+            std::env::set_var(crate::env_vars::ENV_REPLICATION_ENABLED, "true");
+        })
+        .expect_err("the environment turns replication on");
+        assert!(
+            format!("{error:#}").contains(requires_postgres),
+            "{error:#}"
+        );
     }
 
     #[cfg(feature = "fakewallet")]
