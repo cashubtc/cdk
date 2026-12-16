@@ -12,6 +12,10 @@ repository = "https://github.com/cashubtc/cdk.git"
 name = "signatory_rotation"
 path = "tests/signatory_rotation.rs"
 
+[[test]]
+name = "replica_postgres"
+path = "tests/replica_postgres.rs"
+
 [features]
 http_subscription = ["cdk/http_subscription"]
 bdk = ["cdk-mintd/bdk"]
