@@ -360,7 +360,7 @@ git remote add upstream https://github.com/cashubtc/cdk.git
 
 Create feature branches from `main` and keep them current by rebasing onto upstream directly — this ensures you're syncing from the source of truth, not your potentially stale fork.
 
-Do not merge `main` into feature branches. Rebase instead so the history stays linear and pull requests remain easier to review.
+Rebase feature branches onto `upstream/main` to keep pull requests easier to review. The **PR merge history** CI job rejects any merge commit introduced by a pull request targeting `main`, including merges between feature branches. The maintainers' `just merge` command runs the same check before creating the signed merge that lands the PR on `main`.
 
 ```bash
 git fetch upstream
