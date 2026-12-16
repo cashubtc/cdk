@@ -21,7 +21,7 @@ use super::verification::validate_custom_payment_method;
 use super::Nuts;
 use crate::amount::Amount;
 use crate::cdk_database;
-use crate::mint::Mint;
+use crate::mint::{Mint, NotificationBus};
 use crate::nuts::{
     AuthRequired, ContactInfo, CurrencyUnit, MeltMethodSettings, MintInfo, MintMethodSettings,
     MintVersion, MppMethodSettings, PaymentMethod, ProtectedEndpoint,
@@ -87,6 +87,8 @@ pub struct MintBuilder {
     /// Age at which the embedded signatory rotates an active keyset
     /// automatically. The default is `None`, and `None` is off.
     keyset_rotation_interval: Option<std::time::Duration>,
+    /// Carries notifications to the other instances sharing the database.
+    notification_bus: Option<NotificationBus>,
 }
 
 impl std::fmt::Debug for MintBuilder {
@@ -133,6 +135,7 @@ impl MintBuilder {
             max_batch_size: None,
             keyset_refresh_interval: None,
             keyset_rotation_interval: None,
+            notification_bus: None,
         }
     }
 
@@ -187,6 +190,18 @@ impl MintBuilder {
     /// `start()` spawns it again, like the other background services.
     pub fn with_keyset_rotation_interval(mut self, interval: Option<std::time::Duration>) -> Self {
         self.keyset_rotation_interval = interval.filter(|i| i.as_secs() > 0);
+        self
+    }
+
+    /// Forward this mint's notifications to the other instances that share
+    /// its database, and receive theirs.
+    ///
+    /// Without a bus, subscribers only see the events of the instance they
+    /// are connected to. Configure it on every instance of a replicated mint.
+    /// The bus starts when the mint is built and runs until the mint is
+    /// dropped; [`Mint::start`] waits for it to connect.
+    pub fn with_notification_bus(mut self, bus: NotificationBus) -> Self {
+        self.notification_bus = Some(bus);
         self
     }
 
@@ -768,24 +783,27 @@ impl MintBuilder {
                 tx.commit().await?;
             }
 
-            return Mint::new_with_auth(
+            return Mint::new_internal(
                 self.mint_info,
                 signatory,
                 self.localstore,
-                auth_localstore,
+                Some(auth_localstore),
                 self.payment_processors,
                 self.max_inputs,
                 self.max_outputs,
+                self.notification_bus,
             )
             .await;
         }
-        Mint::new(
+        Mint::new_internal(
             self.mint_info,
             signatory,
             self.localstore,
+            None,
             self.payment_processors,
             self.max_inputs,
             self.max_outputs,
+            self.notification_bus,
         )
         .await
     }
