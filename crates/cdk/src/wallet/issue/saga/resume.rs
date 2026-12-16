@@ -653,9 +653,9 @@ mod tests {
 
     use crate::nuts::PreMintSecrets;
     use crate::wallet::recovery::RecoveryAction;
-    use crate::wallet::saga::test_utils::{create_test_db, test_mint_url};
     use crate::wallet::test_utils::{
-        create_test_wallet_with_mock, test_keyset_id, test_mint_quote, MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, test_keyset_id, test_mint_quote,
+        test_mint_url, MockMintConnector,
     };
 
     #[test]

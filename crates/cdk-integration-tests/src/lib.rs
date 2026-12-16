@@ -34,10 +34,12 @@ use crate::init_regtest::get_cln_dir;
 
 pub mod cli;
 pub mod direct_connection;
+pub mod harness;
 pub mod init_pure_tests;
 pub mod init_regtest;
 pub mod ln_regtest;
 pub mod mint_connector_test;
+pub mod nostr_relay;
 pub mod shared;
 
 /// Generate standard keyset amounts as powers of 2
@@ -181,7 +183,14 @@ pub async fn get_test_client() -> Box<dyn LightningClient> {
         Ok(val) => {
             let val = val.to_lowercase();
             match val.as_str() {
-                "cln" => Box::new(create_cln_client_with_retry().await) as Box<dyn LightningClient>,
+                "cln" => {
+                    let cln_dir = get_cln_dir(&get_work_dir(), "one");
+                    Box::new(
+                        create_cln_client_with_retry(cln_dir)
+                            .await
+                            .expect("Could not connect to CLN client"),
+                    ) as Box<dyn LightningClient>
+                }
                 _ => Box::new(_get_lnd_client().await) as Box<dyn LightningClient>,
             }
         }
@@ -202,19 +211,18 @@ fn get_work_dir() -> PathBuf {
     }
 }
 
-// Helper function to create CLN client with retries
-async fn create_cln_client_with_retry() -> ClnClient {
+/// Create a CLN client with retries until the node's RPC socket becomes ready.
+pub async fn create_cln_client_with_retry(cln_dir: PathBuf) -> Result<ClnClient> {
     let mut retries = 0;
     let max_retries = 10;
 
-    let cln_dir = get_cln_dir(&get_work_dir(), "one");
     loop {
         match ClnClient::new(cln_dir.clone(), None).await {
-            Ok(client) => return client,
+            Ok(client) => return Ok(client),
             Err(e) => {
                 retries += 1;
                 if retries >= max_retries {
-                    panic!("Could not connect to CLN client after {max_retries} retries: {e}");
+                    bail!("Could not connect to CLN client after {max_retries} retries: {e}");
                 }
                 println!(
                     "Failed to connect to CLN (attempt {retries}/{max_retries}): {e}. Retrying in 7 seconds..."

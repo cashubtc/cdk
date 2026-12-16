@@ -846,22 +846,17 @@ async fn test_onchain_concurrent_melt_quotes() {
     let total_melted = melt_amount_1 + melt_amount_2 + melt_amount_3;
     assert!(final_balance < (mint_amount - total_melted).into());
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_mint_unissued_quotes_onchain() {
+enum OnchainPaymentWait {
+    WaitForPayment,
+    Subscription,
+}
+
+async fn verify_mint_unissued_onchain_quote(
+    wallet: &Wallet,
+    mint_amount: u64,
+    wait_mode: OnchainPaymentWait,
+) {
     let bitcoin_client = init_bitcoin_client().expect("Failed to init bitcoin client");
-    let localstore = Arc::new(memory::empty().await.unwrap());
-    let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
-
-    let wallet = Wallet::new(
-        &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
-        localstore.clone(),
-        seed,
-        None,
-    )
-    .expect("failed to create new wallet");
-
-    let mint_amount = 10_000;
 
     // 1. Request a mint quote for onchain payment
     let mint_quote = wallet
@@ -881,12 +876,22 @@ async fn test_mint_unissued_quotes_onchain() {
         "Onchain quote should be in unissued quotes before payment"
     );
 
-    // Send bitcoin to the mint address
+    let mut subscription = match wait_mode {
+        OnchainPaymentWait::Subscription => Some(
+            wallet
+                .subscribe(WalletSubscription::MintQuoteOnchainState(vec![mint_quote
+                    .id
+                    .clone()]))
+                .await
+                .expect("failed to subscribe"),
+        ),
+        OnchainPaymentWait::WaitForPayment => None,
+    };
+
+    // Send bitcoin to the mint address and confirm with 1 block
     bitcoin_client
         .send_to_address(&mint_quote.request, mint_amount)
         .expect("Failed to send bitcoin");
-
-    // Mine a block to confirm the transaction
     let mine_addr = bitcoin_client
         .get_new_address()
         .expect("Failed to get address");
@@ -894,13 +899,37 @@ async fn test_mint_unissued_quotes_onchain() {
         .generate_blocks(&mine_addr, 1)
         .expect("Failed to mine block");
 
-    // Wait for payment to be recognized
-    wallet
-        .wait_for_payment(&mint_quote, tokio::time::Duration::from_secs(30))
-        .await
-        .unwrap();
+    // Wait for payment recognition via the requested path
+    match subscription.as_mut() {
+        Some(sub) => {
+            let mut paid_amount = cdk::amount::Amount::ZERO;
+            timeout(Duration::from_secs(30), async {
+                while let Some(msg) = sub.recv().await {
+                    match msg.into_inner() {
+                        NotificationPayload::MintQuoteOnchainResponse(response) => {
+                            assert_eq!(response.quote, mint_quote.id);
+                            if response.amount_paid == mint_amount.into() {
+                                paid_amount = response.amount_paid;
+                                return;
+                            }
+                        }
+                        _ => panic!("Unexpected notification type"),
+                    }
+                }
+            })
+            .await
+            .expect("timeout waiting for notification");
+            assert_eq!(paid_amount, cdk::amount::Amount::from(mint_amount));
+        }
+        None => {
+            wallet
+                .wait_for_payment(&mint_quote, tokio::time::Duration::from_secs(30))
+                .await
+                .unwrap();
+        }
+    }
 
-    // Verify initial balance is zero
+    // Verify initial balance is zero before minting
     assert_eq!(
         wallet.total_balance().await.unwrap(),
         cdk::amount::Amount::ZERO
@@ -908,8 +937,6 @@ async fn test_mint_unissued_quotes_onchain() {
 
     // Call mint_unissued_quotes - this should mint the paid quote
     let total_minted = wallet.mint_unissued_quotes().await.unwrap();
-
-    // Verify the amount minted is correct
     assert_eq!(
         total_minted,
         cdk::amount::Amount::from(mint_amount),
@@ -929,6 +956,24 @@ async fn test_mint_unissued_quotes_onchain() {
         cdk::amount::Amount::ZERO,
         "Second check should return 0 as quote is fully issued"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_mint_unissued_quotes_onchain() {
+    let localstore = Arc::new(memory::empty().await.unwrap());
+    let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+    let wallet = Wallet::new(
+        &get_mint_url_from_env(),
+        CurrencyUnit::Sat,
+        localstore.clone(),
+        seed,
+        None,
+    )
+    .expect("failed to create new wallet");
+
+    let mint_amount = 10_000;
+    verify_mint_unissued_onchain_quote(&wallet, mint_amount, OnchainPaymentWait::WaitForPayment)
+        .await;
 
     let restarted_wallet = Wallet::new(
         &get_mint_url_from_env(),
@@ -1034,8 +1079,6 @@ async fn test_mint_unissued_quotes_onchain_after_second_deposit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_check_all_mint_quotes_onchain() {
-    let bitcoin_client = init_bitcoin_client().expect("Failed to init bitcoin client");
-
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
         CurrencyUnit::Sat,
@@ -1045,95 +1088,7 @@ async fn test_check_all_mint_quotes_onchain() {
     )
     .expect("failed to create new wallet");
 
-    let mint_amount = 10_000;
-
-    // 1. Request a mint quote for onchain payment
-    let mint_quote = wallet
-        .mint_quote(
-            PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
-            None,
-            None,
-        )
-        .await
-        .expect("Failed to get mint quote");
-
-    // Verify the quote is in unissued quotes before payment
-    let unissued_before = wallet.get_unissued_mint_quotes().await.unwrap();
-    assert!(
-        unissued_before.iter().any(|q| q.id == mint_quote.id),
-        "Onchain quote should be in unissued quotes before payment"
-    );
-
-    let mut subscription = wallet
-        .subscribe(WalletSubscription::MintQuoteOnchainState(vec![mint_quote
-            .id
-            .clone()]))
-        .await
-        .expect("failed to subscribe");
-
-    // Send bitcoin to the mint address
-    bitcoin_client
-        .send_to_address(&mint_quote.request, mint_amount)
-        .expect("Failed to send bitcoin");
-
-    // Mine a block to confirm the transaction
-    let mine_addr = bitcoin_client
-        .get_new_address()
-        .expect("Failed to get address");
-    bitcoin_client
-        .generate_blocks(&mine_addr, 1)
-        .expect("Failed to mine block");
-
-    // Poll until paid
-    let mut paid_amount = cdk::amount::Amount::from(0);
-    timeout(Duration::from_secs(30), async {
-        while let Some(msg) = subscription.recv().await {
-            match msg.into_inner() {
-                NotificationPayload::MintQuoteOnchainResponse(response) => {
-                    assert_eq!(response.quote, mint_quote.id);
-                    if response.amount_paid == mint_amount.into() {
-                        paid_amount = response.amount_paid;
-                        return;
-                    }
-                }
-                _ => panic!("Unexpected notification type"),
-            }
-        }
-    })
-    .await
-    .expect("timeout waiting for notification");
-    assert_eq!(paid_amount, cdk::amount::Amount::from(mint_amount));
-
-    // Verify initial balance is zero
-    assert_eq!(
-        wallet.total_balance().await.unwrap(),
-        cdk::amount::Amount::ZERO
-    );
-
-    // Call mint_unissued_quotes - this should mint the paid quote
-    let total_minted = wallet.mint_unissued_quotes().await.unwrap();
-
-    // Verify the amount minted is correct
-    assert_eq!(
-        total_minted,
-        cdk::amount::Amount::from(mint_amount),
-        "mint_unissued_quotes should have minted the onchain quote"
-    );
-
-    // Verify wallet balance matches
-    assert_eq!(
-        wallet.total_balance().await.unwrap(),
-        cdk::amount::Amount::from(mint_amount)
-    );
-
-    // Calling mint_unissued_quotes again should return 0 (quote already fully issued)
-    let second_check = wallet.mint_unissued_quotes().await.unwrap();
-    assert_eq!(
-        second_check,
-        cdk::amount::Amount::ZERO,
-        "Second check should return 0 as quote is fully issued"
-    );
+    verify_mint_unissued_onchain_quote(&wallet, 10_000, OnchainPaymentWait::Subscription).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
