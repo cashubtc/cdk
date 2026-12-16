@@ -20,6 +20,10 @@ use super::db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck};
 /// Driver name reported to the SQL stores.
 const BACKEND_NAME: &str = "postgres";
 
+/// Serializes migrations of the current schema across processes sharing it.
+const MIGRATION_LOCK_STATEMENT: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
+     pg_catalog.hashtextextended('cdk:migrations:' || pg_catalog.current_schema(), 0))";
+
 #[derive(Debug, thiserror::Error)]
 enum ConnectionError {
     #[error("PostgreSQL connection was consumed by a cancelled operation")]
@@ -245,6 +249,14 @@ impl DatabaseExecutor for PostgresConnection {
         BACKEND_NAME
     }
 
+    fn supports_shared_access() -> bool {
+        true
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        Some(MIGRATION_LOCK_STATEMENT)
+    }
+
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.run(Scope::Autocommit, move |c| {
             Box::pin(pg_execute(c, statement))
@@ -314,6 +326,14 @@ impl SqlTransaction for PostgresTransaction {
 impl DatabaseExecutor for PostgresTransaction {
     fn name() -> &'static str {
         BACKEND_NAME
+    }
+
+    fn supports_shared_access() -> bool {
+        true
+    }
+
+    fn migration_lock_statement() -> Option<&'static str> {
+        Some(MIGRATION_LOCK_STATEMENT)
     }
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {

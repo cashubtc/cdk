@@ -21,7 +21,7 @@ use cdk_signatory::signatory::{
 };
 use futures::{Stream, StreamExt};
 use nut21::ProtectedEndpoint;
-use subscription::PubSubManager;
+pub use subscription::{MintPubSubSpec, NotificationBus, PubSubManager};
 use tokio::sync::{watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,7 @@ mod check_spendable;
 mod issue;
 mod keysets;
 mod melt;
+mod operator_config;
 mod payment_backend;
 mod proofs;
 mod saga_recovery;
@@ -80,6 +81,7 @@ pub struct Mint {
     oidc_client: Option<OidcClient>,
     /// In-memory keyset
     keysets: Arc<ArcSwap<Vec<SignatoryKeySet>>>,
+    shared_keysets: Option<keysets::SharedKeysets>,
     /// Serializes writes to `keysets`.
     ///
     /// Both a mint-initiated `rotate_keyset` and the signatory subscription
@@ -124,6 +126,8 @@ pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stopping mint waits for aborted operations and for each
 /// background service to end before it moves on.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long [`Mint::start`] waits for the notification bus to connect.
+const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What happened to the swaps and melts that were running when the mint was
 /// stopped.
@@ -298,6 +302,7 @@ impl Mint {
             payment_processors,
             max_inputs,
             max_outputs,
+            None,
         )
         .await
     }
@@ -320,13 +325,15 @@ impl Mint {
             payment_processors,
             max_inputs,
             max_outputs,
+            None,
         )
         .await
     }
 
     /// Internal function to create a new [`Mint`] with shared logic
     #[inline]
-    async fn new_internal(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_internal(
         mint_info: MintInfo,
         signatory: Arc<dyn Signatory + Send + Sync>,
         localstore: DynMintDatabase,
@@ -334,6 +341,7 @@ impl Mint {
         payment_processors: HashMap<PaymentProcessorKey, DynMintPayment>,
         max_inputs: usize,
         max_outputs: usize,
+        notification_bus: Option<NotificationBus>,
     ) -> Result<Self, Error> {
         // Subscribe up front and bootstrap the in-memory snapshot from the same
         // receiver that keeps it fresh. `borrow_and_update` pins the receiver
@@ -438,6 +446,7 @@ impl Mint {
                     signatory,
                 ),
                 connections.clone(),
+                notification_bus,
             ),
             localstore,
             oidc_client: computed_info.nuts.nut21.as_ref().map(|nut21| {
@@ -450,6 +459,7 @@ impl Mint {
             auth_localstore,
             keysets: Arc::new(ArcSwap::new(keysets.keysets.into())),
             keyset_store_lock: Arc::new(Mutex::new(())),
+            shared_keysets: None,
             melt_quote_locks: Arc::new(Mutex::new(HashMap::new())),
             task_state: Arc::new(Mutex::new(TaskState {
                 keyset_updates: Some(keyset_updates),
@@ -548,6 +558,11 @@ impl Mint {
             // Don't fail startup
         }
 
+        // Listen for peers' events before serving requests or accepting
+        // subscriptions.
+        self.pubsub_manager
+            .wait_for_bus(BUS_CONNECT_TIMEOUT)
+            .await?;
         // Start all payment processors first
         tracing::info!("Starting payment processors...");
         let processors = Self::unique_payment_processors(&self.payment_processors);
@@ -1245,6 +1260,28 @@ impl Mint {
     ) -> Result<(), Error> {
         let mut join_set = JoinSet::new();
 
+        if localstore.uses_swap_recovery_leases() {
+            let mint = Arc::clone(&mint);
+            let shutdown = shutdown.clone();
+            join_set.spawn(async move {
+                let cadence = swap::swap_saga::SWAP_RECOVERY_INTERVAL;
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(cadence) => {}
+                    }
+                    match mint.recover_from_incomplete_sagas().await {
+                        Ok(()) => {}
+                        // A stopping mint leaves its peers' sagas to them.
+                        Err(Error::ShuttingDown) => return,
+                        Err(err) => {
+                            tracing::error!("Failed to recover incomplete swap sagas: {err}")
+                        }
+                    }
+                }
+            });
+        }
+
         // Group processors by unique instance (using Arc pointer equality)
         let mut seen_processors = Vec::new();
         for (key, processor) in payment_processors {
@@ -1787,7 +1824,12 @@ impl Mint {
                     .map(|a| a.blind_signature.clone())
                     .collect();
 
-                match self.signatory.reconstruct_dleq(dleq_args).await {
+                let reconstructed = async {
+                    self.refresh_shared_keysets().await?;
+                    self.signatory.reconstruct_dleq(dleq_args).await
+                }
+                .await;
+                match reconstructed {
                     Ok(signatures) => signatures,
                     // Restore only reads, so the client retries rather than
                     // get signatures without DLEQ proofs.
