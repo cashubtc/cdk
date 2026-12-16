@@ -35,8 +35,27 @@ env:
   CDK_ITEST_SUITE_TIMEOUT_SECONDS: 1500
 
 jobs:
+  pr-history:
+    name: PR merge history
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: rith-cdk
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR history
+        # Use the event's head SHA to exclude GitHub's test merge from the scan.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash misc/check-pr-history.sh "$BASE_SHA" "$HEAD_SHA"
+
   pre-commit-checks:
     name: "Cargo fmt, Nix fmt, typos"
+    needs: pr-history
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.pr-history.result == 'success') }}
     runs-on: self-hosted
     timeout-minutes: 30
     steps:
@@ -148,6 +167,8 @@ jobs:
   # Discover CI check groups from flake - single source of truth
   discover_ci_groups:
     name: "Discover CI groups"
+    needs: pr-history
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.pr-history.result == 'success') }}
     runs-on: self-hosted
     timeout-minutes: 5
     outputs:
@@ -896,7 +917,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [pre-commit-checks, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, ffi-tests, python-binding-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
+    needs: [pr-history, pre-commit-checks, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, ffi-tests, python-binding-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
     steps:
       - name: Verify required jobs
         uses: actions/github-script@v8
@@ -908,7 +929,13 @@ jobs:
             const fullOnly = new Set([
               'go-binding-tests', 'swift-binding-tests'
             ]);
+            const prTargetsMain = context.payload.pull_request?.base.ref === 'main';
+            if (prTargetsMain && results['pr-history'].result !== 'success') {
+              core.setFailed(`pr-history: ${results['pr-history'].result}`);
+              return;
+            }
             for (const [name, job] of Object.entries(results)) {
+              if (name === 'pr-history' && !prTargetsMain && job.result === 'skipped') continue;
               if (context.eventName === 'pull_request' && fullOnly.has(name) && job.result === 'skipped') continue;
               if (job.result !== 'success') core.setFailed(`${name}: ${job.result}`);
             }

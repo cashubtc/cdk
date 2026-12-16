@@ -59,12 +59,13 @@ message_override=$message
 [[ "$remote" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid remote name.' >&2; exit 2; }
 command -v jj >/dev/null || { echo 'jj is required (see the merge-tools development shell).' >&2; exit 2; }
 repo_root=$(jj root)
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # Resolve the reviewed revision before fetching; never silently accept a new tip.
 head=$(jj log --no-graph -r "$tip" -T commit_id)
 [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo 'TIP must resolve to one Git commit.' >&2; exit 2; }
 if [[ -n "$pr_url" ]]; then
-    helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/merge_pr_message.py"
+    helper="$script_dir/merge_pr_message.py"
     remote_url=$(jj git remote list | awk -v remote="$remote" '$1 == remote { print $2 }')
     message=$(python3 "$helper" "$pr_url" "$head" "$remote_url" "--message=$message")
 elif [[ -z "$message" ]]; then
@@ -76,6 +77,8 @@ if [[ -n $(jj log --no-graph -r "$head & ::$base" -T commit_id) ]]; then
     echo 'The reviewed tip is already contained in upstream main.' >&2
     exit 1
 fi
+git_dir=$(jj git root)
+GIT_DIR="$git_dir" bash "$script_dir/check-pr-history.sh" "$base" "$head"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/cdk-merge.XXXXXX")
 workspace_name=${scratch##*/}
