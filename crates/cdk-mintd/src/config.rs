@@ -1263,6 +1263,8 @@ pub struct MintInfo {
     pub contact_email: Option<String>,
     /// URL to the terms of service
     pub tos_url: Option<String>,
+    /// Advertise the NUT-06 `demo` flag: the mint's ecash is not backed by real funds
+    pub demo: bool,
 }
 
 #[cfg(feature = "management-rpc")]
