@@ -32,6 +32,8 @@ use crate::signatory::{
 
 mod rotation;
 
+pub use rotation::validate_auto_rotation_config;
+
 /// Immutable in-memory view of the keysets, swapped atomically on every change.
 ///
 /// Readers load it lock-free; the periodic refresh and local rotations build a

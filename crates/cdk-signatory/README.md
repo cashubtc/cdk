@@ -84,6 +84,7 @@ Common options:
 | `--log-level` | Log level when logging is enabled | `debug` |
 | `--keyset-refresh-interval-ms` | How often to reload keysets from the shared database; `0` disables it | `0` |
 | `--rotation-interval-secs` | Age at which an active keyset rotates automatically; `0` disables it | `0` |
+| `--keyset-final-expiry-secs` | Rolling NUT-02 `final_expiry` TTL (`now + ttl`) for auto-rotated keysets; `0` inherits the active keyset's `final_expiry` | `0` |
 
 `--units` can be repeated to support multiple units. `max_order` controls the generated powers-of-two
 amounts, from `2^0` through `2^(max_order - 1)`.
@@ -92,6 +93,17 @@ amounts, from `2^0` through `2^(max_order - 1)`.
 share one database: each then picks up another's keyset rotation within one
 interval rather than at the next restart. A mint running an embedded signatory
 configures the same reload with `[info].keyset_refresh_interval_ms`.
+
+`--rotation-interval-secs` and `--keyset-final-expiry-secs` configure automatic
+keyset rotation on the signatory host. When `--keyset-final-expiry-secs` is
+non-zero, each automatically rotated keyset sets `final_expiry = now + ttl`
+instead of copying the previous keyset's `final_expiry` verbatim (existing
+keysets are not modified retroactively). When both flags are non-zero,
+`--keyset-final-expiry-secs` must be strictly greater than
+`--rotation-interval-secs` (for example, `7776000` for 90-day rotation and
+`31536000` for a 365-day lifetime, leaving ~275 days after retirement for
+redemption). `--keyset-final-expiry-secs` has no effect when
+`--rotation-interval-secs` is `0`.
 
 ## Configuration for cdk-mintd
 

@@ -493,47 +493,69 @@ The selector accepts `v1` or `v2`. The legacy
 `--use-keyset-v2 true|false` flag remains supported, but cannot be combined with
 `--keyset-version`. Omitting both selects V2.
 
-**Automatic Rotation:**
+**Automatic Rotation and Rolling `final_expiry`:**
 An embedded signatory can rotate an active keyset automatically at a given age.
-The replacement keeps the amounts, the input fee, the version and the
-`final_expiry` of the previous keyset. The interval is for long periods of days,
-so 7776000 seconds, which is 90 days, is a reasonable value.
+The replacement keeps the amounts, the input fee, and the version of the
+previous keyset. By default it also inherits the previous keyset's
+`final_expiry` verbatim, unless a rolling `final_expiry` TTL is configured.
 
-- **Default**: `0`, and auto-rotation is off. An upgrade of a mint rotates no
-  keyset until you ask for it.
-- `[info].keyset_rotation_interval_seconds = <seconds>`: set it in the
-  persisted configuration document to rotate at that interval.
+- **Default**: `0` for both settings (auto-rotation and rolling expiry are off).
+  An upgrade of an existing mint rotates no keyset and changes no expiry until
+  you opt in.
+- `[info].keyset_rotation_interval_seconds = <seconds>`: age at which an active
+  keyset is automatically rotated (for example, `7776000` for 90 days).
   `CDK_MINTD_KEYSET_ROTATION_INTERVAL_SECONDS=<seconds>` applies to
-  `config migrate` and to `load_settings`, so it seeds the stored value. It
-  does not override the database-backed configuration at cdk-mintd runtime.
+  `config migrate` and `load_settings`, so it seeds the stored value; it does
+  not override the database-backed configuration at `cdk-mintd` runtime.
+- `[info].keyset_final_expiry_seconds = <seconds>`: optional rolling NUT-02
+  `final_expiry` lifetime (TTL) in seconds (for example, `31536000` for 365
+  days). When non-zero, initial keysets on a fresh mint, startup config-mismatch
+  rotations (fee, amounts, or keyset version), and automatically rotated keysets
+  set `final_expiry = now + keyset_final_expiry_seconds`. Existing keysets
+  already in the database are left untouched.
+  `CDK_MINTD_KEYSET_FINAL_EXPIRY_SECONDS=<seconds>` applies to `config migrate`
+  and `load_settings`.
 
-The signatory checks the age of each active keyset on a fixed poll of two
-minutes, so a rotation can come up to two minutes after the interval. That delay
-is one poll, and it does not grow with the interval.
+When both `keyset_rotation_interval_seconds` and `keyset_final_expiry_seconds`
+are non-zero, `keyset_final_expiry_seconds` must be strictly greater than
+`keyset_rotation_interval_seconds` (configuration validation rejects equal or
+shorter values). For example, with a 90-day rotation interval (`7776000`) and a
+365-day `final_expiry` TTL (`31536000`), each keyset is active for ~90 days and
+then remains inactive and redeemable for ~275 more days before expiring. Setting
+`keyset_final_expiry_seconds` with `keyset_rotation_interval_seconds = 0` is
+also valid: initial/startup keysets receive the TTL and rotations remain manual.
+
+The signatory sweeps immediately on startup and then wakes when an active
+keyset reaches the rotation interval, polling at most every two minutes.
 
 Rotation follows the database, not the configuration file. The mint rotates
 every unit that holds an active keyset. That includes a unit you removed from
 the configuration and the `auth` unit, so each of those units gets one more
 keyset for each interval while rotation runs. The mint keeps the old keysets, so
-a token from an old keyset stays redeemable.
+a token from an old keyset stays redeemable until that keyset's `final_expiry`
+passes (or indefinitely if `final_expiry` is unset).
 
 The mint leaves two kinds of unit alone. It logs the unit and the keyset when
 the keyset reaches the interval, and not before:
 
-- A unit whose active keyset is already expired. The replacement inherits an
-  expiry in the past, so the replacement is expired at birth. Rotate the unit
-  explicitly to make the unit serve again. An expired keyset stops service at
-  its expiry, which can come long before the interval. For that earlier signal,
-  watch for the `Keyset has expired` error from a swap or a mint request, and
-  for the `skipping reactivation` log at startup.
+- A unit whose active keyset is already expired. Without a rolling TTL the
+  replacement would inherit an expiry in the past, and even with a rolling TTL
+  expiry is treated as a shutdown signal and auto-rotation does not revive an
+  expired keyset. Rotate the unit explicitly to make the unit serve again. An
+  expired keyset stops service at its expiry, which can come long before the
+  interval. For that earlier signal, watch for the `Keyset has expired` error
+  from a swap or a mint request, and for the `skipping reactivation` log at
+  startup.
 - A unit with a pin to a custom derivation path. The keys come from the seed and
   the derivation path alone, so a fixed path derives the keys that the unit has.
   Remove the pin to let the unit rotate, or rotate the unit explicitly.
 
-This setting applies only to an embedded signatory. A remote signatory keeps its
-own rotation schedule through `--rotation-interval-secs` on the signatory host,
-and it ignores this setting. mintd gives a warning at startup when both are
-configured.
+Both `keyset_rotation_interval_seconds` and `keyset_final_expiry_seconds` apply
+only to an embedded signatory. A remote signatory keeps its own rotation
+schedule and expiry policy through `--rotation-interval-secs` and
+`--keyset-final-expiry-secs` on the signatory host, and it ignores both
+settings. `cdk-mintd` logs a warning at startup when these settings are
+configured alongside a remote `[signatory]`.
 
 ## Production Examples
 

@@ -9,6 +9,20 @@ use config::ConfigError;
 use super::common::*;
 use crate::config::{Info, LoggingOutput};
 
+fn parse_u64_env(var: &str, disable_desc: &str) -> Result<Option<u64>, ConfigError> {
+    match env::var(var) {
+        Ok(val) => val.parse().map(Some).map_err(|err| {
+            ConfigError::Message(format!(
+                "{var} must be a whole number of seconds, and 0 {disable_desc}: {err}"
+            ))
+        }),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::Message(format!(
+            "{var} must be a whole number of seconds as Unicode text"
+        ))),
+    }
+}
+
 impl Info {
     pub fn from_env(mut self) -> Result<Self, ConfigError> {
         // Required fields
@@ -96,13 +110,18 @@ impl Info {
             }
         }
 
-        if let Ok(interval_str) = env::var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS) {
-            self.keyset_rotation_interval_seconds = interval_str.parse().map_err(|err| {
-                ConfigError::Message(format!(
-                    "{ENV_KEYSET_ROTATION_INTERVAL_SECONDS} must be a whole number of seconds, \
-                     and 0 disables keyset auto-rotation: {err}"
-                ))
-            })?;
+        if let Some(seconds) = parse_u64_env(
+            ENV_KEYSET_ROTATION_INTERVAL_SECONDS,
+            "disables keyset auto-rotation",
+        )? {
+            self.keyset_rotation_interval_seconds = seconds;
+        }
+
+        if let Some(seconds) = parse_u64_env(
+            ENV_KEYSET_FINAL_EXPIRY_SECONDS,
+            "disables rolling keyset final_expiry",
+        )? {
+            self.keyset_final_expiry_seconds = seconds;
         }
 
         // Logging configuration
@@ -158,6 +177,7 @@ mod tests {
 
     fn clear_env_vars() {
         env::remove_var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS);
+        env::remove_var(ENV_KEYSET_FINAL_EXPIRY_SECONDS);
     }
 
     #[test]
@@ -191,6 +211,40 @@ mod tests {
                 .contains(ENV_KEYSET_ROTATION_INTERVAL_SECONDS),
             "the error must name the offending variable, got: {err}"
         );
+
+        clear_env_vars();
+    }
+
+    #[test]
+    fn info_from_env_handles_keyset_final_expiry() {
+        let _guard = crate::test_utils::env_lock();
+        clear_env_vars();
+
+        env::set_var(ENV_KEYSET_FINAL_EXPIRY_SECONDS, "31536000");
+        let info = Info::default().from_env().expect("valid env");
+        assert_eq!(info.keyset_final_expiry_seconds, 31_536_000);
+
+        env::set_var(ENV_KEYSET_FINAL_EXPIRY_SECONDS, "off");
+        let err = Info::default().from_env().expect_err("unparsable value");
+        assert!(err.to_string().contains(ENV_KEYSET_FINAL_EXPIRY_SECONDS));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            env::set_var(
+                ENV_KEYSET_FINAL_EXPIRY_SECONDS,
+                OsString::from_vec(vec![0xff, 0xfe]),
+            );
+            let err = Info {
+                keyset_final_expiry_seconds: 7200,
+                ..Default::default()
+            }
+            .from_env()
+            .expect_err("non-UTF-8 value");
+            assert!(err.to_string().contains(ENV_KEYSET_FINAL_EXPIRY_SECONDS));
+        }
 
         clear_env_vars();
     }

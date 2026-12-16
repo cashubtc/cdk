@@ -86,6 +86,11 @@ pub struct MintBuilder {
     /// Age at which the embedded signatory rotates an active keyset
     /// automatically. The default is `None`, and `None` is off.
     keyset_rotation_interval: Option<std::time::Duration>,
+    /// Rolling lifetime (TTL) applied to newly created and auto-rotated
+    /// keysets' NUT-02 `final_expiry` (`now + ttl`). The default is `None`
+    /// (off): initial keysets receive no expiry and auto-rotated keysets
+    /// inherit the active keyset's `final_expiry` verbatim.
+    keyset_final_expiry_ttl: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for MintBuilder {
@@ -132,6 +137,7 @@ impl MintBuilder {
             max_batch_size: None,
             keyset_refresh_interval: None,
             keyset_rotation_interval: None,
+            keyset_final_expiry_ttl: None,
         }
     }
 
@@ -186,6 +192,30 @@ impl MintBuilder {
     /// `start()` spawns it again, like the other background services.
     pub fn with_keyset_rotation_interval(mut self, interval: Option<std::time::Duration>) -> Self {
         self.keyset_rotation_interval = interval.filter(|i| i.as_secs() > 0);
+        self
+    }
+
+    /// Set a rolling lifetime (TTL) for keyset NUT-02 `final_expiry` on the
+    /// embedded signatory.
+    ///
+    /// Only the embedded signatory from [`MintBuilder::build_with_seed`] uses
+    /// this setting (a remote signatory manages its own rotation and expiry
+    /// policy). When configured (at least one second), initial keysets, startup
+    /// mismatch rotations (fee, amounts, or keyset version), and automatic
+    /// keyset rotations set `final_expiry = Some(now + ttl)`. Existing keysets
+    /// are never modified retroactively, including if a pinned custom path
+    /// re-derives an existing V1 keyset ID.
+    ///
+    /// `None` and a duration below one second are both off: initial keysets
+    /// receive no `final_expiry` and auto-rotated keysets inherit the active
+    /// keyset's `final_expiry` verbatim. `final_expiry` is a Unix timestamp in
+    /// whole seconds, so a sub-second TTL would truncate to zero.
+    ///
+    /// When both [`Self::with_keyset_rotation_interval`] and this TTL are
+    /// enabled, the TTL must be strictly greater than the rotation interval,
+    /// otherwise building the mint returns an error.
+    pub fn with_keyset_final_expiry_ttl(mut self, ttl: Option<std::time::Duration>) -> Self {
+        self.keyset_final_expiry_ttl = ttl.filter(|ttl| ttl.as_secs() > 0);
         self
     }
 
@@ -656,12 +686,19 @@ impl MintBuilder {
         Ok(())
     }
 
+    fn validate_keyset_rotation_settings(&self) -> Result<(), Error> {
+        cdk_signatory::db_signatory::validate_auto_rotation_config(
+            self.keyset_rotation_interval,
+            self.keyset_final_expiry_ttl,
+        )
+    }
+
     /// Build the mint with the provided signatory
     pub async fn build_with_signatory(
         self,
         signatory: Arc<dyn Signatory + Send + Sync>,
     ) -> Result<Arc<Mint>, Error> {
-        self.build_mint_with_signatory(signatory)
+        self.build_mint_with_signatory(signatory, None)
             .await
             .map(Arc::new)
     }
@@ -669,7 +706,11 @@ impl MintBuilder {
     async fn build_mint_with_signatory(
         #[allow(unused_mut)] mut self,
         signatory: Arc<dyn Signatory + Send + Sync>,
+        embedded_signatory: Option<&cdk_signatory::db_signatory::DbSignatory>,
     ) -> Result<Mint, Error> {
+        // Validate rotation/TTL invariants up front even if no startup rotation runs.
+        self.validate_keyset_rotation_settings()?;
+
         // Check active keysets and rotate if necessary
         let active_keysets = signatory.keysets().await?;
 
@@ -730,15 +771,40 @@ impl MintBuilder {
             }
 
             if rotate {
-                signatory
-                    .rotate_keyset(RotateKeyArguments {
-                        unit: unit.clone(),
-                        amounts: amounts.clone(),
-                        input_fee_ppk: *fee,
-                        keyset_id_type: self.preferred_keyset_version(),
-                        final_expiry: None,
-                    })
-                    .await?;
+                let keyset_id_type = self.preferred_keyset_version();
+                let preserves_existing_v1_expiry = keyset.and_then(|existing| {
+                    (self.custom_paths.contains_key(unit)
+                        && keyset_id_type == KeySetVersion::Version00
+                        && existing.id.get_version() == KeySetVersion::Version00
+                        && existing.amounts == *amounts)
+                        .then_some(existing.final_expiry)
+                        .flatten()
+                });
+                let base_args = RotateKeyArguments {
+                    unit: unit.clone(),
+                    amounts: amounts.clone(),
+                    input_fee_ppk: *fee,
+                    keyset_id_type,
+                    final_expiry: preserves_existing_v1_expiry,
+                };
+
+                match (self.keyset_final_expiry_ttl, embedded_signatory) {
+                    (Some(ttl), Some(db_signatory)) => {
+                        if db_signatory
+                            .rotate_keyset_with_ttl(base_args, ttl)
+                            .await?
+                            .is_none()
+                        {
+                            tracing::warn!(
+                                "Active keyset for unit {} expired before startup rotation; not rotating",
+                                unit
+                            );
+                        }
+                    }
+                    _ => {
+                        signatory.rotate_keyset(base_args).await?;
+                    }
+                }
             }
         }
 
@@ -813,6 +879,8 @@ impl MintBuilder {
         keystore: Arc<dyn MintKeysDatabase<Err = cdk_database::Error> + Send + Sync>,
         seed: &[u8],
     ) -> Result<Arc<Mint>, Error> {
+        self.validate_keyset_rotation_settings()?;
+
         let keyset_refresh_interval = self.keyset_refresh_interval;
         let in_memory_signatory = Arc::new(
             cdk_signatory::db_signatory::DbSignatory::new(
@@ -828,13 +896,20 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
-        let keyset_rotation = self
-            .keyset_rotation_interval
-            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
+        let keyset_rotation =
+            self.keyset_rotation_interval
+                .map(|interval| super::EmbeddedKeysetRotation {
+                    signatory: Arc::clone(&in_memory_signatory),
+                    interval,
+                    final_expiry_ttl: self.keyset_final_expiry_ttl,
+                });
 
+        let embedded_signatory = Arc::clone(&in_memory_signatory);
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 
-        let mut mint = self.build_mint_with_signatory(signatory).await?;
+        let mut mint = self
+            .build_mint_with_signatory(signatory, Some(&embedded_signatory))
+            .await?;
         mint.keyset_refresh = keyset_refresh;
         mint.keyset_rotation = keyset_rotation;
         Ok(Arc::new(mint))
@@ -1764,8 +1839,187 @@ mod tests {
         let localstore = Arc::new(memory::empty().await.unwrap());
 
         let builder = MintBuilder::new(localstore)
-            .with_keyset_rotation_interval(Some(std::time::Duration::from_millis(500)));
+            .with_keyset_rotation_interval(Some(std::time::Duration::from_millis(500)))
+            .with_keyset_final_expiry_ttl(Some(std::time::Duration::from_millis(500)));
 
         assert!(builder.keyset_rotation_interval.is_none());
+        assert!(builder.keyset_final_expiry_ttl.is_none());
+    }
+    fn active_sat(mint: &Mint) -> cdk_common::KeySetInfo {
+        mint.keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.active && k.unit == CurrencyUnit::Sat)
+            .expect("active sat keyset")
+    }
+
+    async fn build_sat_mint(
+        store: &Arc<MintSqliteDatabase>,
+        seed: &[u8],
+        fee: u64,
+        version: Option<KeySetVersion>,
+        custom_path: Option<&str>,
+        ttl_secs: Option<u64>,
+    ) -> Result<Arc<Mint>, Error> {
+        let mut builder = MintBuilder::new(store.clone())
+            .with_keyset_version(version)
+            .with_keyset_final_expiry_ttl(ttl_secs.map(std::time::Duration::from_secs));
+        if let Some(path) = custom_path {
+            builder = builder.with_custom_derivation_paths(HashMap::from([(
+                CurrencyUnit::Sat,
+                path.parse::<DerivationPath>().unwrap(),
+            )]));
+        }
+        builder
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: fee,
+                },
+            )
+            .unwrap();
+        builder.build_with_seed(store.clone(), seed).await
+    }
+
+    #[tokio::test]
+    async fn initial_and_startup_mismatch_keysets_apply_final_expiry_ttl() {
+        let store = Arc::new(memory::empty().await.unwrap());
+        let seed = seed();
+
+        let before = cdk_common::util::unix_time();
+        let mint = build_sat_mint(&store, &seed, 0, None, None, Some(7200))
+            .await
+            .expect("initial mint");
+        let after = cdk_common::util::unix_time();
+        let initial = active_sat(&mint);
+        let initial_expiry = initial.final_expiry.expect("initial final_expiry");
+        assert!((before + 7200..=after + 7200).contains(&initial_expiry));
+
+        // Fee mismatch on restart rotates with the new rolling TTL.
+        let before = cdk_common::util::unix_time();
+        let restarted = build_sat_mint(&store, &seed, 100, None, None, Some(14400))
+            .await
+            .expect("restarted mint");
+        let after = cdk_common::util::unix_time();
+        let rotated = active_sat(&restarted);
+        assert_ne!(rotated.id, initial.id);
+        let rotated_expiry = rotated.final_expiry.expect("rotated final_expiry");
+        assert!((before + 14400..=after + 14400).contains(&rotated_expiry));
+    }
+
+    #[tokio::test]
+    async fn build_rejects_invalid_final_expiry_ttl() {
+        let seed = seed();
+        let store = Arc::new(memory::empty().await.unwrap());
+        let invalid = |b: MintBuilder| {
+            b.with_keyset_rotation_interval(Some(std::time::Duration::from_secs(60)))
+                .with_keyset_final_expiry_ttl(Some(std::time::Duration::from_secs(60)))
+        };
+
+        assert!(invalid(MintBuilder::new(store.clone()))
+            .build_with_seed(store.clone(), &seed)
+            .await
+            .is_err());
+
+        let db_sig = Arc::new(
+            cdk_signatory::db_signatory::DbSignatory::new(
+                store.clone(),
+                &seed,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(invalid(MintBuilder::new(store))
+            .build_with_signatory(Arc::new(cdk_signatory::embedded::Service::new(db_sig)))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_path_preserves_expiry_and_rejects_expired_switchback() {
+        let store = Arc::new(memory::empty().await.unwrap());
+        let seed = seed();
+        let pin = "m/0'/0'/0'";
+
+        // Pinned V1 with no expiry keeps None across fee mismatch with rolling TTL.
+        let initial = active_sat(
+            &build_sat_mint(
+                &store,
+                &seed,
+                0,
+                Some(KeySetVersion::Version00),
+                Some(pin),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let fee_bump = active_sat(
+            &build_sat_mint(
+                &store,
+                &seed,
+                100,
+                Some(KeySetVersion::Version00),
+                Some(pin),
+                Some(7200),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!((fee_bump.id, fee_bump.final_expiry), (initial.id, None));
+
+        // Switching back to an expired historical keyset on a pinned path is rejected.
+        let store2 = Arc::new(memory::empty().await.unwrap());
+        let expired_v1 = Some(cdk_common::util::unix_time().saturating_sub(10));
+        let mut setup = MintBuilder::new(store2.clone())
+            .with_keyset_version(Some(KeySetVersion::Version01))
+            .with_custom_derivation_paths(HashMap::from([(
+                CurrencyUnit::Sat,
+                pin.parse::<DerivationPath>().unwrap(),
+            )]))
+            .with_keyset_rotation(KeysetRotation {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: 0,
+                keyset_id_type: KeySetVersion::Version00,
+                final_expiry: expired_v1,
+            })
+            .with_keyset_rotation(KeysetRotation {
+                unit: CurrencyUnit::Sat,
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: 0,
+                keyset_id_type: KeySetVersion::Version01,
+                final_expiry: Some(cdk_common::util::unix_time() + 3600),
+            });
+        setup
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: 0,
+                },
+            )
+            .unwrap();
+        let live_v2 = active_sat(&setup.build_with_seed(store2.clone(), &seed).await.unwrap());
+
+        let err = build_sat_mint(
+            &store2,
+            &seed,
+            0,
+            Some(KeySetVersion::Version00),
+            Some(pin),
+            Some(7200),
+        )
+        .await
+        .expect_err("expired historical V1 must be rejected");
+        assert!(matches!(err, Error::ExpiredKeyset));
+
+        let mut tx = store2.begin_transaction().await.unwrap();
+        let active = tx.get_active_keysets().await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(active.get(&CurrencyUnit::Sat), Some(&live_v2.id));
     }
 }

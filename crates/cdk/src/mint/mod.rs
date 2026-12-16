@@ -62,6 +62,14 @@ const CDK_MINT_CONFIG_SECONDARY_NAMESPACE: &str = "config";
 const CDK_MINT_CONFIG_KV_KEY: &str = "mint_info";
 const CDK_MINT_QUOTE_TTL_KV_KEY: &str = "quote_ttl";
 
+/// Embedded signatory keyset auto-rotation configuration, started and stopped
+/// with the mint's background services.
+pub(super) struct EmbeddedKeysetRotation {
+    pub(super) signatory: Arc<cdk_signatory::db_signatory::DbSignatory>,
+    pub(super) interval: Duration,
+    pub(super) final_expiry_ttl: Option<Duration>,
+}
+
 /// Cashu Mint
 pub struct Mint {
     /// Signatory backend.
@@ -104,7 +112,7 @@ pub struct Mint {
     /// Embedded signatory keyset auto-rotation, started and stopped with the
     /// mint's background services. The interval is both the cadence of the
     /// sweep and the age at which a keyset is due.
-    keyset_rotation: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
+    keyset_rotation: Option<EmbeddedKeysetRotation>,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -602,12 +610,28 @@ impl Mint {
                     )
                 });
 
-        let rotation_handle = self
-            .keyset_rotation
-            .as_ref()
-            .and_then(|(signatory, interval)| {
-                signatory.spawn_auto_rotation(Some(*interval), shutdown.clone().cancelled_owned())
-            });
+        let rotation_handle = match self.keyset_rotation.as_ref() {
+            Some(rotation) => match rotation.signatory.spawn_auto_rotation_with_final_expiry(
+                Some(rotation.interval),
+                rotation.final_expiry_ttl,
+                shutdown.clone().cancelled_owned(),
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    shutdown.cancel();
+                    if let Some(handle) = keyset_refresh_handle {
+                        let _ = handle.await;
+                    }
+                    if let Err(stop_err) =
+                        Self::stop_payment_processors(&mut task_state, &processors).await
+                    {
+                        tracing::error!("Failed to stop payment processors: {}", stop_err);
+                    }
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
 
         // Keyset drain: forward later signatory keyset updates into the
         // in-memory keysets, so a signatory-side rotation reaches the mint
@@ -2190,6 +2214,66 @@ mod tests {
         );
 
         mint.stop().await.expect("mint should stop");
+    }
+
+    #[tokio::test]
+    async fn auto_rotation_with_rolling_final_expiry_ttl() {
+        let store = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let ttl = Duration::from_secs(3600);
+
+        let before_build = cdk_common::util::unix_time();
+        let mut builder = MintBuilder::new(store.clone())
+            .with_keyset_rotation_interval(Some(Duration::from_secs(1)))
+            .with_keyset_final_expiry_ttl(Some(ttl));
+        builder
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: 0,
+                },
+            )
+            .unwrap();
+        let mint = builder
+            .build_with_seed(store, b"auto-rotation-rolling-ttl-seed")
+            .await
+            .unwrap();
+        let after_build = cdk_common::util::unix_time();
+
+        let initial = mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.active && k.unit == CurrencyUnit::Sat)
+            .expect("initial active sat keyset");
+        let initial_expiry = initial.final_expiry.expect("initial final_expiry");
+        assert!(
+            (before_build + ttl.as_secs()..=after_build + ttl.as_secs()).contains(&initial_expiry)
+        );
+
+        mint.start().await.expect("mint starts");
+
+        let rotated_expiry = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(active) = mint
+                    .keysets()
+                    .keysets
+                    .into_iter()
+                    .find(|k| k.active && k.unit == CurrencyUnit::Sat && k.id != initial.id)
+                {
+                    break active.final_expiry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replacement keyset published")
+        .expect("rotated final_expiry");
+
+        let after_rotate = cdk_common::util::unix_time();
+        assert!(rotated_expiry > initial_expiry && rotated_expiry <= after_rotate + ttl.as_secs());
+
+        mint.stop().await.expect("mint stops");
     }
 
     #[tokio::test]
