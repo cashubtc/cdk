@@ -1,9 +1,10 @@
 use async_trait::async_trait;
-use cdk_common::database::DynMintDatabase;
+use cdk_common::database::{DynMintDatabase, DynMintTransaction};
 use cdk_common::{Error, PublicKey, State};
 use tracing::instrument;
 use uuid::Uuid;
 
+use super::SWAP_RECOVERY_LEASE;
 use crate::mint::subscription::PubSubManager;
 
 #[async_trait]
@@ -20,8 +21,8 @@ pub trait CompensatingAction: Send + Sync {
 /// - Input proofs (identified by input_ys)
 ///
 /// This restores the database to its pre-swap state and publishes the inputs
-/// as unspent again. The saga state record goes in a second transaction, via
-/// [`Self::delete_released_saga`].
+/// as unspent again. The saga state record goes in the same transaction, so a
+/// setup that is gone can no longer be finalized.
 pub struct RemoveSwapSetup {
     /// Blinded secrets (B values) from the output blinded messages
     pub blinded_secrets: Vec<PublicKey>,
@@ -32,82 +33,120 @@ pub struct RemoveSwapSetup {
 }
 
 impl RemoveSwapSetup {
-    /// Removes the saga record after the release of its proofs and blinded
-    /// messages committed, so that a refused deletion cannot take that release
-    /// down with it. The swap is rolled back either way, and startup recovery
-    /// reads the record and deletes it again, so a failure is only a warning.
-    async fn delete_released_saga(&self, db: &DynMintDatabase) {
-        let mut tx = match db.begin_transaction().await {
-            Ok(tx) => tx,
+    /// Rolls back a swap its owner left behind.
+    ///
+    /// Returns `Ok(false)` if there is nothing to do: the saga is gone, or its
+    /// owner still holds the recovery lease.
+    pub(in crate::mint) async fn recover(
+        &self,
+        db: &DynMintDatabase,
+        pubsub: &PubSubManager,
+    ) -> Result<bool, Error> {
+        self.remove(db, pubsub, true).await
+    }
+
+    #[instrument(skip_all)]
+    async fn remove(
+        &self,
+        db: &DynMintDatabase,
+        pubsub: &PubSubManager,
+        recovering: bool,
+    ) -> Result<bool, Error> {
+        let Some(mut tx) = self.begin(db, recovering).await? else {
+            return Ok(false);
+        };
+
+        tracing::info!(
+            "Compensation: Removing swap setup ({} blinded messages, {} proofs, saga {})",
+            self.blinded_secrets.len(),
+            self.input_ys.len(),
+            self.operation_id
+        );
+
+        let mut released = self.release(&mut tx).await?;
+        match tx.delete_saga(&self.operation_id).await {
+            Ok(()) => tx.commit().await?,
+            // The owner of a shared swap may only be slow, and a missing saga
+            // is what stops it from finalizing. Without the deletion the
+            // setup has to stay for the next pass.
+            Err(err) if recovering && db.uses_swap_recovery_leases() => {
+                tx.rollback().await?;
+                return Err(err.into());
+            }
+            // Otherwise nobody finalizes this swap anymore, and a refused
+            // deletion must not keep its inputs pending. A backend may have
+            // aborted the whole transaction, so the release runs again on its
+            // own. Recovery reads the record and deletes it later.
             Err(err) => {
                 tracing::warn!(
-                    "Failed to open the deletion of saga {} during compensation: {}",
+                    "Failed to delete saga {} during compensation: {}",
                     self.operation_id,
                     err
                 );
-                return;
+                tx.rollback().await?;
+                let Some(mut tx) = self.begin(db, recovering).await? else {
+                    return Ok(false);
+                };
+                released = self.release(&mut tx).await?;
+                tx.commit().await?;
             }
+        }
+
+        // Setup published the inputs as pending; tell subscribers they are
+        // spendable again now that the swap is rolled back
+        pubsub.proof_states(released.into_iter().map(|y| (y, State::Unspent)));
+
+        Ok(true)
+    }
+
+    /// Opens a transaction that holds the saga, unless it is gone or, while
+    /// recovering, still leased by its owner.
+    async fn begin(
+        &self,
+        db: &DynMintDatabase,
+        recovering: bool,
+    ) -> Result<Option<DynMintTransaction>, Error> {
+        let mut tx = db.begin_transaction().await?;
+        let Some(saga) = tx.get_saga_for_update(&self.operation_id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
         };
-
-        if let Err(err) = tx.delete_saga(&self.operation_id).await {
-            tracing::warn!(
-                "Failed to delete saga {} during compensation: {}",
-                self.operation_id,
-                err
-            );
-            if let Err(rollback_err) = tx.rollback().await {
-                tracing::debug!(
-                    "Failed to roll back the deletion of saga {}: {}",
-                    self.operation_id,
-                    rollback_err
-                );
-            }
-            return;
+        if recovering
+            && db.uses_swap_recovery_leases()
+            && tx.melt_lease_time().await?
+                < saga
+                    .updated_at
+                    .saturating_add(SWAP_RECOVERY_LEASE.as_secs())
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
+        Ok(Some(tx))
+    }
 
-        if let Err(err) = tx.commit().await {
-            tracing::warn!(
-                "Failed to commit the deletion of saga {} during compensation: {}",
-                self.operation_id,
-                err
-            );
+    /// Removes the outputs and the inputs of the swap, and returns the inputs
+    /// it released.
+    ///
+    /// A saga can outlive its setup when its deletion was refused. A retry of
+    /// the swap may have reserved the same inputs and outputs by then, so this
+    /// touches nothing unless the operation still owns its inputs.
+    async fn release(&self, tx: &mut DynMintTransaction) -> Result<Vec<PublicKey>, Error> {
+        let owned = tx.get_proof_ys_by_operation_id(&self.operation_id).await?;
+        if owned.is_empty() {
+            return Ok(owned);
         }
+        if !self.blinded_secrets.is_empty() {
+            tx.delete_blinded_messages(&self.blinded_secrets).await?;
+        }
+        tx.remove_proofs(&owned, None).await?;
+        Ok(owned)
     }
 }
 
 #[async_trait]
 impl CompensatingAction for RemoveSwapSetup {
-    #[instrument(skip_all)]
     async fn execute(&self, db: &DynMintDatabase, pubsub: &PubSubManager) -> Result<(), Error> {
-        if !self.blinded_secrets.is_empty() || !self.input_ys.is_empty() {
-            tracing::info!(
-                "Compensation: Removing swap setup ({} blinded messages, {} proofs, saga {})",
-                self.blinded_secrets.len(),
-                self.input_ys.len(),
-                self.operation_id
-            );
-
-            let mut tx = db.begin_transaction().await?;
-
-            // Remove blinded messages (outputs)
-            if !self.blinded_secrets.is_empty() {
-                tx.delete_blinded_messages(&self.blinded_secrets).await?;
-            }
-
-            // Remove proofs (inputs)
-            if !self.input_ys.is_empty() {
-                tx.remove_proofs(&self.input_ys, None).await?;
-            }
-
-            tx.commit().await?;
-
-            // Setup published the inputs as pending; tell subscribers they are
-            // spendable again now that the swap is rolled back
-            pubsub.proof_states(self.input_ys.iter().map(|y| (*y, State::Unspent)));
-        }
-
-        self.delete_released_saga(db).await;
-
+        self.remove(db, pubsub, false).await?;
         Ok(())
     }
 
