@@ -1004,6 +1004,102 @@ async fn test_crash_recovery_setup_complete() {
     // SUCCESS: Crash recovery works!
 }
 
+/// A melt set up by an instance that stopped before paying: its proofs are
+/// pending and its lease is still held.
+async fn abandoned_melt_setup(
+    mint: &std::sync::Arc<crate::mint::Mint>,
+) -> (MeltQuote, Vec<cdk_common::PublicKey>, uuid::Uuid) {
+    let proofs = mint_test_proofs(mint, Amount::from(10_000)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+    let quote = create_test_melt_quote(mint, Amount::from(9_000)).await;
+    let melt_request = create_test_melt_request(&proofs, &quote);
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let setup_saga = MeltSaga::new(
+        std::sync::Arc::clone(mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .expect("Setup should succeed");
+    let operation_id = setup_saga.operation_id;
+    drop(setup_saga);
+    assert_proofs_state(mint, &input_ys, Some(State::Pending)).await;
+    (quote, input_ys, operation_id)
+}
+
+/// A running mint refunds a melt whose instance stopped mid-flight once the
+/// melt's lease has run out, without waiting for a restart or a status
+/// request.
+#[tokio::test]
+async fn test_periodic_recovery_compensates_an_abandoned_setup() {
+    let mint = create_test_mint().await.unwrap();
+    let (quote, input_ys, operation_id) = abandoned_melt_setup(&mint).await;
+
+    crate::test_helpers::mint::expire_melt_leases(&mint).await;
+    mint.recover_melt_sagas_periodically()
+        .await
+        .expect("Recovery should succeed");
+
+    assert_proofs_state(&mint, &input_ys, None).await;
+    assert_saga_not_exists(&mint, &operation_id).await;
+    let recovered = mint
+        .localstore
+        .get_melt_quote(&quote.id)
+        .await
+        .unwrap()
+        .expect("Quote should still exist");
+    assert_eq!(recovered.state, MeltQuoteState::Unpaid);
+}
+
+/// A melt whose lease is still held belongs to the instance running it, so a
+/// periodic pass leaves it alone.
+#[tokio::test]
+async fn test_periodic_recovery_leaves_a_leased_melt() {
+    let mint = create_test_mint().await.unwrap();
+    let (_, input_ys, operation_id) = abandoned_melt_setup(&mint).await;
+
+    mint.recover_melt_sagas_periodically()
+        .await
+        .expect("Recovery should succeed");
+
+    assert_proofs_state(&mint, &input_ys, Some(State::Pending)).await;
+    assert_saga_exists(&mint, &operation_id).await;
+}
+
+/// A periodic pass does not wait behind a melt, status check or payment
+/// event that this process is running for the same quote; a later pass
+/// picks the melt up.
+#[tokio::test]
+async fn test_periodic_recovery_skips_a_quote_busy_in_this_process() {
+    let mint = create_test_mint().await.unwrap();
+    let (quote, input_ys, operation_id) = abandoned_melt_setup(&mint).await;
+    crate::test_helpers::mint::expire_melt_leases(&mint).await;
+
+    let lock = mint.melt_quote_lock(&quote.id).await;
+    let busy = lock.lock_owned().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        mint.recover_melt_sagas_periodically(),
+    )
+    .await
+    .expect("a periodic pass must not wait for a busy quote")
+    .expect("Recovery should succeed");
+    assert_saga_exists(&mint, &operation_id).await;
+    assert_proofs_state(&mint, &input_ys, Some(State::Pending)).await;
+
+    drop(busy);
+    mint.recover_melt_sagas_periodically()
+        .await
+        .expect("Recovery should succeed");
+    assert_saga_not_exists(&mint, &operation_id).await;
+    assert_proofs_state(&mint, &input_ys, None).await;
+}
+
 /// Test: Multiple incomplete sagas can be recovered
 ///
 /// This test validates that the recovery mechanism can handle multiple
