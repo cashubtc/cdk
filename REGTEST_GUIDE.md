@@ -22,9 +22,9 @@ If you are an automated agent, use these commands to quickly prepare the environ
 The script will:
 1. Check for `mprocs` and offer to install it if missing
 2. Build necessary binaries
-3. Set up Bitcoin regtest + 4 Lightning nodes + 2 CDK mints
+3. Set up Bitcoin regtest + 4 Lightning nodes + 3 CDK mints
 4. Launch `mprocs` TUI showing all component logs
-5. Both mints start automatically
+5. All three mints start automatically
 
 ### Stop the Environment
 Press `q` in mprocs or `Ctrl+C` in the terminal. Everything cleans up automatically.
@@ -45,11 +45,13 @@ When running, you get a complete Lightning Network environment:
 ### CDK Mints
 - **CLN Mint**: `http://127.0.0.1:8085` (connected to CLN node 1)
 - **LND Mint**: `http://127.0.0.1:8087` (connected to LND node 2)
+- **LDK Node Mint**: `http://127.0.0.1:8089` (embedded LDK Node listening on `127.0.0.1:8090`)
 
 ### Environment Variables
 Available in all terminals automatically:
 - `CDK_TEST_MINT_URL`: CLN mint URL
 - `CDK_TEST_MINT_URL_2`: LND mint URL
+- `CDK_TEST_MINT_URL_3`: LDK Node mint URL
 - `CDK_ITESTS_DIR`: Temporary directory with all data
 
 ## Using the Environment
@@ -82,8 +84,8 @@ just btc-mine 5              # Mine 5 blocks
 
 ### CDK Mint Operations
 ```bash
-just mint-info        # Show both mints' info
-just mint-test        # Run integration tests
+just mint-info        # Show all mints' info
+just mint-test        # Run regtest integration test suites
 just restart-mints    # Recompile and restart mints
 just regtest-status   # Check all components
 just regtest-logs     # Show recent logs
@@ -107,11 +109,13 @@ The `mprocs` interface shows all component logs in real-time:
 ### Process List
 - `cln-mint`: CDK mint connected to CLN (auto-started)
 - `lnd-mint`: CDK mint connected to LND (auto-started)
+- `ldk-node-mint`: CDK mint with embedded LDK Node (auto-started)
 - `bitcoind`: Bitcoin regtest node logs
 - `cln-one`: CLN node 1 logs
 - `cln-two`: CLN node 2 logs
 - `lnd-one`: LND node 1 logs
 - `lnd-two`: LND node 2 logs
+- `ldk-node`: Filtered LDK Node logs
 
 ## Development Workflows
 
@@ -133,7 +137,7 @@ just ln-lnd1 listpayments
 just regtest
 
 # Terminal 2: After making code changes
-just restart-mints    # Recompiles and restarts both mints
+just restart-mints    # Recompiles and restarts all mints
 just mint-info       # Test the changes
 just mint-test       # Run integration tests
 ```
@@ -146,6 +150,7 @@ just regtest
 # Terminal 2: Use environment variables
 cargo run --bin cdk-cli -- --mint-url $CDK_TEST_MINT_URL mint-info
 cargo run --bin cdk-cli -- --mint-url $CDK_TEST_MINT_URL_2 mint-info
+cargo run --bin cdk-cli -- --mint-url $CDK_TEST_MINT_URL_3 mint-info
 ```
 
 ### Direct API Testing
@@ -154,9 +159,10 @@ cargo run --bin cdk-cli -- --mint-url $CDK_TEST_MINT_URL_2 mint-info
 curl $CDK_TEST_MINT_URL/v1/info | jq
 curl $CDK_TEST_MINT_URL/v1/keysets | jq
 
-# Test both mints
+# Test all three mints
 curl http://127.0.0.1:8085/v1/info | jq
 curl http://127.0.0.1:8087/v1/info | jq
+curl http://127.0.0.1:8089/v1/info | jq
 ```
 
 ## File Structure
@@ -165,20 +171,23 @@ All components run in a temporary directory:
 
 ```
 $CDK_ITESTS_DIR/
-├── bitcoin/              # Bitcoin regtest data
+├── bitcoin/               # Bitcoin regtest data
 ├── cln/
-│   ├── one/             # CLN node 1 data
-│   └── two/             # CLN node 2 data
+│   ├── one/               # CLN node 1 data and debug.log
+│   └── two/               # CLN node 2 data and debug.log
 ├── lnd/
-│   ├── one/             # LND node 1 data
+│   ├── one/               # LND node 1 data
 │   │   ├── tls.cert
 │   │   └── data/chain/bitcoin/regtest/admin.macaroon
-│   └── two/             # LND node 2 data
-├── cln_mint/            # CLN mint working directory
-├── lnd_mint/            # LND mint working directory
-├── start_cln_mint.sh    # Mint startup scripts
+│   └── two/               # LND node 2 data
+├── cln_mint/              # CLN mint working directory
+├── lnd_mint/              # LND mint working directory
+├── ldk_node_mint/         # LDK Node mint working directory
+├── ldk_mint/              # LDK Node storage and ldk_node.log
+├── start_cln_mint.sh      # Mint startup scripts
 ├── start_lnd_mint.sh
-└── mprocs.yaml         # mprocs configuration
+├── start_ldk_node_mint.sh
+└── mprocs.yaml            # mprocs configuration
 ```
 
 ## Installation Requirements
@@ -229,7 +238,7 @@ From within mprocs:
 ## Troubleshooting
 
 ### Environment Not Starting
-- Check that ports are available: 8085, 8087, 18443, 19846, 19847, 10009, 10010
+- Check that ports are available: 8085, 8087, 8089, 8090, 18443, 19846, 19847, 10009, 10010
 - Ensure the Nix development shell is active: `nix develop .#regtest`
 - Check individual component logs in mprocs
 
@@ -255,6 +264,7 @@ From within mprocs:
 # Find and kill processes using ports
 sudo lsof -ti:8085 | xargs kill -9
 sudo lsof -ti:8087 | xargs kill -9
+sudo lsof -ti:8089 | xargs kill -9
 ```
 
 ### "Environment not found"
@@ -284,9 +294,17 @@ test binaries.
 CDK extracts each archive once into
 `${CDK_NEXTEST_EXTRACT_ROOT:-$TMPDIR/cdk-nextest-extract}/<key>` and reuses the
 extracted nextest metadata and test binaries. CI sets a host-level extraction
-root so jobs on the same runner share it. Each use refreshes the directory's
-modification time; when a new archive is extracted, directories unused for
-more than three days are removed.
+root so jobs on the same runner share it.
+
+On Linux, extraction and cleanup are coordinated with `flock`: each running
+test script holds a shared lease in `<root>/.leases/<key>.lock`, and extracting
+a new archive acquires an exclusive `<root>/.extract.lock` and immediately
+prunes every other extracted revision whose lease is not currently held (as
+well as any unpublished `.extract.*` directories left behind by a killed
+extractor). Because the kernel releases `flock` locks automatically on process
+exit or `SIGKILL`, crashed jobs never block future runs. On hosts without
+`flock`, `misc/itest_helpers.sh` falls back to a `mkdir` lock and prunes
+extractions older than three days by mtime.
 
 The nextest archive contains test binaries only. Integration-test harnesses
 such as `start_regtest` and `start_fake_mint` are separate Nix packages supplied

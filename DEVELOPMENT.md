@@ -335,7 +335,7 @@ just regtest  # Starts full environment with mprocs TUI
 This provides:
 - Bitcoin regtest node
 - 4 Lightning Network nodes (2 CLN + 2 LND)
-- 2 CDK mints (one connected to CLN, one to LND)
+- 3 CDK mints (CLN, LND, and LDK Node)
 - Real-time log monitoring via mprocs
 - Helper commands for testing Lightning payments and CDK operations
 
@@ -374,9 +374,13 @@ git rebase upstream/main
 just build
 ```
 
-### Running Unit Tests
+### Running Tests
+
+See [TESTING.md](TESTING.md) for the complete 5-tier testing architecture, decision table for placing new tests, and commands across unit, integration, regtest, WASM, FFI, fuzz, and mutation suites.
+
 ```bash
-just test
+just test-units   # Unit tests, crate integration tests, and doc tests
+just test         # Unit tests + in-process mint integration test
 ```
 
 ### Checking Mint RPC Compatibility
@@ -632,6 +636,8 @@ For more details on the infrastructure implementation, deployment, and managemen
 
 ## Additional Resources
 
+- [Testing Guide](TESTING.md)
+- [Regtest Environment Guide](REGTEST_GUIDE.md)
 - [Nix Documentation](https://nixos.org/manual/nix/stable/)
 - [Contributing Guidelines](CODE_STYLE.md)
 

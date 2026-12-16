@@ -1876,11 +1876,10 @@ keyset_refresh_interval_ms = 5000
     #[cfg(feature = "bdk")]
     #[test]
     fn test_bdk_electrum_toml_config() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_bdk_electrum_config");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_bdk_electrum_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [bdk]
@@ -1898,18 +1897,15 @@ electrum_batch_size = 11
         assert_eq!(bdk.chain_source_type, Some("electrum".to_string()));
         assert_eq!(bdk.electrum_url, Some("tcp://127.0.0.1:50001".to_string()));
         assert_eq!(bdk.electrum_batch_size, 11);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "bdk")]
     #[test]
     fn test_bdk_config_min_send_amount_sat_override() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_bdk_min_send_config");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_bdk_min_send_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [bdk]
@@ -1927,8 +1923,6 @@ min_send_amount_sat = 1200
                 .min_send_amount_sat,
             1200
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "bdk")]
@@ -2042,11 +2036,10 @@ min_send_amount_sat = 1200
     #[cfg(feature = "bdk")]
     #[test]
     fn test_bdk_config_fee_options_override() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_bdk_fee_options_config");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_bdk_fee_options_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [bdk.batch_config]
@@ -2065,18 +2058,15 @@ fee_options = ["immediate", "economy"]
                 .fee_options,
             vec!["immediate".to_string(), "economy".to_string()]
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "bdk")]
     #[test]
     fn test_bdk_config_target_block_time_derives_deadlines() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_bdk_target_block_time_config");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_bdk_target_block_time_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [bdk.batch_config]
@@ -2109,8 +2099,6 @@ target_block_time_secs = 300
             batch_config.max_intent_age,
             Some(std::time::Duration::from_secs(43_230))
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "bdk")]
@@ -2411,11 +2399,10 @@ target_block_time_secs = 300
     #[cfg(feature = "fakewallet")]
     #[test]
     fn test_multi_backend_config_parses() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_multi_backend_config");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_multi_backend_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [[payment_backend]]
@@ -2455,18 +2442,15 @@ max_melt = 1000
         assert_eq!(settings.payment_backend[1].unit, CurrencyUnit::Eur);
         let max_mint_1: u64 = settings.payment_backend[1].max_mint.into();
         assert_eq!(max_mint_1, 1_000);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "fakewallet")]
     #[test]
     fn test_single_payment_backend_block_parses() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_single_payment_backend_block");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_single_payment_backend_block");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [payment_backend]
@@ -2486,18 +2470,16 @@ max_melt = 500000
             PaymentBackendType::FakeWallet
         );
         assert_eq!(settings.payment_backend[0].unit, CurrencyUnit::Sat);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "fakewallet")]
     #[test]
     fn test_fakewallet_config_without_supported_units_parses() {
-        use std::{env, fs};
+        use std::fs;
 
-        let temp_dir = env::temp_dir().join("cdk_test_fakewallet_without_supported_units");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir =
+            crate::test_utils::TestTempDir::new("cdk_test_fakewallet_without_supported_units");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [[payment_backend]]
@@ -2527,8 +2509,6 @@ max_delay_time = 3
                 .supported_units,
             vec![CurrencyUnit::Sat]
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     /// Test that configuration can be loaded purely from environment variables
@@ -2568,10 +2548,8 @@ max_delay_time = 3
         env::remove_var(crate::env_vars::ENV_PROMETHEUS_ADDRESS);
         env::remove_var(crate::env_vars::ENV_PROMETHEUS_PORT);
 
-        let temp_dir =
-            env::temp_dir().join(format!("cdk_prometheus_config_{}", std::process::id()));
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_prometheus_config");
+        let config_path = temp_dir.path().join("config.toml");
 
         let config_content = r#"
 [info]
@@ -2603,8 +2581,6 @@ port = 9090
         assert!(prometheus.enabled);
         assert_eq!(prometheus.address.as_deref(), Some("0.0.0.0"));
         assert_eq!(prometheus.port, Some(9090));
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "lnd")]
@@ -2615,9 +2591,8 @@ port = 9090
         assert!(Lnd::default().allow_self_payment);
 
         // Create a temporary directory for config file
-        let temp_dir = env::temp_dir().join("cdk_test_env_vars");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars");
+        let config_path = temp_dir.path().join("config.toml");
 
         // Create a minimal config.toml with backend set but NO [lnd] section
         let config_content = r#"
@@ -2668,9 +2643,6 @@ max_melt = 500000
         env::remove_var(crate::env_vars::ENV_LND_FEE_PERCENT);
         env::remove_var(crate::env_vars::ENV_LND_RESERVE_FEE_MIN);
         env::remove_var(crate::env_vars::ENV_LND_ALLOW_SELF_PAYMENT);
-
-        // Cleanup test file
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "cln")]
@@ -2679,9 +2651,8 @@ max_melt = 500000
         use std::{env, fs};
 
         // Create a temporary directory for config file
-        let temp_dir = env::temp_dir().join("cdk_test_env_vars_cln");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars_cln");
+        let config_path = temp_dir.path().join("config.toml");
 
         // Create a minimal config.toml with backend set but NO [cln] section
         let config_content = r#"
@@ -2720,9 +2691,6 @@ max_melt = 500000
         env::remove_var(crate::env_vars::ENV_CLN_BOLT12);
         env::remove_var(crate::env_vars::ENV_CLN_FEE_PERCENT);
         env::remove_var(crate::env_vars::ENV_CLN_RESERVE_FEE_MIN);
-
-        // Cleanup test file
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "fakewallet")]
@@ -2730,9 +2698,8 @@ max_melt = 500000
         use std::{env, fs};
 
         // Create a temporary directory for config file
-        let temp_dir = env::temp_dir().join("cdk_test_env_vars_fakewallet");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars_fakewallet");
+        let config_path = temp_dir.path().join("config.toml");
 
         // Create a minimal config.toml with backend set but NO [fake_wallet] section
         let config_content = r#"
@@ -2800,9 +2767,6 @@ max_melt = 500000
         env::remove_var(crate::env_vars::ENV_FAKE_WALLET_CUSTOM_PAYMENT_METHODS);
         env::remove_var(crate::env_vars::ENV_FAKE_WALLET_MIN_DELAY);
         env::remove_var(crate::env_vars::ENV_FAKE_WALLET_MAX_DELAY);
-
-        // Cleanup test file
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "grpc-processor")]
@@ -2810,9 +2774,8 @@ max_melt = 500000
         use std::{env, fs};
 
         // Create a temporary directory for config file
-        let temp_dir = env::temp_dir().join("cdk_test_env_vars_grpc");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars_grpc");
+        let config_path = temp_dir.path().join("config.toml");
 
         // Create a minimal config.toml with backend set but NO [grpc_processor] section
         let config_content = r#"
@@ -2849,9 +2812,6 @@ max_melt = 500000
         env::remove_var(crate::env_vars::ENV_GRPC_PROCESSOR_SUPPORTED_UNITS);
         env::remove_var(crate::env_vars::ENV_GRPC_PROCESSOR_ADDRESS);
         env::remove_var(crate::env_vars::ENV_GRPC_PROCESSOR_PORT);
-
-        // Cleanup test file
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(feature = "ldk-node")]
@@ -2859,9 +2819,8 @@ max_melt = 500000
         use std::{env, fs};
 
         // Create a temporary directory for config file
-        let temp_dir = env::temp_dir().join("cdk_test_env_vars_ldk");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-        let config_path = temp_dir.join("config.toml");
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars_ldk");
+        let config_path = temp_dir.path().join("config.toml");
 
         // Create a minimal config.toml with backend set but NO [ldk_node] section
         let config_content = r#"
@@ -2927,8 +2886,5 @@ max_melt = 500000
         env::remove_var(crate::env_vars::LDK_NODE_ESPLORA_URL_ENV_VAR);
         env::remove_var(crate::env_vars::LDK_NODE_ELECTRUM_URL_ENV_VAR);
         env::remove_var(crate::env_vars::LDK_NODE_STORAGE_DIR_PATH_ENV_VAR);
-
-        // Cleanup test file
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

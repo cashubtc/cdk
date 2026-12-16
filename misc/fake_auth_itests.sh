@@ -66,14 +66,8 @@ run_bin_bg start_fake_auth_mint --enable-logging "$MINT_DATABASE" "$CDK_ITESTS_D
 # Store the PID of the mint process
 FAKE_AUTH_MINT_PID=$!
 
-# Wait a moment for the mint to start
-sleep 5
-
-# Check if the mint is running
-if ! kill -0 $FAKE_AUTH_MINT_PID 2>/dev/null; then
-    echo "Failed to start fake auth mint"
-    exit 1
-fi
+# Wait for the fake auth mint to be ready
+wait_for_http_ready "http://$CDK_ITESTS_MINT_ADDR:$CDK_ITESTS_MINT_PORT/v1/info" 120 "$FAKE_AUTH_MINT_PID" || exit 1
 
 echo "Fake auth mint started with PID: $FAKE_AUTH_MINT_PID"
 

@@ -28,6 +28,7 @@ mod tests {
     use cdk_common::nuts::{ProofDleq, State};
     use cdk_common::secret::Secret;
 
+    use crate::test_utils::TestTempDir;
     use crate::WalletSqliteDatabase;
 
     /// Upgrade a populated database built from every earlier migration through
@@ -42,10 +43,8 @@ mod tests {
 
         const NEW_MIGRATION: &str = "20260924000000_normalize_transaction_ys.sql";
 
-        let dir =
-            std::env::temp_dir().join(format!("cdk-transaction-upgrade-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).expect("temp dir");
-        let path = dir.join("wallet.sqlite");
+        let dir = TestTempDir::new("cdk-transaction-upgrade");
+        let path = dir.path().join("wallet.sqlite");
         let conn = sqlite_thin::Connection::open(&path).expect("open sqlite");
 
         // Build the pre-upgrade schema the way the runner would have: apply each
@@ -189,7 +188,6 @@ mod tests {
         assert_eq!(recorded, 1);
         assert!(conn.prepare("SELECT ys FROM transactions").is_err());
         drop(conn);
-        std::fs::remove_dir_all(dir).expect("remove temp dir");
     }
 
     #[tokio::test]
@@ -197,10 +195,8 @@ mod tests {
         use cdk_common::wallet::{Transaction, TransactionDirection, TransactionStatus};
         use cdk_common::{Amount, CurrencyUnit, SecretKey};
 
-        let path = std::env::temp_dir().join(format!(
-            "cdk-transaction-rollback-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-transaction-rollback");
+        let path = dir.path().join("wallet.sqlite");
         let db = WalletSqliteDatabase::new(&path).await.unwrap();
         let conn = sqlite_thin::Connection::open(&path).unwrap();
         let original = Transaction {
@@ -236,7 +232,6 @@ mod tests {
         assert_eq!(stored.memo, original.memo);
         drop(conn);
         drop(db);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -244,10 +239,8 @@ mod tests {
         use cdk_common::wallet::{Transaction, TransactionDirection, TransactionStatus};
         use cdk_common::{Amount, CurrencyUnit, SecretKey};
 
-        let path = std::env::temp_dir().join(format!(
-            "cdk-transaction-corruption-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-transaction-corruption");
+        let path = dir.path().join("wallet.sqlite");
         let db = WalletSqliteDatabase::new(&path).await.unwrap();
         let conn = sqlite_thin::Connection::open(&path).unwrap();
         let valid = Transaction {
@@ -297,7 +290,6 @@ mod tests {
         assert!(db.get_transaction(bad_point.id()).await.is_err());
         drop(conn);
         drop(db);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -361,9 +353,8 @@ mod tests {
         use cdk_common::MintInfo;
 
         use super::*;
-        let path = std::env::temp_dir()
-            .to_path_buf()
-            .join(format!("cdk-test-{}.sqlite", uuid::Uuid::new_v4()));
+        let dir = TestTempDir::new("cdk-test-sqlcipher");
+        let path = dir.path().join("wallet.sqlite");
         let db =
             WalletSqliteDatabase::new((path.clone(), "password".parse().expect("non-empty key")))
                 .await
@@ -388,7 +379,6 @@ mod tests {
             b"SQLite format 3\0",
             "database file is not encrypted"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -399,9 +389,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir()
-            .to_path_buf()
-            .join(format!("cdk-test-dleq-{}.sqlite", uuid::Uuid::new_v4()));
+        let dir = TestTempDir::new("cdk-test-dleq");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -479,10 +468,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-migration-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-migration");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -536,10 +523,8 @@ mod tests {
     async fn test_get_proofs_by_ys_empty_errors() {
         use cdk_common::database::Error;
 
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-proofs-by-ys-empty-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-proofs-by-ys-empty");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -560,10 +545,8 @@ mod tests {
         use cdk_common::wallet::ProofInfo;
         use cdk_common::Amount;
 
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-proofs-by-ys-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-proofs-by-ys");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -633,10 +616,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-unpaid-quotes-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-unpaid-quotes");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -780,10 +761,8 @@ mod tests {
         use cdk_common::wallet::ProofInfo;
         use cdk_common::Amount;
 
-        let path = std::env::temp_dir().join(format!(
-            "cdk-unparsable-spending-condition-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-unparsable-spending-condition");
+        let path = dir.path().join("wallet.sqlite");
         let db = WalletSqliteDatabase::new(&path).await.expect("open db");
         let conn = sqlite_thin::Connection::open(&path).expect("open raw sqlite");
 
@@ -838,6 +817,5 @@ mod tests {
 
         drop(conn);
         drop(db);
-        let _ = std::fs::remove_file(path);
     }
 }
