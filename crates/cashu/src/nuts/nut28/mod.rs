@@ -27,17 +27,12 @@
 //! See the NUT-28 specification for full details:
 //! <https://github.com/cashubtc/nuts/blob/main/28.md>
 
-use std::sync::LazyLock;
-
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::{Hash, HashEngine};
-use bitcoin::secp256k1::Secp256k1;
 use thiserror::Error;
 
 use crate::nuts::nut01::{PublicKey, SecretKey};
-
-// Create a static SECP256K1 context that we'll use for operations
-static SECP: LazyLock<Secp256k1<bitcoin::secp256k1::All>> = LazyLock::new(Secp256k1::new);
+use crate::SECP256K1;
 
 /// NUT-28 Error
 #[derive(Debug, Error)]
@@ -99,7 +94,7 @@ pub fn ecdh_kdf(
 
     // Compute shared point Z = secret_key * pubkey
     // Use SharedSecret if available (produces 32 bytes typically equal to x-coordinate)
-    let shared = pubkey.mul_tweak(&SECP, &secret_key.as_scalar())?;
+    let shared = pubkey.mul_tweak(&SECP256K1, &secret_key.as_scalar())?;
 
     // SharedSecret exposes 32 bytes (x-coordinate)
     let z_x: [u8; 32] = shared.x_only_public_key().0.serialize();
@@ -171,7 +166,7 @@ pub fn derive_signing_key_bip340(
 ) -> Result<SecretKey, Error> {
     // Unblind the public key
     let r_pubkey = r.public_key();
-    let r_pubkey_neg = r_pubkey.negate(&SECP);
+    let r_pubkey_neg = r_pubkey.negate(&SECP256K1);
     let unblinded_pubkey = blinded_pubkey.combine(&r_pubkey_neg)?;
 
     // Get the public key from privkey

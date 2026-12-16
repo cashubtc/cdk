@@ -895,4 +895,50 @@ mod tests {
         assert!(supported_units.contains(&&CurrencyUnit::Eur));
         assert!(supported_units.contains(&&CurrencyUnit::Usd));
     }
+
+    #[test]
+    fn test_mint_info_ignores_unknown_top_level_and_method_options() {
+        let mint_info_str = r#"{
+            "name": "Future Mint",
+            "demo": true,
+            "nuts": {
+                "4": {
+                    "methods": [
+                        {
+                            "method": "bolt11",
+                            "unit": "sat",
+                            "network": "signet",
+                            "options": { "network": "signet" }
+                        }
+                    ],
+                    "disabled": false
+                },
+                "5": {
+                    "methods": [
+                        {
+                            "method": "bolt11",
+                            "unit": "sat",
+                            "network": "signet",
+                            "options": { "network": "signet" }
+                        },
+                        {
+                            "method": "onchain",
+                            "unit": "sat",
+                            "options": {}
+                        }
+                    ],
+                    "disabled": false
+                },
+                "99": { "supported": true }
+            }
+        }"#;
+
+        let info: MintInfo = serde_json::from_str(mint_info_str).unwrap();
+        assert_eq!(info.name.as_deref(), Some("Future Mint"));
+        assert_eq!(info.nuts.nut04.methods.len(), 1);
+        assert_eq!(info.nuts.nut05.methods.len(), 2);
+        assert_eq!(info.nuts.nut04.methods[0].options, None);
+        assert_eq!(info.nuts.nut05.methods[0].options, None);
+        assert_eq!(info.nuts.nut05.methods[1].options, None);
+    }
 }

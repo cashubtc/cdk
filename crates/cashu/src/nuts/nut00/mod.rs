@@ -1417,6 +1417,7 @@ pub(super) mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::nuts::nut01::SecretKey;
 
     /// Shared test fixture carrying a P2PK witness signature plus wallet-only
     /// metadata (`dleq` and `p2pk_e`).
@@ -1984,7 +1985,19 @@ pub(super) mod tests {
         )
         .unwrap();
 
-        let proof_set: HashSet<Proof> = proofs.into_iter().collect();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        let proof_set: HashSet<Proof> = proofs
+            .into_iter()
+            .map(|mut proof| {
+                proof.dleq = Some(dleq.clone());
+                proof
+            })
+            .collect();
+        assert!(proof_set.iter().all(|proof| proof.dleq.is_some()));
 
         // Test without_dleqs() directly on HashSet
         let proofs_without_dleqs = proof_set.without_dleqs();
@@ -1992,6 +2005,36 @@ pub(super) mod tests {
         // Verify all dleqs are None
         for proof in &proofs_without_dleqs {
             assert!(proof.dleq.is_none());
+        }
+    }
+
+    #[test]
+    fn test_proofs_without_dleqs_preserves_other_fields() {
+        let mut proofs: Proofs = serde_json::from_str(
+            r#"[
+                {"id":"009a1f293253e41e","amount":2,"secret":"secret1","C":"02bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea"},
+                {"id":"00ad268c4d1f5826","amount":8,"secret":"secret2","C":"029e8e5050b890a7d6c0968db16bc1d5d5fa040ea1de284f6ec69d61299f671059"}
+            ]"#,
+        )
+        .unwrap();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        proofs[0].dleq = Some(dleq.clone());
+        proofs[1].dleq = Some(dleq.clone());
+
+        let stripped = proofs.without_dleqs();
+
+        assert_eq!(stripped.len(), proofs.len());
+        assert!(stripped.iter().all(|proof| proof.dleq.is_none()));
+        for (stripped, original) in stripped.iter().zip(&proofs) {
+            assert_eq!(stripped.amount, original.amount);
+            assert_eq!(stripped.keyset_id, original.keyset_id);
+            assert_eq!(stripped.secret, original.secret);
+            assert_eq!(stripped.c, original.c);
+            assert_eq!(original.dleq, Some(dleq.clone()));
         }
     }
 

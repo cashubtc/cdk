@@ -181,7 +181,7 @@ name = "revoke_send"
 required-features = ["wallet"]
 
 [dev-dependencies]
-rusqlite = { version = "0.31", default-features = false }
+sqlite-thin.workspace = true
 rand.workspace = true
 cdk-sqlite.workspace = true
 cdk-sql-common.workspace = true
@@ -194,6 +194,10 @@ nwc = { version = "0.45.0", default-features = false }
 serde_urlencoded = { version = "0.7", default-features = false }
 ureq = { version = "3.1.0", features = ["json"] }
 tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio-tungstenite = { workspace = true }
+futures.workspace = true
 
 
 [[bench]]

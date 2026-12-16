@@ -9,7 +9,6 @@ use std::time::Duration;
 use cdk_common::database::mint::{MintStateChange, MintStateChanges};
 use cdk_common::database::Error;
 use cdk_common::Amount;
-use cdk_sql_common::pool::DatabaseConfig;
 use futures_util::stream;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{AsyncMessage, Socket};
@@ -32,7 +31,7 @@ pub(super) async fn subscribe(config: &PgConfig) -> Result<MintStateChanges, Err
             SslMode::NativeTls(tls) => listen(&connection_config, tls, schema).await,
         }
     };
-    tokio::time::timeout(config.default_timeout(), connect)
+    tokio::time::timeout(config.connection_timeout()?, connect)
         .await
         .map_err(|err| Error::Database(Box::new(err)))?
 }

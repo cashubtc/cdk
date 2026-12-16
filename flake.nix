@@ -335,75 +335,6 @@
           cargoVendorDir = cargoVendorDirMsrv;
         };
 
-        # Independent downstream resolution avoids LDK Node 0.7's rusqlite pin.
-        # Keep these endpoints in sync with crates/cdk-sqlite/Cargo.toml.
-        # Scoped to only the crates reachable from tests/rusqlite-compat so
-        # unrelated workspace changes do not invalidate these MSRV checks.
-        rusqliteCompatFileset = lib.fileset.intersection cleanRootFileset (
-          lib.fileset.unions [
-            ./Cargo.toml
-            ./README.md
-            ./crates/cashu
-            ./crates/cdk-common
-            ./crates/cdk-sql-common
-            ./crates/cdk-sqlite
-            ./crates/cdk-prometheus
-            ./crates/cdk-http-client
-            ./tests/rusqlite-compat/Cargo.toml
-            ./tests/rusqlite-compat/src
-            ./tests/rusqlite-compat/tests
-          ]
-        );
-
-        rusqliteCompatSuites = lib.mapAttrs
-          (endpoint: config:
-            let
-              lock = builtins.fromTOML (builtins.readFile config.cargoLock);
-              sqlitePackages = builtins.filter (p: p.name == "rusqlite") lock.package;
-              args = commonCraneArgs // {
-                pname = "cdk-rusqlite-compat-${endpoint}";
-                version = "0.0.0";
-                src = lib.fileset.toSource {
-                  root = ./.;
-                  fileset = rusqliteCompatFileset;
-                };
-                cargoVendorDir = craneLibMsrv.vendorMultipleCargoDeps {
-                  cargoLockList = [ config.cargoLock ];
-                };
-                cargoExtraArgs = "--locked --manifest-path tests/rusqlite-compat/Cargo.toml";
-                # The nested workspace must use the target directory Crane caches.
-                CARGO_TARGET_DIR = "target";
-                postPatch = ''
-                  sed -i -E \
-                    -e '/^[[:space:]]*"bindings\/[^"]+",?[[:space:]]*$/d' \
-                    -e 's/,[[:space:]]*"bindings\/[^"]+"//g' \
-                    Cargo.toml
-                  cp ${config.cargoLock} tests/rusqlite-compat/Cargo.lock
-                '';
-              };
-              deps = craneLibMsrv.buildDepsOnly (args // {
-                pname = "cdk-deps-rusqlite-compat-${endpoint}";
-              });
-            in
-            assert map (p: p.version) sqlitePackages == [ config.version ];
-            {
-              inherit deps;
-              check = craneLibMsrv.cargoTest (args // {
-                cargoArtifacts = deps;
-                doInstallCargoArtifacts = false;
-              });
-            })
-          {
-            min = {
-              version = "0.31.0";
-              cargoLock = ./tests/rusqlite-compat/Cargo.lock.min;
-            };
-            max = {
-              version = "0.39.0";
-              cargoLock = ./tests/rusqlite-compat/Cargo.lock;
-            };
-          };
-
         # Musl-targeting C compiler for crates that compile bundled C code
         # (libsqlite3-sys, secp256k1-sys, aws-lc-sys, etc.)
         muslCC = if muslTarget != null then pkgs.pkgsStatic.stdenv.cc else null;
@@ -554,7 +485,7 @@
               ${lib.concatMapStringsSep "\n" (
                 args: "cargo build --profile ci ${args} --target wasm32-unknown-unknown"
               ) (builtins.attrValues wasmChecks)}
-              cargo test --profile ci -p cdk-common --lib --target wasm32-unknown-unknown --no-run
+              cargo test --profile ci -p cdk-common -p cdk-http-client --lib --target wasm32-unknown-unknown --no-run
             '';
             doCheck = false;
             doInstallCargoArtifacts = true;
@@ -644,7 +575,8 @@
             '';
             postgres-tests = mkDepsCiLayer "postgres-tests" ''
               cargo clippy --profile ci -p cdk-postgres
-              cargo test --profile ci -p cdk-postgres --no-run
+              cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus
+              cargo test --profile ci -p cdk-postgres --features prometheus --no-run
               cargo test --profile ci -p cdk-integration-tests --test signatory_rotation --no-run
               cargo test --profile ci -p cdk-integration-tests --test replica_postgres --no-run
             '';
@@ -656,6 +588,7 @@
             '';
             ffi = mkDepsCiLayer "ffi" ''
               cargo build --profile ci -p cdk-ffi --bins --lib
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
               cargo build --profile ci -p cdk-ffi-dart --bins --lib
               cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
               cargo build --profile ci -p cdk-ffi-go --lib
@@ -872,6 +805,49 @@
               python3 crates/cdk-ffi/tests/test_payment_request.py
               mkdir -p $out
             '';
+
+        # Python package bindings: builds cdk-ffi-python cdylib + generates Python module
+        cdkFfiPython = craneLib.mkCargoDerivation (
+          commonCraneArgs
+          // {
+            pname = "cdk-ffi-python";
+            CARGO_PROFILE = "ci";
+            cargoArtifacts = ciDepsLayers.ffi;
+            buildPhaseCargoCommand = ''
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
+
+              # Build both libcdk_ffi_python and uniffi-bindgen-python in one ci-profile pass
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
+
+              CDK_FFI_LIB="target/ci/libcdk_ffi_python.$LIB_EXT"
+              if [ ! -f "$CDK_FFI_LIB" ]; then
+                echo "ERROR: Could not find $CDK_FFI_LIB"
+                ls -la target/ci/libcdk_ffi* || true
+                exit 1
+              fi
+
+              # Generate Python bindings without recompiling in debug mode
+              ./target/ci/uniffi-bindgen-python generate \
+                --library "$CDK_FFI_LIB" \
+                --language python \
+                --out-dir target/python-package-bindings \
+                --no-format
+
+              if ! grep -q "class Wallet" target/python-package-bindings/cdk_ffi.py; then
+                echo "ERROR: uniffi-bindgen-python produced no usable bindings"
+                exit 1
+              fi
+            '';
+            doCheck = false;
+            installPhaseCommand = ''
+              LIB_EXT="${if isDarwin then "dylib" else "so"}"
+              mkdir -p $out
+              cp target/python-package-bindings/cdk_ffi.py $out/
+              cp "target/ci/libcdk_ffi_python.$LIB_EXT" $out/
+            '';
+            doInstallCargoArtifacts = false;
+          }
+        );
 
         # Dart FFI bindings: builds cdk-ffi-dart cdylib + generates Dart source
         dartBindings = craneLib.mkCargoDerivation (
@@ -1200,7 +1176,7 @@
             pname = "cdk-wasm-tests";
             CARGO_PROFILE = "ci";
             cargoArtifacts = workspaceDepsWasm;
-            cargoExtraArgs = "-p cdk-common --target wasm32-unknown-unknown";
+            cargoExtraArgs = "-p cdk-common -p cdk-http-client --target wasm32-unknown-unknown";
             cargoTestExtraArgs = "--lib";
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -1234,6 +1210,7 @@
             buf
             nixpkgs-fmt
             typos
+            actionlint
             tokei
 
             cargo-outdated
@@ -1828,6 +1805,7 @@
           examples = examplesPackage;
           # Language bindings (cached cdylib + uniffi codegen)
           python-bindings = pythonBindings;
+          cdk-ffi-python = cdkFfiPython;
           dart-bindings = dartBindings;
           kotlin-bindings = kotlinBindings;
           go-bindings = goBindings;
@@ -1887,12 +1865,9 @@
             })
             exampleChecks
         ))
-        # Per-check dependency layers (`deps-ci-<check>`) and rusqlite-compat deps for cache pushes
-        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers
-        // lib.mapAttrs' (endpoint: suite: lib.nameValuePair "deps-rusqlite-compat-${endpoint}" suite.deps) rusqliteCompatSuites;
+        # Per-check dependency layers (`deps-ci-<check>`) for cache pushes
+        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers;
         checks =
-          lib.mapAttrs' (endpoint: suite: lib.nameValuePair "rusqlite-compat-${endpoint}" suite.check) rusqliteCompatSuites
-          //
           # Generate clippy + test checks from clippyAndTestChecks attrset
           (builtins.mapAttrs (name: args: mkClippyAndTest name args) clippyAndTestChecks)
           # Generate MSRV build checks (prefixed with msrv-)
@@ -1983,8 +1958,9 @@
                 CDK_MINTD_DATABASE_URL = "postgresql://${postgresConf.pgUser}:${postgresConf.pgPassword}@localhost:${postgresConf.pgPort}/${postgresConf.pgDatabase}";
                 buildPhaseCargoCommand = ''
                   cargo clippy --profile ci -p cdk-postgres -- -D warnings
+                  cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus -- -D warnings
                   start-postgres
-                  cargo test --profile ci -p cdk-postgres -- --test-threads 8
+                  cargo test --profile ci -p cdk-postgres --features prometheus -- --test-threads 8
                   cargo test --profile ci -p cdk-integration-tests --test signatory_rotation
                   # The replica suite needs a live server, so it is ignored by default.
                   cargo test --profile ci -p cdk-integration-tests --test replica_postgres -- --ignored

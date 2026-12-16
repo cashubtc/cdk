@@ -970,7 +970,9 @@ pub enum KeysetLoadPolicy {
     /// empty, tries the database first, then the network. When the cache is
     /// populated but stale (TTL expired), fetches directly from the network,
     /// falling back to the stale cache if the network call fails.
-    /// This is the default.
+    /// Operations requiring public keys may refresh from the mint when listed
+    /// keysets are missing public keys, even when the metadata is fresh. This
+    /// is the default.
     #[default]
     CacheThenNetwork,
     /// Fetch data from the mint over the network and update the cache.

@@ -17,7 +17,7 @@ use super::nut00::{
 use crate::nut00::KnownMethod;
 #[cfg(feature = "mint")]
 use crate::quote_id::QuoteId;
-use crate::util::serde_helpers::deserialize_empty_map_as_null;
+use crate::util::serde_helpers::{deserialize_empty_map_as_null, RawOptionsMap};
 use crate::Amount;
 
 /// NUT05 Error
@@ -303,6 +303,12 @@ impl Serialize for MeltMethodSettings {
 
 struct MeltMethodSettingsVisitor;
 
+#[derive(Deserialize)]
+struct AmountlessOptions {
+    #[serde(default)]
+    amountless: Option<bool>,
+}
+
 /// Recognized keys checked for duplicates; unknown keys are ignored
 const MELT_METHOD_SETTINGS_FIELDS: &[&str] = &[
     "method",
@@ -330,7 +336,8 @@ impl<'de> Visitor<'de> for MeltMethodSettingsVisitor {
         let mut method_name: Option<String> = None;
         let mut min_amount: Option<Amount> = None;
         let mut max_amount: Option<Amount> = None;
-        let mut amountless: Option<bool> = None;
+        let mut top_level_amountless: Option<serde_json::Value> = None;
+        let mut raw_options: Option<RawOptionsMap> = None;
 
         // Recognized keys seen so far, so repeated keys are rejected even when a
         // value is `null`
@@ -363,22 +370,10 @@ impl<'de> Visitor<'de> for MeltMethodSettingsVisitor {
                     max_amount = map.next_value()?;
                 }
                 "amountless" => {
-                    amountless = Some(map.next_value()?);
+                    top_level_amountless = Some(map.next_value()?);
                 }
                 "options" => {
-                    // If there are explicit options, they take precedence, except the amountless
-                    // field which we will handle specially
-                    let options: Option<MeltMethodOptions> = map.next_value()?;
-
-                    if let Some(MeltMethodOptions::Bolt11 {
-                        amountless: amountless_from_options,
-                    }) = options
-                    {
-                        // If we already found a top-level amountless, use that instead
-                        if amountless.is_none() {
-                            amountless = Some(amountless_from_options);
-                        }
-                    }
+                    raw_options = map.next_value()?;
                 }
                 _ => {
                     // Skip unknown fields
@@ -390,12 +385,28 @@ impl<'de> Visitor<'de> for MeltMethodSettingsVisitor {
         let method = method.ok_or_else(|| de::Error::missing_field("method"))?;
         let unit = unit.ok_or_else(|| de::Error::missing_field("unit"))?;
 
-        // Create options based on the method and the amountless flag
-        let options = if method == PaymentMethod::Known(KnownMethod::Bolt11) && amountless.is_some()
-        {
-            amountless.map(|amountless| MeltMethodOptions::Bolt11 { amountless })
-        } else {
-            None
+        // Parse method-specific options only after resolving `method`, so unrelated
+        // keys or custom method option schemas are never cross-checked.
+        let options = match &method {
+            PaymentMethod::Known(KnownMethod::Bolt11) => {
+                let top_level_flag = match top_level_amountless {
+                    Some(value) => {
+                        serde_json::from_value::<Option<bool>>(value).map_err(de::Error::custom)?
+                    }
+                    None => None,
+                };
+                let options_flag = match raw_options {
+                    Some(map) => map.into_typed::<AmountlessOptions, M::Error>()?.amountless,
+                    None => None,
+                };
+                // Canonical nested `options.amountless` takes precedence over
+                // legacy top-level `amountless`.
+                options_flag
+                    .or(top_level_flag)
+                    .map(|amountless| MeltMethodOptions::Bolt11 { amountless })
+            }
+            PaymentMethod::Known(KnownMethod::Bolt12 | KnownMethod::Onchain)
+            | PaymentMethod::Custom(_) => None,
         };
 
         Ok(MeltMethodSettings {
@@ -862,26 +873,34 @@ mod tests {
 
     #[test]
     fn test_both_amountless_locations() {
-        // Create JSON with amountless in both places (top level and in options)
-        let json_str = r#"{
-            "method": "bolt11",
-            "unit": "sat",
-            "min_amount": 0,
-            "max_amount": 10000,
-            "amountless": true,
-            "options": {
-                "amountless": false
-            }
-        }"#;
+        let cases = [
+            (
+                r#"{"method":"bolt11","unit":"sat","amountless":false,"options":{"amountless":true}}"#,
+                true,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","amountless":true,"options":{"amountless":false}}"#,
+                false,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","amountless":true,"options":{"amountless":null}}"#,
+                true,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"amountless":true},"amountless":null}"#,
+                true,
+            ),
+        ];
 
-        // Deserialize it - top level should take precedence
-        let settings: MeltMethodSettings = from_str(json_str).unwrap();
-
-        match settings.options {
-            Some(MeltMethodOptions::Bolt11 { amountless }) => {
-                assert!(amountless, "Top-level amountless should take precedence");
-            }
-            _ => panic!("Expected Bolt11 options with amountless = true"),
+        for (json_str, expected) in cases {
+            let settings: MeltMethodSettings = from_str(json_str).unwrap();
+            assert_eq!(
+                settings.options,
+                Some(MeltMethodOptions::Bolt11 {
+                    amountless: expected
+                }),
+                "case: {json_str}"
+            );
         }
     }
 
@@ -901,6 +920,59 @@ mod tests {
             settings.options,
             Some(MeltMethodOptions::Bolt11 { amountless: true })
         );
+    }
+
+    #[test]
+    fn test_melt_method_settings_method_scoped_options() {
+        let valid_cases = [
+            (r#"{"method":"bolt11","unit":"sat","options":{}}"#, None),
+            (r#"{"method":"bolt11","unit":"sat","options":null}"#, None),
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"network":"signet"}}"#,
+                None,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"amountless":true,"network":"signet","extra":1,"extra":2}}"#,
+                Some(MeltMethodOptions::Bolt11 { amountless: true }),
+            ),
+            (
+                r#"{"method":"onchain","unit":"sat","options":{"network":"testnet4","rbf":true}}"#,
+                None,
+            ),
+            (
+                r#"{"options":{"amountless":"unsupported","amountless":"dup","description":"Pay via PayPal"},"amountless":"no","method":"paypal","unit":"usd"}"#,
+                None,
+            ),
+        ];
+
+        for (json_str, expected) in valid_cases {
+            let settings: MeltMethodSettings = from_str(json_str).unwrap();
+            assert_eq!(settings.options, expected, "case: {json_str}");
+        }
+
+        let invalid_cases = [
+            r#"{"method":"bolt11","unit":"sat","options":{"amountless":"yes"}}"#,
+            r#"{"method":"bolt11","unit":"sat","amountless":"yes"}"#,
+            r#"{"method":"paypal","unit":"usd","options":[]}"#,
+        ];
+
+        for json_str in invalid_cases {
+            assert!(
+                from_str::<MeltMethodSettings>(json_str).is_err(),
+                "expected error for: {json_str}"
+            );
+        }
+
+        for json_str in [
+            r#"{"method":"bolt11","unit":"sat","options":{"amountless":false,"amountless":true}}"#,
+            r#"{"method":"bolt11","unit":"sat","options":{"amountless":null,"amountless":true}}"#,
+        ] {
+            let err = from_str::<MeltMethodSettings>(json_str).unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate field `amountless`"),
+                "case {json_str}: got {err}"
+            );
+        }
     }
 
     #[test]

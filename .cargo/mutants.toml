@@ -182,6 +182,12 @@ exclude_re = [
     # Line-independent so the entry survives refactors that shift line numbers.
     "crates/cashu/src/nuts/nut14/mod.rs:.*delete match arm super::nut10::Error::NUT14",
 
+    # Equivalent buffer sizing: the mutant only enlarges the stack buffer in
+    # fmt_id; the written slice is bounded by `len`, so the output is unchanged.
+    # Pinned to column 27 so the `+` in the `len` computation on the next line
+    # (column 17), which does change behavior, stays mutated.
+    "crates/cashu/src/nuts/nut02.rs:\\d+:27: replace \\+ with \\* in fmt_id",
+
     # Keys/MintKeys trivial delegation - Deref/DerefMut/keys() just return &self.0
     "crates/cashu/src/nuts/nut01/mod.rs:.*impl Deref for Keys.*deref",
     "crates/cashu/src/nuts/nut01/mod.rs:.*Keys::keys",

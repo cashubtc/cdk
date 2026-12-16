@@ -244,7 +244,7 @@ pub fn encode_key_set(keyset: KeySet) -> Result<String, FfiError> {
 }
 
 /// FFI-compatible Id (for keyset IDs)
-#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(transparent)]
 pub struct Id {
     pub hex: String,
@@ -265,6 +265,50 @@ impl TryFrom<Id> for cdk::nuts::Id {
         use std::str::FromStr;
 
         Self::from_str(&id.hex).map_err(|e| FfiError::internal(format!("Invalid ID hex: {}", e)))
+    }
+}
+
+/// Keyset ID filter applied when aggregating balances in storage
+///
+/// An empty `Include` list matches no proofs, so the balance is zero. An empty
+/// `Exclude` list excludes nothing, so it is the same as passing no filter.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum BalanceKeysetFilter {
+    /// Count only proofs belonging to one of these keyset IDs
+    Include { ids: Vec<Id> },
+    /// Count all proofs except those belonging to one of these keyset IDs
+    Exclude { ids: Vec<Id> },
+}
+
+impl From<cdk::cdk_database::BalanceKeysetFilter> for BalanceKeysetFilter {
+    fn from(filter: cdk::cdk_database::BalanceKeysetFilter) -> Self {
+        match filter {
+            cdk::cdk_database::BalanceKeysetFilter::Include(ids) => Self::Include {
+                ids: ids.into_iter().map(Into::into).collect(),
+            },
+            cdk::cdk_database::BalanceKeysetFilter::Exclude(ids) => Self::Exclude {
+                ids: ids.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+}
+
+impl TryFrom<BalanceKeysetFilter> for cdk::cdk_database::BalanceKeysetFilter {
+    type Error = FfiError;
+
+    fn try_from(filter: BalanceKeysetFilter) -> Result<Self, Self::Error> {
+        match filter {
+            BalanceKeysetFilter::Include { ids } => Ok(Self::Include(
+                ids.into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            BalanceKeysetFilter::Exclude { ids } => Ok(Self::Exclude(
+                ids.into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+        }
     }
 }
 

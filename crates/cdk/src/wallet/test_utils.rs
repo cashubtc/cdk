@@ -3,34 +3,43 @@
 #![allow(clippy::missing_panics_doc)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::pending;
 use std::io::{self, Write};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bip39::Mnemonic;
-use cdk_common::database::WalletDatabase;
+use bitcoin::bip32::DerivationPath;
+use cdk_common::database::{self, BalanceKeysetFilter, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nuts::{
     CurrencyUnit, Id, KeySet, KeySetInfo, Keys, KeysetResponse, MeltMethodSettings, MintInfo,
-    MintMethodSettings, MintVersion, MppMethodSettings, Proof,
+    MintMethodSettings, MintVersion, MppMethodSettings, Proof, PublicKey, SpendingConditions,
 };
-use cdk_common::wallet::{MeltQuote, MintQuote};
+use cdk_common::wallet::{
+    MeltQuote, MintQuote, P2PKSigningKey, ProofInfo, Transaction, TransactionDirection,
+    TransactionId, WalletSaga,
+};
+use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
 use cdk_common::{
-    Amount, CheckStateRequest, CheckStateResponse, MeltQuoteCreateResponse, MeltQuoteRequest,
-    MeltQuoteResponse, MeltRequest, MintQuoteRequest, MintQuoteResponse, MintRequest, MintResponse,
-    RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+    Amount, AuthToken, CheckStateRequest, CheckStateResponse, MeltQuoteCreateResponse,
+    MeltQuoteRequest, MeltQuoteResponse, MeltRequest, MintQuoteRequest, MintQuoteResponse,
+    MintRequest, MintResponse, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::MakeWriter;
+use uuid::Uuid;
 
 use crate::nuts::{
     nut17, nut19, BatchCheckMintQuoteRequest, BatchMintRequest, BlindSignature, BlindedMessage,
-    MeltQuoteBolt11Response, MeltQuoteState, NUT04Settings, NUT05Settings, PaymentMethod,
-    ProofState, SecretKey, State,
+    MeltQuoteBolt11Response, MeltQuoteState, MintAuthRequest, NUT04Settings, NUT05Settings,
+    PaymentMethod, ProofState, SecretKey, State,
 };
 use crate::secret::Secret;
-use crate::wallet::{MintConnector, Wallet};
+use crate::wallet::{AuthMintConnector, MintConnector, Wallet};
 use crate::Error;
 
 /// In-memory writer for asserting on tracing output.
@@ -400,6 +409,25 @@ pub fn make_inactive_keyset() -> KeySet {
     ks
 }
 
+/// Create an active keyset with a custom `input_fee_ppk` and a properly computed v2 ID.
+pub fn test_keyset_with_fee(input_fee_ppk: u64) -> KeySet {
+    let mut ks = test_keyset();
+    ks.input_fee_ppk = input_fee_ppk;
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
+/// Create an expired keyset with a properly computed ID.
+///
+/// The v2 keyset id commits to `final_expiry`, so setting it is enough to make
+/// this keyset distinct from [`test_keyset`] and [`make_inactive_keyset`].
+pub fn make_expired_keyset() -> KeySet {
+    let mut ks = test_keyset();
+    ks.final_expiry = Some(cdk_common::util::unix_time() - 1);
+    ks.id = Id::v2_from_data(&ks.keys, &ks.unit, ks.input_fee_ppk, ks.final_expiry);
+    ks
+}
+
 /// Create a test melt quote
 pub fn test_melt_quote() -> MeltQuote {
     MeltQuote {
@@ -499,6 +527,11 @@ pub async fn create_test_wallet_with_mock_http_subscription(
 pub struct MockMintConnector {
     /// Mock mint keyset state
     pub keysets: Mutex<Vec<KeySet>>,
+    pub mint_info_requests: AtomicUsize,
+    pub keyset_list_requests: AtomicUsize,
+    /// Captured get_mint_keyset requests, so a test can count the round trips
+    /// a single metadata fetch makes.
+    pub get_mint_keyset_requests: Mutex<Vec<Id>>,
     /// Mock mint info state
     pub mint_info: Mutex<MintInfo>,
     /// Response for post_check_state calls
@@ -508,6 +541,27 @@ pub struct MockMintConnector {
     /// Unlike `check_state_response`, this answers for the ys the wallet
     /// actually asked about (unknown ys are Unspent).
     pub proof_states: Mutex<HashMap<crate::nuts::PublicKey, State>>,
+    /// Answer for every post_check_state call neither of the above covers.
+    ///
+    /// For a caller that polls on a timer and cannot stage one response per
+    /// call. The one-shot still wins while it holds a response, and so does
+    /// `proof_states` while it holds any.
+    pub standing_check_state_response: Mutex<Option<CheckStateResponse>>,
+    /// Captured post_check_state requests.
+    pub check_state_requests: Mutex<Vec<CheckStateRequest>>,
+    /// One socket pair for connect_websocket to hand over, for driving the
+    /// NUT-17 loop against a scripted peer.
+    pub websocket_pair: Mutex<Option<(WsSender, WsReceiver)>>,
+    /// What connect_websocket fails with once no pair is left to hand over.
+    ///
+    /// A function pointer because [`WsError`] is not `Clone`, so every call
+    /// rebuilds the same error; a caller that retries sees it again.
+    pub websocket_error: Mutex<Option<fn() -> WsError>>,
+    /// How many times connect_websocket was called.
+    pub websocket_attempts: Mutex<usize>,
+    /// Holds connect_websocket until notified, so a test can park the wallet
+    /// in its connect phase and act while it waits there.
+    pub websocket_connect_gate: Mutex<Option<Arc<Notify>>>,
     /// Response for post_restore calls
     pub restore_response: Mutex<Option<Result<RestoreResponse, Error>>>,
     /// Response for get_melt_quote_status calls
@@ -608,9 +662,18 @@ impl MockMintConnector {
 
         Self {
             keysets: Mutex::new(vec![keyset]),
+            mint_info_requests: AtomicUsize::new(0),
+            keyset_list_requests: AtomicUsize::new(0),
+            get_mint_keyset_requests: Mutex::new(Vec::new()),
             mint_info: Mutex::new(mint_info),
             check_state_response: Mutex::new(None),
             proof_states: Mutex::new(HashMap::new()),
+            standing_check_state_response: Mutex::new(None),
+            check_state_requests: Mutex::new(Vec::new()),
+            websocket_pair: Mutex::new(None),
+            websocket_error: Mutex::new(None),
+            websocket_attempts: Mutex::new(0),
+            websocket_connect_gate: Mutex::new(None),
             restore_response: Mutex::new(None),
             melt_quote_status_response: Mutex::new(None),
             melt_quote_status_responses: Mutex::new(std::collections::VecDeque::new()),
@@ -650,6 +713,31 @@ impl MockMintConnector {
     /// Set the state the mock mint reports for a proof `y`.
     pub fn set_proof_state(&self, y: crate::nuts::PublicKey, state: State) {
         self.proof_states.lock().unwrap().insert(y, state);
+    }
+
+    pub fn set_standing_check_state_response(&self, response: CheckStateResponse) {
+        *self.standing_check_state_response.lock().unwrap() = Some(response);
+    }
+
+    pub fn check_state_requests(&self) -> Vec<CheckStateRequest> {
+        self.check_state_requests.lock().unwrap().clone()
+    }
+
+    pub fn set_websocket_error(&self, error: fn() -> WsError) {
+        *self.websocket_error.lock().unwrap() = Some(error);
+    }
+
+    pub fn set_websocket_pair(&self, pair: (WsSender, WsReceiver)) {
+        *self.websocket_pair.lock().unwrap() = Some(pair);
+    }
+
+    pub fn websocket_attempts(&self) -> usize {
+        *self.websocket_attempts.lock().unwrap()
+    }
+
+    /// Park every later connect_websocket call until `gate` is notified.
+    pub fn set_websocket_connect_gate(&self, gate: Arc<Notify>) {
+        *self.websocket_connect_gate.lock().unwrap() = Some(gate);
     }
 
     pub fn set_mint_keys_response(&self, response: Result<Vec<KeySet>, Error>) {
@@ -718,6 +806,11 @@ impl MockMintConnector {
 
     pub fn set_active_keyset(&self, keyset: KeySet) {
         *self.keysets.lock().unwrap() = vec![keyset];
+    }
+
+    /// Return the keyset IDs the mock was asked for, in call order.
+    pub fn get_mint_keyset_requests(&self) -> Vec<Id> {
+        self.get_mint_keyset_requests.lock().unwrap().clone()
     }
 
     pub fn reset_default_mint_state(&self) {
@@ -931,6 +1024,30 @@ impl MockMintConnector {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl MintConnector for MockMintConnector {
+    /// Never dials a socket, so a subscribing wallet under test reaches no
+    /// network through the trait's default implementation.
+    async fn connect_websocket(
+        &self,
+        _url: &str,
+        _headers: &[(&str, &str)],
+    ) -> Result<(WsSender, WsReceiver), WsError> {
+        *self.websocket_attempts.lock().unwrap() += 1;
+
+        let gate = self.websocket_connect_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+
+        if let Some(pair) = self.websocket_pair.lock().unwrap().take() {
+            return Ok(pair);
+        }
+
+        Err(match *self.websocket_error.lock().unwrap() {
+            Some(error) => error(),
+            None => WsError::NotSupported("MockMintConnector serves no websocket".to_string()),
+        })
+    }
+
     fn ensure_payment_request_deliverable(&self, url: &str) -> Result<(), Error> {
         match *self.payment_request_deliverability.lock().unwrap() {
             PaymentRequestDeliverability::Unsupported => {
@@ -985,6 +1102,10 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_keyset(&self, keyset_id: Id) -> Result<crate::nuts::KeySet, Error> {
+        self.get_mint_keyset_requests
+            .lock()
+            .unwrap()
+            .push(keyset_id);
         self.check_keysets_available()?;
         if let Some(keyset) = self.mint_keyset_override.lock().unwrap().clone() {
             return Ok(keyset);
@@ -999,6 +1120,7 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_keysets(&self) -> Result<KeysetResponse, Error> {
+        self.keyset_list_requests.fetch_add(1, Ordering::Relaxed);
         self.check_keysets_available()?;
         let keysets = self.keysets.lock().unwrap();
 
@@ -1121,6 +1243,7 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn get_mint_info(&self) -> Result<crate::nuts::MintInfo, Error> {
+        self.mint_info_requests.fetch_add(1, Ordering::Relaxed);
         Ok(self.mint_info.lock().unwrap().clone())
     }
 
@@ -1128,27 +1251,36 @@ impl MintConnector for MockMintConnector {
         &self,
         request: CheckStateRequest,
     ) -> Result<CheckStateResponse, Error> {
+        self.check_state_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+
         if let Some(response) = self.check_state_response.lock().unwrap().take() {
             return response;
         }
 
-        let proof_states = self.proof_states.lock().unwrap();
-        assert!(
-            !proof_states.is_empty(),
-            "MockMintConnector: post_check_state called without configured response"
-        );
+        let proof_states = self.proof_states.lock().unwrap().clone();
+        if !proof_states.is_empty() {
+            return Ok(CheckStateResponse {
+                states: request
+                    .ys
+                    .into_iter()
+                    .map(|y| ProofState {
+                        y,
+                        state: proof_states.get(&y).copied().unwrap_or(State::Unspent),
+                        witness: None,
+                    })
+                    .collect(),
+            });
+        }
 
-        Ok(CheckStateResponse {
-            states: request
-                .ys
-                .into_iter()
-                .map(|y| ProofState {
-                    y,
-                    state: proof_states.get(&y).copied().unwrap_or(State::Unspent),
-                    witness: None,
-                })
-                .collect(),
-        })
+        Ok(self
+            .standing_check_state_response
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("MockMintConnector: post_check_state called without configured response"))
     }
 
     async fn post_restore(&self, _request: RestoreRequest) -> Result<RestoreResponse, Error> {
@@ -1214,5 +1346,596 @@ impl MintConnector for MockMintConnector {
                 panic!("MockMintConnector: post_batch_mint called without configured response")
             }
         }
+    }
+}
+
+/// A blind auth keyset whose ID is derived from its own keys.
+///
+/// A v1 id hashes the pubkeys alone, so the pairing has to change for this
+/// keyset to get an id of its own: re-pointing the amounts would collide with
+/// [`test_keyset`] and hide an overwrite behind a single map entry.
+pub fn test_auth_keyset() -> KeySet {
+    let mut ks = test_keyset();
+    ks.unit = CurrencyUnit::Auth;
+    ks.active = Some(true);
+    let mut pubkeys: Vec<_> = ks.keys.iter().map(|(_, pk)| *pk).collect();
+    pubkeys.reverse();
+    let repaired: BTreeMap<_, _> = ks
+        .keys
+        .iter()
+        .map(|(amount, _)| *amount)
+        .zip(pubkeys)
+        .collect();
+    ks.keys = Keys::new(repaired);
+    ks.id = Id::v1_from_keys(&ks.keys);
+    ks
+}
+
+/// Parks a mock auth keyset fetch so a test can run another fetch to
+/// completion while it waits.
+#[derive(Debug, Clone, Default)]
+pub struct AuthKeysetGate {
+    /// Notified once the auth fetch has reached the gate.
+    pub entered: Arc<Notify>,
+    /// Awaited by the auth fetch until the test lets it finish.
+    pub release: Arc<Notify>,
+}
+
+/// Mock AuthMintConnector serving a single blind auth keyset.
+#[derive(Debug)]
+pub struct MockAuthMintConnector {
+    pub keyset: KeySet,
+    pub gate: Option<AuthKeysetGate>,
+}
+
+impl MockAuthMintConnector {
+    pub fn new() -> Self {
+        Self {
+            keyset: test_auth_keyset(),
+            gate: None,
+        }
+    }
+}
+
+impl Default for MockAuthMintConnector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl AuthMintConnector for MockAuthMintConnector {
+    async fn get_auth_token(&self) -> Result<AuthToken, Error> {
+        Ok(AuthToken::ClearAuth("dummy".to_string()))
+    }
+
+    async fn set_auth_token(&self, _token: AuthToken) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn get_mint_info(&self) -> Result<MintInfo, Error> {
+        Ok(MintInfo::default())
+    }
+
+    async fn get_mint_blind_auth_keyset(&self, keyset_id: Id) -> Result<KeySet, Error> {
+        if keyset_id == self.keyset.id {
+            Ok(self.keyset.clone())
+        } else {
+            Err(Error::UnknownKeySet)
+        }
+    }
+
+    async fn get_mint_blind_auth_keysets(&self) -> Result<KeysetResponse, Error> {
+        if let Some(gate) = &self.gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+
+        Ok(KeysetResponse {
+            keysets: vec![KeySetInfo {
+                id: self.keyset.id,
+                unit: CurrencyUnit::Auth,
+                active: true,
+                input_fee_ppk: self.keyset.input_fee_ppk,
+                final_expiry: self.keyset.final_expiry,
+            }],
+        })
+    }
+
+    async fn post_mint_blind_auth(&self, request: MintAuthRequest) -> Result<MintResponse, Error> {
+        Ok(MintResponse {
+            signatures: request
+                .outputs
+                .into_iter()
+                .map(|output| BlindSignature {
+                    amount: output.amount,
+                    keyset_id: output.keyset_id,
+                    c: output.blinded_secret,
+                    dleq: None,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Which call a [`GatedWalletDatabase`] parks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatedCall {
+    /// The first `add_mint_keysets`.
+    KeysetWrite,
+    /// The first `get_mint_keysets`.
+    KeysetRead,
+}
+
+/// Wallet database that parks one call, so a test can act inside its window: a
+/// write that never returns cancels its caller between two writes of the same
+/// persist, and a call that waits for the test puts another caller inside it.
+#[derive(Debug)]
+pub struct GatedWalletDatabase {
+    inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+    gated: Option<GatedCall>,
+    suspended: Arc<Notify>,
+    /// `None` parks the gated call for good, which only a test that drops its
+    /// caller can use.
+    release: Option<Arc<Notify>>,
+    gate_used: AtomicBool,
+    rejecting: AtomicBool,
+    ops: Mutex<Vec<String>>,
+    fail_add_keys_once: Mutex<Option<Id>>,
+}
+
+impl GatedWalletDatabase {
+    fn base(inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>) -> Self {
+        Self {
+            inner,
+            gated: None,
+            suspended: Arc::new(Notify::new()),
+            release: None,
+            gate_used: AtomicBool::new(false),
+            rejecting: AtomicBool::new(false),
+            ops: Mutex::new(Vec::new()),
+            fail_add_keys_once: Mutex::new(None),
+        }
+    }
+
+    /// Pairs the database with the notify that fires once its first keyset
+    /// write has been reached and parked for good.
+    pub fn new(
+        inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+    ) -> (Arc<Self>, Arc<Notify>) {
+        let mut gated = Self::base(inner);
+        let suspended = gated.suspended.clone();
+        gated.gated = Some(GatedCall::KeysetWrite);
+
+        (Arc::new(gated), suspended)
+    }
+
+    /// Gates `call` and returns the notify that fires once it has been reached
+    /// together with the one that lets it finish.
+    pub fn releasable(
+        inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        call: GatedCall,
+    ) -> (Arc<Self>, Arc<Notify>, Arc<Notify>) {
+        let mut gated = Self::base(inner);
+        let suspended = gated.suspended.clone();
+        let release = Arc::new(Notify::new());
+        gated.gated = Some(call);
+        gated.release = Some(release.clone());
+
+        (Arc::new(gated), suspended, release)
+    }
+
+    /// Fails every keyset write until [`Self::set_rejecting`] turns it off,
+    /// which fails a persist without needing a foreign key to do it.
+    pub fn rejecting(inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>) -> Arc<Self> {
+        let mut gated = Self::base(inner);
+        gated.rejecting = AtomicBool::new(true);
+        Arc::new(gated)
+    }
+
+    /// Fails the first `add_keys` write for `keyset_id` and records metadata write order.
+    pub fn failing_key_write_once(
+        inner: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        keyset_id: Id,
+    ) -> Arc<Self> {
+        let mut gated = Self::base(inner);
+        gated.fail_add_keys_once = Mutex::new(Some(keyset_id));
+        Arc::new(gated)
+    }
+
+    pub fn ops(&self) -> Vec<String> {
+        self.ops.lock().unwrap().clone()
+    }
+
+    pub fn set_rejecting(&self, rejecting: bool) {
+        self.rejecting.store(rejecting, Ordering::SeqCst);
+    }
+
+    async fn pass_gate(&self, call: GatedCall) {
+        if self.gated != Some(call) || self.gate_used.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        self.suspended.notify_one();
+
+        match &self.release {
+            Some(release) => release.notified().await,
+            None => pending::<()>().await,
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl WalletDatabase<database::Error> for GatedWalletDatabase {
+    async fn add_mint_keysets(
+        &self,
+        mint_url: MintUrl,
+        keysets: Vec<KeySetInfo>,
+    ) -> Result<(), database::Error> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push("add_mint_keysets".to_string());
+        self.pass_gate(GatedCall::KeysetWrite).await;
+
+        if self.rejecting.load(Ordering::SeqCst) {
+            return Err(database::Error::Duplicate);
+        }
+
+        self.inner.add_mint_keysets(mint_url, keysets).await
+    }
+
+    async fn close(&self) -> Result<(), database::Error> {
+        self.inner.close().await
+    }
+
+    async fn get_mint(&self, mint_url: MintUrl) -> Result<Option<MintInfo>, database::Error> {
+        self.inner.get_mint(mint_url).await
+    }
+
+    async fn get_mints(&self) -> Result<HashMap<MintUrl, Option<MintInfo>>, database::Error> {
+        self.inner.get_mints().await
+    }
+
+    async fn get_mint_keysets(
+        &self,
+        mint_url: MintUrl,
+    ) -> Result<Option<Vec<KeySetInfo>>, database::Error> {
+        self.pass_gate(GatedCall::KeysetRead).await;
+
+        self.inner.get_mint_keysets(mint_url).await
+    }
+
+    async fn get_keyset_by_id(
+        &self,
+        keyset_id: &Id,
+    ) -> Result<Option<KeySetInfo>, database::Error> {
+        self.inner.get_keyset_by_id(keyset_id).await
+    }
+
+    async fn get_mint_quote(&self, quote_id: &str) -> Result<Option<MintQuote>, database::Error> {
+        self.inner.get_mint_quote(quote_id).await
+    }
+
+    async fn get_mint_quotes(&self) -> Result<Vec<MintQuote>, database::Error> {
+        self.inner.get_mint_quotes().await
+    }
+
+    async fn get_unissued_mint_quotes(&self) -> Result<Vec<MintQuote>, database::Error> {
+        self.inner.get_unissued_mint_quotes().await
+    }
+
+    async fn get_melt_quote(&self, quote_id: &str) -> Result<Option<MeltQuote>, database::Error> {
+        self.inner.get_melt_quote(quote_id).await
+    }
+
+    async fn get_melt_quotes(&self) -> Result<Vec<MeltQuote>, database::Error> {
+        self.inner.get_melt_quotes().await
+    }
+
+    async fn get_keys(&self, id: &Id) -> Result<Option<Keys>, database::Error> {
+        self.inner.get_keys(id).await
+    }
+
+    async fn get_proofs(
+        &self,
+        mint_url: Option<MintUrl>,
+        unit: Option<CurrencyUnit>,
+        state: Option<Vec<State>>,
+        spending_conditions: Option<Vec<SpendingConditions>>,
+    ) -> Result<Vec<ProofInfo>, database::Error> {
+        self.inner
+            .get_proofs(mint_url, unit, state, spending_conditions)
+            .await
+    }
+
+    async fn get_proofs_by_ys(
+        &self,
+        ys: Vec<PublicKey>,
+    ) -> Result<Vec<ProofInfo>, database::Error> {
+        self.inner.get_proofs_by_ys(ys).await
+    }
+
+    async fn get_balance(
+        &self,
+        mint_url: Option<MintUrl>,
+        unit: Option<CurrencyUnit>,
+        state: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
+    ) -> Result<u64, database::Error> {
+        self.inner
+            .get_balance(mint_url, unit, state, keyset_filter)
+            .await
+    }
+
+    async fn get_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<Transaction>, database::Error> {
+        self.inner.get_transaction(transaction_id).await
+    }
+
+    async fn list_transactions(
+        &self,
+        mint_url: Option<MintUrl>,
+        direction: Option<TransactionDirection>,
+        unit: Option<CurrencyUnit>,
+    ) -> Result<Vec<Transaction>, database::Error> {
+        self.inner
+            .list_transactions(mint_url, direction, unit)
+            .await
+    }
+
+    async fn update_proofs(
+        &self,
+        added: Vec<ProofInfo>,
+        removed_ys: Vec<PublicKey>,
+    ) -> Result<(), database::Error> {
+        self.inner.update_proofs(added, removed_ys).await
+    }
+
+    async fn update_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        state: State,
+    ) -> Result<(), database::Error> {
+        self.inner.update_proofs_state(ys, state).await
+    }
+
+    async fn add_transaction(&self, transaction: Transaction) -> Result<(), database::Error> {
+        self.inner.add_transaction(transaction).await
+    }
+
+    async fn update_mint_url(
+        &self,
+        old_mint_url: MintUrl,
+        new_mint_url: MintUrl,
+    ) -> Result<(), database::Error> {
+        self.inner.update_mint_url(old_mint_url, new_mint_url).await
+    }
+
+    async fn increment_keyset_counter(
+        &self,
+        keyset_id: &Id,
+        count: u32,
+    ) -> Result<u32, database::Error> {
+        self.inner.increment_keyset_counter(keyset_id, count).await
+    }
+
+    async fn increment_derivation_counter(
+        &self,
+        namespace: &str,
+        count: u32,
+    ) -> Result<u32, database::Error> {
+        self.inner
+            .increment_derivation_counter(namespace, count)
+            .await
+    }
+
+    async fn reserve_derivation_index(
+        &self,
+        namespace: &str,
+        minimum_index: u32,
+    ) -> Result<u32, database::Error> {
+        self.inner
+            .reserve_derivation_index(namespace, minimum_index)
+            .await
+    }
+
+    async fn add_mint(
+        &self,
+        mint_url: MintUrl,
+        mint_info: Option<MintInfo>,
+    ) -> Result<(), database::Error> {
+        self.ops.lock().unwrap().push("add_mint".to_string());
+        self.inner.add_mint(mint_url, mint_info).await
+    }
+
+    async fn remove_mint(&self, mint_url: MintUrl) -> Result<(), database::Error> {
+        self.inner.remove_mint(mint_url).await
+    }
+
+    async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), database::Error> {
+        self.inner.add_mint_quote(quote).await
+    }
+
+    async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), database::Error> {
+        self.inner.remove_mint_quote(quote_id).await
+    }
+
+    async fn add_melt_quote(&self, quote: MeltQuote) -> Result<(), database::Error> {
+        self.inner.add_melt_quote(quote).await
+    }
+
+    async fn remove_melt_quote(&self, quote_id: &str) -> Result<(), database::Error> {
+        self.inner.remove_melt_quote(quote_id).await
+    }
+
+    async fn add_keys(&self, keyset: KeySet) -> Result<(), database::Error> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(format!("add_keys:{}", keyset.id));
+        let should_fail = {
+            let mut fail = self.fail_add_keys_once.lock().unwrap();
+            if *fail == Some(keyset.id) {
+                *fail = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_fail {
+            return Err(database::Error::Database(
+                "injected add_keys failure".into(),
+            ));
+        }
+        self.inner.add_keys(keyset).await
+    }
+
+    async fn remove_keys(&self, id: &Id) -> Result<(), database::Error> {
+        self.inner.remove_keys(id).await
+    }
+
+    async fn remove_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<(), database::Error> {
+        self.inner.remove_transaction(transaction_id).await
+    }
+
+    async fn add_saga(&self, saga: WalletSaga) -> Result<(), database::Error> {
+        self.inner.add_saga(saga).await
+    }
+
+    async fn get_saga(&self, id: &Uuid) -> Result<Option<WalletSaga>, database::Error> {
+        self.inner.get_saga(id).await
+    }
+
+    async fn update_saga(&self, saga: WalletSaga) -> Result<bool, database::Error> {
+        self.inner.update_saga(saga).await
+    }
+
+    async fn delete_saga(&self, id: &Uuid) -> Result<(), database::Error> {
+        self.inner.delete_saga(id).await
+    }
+
+    async fn get_incomplete_sagas(&self) -> Result<Vec<WalletSaga>, database::Error> {
+        self.inner.get_incomplete_sagas().await
+    }
+
+    async fn reserve_proofs(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: &Uuid,
+    ) -> Result<(), database::Error> {
+        self.inner.reserve_proofs(ys, operation_id).await
+    }
+
+    async fn release_proofs(&self, operation_id: &Uuid) -> Result<(), database::Error> {
+        self.inner.release_proofs(operation_id).await
+    }
+
+    async fn get_reserved_proofs(
+        &self,
+        operation_id: &Uuid,
+    ) -> Result<Vec<ProofInfo>, database::Error> {
+        self.inner.get_reserved_proofs(operation_id).await
+    }
+
+    async fn reserve_melt_quote(
+        &self,
+        quote_id: &str,
+        operation_id: &Uuid,
+    ) -> Result<(), database::Error> {
+        self.inner.reserve_melt_quote(quote_id, operation_id).await
+    }
+
+    async fn release_melt_quote(&self, operation_id: &Uuid) -> Result<(), database::Error> {
+        self.inner.release_melt_quote(operation_id).await
+    }
+
+    async fn reserve_mint_quote(
+        &self,
+        quote_id: &str,
+        operation_id: &Uuid,
+    ) -> Result<(), database::Error> {
+        self.inner.reserve_mint_quote(quote_id, operation_id).await
+    }
+
+    async fn release_mint_quote(&self, operation_id: &Uuid) -> Result<(), database::Error> {
+        self.inner.release_mint_quote(operation_id).await
+    }
+
+    async fn kv_read(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, database::Error> {
+        self.inner
+            .kv_read(primary_namespace, secondary_namespace, key)
+            .await
+    }
+
+    async fn kv_list(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> Result<Vec<String>, database::Error> {
+        self.inner
+            .kv_list(primary_namespace, secondary_namespace)
+            .await
+    }
+
+    async fn kv_write(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+        value: &[u8],
+    ) -> Result<(), database::Error> {
+        self.inner
+            .kv_write(primary_namespace, secondary_namespace, key, value)
+            .await
+    }
+
+    async fn kv_remove(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> Result<(), database::Error> {
+        self.inner
+            .kv_remove(primary_namespace, secondary_namespace, key)
+            .await
+    }
+
+    async fn add_p2pk_key(
+        &self,
+        pubkey: &PublicKey,
+        derivation_path: DerivationPath,
+        derivation_index: u32,
+    ) -> Result<(), database::Error> {
+        self.inner
+            .add_p2pk_key(pubkey, derivation_path, derivation_index)
+            .await
+    }
+
+    async fn get_p2pk_key(
+        &self,
+        pubkey: &PublicKey,
+    ) -> Result<Option<P2PKSigningKey>, database::Error> {
+        self.inner.get_p2pk_key(pubkey).await
+    }
+
+    async fn list_p2pk_keys(&self) -> Result<Vec<P2PKSigningKey>, database::Error> {
+        self.inner.list_p2pk_keys().await
+    }
+
+    async fn latest_p2pk(&self) -> Result<Option<P2PKSigningKey>, database::Error> {
+        self.inner.latest_p2pk().await
     }
 }
