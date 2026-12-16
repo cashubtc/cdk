@@ -11,9 +11,8 @@ use cashu::{
     Amount, CurrencyUnit, MintRequest, MintUrl, PaymentMethod, PreMintSecrets, ProofsMethods,
 };
 use cdk::wallet::{HttpClient, MintConnector, Wallet, WalletBuilder};
-use cdk_integration_tests::get_mint_url_from_env;
 use cdk_integration_tests::init_regtest::{get_cln_dir, get_temp_dir};
-use cdk_integration_tests::ln_regtest::ln_client::ClnClient;
+use cdk_integration_tests::{create_cln_client_with_retry, get_mint_url_from_env};
 use cdk_sqlite::wallet::memory;
 
 // Helper function to get temp directory from environment or fallback
@@ -31,32 +30,6 @@ fn is_ldk_mint() -> bool {
 fn get_cln_payer_dir(work_dir: &Path) -> PathBuf {
     let node = if is_ldk_mint() { "one" } else { "two" };
     get_cln_dir(work_dir, node)
-}
-
-// Helper function to create CLN client with retries
-async fn create_cln_client_with_retry(cln_dir: PathBuf) -> Result<ClnClient> {
-    let mut retries = 0;
-    let max_retries = 10;
-    loop {
-        match ClnClient::new(cln_dir.clone(), None).await {
-            Ok(client) => return Ok(client),
-            Err(e) => {
-                retries += 1;
-                if retries >= max_retries {
-                    bail!(
-                        "Could not connect to CLN client after {} retries: {}",
-                        max_retries,
-                        e
-                    );
-                }
-                println!(
-                    "Failed to connect to CLN (attempt {}/{}): {}. Retrying in 7 seconds...",
-                    retries, max_retries, e
-                );
-                tokio::time::sleep(tokio::time::Duration::from_secs(7)).await;
-            }
-        }
-    }
 }
 
 /// Tests basic BOLT12 minting functionality:

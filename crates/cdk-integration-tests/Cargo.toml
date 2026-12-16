@@ -18,6 +18,7 @@ bdk = ["cdk-mintd/bdk"]
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 bip39 = { workspace = true, features = ["rand"] }
 anyhow.workspace = true
 cashu = { workspace = true, features = ["mint", "wallet"] }
@@ -65,7 +66,6 @@ uuid = { workspace = true, features = ["js"] }
 [dev-dependencies]
 bip39 = { workspace = true, features = ["rand"] }
 anyhow.workspace = true
-axum.workspace = true
 cdk-axum = { workspace = true }
 cdk-fake-wallet = { workspace = true }
 cdk-signatory = { workspace = true }

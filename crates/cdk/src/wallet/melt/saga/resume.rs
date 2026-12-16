@@ -589,11 +589,9 @@ mod tests {
     use cdk_common::{Amount, MeltQuoteBolt11Response, MeltQuoteState, RestoreResponse};
 
     use crate::nuts::{BlindSignature, BlindedMessage, PreMintSecrets};
-    use crate::wallet::saga::test_utils::{
-        create_test_db, test_keyset_id, test_mint_url, test_proof_info,
-    };
     use crate::wallet::test_utils::{
-        create_test_wallet_with_mock, test_melt_quote, MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, test_keyset_id, test_melt_quote,
+        test_mint_url, test_proof_info_with_state as test_proof_info, MockMintConnector,
     };
 
     fn restore_response_with_amounts(

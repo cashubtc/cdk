@@ -1,48 +1,52 @@
 //! Async Melt Integration Tests
 //!
-//! This file contains tests for async melt functionality using the Prefer: respond-async header.
+//! This file contains tests for async melt functionality using the `Prefer: respond-async` header
+//! against an ephemeral in-process `cdk-axum` server via [`TestHarness`].
 //!
 //! Test Scenarios:
-//! - Async melt returns PENDING state immediately
+//! - Async melt returns PENDING state immediately before payment settlement
 //! - Synchronous melt still works correctly (backward compatibility)
-//! - Background task completion
-//! - Quote polling pattern
+//! - Background task completion and awaiting `PendingMelt`
+//! - Dropping `PendingMelt` and polling quote status
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bip39::Mnemonic;
 use cashu::PaymentMethod;
 use cdk::amount::SplitTarget;
-use cdk::nuts::{CurrencyUnit, MeltQuoteState, State};
-use cdk::wallet::{MeltOutcome, Wallet};
+use cdk::nuts::{MeltQuoteState, State};
+use cdk::wallet::MeltOutcome;
 use cdk::StreamExt;
 use cdk_fake_wallet::{create_fake_invoice, FakeInvoiceDescription};
-use cdk_sqlite::wallet::memory;
+use cdk_integration_tests::harness::{TestHarness, Transport};
 
-const MINT_URL: &str = "http://127.0.0.1:8086";
+async fn start_async_melt_harness() -> TestHarness {
+    TestHarness::builder()
+        .transport(Transport::Http)
+        .payment_delay(2)
+        .build()
+        .await
+        .expect("failed to start async melt harness")
+}
 
 /// Test: Async melt returns PENDING state immediately
 ///
-/// This test validates that when calling melt with Prefer: respond-async header,
-/// the mint returns immediately with PENDING state.
+/// This test validates that when calling melt with the `Prefer: respond-async` header,
+/// the mint returns immediately with PENDING state while the payment settles in the background.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_async_melt_returns_pending() {
-    let wallet = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create new wallet");
+    let harness = start_async_melt_harness().await;
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("failed to create new wallet");
 
     // Step 1: Mint some tokens
     let mint_quote = wallet
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams = wallet.proof_stream(mint_quote.clone(), SplitTarget::default(), None);
+    let mut proof_streams = wallet.proof_stream(mint_quote, SplitTarget::default(), None);
 
     let proofs_before = proof_streams
         .next()
@@ -50,7 +54,6 @@ async fn test_async_melt_returns_pending() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt
     let ys_before: HashSet<_> = proofs_before
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -67,7 +70,7 @@ async fn test_async_melt_returns_pending() {
         check_err: false,
     };
 
-    let invoice: cashu::Bolt11Invoice = create_fake_invoice(
+    let invoice = create_fake_invoice(
         50_000, // 50 sats in millisats
         serde_json::to_string(&fake_invoice_description).unwrap(),
     );
@@ -77,14 +80,12 @@ async fn test_async_melt_returns_pending() {
         .await
         .unwrap();
 
-    // Step 3: Call melt (wallet handles proof selection internally)
-    // This should complete and return the final state
+    // Step 3: Call confirm_prefer_async (sends `Prefer: respond-async` header)
     let prepared = wallet
         .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt
     let proofs_to_use: HashSet<_> = prepared
         .proofs()
         .iter()
@@ -92,16 +93,40 @@ async fn test_async_melt_returns_pending() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    let confirmed = prepared.confirm().await.unwrap();
+    let start = Instant::now();
+    let outcome = prepared.confirm_prefer_async().await.unwrap();
+    let elapsed = start.elapsed();
 
-    // Step 4: Verify the melt completed successfully
+    // Step 4: Verify mint returned PENDING immediately before the 2s backend delay
+    let pending = match outcome {
+        MeltOutcome::Pending(pending) => pending,
+        MeltOutcome::Paid(_) => {
+            panic!("Expected MeltOutcome::Pending with Prefer: respond-async")
+        }
+    };
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Async melt should return before backend payment delay finishes (took {elapsed:?})"
+    );
+
+    let pending_proofs = wallet
+        .get_proofs_with(Some(vec![State::Pending]), None)
+        .await
+        .unwrap();
+    assert!(
+        !pending_proofs.is_empty(),
+        "Proofs should be Pending while async melt is in flight"
+    );
+
+    // Step 5: Await completion and verify final PAID state
+    let confirmed = pending.await.unwrap();
     assert_eq!(
         confirmed.state(),
         MeltQuoteState::Paid,
         "Melt should complete with PAID state"
     );
 
-    // Step 5: Verify balance reduced (100 - 50 - fees)
+    // Step 6: Verify balance reduced (100 - 50 - fees)
     let final_balance = wallet.total_balance().await.unwrap();
     assert!(
         final_balance < 100.into(),
@@ -109,7 +134,7 @@ async fn test_async_melt_returns_pending() {
         final_balance
     );
 
-    // Step 6: Verify no proofs are pending
+    // Step 7: Verify no proofs are pending
     let pending_proofs = wallet
         .get_proofs_with(Some(vec![State::Pending]), None)
         .await
@@ -119,14 +144,13 @@ async fn test_async_melt_returns_pending() {
         "No proofs should be in pending state after melt completes"
     );
 
-    // Step 7: Verify proofs used in melt are marked as Spent
+    // Step 8: Verify proofs used in melt are marked as Spent
     let proofs_after = wallet.get_proofs_with(None, None).await.unwrap();
     let ys_after: HashSet<_> = proofs_after
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    // All original proofs should still exist (not deleted)
     for y in &ys_before {
         assert!(
             ys_after.contains(y),
@@ -135,7 +159,6 @@ async fn test_async_melt_returns_pending() {
         );
     }
 
-    // Verify the specific proofs used are in Spent state
     let spent_proofs = wallet
         .get_proofs_with(Some(vec![State::Spent]), None)
         .await
@@ -160,21 +183,18 @@ async fn test_async_melt_returns_pending() {
 /// still blocks until completion and returns the final state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_sync_melt_completes_fully() {
-    let wallet = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create new wallet");
+    let harness = start_async_melt_harness().await;
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("failed to create new wallet");
 
     // Step 1: Mint some tokens
     let mint_quote = wallet
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams = wallet.proof_stream(mint_quote.clone(), SplitTarget::default(), None);
+    let mut proof_streams = wallet.proof_stream(mint_quote, SplitTarget::default(), None);
 
     let proofs_before = proof_streams
         .next()
@@ -182,7 +202,6 @@ async fn test_sync_melt_completes_fully() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt
     let ys_before: HashSet<_> = proofs_before
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -215,7 +234,6 @@ async fn test_sync_melt_completes_fully() {
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt
     let proofs_to_use: HashSet<_> = prepared
         .proofs()
         .iter()
@@ -268,7 +286,6 @@ async fn test_sync_melt_completes_fully() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    // All original proofs should still exist (not deleted)
     for y in &ys_before {
         assert!(
             ys_after.contains(y),
@@ -277,7 +294,6 @@ async fn test_sync_melt_completes_fully() {
         );
     }
 
-    // Verify the specific proofs used are in Spent state
     let spent_proofs = wallet
         .get_proofs_with(Some(vec![State::Spent]), None)
         .await
@@ -296,34 +312,20 @@ async fn test_sync_melt_completes_fully() {
     }
 }
 
-/// Test: confirm_prefer_async returns Pending when mint supports async
+/// Test: `confirm_prefer_async` returns Pending when mint supports async
 ///
-/// This test validates that confirm_prefer_async() returns MeltOutcome::Pending
+/// This test validates that `confirm_prefer_async()` returns `MeltOutcome::Pending`
 /// when the mint accepts the async request and returns PENDING state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_confirm_prefer_async_returns_pending_immediately() {
-    let wallet = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create new wallet");
+    let harness = start_async_melt_harness().await;
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("failed to create new wallet");
 
     // Step 1: Mint some tokens
-    let mint_quote = wallet
-        .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
-        .await
-        .unwrap();
-    let mut proof_streams = wallet.proof_stream(mint_quote.clone(), SplitTarget::default(), None);
-
-    let _proofs = proof_streams
-        .next()
-        .await
-        .expect("payment")
-        .expect("no error");
-
+    harness.fund_wallet(&wallet, 100, None).await.unwrap();
     let balance = wallet.total_balance().await.unwrap();
     assert_eq!(balance, 100.into());
 
@@ -368,33 +370,26 @@ async fn test_confirm_prefer_async_returns_pending_immediately() {
         !pending_proofs.is_empty(),
         "Proofs should be in pending state"
     );
-
-    // Note: Fake wallet may complete immediately even with Pending state configured.
-    // The key assertion is that confirm_prefer_async returns MeltOutcome::Pending,
-    // which proves the API is working correctly.
 }
 
-/// Test: Pending melt from confirm_prefer_async can be awaited
+/// Test: Pending melt from `confirm_prefer_async` can be awaited
 ///
-/// This test validates that when confirm_prefer_async() returns MeltOutcome::Pending,
+/// This test validates that when `confirm_prefer_async()` returns `MeltOutcome::Pending`,
 /// the pending melt can be awaited to completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_confirm_prefer_async_pending_can_be_awaited() {
-    let wallet = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create new wallet");
+    let harness = start_async_melt_harness().await;
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("failed to create new wallet");
 
     // Step 1: Mint some tokens
     let mint_quote = wallet
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams = wallet.proof_stream(mint_quote.clone(), SplitTarget::default(), None);
+    let mut proof_streams = wallet.proof_stream(mint_quote, SplitTarget::default(), None);
 
     let proofs_before = proof_streams
         .next()
@@ -402,7 +397,6 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt
     let ys_before: HashSet<_> = proofs_before
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -431,7 +425,6 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt
     let proofs_to_use: HashSet<_> = prepared
         .proofs()
         .iter()
@@ -444,11 +437,7 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
     // Step 4: If we got Pending, await it
     let finalized = match result {
         MeltOutcome::Paid(_melt) => panic!("We expect it to be pending"),
-        MeltOutcome::Pending(pending) => {
-            // This is the key test - awaiting the pending melt
-            let melt = pending.await.unwrap();
-            melt
-        }
+        MeltOutcome::Pending(pending) => pending.await.unwrap(),
     };
 
     // Step 5: Verify final state
@@ -483,7 +472,6 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    // All original proofs should still exist (not deleted)
     for y in &ys_before {
         assert!(
             ys_after.contains(y),
@@ -492,7 +480,6 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
         );
     }
 
-    // Verify the specific proofs used are in Spent state
     let spent_proofs = wallet
         .get_proofs_with(Some(vec![State::Spent]), None)
         .await
@@ -513,25 +500,22 @@ async fn test_confirm_prefer_async_pending_can_be_awaited() {
 
 /// Test: Pending melt can be dropped and polled elsewhere
 ///
-/// This test validates that when confirm_prefer_async() returns MeltOutcome::Pending,
-/// the caller can drop the pending handle and poll the status via check_melt_quote_status().
+/// This test validates that when `confirm_prefer_async()` returns `MeltOutcome::Pending`,
+/// the caller can drop the pending handle and poll the status via `check_melt_quote_status()`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
-    let wallet = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create new wallet");
+    let harness = start_async_melt_harness().await;
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("failed to create new wallet");
 
     // Step 1: Mint some tokens
     let mint_quote = wallet
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams = wallet.proof_stream(mint_quote.clone(), SplitTarget::default(), None);
+    let mut proof_streams = wallet.proof_stream(mint_quote, SplitTarget::default(), None);
 
     let proofs_before = proof_streams
         .next()
@@ -539,7 +523,6 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt
     let ys_before: HashSet<_> = proofs_before
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -571,7 +554,6 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt
     let proofs_to_use: HashSet<_> = prepared
         .proofs()
         .iter()
@@ -604,7 +586,7 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
             break;
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         attempts += 1;
     }
 
@@ -640,7 +622,6 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    // All original proofs should still exist (not deleted)
     for y in &ys_before {
         assert!(
             ys_after.contains(y),
@@ -649,7 +630,6 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
         );
     }
 
-    // Verify the specific proofs used are in Spent state
     let spent_proofs = wallet
         .get_proofs_with(Some(vec![State::Spent]), None)
         .await
@@ -668,38 +648,28 @@ async fn test_confirm_prefer_async_pending_can_be_dropped_and_polled() {
     }
 }
 
-/// Test: Compare confirm() vs confirm_prefer_async() behavior
+/// Test: Compare `confirm()` vs `confirm_prefer_async()` behavior
 ///
-/// This test validates the difference between blocking confirm() and
-/// non-blocking confirm_prefer_async() methods.
+/// This test validates the difference between blocking `confirm()` and
+/// non-blocking `confirm_prefer_async()` methods.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_confirm_vs_confirm_prefer_async_behavior() {
-    // Create two wallets for the comparison
-    let wallet_a = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create wallet A");
-
-    let wallet_b = Wallet::new(
-        MINT_URL,
-        CurrencyUnit::Sat,
-        Arc::new(memory::empty().await.unwrap()),
-        Mnemonic::generate(12).unwrap().to_seed_normalized(""),
-        None,
-    )
-    .expect("failed to create wallet B");
+    let harness = start_async_melt_harness().await;
+    let wallet_a = harness
+        .create_wallet()
+        .await
+        .expect("failed to create wallet A");
+    let wallet_b = harness
+        .create_wallet()
+        .await
+        .expect("failed to create wallet B");
 
     // Step 1: Fund both wallets and collect their proof Y values
     let mint_quote_a = wallet_a
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams_a =
-        wallet_a.proof_stream(mint_quote_a.clone(), SplitTarget::default(), None);
+    let mut proof_streams_a = wallet_a.proof_stream(mint_quote_a, SplitTarget::default(), None);
 
     let proofs_before_a = proof_streams_a
         .next()
@@ -707,7 +677,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt for wallet A
     let ys_before_a: HashSet<_> = proofs_before_a
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -717,8 +686,7 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .mint_quote(PaymentMethod::BOLT11, Some(100.into()), None, None)
         .await
         .unwrap();
-    let mut proof_streams_b =
-        wallet_b.proof_stream(mint_quote_b.clone(), SplitTarget::default(), None);
+    let mut proof_streams_b = wallet_b.proof_stream(mint_quote_b, SplitTarget::default(), None);
 
     let proofs_before_b = proof_streams_b
         .next()
@@ -726,7 +694,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .expect("payment")
         .expect("no error");
 
-    // Collect Y values of proofs before melt for wallet B
     let ys_before_b: HashSet<_> = proofs_before_b
         .iter()
         .map(|p| p.y().expect("Invalid proof Y value"))
@@ -744,18 +711,15 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         50_000,
         serde_json::to_string(&fake_invoice_description).unwrap(),
     );
-
     let melt_quote_a = wallet_a
         .melt_quote(PaymentMethod::BOLT11, invoice_a.to_string(), None, None)
         .await
         .unwrap();
 
-    // Create separate invoice for wallet B (different payment hash)
     let invoice_b = create_fake_invoice(
         50_000,
         serde_json::to_string(&fake_invoice_description).unwrap(),
     );
-
     let melt_quote_b = wallet_b
         .melt_quote(PaymentMethod::BOLT11, invoice_b.to_string(), None, None)
         .await
@@ -767,7 +731,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt for wallet A
     let proofs_to_use_a: HashSet<_> = prepared_a
         .proofs()
         .iter()
@@ -783,7 +746,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .await
         .unwrap();
 
-    // Collect Y values of proofs that will be used in the melt for wallet B
     let proofs_to_use_b: HashSet<_> = prepared_b
         .proofs()
         .iter()
@@ -801,7 +763,7 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
     );
 
     let finalized_b = match result_b {
-        MeltOutcome::Paid(melt) => melt,
+        MeltOutcome::Paid(_) => panic!("Wallet B (confirm_prefer_async) should return Pending"),
         MeltOutcome::Pending(pending) => pending.await.unwrap(),
     };
 
@@ -856,7 +818,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    // All original proofs should still exist (not deleted)
     for y in &ys_before_a {
         assert!(
             ys_after_a.contains(y),
@@ -873,7 +834,6 @@ async fn test_confirm_vs_confirm_prefer_async_behavior() {
         );
     }
 
-    // Verify the specific proofs used are in Spent state
     let spent_a = wallet_a
         .get_proofs_with(Some(vec![State::Spent]), None)
         .await

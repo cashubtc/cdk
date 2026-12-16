@@ -163,48 +163,16 @@ while true; do
     fi
 done
 
-# Run first test
-echo "Running fake_wallet test"
-run_test fake_wallet -- --nocapture
-status1=$?
-
-# Exit immediately if the first test failed
-if [ $status1 -ne 0 ]; then
-    echo "First test failed with status $status1, exiting"
-    exit $status1
-fi
-
-# Run second test only if the first one succeeded
+# Run the external-daemon / external-signatory smoke suite.
+# In-process FakeWallet suites (fake_wallet, async_melt, wallet_repository)
+# now run directly inside `just test-pure` via TestHarness.
 echo "Running happy_path_mint_wallet test"
 run_test happy_path_mint_wallet -- --nocapture --test-threads 1
-status2=$?
+status=$?
 
-# Exit if the second test failed
-if [ $status2 -ne 0 ]; then
-    echo "Second test failed with status $status2, exiting"
-    exit $status2
-fi
-
-# Run third test (async_melt) only if previous tests succeeded
-echo "Running async_melt test"
-run_test async_melt
-status3=$?
-
-# Exit with the status of the third test
-if [ $status3 -ne 0 ]; then
-    echo "Third test (async_melt) failed with status $status3, exiting"
-    exit $status3
-fi
-
-# Run fourth test (multi_mint_wallet) only if previous tests succeeded
-echo "Running wallet_repository test"
-run_test wallet_repository -- --nocapture
-status4=$?
-
-# Exit with the status of the fourth test
-if [ $status4 -ne 0 ]; then
-    echo "Fourth test (wallet_repository) failed with status $status4, exiting"
-    exit $status4
+if [ $status -ne 0 ]; then
+    echo "happy_path_mint_wallet test failed with status $status, exiting"
+    exit $status
 fi
 
 # All tests passed

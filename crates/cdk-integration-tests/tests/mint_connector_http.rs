@@ -4,36 +4,19 @@
 //! the same way `mint_db_test!` sanity-checks a database backend.
 
 use cdk::wallet::HttpClient;
+use cdk_integration_tests::harness::{MintDbKind, TestHarness, Transport};
 use cdk_integration_tests::mint_connector_test;
 
-/// Serve the real `cdk-axum` router over a fresh mint on an ephemeral port and
-/// return an `HttpClient` pointed at it.
-///
-/// Both of the test mint's payment methods are passed so the per-method routers
-/// exist: the shared suite only hits core routes, but matching the mint keeps
-/// the server realistic. The serving task is detached and owns the router (and
-/// the `Arc<Mint>`) for the lifetime of the `#[tokio::test]` runtime, which
-/// tears it down when the test ends.
+/// Serve the real `cdk-axum` router over a fresh in-memory mint on an ephemeral
+/// port and return an `HttpClient` pointed at it.
 async fn make_http(_test_name: &str) -> HttpClient {
-    let mint = mint_connector_test::build_test_mint().await;
-
-    let router =
-        cdk_axum::create_mint_router(mint, vec!["bolt11".to_string(), "paypal".to_string()])
-            .await
-            .expect("build mint router");
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    TestHarness::builder()
+        .transport(Transport::Http)
+        .mint_db(MintDbKind::Memory)
+        .build()
         .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
-
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .expect("serve mint router");
-    });
-
-    HttpClient::new(format!("http://{addr}").parse().expect("mint url"), None)
+        .expect("build HTTP test harness")
+        .into_detached_http_client()
 }
 
 mint_connector_test!(make_http);
