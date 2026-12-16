@@ -14,7 +14,9 @@ use cashu::dhke::construct_proofs;
 use cashu::nuts::{MeltRequest, MintQuoteState, PreMintSecrets, Proofs, ProofsMethods, State};
 use cashu::{Amount, CurrencyUnit, PaymentMethod};
 use cdk::amount::{FeeAndAmounts, SplitTarget};
-use cdk::mint::{Mint, MintBuilder, MintInput, MintMeltLimits, UnitConfig};
+use cdk::mint::{
+    Mint, MintBuilder, MintInput, MintMeltLimits, MintPubSubSpec, NotificationBus, UnitConfig,
+};
 use cdk::nuts::{MeltQuoteState, SwapRequest};
 use cdk::types::{FeeReserve, QuoteTTL};
 use cdk::wallet::{ReceiveOptions, SendOptions};
@@ -27,6 +29,7 @@ use cdk_common::payment::{
     MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
     WaitPaymentResponse,
 };
+use cdk_common::pub_sub::Bus;
 use cdk_common::quote_id::QuoteId;
 use cdk_common::work_pool::Admission;
 use cdk_common::{
@@ -34,7 +37,7 @@ use cdk_common::{
     MintQuoteBolt11Response,
 };
 use cdk_fake_wallet::{create_fake_invoice, FakeWallet};
-use cdk_postgres::MintPgDatabase;
+use cdk_postgres::{MintPgDatabase, PgBus, PgConfig};
 use cdk_signatory::db_signatory::DbSignatory;
 use cdk_signatory::embedded;
 use cdk_signatory::signatory::{
@@ -57,6 +60,11 @@ fn fresh_schema(prefix: &str) -> Result<String> {
 }
 
 fn fake_wallet() -> FakeWallet {
+    delayed_fake_wallet(0)
+}
+
+/// A fake backend that settles incoming payments after `delay_secs`.
+fn delayed_fake_wallet(delay_secs: u64) -> FakeWallet {
     FakeWallet::new(
         FeeReserve {
             min_fee_reserve: 1.into(),
@@ -64,7 +72,7 @@ fn fake_wallet() -> FakeWallet {
         },
         HashMap::default(),
         HashSet::default(),
-        0,
+        delay_secs,
         CurrencyUnit::Sat,
     )
 }
@@ -83,6 +91,18 @@ where
         )
         .await?;
     Ok(builder)
+}
+
+/// The PostgreSQL bus a replica of the mint in `config` shares its
+/// notifications on.
+fn postgres_bus(config: &str) -> NotificationBus {
+    let config = PgConfig::from(config);
+    NotificationBus::new(move |context| {
+        let bus = PgBus::start(config, "mint", context);
+        let connected = bus.connected();
+        let bus: Arc<dyn Bus<MintPubSubSpec>> = bus;
+        (bus, connected)
+    })
 }
 
 async fn build_mint<P>(db: Arc<MintPgDatabase>, url: &str, backend: Arc<P>) -> Result<Arc<Mint>>
@@ -701,18 +721,24 @@ async fn peer_poll_cannot_compensate_a_dispatching_melt() -> Result<()> {
 }
 
 /// Proof state subscribers on both replicas see each transition of a swap
-/// exactly once when the mints deliver notifications through the database.
+/// exactly once when the mints share notifications on the PostgreSQL bus.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a PostgreSQL test database"]
-async fn database_notifications_deliver_each_swap_transition_once() -> Result<()> {
+async fn notification_bus_delivers_each_swap_transition_once() -> Result<()> {
     let config = fresh_schema("replica_notify")?;
-    let db_a = Arc::new(MintPgDatabase::new(config.as_str()).await?);
-    let db_b = Arc::new(MintPgDatabase::new(config.as_str()).await?);
-    let mint_a = build_mint(db_a, "http://replica", Arc::new(fake_wallet())).await?;
-    let mint_b = build_mint(db_b, "http://replica", Arc::new(fake_wallet())).await?;
+    let mut mints = Vec::new();
+    for _ in 0..2 {
+        let db = Arc::new(MintPgDatabase::new(config.as_str()).await?);
+        let mint = mint_builder(db.clone(), "http://replica", Arc::new(fake_wallet()))
+            .await?
+            .with_notification_bus(postgres_bus(&config))
+            .build_with_seed(db, &[42; 64])
+            .await?;
+        mints.push(mint);
+    }
+    let (mint_a, mint_b) = (mints[0].clone(), mints[1].clone());
     mint_a.set_quote_ttl(QuoteTTL::new(10_000, 10_000)).await?;
     for mint in [&mint_a, &mint_b] {
-        mint.pubsub_manager().enable_database_notifications();
         mint.start().await?;
     }
 
@@ -795,6 +821,83 @@ async fn database_notifications_deliver_each_swap_transition_once() -> Result<()
             "replica {name} delivered duplicate transitions: {duplicated:?}"
         );
     }
+    mint_a.stop().await?;
+    mint_b.stop().await?;
+    Ok(())
+}
+
+/// A quote paid on one replica reaches a subscriber that only the other
+/// replica serves, so a replica forwards its events without local subscribers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a PostgreSQL test database"]
+async fn quote_paid_on_one_replica_reaches_a_subscriber_on_another() -> Result<()> {
+    let config = fresh_schema("replica_quote_bus")?;
+    let mut mints = Vec::new();
+    for delay in [2, 0] {
+        let db = Arc::new(MintPgDatabase::new(config.as_str()).await?);
+        let mint = mint_builder(
+            db.clone(),
+            "http://replica",
+            Arc::new(delayed_fake_wallet(delay)),
+        )
+        .await?
+        .with_notification_bus(postgres_bus(&config))
+        .build_with_seed(db, &[42; 64])
+        .await?;
+        mint.start().await?;
+        mints.push(mint);
+    }
+    let (mint_a, mint_b) = (mints[0].clone(), mints[1].clone());
+
+    let quote: MintQuoteBolt11Response<_> = mint_a
+        .get_mint_quote(
+            MintQuoteBolt11Request {
+                amount: Amount::from(100),
+                unit: CurrencyUnit::Sat,
+                description: None,
+                pubkey: None,
+            }
+            .into(),
+        )
+        .await?
+        .into();
+    let mut subscription = mint_b
+        .pubsub_manager()
+        .subscribe(cdk::subscription::Params {
+            kind: cdk::nuts::nut17::Kind::Bolt11MintQuote,
+            filters: vec![quote.quote.to_string()],
+            id: Arc::new("peer_quote".to_string().into()),
+        })?;
+    ensure!(
+        mint_a.pubsub_manager().active_subscribers() == 0,
+        "the paying replica must have no subscriber of its own"
+    );
+
+    let states = timeout(Duration::from_secs(15), async {
+        let mut states = Vec::new();
+        while let Some(message) = subscription.recv().await {
+            if let cashu::NotificationPayload::MintQuoteBolt11Response(response) =
+                message.into_inner()
+            {
+                states.push(response.state);
+                if response.state == MintQuoteState::Paid {
+                    break;
+                }
+            }
+        }
+        states
+    })
+    .await
+    .context("the peer subscriber never saw the quote paid")?;
+    ensure!(
+        states.first() == Some(&MintQuoteState::Unpaid),
+        "the subscription has to start before the payment, got {states:?}"
+    );
+    ensure!(
+        states.last() == Some(&MintQuoteState::Paid),
+        "got {states:?}"
+    );
+
     mint_a.stop().await?;
     mint_b.stop().await?;
     Ok(())

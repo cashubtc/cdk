@@ -21,7 +21,7 @@ use cashu::nuts::{
 };
 use cashu::{Amount, Bolt11Invoice, CurrencyUnit, PaymentMethod};
 use cdk::amount::SplitTarget;
-use cdk::mint::{Mint, MintBuilder, MintInput, MintMeltLimits};
+use cdk::mint::{Mint, MintBuilder, MintInput, MintMeltLimits, MintPubSubSpec, NotificationBus};
 use cdk::nuts::MeltQuoteState;
 use cdk::types::{FeeReserve, QuoteTTL};
 use cdk::wallet::{MeltOutcome, SendOptions};
@@ -34,13 +34,14 @@ use cdk_common::payment::{
     MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
     WaitPaymentResponse,
 };
+use cdk_common::pub_sub::Bus;
 use cdk_common::quote_id::QuoteId;
 use cdk_common::{
     MeltQuoteBolt11Request, MeltQuoteRequest, MeltQuoteResponse, MintQuoteBolt11Request,
     MintQuoteBolt11Response,
 };
 use cdk_fake_wallet::{create_fake_invoice, FakeWallet};
-use cdk_postgres::MintPgDatabase;
+use cdk_postgres::{MintPgDatabase, PgBus, PgConfig};
 use cdk_sqlite::wallet::memory;
 use futures::Stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -236,7 +237,47 @@ async fn build_mint<P>(db: Arc<MintPgDatabase>, backend: Arc<P>, url: &str) -> R
 where
     P: MintPayment<Err = payment::Error> + Send + Sync + 'static,
 {
+    build_mint_with(db, backend, url, None).await
+}
+
+/// A replica that shares its notifications through the database in `config`.
+async fn build_replica<P>(
+    db: Arc<MintPgDatabase>,
+    backend: Arc<P>,
+    url: &str,
+    config: &str,
+) -> Result<Arc<Mint>>
+where
+    P: MintPayment<Err = payment::Error> + Send + Sync + 'static,
+{
+    build_mint_with(db, backend, url, Some(postgres_bus(config))).await
+}
+
+/// The PostgreSQL bus a replica of the mint in `config` shares its
+/// notifications on.
+fn postgres_bus(config: &str) -> NotificationBus {
+    let config = PgConfig::from(config);
+    NotificationBus::new(move |context| {
+        let bus = PgBus::start(config, "mint", context);
+        let connected = bus.connected();
+        let bus: Arc<dyn Bus<MintPubSubSpec>> = bus;
+        (bus, connected)
+    })
+}
+
+async fn build_mint_with<P>(
+    db: Arc<MintPgDatabase>,
+    backend: Arc<P>,
+    url: &str,
+    bus: Option<NotificationBus>,
+) -> Result<Arc<Mint>>
+where
+    P: MintPayment<Err = payment::Error> + Send + Sync + 'static,
+{
     let mut builder = MintBuilder::new(db.clone()).with_urls(vec![url.to_owned()]);
+    if let Some(bus) = bus {
+        builder = builder.with_notification_bus(bus);
+    }
     builder
         .add_payment_processor(
             CurrencyUnit::Sat,
@@ -888,31 +929,12 @@ async fn upgrade_from_existing_single_mint_postgres_db() -> Result<()> {
     drop(single_mint);
     drop(single_db);
 
-    // Step 2: Roll the schema back to its state before replica support (remove ONLY the new
-    // 20261125000000_mint_state_notifications.sql triggers, functions, and ledger row,
-    // and clear melt_lock so it matches a single-mint shutdown).
+    // Step 2: Replica support adds no migrations, so the schema already
+    // matches a single mint's. Clear melt_lock so it matches a single-mint
+    // shutdown.
     run_psql(&format!(
-        r#"
-        DROP TRIGGER IF EXISTS cdk_proof_state_changed ON "{schema}".proof;
-        DROP TRIGGER IF EXISTS cdk_proof_state_inserted ON "{schema}".proof;
-        DROP TRIGGER IF EXISTS cdk_proof_state_deleted ON "{schema}".proof;
-        DROP TRIGGER IF EXISTS cdk_mint_quote_changed ON "{schema}".mint_quote;
-        DROP TRIGGER IF EXISTS cdk_melt_quote_changed ON "{schema}".melt_quote;
-        DROP TRIGGER IF EXISTS cdk_melt_request_completed ON "{schema}".melt_request;
-        DROP FUNCTION IF EXISTS "{schema}".cdk_notify_proof_state();
-        DROP FUNCTION IF EXISTS "{schema}".cdk_notify_mint_quote();
-        DROP FUNCTION IF EXISTS "{schema}".cdk_notify_melt_quote();
-        DROP FUNCTION IF EXISTS "{schema}".cdk_notify_finalized_melt();
-        DELETE FROM "{schema}".migrations WHERE name = '20261125000000_mint_state_notifications.sql';
-        UPDATE "{schema}".melt_quote SET melt_lock = '', melt_lock_expires_at = 0 WHERE id = '{pending_melt_id}';
-        "#
+        r#"UPDATE "{schema}".melt_quote SET melt_lock = '', melt_lock_expires_at = 0 WHERE id = '{pending_melt_id}';"#
     ))?;
-
-    // Verify pre-PR state: migration absent, quote still Pending, proofs still present.
-    let pre_mig = run_psql(&format!(
-        "SELECT count(*) FROM \"{schema}\".migrations WHERE name = '20261125000000_mint_state_notifications.sql';"
-    ))?;
-    ensure!(pre_mig == "0", "pre-upgrade migration row should be absent");
 
     // Step 3: Concurrently cold-start TWO upgraded replicas against this populated pre-PR DB!
     let upgrade_backend = Arc::new(ControlledBackend::new(false, 100));
@@ -921,8 +943,7 @@ async fn upgrade_from_existing_single_mint_postgres_db() -> Result<()> {
 
     let boot = |cfg: String, b: Arc<ControlledBackend>| async move {
         let db = Arc::new(MintPgDatabase::new(cfg.as_str()).await?);
-        let mint = build_mint(db, b, "http://mint").await?;
-        mint.pubsub_manager().enable_database_notifications();
+        let mint = build_replica(db, b, "http://mint", &cfg).await?;
         mint.start().await?;
         Ok::<_, anyhow::Error>(mint)
     };
@@ -933,11 +954,7 @@ async fn upgrade_from_existing_single_mint_postgres_db() -> Result<()> {
     let replica_a = res_a.context("replica_a failed concurrent upgrade boot")?;
     let replica_b = res_b.context("replica_b failed concurrent upgrade boot")?;
 
-    // Verify migration applied cleanly once, keyset was NOT spuriously rotated!
-    let post_mig = run_psql(&format!(
-        "SELECT count(*) FROM \"{schema}\".migrations WHERE name = '20261125000000_mint_state_notifications.sql';"
-    ))?;
-    ensure!(post_mig == "1", "migration should be recorded once");
+    // Verify the keyset was NOT spuriously rotated!
     let sat_keysets = replica_a
         .keysets()
         .keysets
@@ -1596,11 +1613,10 @@ async fn live_cln_two_replicas() -> Result<()> {
 
     let cln_a = make_cln(db_a.clone()).await?;
     let cln_b = make_cln(db_b.clone()).await?;
-    let mint_a = build_mint(db_a.clone(), cln_a, "http://cln-replica").await?;
-    let mint_b = build_mint(db_b.clone(), cln_b, "http://cln-replica").await?;
+    let mint_a = build_replica(db_a.clone(), cln_a, "http://cln-replica", &config).await?;
+    let mint_b = build_replica(db_b.clone(), cln_b, "http://cln-replica", &config).await?;
     mint_a.set_quote_ttl(QuoteTTL::new(10_000, 10_000)).await?;
     for mint in [&mint_a, &mint_b] {
-        mint.pubsub_manager().enable_database_notifications();
         mint.start().await?;
     }
 
@@ -1766,8 +1782,7 @@ async fn live_cln_two_replicas() -> Result<()> {
 
     // Restart replica A (with fresh Cln instance) and verify stored pay_index NEVER regresses!
     let cln_a2 = make_cln(db_a.clone()).await?;
-    let mint_a2 = build_mint(db_a.clone(), cln_a2, "http://cln-replica").await?;
-    mint_a2.pubsub_manager().enable_database_notifications();
+    let mint_a2 = build_replica(db_a.clone(), cln_a2, "http://cln-replica", &config).await?;
     mint_a2.start().await?;
 
     let idx_after_b = read_stored_pay_index(&db_b).await?.unwrap_or(0);

@@ -594,6 +594,44 @@ fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+/// Share NUT-17 notifications with the other replicas of this mint.
+///
+/// Replicas exchange the events they publish over PostgreSQL `LISTEN`/`NOTIFY`
+/// on a channel derived from the mint's schema.
+fn configure_notification_bus(
+    settings: &config::Settings,
+    database: &PrimaryDatabase,
+    mint_builder: MintBuilder,
+) -> Result<MintBuilder> {
+    if !settings.info.postgres_state_notifications {
+        return Ok(mint_builder);
+    }
+    match database {
+        #[cfg(feature = "postgres")]
+        PrimaryDatabase::Postgres(pg_config) => {
+            let config = PgConfig::new(
+                pg_config.url.as_str(),
+                pg_config.tls_mode.as_deref(),
+                None,
+                pg_config.connection_timeout_seconds,
+            );
+            config.validate()?;
+            Ok(
+                mint_builder.with_notification_bus(cdk::mint::NotificationBus::new(
+                    move |context| {
+                        let bus = cdk_postgres::PgBus::start(config, "mint", context);
+                        let connected = bus.connected();
+                        let bus: Arc<dyn cdk_common::pub_sub::Bus<cdk::mint::MintPubSubSpec>> = bus;
+                        (bus, connected)
+                    },
+                )),
+            )
+        }
+        #[allow(unreachable_patterns)]
+        _ => bail!("info.postgres_state_notifications requires the PostgreSQL database engine"),
+    }
+}
+
 fn validate_database_config(settings: &config::Settings) -> Result<()> {
     if settings.info.postgres_state_notifications
         && settings.database.engine != DatabaseEngine::Postgres
@@ -2767,6 +2805,7 @@ async fn run_mintd_with_database_and_shutdown(
     .await?;
     let (mint_builder, auth_localstore) =
         setup_authentication(settings, work_dir, mint_builder, database).await?;
+    let mint_builder = configure_notification_bus(settings, database, mint_builder)?;
 
     let config_mint_info = mint_builder.current_mint_info();
 
@@ -2779,10 +2818,6 @@ async fn run_mintd_with_database_and_shutdown(
     .await?;
 
     tracing::debug!("Mint built from builder.");
-
-    if settings.info.postgres_state_notifications {
-        mint.pubsub_manager().enable_database_notifications();
-    }
 
     start_services_with_shutdown(
         mint.clone(),

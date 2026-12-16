@@ -204,15 +204,6 @@ impl SqlBackend for PostgresBackend {
         ))
     }
 
-    #[cfg(feature = "mint")]
-    async fn subscribe_to_mint_state(
-        &self,
-    ) -> Result<Option<cdk_common::database::mint::MintStateChanges>, Error> {
-        super::notifications::subscribe(&self.config)
-            .await
-            .map(Some)
-    }
-
     async fn close(&self) -> Result<(), Error> {
         self.pool.close();
         let _closed = self.lifecycle.write().await;

@@ -294,15 +294,11 @@ async fn serve_messages(
     context: &mut WsContext,
     subscriber: &mut mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>,
 ) {
-    let mut database_status = context
-        .state
-        .mint
-        .pubsub_manager()
-        .database_notification_status();
-    while *database_status.borrow() != Some(false) {
+    let mut bus_status = context.state.mint.pubsub_manager().bus_status();
+    while *bus_status.borrow() != Some(false) {
         tokio::select! {
-            Ok(()) = database_status.changed() => {
-                // Re-subscribe from the current database state after a listener gap.
+            Ok(()) = bus_status.changed() => {
+                // Peer events may have been missed: resubscribe from the database.
                 let _ = socket.send(Message::Close(Some(CloseFrame {
                     code: axum::extract::ws::close_code::RESTART,
                     reason: "mint state subscription restarted".into(),
