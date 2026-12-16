@@ -37,15 +37,20 @@ env:
 jobs:
   pr-history:
     name: PR merge history
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: rith-cdk
     timeout-minutes: 5
     steps:
+      # Keep the job successful on other events so downstream jobs can run.
+      - name: Skip history check outside PRs to main
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
+        run: echo "PR merge history is only checked for pull requests targeting main."
       - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Check PR history
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         # Use the event's head SHA to exclude GitHub's test merge from the scan.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -55,7 +60,6 @@ jobs:
   pre-commit-checks:
     name: "Cargo fmt, Nix fmt, typos"
     needs: pr-history
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.pr-history.result == 'success') }}
     runs-on: self-hosted
     timeout-minutes: 30
     steps:
@@ -168,7 +172,6 @@ jobs:
   discover_ci_groups:
     name: "Discover CI groups"
     needs: pr-history
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.pr-history.result == 'success') }}
     runs-on: self-hosted
     timeout-minutes: 5
     outputs:
@@ -929,13 +932,11 @@ jobs:
             const fullOnly = new Set([
               'go-binding-tests', 'swift-binding-tests'
             ]);
-            const prTargetsMain = context.payload.pull_request?.base.ref === 'main';
-            if (prTargetsMain && results['pr-history'].result !== 'success') {
+            if (results['pr-history'].result !== 'success') {
               core.setFailed(`pr-history: ${results['pr-history'].result}`);
               return;
             }
             for (const [name, job] of Object.entries(results)) {
-              if (name === 'pr-history' && !prTargetsMain && job.result === 'skipped') continue;
               if (context.eventName === 'pull_request' && fullOnly.has(name) && job.result === 'skipped') continue;
               if (job.result !== 'success') core.setFailed(`${name}: ${job.result}`);
             }
