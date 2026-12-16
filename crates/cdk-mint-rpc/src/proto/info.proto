@@ -6,6 +6,8 @@ package cdk_mint_info_v1;
 service MintInfoService {
     // Returns the mint's public metadata.
     rpc GetInfo(GetInfoRequest) returns (GetInfoResponse) {}
+    // Enroll the primary's proof-state feed.
+    rpc EnrollFirehose(EnrollFirehoseRequest) returns (EnrollFirehoseResponse) {}
     // Sets the mint's name. An empty name clears it.
     rpc UpdateName(UpdateNameRequest) returns (UpdateNameResponse) {}
     // Sets the mint's message of the day. An empty message clears it.
@@ -29,6 +31,13 @@ service MintInfoService {
 }
 
 // A way to reach the mint operator, as defined by NUT-06.
+message EnrollFirehoseRequest {
+    // The CDK FirehoseEnrollment object. Contains public keys only.
+    string enrollment_json = 1;
+}
+
+message EnrollFirehoseResponse {}
+
 message ContactInfo {
     // Contact method, e.g. "email" or "nostr".
     string method = 1;

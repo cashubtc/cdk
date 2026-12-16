@@ -596,6 +596,7 @@ impl TryFrom<Nuts> for cdk::nuts::Nuts {
             nut21: n.nut21.map(|s| s.try_into()).transpose()?,
             nut22: n.nut22.map(|s| s.try_into()).transpose()?,
             nut29: n.nut29.into(),
+            nutxx: None,
         })
     }
 }
@@ -784,6 +785,7 @@ mod tests {
                 )],
             }),
             nut29: Default::default(),
+            nutxx: None,
         }
     }
 
@@ -927,6 +929,7 @@ mod tests {
             nut21: None,
             nut22: None,
             nut29: Default::default(),
+            nutxx: None,
         };
 
         let ffi_nuts: Nuts = cdk_nuts.into();

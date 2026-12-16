@@ -789,12 +789,50 @@ pub trait Transaction<Error>:
     }
 }
 
+/// A committed proof-state transition in storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProofEvent {
+    /// Sequence number.
+    pub seq: i64,
+    /// Precomputed v3 proof identifier.
+    pub y: ProofId,
+    /// Committed state.
+    pub state: State,
+}
+
+/// A page of stored transitions and its snapshot head.
+#[derive(Debug)]
+pub struct FirehosePage {
+    /// Highest observed committed sequence.
+    pub latest: i64,
+    /// Requested transitions ordered by sequence.
+    pub events: Vec<StoredProofEvent>,
+}
+
+/// Storage for the primary mint's transactional proof-state feed.
+#[async_trait]
+pub trait FirehoseDatabase {
+    /// Enroll once and bootstrap the native proof state in the same transaction.
+    async fn enroll_firehose(&self, registration: &str) -> Result<bool, Error>;
+
+    /// Read the immutable enrollment.
+    async fn firehose_registration(&self) -> Result<Option<String>, Error>;
+
+    /// Read the committed head and matching events from one snapshot.
+    async fn read_firehose(
+        &self,
+        ranges: &[crate::nutxx::SequenceRange],
+        limit: i64,
+    ) -> Result<FirehosePage, Error>;
+}
+
 /// Mint Database trait
 #[async_trait]
 pub trait Database<Error>:
     KVStoreDatabase<Err = Error>
     + QuotesDatabase<Err = Error>
     + ProofsDatabase<Err = Error>
+    + FirehoseDatabase
     + SignaturesDatabase<Err = Error>
     + SagaDatabase<Err = Error>
     + CompletedOperationsDatabase<Err = Error>

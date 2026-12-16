@@ -222,7 +222,9 @@ impl MintServer for Arc<Mint> {
     }
 
     async fn get_mint_info(&self) -> Result<MintInfo, Error> {
-        Ok(self.mint_info().await?.time(unix_time()))
+        let mut info = self.mint_info().await?.time(unix_time());
+        info.nuts.nutxx = self.firehose_settings().await?;
+        Ok(info)
     }
 
     async fn post_check_state(

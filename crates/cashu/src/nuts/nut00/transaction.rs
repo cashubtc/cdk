@@ -449,12 +449,40 @@ mod tests {
     }
 
     fn swap_input() -> TransactionInput {
-        TransactionInput::from_proof(&proof(
-            8,
-            "0240c186f3e19f6f8cd00db81c5266d5c74ddca48ff848efd0e3e125b2846f30d9",
-            "a33dd4de26ea950060ae5c45bdc408d72aaf51ba9f4ccdeee4a040df067ca87c799a406fec88c2a328b75b290e27f7b6",
-        ))
-        .unwrap()
+        TransactionInput::from_proof(&swap_proof()).unwrap()
+    }
+
+    /// NUT-XX firehose example using the NUT-00 swap proof and NUT-02 amount keys.
+    #[test]
+    fn delegation_proof_hash_vector() {
+        use crate::nuts::{LegacyDleq, MintPublicKey};
+        use crate::util::tagged_hash::tagged_hash_parts;
+
+        let proof = swap_proof();
+        let amount_key = MintPublicKey::from_hex(
+            "a55dafcdf339360f74e3fd32296d062d5e36db3c2570e13a889b38502c0ff71864b19e324bc9c661c29b07c9cc378b5919c1656979648d7c3ef4bd6501fcc96490a34e47fe25afc8b14d60f1c3772138acaf8a0a5e4f940f57206eba74fdc973",
+        )
+        .unwrap();
+        let other_amount_key = MintPublicKey::from_hex(
+            "8c60dae92451206390e30b5daa7151d63624dee496753c87dd54eadc92dc9602081fae02a1a53bac97e984a571923a5d0a29e38da2d42fd4712052800c7c8dd6e94fd9f506e946068aaac799d60b94c2d7515769ffdd32ea95d3910330ec47de",
+        )
+        .unwrap();
+        proof
+            .verify_signature(amount_key, LegacyDleq::Optional)
+            .unwrap();
+        assert!(proof
+            .verify_signature(other_amount_key, LegacyDleq::Optional)
+            .is_err());
+
+        let y = proof.y().unwrap();
+        assert_eq!(y.as_bytes().len(), 48);
+        assert_eq!(
+            hex::encode(tagged_hash_parts(
+                "Cashu_DelegationProof",
+                &[b"https://bob.example", y.as_bytes()],
+            )),
+            "6399cc078fbb1f01e77c646ef1a90c136fb8c126993147e76334abcb6d883bbb"
+        );
     }
 
     /// tests/00-tests.md "Swap"

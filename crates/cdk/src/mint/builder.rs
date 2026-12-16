@@ -64,6 +64,7 @@ pub struct KeysetRotation {
 /// Cashu Mint Builder
 pub struct MintBuilder {
     mint_info: MintInfo,
+    pub(super) firehose_enrollment: Option<super::FirehoseEnrollment>,
     localstore: DynMintDatabase,
     auth_localstore: Option<DynMintAuthDatabase>,
     clear_auth_endpoints: Vec<ProtectedEndpoint>,
@@ -116,6 +117,7 @@ impl MintBuilder {
 
         MintBuilder {
             mint_info,
+            firehose_enrollment: None,
             localstore,
             auth_localstore: None,
             clear_auth_endpoints: Vec::new(),
@@ -765,7 +767,7 @@ impl MintBuilder {
             ));
         }
 
-        if let Some(auth_localstore) = self.auth_localstore {
+        let mint = if let Some(auth_localstore) = self.auth_localstore {
             let mut protected_endpoints = HashMap::new();
             for endpoint in self.clear_auth_endpoints {
                 protected_endpoints.insert(endpoint, AuthRequired::Clear);
@@ -780,7 +782,7 @@ impl MintBuilder {
                 tx.commit().await?;
             }
 
-            return Mint::new_with_auth(
+            Mint::new_with_auth(
                 self.mint_info,
                 signatory,
                 self.localstore,
@@ -789,17 +791,22 @@ impl MintBuilder {
                 self.max_inputs,
                 self.max_outputs,
             )
-            .await;
+            .await?
+        } else {
+            Mint::new(
+                self.mint_info,
+                signatory,
+                self.localstore,
+                self.payment_processors,
+                self.max_inputs,
+                self.max_outputs,
+            )
+            .await?
+        };
+        if let Some(enrollment) = self.firehose_enrollment {
+            mint.enroll_firehose(enrollment).await?;
         }
-        Mint::new(
-            self.mint_info,
-            signatory,
-            self.localstore,
-            self.payment_processors,
-            self.max_inputs,
-            self.max_outputs,
-        )
-        .await
+        Ok(mint)
     }
 
     /// Units configured so far, with their input fee and denominations

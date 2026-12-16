@@ -73,6 +73,11 @@ struct Cli {
 enum Commands {
     /// Get info
     GetInfo,
+    /// Enroll the primary mint's proof-state feed from a JSON enrollment.
+    EnrollFirehose {
+        /// File containing the issuer, reserve hints and delegates' public keys.
+        enrollment: PathBuf,
+    },
     /// Update motd
     UpdateMotd(subcommands::UpdateMotdCommand),
     /// Update short description
@@ -177,6 +182,13 @@ async fn main() -> Result<()> {
         Commands::GetInfo => {
             let mut info_client = MintInfoServiceClient::new(channel);
             subcommands::get_info(&mut info_client).await?;
+        }
+        Commands::EnrollFirehose { enrollment } => {
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_firehose(cdk_mint_rpc::info::EnrollFirehoseRequest { enrollment_json })
+                .await?;
+            println!("Primary mint proof-state feed enrolled");
         }
         Commands::UpdateMotd(sub_command_args) => {
             let mut info_client = MintInfoServiceClient::new(channel);

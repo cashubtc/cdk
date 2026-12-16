@@ -275,6 +275,12 @@ where
                 .await?;
         }
 
+        if (new_state != proofs.state && matches!(new_state, State::Spent | State::Pending))
+            || (proofs.state == State::Pending && new_state == State::Unspent)
+        {
+            self.proof_events
+                .extend(ys.iter().filter(|y| y.is_v3()).map(|y| (*y, new_state)));
+        }
         proofs.state = new_state;
 
         Ok(())
@@ -341,15 +347,29 @@ where
         .fetch_all(&self.inner)
         .await?;
 
-        let total_deleted = query(
+        let deleted = query(
             r#"
             DELETE FROM proof WHERE y IN (:ys) AND state NOT IN (:exclude_state)
+            RETURNING y, state
             "#,
         )?
         .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
         .bind_vec("exclude_state", vec![State::Spent.to_string()])?
-        .execute(&self.inner)
+        .fetch_all(&self.inner)
         .await?;
+
+        // Cleanup can commit a partial deletion if some rows were already
+        // missing or spent. Record releases for the rows actually removed.
+        let total_deleted = deleted.len();
+        for row in deleted {
+            unpack_into!(let (y, state) = row);
+            if column_as_string!(state) == "PENDING" {
+                let y = column_as_string!(y, ProofId::from_hex, ProofId::from_slice);
+                if y.is_v3() {
+                    self.proof_events.push((y, State::Unspent));
+                }
+            }
+        }
 
         if total_deleted != ys.len() {
             // Query current states to provide detailed logging

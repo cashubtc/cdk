@@ -77,6 +77,26 @@ impl MintInfoService for MintRPCServer {
         }))
     }
 
+    async fn enroll_firehose(
+        &self,
+        request: Request<crate::info::EnrollFirehoseRequest>,
+    ) -> Result<Response<crate::info::EnrollFirehoseResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.mint
+            .enroll_firehose(enrollment)
+            .await
+            .map_err(|error| match error {
+                cdk::Error::Custom(message) => Status::failed_precondition(message),
+                error => {
+                    tracing::error!(%error, "Firehose enrollment failed");
+                    Status::internal("Firehose enrollment failed")
+                }
+            })?;
+        Ok(Response::new(crate::info::EnrollFirehoseResponse {}))
+    }
+
     /// Sets the mint's name
     async fn update_name(
         &self,

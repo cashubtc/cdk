@@ -321,9 +321,7 @@ where
     async fn begin_transaction<'a>(
         &'a self,
     ) -> Result<Box<dyn MintKeyDatabaseTransaction<'a, Error> + Send + Sync + 'a>, Error> {
-        let tx = SQLTransaction::<RM> {
-            inner: self.pool.begin_transaction().await?,
-        };
+        let tx = SQLTransaction::<RM>::new(self.pool.begin_transaction().await?);
 
         // Serialize every keyset transaction on one global advisory lock, held
         // to commit. All keyset reads and writes then see a consistent snapshot
