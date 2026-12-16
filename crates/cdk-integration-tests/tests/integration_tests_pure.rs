@@ -1592,6 +1592,63 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     );
 }
 
+/// A token locked to eight signers can be received by a wallet holding all eight keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_p2pk_receive_eight_of_eight_multisig() {
+    setup_tracing();
+
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let wallet_sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let wallet_receiver = create_test_wallet_for_mint(mint)
+        .await
+        .expect("Failed to create receiver wallet");
+    fund_wallet(&wallet_sender, 64, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let keys: Vec<SecretKey> = (0..8).map(|_| SecretKey::generate()).collect();
+    let conditions = Conditions {
+        pubkeys: Some(keys[1..].iter().map(|key| key.public_key()).collect()),
+        num_sigs: Some(8),
+        ..Default::default()
+    };
+    let amount = Amount::from(8);
+    let token = wallet_sender
+        .prepare_send(
+            amount,
+            SendOptions {
+                conditions: Some(SpendingConditions::new_p2pk(
+                    keys[0].public_key(),
+                    Some(conditions),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let received = wallet_receiver
+        .receive(
+            &token.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: keys,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Receiver should be able to redeem the token");
+
+    assert_eq!(received, amount);
+    assert_eq!(wallet_receiver.total_balance().await.unwrap(), amount);
+}
+
 /// Tests that an `include_fee` send quotes the fee its token actually costs the
 /// receiver rather than the initial over-estimate from `split_with_fee`.
 ///

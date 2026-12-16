@@ -9,8 +9,14 @@ use tracing::instrument;
 
 use super::{Error, Mint};
 
-/// Maximum allowed length in bytes for proof secret or witness content
+/// Maximum allowed length in bytes for proof secret content
 const MAX_PROOF_CONTENT_LEN: usize = 1024;
+
+/// Maximum allowed length in bytes for a serialized proof witness
+///
+/// Matches Nutshell's default. A lock whose secret fits
+/// [`MAX_PROOF_CONTENT_LEN`] needs at most 13 signatures, about 1.7k.
+const MAX_PROOF_WITNESS_LEN: usize = 2048;
 
 /// Maximum allowed length in bytes for request fields (description, request, extra)
 pub(crate) const MAX_REQUEST_FIELD_LEN: usize = 1024;
@@ -290,15 +296,15 @@ impl Mint {
             if let Some(witness) = &proof.witness {
                 let witness_str = serde_json::to_string(witness)?;
                 let witness_len = witness_str.len();
-                if witness_len > MAX_PROOF_CONTENT_LEN {
+                if witness_len > MAX_PROOF_WITNESS_LEN {
                     tracing::warn!(
                         "Proof witness exceeds max content length: {} > {}",
                         witness_len,
-                        MAX_PROOF_CONTENT_LEN
+                        MAX_PROOF_WITNESS_LEN
                     );
                     return Err(Error::ProofContentTooLarge {
                         actual: witness_len,
-                        max: MAX_PROOF_CONTENT_LEN,
+                        max: MAX_PROOF_WITNESS_LEN,
                     });
                 }
             }
