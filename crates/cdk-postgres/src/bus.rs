@@ -39,10 +39,15 @@ const MAX_BATCH: usize = 256;
 /// Prefix of the notification that tells peers an instance lost events.
 const GAP_PREFIX: &str = "gap:";
 /// How long the session may stay quiet before it is probed.
-const PING_INTERVAL: Duration = Duration::from_secs(30);
+///
+/// Peer events published while the session is silently cut never arrive, and
+/// this instance's subscribers learn of it only once the session is declared
+/// dead, so together with [`REQUEST_TIMEOUT`] this bounds that window to about
+/// 15 seconds. A probe is one empty query.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a probe or a round of notifications may take before the session
 /// counts as dead.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// First delay before reconnecting a lost session.
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest delay between reconnection attempts.
@@ -642,6 +647,99 @@ mod tests {
             }
         };
         assert_eq!(received.foo, 2);
+    }
+
+    /// A proxy to the test database that can start dropping everything it
+    /// relays while keeping both connections open, like a network path that
+    /// vanished without a reset.
+    async fn blackhole_proxy() -> (PgConfig, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::AtomicBool;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let (driver, _) = test_config().driver_config().expect("config");
+        let target = match (driver.get_hosts().first(), driver.get_ports().first()) {
+            (Some(tokio_postgres::config::Host::Tcp(host)), Some(port)) => format!("{host}:{port}"),
+            _ => panic!("the test database must be reached over TCP"),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let dropping = Arc::new(AtomicBool::new(false));
+        let flag = dropping.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = TcpStream::connect(&target).await else {
+                    continue;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                for (mut from, mut to) in [(client_read, server_write), (server_read, client_write)]
+                {
+                    let flag = flag.clone();
+                    tokio::spawn(async move {
+                        let mut buffer = [0u8; 8192];
+                        while let Ok(read) = from.read(&mut buffer).await {
+                            if read == 0 {
+                                break;
+                            }
+                            if flag.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if to.write_all(&buffer[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let user = driver.get_user().unwrap_or("postgres");
+        let password = driver
+            .get_password()
+            .map(|password| String::from_utf8_lossy(password).into_owned())
+            .unwrap_or_default();
+        let dbname = driver.get_dbname().unwrap_or(user);
+        let config = PgConfig::from(
+            format!("host=127.0.0.1 port={port} user={user} password={password} dbname={dbname}")
+                .as_str(),
+        );
+        (config, dropping)
+    }
+
+    /// A session whose network path silently stops carrying anything is
+    /// declared dead within about 15 seconds, so subscribers resynchronize
+    /// instead of waiting for events that cannot arrive.
+    #[tokio::test]
+    async fn silently_cut_session_is_declared_dead_quickly() {
+        let (config, dropping) = blackhole_proxy().await;
+        let slot = Arc::new(Mutex::new(None));
+        let stash = slot.clone();
+        let namespace = cdk_common::pub_sub::test::unique_id("blackhole");
+        let _pubsub = Pubsub::builder(CustomPubSub::new_instance(()))
+            .with_bus(move |context| {
+                let bus = PgBus::start(config, &namespace, context);
+                *stash.lock().expect("slot") = Some(bus.connected());
+                bus
+            })
+            .build();
+        let mut connected = slot.lock().expect("slot").take().expect("bus started");
+        tokio::time::timeout(Duration::from_secs(10), connected.wait_for(|up| *up))
+            .await
+            .expect("bus connects in time")
+            .expect("bus is running");
+
+        let cut = Instant::now();
+        dropping.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(25), connected.wait_for(|up| !*up))
+            .await
+            .expect("the cut session is noticed")
+            .expect("bus is running");
+        let noticed = cut.elapsed();
+        assert!(
+            noticed <= PING_INTERVAL + REQUEST_TIMEOUT + Duration::from_secs(2),
+            "noticed after {noticed:?}"
+        );
     }
 
     /// A configuration the bus cannot use ends it at once, so a mint waiting

@@ -390,10 +390,11 @@ peers' updates to its own subscribers. Use a direct PostgreSQL connection or a
 session-mode pooler so that each mint can keep this dedicated connection. A
 starting mint waits up to 30 seconds for it before serving requests. If the
 connection drops, WebSocket clients reconnect and read the current state when
-they re-subscribe. The mint probes the connection after 30 seconds without
-traffic, so a connection that disappears without a reset is also noticed within
-a minute. An update larger than PostgreSQL's 8000 byte notification limit
-reaches only the subscribers of the replica that published it.
+they re-subscribe. The mint probes the connection after 10 seconds without
+traffic and gives up on it after 5 more, so a connection that disappears without
+a reset is noticed within about 15 seconds. An update larger than PostgreSQL's
+8000 byte notification limit is not forwarded; the other replicas' clients are
+told to re-subscribe instead.
 PostgreSQL connections use a 30 second TCP keepalive idle time and, on Linux,
 a 30 second TCP user timeout unless the connection string sets
 `keepalives_idle` or `tcp_user_timeout` (in seconds).
