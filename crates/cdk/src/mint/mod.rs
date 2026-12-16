@@ -80,6 +80,7 @@ pub struct Mint {
     oidc_client: Option<OidcClient>,
     /// In-memory keyset
     keysets: Arc<ArcSwap<Vec<SignatoryKeySet>>>,
+    shared_keysets: Option<keysets::SharedKeysets>,
     /// Serializes writes to `keysets`.
     ///
     /// Both a mint-initiated `rotate_keyset` and the signatory subscription
@@ -456,6 +457,7 @@ impl Mint {
             auth_localstore,
             keysets: Arc::new(ArcSwap::new(keysets.keysets.into())),
             keyset_store_lock: Arc::new(Mutex::new(())),
+            shared_keysets: None,
             melt_quote_locks: Arc::new(Mutex::new(HashMap::new())),
             task_state: Arc::new(Mutex::new(TaskState {
                 keyset_updates: Some(keyset_updates),
@@ -1808,7 +1810,12 @@ impl Mint {
                     .map(|a| a.blind_signature.clone())
                     .collect();
 
-                match self.signatory.reconstruct_dleq(dleq_args).await {
+                let reconstructed = async {
+                    self.refresh_shared_keysets().await?;
+                    self.signatory.reconstruct_dleq(dleq_args).await
+                }
+                .await;
+                match reconstructed {
                     Ok(signatures) => signatures,
                     // Restore only reads, so the client retries rather than
                     // get signatures without DLEQ proofs.
