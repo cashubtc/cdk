@@ -206,7 +206,7 @@ impl MeltSaga<Initial> {
         input_verification: Verification,
         payment_method: cdk_common::PaymentMethod,
     ) -> Result<MeltSaga<SetupComplete>, Error> {
-        self.setup_with_lease(melt_request, input_verification, payment_method, |_| ())
+        self.setup_with_lease(melt_request, input_verification, payment_method, |_, _| ())
             .await
             .map(|(saga, ())| saga)
     }
@@ -220,7 +220,7 @@ impl MeltSaga<Initial> {
         own_lease: F,
     ) -> Result<(MeltSaga<SetupComplete>, T), Error>
     where
-        F: FnOnce(&cdk_common::mint::MeltQuote) -> T,
+        F: FnOnce(&cdk_common::mint::MeltQuote, tokio::time::Instant) -> T,
     {
         let (input_amount, input_ys) = input_verification.into_parts();
         let input_unit = Some(input_amount.unit().clone());
@@ -238,6 +238,9 @@ impl MeltSaga<Initial> {
         // and HTLC (including SIGALL)
         melt_request.verify_spending_conditions()?;
 
+        // Taken before the transaction that writes the lease, so the
+        // executor's local lease deadline cannot outlive the database's.
+        let leased_at = tokio::time::Instant::now();
         let mut tx = self.db.begin_transaction().await?;
 
         let mut quote =
@@ -427,7 +430,7 @@ impl MeltSaga<Initial> {
 
         // Arm cleanup before submitting the commit. Cancellation can race
         // the database acknowledging a lease it has already persisted.
-        let lease = own_lease(&quote);
+        let lease = own_lease(&quote, leased_at);
         tx.commit().await?;
 
         tracing::info!(
