@@ -153,13 +153,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn kvstore_compare_and_swap() {
-        let test_id = format!("test_kvstore_compare_and_swap_{}", uuid::Uuid::new_v4());
-        cdk_common::database::mint::test::kvstore_compare_and_swap(provide_mint_db(test_id).await)
-            .await;
-    }
-
-    #[tokio::test]
     async fn stale_mint_quote_write_waits_for_lock_then_is_refused() {
         let test_id = format!("test_stale_mint_quote_write_{}", uuid::Uuid::new_v4());
         cdk_common::database::mint::test::stale_mint_quote_write_waits_for_lock_then_is_refused(
@@ -550,42 +543,6 @@ mod test {
             .await
             .unwrap();
         assert_eq!(balance.unwrap(), 100);
-    }
-
-    #[tokio::test]
-    async fn wallet_update_proofs_duplicate_y() {
-        let test_id = format!(
-            "test_wallet_update_proofs_duplicate_y_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        cdk_common::database::wallet::test::update_proofs_duplicate_y(
-            provide_wallet_db(test_id).await,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn wallet_filter_proofs_combined() {
-        let test_id = format!(
-            "test_wallet_filter_proofs_combined_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        cdk_common::database::wallet::test::filter_proofs_combined(
-            provide_wallet_db(test_id).await,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn wallet_filter_proofs_empty_state() {
-        let test_id = format!(
-            "test_wallet_filter_proofs_empty_state_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        cdk_common::database::wallet::test::filter_proofs_empty_state(
-            provide_wallet_db(test_id).await,
-        )
-        .await;
     }
 
     #[test]

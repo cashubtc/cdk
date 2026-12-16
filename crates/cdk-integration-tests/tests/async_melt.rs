@@ -77,8 +77,7 @@ async fn test_async_melt_returns_pending() {
         .await
         .unwrap();
 
-    // Step 3: Call melt (wallet handles proof selection internally)
-    // This should complete and return the final state
+    // Step 3: Call confirm_prefer_async (sends Prefer: respond-async header)
     let prepared = wallet
         .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
         .await
@@ -92,9 +91,29 @@ async fn test_async_melt_returns_pending() {
         .map(|p| p.y().expect("Invalid proof Y value"))
         .collect();
 
-    let confirmed = prepared.confirm().await.unwrap();
+    let outcome = prepared.confirm_prefer_async().await.unwrap();
 
-    // Step 4: Verify the melt completed successfully
+    // Step 4: Verify the mint returned Pending immediately
+    let pending = match outcome {
+        MeltOutcome::Pending(pending) => pending,
+        MeltOutcome::Paid(_) => {
+            panic!("Expected confirm_prefer_async to return MeltOutcome::Pending immediately")
+        }
+    };
+
+    // Verify proofs are marked Pending while the async melt is in flight
+    let pending_proofs = wallet
+        .get_proofs_with(Some(vec![State::Pending]), None)
+        .await
+        .unwrap();
+    assert!(
+        !pending_proofs.is_empty(),
+        "Proofs should be in pending state while async melt is pending"
+    );
+
+    // Await completion of the background melt
+    let confirmed = pending.await.unwrap();
+
     assert_eq!(
         confirmed.state(),
         MeltQuoteState::Paid,

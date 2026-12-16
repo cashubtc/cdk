@@ -23,9 +23,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Result};
 use cashu::{Bolt11Invoice, PaymentMethod};
 use cdk::amount::{Amount, SplitTarget};
-use cdk::nuts::{MeltRequest, MintRequest, MintResponse, PreMintSecrets, Proofs};
+use cdk::nuts::{MintRequest, MintResponse, PreMintSecrets};
 use cdk::wallet::{HttpClient, MintConnector, MintQuote};
-use cdk::{MeltQuoteResponse, StreamExt, Wallet};
+use cdk::{StreamExt, Wallet};
 use cdk_fake_wallet::create_fake_invoice;
 use init_regtest::{get_lnd_dir, LND_RPC_ADDR};
 use ln_regtest::ln_client::{ClnClient, LightningClient, LndClient};
@@ -34,7 +34,6 @@ use crate::init_regtest::get_cln_dir;
 
 pub mod cli;
 pub mod direct_connection;
-pub mod init_auth_mint;
 pub mod init_pure_tests;
 pub mod init_regtest;
 pub mod ln_regtest;
@@ -256,17 +255,4 @@ pub async fn attempt_manual_mint(
         .unwrap();
 
     http_client.post_mint(&payment_method, request).await
-}
-
-pub async fn attempt_manual_melt(
-    mint_url: &str,
-    quote_id: String,
-    inputs: Proofs,
-    payment_method: PaymentMethod,
-) -> Result<MeltQuoteResponse<String>, cdk::Error> {
-    let http_client = HttpClient::new(mint_url.parse().unwrap(), None);
-
-    let request = MeltRequest::new(quote_id, inputs, None);
-
-    http_client.post_melt(&payment_method, request).await
 }

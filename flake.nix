@@ -522,22 +522,31 @@
         # check and its dependency layer so both resolve the same features.
         clippyAndTestCommands = cargoArgs: {
           clippy = "cargo clippy --profile ci ${cargoArgs}";
-          test = "cargo test --profile ci ${if builtins.match ".*cdk-cli.*" cargoArgs != null then "--bins" else "--lib"} ${cargoArgs}";
+          test = "cargo test --profile ci ${
+            if builtins.match ".*cdk-cli.*" cargoArgs != null then
+              "--bins"
+            else if builtins.match ".*cdk-http-client.*" cargoArgs != null then
+              "--lib --tests"
+            else
+              "--lib"
+          } ${cargoArgs}";
         };
 
         prUnitTestCommands = [
           "cargo test --profile ci --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests"
+          "cargo test --profile ci --tests -p cdk-http-client"
           "cargo test --profile ci --bins -p cdk-cli"
           "cargo test --profile ci --lib -p cdk-nostr --all-features"
         ];
 
         prFeatureTestCommands = [
           "cargo test --profile ci --lib -p cdk-sqlite --features sqlcipher"
-          "cargo test --profile ci --bins -p cdk-cli --features redb"
+          "cargo test --profile ci --bins -p cdk-cli --features sqlcipher,redb"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features mint"
           "cargo test --profile ci --lib -p cdk-sql-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-sql-common --no-default-features --features mint"
+          "cargo test --profile ci --lib -p cdk-sql-common --features prometheus"
         ];
         prFeatureCheckCommand = "cargo check --profile ci -p cdk-mintd --features redis";
 
@@ -1059,12 +1068,14 @@
             "-p cdk-sql-common"
             "-p cdk-sql-common --no-default-features --features wallet"
             "-p cdk-sql-common --no-default-features --features mint"
+            "-p cdk-sql-common --features prometheus"
             "-p cdk-redb"
             "-p cdk-sqlite"
             "-p cdk-sqlite --features sqlcipher"
             "-p cdk-cli"
             "-p cdk-cli --features sqlcipher"
             "-p cdk-cli --features redb"
+            "-p cdk-cli --features sqlcipher,redb"
           ];
 
           "lightning-and-api" = [
@@ -1077,6 +1088,7 @@
             "-p cdk-fake-wallet -p cdk-http-client --no-default-features --features cdk-http-client/bitreq"
             "-p cdk-payment-processor"
             "-p cdk-ldk-node"
+            "-p cdk-nostr --all-features"
             "-p cdk-nostr -p cdk-http-client --no-default-features --features cdk-nostr/npubcash,cdk-http-client/bitreq"
           ];
 
@@ -1084,6 +1096,8 @@
             "-p cdk-mintd"
             "-p cdk-mintd --features redis"
             "-p cdk-mintd --features sqlcipher"
+            "-p cdk-mintd --features prometheus"
+            "-p cdk-mintd --features ldk-node"
             "-p cdk-signatory"
             "-p cdk-mint-rpc"
             "-p cdk-prometheus"

@@ -55,6 +55,40 @@ fn url_encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+/// Deduplicate proofs by `y` before a PostgreSQL multi-row `ON CONFLICT DO UPDATE`.
+///
+/// Keeps the last entry per `y` and preserves the latest non-`None` `derivation_index`
+/// to match `COALESCE(EXCLUDED.derivation_index, existing.derivation_index)`.
+fn dedupe_proofs_for_upsert(added: Vec<ProofInfo>) -> Vec<ProofInfo> {
+    if added.len() <= 1 {
+        return added;
+    }
+
+    let mut last_idx_by_y: HashMap<PublicKey, usize> = HashMap::with_capacity(added.len());
+    for (idx, p) in added.iter().enumerate() {
+        last_idx_by_y.insert(p.y, idx);
+    }
+
+    if last_idx_by_y.len() == added.len() {
+        return added;
+    }
+
+    let mut latest_derivation_index: HashMap<PublicKey, u32> = HashMap::new();
+    let mut deduped = Vec::with_capacity(last_idx_by_y.len());
+    for (idx, mut p) in added.into_iter().enumerate() {
+        if last_idx_by_y.get(&p.y) == Some(&idx) {
+            if p.derivation_index.is_none() {
+                p.derivation_index = latest_derivation_index.remove(&p.y);
+            }
+            deduped.push(p);
+        } else if let Some(derivation_index) = p.derivation_index {
+            latest_derivation_index.insert(p.y, derivation_index);
+        }
+    }
+
+    deduped
+}
+
 const ENCRYPTION_METADATA_VERSION: i64 = 1;
 const ENCRYPTION_KDF: &str = "scrypt";
 const ENCRYPTION_SALT_BYTES: usize = 16;
@@ -1185,14 +1219,19 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         state: Option<Vec<State>>,
         spending_conditions: Option<Vec<SpendingConditions>>,
     ) -> Result<Vec<ProofInfo>, DatabaseError> {
-        let mut query = String::from("rest/v1/proof?select=*");
-        if let Some(url) = mint_url {
+        // Empty `Some(vec![])` state filter matches no proof (see ProofInfo::matches_conditions).
+        if state.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+
+        let mut query = "rest/v1/proof?select=*".to_owned();
+        if let Some(ref url) = mint_url {
             query.push_str(&format!("&mint_url=eq.{}", url_encode(&url.to_string())));
         }
-        if let Some(u) = unit {
+        if let Some(ref u) = unit {
             query.push_str(&format!("&unit=eq.{}", url_encode(&u.to_string())));
         }
-        if let Some(states) = state {
+        if let Some(ref states) = state {
             let s_str: Vec<String> = states.iter().map(|s| s.to_string()).collect();
             query.push_str(&format!("&state=in.({})", s_str.join(",")));
         }
@@ -1211,19 +1250,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             for mut p in proofs {
                 self.decrypt_proof_table(&mut p).await;
 
-                result.push(p.try_into()?);
-            }
-        }
-
-        // Filter by spending conditions in memory if specified
-        if let Some(conds) = spending_conditions {
-            result.retain(|p: &ProofInfo| {
-                if let Some(sc) = &p.spending_condition {
-                    conds.contains(sc)
-                } else {
-                    false
+                let info: ProofInfo = p.try_into()?;
+                if info.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
+                    result.push(info);
                 }
-            });
+            }
         }
 
         Ok(result)
@@ -1348,11 +1379,12 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             return Ok(());
         }
 
-        // Convert proofs to table format for the RPC call
+        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice.
+        let deduped_added = dedupe_proofs_for_upsert(added);
 
-        // Re-do serialization loop properly to allow await
-        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(added.len());
-        for p in added {
+        // Convert proofs to table format for the RPC call
+        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(deduped_added.len());
+        for p in deduped_added {
             let mut table: ProofTable = p.try_into()?;
 
             // Encrypt secret
@@ -3879,6 +3911,229 @@ mod tests {
         assert_eq!(key.as_slice(), expected.as_slice());
 
         get_mock.assert_async().await;
+    }
+
+    fn make_test_proof_info(
+        secret: &str,
+        state: State,
+        spending_condition: Option<SpendingConditions>,
+        derivation_index: Option<u32>,
+    ) -> ProofInfo {
+        let keyset_id = Id::from_str("009a1f293253e41e").expect("valid keyset id");
+        let c = cdk_common::SecretKey::generate().public_key();
+        let proof = cdk_common::Proof::new(
+            cdk_common::Amount::from(10),
+            keyset_id,
+            Secret::new(secret),
+            c,
+        );
+        let mint_url = MintUrl::from_str("https://mint.example.com").expect("valid mint url");
+        let mut info = ProofInfo::new(proof, mint_url, state, CurrencyUnit::Sat)
+            .expect("proof info should build");
+        info.spending_condition = spending_condition;
+        info.derivation_index = derivation_index;
+        info
+    }
+
+    #[tokio::test]
+    async fn get_proofs_empty_state_returns_empty_without_request() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/rest/v1/proof")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL should parse"),
+            "anon-key".to_owned(),
+        )
+        .await
+        .expect("database should initialize");
+
+        let proofs = db
+            .get_proofs(None, None, Some(vec![]), None)
+            .await
+            .expect("empty state filter should return empty result");
+        assert!(proofs.is_empty());
+
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn get_proofs_filters_empty_and_non_empty_spending_conditions() {
+        let mut server = mockito::Server::new_async().await;
+        let cond1 =
+            SpendingConditions::new_p2pk(cdk_common::SecretKey::generate().public_key(), None);
+        let unconditioned =
+            make_test_proof_info("secret-unconditioned", State::Unspent, None, None);
+        let conditioned = make_test_proof_info(
+            "secret-conditioned",
+            State::Unspent,
+            Some(cond1.clone()),
+            None,
+        );
+
+        let body = serde_json::to_string(&vec![
+            ProofTable::try_from(unconditioned.clone()).expect("proof table should serialize"),
+            ProofTable::try_from(conditioned.clone()).expect("proof table should serialize"),
+        ])
+        .expect("proof list should serialize");
+
+        let mock = server
+            .mock("GET", "/rest/v1/proof")
+            .match_query(Matcher::UrlEncoded("select".to_owned(), "*".to_owned()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(3)
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL should parse"),
+            "anon-key".to_owned(),
+        )
+        .await
+        .expect("database should initialize");
+
+        // `Some(vec![])` selects only proofs without a spending condition.
+        let unconditioned_only = db
+            .get_proofs(None, None, None, Some(vec![]))
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(unconditioned_only.len(), 1);
+        assert_eq!(unconditioned_only[0].y, unconditioned.y);
+
+        // `Some(vec![cond1])` selects only matching conditioned proofs.
+        let conditioned_only = db
+            .get_proofs(None, None, None, Some(vec![cond1]))
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(conditioned_only.len(), 1);
+        assert_eq!(conditioned_only[0].y, conditioned.y);
+
+        // `None` selects both unconditioned and conditioned proofs.
+        let all = db
+            .get_proofs(None, None, None, None)
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(all.len(), 2);
+
+        mock.assert_async().await;
+    }
+
+    #[test]
+    fn dedupe_proofs_for_upsert_keeps_last_entry_and_latest_derivation_index() {
+        let dup1_first = make_test_proof_info("dup-1", State::Unspent, None, Some(5));
+        let mut dup1_last = dup1_first.clone();
+        dup1_last.state = State::Pending;
+        dup1_last.derivation_index = None;
+
+        let dup2_first = make_test_proof_info("dup-2", State::Unspent, None, Some(1));
+        let mut dup2_mid = dup2_first.clone();
+        dup2_mid.state = State::Reserved;
+        dup2_mid.derivation_index = Some(9);
+        let mut dup2_last = dup2_first.clone();
+        dup2_last.state = State::Spent;
+        dup2_last.derivation_index = None;
+
+        let dup3_first = make_test_proof_info("dup-3", State::Pending, None, None);
+        let mut dup3_last = dup3_first.clone();
+        dup3_last.state = State::Spent;
+        dup3_last.derivation_index = None;
+
+        let dup4_first = make_test_proof_info("dup-4", State::Unspent, None, Some(3));
+        let mut dup4_last = dup4_first.clone();
+        dup4_last.state = State::Pending;
+        dup4_last.derivation_index = Some(8);
+
+        let unique = make_test_proof_info("unique", State::Unspent, None, Some(12));
+
+        let deduped = dedupe_proofs_for_upsert(vec![
+            dup1_first.clone(),
+            dup1_last,
+            dup2_first.clone(),
+            dup2_mid,
+            dup2_last,
+            dup3_first.clone(),
+            dup3_last,
+            dup4_first.clone(),
+            dup4_last,
+            unique.clone(),
+        ]);
+
+        assert_eq!(deduped.len(), 5);
+        let by_y: HashMap<_, _> = deduped.into_iter().map(|p| (p.y, p)).collect();
+
+        assert_eq!(by_y[&dup1_first.y].state, State::Pending);
+        assert_eq!(by_y[&dup1_first.y].derivation_index, Some(5));
+
+        assert_eq!(by_y[&dup2_first.y].state, State::Spent);
+        assert_eq!(by_y[&dup2_first.y].derivation_index, Some(9));
+
+        assert_eq!(by_y[&dup3_first.y].state, State::Spent);
+        assert_eq!(by_y[&dup3_first.y].derivation_index, None);
+
+        assert_eq!(by_y[&dup4_first.y].state, State::Pending);
+        assert_eq!(by_y[&dup4_first.y].derivation_index, Some(8));
+
+        assert_eq!(by_y[&unique.y].state, State::Unspent);
+        assert_eq!(by_y[&unique.y].derivation_index, Some(12));
+    }
+
+    #[tokio::test]
+    async fn update_proofs_dedupes_duplicate_y_before_rpc() {
+        let mut server = mockito::Server::new_async().await;
+        let captured = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let captured_clone = Arc::clone(&captured);
+
+        let rpc_mock = server
+            .mock("POST", "/rest/v1/rpc/update_proofs_atomic")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                let body = req.body().expect("request body should be readable");
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body).expect("RPC body should be valid JSON");
+                *captured_clone.lock().expect("mutex not poisoned") = Some(parsed);
+                br#"{"added":1,"removed":0}"#.to_vec()
+            })
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL should parse"),
+            "anon-key".to_owned(),
+        )
+        .await
+        .expect("database should initialize");
+        *db.encryption_key.write().await = Some(Key::<Aes256Gcm>::from([7u8; 32]));
+
+        let first = make_test_proof_info("rpc-dup", State::Unspent, None, Some(42));
+        let mut second = first.clone();
+        second.state = State::PendingSpent;
+        second.derivation_index = None;
+
+        db.update_proofs(vec![first.clone(), second], vec![])
+            .await
+            .expect("update_proofs should succeed");
+
+        rpc_mock.assert_async().await;
+
+        let payload = captured
+            .lock()
+            .expect("mutex not poisoned")
+            .take()
+            .expect("RPC payload should be captured");
+        let proofs = payload["p_proofs_to_add"]
+            .as_array()
+            .expect("p_proofs_to_add should be an array");
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0]["y"], json!(hex::encode(first.y.to_bytes())));
+        assert_eq!(proofs[0]["state"], json!(State::PendingSpent.to_string()));
+        assert_eq!(proofs[0]["derivation_index"], json!(42));
     }
 
     // -------------------------------------------------------------------------
