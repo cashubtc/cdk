@@ -313,12 +313,14 @@ async fn test_wallet_repository_receive() {
     );
 }
 
-/// Test the receive() function with allow_untrusted option
+/// Test receiving a token from an untrusted (not-yet-added) mint
 ///
 /// This test verifies:
 /// 1. Create a token from a known mint
-/// 2. Receive with a wallet that doesn't have the mint added
-/// 3. With allow_untrusted=true, the mint should be added automatically
+/// 2. With a receiver WalletRepository that does not have the mint added,
+///    `has_mint` is false and `get_wallet` rejects the unknown mint
+/// 3. Using `get_or_create_wallet` creates the wallet on demand so the token
+///    can be received without pre-calling `add_wallet`
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_wallet_repository_receive_untrusted() {
     // Create sender wallet and fund it
@@ -348,18 +350,28 @@ async fn test_wallet_repository_receive_untrusted() {
     // Create receiver wallet WITHOUT adding the mint
     let receiver_repo = create_test_wallet_repository().await;
 
-    // Add the mint first, then receive (untrusted receive would require the
-    // WalletRepository to auto-add mints, which it doesn't support directly)
-    receiver_repo
-        .add_wallet(mint_url.clone())
-        .await
-        .expect("failed to add mint");
+    assert!(
+        !receiver_repo.has_mint(&mint_url).await,
+        "Untrusted mint should not be present before receiving"
+    );
+    assert!(
+        matches!(
+            receiver_repo
+                .get_wallet(&mint_url, &CurrencyUnit::Sat)
+                .await,
+            Err(cdk::Error::UnknownWallet(_))
+        ),
+        "get_wallet should fail for an untrusted mint that has not been added"
+    );
 
-    // Now receive
+    // Receive from the untrusted mint by creating the wallet on demand
+    let parsed_token = Token::from_str(&token_string).unwrap();
+    let token_mint_url = parsed_token.mint_url().unwrap();
+    let token_unit = parsed_token.unit().unwrap_or_default();
     let receiver_wallet = receiver_repo
-        .get_wallet(&mint_url, &CurrencyUnit::Sat)
+        .get_or_create_wallet(token_mint_url, token_unit, None)
         .await
-        .unwrap();
+        .expect("failed to create wallet for untrusted mint");
     let received_amount = receiver_wallet
         .receive(&token_string, ReceiveOptions::default())
         .await
@@ -367,10 +379,19 @@ async fn test_wallet_repository_receive_untrusted() {
 
     assert!(received_amount > Amount::ZERO, "Should receive some amount");
 
-    // Verify the mint is in the wallet
+    // Verify the mint is now tracked in the repository with the received balance
     assert!(
         receiver_repo.has_mint(&mint_url).await,
-        "Mint should be in wallet"
+        "Mint should be in wallet after receiving"
+    );
+    let receiver_balances = receiver_repo.total_balance().await.unwrap();
+    let receiver_balance = receiver_balances
+        .get(&CurrencyUnit::Sat)
+        .copied()
+        .unwrap_or(Amount::ZERO);
+    assert_eq!(
+        receiver_balance, received_amount,
+        "Repository balance should reflect received tokens"
     );
 }
 

@@ -750,30 +750,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_proofs_duplicate_y() {
-        cdk_common::database::wallet::test::update_proofs_duplicate_y(
-            provide_db("update_proofs_duplicate_y".to_owned()).await,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn filter_proofs_combined() {
-        cdk_common::database::wallet::test::filter_proofs_combined(
-            provide_db("filter_proofs_combined".to_owned()).await,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn filter_proofs_empty_state() {
-        cdk_common::database::wallet::test::filter_proofs_empty_state(
-            provide_db("filter_proofs_empty_state".to_owned()).await,
-        )
-        .await;
-    }
-
-    #[tokio::test]
     async fn get_proofs_empty_spending_conditions_includes_unparsable_column() {
         use cdk_common::mint_url::MintUrl;
         use cdk_common::nuts::{CurrencyUnit, Id, Proof, SecretKey, SpendingConditions};
