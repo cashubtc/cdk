@@ -606,7 +606,64 @@ fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+/// Share NUT-17 notifications with the other replicas of this mint.
+///
+/// Replicas exchange the events they publish over PostgreSQL `LISTEN`/`NOTIFY`
+/// on a channel derived from the mint's schema.
+fn configure_notification_bus(
+    settings: &config::Settings,
+    database: &PrimaryDatabase,
+    mint_builder: MintBuilder,
+) -> Result<MintBuilder> {
+    if !settings.info.postgres_state_notifications {
+        return Ok(mint_builder);
+    }
+    match database {
+        #[cfg(feature = "postgres")]
+        PrimaryDatabase::Postgres(pg_config) => {
+            let config = PgConfig::new(
+                pg_config.url.as_str(),
+                pg_config.tls_mode.as_deref(),
+                None,
+                pg_config.connection_timeout_seconds,
+            );
+            config.validate()?;
+            Ok(
+                mint_builder.with_notification_bus(cdk::mint::NotificationBus::new(
+                    move |context| {
+                        let bus = cdk_postgres::PgBus::start(config, "mint", context);
+                        let connected = bus.connected();
+                        let bus: Arc<dyn cdk_common::pub_sub::Bus<cdk::mint::MintPubSubSpec>> = bus;
+                        (bus, connected)
+                    },
+                )),
+            )
+        }
+        #[allow(unreachable_patterns)]
+        _ => bail!("info.postgres_state_notifications requires the PostgreSQL database engine"),
+    }
+}
+
 fn validate_database_config(settings: &config::Settings) -> Result<()> {
+    if settings.info.postgres_state_notifications
+        && settings.database.engine != DatabaseEngine::Postgres
+    {
+        bail!("info.postgres_state_notifications requires the PostgreSQL database engine");
+    }
+    if settings.info.postgres_state_notifications
+        && matches!(
+            settings.info.http_cache.backend,
+            cdk_axum::cache::Backend::Memory
+        )
+    {
+        // Each replica would keep its own NUT-19 cache, so a retried swap,
+        // mint or melt that reaches another replica is executed again instead
+        // of answered from the cache, and fails as already spent or issued.
+        tracing::warn!(
+            "info.postgres_state_notifications is enabled with the in-memory HTTP cache; \
+             replicas do not share cached NUT-19 responses. Use the Redis cache backend."
+        );
+    }
     if settings.database.engine == DatabaseEngine::Postgres {
         let pg_config = settings.database.postgres.as_ref().ok_or_else(|| {
             anyhow!("PostgreSQL configuration is required when using PostgreSQL engine")
@@ -2799,6 +2856,7 @@ async fn run_mintd_with_database_and_shutdown(
     .await?;
     let (mint_builder, auth_localstore) =
         setup_authentication(settings, work_dir, mint_builder, database).await?;
+    let mint_builder = configure_notification_bus(settings, database, mint_builder)?;
 
     let config_mint_info = mint_builder.current_mint_info();
 
