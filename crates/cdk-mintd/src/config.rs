@@ -1356,6 +1356,13 @@ impl Settings {
     }
 
     #[cfg(feature = "fakewallet")]
+    pub(crate) fn has_fake_payment_backend(&self) -> bool {
+        self.payment_backend
+            .iter()
+            .any(|backend| backend.backend == PaymentBackendType::FakeWallet)
+    }
+
+    #[cfg(feature = "fakewallet")]
     fn validate_fake_wallet_backend_pairing(&self) -> Result<(), String> {
         let onchain_backend = self
             .onchain
@@ -1363,10 +1370,7 @@ impl Settings {
             .map(|onchain| &onchain.onchain_backend)
             .unwrap_or(&OnchainBackend::None);
 
-        let has_fake_wallet_backend = self
-            .payment_backend
-            .iter()
-            .any(|backend| backend.backend == PaymentBackendType::FakeWallet);
+        let has_fake_wallet_backend = self.has_fake_payment_backend();
         let has_real_backend = self.payment_backend.iter().any(|backend| {
             !matches!(
                 backend.backend,

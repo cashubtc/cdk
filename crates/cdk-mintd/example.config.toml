@@ -106,8 +106,8 @@ tti = 60
 # Nostr pubkey of mint (Hex)
 # contact_nostr_public_key = ""
 # tos_url = "https://example.com/terms-of-service"
-# Set to true if the mint's ecash is not backed by real funds (eg a test
-# network or the fake wallet). Wallets warn their users before using the mint.
+# Set to true if the mint's ecash is not backed by real funds (e.g. on a test network).
+# FakeWallet always advertises demo = true for both Lightning and on-chain backends.
 # demo = false
 
 

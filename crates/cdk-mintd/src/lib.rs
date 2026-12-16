@@ -1030,11 +1030,7 @@ async fn configure_mint_builder_with_wallet_info(
 
     // Check that fake wallet is not used on mainnet
     #[cfg(feature = "fakewallet")]
-    if settings
-        .payment_backend
-        .iter()
-        .any(|backend| backend.backend == PaymentBackendType::FakeWallet)
-    {
+    if settings.has_fake_payment_backend() {
         if let Some(_onchain) = &settings.onchain {
             #[cfg(feature = "bdk")]
             if _onchain.onchain_backend == config::OnchainBackend::Bdk {
@@ -1187,8 +1183,16 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
         }
     }
 
+    let demo = settings.mint_info.demo;
+    #[cfg(feature = "fakewallet")]
+    let demo =
+        demo || settings.has_fake_payment_backend()
+            || settings.onchain.as_ref().is_some_and(|onchain| {
+                onchain.onchain_backend == config::OnchainBackend::FakeWallet
+            });
+
     builder = builder
-        .with_demo(settings.mint_info.demo)
+        .with_demo(demo)
         .with_keyset_v2(settings.info.use_keyset_v2)
         .with_keyset_version(settings.info.keyset_version.map(Into::into));
 
@@ -3319,9 +3323,35 @@ engine = "sqlite"
         );
     }
 
+    #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
+    #[tokio::test]
+    async fn basic_info_forces_demo_for_either_fake_backend() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+        let mut settings = config::Settings {
+            payment_backend: vec![config::PaymentBackend {
+                backend: PaymentBackendType::FakeWallet,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        settings.mint_info.demo = false;
+        let builder = configure_basic_info(&settings, MintBuilder::new(database.clone()));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+
+        settings.payment_backend.clear();
+        settings.onchain = Some(config::Onchain {
+            onchain_backend: config::OnchainBackend::FakeWallet,
+            ..Default::default()
+        });
+        let builder = configure_basic_info(&settings, MintBuilder::new(database));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn basic_info_advertises_demo_only_when_configured() {
+    async fn basic_info_respects_demo_setting_without_fake_backends() {
         use cdk_sqlite::mint::memory;
 
         let database = Arc::new(memory::empty().await.expect("in-memory database"));
