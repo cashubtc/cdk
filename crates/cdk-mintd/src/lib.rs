@@ -1779,6 +1779,57 @@ async fn configure_cache(
     Ok(mint_builder.with_cache(Some(cache.ttl.as_secs()), cached_endpoints))
 }
 
+fn payment_method_endpoints(
+    auth: &config::Auth,
+    methods: &[String],
+) -> HashMap<ProtectedEndpoint, AuthRequired> {
+    let mut endpoints = HashMap::new();
+    let mut add = |method, path, policy: &AuthType| {
+        let required = match policy {
+            AuthType::Clear => AuthRequired::Clear,
+            AuthType::Blind => AuthRequired::Blind,
+            AuthType::None => return,
+        };
+        endpoints.insert(ProtectedEndpoint::new(method, path), required);
+    };
+
+    // Batch checks inherit quote creation auth unless a check policy is configured.
+    let batch_check = match auth.check_mint_quote {
+        AuthType::None => &auth.get_mint_quote,
+        _ => &auth.check_mint_quote,
+    };
+    for name in methods {
+        add(
+            Method::Post,
+            RoutePath::MintQuote(name.clone()),
+            &auth.get_mint_quote,
+        );
+        add(
+            Method::Get,
+            RoutePath::MintQuote(name.clone()),
+            &auth.check_mint_quote,
+        );
+        add(
+            Method::Post,
+            RoutePath::MintQuoteCheck(name.clone()),
+            batch_check,
+        );
+        add(Method::Post, RoutePath::Mint(name.clone()), &auth.mint);
+        add(
+            Method::Post,
+            RoutePath::MeltQuote(name.clone()),
+            &auth.get_melt_quote,
+        );
+        add(
+            Method::Get,
+            RoutePath::MeltQuote(name.clone()),
+            &auth.check_melt_quote,
+        );
+        add(Method::Post, RoutePath::Melt(name.clone()), &auth.melt);
+    }
+    endpoints
+}
+
 async fn setup_authentication(
     settings: &config::Settings,
     _work_dir: &Path,
@@ -2211,13 +2262,6 @@ impl PreparedMintd {
         // Configure auth for custom payment methods if auth is enabled
         if let (Some(ref auth_settings), Some(auth_db)) = (&settings.auth, &auth_localstore) {
             if auth_settings.auth_enabled {
-                use std::collections::HashMap;
-
-                use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
-                use cdk::nuts::AuthRequired;
-
-                use crate::config::AuthType;
-
                 // First, remove all existing payment-method-related endpoints from the database
                 // to ensure old payment methods don't persist when configuration changes
                 let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
@@ -2227,6 +2271,7 @@ impl PreparedMintd {
                         matches!(
                             endpoint.path,
                             RoutePath::MintQuote(_)
+                                | RoutePath::MintQuoteCheck(_)
                                 | RoutePath::Mint(_)
                                 | RoutePath::MeltQuote(_)
                                 | RoutePath::Melt(_)
@@ -2248,107 +2293,8 @@ impl PreparedMintd {
 
                 // Now add endpoints for current payment methods
                 if !custom_methods.is_empty() {
-                    let mut protected_endpoints = HashMap::new();
-
-                    for method_name in &custom_methods {
-                        tracing::debug!(
-                            "Adding auth endpoints for payment method: {}",
-                            method_name
-                        );
-
-                        // Determine auth type based on settings
-                        let mint_quote_auth = match auth_settings.get_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_mint_quote_auth = match auth_settings.check_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let mint_auth = match auth_settings.mint {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_quote_auth = match auth_settings.get_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_melt_quote_auth = match auth_settings.check_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_auth = match auth_settings.melt {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        // Create endpoints for each payment method operation
-                        if let Some(auth) = mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = mint_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Mint(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Melt(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                    }
+                    let protected_endpoints =
+                        payment_method_endpoints(auth_settings, &custom_methods);
 
                     // Add all custom endpoints in one transaction
                     if !protected_endpoints.is_empty() {
@@ -3042,6 +2988,27 @@ mod tests {
     use cdk::nuts::{CurrencyUnit, MintMethodSettings, PaymentMethod};
 
     use super::*;
+
+    #[test]
+    fn batch_check_inherits_quote_auth_only_without_a_check_policy() {
+        let name = "bolt11".to_string();
+        let create = ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(name.clone()));
+        let single = ProtectedEndpoint::new(Method::Get, RoutePath::MintQuote(name.clone()));
+        let batch = ProtectedEndpoint::new(Method::Post, RoutePath::MintQuoteCheck(name.clone()));
+        let mut auth = config::Auth {
+            get_mint_quote: AuthType::Blind,
+            ..Default::default()
+        };
+        let endpoints = payment_method_endpoints(&auth, std::slice::from_ref(&name));
+        assert_eq!(endpoints.get(&batch), Some(&AuthRequired::Blind));
+        assert!(!endpoints.contains_key(&single));
+
+        auth.check_mint_quote = AuthType::Clear;
+        let endpoints = payment_method_endpoints(&auth, &[name]);
+        assert_eq!(endpoints.get(&create), Some(&AuthRequired::Blind));
+        assert_eq!(endpoints.get(&single), Some(&AuthRequired::Clear));
+        assert_eq!(endpoints.get(&batch), Some(&AuthRequired::Clear));
+    }
 
     const TEST_MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";

@@ -73,6 +73,10 @@ where
         ),
         ProtectedEndpoint::new(
             Method::Post,
+            RoutePath::MintQuoteCheck(PaymentMethod::Known(KnownMethod::Bolt11).to_string()),
+        ),
+        ProtectedEndpoint::new(
+            Method::Post,
             RoutePath::MeltQuote(PaymentMethod::Known(KnownMethod::Bolt11).to_string()),
         ),
         ProtectedEndpoint::new(

@@ -394,7 +394,17 @@ impl AuthWallet {
         &self,
         method: &ProtectedEndpoint,
     ) -> Result<Option<AuthToken>, Error> {
-        match self.is_protected(method).await {
+        self.get_auth_for_request_matching(method, None).await
+    }
+
+    /// Only acquire a token when the advertised policy matches the challenge.
+    pub(crate) async fn get_auth_for_request_matching(
+        &self,
+        endpoint: &ProtectedEndpoint,
+        challenge: Option<AuthRequired>,
+    ) -> Result<Option<AuthToken>, Error> {
+        match self.is_protected(endpoint).await {
+            Some(auth) if challenge.is_some_and(|required| required != auth) => Ok(None),
             Some(auth) => match auth {
                 AuthRequired::Clear => {
                     tracing::trace!("Clear auth needed for request.");
