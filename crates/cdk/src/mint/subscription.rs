@@ -5,13 +5,14 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use cdk_common::common::PaymentProcessorKey;
 use cdk_common::database::DynMintDatabase;
 use cdk_common::mint::{MeltQuote, MintQuote};
 use cdk_common::nut17::NotificationId;
 use cdk_common::payment::DynMintPayment;
-use cdk_common::pub_sub::{Pubsub, Spec, Subscriber};
+use cdk_common::pub_sub::{Bus, BusContext, Pubsub, Spec, Subscriber};
 use cdk_common::subscription::SubId;
 use cdk_common::{
     Amount, BlindSignature, CurrencyUnit, MeltQuoteBolt11Response, MeltQuoteBolt12Response,
@@ -20,6 +21,7 @@ use cdk_common::{
     NotificationPayload, ProofState, PublicKey, QuoteId, State,
 };
 use cdk_signatory::signatory::Signatory;
+use tokio::sync::watch;
 
 use super::Mint;
 use crate::event::MintEvent;
@@ -295,9 +297,51 @@ impl Spec for MintPubSubSpec {
     }
 }
 
+/// Builds the bus that carries a mint's notifications to its peers.
+type BuildBus = Box<
+    dyn FnOnce(BusContext<MintPubSubSpec>) -> (Arc<dyn Bus<MintPubSubSpec>>, watch::Receiver<bool>)
+        + Send,
+>;
+
+/// Carries notifications between mint instances that share one database.
+///
+/// Each instance publishes the events of the operations it runs. With a bus,
+/// those events also reach the subscribers connected to the other instances.
+/// The builder receives the bus context and returns the bus together with its
+/// connection state, which tells the mint when peer events may have been
+/// missed.
+pub struct NotificationBus(BuildBus);
+
+impl NotificationBus {
+    /// Create a bus from the closure that starts it.
+    pub fn new<F>(build: F) -> Self
+    where
+        F: FnOnce(
+                BusContext<MintPubSubSpec>,
+            ) -> (Arc<dyn Bus<MintPubSubSpec>>, watch::Receiver<bool>)
+            + Send
+            + 'static,
+    {
+        Self(Box::new(build))
+    }
+}
+
+impl std::fmt::Debug for NotificationBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationBus").finish_non_exhaustive()
+    }
+}
+
 /// PubsubManager
 #[allow(missing_debug_implementations)]
-pub struct PubSubManager(Pubsub<MintPubSubSpec>);
+pub struct PubSubManager {
+    pubsub: Pubsub<MintPubSubSpec>,
+    /// `None` without a bus, otherwise whether the bus is connected. Closed
+    /// once a bus stops.
+    bus_status: watch::Receiver<Option<bool>>,
+    /// Keeps the status open when there is no bus.
+    _no_bus: Option<watch::Sender<Option<bool>>>,
+}
 
 impl PubSubManager {
     /// Create a new instance
@@ -308,11 +352,14 @@ impl PubSubManager {
             Arc<dyn Signatory + Send + Sync>,
         ),
     ) -> Arc<Self> {
-        Self::with_connections(context, super::tasks::Operations::new())
+        Self::with_connections(context, super::tasks::Operations::new(), None)
     }
 
     /// Create a new instance whose initial subscription backfills are tracked
-    /// by `connections`.
+    /// by `connections`, forwarding events to peers through `bus` if given.
+    ///
+    /// Starting a bus spawns its tasks, so with a bus this must be called
+    /// within a Tokio runtime.
     pub(super) fn with_connections(
         context: (
             DynMintDatabase,
@@ -320,16 +367,96 @@ impl PubSubManager {
             Arc<dyn Signatory + Send + Sync>,
         ),
         connections: super::tasks::Operations,
+        bus: Option<NotificationBus>,
     ) -> Arc<Self> {
+        let (status, bus_status) = watch::channel(None);
         Arc::new_cyclic(|manager| {
-            Self(Pubsub::new(Arc::new(MintPubSubSpec {
+            let spec = Arc::new(MintPubSubSpec {
                 db: context.0,
                 payment_processors: context.1,
                 signatory: context.2,
                 pubsub_manager: manager.clone(),
                 connections,
-            })))
+            });
+            let (pubsub, no_bus) = match bus {
+                None => (Pubsub::new(spec), Some(status)),
+                Some(NotificationBus(build)) => {
+                    let pubsub = Pubsub::builder(spec)
+                        .with_bus(move |context| {
+                            let (bus, connected) = build(context);
+                            Self::follow_bus(connected, status);
+                            bus
+                        })
+                        .build();
+                    (pubsub, None)
+                }
+            };
+            Self {
+                pubsub,
+                bus_status,
+                _no_bus: no_bus,
+            }
         })
+    }
+
+    /// Mirror the bus connection state, including notifications that leave
+    /// it unchanged, until the bus stops. The status then closes.
+    fn follow_bus(mut connected: watch::Receiver<bool>, status: watch::Sender<Option<bool>>) {
+        status.send_replace(Some(*connected.borrow_and_update()));
+        tokio::spawn(async move {
+            while connected.changed().await.is_ok() {
+                status.send_replace(Some(*connected.borrow_and_update()));
+            }
+            status.send_replace(Some(false));
+        });
+    }
+
+    /// Whether this mint forwards its notifications to peers.
+    pub fn has_bus(&self) -> bool {
+        self.bus_status.borrow().is_some()
+    }
+
+    /// Connection state of the notification bus: `None` without a bus.
+    ///
+    /// Events from peers may have been missed whenever it changes or is
+    /// notified, and while it is `Some(false)`, so connections served by this
+    /// instance then have to resubscribe from the database.
+    pub fn bus_status(&self) -> watch::Receiver<Option<bool>> {
+        let mut status = self.bus_status.clone();
+        status.mark_unchanged();
+        status
+    }
+
+    /// Wait until the bus listens, so a starting mint does not serve
+    /// subscriptions that would miss its peers' events.
+    pub(super) async fn wait_for_bus(&self, limit: Duration) -> Result<(), cdk_common::Error> {
+        let mut status = self.bus_status();
+        if status.borrow().is_none() {
+            return Ok(());
+        }
+        let connected = tokio::time::timeout(limit, async {
+            status
+                .wait_for(|status| *status == Some(true))
+                .await
+                .is_ok()
+        })
+        .await;
+        match connected {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => {
+                tracing::error!(
+                    "Notification bus did not connect within {}s",
+                    limit.as_secs()
+                );
+                Err(cdk_common::Error::Internal)
+            }
+        }
+    }
+
+    /// Whether a published event can reach anyone: a subscriber of this
+    /// instance, or the peers behind the bus.
+    pub(super) fn has_audience(&self) -> bool {
+        self.has_bus() || self.active_subscribers() > 0
     }
 
     /// Helper function to emit a ProofState status
@@ -354,7 +481,7 @@ impl PubSubManager {
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_issue(&self, mint_quote: &MintQuote, total_issued: Amount<CurrencyUnit>) {
-        if self.active_subscribers() == 0 {
+        if !self.has_audience() {
             return;
         }
 
@@ -388,7 +515,7 @@ impl PubSubManager {
 
     /// Helper function to publish even of a mint quote being paid
     pub fn mint_quote_payment(&self, mint_quote: &MintQuote, total_paid: Amount<CurrencyUnit>) {
-        if self.active_subscribers() == 0 {
+        if !self.has_audience() {
             return;
         }
 
@@ -426,7 +553,7 @@ impl PubSubManager {
         quote: E,
         new_state: MintQuoteState,
     ) {
-        if self.active_subscribers() == 0 {
+        if !self.has_audience() {
             return;
         }
 
@@ -443,7 +570,7 @@ impl PubSubManager {
         amount_paid: Amount,
         amount_issued: Amount,
     ) {
-        if self.active_subscribers() == 0 {
+        if !self.has_audience() {
             return;
         }
 
@@ -465,7 +592,7 @@ impl PubSubManager {
         change: Option<Vec<BlindSignature>>,
         new_state: MeltQuoteState,
     ) {
-        if self.active_subscribers() == 0 {
+        if !self.has_audience() {
             return;
         }
 
@@ -510,7 +637,7 @@ impl Deref for PubSubManager {
     type Target = Pubsub<MintPubSubSpec>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.pubsub
     }
 }
 
@@ -1216,6 +1343,7 @@ mod tests {
         let manager = PubSubManager::with_connections(
             (db, Arc::new(processors), Arc::new(signatory)),
             connections,
+            None,
         );
         let params = Params {
             kind: cdk_common::nut17::Kind::Bolt11MintQuote,
@@ -1345,6 +1473,7 @@ mod tests {
         let manager = PubSubManager::with_connections(
             (db, Arc::new(HashMap::new()), Arc::new(signatory)),
             connections.clone(),
+            None,
         );
 
         let spent = SecretKey::generate().public_key();
@@ -1408,6 +1537,7 @@ mod tests {
         let manager = PubSubManager::with_connections(
             (db, Arc::new(HashMap::new()), Arc::new(signatory)),
             connections.clone(),
+            None,
         );
 
         let mut sub = manager
@@ -1479,6 +1609,7 @@ mod tests {
         let manager = PubSubManager::with_connections(
             (db, Arc::new(HashMap::new()), Arc::new(signatory)),
             connections.clone(),
+            None,
         );
 
         let mut sub = manager
@@ -1540,6 +1671,7 @@ mod tests {
         let manager = PubSubManager::with_connections(
             (db, Arc::new(HashMap::new()), Arc::new(signatory)),
             connections.clone(),
+            None,
         );
 
         let mut sub = manager
