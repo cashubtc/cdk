@@ -71,4 +71,7 @@ home.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+cdk-sql-common = { workspace = true }
+
 [build-dependencies]

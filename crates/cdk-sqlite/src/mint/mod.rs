@@ -191,4 +191,133 @@ mod test {
 
         assert!(conn.is_ok(), "Failed with {:?}", conn.unwrap_err());
     }
+
+    #[tokio::test]
+    async fn auth_legacy_mixed_case_protected_endpoints_are_updated_and_removed() {
+        use std::collections::HashMap;
+
+        use cdk_common::nut21::{Method, ProtectedEndpoint, RoutePath};
+        use cdk_common::AuthRequired;
+        use cdk_sql_common::stmt::Column;
+
+        let temp_dir = TestTempDir::new("cdk-legacy-mixed-case-auth");
+        let path = temp_dir.path().join("auth.sqlite");
+
+        let config = SqliteConfig::file(&path).expect("valid path");
+        #[cfg(feature = "sqlcipher")]
+        let config = config.with_password("test".parse().expect("non-empty key"));
+
+        let db = MintSqliteAuthDatabase::new(config.clone())
+            .await
+            .expect("auth database");
+        let raw_backend = SqliteBackend::new(config).expect("raw backend");
+        let conn = raw_backend.acquire().await.expect("raw connection");
+
+        // Seed legacy mixed-case serialized JSON rows directly as stored by earlier versions.
+        let legacy_rows = [
+            (
+                r#"{"method":"POST","path":"/v1/mint/quote/BOLT11"}"#,
+                r#""Clear""#,
+            ),
+            (
+                r#"{"method":"POST","path":"/v1/mint/PayPal"}"#,
+                r#""Clear""#,
+            ),
+            (r#"{"method":"POST","path":"/v1/mint/BOLT*"}"#, r#""Clear""#),
+        ];
+        for (endpoint_json, auth_json) in legacy_rows {
+            query(r#"INSERT INTO protected_endpoints (endpoint, auth) VALUES (:endpoint, :auth)"#)
+                .expect("insert query")
+                .bind("endpoint", endpoint_json)
+                .bind("auth", auth_json)
+                .execute(&conn)
+                .await
+                .expect("seed legacy row");
+        }
+
+        // Lookups find legacy mixed-case rows even before any write runs.
+        assert_eq!(
+            db.get_auth_for_endpoint(ProtectedEndpoint::new(
+                Method::Post,
+                RoutePath::MintQuote("bolt11".to_string()),
+            ))
+            .await
+            .expect("lookup mint quote"),
+            Some(AuthRequired::Clear)
+        );
+        assert_eq!(
+            db.get_auth_for_endpoint(ProtectedEndpoint::new(
+                Method::Post,
+                RoutePath::Wildcard("/v1/mint/bolt".to_string()),
+            ))
+            .await
+            .expect("lookup wildcard"),
+            Some(AuthRequired::Clear)
+        );
+
+        // Updating directly via add_protected_endpoints without removing first replaces the legacy rows.
+        {
+            let mut tx = db.begin_transaction().await.expect("tx");
+            tx.add_protected_endpoints(HashMap::from([
+                (
+                    ProtectedEndpoint::new(
+                        Method::Post,
+                        RoutePath::MintQuote("bolt11".to_string()),
+                    ),
+                    AuthRequired::Blind,
+                ),
+                (
+                    ProtectedEndpoint::new(
+                        Method::Post,
+                        RoutePath::Wildcard("/v1/mint/bolt".to_string()),
+                    ),
+                    AuthRequired::Blind,
+                ),
+            ]))
+            .await
+            .expect("update endpoints");
+            tx.commit().await.expect("commit");
+        }
+
+        // Removing a legacy mixed-case row by its normalized endpoint deletes the stale row.
+        {
+            let mut tx = db.begin_transaction().await.expect("tx");
+            tx.remove_protected_endpoints(vec![ProtectedEndpoint::new(
+                Method::Post,
+                RoutePath::Mint("paypal".to_string()),
+            )])
+            .await
+            .expect("remove legacy endpoint");
+            tx.commit().await.expect("commit");
+        }
+
+        let raw_rows: HashMap<String, String> =
+            query(r#"SELECT endpoint, auth FROM protected_endpoints"#)
+                .expect("select query")
+                .fetch_all(&conn)
+                .await
+                .expect("fetch raw rows")
+                .into_iter()
+                .map(|row| match (&row[0], &row[1]) {
+                    (Column::Text(endpoint), Column::Text(auth)) => {
+                        (endpoint.clone(), auth.clone())
+                    }
+                    other => panic!("unexpected row types: {other:?}"),
+                })
+                .collect();
+
+        assert_eq!(
+            raw_rows,
+            HashMap::from([
+                (
+                    r#"{"method":"POST","path":"/v1/mint/quote/bolt11"}"#.to_string(),
+                    r#""Blind""#.to_string(),
+                ),
+                (
+                    r#"{"method":"POST","path":"/v1/mint/bolt*"}"#.to_string(),
+                    r#""Blind""#.to_string(),
+                ),
+            ])
+        );
+    }
 }
