@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -20,9 +20,9 @@ use cdk_common::database::DynKVStore;
 use cdk_common::lightning_invoice::Currency;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
-    MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
-    WaitPaymentResponse,
+    self, ActivePaymentEventStream, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions,
+    MakePaymentResponse, MintPayment, OutgoingPaymentOptions, PaymentIdentifier,
+    PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use cdk_common::util::{hex, unix_time};
 use cdk_common::Bolt11Invoice;
@@ -48,6 +48,125 @@ const LND_KV_SECONDARY_NAMESPACE: &str = "payment_indices";
 const LAST_ADD_INDEX_KV_KEY: &str = "last_add_index";
 const LAST_SETTLE_INDEX_KV_KEY: &str = "last_settle_index";
 
+fn cancel_and_renew_token(token: &Mutex<CancellationToken>) {
+    let mut guard = token.lock().unwrap_or_else(|e| e.into_inner());
+    guard.cancel();
+    *guard = CancellationToken::new();
+}
+
+fn current_cancel_token(token: &Mutex<CancellationToken>) -> CancellationToken {
+    token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn build_invoice_event_stream<S>(
+    stream: S,
+    cancel_token: CancellationToken,
+    is_active: Arc<AtomicBool>,
+    kv_store: DynKVStore,
+    last_add_index: u64,
+    last_settle_index: u64,
+) -> Pin<Box<dyn Stream<Item = Event> + Send>>
+where
+    S: Stream<Item = Result<lnrpc::Invoice, tonic::Status>> + Send + Unpin + 'static,
+{
+    let event_stream = futures::stream::unfold(
+        (
+            stream,
+            cancel_token,
+            kv_store,
+            last_add_index,
+            last_settle_index,
+        ),
+        |(mut stream, cancel_token, kv_store, mut current_add_index, mut current_settle_index)| async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => {
+                        tracing::info!("Waiting for lnd invoice ending");
+                        return None;
+                    }
+                    msg = stream.next() => {
+                        match msg {
+                            Some(Ok(msg)) => {
+                                // Update indices based on the message
+                                current_add_index = current_add_index.max(msg.add_index);
+                                current_settle_index = current_settle_index.max(msg.settle_index);
+
+                                // Store the updated indices in KV store regardless of settlement status
+                                let add_index_str = current_add_index.to_string();
+                                let settle_index_str = current_settle_index.to_string();
+
+                                if let Ok(mut tx) = kv_store.begin_transaction().await {
+                                    let mut has_error = false;
+
+                                    if let Err(e) = tx.kv_write(LND_KV_PRIMARY_NAMESPACE, LND_KV_SECONDARY_NAMESPACE, LAST_ADD_INDEX_KV_KEY, add_index_str.as_bytes()).await {
+                                        tracing::warn!("LND: Failed to write add_index {} to KV store: {}", current_add_index, e);
+                                        has_error = true;
+                                    }
+
+                                    if let Err(e) = tx.kv_write(LND_KV_PRIMARY_NAMESPACE, LND_KV_SECONDARY_NAMESPACE, LAST_SETTLE_INDEX_KV_KEY, settle_index_str.as_bytes()).await {
+                                        tracing::warn!("LND: Failed to write settle_index {} to KV store: {}", current_settle_index, e);
+                                        has_error = true;
+                                    }
+
+                                    if !has_error {
+                                        if let Err(e) = tx.commit().await {
+                                            tracing::warn!("LND: Failed to commit indices to KV store: {}", e);
+                                        } else {
+                                            tracing::debug!("LND: Stored updated indices - add_index: {}, settle_index: {}", current_add_index, current_settle_index);
+                                        }
+                                    }
+                                } else {
+                                    tracing::warn!("LND: Failed to begin KV transaction for storing indices");
+                                }
+
+                                // Only emit event for settled invoices
+                                if msg.state() == InvoiceState::Settled {
+                                    let hash_slice: Result<[u8;32], _> = msg.r_hash.try_into();
+
+                                    if let Ok(hash_slice) = hash_slice {
+                                        let hash = hex::encode(hash_slice);
+
+                                        tracing::info!("LND: Payment for {} with amount {} msat", hash,  msg.amt_paid_msat);
+
+                                        let wait_response = WaitPaymentResponse {
+                                            payment_identifier: PaymentIdentifier::PaymentHash(hash_slice),
+                                            payment_amount: Amount::new(msg.amt_paid_msat as u64, CurrencyUnit::Msat),
+                                            payment_id: hash,
+                                        };
+                                        let event = Event::PaymentReceived(wait_response);
+                                        return Some((event, (stream, cancel_token, kv_store, current_add_index, current_settle_index)));
+                                    } else {
+                                        // Invalid hash, skip this message but continue streaming
+                                        tracing::error!("LND returned invalid payment hash");
+                                        // Continue the loop without yielding
+                                        continue;
+                                    }
+                                } else {
+                                    // Not a settled invoice, continue but don't emit event
+                                    tracing::debug!("LND: Received non-settled invoice, continuing to wait for settled invoices");
+                                    // Continue the loop without yielding
+                                    continue;
+                                }
+                            }
+                            None => {
+                                tracing::info!("LND invoice stream ended.");
+                                return None;
+                            }
+                            Some(Err(err)) => {
+                                tracing::warn!("Encountered error in LND invoice stream. Stream ending");
+                                tracing::error!("{:?}", err);
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    ActivePaymentEventStream::boxed(event_stream, is_active)
+}
+
 /// Lnd mint backend
 #[derive(Clone)]
 pub struct Lnd {
@@ -60,7 +179,7 @@ pub struct Lnd {
     fee_reserve: FeeReserve,
     allow_self_payment: bool,
     kv_store: DynKVStore,
-    wait_invoice_cancel_token: CancellationToken,
+    wait_invoice_cancel_token: Arc<Mutex<CancellationToken>>,
     wait_invoice_is_active: Arc<AtomicBool>,
     settings: SettingsResponse,
     unit: CurrencyUnit,
@@ -186,7 +305,7 @@ impl Lnd {
             fee_reserve,
             allow_self_payment: true,
             kv_store,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             settings: SettingsResponse {
                 unit: unit.to_string(),
@@ -425,13 +544,14 @@ impl MintPayment for Lnd {
 
     #[instrument(skip_all)]
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel()
+        cancel_and_renew_token(&self.wait_invoice_cancel_token);
     }
 
     #[instrument(skip_all)]
     async fn wait_payment_event(
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
+        let cancel_token = current_cancel_token(&self.wait_invoice_cancel_token);
         let mut lnd_client = self.lnd_client.clone();
 
         // Get last indices from KV store
@@ -459,119 +579,15 @@ impl MintPayment for Lnd {
             })?
             .into_inner();
 
-        let cancel_token = self.wait_invoice_cancel_token.clone();
         let kv_store = self.kv_store.clone();
-
-        let event_stream = futures::stream::unfold(
-            (
-                stream,
-                cancel_token,
-                Arc::clone(&self.wait_invoice_is_active),
-                kv_store,
-                last_add_index.unwrap_or(0),
-                last_settle_index.unwrap_or(0),
-            ),
-            |(
-                mut stream,
-                cancel_token,
-                is_active,
-                kv_store,
-                mut current_add_index,
-                mut current_settle_index,
-            )| async move {
-                is_active.store(true, Ordering::SeqCst);
-
-                loop {
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => {
-                            // Stream is cancelled
-                            is_active.store(false, Ordering::SeqCst);
-                            tracing::info!("Waiting for lnd invoice ending");
-                            return None;
-                        }
-                        msg = stream.message() => {
-                            match msg {
-                                Ok(Some(msg)) => {
-                                    // Update indices based on the message
-                                    current_add_index = current_add_index.max(msg.add_index);
-                                    current_settle_index = current_settle_index.max(msg.settle_index);
-
-                                    // Store the updated indices in KV store regardless of settlement status
-                                    let add_index_str = current_add_index.to_string();
-                                    let settle_index_str = current_settle_index.to_string();
-
-                                    if let Ok(mut tx) = kv_store.begin_transaction().await {
-                                        let mut has_error = false;
-
-                                        if let Err(e) = tx.kv_write(LND_KV_PRIMARY_NAMESPACE, LND_KV_SECONDARY_NAMESPACE, LAST_ADD_INDEX_KV_KEY, add_index_str.as_bytes()).await {
-                                            tracing::warn!("LND: Failed to write add_index {} to KV store: {}", current_add_index, e);
-                                            has_error = true;
-                                        }
-
-                                        if let Err(e) = tx.kv_write(LND_KV_PRIMARY_NAMESPACE, LND_KV_SECONDARY_NAMESPACE, LAST_SETTLE_INDEX_KV_KEY, settle_index_str.as_bytes()).await {
-                                            tracing::warn!("LND: Failed to write settle_index {} to KV store: {}", current_settle_index, e);
-                                            has_error = true;
-                                        }
-
-                                        if !has_error {
-                                            if let Err(e) = tx.commit().await {
-                                                tracing::warn!("LND: Failed to commit indices to KV store: {}", e);
-                                            } else {
-                                                tracing::debug!("LND: Stored updated indices - add_index: {}, settle_index: {}", current_add_index, current_settle_index);
-                                            }
-                                        }
-                                    } else {
-                                        tracing::warn!("LND: Failed to begin KV transaction for storing indices");
-                                    }
-
-                                    // Only emit event for settled invoices
-                                    if msg.state() == InvoiceState::Settled {
-                                        let hash_slice: Result<[u8;32], _> = msg.r_hash.try_into();
-
-                                        if let Ok(hash_slice) = hash_slice {
-                                            let hash = hex::encode(hash_slice);
-
-                                            tracing::info!("LND: Payment for {} with amount {} msat", hash,  msg.amt_paid_msat);
-
-                                            let wait_response = WaitPaymentResponse {
-                                                payment_identifier: PaymentIdentifier::PaymentHash(hash_slice),
-                                                payment_amount: Amount::new(msg.amt_paid_msat as u64, CurrencyUnit::Msat),
-                                                payment_id: hash,
-                                            };
-                                            let event = Event::PaymentReceived(wait_response);
-                                            return Some((event, (stream, cancel_token, is_active, kv_store, current_add_index, current_settle_index)));
-                                        } else {
-                                            // Invalid hash, skip this message but continue streaming
-                                            tracing::error!("LND returned invalid payment hash");
-                                            // Continue the loop without yielding
-                                            continue;
-                                        }
-                                    } else {
-                                        // Not a settled invoice, continue but don't emit event
-                                        tracing::debug!("LND: Received non-settled invoice, continuing to wait for settled invoices");
-                                        // Continue the loop without yielding
-                                        continue;
-                                    }
-                                }
-                                Ok(None) => {
-                                    is_active.store(false, Ordering::SeqCst);
-                                    tracing::info!("LND invoice stream ended.");
-                                    return None;
-                                }
-                                Err(err) => {
-                                    is_active.store(false, Ordering::SeqCst);
-                                    tracing::warn!("Encountered error in LND invoice stream. Stream ending");
-                                    tracing::error!("{:?}", err);
-                                    return None;
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-        );
-
-        Ok(Box::pin(event_stream))
+        Ok(build_invoice_event_stream(
+            stream,
+            cancel_token,
+            Arc::clone(&self.wait_invoice_is_active),
+            kv_store,
+            last_add_index.unwrap_or(0),
+            last_settle_index.unwrap_or(0),
+        ))
     }
 
     #[instrument(skip_all)]
@@ -1733,5 +1749,116 @@ mod tests {
             Error::UnknownPaymentStatus.to_string(),
             Error::PaymentFailed.to_string()
         );
+    }
+
+    #[derive(Debug)]
+    struct UnusedKvStore;
+
+    #[async_trait]
+    impl cdk_common::database::KVStoreDatabase for UnusedKvStore {
+        type Err = cdk_common::database::Error;
+
+        async fn kv_read(
+            &self,
+            _primary_namespace: &str,
+            _secondary_namespace: &str,
+            _key: &str,
+        ) -> Result<Option<Vec<u8>>, Self::Err> {
+            Ok(None)
+        }
+
+        async fn kv_list(
+            &self,
+            _primary_namespace: &str,
+            _secondary_namespace: &str,
+        ) -> Result<Vec<String>, Self::Err> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl cdk_common::database::KVStore for UnusedKvStore {
+        async fn begin_transaction(
+            &self,
+        ) -> Result<
+            Box<
+                dyn cdk_common::database::KVStoreTransaction<cdk_common::database::Error>
+                    + Send
+                    + Sync,
+            >,
+            cdk_common::database::Error,
+        > {
+            Err(cdk_common::database::Error::Internal(
+                "unused in test".to_owned(),
+            ))
+        }
+    }
+
+    fn settled_invoice(hash_byte: u8, amount_msat: i64, index: u64) -> lnrpc::Invoice {
+        lnrpc::Invoice {
+            r_hash: vec![hash_byte; 32],
+            amt_paid_msat: amount_msat,
+            state: InvoiceState::Settled as i32,
+            add_index: index,
+            settle_index: index,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn invoice_event_stream_resumes_after_drop_and_cancel() {
+        let cancel_token = Mutex::new(CancellationToken::new());
+        let is_active = Arc::new(AtomicBool::new(false));
+        let kv_store: DynKVStore = Arc::new(UnusedKvStore);
+
+        async fn subscribe_and_receive(
+            cancel_token: &Mutex<CancellationToken>,
+            is_active: &Arc<AtomicBool>,
+            kv_store: &DynKVStore,
+            seq: u8,
+        ) -> Pin<Box<dyn Stream<Item = Event> + Send>> {
+            let rx = futures::stream::once(futures::future::ready(Ok(settled_invoice(
+                seq,
+                i64::from(seq) * 1_000,
+                u64::from(seq),
+            ))))
+            .chain(futures::stream::pending());
+            let mut stream = build_invoice_event_stream(
+                rx,
+                current_cancel_token(cancel_token),
+                Arc::clone(is_active),
+                Arc::clone(kv_store),
+                u64::from(seq - 1),
+                u64::from(seq - 1),
+            );
+            assert!(is_active.load(Ordering::SeqCst));
+            assert!(matches!(
+                stream.next().await,
+                Some(Event::PaymentReceived(payment))
+                    if payment.payment_identifier == PaymentIdentifier::PaymentHash([seq; 32])
+            ));
+            stream
+        }
+
+        // First stream: receive one payment, then drop before cancelling
+        // (matching SupervisedStream shutdown order).
+        let stream1 = subscribe_and_receive(&cancel_token, &is_active, &kv_store, 1).await;
+        drop(stream1);
+        assert!(
+            !is_active.load(Ordering::SeqCst),
+            "dropping the stream must clear the active flag"
+        );
+        cancel_and_renew_token(&cancel_token);
+
+        // Second stream after cancel gets a fresh token and delivers payments.
+        let mut stream2 = subscribe_and_receive(&cancel_token, &is_active, &kv_store, 2).await;
+
+        // Cancelling while live ends the active stream, and a third stream
+        // still receives payments.
+        cancel_and_renew_token(&cancel_token);
+        assert!(stream2.next().await.is_none());
+        assert!(!is_active.load(Ordering::SeqCst));
+
+        let _stream3 = subscribe_and_receive(&cancel_token, &is_active, &kv_store, 3).await;
     }
 }
