@@ -10,7 +10,7 @@ use tracing::instrument;
 use super::{Error, Mint};
 
 /// Maximum allowed length in bytes for proof secret or witness content
-const MAX_PROOF_CONTENT_LEN: usize = 1024;
+const MAX_PROOF_CONTENT_LEN: usize = 2048;
 
 /// Maximum allowed length in bytes for request fields (description, request, extra)
 pub(crate) const MAX_REQUEST_FIELD_LEN: usize = 1024;
