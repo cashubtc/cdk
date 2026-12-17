@@ -78,6 +78,7 @@ message KeySet {
   optional uint64 final_expiry = 6;
   uint32 version = 7;
   optional string issuer_version = 8;
+  optional uint64 valid_from = 9;
 }
 
 message Keys {

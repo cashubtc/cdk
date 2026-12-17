@@ -90,6 +90,7 @@ impl TryInto<crate::signatory::SignatoryKeySet> for KeySet {
                 .map(|v| IssuerVersion::from_str(&v))
                 .transpose()
                 .map_err(|e| cdk_common::Error::Custom(e.to_string()))?,
+            valid_from: self.valid_from,
         })
     }
 }
@@ -111,6 +112,7 @@ impl From<crate::signatory::SignatoryKeySet> for KeySet {
             final_expiry: keyset.final_expiry,
             version: keyset.version,
             issuer_version: keyset.issuer_version.map(|v| v.to_string()),
+            valid_from: keyset.valid_from,
         }
     }
 }
@@ -403,6 +405,7 @@ impl From<cdk_common::KeySetInfo> for KeySet {
             final_expiry: value.final_expiry,
             version: Default::default(),
             issuer_version: None,
+            valid_from: None,
         }
     }
 }
@@ -477,5 +480,33 @@ mod tests {
         .unwrap();
 
         assert_eq!(common, cdk_common::CurrencyUnit::Custom("badcoin".into()));
+    }
+
+    #[test]
+    fn valid_from_crosses_the_proto_boundary() {
+        let keyset = crate::signatory::SignatoryKeySet {
+            id: Id::from_str("009a1f293253e41e").unwrap(),
+            unit: cdk_common::CurrencyUnit::Sat,
+            active: true,
+            keys: cdk_common::Keys::new(BTreeMap::new()),
+            amounts: vec![],
+            input_fee_ppk: 0,
+            final_expiry: None,
+            issuer_version: None,
+            version: 1,
+            valid_from: Some(1_700_000_000),
+        };
+
+        let mut proto: KeySet = keyset.into();
+        let keyset: crate::signatory::SignatoryKeySet = proto.clone().try_into().unwrap();
+        let info: cdk_common::mint::MintKeySetInfo = keyset.into();
+        assert_eq!(info.valid_from, 1_700_000_000);
+
+        // An older signatory sends no `valid_from`.
+        proto.valid_from = None;
+        let keyset: crate::signatory::SignatoryKeySet = proto.try_into().unwrap();
+        assert_eq!(keyset.valid_from, None);
+        let info: cdk_common::mint::MintKeySetInfo = keyset.into();
+        assert_eq!(info.valid_from, 0);
     }
 }
