@@ -193,3 +193,9 @@ strip = "debuginfo"
 
 [workspace.metadata.crane]
 name = "cdk-workspace"
+
+# BDK's wallet takes its descriptors from rust-miniscript, which has no upstream descriptor for
+# BIP 360 P2MR outputs. SatoshiPortal/bdk-hashcover's `miniscript` branch is rust-miniscript
+# 12.3.8 with an additive `mr()` descriptor; pinned by commit for reproducibility.
+[patch.crates-io]
+miniscript = { git = "https://github.com/SatoshiPortal/bdk-hashcover", rev = "6db34cb14f8b40e9a9603f52b5036f554a472d39" }
