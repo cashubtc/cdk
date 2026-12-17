@@ -141,90 +141,13 @@ impl CompensatingAction for RevertProofReservation {
     }
 }
 
-/// Test utilities shared across wallet saga compensation tests.
-#[cfg(test)]
-pub mod test_utils {
-    use std::str::FromStr;
-    use std::sync::Arc;
-
-    use cdk_common::database::WalletDatabase;
-    use cdk_common::nuts::{CurrencyUnit, Id, Proof, State};
-    use cdk_common::secret::Secret;
-    use cdk_common::wallet::ProofInfo;
-    use cdk_common::{Amount, SecretKey};
-
-    /// Create an in-memory test database
-    pub async fn create_test_db(
-    ) -> Arc<dyn WalletDatabase<cdk_common::database::Error> + Send + Sync> {
-        Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap())
-    }
-
-    /// Create a test keyset ID
-    pub fn test_keyset_id() -> Id {
-        Id::from_str("00916bbf7ef91a36").unwrap()
-    }
-
-    /// Create a test mint URL
-    pub fn test_mint_url() -> cdk_common::mint_url::MintUrl {
-        cdk_common::mint_url::MintUrl::from_str("https://test-mint.example.com").unwrap()
-    }
-
-    /// Create a test proof with the given keyset ID and amount
-    pub fn test_proof(keyset_id: Id, amount: u64) -> Proof {
-        Proof {
-            amount: Amount::from(amount),
-            keyset_id,
-            secret: Secret::generate(),
-            c: SecretKey::generate().public_key(),
-            witness: None,
-            dleq: None,
-            p2pk_e: None,
-        }
-    }
-
-    /// Create a test proof info with the given parameters
-    pub fn test_proof_info(
-        keyset_id: Id,
-        amount: u64,
-        mint_url: cdk_common::mint_url::MintUrl,
-        state: State,
-    ) -> ProofInfo {
-        let proof = test_proof(keyset_id, amount);
-        ProofInfo::new(proof, mint_url, state, CurrencyUnit::Sat).unwrap()
-    }
-
-    /// Create a test wallet saga for testing compensations
-    pub fn test_simple_saga(
-        mint_url: cdk_common::mint_url::MintUrl,
-    ) -> cdk_common::wallet::WalletSaga {
-        use cdk_common::wallet::{
-            OperationData, SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
-        };
-        use cdk_common::Amount;
-
-        WalletSaga::new(
-            uuid::Uuid::new_v4(),
-            WalletSagaState::Swap(SwapSagaState::ProofsReserved),
-            Amount::from(1000),
-            mint_url,
-            CurrencyUnit::Sat,
-            OperationData::Swap(SwapOperationData {
-                input_amount: Amount::from(1000),
-                output_amount: Amount::from(990),
-                counter_start: Some(0),
-                counter_end: Some(10),
-                blinded_messages: None,
-            }),
-        )
-    }
-}
-
 #[cfg(test)]
 use crate::nuts::State;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet::test_utils;
 
     // =========================================================================
     // RevertProofReservation Tests
@@ -240,7 +163,7 @@ mod tests {
         let saga_id = saga.id;
         db.add_saga(saga).await.unwrap();
 
-        let mut proof_info = test_utils::test_proof_info(
+        let mut proof_info = test_utils::test_proof_info_with_state(
             keyset_id,
             100,
             test_utils::test_mint_url(),
@@ -274,8 +197,12 @@ mod tests {
         let mint_url = test_utils::test_mint_url();
         let keyset_id = test_utils::test_keyset_id();
 
-        let mut proof_info =
-            test_utils::test_proof_info(keyset_id, 100, mint_url.clone(), State::Reserved);
+        let mut proof_info = test_utils::test_proof_info_with_state(
+            keyset_id,
+            100,
+            mint_url.clone(),
+            State::Reserved,
+        );
         // Use a saga_id that doesn't exist
         let saga_id = uuid::Uuid::new_v4();
         proof_info.used_by_operation = Some(saga_id);
@@ -310,11 +237,19 @@ mod tests {
         db.add_saga(saga).await.unwrap();
 
         // Create two reserved proofs owned by different operations.
-        let mut proof_info_1 =
-            test_utils::test_proof_info(keyset_id, 100, mint_url.clone(), State::Reserved);
+        let mut proof_info_1 = test_utils::test_proof_info_with_state(
+            keyset_id,
+            100,
+            mint_url.clone(),
+            State::Reserved,
+        );
         proof_info_1.used_by_operation = Some(saga_id);
-        let mut proof_info_2 =
-            test_utils::test_proof_info(keyset_id, 200, mint_url.clone(), State::Reserved);
+        let mut proof_info_2 = test_utils::test_proof_info_with_state(
+            keyset_id,
+            200,
+            mint_url.clone(),
+            State::Reserved,
+        );
         proof_info_2.used_by_operation = Some(uuid::Uuid::new_v4());
         let proof_y_1 = proof_info_1.y;
         let proof_y_2 = proof_info_2.y;

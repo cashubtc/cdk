@@ -2108,13 +2108,11 @@ mod tests {
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 
     use super::*;
-    use crate::wallet::saga::test_utils::{
-        create_test_db, test_keyset_id, test_mint_url, test_proof_info,
-    };
     use crate::wallet::test_utils::{
-        create_test_wallet_with_mock, create_test_wallet_with_mock_http_subscription,
-        make_inactive_keyset, test_keyset, test_melt_quote, test_mint_info, test_proof,
-        MockMintConnector,
+        create_test_db, create_test_wallet_with_mock,
+        create_test_wallet_with_mock_http_subscription, make_inactive_keyset, test_keyset,
+        test_keyset_id, test_melt_quote, test_mint_info, test_mint_url, test_proof,
+        test_proof_info_with_state as test_proof_info, MockMintConnector,
     };
 
     #[tokio::test]

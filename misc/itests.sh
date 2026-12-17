@@ -388,6 +388,13 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
         exit 1
     fi
 
+    echo "Running direct cdk-lnd backend regtest tests"
+    run_test lnd_backend_regtest
+    if [ $? -ne 0 ]; then
+        echo "lnd_backend_regtest failed, exiting"
+        exit 1
+    fi
+
     echo "Running happy_path_mint_wallet test with LND mint and LND client"
     run_test happy_path_mint_wallet -- --test-threads 1
     if [ $? -ne 0 ]; then

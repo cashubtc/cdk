@@ -673,3 +673,174 @@ async fn test_send_with_swap_then_receive() -> Result<()> {
 
     Ok(())
 }
+
+/// Tests melt with fees enabled and swap-before-melt optimization:
+/// verifies that input fees remain bounded when swapping before melting on a
+/// 1000 ppk keyset.
+#[tokio::test]
+async fn test_melt_with_fees_swap_before_melt() -> Result<()> {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::builder()
+        .input_fee_ppk(1000)
+        .build()
+        .await?;
+    let wallet = harness.create_wallet().await?;
+
+    let initial_amount = 4096u64;
+    harness.fund_wallet(&wallet, initial_amount, None).await?;
+
+    let initial_balance: u64 = wallet.total_balance().await?.into();
+    assert_eq!(initial_balance, initial_amount);
+
+    let invoice = create_fake_invoice(1_000_000, "".to_string());
+    let melt_quote = wallet
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await?;
+
+    let quote_amount: u64 = melt_quote.amount.into();
+
+    let prepared = wallet
+        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
+        .await?;
+    let melted = prepared.confirm().await?;
+
+    let melt_amount: u64 = melted.amount().into();
+    let ln_fee_paid: u64 = melted.fee_paid().into();
+    assert_eq!(melt_amount, quote_amount, "Melt amount should match quote");
+
+    let final_balance: u64 = wallet.total_balance().await?.into();
+    let total_spent = initial_amount - final_balance;
+    let total_fees = total_spent - melt_amount;
+    let input_fees = total_fees - ln_fee_paid;
+
+    assert!(
+        input_fees > 0,
+        "Should have some input fees with fee-enabled keyset"
+    );
+    assert!(
+        input_fees <= 20,
+        "Input fees {} should be reasonable (not too high)",
+        input_fees
+    );
+    assert!(final_balance > 0, "Should have change remaining after melt");
+
+    Ok(())
+}
+
+/// Tests the exact-match early return path in melt when proofs already cover
+/// `amount + fee_reserve` with zero keyset fees and no swap required.
+#[tokio::test]
+async fn test_melt_exact_match_no_swap() -> Result<()> {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::start_direct().await?;
+    let wallet = harness.create_wallet().await?;
+
+    // For a 1000 sat melt, fee_reserve = max(1, 1000 * 2%) = 20 sats -> inputs_needed = 1020
+    let initial_amount = 1020u64;
+    harness.fund_wallet(&wallet, initial_amount, None).await?;
+    assert_eq!(wallet.total_balance().await?, Amount::from(initial_amount));
+
+    let invoice = create_fake_invoice(1_000_000, "".to_string());
+    let melt_quote = wallet
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await?;
+
+    let quote_amount: u64 = melt_quote.amount.into();
+    let prepared = wallet
+        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
+        .await?;
+    let melted = prepared.confirm().await?;
+
+    let melt_amount: u64 = melted.amount().into();
+    let ln_fee_paid: u64 = melted.fee_paid().into();
+    assert_eq!(melt_amount, quote_amount, "Melt amount should match quote");
+
+    let final_balance: u64 = wallet.total_balance().await?.into();
+    let total_spent = initial_amount - final_balance;
+    let total_fees = total_spent - melt_amount;
+
+    assert_eq!(
+        total_fees, ln_fee_paid,
+        "Total fees should equal LN fee (no swap or input fees with 0 ppk keyset)"
+    );
+
+    Ok(())
+}
+
+/// Tests melt with small amounts where swap margin is tight on a 1000 ppk keyset.
+#[tokio::test]
+async fn test_melt_small_amount_tight_margin() -> Result<()> {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::builder()
+        .input_fee_ppk(1000)
+        .build()
+        .await?;
+    let wallet = harness.create_wallet().await?;
+
+    let initial_amount = 32u64;
+    harness.fund_wallet(&wallet, initial_amount, None).await?;
+
+    let initial_balance: u64 = wallet.total_balance().await?.into();
+    assert_eq!(initial_balance, initial_amount);
+
+    let invoice = create_fake_invoice(5_000, "".to_string());
+    let melt_quote = wallet
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await?;
+
+    let quote_amount: u64 = melt_quote.amount.into();
+    let prepared = wallet
+        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
+        .await?;
+    let melted = prepared.confirm().await?;
+
+    assert_eq!(u64::from(melted.amount()), quote_amount);
+
+    let final_balance: u64 = wallet.total_balance().await?.into();
+    assert!(
+        final_balance < initial_balance,
+        "Balance should decrease after melt"
+    );
+
+    Ok(())
+}
+
+/// Regression test: melt where swap proofs barely cover `swap_amount + input_fee`
+/// on a 250 ppk keyset (`include_fees=false` during swap-before-melt).
+#[tokio::test]
+async fn test_melt_swap_tight_margin_regression() -> Result<()> {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::builder()
+        .input_fee_ppk(250)
+        .build()
+        .await?;
+    let wallet = harness.create_wallet().await?;
+
+    let initial_amount = 100u64;
+    harness.fund_wallet(&wallet, initial_amount, None).await?;
+
+    let initial_balance: u64 = wallet.total_balance().await?.into();
+    assert_eq!(initial_balance, initial_amount);
+
+    let invoice = create_fake_invoice(5_000, "".to_string());
+    let melt_quote = wallet
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await?;
+
+    let quote_amount: u64 = melt_quote.amount.into();
+    let prepared = wallet
+        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
+        .await?;
+    let melted = prepared.confirm().await?;
+
+    assert_eq!(u64::from(melted.amount()), quote_amount);
+
+    let final_balance: u64 = wallet.total_balance().await?.into();
+    assert!(
+        final_balance < initial_balance,
+        "Balance should decrease after melt"
+    );
+    assert!(final_balance > 0, "Should have change remaining");
+
+    Ok(())
+}

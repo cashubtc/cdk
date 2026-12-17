@@ -11,67 +11,34 @@
 //! - Fee calculation and enforcement
 //! - Proof validation and state management
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-
 use bip39::Mnemonic;
 use cashu::nut00::KnownMethod;
 use cashu::util::unix_time;
 use cashu::PaymentMethod;
-use cdk::mint::{MintBuilder, MintMeltLimits};
+use cdk::cdk_database::{MintDatabase, MintQuotesDatabase};
+use cdk::mint::MintQuote;
 use cdk::nuts::CurrencyUnit;
-use cdk::types::{FeeReserve, QuoteTTL};
-use cdk_fake_wallet::FakeWallet;
-use cdk_sqlite::mint::memory;
+use cdk::Amount;
+use cdk_common::payment::PaymentIdentifier;
+use cdk_integration_tests::harness::{MintDbKind, TestHarness};
+use tokio::task::JoinSet;
 
-pub const MINT_URL: &str = "http://127.0.0.1:8088";
+async fn create_isolated_mint_harness() -> TestHarness {
+    TestHarness::builder()
+        .mint_db(MintDbKind::Memory)
+        .custom_methods::<[&str; 0], &str>([])
+        .start_mint(false)
+        .build()
+        .await
+        .expect("failed to build isolated mint harness")
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_correct_keyset() {
-    let mnemonic = Mnemonic::generate(12).unwrap();
-    let fee_reserve = FeeReserve {
-        min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
-    };
-
-    let database = memory::empty().await.expect("valid db instance");
-
-    let fake_wallet = FakeWallet::new(
-        fee_reserve,
-        HashMap::default(),
-        HashSet::default(),
-        0,
-        CurrencyUnit::Sat,
-    );
-
-    let localstore = Arc::new(database);
-    let mut mint_builder = MintBuilder::new(localstore.clone());
-
-    mint_builder = mint_builder
-        .with_name("regtest mint".to_string())
-        .with_description("regtest mint".to_string());
-
-    mint_builder
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            MintMeltLimits::new(1, 5_000),
-            Arc::new(fake_wallet),
-        )
-        .await
-        .unwrap();
-    // .with_seed(mnemonic.to_seed_normalized("").to_vec());
-
-    let mint = mint_builder
-        .build_with_seed(localstore.clone(), &mnemonic.to_seed_normalized(""))
-        .await
-        .unwrap();
-
-    let quote_ttl = QuoteTTL::new(10000, 10000);
-    mint.set_quote_ttl(quote_ttl).await.unwrap();
+    let harness = create_isolated_mint_harness().await;
+    let mint = harness.mint();
 
     let active = mint.get_active_keysets();
-
     let active = active
         .get(&CurrencyUnit::Sat)
         .expect("There is a keyset for unit");
@@ -88,11 +55,9 @@ async fn test_correct_keyset() {
     .unwrap();
 
     let active = mint.get_active_keysets();
-
     let active = active
         .get(&CurrencyUnit::Sat)
         .expect("There is a keyset for unit");
-
     let keyset_info = mint.get_keyset_info(active).expect("There is keyset");
 
     assert_ne!(keyset_info.id, old_keyset_info.id);
@@ -108,11 +73,9 @@ async fn test_correct_keyset() {
     .unwrap();
 
     let active = mint.get_active_keysets();
-
     let active = active
         .get(&CurrencyUnit::Sat)
         .expect("There is a keyset for unit");
-
     let new_keyset_info = mint.get_keyset_info(active).expect("There is keyset");
 
     assert_ne!(new_keyset_info.id, keyset_info.id);
@@ -126,53 +89,8 @@ async fn test_correct_keyset() {
 /// should gracefully handle the duplicate and return a Duplicate error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_duplicate_payment_handling() {
-    use cashu::PaymentMethod;
-    use cdk::cdk_database::{MintDatabase, MintQuotesDatabase};
-    use cdk::mint::MintQuote;
-    use cdk::Amount;
-    use cdk_common::payment::PaymentIdentifier;
-    use tokio::task::JoinSet;
-
-    // Create a test mint with in-memory database
-    let mnemonic = Mnemonic::generate(12).unwrap();
-    let fee_reserve = FeeReserve {
-        min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
-    };
-
-    let database = Arc::new(memory::empty().await.expect("valid db instance"));
-
-    let fake_wallet = FakeWallet::new(
-        fee_reserve,
-        HashMap::default(),
-        HashSet::default(),
-        0,
-        CurrencyUnit::Sat,
-    );
-
-    let mut mint_builder = MintBuilder::new(database.clone());
-
-    mint_builder = mint_builder
-        .with_name("concurrent test mint".to_string())
-        .with_description("testing concurrent payment handling".to_string());
-
-    mint_builder
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            MintMeltLimits::new(1, 5_000),
-            Arc::new(fake_wallet),
-        )
-        .await
-        .unwrap();
-
-    let mint = mint_builder
-        .build_with_seed(database.clone(), &mnemonic.to_seed_normalized(""))
-        .await
-        .unwrap();
-
-    let quote_ttl = QuoteTTL::new(10000, 10000);
-    mint.set_quote_ttl(quote_ttl).await.unwrap();
+    let harness = create_isolated_mint_harness().await;
+    let database = harness.localstore().clone();
 
     // Create a mint quote
     let current_time = cdk::util::unix_time();
@@ -300,46 +218,8 @@ async fn test_concurrent_duplicate_payment_handling() {
 /// Test that rotating a keyset with a final_expiry sets the expiry on the old keyset
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rotate_keyset_with_expiry() {
-    let mnemonic = Mnemonic::generate(12).unwrap();
-    let fee_reserve = FeeReserve {
-        min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
-    };
-
-    let database = memory::empty().await.expect("valid db instance");
-
-    let fake_wallet = FakeWallet::new(
-        fee_reserve,
-        HashMap::default(),
-        HashSet::default(),
-        0,
-        CurrencyUnit::Sat,
-    );
-
-    let localstore = Arc::new(database);
-    let mut mint_builder = MintBuilder::new(localstore.clone());
-
-    mint_builder = mint_builder
-        .with_name("expiry test mint".to_string())
-        .with_description("testing keyset expiry".to_string());
-
-    mint_builder
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            MintMeltLimits::new(1, 5_000),
-            Arc::new(fake_wallet),
-        )
-        .await
-        .unwrap();
-
-    let mint = mint_builder
-        .build_with_seed(localstore.clone(), &mnemonic.to_seed_normalized(""))
-        .await
-        .unwrap();
-
-    let quote_ttl = QuoteTTL::new(10000, 10000);
-    mint.set_quote_ttl(quote_ttl).await.unwrap();
+    let harness = create_isolated_mint_harness().await;
+    let mint = harness.mint();
 
     // Get the initial active keyset
     let active = mint.get_active_keysets();
@@ -403,42 +283,18 @@ async fn test_rotate_keyset_with_expiry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_builder_does_not_replace_all_expired_keysets() {
-    let mnemonic = Mnemonic::generate(12).unwrap();
-    let fee_reserve = FeeReserve {
-        min_fee_reserve: 1.into(),
-        percent_fee_reserve: 1.0,
-    };
+    let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
 
-    let database = memory::empty().await.expect("valid db instance");
-    let localstore = Arc::new(database);
-
-    let fake_wallet1 = FakeWallet::new(
-        fee_reserve.clone(),
-        HashMap::default(),
-        HashSet::default(),
-        0,
-        CurrencyUnit::Sat,
-    );
-    let mut builder1 = MintBuilder::new(localstore.clone());
-    builder1 = builder1
-        .with_name("test mint".to_string())
-        .with_description("test mint".to_string());
-    builder1
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            MintMeltLimits::new(1, 5_000),
-            Arc::new(fake_wallet1),
-        )
+    let harness1 = TestHarness::builder()
+        .mint_db(MintDbKind::Memory)
+        .custom_methods::<[&str; 0], &str>([])
+        .seed(seed)
+        .start_mint(false)
+        .build()
         .await
-        .unwrap();
-    let mint = builder1
-        .build_with_seed(localstore.clone(), &mnemonic.to_seed_normalized(""))
-        .await
-        .unwrap();
-    mint.set_quote_ttl(QuoteTTL::new(10000, 10000))
-        .await
-        .unwrap();
+        .expect("build first mint");
+    let localstore = harness1.localstore().clone();
+    let mint = harness1.mint();
 
     assert_eq!(mint.keysets().keysets.len(), 1);
 
@@ -456,32 +312,19 @@ async fn test_builder_does_not_replace_all_expired_keysets() {
     let count_before_rebuild = mint.keysets().keysets.len();
     assert_eq!(count_before_rebuild, 2);
 
-    drop(mint);
+    drop(harness1);
 
-    let fake_wallet2 = FakeWallet::new(
-        fee_reserve,
-        HashMap::default(),
-        HashSet::default(),
-        0,
-        CurrencyUnit::Sat,
+    let harness2 = TestHarness::builder()
+        .existing_localstore(localstore)
+        .custom_methods::<[&str; 0], &str>([])
+        .seed(seed)
+        .start_mint(false)
+        .build()
+        .await
+        .expect("rebuild mint");
+
+    assert_eq!(
+        harness2.mint().keysets().keysets.len(),
+        count_before_rebuild
     );
-    let mut builder2 = MintBuilder::new(localstore.clone());
-    builder2 = builder2
-        .with_name("test mint".to_string())
-        .with_description("test mint".to_string());
-    builder2
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            MintMeltLimits::new(1, 5_000),
-            Arc::new(fake_wallet2),
-        )
-        .await
-        .unwrap();
-    let mint2 = builder2
-        .build_with_seed(localstore.clone(), &mnemonic.to_seed_normalized(""))
-        .await
-        .unwrap();
-
-    assert_eq!(mint2.keysets().keysets.len(), count_before_rebuild);
 }
