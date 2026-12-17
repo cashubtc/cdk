@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::amount::{Amount, CurrencyUnit};
 use super::codec::decode_json;
 use super::mint::MintUrl;
+use super::proof::BlindSignatureDleq;
 use crate::error::FfiError;
 
 /// FFI-compatible MintQuote
@@ -247,6 +248,48 @@ impl From<cdk::wallet::MintQuote> for MintQuoteBolt11Response {
     }
 }
 
+/// FFI-compatible BOLT12 mint quote response.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct MintQuoteBolt12Response {
+    /// Quote ID
+    pub quote: String,
+    /// BOLT12 offer
+    pub request: String,
+    /// Payment method
+    pub method: PaymentMethod,
+    /// Requested amount, when specified
+    pub amount: Option<Amount>,
+    /// Unit
+    pub unit: CurrencyUnit,
+    /// Expiry timestamp
+    pub expiry: Option<u64>,
+    /// NUT-20 public key as hex
+    pub pubkey: String,
+    /// Amount paid
+    pub amount_paid: Amount,
+    /// Amount issued
+    pub amount_issued: Amount,
+    /// Last update timestamp
+    pub updated_at: u64,
+}
+
+impl From<cdk::nuts::MintQuoteBolt12Response<String>> for MintQuoteBolt12Response {
+    fn from(response: cdk::nuts::MintQuoteBolt12Response<String>) -> Self {
+        Self {
+            quote: response.quote,
+            request: response.request,
+            method: response.method.into(),
+            amount: response.amount.map(Into::into),
+            unit: response.unit.into(),
+            expiry: response.expiry,
+            pubkey: response.pubkey.to_string(),
+            amount_paid: response.amount_paid.into(),
+            amount_issued: response.amount_issued.into(),
+            updated_at: response.updated_at,
+        }
+    }
+}
+
 /// FFI-compatible MintQuoteCustomResponse
 ///
 /// This is a unified response type for custom payment methods that includes
@@ -343,6 +386,74 @@ impl From<cdk::nuts::MeltQuoteBolt11Response<String>> for MeltQuoteBolt11Respons
     }
 }
 
+/// FFI-compatible blind signature returned as change.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct BlindSignature {
+    /// Signature amount
+    pub amount: Amount,
+    /// Keyset ID as hex
+    pub keyset_id: String,
+    /// Blinded signature C_ as hex
+    pub c: String,
+    /// Optional DLEQ proof
+    pub dleq: Option<BlindSignatureDleq>,
+}
+
+impl From<cdk::nuts::BlindSignature> for BlindSignature {
+    fn from(signature: cdk::nuts::BlindSignature) -> Self {
+        Self {
+            amount: signature.amount.into(),
+            keyset_id: signature.keyset_id.to_string(),
+            c: signature.c.to_string(),
+            dleq: signature.dleq.map(Into::into),
+        }
+    }
+}
+
+/// FFI-compatible BOLT12 melt quote response.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct MeltQuoteBolt12Response {
+    /// Quote ID
+    pub quote: String,
+    /// Payment method
+    pub method: PaymentMethod,
+    /// Amount
+    pub amount: Amount,
+    /// Fee reserve
+    pub fee_reserve: Amount,
+    /// State of the quote
+    pub state: QuoteState,
+    /// Expiry timestamp
+    pub expiry: u64,
+    /// Payment proof (optional)
+    pub payment_proof: Option<String>,
+    /// Change blind signatures, when present
+    pub change: Option<Vec<BlindSignature>>,
+    /// Request string (optional)
+    pub request: Option<String>,
+    /// Unit (optional)
+    pub unit: Option<CurrencyUnit>,
+}
+
+impl From<cdk::nuts::MeltQuoteBolt12Response<String>> for MeltQuoteBolt12Response {
+    fn from(response: cdk::nuts::MeltQuoteBolt12Response<String>) -> Self {
+        Self {
+            quote: response.quote,
+            method: response.method.into(),
+            amount: response.amount.into(),
+            fee_reserve: response.fee_reserve.into(),
+            state: response.state.into(),
+            expiry: response.expiry,
+            payment_proof: response.payment_preimage,
+            change: response
+                .change
+                .map(|signatures| signatures.into_iter().map(Into::into).collect()),
+            request: response.request,
+            unit: response.unit.map(Into::into),
+        }
+    }
+}
+
 /// FFI-compatible MeltQuoteCustomResponse
 ///
 /// This is a unified response type for custom payment methods that includes
@@ -372,6 +483,10 @@ pub struct MeltQuoteCustomResponse {
     /// These fields are flattened into the JSON representation, allowing
     /// custom payment methods to include additional data without nesting.
     pub extra: Option<String>,
+    /// Change blind signatures, when present
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub change: Option<Vec<BlindSignature>>,
 }
 
 impl From<cdk::nuts::MeltQuoteCustomResponse<String>> for MeltQuoteCustomResponse {
@@ -393,6 +508,9 @@ impl From<cdk::nuts::MeltQuoteCustomResponse<String>> for MeltQuoteCustomRespons
             request: response.request,
             unit: response.unit.map(Into::into),
             extra,
+            change: response
+                .change
+                .map(|signatures| signatures.into_iter().map(Into::into).collect()),
         }
     }
 }
