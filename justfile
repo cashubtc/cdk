@@ -125,7 +125,6 @@ attic-push:
     '.#deps-ci-ffi'
     '.#deps-ci-itest-harness'
     '.#examples'
-    '.#python-bindings'
     '.#cdk-ffi-python'
     '.#dart-bindings'
     '.#kotlin-bindings'
@@ -181,7 +180,6 @@ ci-cache-build:
     '.#deps-wasm' \
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
-    '.#python-bindings' \
     '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
@@ -198,7 +196,6 @@ ci-cache-push:
     '.#deps-wasm' \
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
-    '.#python-bindings' \
     '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
@@ -1159,15 +1156,8 @@ ffi-generate-all *ARGS="--release":
   @echo "✅ All bindings generated successfully!"
 
 # Run Python FFI tests
-ffi-test: ffi-generate-python
-  #!/usr/bin/env bash
-  set -euo pipefail
-  echo "🧪 Running Python FFI tests..."
-  python3 crates/cdk-ffi/tests/test_transactions.py
-  python3 crates/cdk-ffi/tests/test_kvstore.py
-  python3 crates/cdk-ffi/tests/test_rate_limit.py
-  python3 crates/cdk-ffi/tests/test_payment_request.py
-  echo "✅ Tests completed!"
+ffi-test *ARGS:
+  just test-python "$@"
 
 # Build debug version and generate Python bindings quickly (for development)
 ffi-dev-python:
@@ -1219,13 +1209,14 @@ ffi-test-live-python:
   #!/usr/bin/env bash
   set -euo pipefail
 
-  if [[ -z "${CDK_FFI_BINDINGS_DIR:-}" ]]; then
-    CDK_FFI_BINDINGS_DIR=$(nix build -L .#python-bindings --no-link --print-out-paths)
-    export CDK_FFI_BINDINGS_DIR
+  if [[ -z "${CDK_PYTHON_BINDINGS_DIR:-}" ]] && command -v nix >/dev/null 2>&1; then
+    CDK_PYTHON_BINDINGS_DIR=$(nix build -L .#cdk-ffi-python --no-link --print-out-paths)
+    export CDK_PYTHON_BINDINGS_DIR
   fi
 
-  echo "🧪 Running live Python FFI tests..."
-  python3 crates/cdk-ffi/tests/test_live_async_onchain_melt.py
+  export CDK_PYTHON_TEST_MINT_URL="${CDK_PYTHON_TEST_MINT_URL:-https://testnut.cashudevkit.org}"
+  echo "🧪 Running live Python FFI tests against ${CDK_PYTHON_TEST_MINT_URL}..."
+  just test-python -m live
 
 # Trigger all FFI binding releases (Dart, Kotlin, Swift, Go, Python)
 ffi-release-all VERSION:
@@ -1599,7 +1590,7 @@ binding-python:
   ls -1 dist/*.whl
 
 # Run Python binding tests against the built wheel
-test-python: binding-python
+test-python *ARGS: binding-python
   #!/usr/bin/env bash
   set -euo pipefail
   cd "{{justfile_directory()}}/bindings/python"
@@ -1626,7 +1617,7 @@ test-python: binding-python
   # package, never the source tree next to them.
   echo "🧪 Running Python binding tests..."
   PYTEST_ARGS=("$PWD/tests" "-c" "$PWD/pytest.ini" "--rootdir" "$PWD")
-  (cd "$SITE" && PYTHONPATH="$SITE" python3 -m pytest "${PYTEST_ARGS[@]}" -q)
+  (cd "$SITE" && PYTHONPATH="$SITE" python3 -m pytest "${PYTEST_ARGS[@]}" -q "$@")
 
   PYTHONPATH="$SITE" just examples-python
   echo "✅ Python binding tests passed!"

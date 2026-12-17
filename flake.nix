@@ -226,12 +226,7 @@
         ];
 
         cratesWithoutItestFiles = lib.fileset.unions [
-          (lib.fileset.difference ./crates (
-            lib.fileset.unions [
-              ./crates/cdk-integration-tests/tests
-              ./crates/cdk-ffi/tests
-            ]
-          ))
+          (lib.fileset.difference ./crates ./crates/cdk-integration-tests/tests)
           # crates/cdk-integration-tests/Cargo.toml declares signatory_rotation
           # explicitly via [[test]], so Cargo checks that path during manifest
           # loading; postgres-tests also compiles this target.
@@ -593,7 +588,6 @@
               cargo build --profile ci ${examplesCargoArgs}
             '';
             ffi = mkDepsCiLayer "ffi" ''
-              cargo build --profile ci -p cdk-ffi --bins --lib
               cargo build --profile ci -p cdk-ffi-python --bins --lib
               cargo build --profile ci -p cdk-ffi-dart --bins --lib
               cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
@@ -768,56 +762,6 @@
         # ========================================
         # Language binding derivations
         # ========================================
-
-        # Python FFI bindings: builds cdk-ffi cdylib + generates Python module
-        pythonBindings = craneLib.mkCargoDerivation (
-          commonCraneArgs
-          // {
-            pname = "cdk-python-bindings";
-            CARGO_PROFILE = "ci";
-            cargoArtifacts = ciDepsLayers.ffi;
-            buildPhaseCargoCommand = ''
-              LIB_EXT="${if isDarwin then "dylib" else "so"}"
-
-              # Build both libcdk_ffi and uniffi-bindgen in one ci-profile pass
-              cargo build --profile ci -p cdk-ffi --bins --lib
-
-              # Generate Python bindings without recompiling in debug mode
-              ./target/ci/uniffi-bindgen generate \
-                --library "target/ci/libcdk_ffi.$LIB_EXT" \
-                --language python \
-                --out-dir target/bindings/python \
-                --no-format
-            '';
-            doCheck = false;
-            installPhaseCommand = ''
-              LIB_EXT="${if isDarwin then "dylib" else "so"}"
-              mkdir -p $out
-              cp target/bindings/python/*.py $out/
-              cp "target/ci/libcdk_ffi.$LIB_EXT" $out/
-            '';
-            doInstallCargoArtifacts = false;
-          }
-        );
-
-        # Offline FFI Python tests (reuses cached pythonBindings without rebuilding Rust)
-        ffiTests =
-          pkgs.runCommand "cdk-ffi-tests"
-            {
-              nativeBuildInputs = [ pkgs.python3 ];
-            }
-            ''
-              mkdir -p work/target/bindings/python work/crates/cdk-ffi
-              cp -r ${pythonBindings}/* work/target/bindings/python/
-              chmod -R u+w work/target/bindings/python
-              cp -r ${./crates/cdk-ffi/tests} work/crates/cdk-ffi/tests
-              cd work
-              python3 crates/cdk-ffi/tests/test_transactions.py
-              python3 crates/cdk-ffi/tests/test_kvstore.py
-              python3 crates/cdk-ffi/tests/test_rate_limit.py
-              python3 crates/cdk-ffi/tests/test_payment_request.py
-              mkdir -p $out
-            '';
 
         # Python package bindings: builds cdk-ffi-python cdylib + generates Python module
         cdkFfiPython = craneLib.mkCargoDerivation (
@@ -1819,7 +1763,6 @@
           deps-wasm = workspaceDepsWasm;
           examples = examplesPackage;
           # Language bindings (cached cdylib + uniffi codegen)
-          python-bindings = pythonBindings;
           cdk-ffi-python = cdkFfiPython;
           dart-bindings = dartBindings;
           kotlin-bindings = kotlinBindings;
@@ -1953,9 +1896,6 @@
 
             # Strict docs check
             strict-docs = strictDocs;
-
-            # FFI Python tests
-            ffi-tests = ffiTests;
           }
           # Tests that need a live PostgreSQL server. The server runs inside the
           # build sandbox, whose private network namespace keeps its fixed port
@@ -2096,10 +2036,9 @@
                   + pgShellHook
                   + ''
                     echo "FFI development shell"
-                    echo "  just ffi-test        - Run Python FFI tests"
-                    echo "  just ffi-dev-python  - Launch Python REPL with CDK FFI"
                     echo "  just binding-python  - Build the Python wheel"
-                    echo "  just test-python     - Test the Python wheel"
+                    echo "  just test-python     - Test the Python wheel (alias: just ffi-test)"
+                    echo "  just ffi-dev-python  - Launch Python REPL with CDK FFI"
                   '';
                 buildInputs = baseBuildInputs ++ [
                   stable_toolchain

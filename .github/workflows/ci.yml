@@ -186,7 +186,7 @@ jobs:
         id: groups
         run: |
           examples=$(nix eval .#checks.x86_64-linux --apply 'attrs: builtins.filter (n: builtins.substring 0 8 n == "example-") (builtins.attrNames attrs)' --json)
-          checks=$(nix eval .#checks.x86_64-linux --apply 'attrs: builtins.filter (n: n != "pr-unit-tests" && n != "pr-feature-tests" && n != "pre-commit-check" && n != "workspace-clippy-all-targets" && n != "doc-tests" && n != "strict-docs" && n != "ffi-tests" && n != "postgres-tests" && builtins.substring 0 8 n != "example-" && builtins.substring 0 5 n != "msrv-" && builtins.substring 0 5 n != "wasm-") (builtins.attrNames attrs)' --json)
+          checks=$(nix eval .#checks.x86_64-linux --apply 'attrs: builtins.filter (n: n != "pr-unit-tests" && n != "pr-feature-tests" && n != "pre-commit-check" && n != "workspace-clippy-all-targets" && n != "doc-tests" && n != "strict-docs" && n != "postgres-tests" && builtins.substring 0 8 n != "example-" && builtins.substring 0 5 n != "msrv-" && builtins.substring 0 5 n != "wasm-") (builtins.attrNames attrs)' --json)
           msrv_checks=$(nix eval .#checks.x86_64-linux --apply 'attrs: builtins.filter (n: builtins.substring 0 5 n == "msrv-") (builtins.attrNames attrs)' --json)
           wasm_checks=$(nix eval .#checks.x86_64-linux --apply 'attrs: builtins.filter (n: builtins.substring 0 5 n == "wasm-") (builtins.attrNames attrs)' --json)
           # PRs retain workspace unit tests and core feature boundaries. Other
@@ -733,23 +733,25 @@ jobs:
           nix build .#deps-ci-doc-tests --no-link --print-out-paths >> "$RUNNER_TEMP/cdk-cache-paths.txt"
           nix shell .#attic-client --command misc/attic_push.sh "$RUNNER_TEMP/cdk-cache-paths.txt"
 
-  ffi-tests:
-    name: "FFI Python tests"
+  python-binding-tests:
+    name: "Python binding tests"
     runs-on: self-hosted
     timeout-minutes: 30
     needs: pre-commit-checks
     steps:
       - name: checkout
         uses: actions/checkout@v5
-      - name: Build Python bindings and run offline FFI tests
+      - name: Build native library and generate bindings
         run: |
           set -euo pipefail
-          nix build -L .#checks.x86_64-linux.ffi-tests --no-link --print-out-paths > "$RUNNER_TEMP/cdk-cache-paths.txt"
-          result=$(nix build -L .#python-bindings --no-link --print-out-paths | tee -a "$RUNNER_TEMP/cdk-cache-paths.txt")
-          echo "CDK_FFI_BINDINGS_DIR=$result" >> "$GITHUB_ENV"
-      - name: Run live Python FFI tests
-        run: nix develop --fallback -i -k CDK_FFI_BINDINGS_DIR -L .#ffi --command just ffi-test-live-python
-      - name: Push FFI dependency layer and bindings to Attic
+          result=$(nix build -L .#cdk-ffi-python --print-out-paths --no-link | tee "$RUNNER_TEMP/cdk-cache-paths.txt")
+          echo "CDK_PYTHON_BINDINGS_DIR=$result" >> "$GITHUB_ENV"
+      - name: Build the wheel and test it
+        env:
+          CDK_PYTHON_TEST_MINT_URL: https://testnut.cashudevkit.org
+          CDK_PYTHON_MINT_SETTLEMENT_DELAY_SECONDS: "5"
+        run: nix develop --fallback -i -k CDK_PYTHON_BINDINGS_DIR -k CDK_PYTHON_TEST_MINT_URL -k CDK_PYTHON_MINT_SETTLEMENT_DELAY_SECONDS -L .#ffi --command just test-python
+      - name: Push FFI dependency layer and Python bindings to Attic
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         env:
@@ -767,29 +769,6 @@ jobs:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
         run: misc/attic_push_devshells.sh ffi
-
-  python-binding-tests:
-    name: "Python binding tests"
-    runs-on: self-hosted
-    timeout-minutes: 30
-    needs: pre-commit-checks
-    steps:
-      - name: checkout
-        uses: actions/checkout@v5
-      - name: Build native library and generate bindings
-        run: |
-          set -euo pipefail
-          result=$(nix build -L .#cdk-ffi-python --print-out-paths --no-link | tee "$RUNNER_TEMP/cdk-cache-paths.txt")
-          echo "CDK_PYTHON_BINDINGS_DIR=$result" >> "$GITHUB_ENV"
-      - name: Build the wheel and test it
-        run: nix develop --fallback -i -k CDK_PYTHON_BINDINGS_DIR -L .#ffi --command just test-python
-      - name: Push Python bindings to Attic
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        continue-on-error: true
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
-        run: nix shell .#attic-client --command misc/attic_push.sh "$RUNNER_TEMP/cdk-cache-paths.txt"
 
   dart-binding-tests:
     name: "Dart binding tests"
@@ -920,7 +899,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [pr-history, pre-commit-checks, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, ffi-tests, python-binding-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
+    needs: [pr-history, pre-commit-checks, fuzz-check, quick-check, discover_ci_groups, examples, clippy-and-test, build-itest-binaries, postgres-tests, supabase-tests, redis-tests, regtest-ln-itest, regtest-onchain-itest, fake-mint-itest, pure-itest, payment-processor-itests, msrv-build, check-wasm, fake-mint-auth-itest, docs, python-binding-tests, dart-binding-tests, kotlin-binding-tests, go-binding-tests, swift-binding-tests]
     steps:
       - name: Verify required jobs
         uses: actions/github-script@v8

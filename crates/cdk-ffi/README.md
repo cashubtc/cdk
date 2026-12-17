@@ -44,8 +44,9 @@ just ffi-generate python --debug
 just ffi-dev-python    # Generates bindings and opens Python REPL with cdk_ffi loaded
 
 # Test bindings
-just ffi-test-python   # Test Python bindings import
-just ffi-test-live-python # Run live Python test against testnut.cashudevkit.org
+just test-python       # Build the Python wheel and run offline pytest suite
+just ffi-test-python   # Test raw Python bindings import
+just ffi-test-live-python # Run live Python tests against testnut.cashudevkit.org
 ```
 
 ## Quick Start
@@ -61,10 +62,10 @@ just ffi-dev-python
 
 ## Live Tests
 
-The live Python test in `tests/test_live_async_onchain_melt.py` covers
-`PreparedMelt.confirm_prefer_async()`, immediate and pending melt outcomes,
-`PendingMelt.wait()`, and `Wallet.finalize_pending_melts()` against
-`https://testnut.cashudevkit.org`.
+The live Python test in `bindings/python/tests/test_live_async_onchain_melt.py`
+covers `PreparedMelt.confirm_prefer_async()`, immediate and pending melt
+outcomes, `PendingMelt.wait()`, and `Wallet.finalize_pending_melts()` against
+`https://testnut.cashudevkit.org` (or `CDK_PYTHON_TEST_MINT_URL`).
 
 ## Language Packages
 
@@ -98,4 +99,5 @@ and returns `nostrWaitInfo`. The FFI object does not expose a receive loop.
 mint policies, HTTP or no transport, supported methods/fees, and P2PK/multisig
 or HTLC conditions. Core validation errors propagate through FFI. See the
 [migration notes](../../docs/migrations/v0.19.md) for Rust API changes and the
-[test guide](tests/README.md#payment-request-tests) for binding coverage.
+[Python binding tests](../../bindings/python/tests/test_payment_request.py) for
+binding coverage.
