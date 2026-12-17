@@ -71,6 +71,14 @@ async def test_wallet_db_keyset_counter(wallet_db):
     assert await wallet_db.increment_keyset_counter(keyset_id, 5) == 6
     assert await wallet_db.increment_keyset_counter(keyset_id, 0) == 6
 
+    assert await wallet_db.advance_keyset_counter(keyset_id, 4) == 6
+    assert await wallet_db.advance_keyset_counter(keyset_id, 20) == 20
+    advanced = await asyncio.gather(
+        *(wallet_db.advance_keyset_counter(keyset_id, 50) for _ in range(8))
+    )
+    assert advanced == [50] * 8, advanced
+    assert await wallet_db.increment_keyset_counter(keyset_id, 0) == 50
+
 
 async def test_wallet_db_derivation_counter(wallet_db):
     assert await wallet_db.increment_derivation_counter("nut20_quote", 1) == 1
