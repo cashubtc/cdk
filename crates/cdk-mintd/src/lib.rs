@@ -671,8 +671,15 @@ fn validate_listen_config(settings: &config::Settings) -> Result<()> {
 /// settings it ignores. `run_mintd_from_database` calls this after the tracing
 /// guard exists, because validation runs before any subscriber.
 fn warn_ignored_signatory_settings(settings: &config::Settings) {
+    for warning in ignored_signatory_warnings(settings) {
+        tracing::warn!("{warning}");
+    }
+}
+
+fn ignored_signatory_warnings(settings: &config::Settings) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
     if settings.enabled_signatory().is_none() {
-        return;
+        return warnings;
     }
 
     if settings
@@ -680,18 +687,19 @@ fn warn_ignored_signatory_settings(settings: &config::Settings) {
         .keyset_refresh_interval_ms
         .is_some_and(|interval_ms| interval_ms > 0)
     {
-        tracing::warn!(
+        warnings.push(
             "[info].keyset_refresh_interval_ms has no effect with a remote signatory; \
-             set --keyset-refresh-interval-ms on the signatory process instead"
+             set --keyset-refresh-interval-ms on the signatory process instead",
         );
     }
 
     if settings.info.keyset_rotation_interval_seconds > 0 {
-        tracing::warn!(
+        warnings.push(
             "[info].keyset_rotation_interval_seconds is ignored with a remote [signatory]; \
-             configure rotation on the signatory host with --rotation-interval-secs"
+             configure rotation on the signatory host with --rotation-interval-secs",
         );
     }
+    warnings
 }
 
 fn validate_signing_config(settings: &config::Settings) -> Result<()> {
@@ -3030,12 +3038,8 @@ pub async fn run_mintd_from_database(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::{self, Write};
-    use std::sync::Mutex;
 
     use cdk::nuts::{CurrencyUnit, MintMethodSettings, PaymentMethod};
-    use tracing::subscriber;
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
 
@@ -4014,79 +4018,44 @@ engine = "sqlite"
             .expect("the embedded signatory honours the interval and needs a local secret");
     }
 
-    /// A scoped subscriber keeps the capture buffer out of the global
-    /// dispatcher, which another test can hold.
-    fn captured_signatory_warnings(settings: &config::Settings) -> String {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .without_time()
-            .finish();
-        subscriber::with_default(subscriber, || warn_ignored_signatory_settings(settings));
-        logs.output()
-    }
-
-    #[derive(Clone, Default)]
-    struct CapturedLogs {
-        buffer: Arc<Mutex<Vec<u8>>>,
-    }
-
-    impl CapturedLogs {
-        fn output(&self) -> String {
-            String::from_utf8(self.buffer.lock().expect("lock").clone()).expect("utf8")
-        }
-    }
-
-    impl Write for CapturedLogs {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.buffer.lock().expect("lock").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
     #[test]
-    fn a_rotation_interval_with_a_remote_signatory_warns() {
-        let mut settings = remote_signatory_settings(3600);
-        settings.info.keyset_refresh_interval_ms = Some(500);
+    fn a_remote_signatory_warns_for_each_positive_interval() {
+        let rotation = "[info].keyset_rotation_interval_seconds is ignored";
+        let refresh = "[info].keyset_refresh_interval_ms has no effect";
+        for (seconds, millis, expected) in [
+            (3600, None, vec![rotation]),
+            (3600, Some(0), vec![rotation]),
+            (0, Some(500), vec![refresh]),
+            (3600, Some(500), vec![rotation, refresh]),
+        ] {
+            let mut settings = remote_signatory_settings(seconds);
+            settings.info.keyset_refresh_interval_ms = millis;
 
-        let output = captured_signatory_warnings(&settings);
-
-        assert!(
-            output.contains("[info].keyset_rotation_interval_seconds is ignored"),
-            "the rotation interval needs a warning: {output}"
-        );
-        assert!(
-            output.contains("[info].keyset_refresh_interval_ms has no effect"),
-            "the refresh interval needs a warning: {output}"
-        );
+            let warnings = ignored_signatory_warnings(&settings);
+            assert_eq!(warnings.len(), expected.len());
+            for prefix in expected {
+                assert!(
+                    warnings.iter().any(|warning| warning.starts_with(prefix)),
+                    "missing {prefix} in {warnings:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn an_embedded_signatory_or_an_interval_of_zero_stays_quiet() {
-        assert!(captured_signatory_warnings(&remote_signatory_settings(0)).is_empty());
+        assert!(ignored_signatory_warnings(&remote_signatory_settings(0)).is_empty());
 
         let mut disabled = remote_signatory_settings(3600);
         disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
             enabled: false,
             ..signatory
         });
-        assert!(captured_signatory_warnings(&disabled).is_empty());
+        assert!(ignored_signatory_warnings(&disabled).is_empty());
 
         let mut absent = remote_signatory_settings(3600);
         absent.signatory = None;
-        assert!(captured_signatory_warnings(&absent).is_empty());
+        assert!(ignored_signatory_warnings(&absent).is_empty());
     }
 
     #[test]
