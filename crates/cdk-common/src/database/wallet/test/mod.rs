@@ -24,6 +24,8 @@ use crate::wallet::{
     TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
 };
 
+const ABOVE_I32_MAX: u64 = i32::MAX as u64 + 1;
+
 /// Generate a unique test ID
 fn unique_id() -> String {
     format!("test-{}", uuid::Uuid::now_v7())
@@ -1241,6 +1243,119 @@ where
         .await
         .unwrap();
     assert!(empty_combined.is_empty());
+}
+
+// =============================================================================
+// Integer Range Tests
+// =============================================================================
+
+/// Test amounts, fees and timestamps above the signed 32-bit range round-trip
+pub async fn values_above_i32_max<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+
+    let mint_info = MintInfo {
+        time: Some(ABOVE_I32_MAX),
+        ..MintInfo::default()
+    };
+    db.add_mint(mint_url.clone(), Some(mint_info))
+        .await
+        .unwrap();
+    let mint_info = db.get_mint(mint_url.clone()).await.unwrap().unwrap();
+    assert_eq!(mint_info.time, Some(ABOVE_I32_MAX));
+
+    let keyset = KeySetInfo {
+        input_fee_ppk: ABOVE_I32_MAX,
+        final_expiry: Some(ABOVE_I32_MAX + 1),
+        ..test_keyset_info(keyset_id, &mint_url)
+    };
+    db.add_mint_keysets(mint_url.clone(), vec![keyset.clone()])
+        .await
+        .unwrap();
+    assert_eq!(db.get_keyset_by_id(&keyset_id).await.unwrap(), Some(keyset));
+
+    let mint_quote = MintQuote {
+        amount: Some(Amount::from(ABOVE_I32_MAX)),
+        expiry: ABOVE_I32_MAX + 1,
+        amount_paid: Amount::from(ABOVE_I32_MAX + 2),
+        amount_issued: Amount::from(ABOVE_I32_MAX + 3),
+        ..test_mint_quote(mint_url.clone())
+    };
+    db.add_mint_quote(mint_quote.clone()).await.unwrap();
+    let stored = db.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.amount, mint_quote.amount);
+    assert_eq!(stored.expiry, mint_quote.expiry);
+    assert_eq!(stored.amount_paid, mint_quote.amount_paid);
+    assert_eq!(stored.amount_issued, mint_quote.amount_issued);
+
+    let melt_quote = MeltQuote {
+        amount: Amount::from(ABOVE_I32_MAX),
+        fee_reserve: Amount::from(ABOVE_I32_MAX + 1),
+        expiry: ABOVE_I32_MAX + 2,
+        ..test_melt_quote()
+    };
+    db.add_melt_quote(melt_quote.clone()).await.unwrap();
+    let stored = db.get_melt_quote(&melt_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.amount, melt_quote.amount);
+    assert_eq!(stored.fee_reserve, melt_quote.fee_reserve);
+    assert_eq!(stored.expiry, melt_quote.expiry);
+
+    let proofs = vec![
+        test_proof_info(keyset_id, ABOVE_I32_MAX, mint_url.clone()),
+        test_proof_info(keyset_id, ABOVE_I32_MAX, mint_url.clone()),
+    ];
+    db.update_proofs(proofs, vec![]).await.unwrap();
+    let stored = db.get_proofs(None, None, None, None).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|info| info.proof.amount)
+            .collect::<Vec<_>>(),
+        vec![Amount::from(ABOVE_I32_MAX); 2]
+    );
+    assert_eq!(
+        db.get_balance(None, None, None).await.unwrap(),
+        2 * ABOVE_I32_MAX
+    );
+
+    let transaction = Transaction {
+        amount: Amount::from(ABOVE_I32_MAX),
+        fee: Amount::from(ABOVE_I32_MAX + 1),
+        timestamp: ABOVE_I32_MAX + 2,
+        ..test_transaction(mint_url, TransactionDirection::Outgoing)
+    };
+    db.add_transaction(transaction.clone()).await.unwrap();
+    let stored = db.get_transaction(transaction.id()).await.unwrap().unwrap();
+    assert_eq!(stored.amount, transaction.amount);
+    assert_eq!(stored.fee, transaction.fee);
+    assert_eq!(stored.timestamp, transaction.timestamp);
+}
+
+/// Test mint-assigned fee choices above the signed 32-bit range round-trip
+pub async fn quote_fee_choices_above_i32_max<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_quote = MintQuote {
+        estimated_blocks: Some(u32::MAX),
+        ..test_mint_quote(test_mint_url())
+    };
+    db.add_mint_quote(mint_quote.clone()).await.unwrap();
+    let stored = db.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.estimated_blocks, mint_quote.estimated_blocks);
+
+    let melt_quote = MeltQuote {
+        estimated_blocks: Some(u32::MAX),
+        fee_index: Some(u32::MAX - 1),
+        ..test_melt_quote()
+    };
+    db.add_melt_quote(melt_quote.clone()).await.unwrap();
+    let stored = db.get_melt_quote(&melt_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.estimated_blocks, melt_quote.estimated_blocks);
+    assert_eq!(stored.fee_index, melt_quote.fee_index);
 }
 
 // =============================================================================
@@ -2590,6 +2705,7 @@ macro_rules! wallet_db_test {
             filter_proofs_by_unit,
             filter_proofs_by_state,
             update_proofs_large_batch,
+            values_above_i32_max,
             get_balance,
             get_balance_by_state,
             get_balance_with_keyset_filter,

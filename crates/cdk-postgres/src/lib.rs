@@ -685,4 +685,185 @@ mod test {
             .await
             .expect("drop schema");
     }
+
+    /// Reverts a widening migration and stores rows, so that reopening the database upgrades them.
+    async fn store_int4_rows(
+        client: &Client,
+        schema: &str,
+        name: &str,
+        migration: &str,
+        rows: &str,
+    ) -> Vec<String> {
+        client
+            .batch_execute(&format!(
+                r#"SET search_path TO "{schema}"; {} DELETE FROM migrations WHERE name = '{name}'; {rows}"#,
+                migration.replace("BIGINT", "INTEGER")
+            ))
+            .await
+            .expect("store rows in int4 columns");
+        altered_rows(client, schema, migration).await
+    }
+
+    async fn altered_rows(client: &Client, schema: &str, migration: &str) -> Vec<String> {
+        let mut altered = Vec::new();
+        for table in migration
+            .lines()
+            .filter_map(|line| line.strip_prefix("ALTER TABLE "))
+        {
+            let rows = client
+                .query(
+                    &format!(r#"SELECT t::text FROM "{schema}"."{table}" t ORDER BY 1"#),
+                    &[],
+                )
+                .await
+                .expect("read rows");
+            assert!(!rows.is_empty(), "{table} has no rows to upgrade");
+            altered.extend(
+                rows.iter()
+                    .map(|row| format!("{table} {}", row.get::<_, &str>(0))),
+            );
+        }
+        altered
+    }
+
+    async fn int4_columns(client: &Client, schema: &str) -> Vec<String> {
+        let mut columns: Vec<String> = client
+            .query(
+                "SELECT table_name || '.' || column_name FROM information_schema.columns
+                 WHERE table_schema = $1 AND data_type = 'integer'",
+                &[&schema],
+            )
+            .await
+            .expect("list int4 columns")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        columns.sort();
+        columns
+    }
+
+    #[tokio::test]
+    async fn widening_mint_columns_keeps_stored_rows() {
+        const NAME: &str = "20261212000000_widen_mint_integer_columns.sql";
+        const MIGRATION: &str = include_str!("../../cdk-sql-common/src/mint/migrations/postgres/20261212000000_widen_mint_integer_columns.sql");
+        const ROWS: &str = "
+            INSERT INTO keyset (id, unit, active, valid_from, valid_to, derivation_path, input_fee_ppk)
+                VALUES ('k', 'sat', TRUE, 1, 2147483647, 'm', 2);
+            INSERT INTO mint_quote (id, unit, request, amount, amount_paid, amount_issued, expiry, created_time)
+                VALUES ('q', 'sat', 'r', 1, 2, 3, 4, 2147483647);
+            INSERT INTO mint_quote_payments (quote_id, payment_id, amount, timestamp)
+                VALUES ('q', 'p', 1, 2147483647);
+            INSERT INTO mint_quote_issued (quote_id, amount, timestamp)
+                VALUES ('q', 1, 2147483647);
+            INSERT INTO melt_quote (id, unit, request, amount, fee_reserve, expiry, created_time, paid_time, estimated_blocks, selected_fee_index)
+                VALUES ('m', 'sat', 'r', 1, 2, 3, 4, 5, 6, 2147483647);
+            INSERT INTO melt_request (quote_id, inputs_amount, inputs_fee)
+                VALUES ('m', 1, 2147483647);
+            INSERT INTO proof (y, amount, keyset_id, secret, c, state, quote_id, created_time)
+                VALUES ('y', 1, 'k', 's', 'c', 'SPENT', 'm', 2147483647);
+            INSERT INTO blind_signature (blinded_message, amount, keyset_id, c, quote_id, created_time, signed_time)
+                VALUES ('b', 1, 'k', 'c', 'm', 2, 2147483647);";
+
+        let schema = format!("test_widen_mint_{}", uuid::Uuid::new_v4().simple());
+        provide_mint_db(schema.clone()).await;
+        let client = raw_client().await;
+        let stored = store_int4_rows(&client, &schema, NAME, MIGRATION, ROWS).await;
+
+        provide_mint_db(schema.clone()).await;
+
+        assert_eq!(altered_rows(&client, &schema, MIGRATION).await, stored);
+        assert_eq!(
+            int4_columns(&client, &schema).await,
+            [
+                "blind_signature.order_index",
+                "keyset.derivation_path_index",
+                "keyset_epoch.id",
+                "mint_quote_issued.id",
+                "mint_quote_payments.id",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn widening_auth_columns_keeps_stored_rows() {
+        const NAME: &str = "20261212000000_widen_auth_integer_columns.sql";
+        const MIGRATION: &str = include_str!("../../cdk-sql-common/src/mint/auth/migrations/postgres/20261212000000_widen_auth_integer_columns.sql");
+        const ROWS: &str = "
+            INSERT INTO keyset (id, unit, active, valid_from, valid_to, derivation_path, derivation_path_index)
+                VALUES ('k', 'auth', TRUE, 1, 2147483647, 'm', 0);
+            INSERT INTO blind_signature (blinded_message, amount, keyset_id, c)
+                VALUES ('b', 2147483647, 'k', 'c');";
+
+        let schema = format!("test_widen_auth_{}", uuid::Uuid::new_v4().simple());
+        let db_url = format!("{} schema={schema}", test_db_url());
+        MintPgAuthDatabase::new(db_url.as_str())
+            .await
+            .expect("database");
+        let client = raw_client().await;
+        let stored = store_int4_rows(&client, &schema, NAME, MIGRATION, ROWS).await;
+
+        MintPgAuthDatabase::new(db_url.as_str())
+            .await
+            .expect("upgraded database");
+
+        assert_eq!(altered_rows(&client, &schema, MIGRATION).await, stored);
+        assert_eq!(
+            int4_columns(&client, &schema).await,
+            ["keyset.derivation_path_index"]
+        );
+    }
+
+    #[tokio::test]
+    async fn widening_wallet_columns_keeps_stored_rows() {
+        const NAME: &str = "20261212000000_widen_wallet_integer_columns.sql";
+        const MIGRATION: &str = include_str!("../../cdk-sql-common/src/wallet/migrations/postgres/20261212000000_widen_wallet_integer_columns.sql");
+        const ROWS: &str = "
+            INSERT INTO mint (mint_url, mint_time)
+                VALUES ('u', 2147483647);
+            INSERT INTO keyset (id, mint_url, unit, active, input_fee_ppk, final_expiry)
+                VALUES ('k', 'u', 'sat', TRUE, 1, 2147483647);
+            INSERT INTO mint_quote (id, mint_url, unit, request, state, amount, amount_paid, amount_issued, expiry, estimated_blocks)
+                VALUES ('q', 'u', 'sat', 'r', 'PAID', 1, 2, 3, 4, 2147483647);
+            INSERT INTO melt_quote (id, unit, request, amount, fee_reserve, expiry, estimated_blocks, fee_index)
+                VALUES ('m', 'sat', 'r', 1, 2, 3, 4, 2147483647);
+            INSERT INTO proof (y, mint_url, state, unit, amount, keyset_id, secret, c)
+                VALUES ('y', 'u', 'UNSPENT', 'sat', 2147483647, 'k', 's', 'c');
+            INSERT INTO transactions (id, mint_url, direction, unit, amount, fee, timestamp)
+                VALUES ('t', 'u', 'Incoming', 'sat', 1, 2, 2147483647);";
+
+        let schema = format!("test_widen_wallet_{}", uuid::Uuid::new_v4().simple());
+        provide_wallet_db(schema.clone()).await;
+        let client = raw_client().await;
+        let stored = store_int4_rows(&client, &schema, NAME, MIGRATION, ROWS).await;
+
+        provide_wallet_db(schema.clone()).await;
+
+        assert_eq!(altered_rows(&client, &schema, MIGRATION).await, stored);
+        assert_eq!(
+            int4_columns(&client, &schema).await,
+            [
+                "key.keyset_u32",
+                "keyset.keyset_u32",
+                "keyset_counter.counter",
+                "melt_quote.version",
+                "mint_quote.version",
+                "p2pk_signing_key.derivation_index",
+                "proof.derivation_index",
+                "transaction_ys.position",
+                "wallet_sagas.version",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wallet_quote_fee_choices_above_i32_max() {
+        let test_id = format!(
+            "test_wallet_quote_fee_choices_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        cdk_common::database::wallet::test::quote_fee_choices_above_i32_max(
+            provide_wallet_db(test_id).await,
+        )
+        .await;
+    }
 }
