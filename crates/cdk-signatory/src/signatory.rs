@@ -77,6 +77,8 @@ pub struct SignatoryKeySet {
     pub issuer_version: Option<IssuerVersion>,
     /// Version is the derivation_path_index
     pub version: u32,
+    /// Creation time of the keyset (unix timestamp), `None` from older remote signatories
+    pub valid_from: Option<u64>,
 }
 
 impl SignatoryKeySet {
@@ -123,7 +125,7 @@ impl From<SignatoryKeySet> for MintKeySetInfo {
             amounts: val.amounts,
             final_expiry: val.final_expiry,
             issuer_version: val.issuer_version,
-            valid_from: 0,
+            valid_from: val.valid_from.unwrap_or(0),
         }
     }
 }
@@ -143,6 +145,7 @@ impl From<&(MintKeySetInfo, MintKeySet)> for SignatoryKeySet {
             version: info.derivation_path_index.unwrap_or(1),
             final_expiry: info.final_expiry,
             issuer_version: info.issuer_version.clone(),
+            valid_from: Some(info.valid_from),
         }
     }
 }
@@ -225,6 +228,7 @@ mod tests {
             final_expiry,
             issuer_version: None,
             version: 0,
+            valid_from: None,
         }
     }
 
@@ -278,7 +282,7 @@ mod tests {
             id: key.id,
             unit: CurrencyUnit::Sat,
             active: true,
-            valid_from: 0,
+            valid_from: 333,
             derivation_path: path,
             derivation_path_index: Some(1),
             amounts: vec![1, 2, 4, 8],
@@ -298,6 +302,11 @@ mod tests {
             keyset.final_expiry,
             Some(111),
             "final_expiry must come from the keyset info, not the cached key"
+        );
+        assert_eq!(
+            keyset.valid_from,
+            Some(333),
+            "valid_from must come from the keyset info"
         );
     }
 }
