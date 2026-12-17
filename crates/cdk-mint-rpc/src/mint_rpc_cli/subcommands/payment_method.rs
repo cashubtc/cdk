@@ -1,12 +1,13 @@
 use anyhow::Result;
+use cdk_common::terminal::escape_control;
 use clap::Args;
 use tonic::transport::Channel;
 use tonic::Request;
 
 use crate::payment_method::payment_method_service_client::PaymentMethodServiceClient;
 use crate::payment_method::{
-    Bolt11MeltMethodOptions, Bolt11MintMethodOptions, UpdateDisabledRequest,
-    UpdateMeltMethodRequest, UpdateMintMethodRequest,
+    Bolt11MeltMethodOptions, Bolt11MintMethodOptions, ListPaymentBackendsRequest,
+    UpdateDisabledRequest, UpdateMeltMethodRequest, UpdateMintMethodRequest,
 };
 
 /// Command to update the settings of a mint (NUT-04) payment method
@@ -212,6 +213,27 @@ pub async fn update_disabled(
 
     println!("Minting disabled: {}", response.mint_disabled);
     println!("Melting disabled: {}", response.melt_disabled);
+
+    Ok(())
+}
+
+/// Prints each payment backend of the mint and the units and methods it serves.
+pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Channel>) -> Result<()> {
+    let response = client
+        .list_payment_backends(Request::new(ListPaymentBackendsRequest {}))
+        .await?
+        .into_inner();
+
+    for (index, backend) in response.backends.iter().enumerate() {
+        println!("backend {}", index + 1);
+        for served in &backend.serves {
+            println!(
+                "  {} {}",
+                escape_control(&served.unit),
+                escape_control(&served.method)
+            );
+        }
+    }
 
     Ok(())
 }

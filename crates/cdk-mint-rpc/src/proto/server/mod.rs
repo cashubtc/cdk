@@ -428,5 +428,12 @@ mod tests {
         )
         .await
         .expect("keyset totals read should remain available");
+
+        PaymentMethodService::list_payment_backends(
+            &server,
+            Request::new(crate::payment_method::ListPaymentBackendsRequest {}),
+        )
+        .await
+        .expect("payment backends read should remain available");
     }
 }

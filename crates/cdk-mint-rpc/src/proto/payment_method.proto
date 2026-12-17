@@ -10,6 +10,8 @@ service PaymentMethodService {
     rpc UpdateMeltMethod(UpdateMeltMethodRequest) returns (UpdateMeltMethodResponse) {}
     // Enables or disables minting and melting for the whole mint.
     rpc UpdateDisabled(UpdateDisabledRequest) returns (UpdateDisabledResponse) {}
+    // Lists the payment backends of the mint and the units and methods each serves.
+    rpc ListPaymentBackends(ListPaymentBackendsRequest) returns (ListPaymentBackendsResponse) {}
 }
 
 // Options of a bolt11 mint (NUT-04) payment method. Setting options on any
@@ -124,3 +126,25 @@ message UpdateMeltMethodResponse {
     optional string method_name = 6;
 }
 
+message ListPaymentBackendsRequest {
+}
+
+// One unit and payment method a backend serves. Its limits and options are in
+// the mint's NUT-04 and NUT-05 settings for the same pair.
+message ServedMethod {
+    // Currency unit, e.g. "sat".
+    string unit = 1;
+    // Payment method, e.g. "bolt11".
+    string method = 2;
+}
+
+message PaymentBackend {
+    // Every unit and method the backend serves, ordered by unit, then method.
+    repeated ServedMethod serves = 1;
+}
+
+message ListPaymentBackendsResponse {
+    // One entry per backend, ordered by its first unit and method. A node set
+    // up separately for each unit, as mintd does, is listed once per unit.
+    repeated PaymentBackend backends = 1;
+}

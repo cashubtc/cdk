@@ -274,6 +274,31 @@ impl PaymentMethodService for MintRPCServer {
             },
         ))
     }
+
+    /// Lists the payment backends of the mint and the units and methods each serves
+    async fn list_payment_backends(
+        &self,
+        _request: Request<crate::payment_method::ListPaymentBackendsRequest>,
+    ) -> Result<Response<crate::payment_method::ListPaymentBackendsResponse>, Status> {
+        let backends = self
+            .mint
+            .get_payment_processors()
+            .into_iter()
+            .map(|(_, keys)| crate::payment_method::PaymentBackend {
+                serves: keys
+                    .into_iter()
+                    .map(|key| crate::payment_method::ServedMethod {
+                        unit: key.unit.to_string(),
+                        method: key.method.to_string(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        Ok(Response::new(
+            crate::payment_method::ListPaymentBackendsResponse { backends },
+        ))
+    }
 }
 
 impl From<MintMethodSettings> for crate::payment_method::UpdateMintMethodResponse {
@@ -554,6 +579,29 @@ mod tests {
         let info = server.mint.mint_info().await.unwrap();
         assert!(info.nuts.nut04.disabled);
         assert!(info.nuts.nut05.disabled);
+    }
+
+    #[tokio::test]
+    async fn test_payment_method_service_list_payment_backends_reports_served_methods() {
+        let server = create_test_rpc_server().await;
+
+        let response = PaymentMethodService::list_payment_backends(
+            &server,
+            Request::new(crate::payment_method::ListPaymentBackendsRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(
+            response.backends,
+            vec![crate::payment_method::PaymentBackend {
+                serves: vec![crate::payment_method::ServedMethod {
+                    unit: "sat".to_owned(),
+                    method: "bolt11".to_owned(),
+                }],
+            }]
+        );
     }
 
     #[tokio::test]
