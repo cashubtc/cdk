@@ -7,6 +7,7 @@ use cdk_common::{Id, KeySet, ProofId, State};
 use super::{firehose::proof_hash, Mint};
 use crate::Error;
 
+pub(super) mod redemption;
 #[cfg(not(target_arch = "wasm32"))]
 mod replication;
 #[cfg(not(target_arch = "wasm32"))]

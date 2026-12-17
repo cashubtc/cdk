@@ -16,6 +16,7 @@ pub struct Initial {
 /// After successful setup, the saga transitions to this state.
 /// Only the `sign_outputs` method is available.
 pub struct SetupComplete {
+    pub issuers: Vec<cdk_common::mint_url::MintUrl>,
     pub blinded_messages: Vec<BlindedMessage>,
     pub blinded_secrets: Vec<DhkePoint>,
     pub ys: Vec<ProofId>,

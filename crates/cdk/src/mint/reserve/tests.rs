@@ -12,7 +12,7 @@ use serde_json::json;
 use super::*;
 use crate::mint::{FirehoseDelegate, FirehoseEnrollment, MintBuilder, MintMeltLimits};
 use crate::nuts::{MintQuoteBolt11Request, SwapRequest};
-use crate::test_helpers::mint::mint_v3_test_proofs;
+use crate::test_helpers::mint::{issue_v3_test_proofs, sign_v3_inputs};
 use crate::types::FeeReserve;
 
 struct Fixture {
@@ -271,9 +271,68 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
     bob.check_reserve_authority(&CurrencyUnit::Sat)
         .await
         .unwrap();
-    let (proofs, _) = mint_v3_test_proofs(&bob, 4.into()).await.unwrap();
+    let (proofs, keys, issued_quote, issued_response) =
+        issue_v3_test_proofs(&bob, 12.into()).await.unwrap();
+    let (unspent, spent): (cdk_common::Proofs, cdk_common::Proofs) = proofs
+        .into_iter()
+        .partition(|proof| proof.amount == 4.into());
+    let (secret, _) = cdk_common::secret::Secret::generate_v3();
+    let bob_id = bob.get_active_keysets()[&CurrencyUnit::Sat];
+    let change =
+        cdk_common::PreMintSecrets::from_secrets(bob_id, vec![8.into()], vec![secret]).unwrap();
+    let mut bob_swap = SwapRequest::new(spent.clone(), change.blinded_messages());
+    sign_v3_inputs(
+        &bob_swap.transaction().unwrap(),
+        bob_swap.inputs_mut(),
+        &keys,
+    )
+    .unwrap();
+    bob.process_swap_request(bob_swap).await.unwrap();
+
+    // The primary committed a state transition after Dave's last durable cursor.
+    assert_eq!(
+        dave_mint
+            .localstore
+            .mirror_cursor(&primary.issuer)
+            .await
+            .unwrap()
+            .seq,
+        -1
+    );
+    let tail = bob
+        .firehose_batch(
+            &primary.issuer,
+            cdk_common::nutxx::BatchRequest {
+                ranges: vec![cdk_common::nutxx::SequenceRange { from: 0, to: None }],
+                indexes: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.events.last().unwrap().state, cdk_common::State::Spent);
+    assert!(tail.latest > -1);
+
+    let tail_outputs = cdk_common::PreMintSecrets::from_secrets(
+        dave_mint.get_active_keysets()[&CurrencyUnit::Sat],
+        vec![8.into()],
+        vec![cdk_common::secret::Secret::generate_v3().0],
+    )
+    .unwrap();
+    let mut unread_spend = SwapRequest::new(spent, tail_outputs.blinded_messages());
+    sign_v3_inputs(
+        &unread_spend.transaction().unwrap(),
+        unread_spend.inputs_mut(),
+        &keys,
+    )
+    .unwrap();
     dave_mint.start().await.unwrap();
-    let foreign = SwapRequest::new(proofs, vec![]);
+    let (secret, _) = cdk_common::secret::Secret::generate_v3();
+    let output_id = dave_mint.get_active_keysets()[&CurrencyUnit::Sat];
+    let outputs =
+        cdk_common::PreMintSecrets::from_secrets(output_id, vec![4.into()], vec![secret]).unwrap();
+    let mut foreign = SwapRequest::new(unspent, outputs.blinded_messages());
+    sign_v3_inputs(&foreign.transaction().unwrap(), foreign.inputs_mut(), &keys).unwrap();
     assert!(matches!(
         dave_mint.process_swap_request(foreign.clone()).await,
         Err(Error::DelegationInactive)
@@ -342,6 +401,24 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
             renewed.current().unwrap(),
         )
         .unwrap();
+    // Issuance is fenced, while the exact committed outputs and quote remain readable.
+    assert_eq!(
+        bob.restore(cdk_common::RestoreRequest {
+            outputs: issued_response.outputs.clone()
+        })
+        .await
+        .unwrap(),
+        issued_response
+    );
+    let quote: cdk_common::MintQuoteBolt11Response<_> = bob
+        .check_mint_quotes(&[issued_quote], None)
+        .await
+        .unwrap()
+        .remove(0)
+        .into();
+    assert_eq!(quote.amount_issued, 12.into());
+
+    bob.stop().await.unwrap();
     let _: serde_json::Value = core.node.call("unloadwallet", &[json!("bob")]).unwrap();
     assert!(core.node.send_raw_transaction(&competing).is_err());
     let reserve_address = primary.address().unwrap();
@@ -365,6 +442,21 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
         .unwrap()
         .unwrap();
     assert!(claim.confirmed);
+    println!("funding {} height {}", primary.funding, initial.height);
+    println!(
+        "renewal {} height {}",
+        renewed.current().unwrap().outpoint,
+        renewed.current().unwrap().height
+    );
+    println!(
+        "claim {} height {}",
+        claim.outpoint,
+        core.node
+            .get_block_header_info(&claim_block)
+            .unwrap()
+            .height
+    );
+
     let received = core
         .node
         .get_tx_out(&claim.outpoint.txid, claim.outpoint.vout, Some(false))
@@ -373,7 +465,11 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
     assert_eq!(received.value.to_sat(), claim.amount_sat);
     dave_mint.start().await.unwrap();
     assert!(matches!(
-        dave_mint.process_swap_request(foreign).await,
+        dave_mint.process_swap_request(foreign.clone()).await,
+        Err(Error::DelegationInactive)
+    ));
+    assert!(matches!(
+        dave_mint.process_swap_request(unread_spend).await,
         Err(Error::DelegationInactive)
     ));
     dave_mint.stop().await.unwrap();
@@ -384,6 +480,38 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
         .unwrap()
         .is_none());
 
+    // Exercise the reservation with simulated final-state authority. A claim
+    // reorganization disables further use without clearing existing spends.
+    dave_mint
+        .test_recovery_authority
+        .write()
+        .await
+        .insert(primary.issuer.clone(), (primary.funding.to_string(), 4_000));
+    dave_mint.start().await.unwrap();
+    dave_mint
+        .process_swap_request(foreign.clone())
+        .await
+        .unwrap();
+    let old_input = &foreign.inputs()[0];
+    let state_request = cdk_common::nutxx::DelegationCheckStateRequest {
+        id: old_input.keyset_id,
+        ys: vec![old_input.y().unwrap()],
+    };
+    let unseen = cdk_common::nutxx::DelegationCheckStateRequest {
+        id: old_input.keyset_id,
+        ys: vec![cdk_common::ProofId::from(
+            cdk_common::nut01::BlsG1PublicKey::hash_to_curve(b"unseen"),
+        )],
+    };
+    assert_eq!(
+        dave_mint
+            .check_delegated_state(state_request.clone())
+            .await
+            .unwrap()
+            .states[0]
+            .state,
+        cdk_common::State::Spent
+    );
     // Check stale confirmation at read time, then re-confirm the same spend.
     core.node.invalidate_block(&claim_block).unwrap();
     assert!(
@@ -393,6 +521,19 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
             .unwrap()
             .unwrap()
             .confirmed
+    );
+    assert!(matches!(
+        dave_mint.check_delegated_state(unseen.clone()).await,
+        Err(Error::DelegationInactive)
+    ));
+    assert_eq!(
+        dave_mint
+            .check_delegated_state(state_request.clone())
+            .await
+            .unwrap()
+            .states[0]
+            .state,
+        cdk_common::State::Spent
     );
     sync(&dave_mint, &dave, core).await;
     let alternate: String = core
@@ -406,6 +547,45 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
         dave_mint.reserve_claim(&primary.issuer).await.unwrap(),
         Some(claim)
     );
+    assert_eq!(
+        dave_mint
+            .check_delegated_state(unseen)
+            .await
+            .unwrap()
+            .states[0]
+            .state,
+        cdk_common::State::Unspent
+    );
+    assert_eq!(
+        dave_mint
+            .check_delegated_state(state_request)
+            .await
+            .unwrap()
+            .states[0]
+            .state,
+        cdk_common::State::Spent
+    );
+    let mut tx = dave_mint.localstore.begin_transaction().await.unwrap();
+    let id = uuid::Uuid::now_v7();
+    let input = cdk_common::database::mint::RedemptionInput {
+        keyset_id: old_input.keyset_id,
+        proof_hash: "ff".repeat(32),
+        amount_msat: 1,
+        input_fee_ppk: 0,
+    };
+    assert!(matches!(
+        tx.reserve_redemption(
+            &id,
+            &primary.issuer,
+            &primary.funding.to_string(),
+            4_000,
+            &[input]
+        )
+        .await,
+        Err(Error::DelegationReserveExhausted)
+    ));
+    tx.rollback().await.unwrap();
+    dave_mint.stop().await.unwrap();
 
     mine(core, &miner, 4);
     sync(&frank_mint, &frank, core).await;

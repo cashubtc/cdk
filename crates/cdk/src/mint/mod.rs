@@ -120,6 +120,9 @@ pub struct Mint {
     reserve_rpc: Option<ReserveBitcoinRpc>,
     #[cfg(not(target_arch = "wasm32"))]
     require_reserves: bool,
+    #[cfg(test)]
+    pub(crate) test_recovery_authority:
+        tokio::sync::RwLock<HashMap<cdk_common::mint_url::MintUrl, (String, u64)>>,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -486,6 +489,8 @@ impl Mint {
             reserve_rpc: None,
             #[cfg(not(target_arch = "wasm32"))]
             require_reserves: false,
+            #[cfg(test)]
+            test_recovery_authority: Default::default(),
             operations: tasks::Operations::new(),
             connections,
             max_inputs,

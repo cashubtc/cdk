@@ -75,23 +75,37 @@ where
         }));
     }
 
-    let bls_keysets: HashSet<_> = inputs
-        .into_iter()
-        .chain(outputs)
-        .map(|item| item.id)
-        .filter(|id| id.get_version() == KeySetVersion::Version02)
-        .collect();
+    let v3_ids = |items: Vec<KeysetRef>| {
+        items
+            .into_iter()
+            .map(|item| item.id)
+            .filter(|id| id.get_version() == KeySetVersion::Version02)
+            .collect::<HashSet<_>>()
+    };
+    let inputs = v3_ids(inputs);
+    let outputs = v3_ids(outputs);
     let decode_body = move || {
         Json::<T>::from_bytes(raw.get().as_bytes())
             .map(|json| json.0)
             .map_err(json_error)
     };
-    if bls_keysets.is_empty() {
+    if inputs.is_empty() && outputs.is_empty() {
         return decode_body();
     }
-    for id in bls_keysets {
-        if batch != PointBatch::Restore && state.mint.get_keyset_info(&id).is_none() {
-            return Err(into_response(cdk::Error::UnknownKeySet));
+    if batch != PointBatch::Restore {
+        for id in outputs {
+            if state.mint.get_keyset_info(&id).is_none() {
+                return Err(into_response(cdk::Error::UnknownKeySet));
+            }
+        }
+        for id in inputs {
+            if state.mint.get_keyset_info(&id).is_none() {
+                state
+                    .mint
+                    .delegated_keyset(id)
+                    .await
+                    .map_err(into_response)?;
+            }
         }
     }
 

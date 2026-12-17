@@ -50,6 +50,8 @@ pub use mint_connector::{
 };
 mod balance;
 mod builder;
+mod delegation;
+pub use delegation::DelegatedPayment;
 mod issue;
 mod keysets;
 mod melt;

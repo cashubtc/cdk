@@ -7,7 +7,7 @@ use bitcoin::{Address, Amount, BlockHash, Network, OutPoint, Transaction};
 use bitcoincore_rpc::RpcApi;
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nutxx::Delegate;
-use cdk_common::{CurrencyUnit, Proofs};
+use cdk_common::CurrencyUnit;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -440,22 +440,6 @@ impl Mint {
         } else {
             Err(Error::DelegationInactive)
         }
-    }
-
-    pub(in crate::mint) async fn check_delegated_inputs(
-        &self,
-        inputs: &Proofs,
-    ) -> Result<(), Error> {
-        for id in inputs
-            .iter()
-            .map(|proof| proof.keyset_id)
-            .filter(|id| self.get_keyset_info(id).is_none())
-        {
-            if self.localstore.delegated_keyset(id).await?.is_some() {
-                return Err(Error::DelegationInactive);
-            }
-        }
-        Ok(())
     }
 }
 

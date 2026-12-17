@@ -202,6 +202,14 @@ pub trait MintConnector: Debug {
         &self,
         request: CheckStateRequest,
     ) -> Result<CheckStateResponse, Error>;
+    /// Query v3 proof state within one enrolled issuer.
+    async fn post_delegation_check_state(
+        &self,
+        _request: cdk_common::nutxx::DelegationCheckStateRequest,
+    ) -> Result<cdk_common::nutxx::DelegationCheckStateResponse, Error> {
+        Err(Error::DelegationInactive)
+    }
+
     /// Restore request [NUT-13]
     async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, Error>;
 

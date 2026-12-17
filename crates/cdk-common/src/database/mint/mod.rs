@@ -785,6 +785,7 @@ pub trait Transaction<Error>:
     + KVStoreTransaction<Error>
     + SagaTransaction<Err = Error>
     + CompletedOperationsTransaction<Err = Error>
+    + RedemptionTransaction
 {
     /// Lock a set of quote identifiers for this transaction.
     ///
@@ -888,6 +889,19 @@ pub trait DelegationDatabase {
         id: Id,
     ) -> Result<Option<(crate::mint_url::MintUrl, crate::KeySet)>, Error>;
 
+    /// Resolve an enrolled keyset for scoped state queries, including suspended issuers.
+    async fn delegated_keyset_issuer(
+        &self,
+        id: Id,
+    ) -> Result<Option<crate::mint_url::MintUrl>, Error>;
+
+    /// Merge mirrored and locally reserved states for an issuer's proof hashes.
+    async fn delegated_states(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        hashes: &[String],
+    ) -> Result<Vec<State>, Error>;
+
     /// Read a source's durable cursor.
     async fn mirror_cursor(&self, issuer: &crate::mint_url::MintUrl)
         -> Result<MirrorCursor, Error>;
@@ -914,6 +928,55 @@ pub trait DelegationDatabase {
         issuer: &crate::mint_url::MintUrl,
         proof_hash: &str,
     ) -> Result<Option<State>, Error>;
+}
+
+/// A verified foreign input, scoped to its issuer by the supplied proof hash.
+#[derive(Debug, Clone)]
+pub struct RedemptionInput {
+    /// Full keyset ID used to calculate input fees.
+    pub keyset_id: Id,
+    /// Issuer-specific proof hash.
+    pub proof_hash: String,
+    /// Full input value in millisatoshis.
+    pub amount_msat: u64,
+    /// Fee rate recorded at acceptance.
+    pub input_fee_ppk: u64,
+}
+
+/// Settlement data for a previously reserved operation.
+#[derive(Debug)]
+pub struct Redemption {
+    /// Original issuer of the proofs.
+    pub issuer: crate::mint_url::MintUrl,
+    /// Original recovered asset, stable across claim re-confirmation.
+    pub asset: String,
+    /// State of the reservation.
+    pub state: State,
+    /// Inputs covered by the reservation.
+    pub inputs: Vec<RedemptionInput>,
+}
+
+/// Writes to the foreign redemption ledger within a mint saga transaction.
+#[async_trait]
+pub trait RedemptionTransaction {
+    /// Reserve inputs against the asset budget and check the current mirror.
+    async fn reserve_redemption(
+        &mut self,
+        operation_id: &uuid::Uuid,
+        issuer: &crate::mint_url::MintUrl,
+        asset: &str,
+        capacity_msat: u64,
+        inputs: &[RedemptionInput],
+    ) -> Result<(), crate::Error>;
+
+    /// Read the foreign inputs attached to an operation.
+    async fn redemption(&mut self, operation_id: &uuid::Uuid) -> Result<Vec<Redemption>, Error>;
+
+    /// Mark reserved inputs spent. The full debit remains allocated.
+    async fn complete_redemption(&mut self, operation_id: &uuid::Uuid) -> Result<(), Error>;
+
+    /// Release only pending inputs and return their debit to the same budget.
+    async fn release_redemption(&mut self, operation_id: &uuid::Uuid) -> Result<(), Error>;
 }
 
 /// Mint Database trait

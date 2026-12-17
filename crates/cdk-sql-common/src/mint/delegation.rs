@@ -136,6 +136,25 @@ impl<RM: SqlBackend> DelegationDatabase for SQLMintDatabase<RM> {
         .transpose()
     }
 
+    async fn delegated_keyset_issuer(&self, id: Id) -> Result<Option<MintUrl>, Error> {
+        let conn = self.pool.acquire().await?;
+        query("SELECT issuer FROM delegation_keyset WHERE id = :id")?
+            .bind("id", id.to_string())
+            .pluck(&conn)
+            .await?
+            .map(|column| Ok(column_as_string!(column, str::parse::<MintUrl>)))
+            .transpose()
+    }
+
+    async fn delegated_states(
+        &self,
+        issuer: &MintUrl,
+        hashes: &[String],
+    ) -> Result<Vec<State>, Error> {
+        let conn = self.pool.acquire().await?;
+        super::redemption::states(&conn, issuer, hashes).await
+    }
+
     async fn mirror_cursor(&self, issuer: &MintUrl) -> Result<MirrorCursor, Error> {
         let conn = self.pool.acquire().await?;
         let row = query(

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MintUrl, State};
+use crate::{Id, MintUrl, ProofId, State};
 
 /// Public NUT-XX settings for a primary mint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,4 +114,31 @@ pub struct FirehoseResponse {
     pub events: Vec<ProofStateEvent>,
     /// Highest committed sequence or -1 for an empty feed.
     pub latest: i64,
+}
+
+/// Query proof state within one enrolled v3 keyset's issuer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationCheckStateRequest {
+    /// Full ID of the original issuer's keyset.
+    pub id: Id,
+    /// Proof identifiers in request order.
+    #[serde(rename = "Ys")]
+    pub ys: Vec<ProofId>,
+}
+
+/// Scoped states in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationCheckStateResponse {
+    /// State of each requested proof.
+    pub states: Vec<DelegationProofState>,
+}
+
+/// State of a delegated proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationProofState {
+    /// The proof identifier.
+    #[serde(rename = "Y")]
+    pub y: ProofId,
+    /// The combined mirrored and locally recorded state.
+    pub state: State,
 }

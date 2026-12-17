@@ -150,10 +150,6 @@ pub async fn rollback_melt_quote(
     blinded_secrets: &[DhkePoint],
     operation_id: &uuid::Uuid,
 ) -> Result<(), Error> {
-    if input_ys.is_empty() && blinded_secrets.is_empty() {
-        return Ok(());
-    }
-
     let mut tx = db.begin_transaction().await?;
     tx.lock_quotes(std::slice::from_ref(quote_id)).await?;
     rollback_melt_quote_inner(
@@ -179,10 +175,6 @@ pub(crate) async fn rollback_setup_melt_quote(
     operation_id: &uuid::Uuid,
     lock_token: &str,
 ) -> Result<(), Error> {
-    if input_ys.is_empty() && blinded_secrets.is_empty() {
-        return Ok(());
-    }
-
     let mut tx = db.begin_transaction().await?;
     tx.lock_quotes(std::slice::from_ref(quote_id)).await?;
     rollback_melt_quote_inner(
@@ -208,10 +200,6 @@ pub(crate) async fn rollback_failed_melt_quote(
     operation_id: &uuid::Uuid,
     lock_token: &str,
 ) -> Result<(), Error> {
-    if input_ys.is_empty() && blinded_secrets.is_empty() {
-        return Ok(());
-    }
-
     let mut tx = db.begin_transaction().await?;
     tx.lock_quotes(std::slice::from_ref(quote_id)).await?;
     rollback_melt_quote_inner(
@@ -238,11 +226,6 @@ async fn rollback_melt_quote_inner(
     lock_token: &str,
     required_saga_state: Option<mint_types::MeltSagaState>,
 ) -> Result<(), Error> {
-    if input_ys.is_empty() && blinded_secrets.is_empty() {
-        tx.rollback().await?;
-        return Ok(());
-    }
-
     tracing::info!(
         "Rolling back melt quote {} ({} proofs, {} blinded messages, saga {})",
         quote_id,
@@ -360,6 +343,8 @@ async fn rollback_melt_quote_inner(
             Err(e) => return Err(e.into()),
         }
     }
+
+    tx.release_redemption(operation_id).await?;
 
     // Delete saga state record
     if let Err(e) = tx.delete_saga(operation_id).await {
@@ -717,6 +702,7 @@ pub(crate) async fn finalize_melt_core(
     total_spent: Amount<CurrencyUnit>,
     payment_proof: Option<String>,
     payment_lookup_id: &cdk_common::payment::PaymentIdentifier,
+    redemption_id: Option<uuid::Uuid>,
 ) -> Result<(Proofs, MeltQuote), Error> {
     // Validate quote amount vs payment amount
     if quote.amount() > total_spent {
@@ -807,19 +793,27 @@ pub(crate) async fn finalize_melt_core(
         }
     }
 
-    let mut proofs = match tx.get_proofs(input_ys).await {
-        Ok(proofs) => proofs,
-        Err(err) => {
+    let proofs = if input_ys.is_empty() {
+        Vec::new()
+    } else {
+        let mut proofs = match tx.get_proofs(input_ys).await {
+            Ok(proofs) => proofs,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
             tx.rollback().await?;
-            return Err(err.into());
+            return Err(err);
         }
+
+        proofs.to_vec()
     };
-
-    if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
-        tx.rollback().await?;
-        return Err(err);
+    if let Some(id) = redemption_id {
+        tx.complete_redemption(&id).await?;
     }
-
     tx.commit().await?;
 
     // Publish proof state changes
@@ -829,7 +823,7 @@ pub(crate) async fn finalize_melt_core(
 
     // Clone the proofs out of the Acquired wrapper so that no database
     // row locks are held after this function returns.
-    Ok((proofs.to_vec(), quote.inner()))
+    Ok((proofs, quote.inner()))
 }
 
 /// High-level melt finalization that handles the complete workflow.
@@ -933,7 +927,12 @@ pub async fn finalize_melt_quote(
     // Get input proof Y values
     let input_ys = tx.get_proof_ys_by_quote_id(&quote.id).await?;
 
-    if input_ys.is_empty() {
+    let redemption_id = operation_id.or_else(|| owner.parse().ok());
+    let delegated = match redemption_id {
+        Some(id) => tx.redemption(&id).await?,
+        None => Vec::new(),
+    };
+    if input_ys.is_empty() && delegated.is_empty() {
         tracing::warn!(
             "No input proofs found for quote {} - may have been completed already",
             quote.id
@@ -977,17 +976,24 @@ pub async fn finalize_melt_quote(
             "Melt quote {} already Paid, skipping to change/cleanup",
             quote.id
         );
-        let mut proofs_with_state = tx.get_proofs(&input_ys).await?;
-        let spend_pending = proofs_with_state.state == State::Pending;
-        if spend_pending {
-            if let Err(err) =
-                Mint::update_proofs_state(&mut tx, &mut proofs_with_state, State::Spent).await
-            {
-                tx.rollback().await?;
-                return Err(err);
+        let mut proofs = Vec::new();
+        let mut spend_pending = false;
+        if !input_ys.is_empty() {
+            let mut proofs_with_state = tx.get_proofs(&input_ys).await?;
+            spend_pending = proofs_with_state.state == State::Pending;
+            if spend_pending {
+                if let Err(err) =
+                    Mint::update_proofs_state(&mut tx, &mut proofs_with_state, State::Spent).await
+                {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
             }
+            proofs = proofs_with_state.to_vec();
         }
-        let proofs = proofs_with_state.to_vec();
+        if let Some(id) = redemption_id {
+            tx.complete_redemption(&id).await?;
+        }
         tx.commit().await?;
         if spend_pending {
             // As in `finalize_melt_core`: a spent v3 proof's notification
@@ -1008,6 +1014,7 @@ pub async fn finalize_melt_quote(
             total_spent.clone(),
             payment_proof.clone(),
             payment_lookup_id,
+            redemption_id,
         )
         .await?;
 
@@ -1060,13 +1067,15 @@ pub async fn finalize_melt_quote(
     // We reuse the cloned proofs from TX1 / recovery so TX2 can atomically
     // persist the completed operation with the rest of the post-payment work.
     let fee_breakdown = if operation_id.is_some() {
-        Some(match mint.get_proofs_fee(&proofs).await {
-            Ok(fee_breakdown) => fee_breakdown,
-            Err(err) => {
-                tx.rollback().await?;
-                return Err(err);
-            }
-        })
+        Some(
+            match super::super::delegation::redemption::reserved_fees(mint, &proofs, &delegated) {
+                Ok(fee_breakdown) => fee_breakdown,
+                Err(err) => {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
+            },
+        )
     } else {
         None
     };

@@ -1070,8 +1070,6 @@ impl Mint {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        self.check_delegated_inputs(melt_request.inputs()).await?;
         let verification = self.verify_inputs(melt_request.inputs()).await?;
 
         // Fetch the quote to get payment_method for operation tracking

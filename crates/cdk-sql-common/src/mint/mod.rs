@@ -26,6 +26,7 @@ mod keys;
 mod keyvalue;
 mod proofs;
 mod quotes;
+mod redemption;
 mod saga;
 mod signatures;
 

@@ -324,6 +324,23 @@ pub type V3Keys = HashMap<cdk_common::PublicKey, cdk_common::SecretKey>;
 /// Minting onto a v3 keyset is a transaction: the quote is locked to a
 /// fresh key that signs the quote input's digest.
 pub async fn mint_v3_test_proofs(mint: &Mint, amount: Amount) -> Result<(Proofs, V3Keys), Error> {
+    let (proofs, keys, _, _) = issue_v3_test_proofs(mint, amount).await?;
+    Ok((proofs, keys))
+}
+
+/// Issue v3 proofs while retaining the quote and committed response for restore tests.
+pub async fn issue_v3_test_proofs(
+    mint: &Mint,
+    amount: Amount,
+) -> Result<
+    (
+        Proofs,
+        V3Keys,
+        cdk_common::QuoteId,
+        cdk_common::RestoreResponse,
+    ),
+    Error,
+> {
     use cdk_common::nut00::transaction::MintQuoteState as QuoteInputState;
     use cdk_common::nuts::nut10::nutroot::sign_input_key_path;
     use cdk_common::secret::Secret;
@@ -407,13 +424,17 @@ pub async fn mint_v3_test_proofs(mint: &Mint, amount: Amount) -> Result<(Proofs,
         .process_mint_request(crate::mint::MintInput::Single(request))
         .await?;
 
+    let response = cdk_common::RestoreResponse {
+        outputs: premint_secrets.blinded_messages(),
+        signatures: mint_res.signatures,
+    };
     let proofs = construct_proofs(
-        mint_res.signatures,
+        response.signatures.clone(),
         premint_secrets.rs(),
         premint_secrets.secrets(),
         &keys,
     )?;
-    Ok((proofs, spend_keys))
+    Ok((proofs, spend_keys, quote_id, response))
 }
 
 /// Sign every v3 input of `transaction` by the key path with its kept key

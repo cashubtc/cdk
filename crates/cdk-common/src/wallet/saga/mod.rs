@@ -29,7 +29,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::mint_url::MintUrl;
-use crate::nuts::CurrencyUnit;
+use crate::nuts::{CurrencyUnit, MeltRequest, PaymentMethod, Proofs, SwapRequest};
 use crate::wallet::OperationKind;
 use crate::Amount;
 
@@ -116,6 +116,8 @@ pub enum OperationData {
     Mint(MintOperationData),
     /// Melt operation data
     Melt(MeltOperationData),
+    /// A swap or melt routed to an explicitly chosen delegate.
+    Delegated(Box<DelegatedOperationData>),
 }
 
 impl OperationData {
@@ -127,8 +129,43 @@ impl OperationData {
             OperationData::Swap(_) => OperationKind::Swap,
             OperationData::Mint(_) => OperationKind::Mint,
             OperationData::Melt(_) => OperationKind::Melt,
+            OperationData::Delegated(data) => match &data.request {
+                DelegatedRequest::Swap(_) => OperationKind::Swap,
+                DelegatedRequest::Melt { .. } => OperationKind::Melt,
+            },
         }
     }
+}
+
+/// Durable material for an operation at a delegate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedOperationData {
+    /// Original issuer. The saga's mint URL is the accepting delegate.
+    pub issuer: MintUrl,
+    /// Original proofs, including wallet-only spend information.
+    pub inputs: Proofs,
+    /// Signed request sent to the delegate.
+    pub request: DelegatedRequest,
+    /// Blinded messages and their original recovery material.
+    pub outputs: Vec<SwapOutput>,
+}
+
+/// Exact request retained for replay at the accepting delegate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelegatedRequest {
+    /// Swap into the delegate's ecash.
+    Swap(SwapRequest),
+    /// Melt via the delegate's selected payment method.
+    Melt {
+        /// Payment method.
+        method: PaymentMethod,
+        /// Signed melt request.
+        request: MeltRequest<String>,
+        /// Minimum change due after the quoted fee reserve.
+        min_change: Amount,
+        /// Maximum change due before network fees.
+        max_change: Amount,
+    },
 }
 
 /// Wallet saga for crash-tolerant recovery.
@@ -212,6 +249,10 @@ impl WalletSaga {
         let quote_id = match &data {
             OperationData::Mint(d) => Some(d.primary_quote_id().to_string()),
             OperationData::Melt(d) => Some(d.quote_id.clone()),
+            OperationData::Delegated(data) => match &data.request {
+                DelegatedRequest::Swap(_) => None,
+                DelegatedRequest::Melt { request, .. } => Some(request.quote_id().clone()),
+            },
             _ => None,
         };
 

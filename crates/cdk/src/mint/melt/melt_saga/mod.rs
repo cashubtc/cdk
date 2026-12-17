@@ -287,7 +287,18 @@ impl MeltSaga<Initial> {
     where
         F: FnOnce(&cdk_common::mint::MeltQuote) -> T,
     {
+        let fee_breakdown = input_verification.fees(&self.mint, melt_request.inputs())?;
+        let foreign = input_verification.foreign.clone();
         let (input_amount, input_ys) = input_verification.into_parts();
+        let redemption = self
+            .mint
+            .recovery_admission(
+                melt_request.inputs(),
+                &input_ys,
+                input_amount.unit(),
+                &foreign,
+            )
+            .await?;
         let input_unit = Some(input_amount.unit().clone());
 
         if let Some(outputs) = melt_request.outputs() {
@@ -340,8 +351,12 @@ impl MeltSaga<Initial> {
         #[cfg(not(target_arch = "wasm32"))]
         authority.lock(&mut tx).await?;
 
-        // Calculate fee to create Operation with actual amounts
-        let fee_breakdown = self.mint.get_proofs_fee(melt_request.inputs()).await?;
+        if let Err(err) = redemption.reserve(&mut tx, &self.operation_id).await {
+            tx.rollback().await?;
+            return Err(err);
+        }
+        let issuers = redemption.issuers();
+        let input_ys = redemption.native_ys;
 
         // Create Operation with actual amounts now that we know them
         // total_redeemed = input_amount (proofs being burnt)
@@ -357,31 +372,34 @@ impl MeltSaga<Initial> {
         );
 
         // Add proofs to the database; the returned proofs are locked for this transaction
-        let mut proofs = match tx
-            .add_proofs(
-                melt_request.inputs().clone(),
-                &input_ys,
-                Some(melt_request.quote_id().to_owned()),
-                &operation,
-            )
-            .await
-        {
-            Ok(proofs) => proofs,
-            Err(err) => {
-                tx.rollback().await?;
-                return Err(match err {
-                    cdk_common::database::Error::Duplicate => Error::TokenPending,
-                    cdk_common::database::Error::AttemptUpdateSpentProof => {
-                        Error::TokenAlreadySpent
-                    }
-                    err => Error::Database(err),
-                });
-            }
-        };
+        if !input_ys.is_empty() {
+            let mut proofs = match tx
+                .add_proofs(
+                    redemption.native,
+                    &input_ys,
+                    Some(melt_request.quote_id().to_owned()),
+                    &operation,
+                )
+                .await
+            {
+                Ok(proofs) => proofs,
+                Err(err) => {
+                    tx.rollback().await?;
+                    return Err(match err {
+                        cdk_common::database::Error::Duplicate => Error::TokenPending,
+                        cdk_common::database::Error::AttemptUpdateSpentProof => {
+                            Error::TokenAlreadySpent
+                        }
+                        err => Error::Database(err),
+                    });
+                }
+            };
 
-        if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Pending).await {
-            tx.rollback().await?;
-            return Err(err);
+            if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Pending).await
+            {
+                tx.rollback().await?;
+                return Err(err);
+            }
         }
 
         let previous_state = quote.state;
@@ -451,7 +469,15 @@ impl MeltSaga<Initial> {
                 tx.rollback().await?;
                 return Err(Error::SignatureMissingOrInvalid);
             }
-            if let Err(err) = tx.add_input_digests(&verified.digests).await {
+            let native_digests = melt_request
+                .inputs()
+                .iter()
+                .filter(|proof| proof.keyset_id.get_version() == KeySetVersion::Version02)
+                .zip(&verified.digests)
+                .filter(|(proof, _)| !foreign.contains_key(&proof.keyset_id))
+                .map(|(_, digest)| *digest)
+                .collect::<Vec<_>>();
+            if let Err(err) = tx.add_input_digests(&native_digests).await {
                 tx.rollback().await?;
                 return Err(Error::Database(err));
             }
@@ -591,6 +617,7 @@ impl MeltSaga<Initial> {
                 metrics: self.metrics,
                 state_data: SetupComplete {
                     quote: quote.inner(),
+                    issuers,
                 },
             },
             lease,
@@ -645,6 +672,10 @@ impl MeltSaga<SetupComplete> {
         self,
         melt_request: &MeltRequest<QuoteId>,
     ) -> Result<(Self, SettlementDecision), Error> {
+        if let Err(error) = self.mint.recheck_redemption(&self.state_data.issuers).await {
+            self.compensate_all().await?;
+            return Err(error);
+        }
         let mut tx = self.db.begin_transaction().await?;
 
         // Serialize the internal-settlement commit with other transactional
@@ -832,6 +863,10 @@ impl MeltSaga<SetupComplete> {
                 (self.handle_internal_payment(amount), false)
             }
             SettlementDecision::RequiresExternalPayment => {
+                if let Err(error) = self.mint.recheck_redemption(&self.state_data.issuers).await {
+                    self.compensate_all().await?;
+                    return Err(error);
+                }
                 let response = self.attempt_external_payment().await?;
 
                 match response.status {

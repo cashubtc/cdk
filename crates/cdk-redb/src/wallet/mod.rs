@@ -14,6 +14,7 @@ use cdk_common::util::unix_time;
 use cdk_common::wallet::{
     self, MintQuote, ProofInfo, Transaction, TransactionDirection, TransactionId,
 };
+use cdk_common::ProofsMethods;
 use cdk_common::{
     database, Amount, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, ProofId, PublicKey,
     SpendingConditions, State,
@@ -1193,6 +1194,102 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         }
         write_txn.commit().map_err(Error::from)?;
         Ok(())
+    }
+
+    async fn add_delegated_saga(&self, saga: wallet::WalletSaga) -> Result<(), database::Error> {
+        let wallet::OperationData::Delegated(data) = &saga.data else {
+            return Err(database::Error::InvalidDbResponse);
+        };
+        let ys = data.inputs.ys()?;
+        let tx = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut sagas = tx.open_table(SAGAS_TABLE).map_err(Error::from)?;
+            for row in sagas.iter().map_err(Error::from)? {
+                let (_, stored) = row.map_err(Error::from)?;
+                let existing = serde_json::from_str::<wallet::WalletSaga>(stored.value())?;
+                if let wallet::OperationData::Delegated(existing) = existing.data {
+                    if existing.issuer == data.issuer
+                        && existing.inputs.ys()?.iter().any(|y| ys.contains(y))
+                    {
+                        return Err(database::Error::ProofNotUnspent);
+                    }
+                }
+            }
+            let mut proofs = tx.open_table(PROOFS_TABLE).map_err(Error::from)?;
+            for y in ys {
+                let key = y.to_bytes();
+                let stored = proofs
+                    .get(key.as_slice())
+                    .map_err(Error::from)?
+                    .map(|row| serde_json::from_str::<ProofInfo>(row.value()))
+                    .transpose()?;
+                if let Some(mut proof) = stored.filter(|proof| proof.mint_url == data.issuer) {
+                    if proof.state != State::Unspent {
+                        return Err(database::Error::ProofNotUnspent);
+                    }
+                    proof.state = State::Reserved;
+                    proof.used_by_operation = Some(saga.id);
+                    let json = serde_json::to_string(&proof)?;
+                    proofs
+                        .insert(key.as_slice(), json.as_str())
+                        .map_err(Error::from)?;
+                }
+            }
+            let encoded = serde_json::to_string(&saga)?;
+            sagas
+                .insert(saga.id.to_string().as_str(), encoded.as_str())
+                .map_err(Error::from)?;
+        }
+        tx.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
+    async fn complete_delegated_saga(
+        &self,
+        id: &uuid::Uuid,
+        issuer: &MintUrl,
+        inputs: &[ProofId],
+        outputs: Vec<ProofInfo>,
+    ) -> Result<bool, database::Error> {
+        let tx = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut sagas = tx.open_table(SAGAS_TABLE).map_err(Error::from)?;
+            if sagas
+                .remove(id.to_string().as_str())
+                .map_err(Error::from)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            let mut proofs = tx.open_table(PROOFS_TABLE).map_err(Error::from)?;
+            for y in inputs {
+                let key = y.to_bytes();
+                let stored = proofs
+                    .get(key.as_slice())
+                    .map_err(Error::from)?
+                    .map(|row| serde_json::from_str::<ProofInfo>(row.value()))
+                    .transpose()
+                    .map_err(Error::from)?;
+                if let Some(mut proof) = stored.filter(|proof| &proof.mint_url == issuer) {
+                    proof.state = State::Spent;
+                    let json = serde_json::to_string(&proof).map_err(Error::from)?;
+                    proofs
+                        .insert(key.as_slice(), json.as_str())
+                        .map_err(Error::from)?;
+                }
+            }
+            for proof in outputs {
+                let key = proof.y.to_bytes();
+                if proofs.get(key.as_slice()).map_err(Error::from)?.is_none() {
+                    let json = serde_json::to_string(&proof).map_err(Error::from)?;
+                    proofs
+                        .insert(key.as_slice(), json.as_str())
+                        .map_err(Error::from)?;
+                }
+            }
+        }
+        tx.commit().map_err(Error::from)?;
+        Ok(true)
     }
 
     #[instrument(skip(self))]
