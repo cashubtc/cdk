@@ -344,14 +344,14 @@ impl AuthWallet {
     /// Check if and what kind of auth is required for a method
     #[instrument(skip(self))]
     pub async fn is_protected(&self, method: &ProtectedEndpoint) -> Option<AuthRequired> {
+        let endpoint = method.normalized();
         let protected_endpoints = self.protected_endpoints.read().await;
 
-        protected_endpoints.get(method).copied().or_else(|| {
+        protected_endpoints.get(&endpoint).copied().or_else(|| {
             protected_endpoints
                 .iter()
-                .filter_map(|(endpoint, auth)| {
-                    endpoint
-                        .match_specificity(method)
+                .filter_map(|(rule, auth)| {
+                    rule.match_specificity(&endpoint)
                         .map(|specificity| (specificity, *auth))
                 })
                 .max_by_key(|(specificity, _)| *specificity)
@@ -977,5 +977,48 @@ mod tests {
             wallet.is_protected(&request).await,
             Some(AuthRequired::Clear)
         );
+    }
+
+    #[tokio::test]
+    async fn is_protected_matches_case_variants_for_exact_and_wildcard_rules() {
+        let broad_wildcard =
+            ProtectedEndpoint::new(Method::Post, RoutePath::Wildcard("/v1/mint/".to_string()));
+        let prefix_wildcard = ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::Wildcard("/v1/mint/quote/bolt".to_string()),
+        );
+        let exact_paypal =
+            ProtectedEndpoint::new(Method::Post, RoutePath::Mint("PayPal".to_string()));
+
+        let wallet = auth_wallet(HashMap::from([
+            (broad_wildcard, AuthRequired::Clear),
+            (prefix_wildcard, AuthRequired::Blind),
+            (exact_paypal, AuthRequired::Blind),
+        ]))
+        .await;
+
+        for spelling in ["bolt11", "BOLT11", "Bolt11"] {
+            assert_eq!(
+                wallet
+                    .is_protected(&ProtectedEndpoint {
+                        method: Method::Post,
+                        path: RoutePath::MintQuote(spelling.to_string()),
+                    })
+                    .await,
+                Some(AuthRequired::Blind)
+            );
+        }
+
+        for spelling in ["paypal", "PAYPAL", "PayPal"] {
+            assert_eq!(
+                wallet
+                    .is_protected(&ProtectedEndpoint {
+                        method: Method::Post,
+                        path: RoutePath::Mint(spelling.to_string()),
+                    })
+                    .await,
+                Some(AuthRequired::Blind)
+            );
+        }
     }
 }

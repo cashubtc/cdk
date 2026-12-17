@@ -118,7 +118,19 @@ pub struct ProtectedEndpoint {
 impl ProtectedEndpoint {
     /// Create [`ProtectedEndpoint`]
     pub fn new(method: Method, path: RoutePath) -> Self {
-        Self { method, path }
+        Self {
+            method,
+            path: path.normalized(),
+        }
+    }
+
+    /// Returns a copy of this protected endpoint with any payment method name
+    /// normalized to lowercase.
+    pub fn normalized(&self) -> Self {
+        Self {
+            method: self.method,
+            path: self.path.normalized(),
+        }
     }
 
     /// Returns how specifically this protected endpoint matches a request endpoint.
@@ -237,14 +249,44 @@ impl RoutePath {
         matches!(self, Self::Wildcard(_))
     }
 
+    /// Returns a copy of this route path with any payment method name normalized
+    /// to lowercase.
+    pub fn normalized(&self) -> Self {
+        match self {
+            Self::MintQuote(method) => Self::MintQuote(normalize_payment_method(method)),
+            Self::Mint(method) => Self::Mint(normalize_payment_method(method)),
+            Self::MeltQuote(method) => Self::MeltQuote(normalize_payment_method(method)),
+            Self::Melt(method) => Self::Melt(normalize_payment_method(method)),
+            other => other.clone(),
+        }
+    }
+
     /// Returns how specifically this route matches an endpoint.
     ///
     /// Exact routes are always preferred over wildcard routes. Wildcard routes
     /// are ranked by prefix length so `/v1/mint/quote/*` wins over `/v1/*`.
+    /// Static path segments are matched case-sensitively, while payment method
+    /// segments are matched case-insensitively.
     pub fn match_specificity(&self, endpoint: &Self) -> Option<usize> {
         match self {
-            Self::Wildcard(prefix) if endpoint.to_string().starts_with(prefix) => {
-                Some(prefix.len())
+            Self::Wildcard(prefix) => {
+                let matches = match endpoint {
+                    Self::MintQuote(method) => {
+                        wildcard_matches_payment_method_route(prefix, "/v1/mint/quote/", method)
+                    }
+                    Self::Mint(method) => {
+                        wildcard_matches_payment_method_route(prefix, "/v1/mint/", method)
+                    }
+                    Self::MeltQuote(method) => {
+                        wildcard_matches_payment_method_route(prefix, "/v1/melt/quote/", method)
+                    }
+                    Self::Melt(method) => {
+                        wildcard_matches_payment_method_route(prefix, "/v1/melt/", method)
+                    }
+                    _ => endpoint.to_string().starts_with(prefix),
+                };
+
+                matches.then_some(prefix.len())
             }
             Self::MintQuote(method) => match endpoint {
                 Self::MintQuote(endpoint_method)
@@ -323,6 +365,18 @@ fn payment_methods_match(configured: &str, endpoint: &str) -> bool {
     configured.to_lowercase() == endpoint.to_lowercase()
 }
 
+fn wildcard_matches_payment_method_route(prefix: &str, static_prefix: &str, method: &str) -> bool {
+    if prefix.len() <= static_prefix.len() {
+        static_prefix.starts_with(prefix)
+    } else {
+        match prefix.strip_prefix(static_prefix) {
+            Some(method_prefix) => normalize_payment_method(method)
+                .starts_with(&normalize_payment_method(method_prefix)),
+            None => false,
+        }
+    }
+}
+
 /// Returns [`RoutePath`]s that match the pattern (Exact or Prefix)
 pub fn matching_route_paths(pattern: &str) -> Result<Vec<RoutePath>, Error> {
     // Check for wildcard
@@ -332,7 +386,7 @@ pub fn matching_route_paths(pattern: &str) -> Result<Vec<RoutePath>, Error> {
         // Filter all known paths
         let mut paths: Vec<RoutePath> = RoutePath::all_known_paths()
             .into_iter()
-            .filter(|path| path.to_string().starts_with(prefix))
+            .filter(|path| wildcard.match_specificity(path).is_some())
             .collect();
 
         paths.push(wildcard);
@@ -1307,5 +1361,97 @@ mod tests {
         assert!(paths_mint
             .iter()
             .any(|path| path.match_specificity(&custom_mint_quote).is_some()));
+    }
+
+    #[test]
+    fn test_wildcard_matches_payment_method_case_insensitively() {
+        let cases = [
+            (
+                RoutePath::Wildcard("/v1/mint/quote/bolt".to_string()),
+                RoutePath::MintQuote("BOLT11".to_string()),
+                Some("/v1/mint/quote/bolt".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/quote/BOLT".to_string()),
+                RoutePath::MintQuote("bolt11".to_string()),
+                Some("/v1/mint/quote/BOLT".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/pay".to_string()),
+                RoutePath::Mint("PayPal".to_string()),
+                Some("/v1/mint/pay".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/PAY".to_string()),
+                RoutePath::Mint("paypal".to_string()),
+                Some("/v1/mint/PAY".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/melt/quote/bolt".to_string()),
+                RoutePath::MeltQuote("BOLT12".to_string()),
+                Some("/v1/melt/quote/bolt".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/melt/cust".to_string()),
+                RoutePath::Melt("CUSTOM".to_string()),
+                Some("/v1/melt/cust".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/".to_string()),
+                RoutePath::Mint("BOLT11".to_string()),
+                Some("/v1/mint/".len()),
+            ),
+            (
+                RoutePath::Wildcard("/v1/MINT/".to_string()),
+                RoutePath::Mint("bolt11".to_string()),
+                None,
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/QUOTE".to_string()),
+                RoutePath::MintQuote("bolt11".to_string()),
+                None,
+            ),
+            (
+                RoutePath::Wildcard("/v1/mint/quote/".to_string()),
+                RoutePath::Mint("quote".to_string()),
+                None,
+            ),
+        ];
+
+        for (pattern, endpoint, expected) in cases {
+            assert_eq!(
+                pattern.match_specificity(&endpoint),
+                expected,
+                "pattern {pattern} vs endpoint {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_protected_endpoint_normalizes_payment_method_case() {
+        let lower = ProtectedEndpoint::new(Method::Post, RoutePath::Mint("paypal".to_string()));
+        let mixed = ProtectedEndpoint::new(Method::Post, RoutePath::Mint("PayPal".to_string()));
+        let upper = ProtectedEndpoint::new(Method::Post, RoutePath::Mint("PAYPAL".to_string()));
+        let raw_literal = ProtectedEndpoint {
+            method: Method::Post,
+            path: RoutePath::Mint("PayPal".to_string()),
+        };
+
+        assert_eq!(lower, mixed);
+        assert_eq!(lower, upper);
+        assert_eq!(lower, raw_literal.normalized());
+        assert_eq!(
+            serde_json::to_string(&mixed).unwrap(),
+            serde_json::to_string(&lower).unwrap()
+        );
+        assert_eq!(lower.match_specificity(&raw_literal), Some(usize::MAX));
+    }
+
+    #[test]
+    fn test_matching_route_paths_mixed_case_payment_method_wildcard() {
+        let paths = matching_route_paths("/v1/mint/BOLT*").unwrap();
+        assert!(paths.contains(&RoutePath::Mint("bolt11".to_string())));
+        assert!(paths.contains(&RoutePath::Mint("bolt12".to_string())));
+        assert!(paths.contains(&RoutePath::Wildcard("/v1/mint/BOLT".to_string())));
     }
 }

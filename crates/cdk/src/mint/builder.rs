@@ -204,6 +204,10 @@ impl MintBuilder {
         client_id: String,
         protected_endpoints: Vec<ProtectedEndpoint>,
     ) -> Self {
+        let protected_endpoints: Vec<ProtectedEndpoint> = protected_endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.normalized())
+            .collect();
         self.auth_localstore = Some(auth_localstore);
         self.clear_auth_endpoints = protected_endpoints.clone();
         self.mint_info.nuts.nut21 = Some(nut21::Settings::new(
@@ -246,6 +250,10 @@ impl MintBuilder {
         protected_endpoints: Vec<ProtectedEndpoint>,
     ) -> Self {
         let mut nuts = self.mint_info.nuts;
+        let protected_endpoints: Vec<ProtectedEndpoint> = protected_endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.normalized())
+            .collect();
 
         self.blind_auth_endpoints = protected_endpoints.clone();
         self.blind_auth_configured = true;
@@ -767,10 +775,10 @@ impl MintBuilder {
         if let Some(auth_localstore) = self.auth_localstore {
             let mut protected_endpoints = HashMap::new();
             for endpoint in self.clear_auth_endpoints {
-                protected_endpoints.insert(endpoint, AuthRequired::Clear);
+                protected_endpoints.insert(endpoint.normalized(), AuthRequired::Clear);
             }
             for endpoint in self.blind_auth_endpoints {
-                protected_endpoints.insert(endpoint, AuthRequired::Blind);
+                protected_endpoints.insert(endpoint.normalized(), AuthRequired::Blind);
             }
 
             if !protected_endpoints.is_empty() {

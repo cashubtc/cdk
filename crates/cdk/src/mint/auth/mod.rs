@@ -15,7 +15,8 @@ impl Mint {
         method: &ProtectedEndpoint,
     ) -> Result<Option<AuthRequired>, Error> {
         if let Some(auth_db) = self.auth_localstore.as_ref() {
-            if let Some(auth_required) = auth_db.get_auth_for_endpoint(method.clone()).await? {
+            let endpoint = method.normalized();
+            if let Some(auth_required) = auth_db.get_auth_for_endpoint(endpoint.clone()).await? {
                 return Ok(Some(auth_required));
             }
 
@@ -23,7 +24,7 @@ impl Mint {
                 .get_auth_for_endpoints()
                 .await?
                 .into_iter()
-                .filter_map(|(endpoint, auth)| endpoint.match_specificity(method).zip(auth))
+                .filter_map(|(rule, auth)| rule.match_specificity(&endpoint).zip(auth))
                 .max_by_key(|(specificity, _)| *specificity)
                 .map(|(_, auth)| auth))
         } else {
@@ -512,5 +513,140 @@ mod tests {
                 "rotation {rotation}: auth_pubkeys must return an active keyset"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn is_protected_resolves_case_variants_and_specificity_consistently() {
+        use cdk_common::nut21::{Method, RoutePath};
+
+        let mint = create_auth_enabled_mint().await;
+        let auth_db = mint.auth_localstore.as_ref().expect("auth db");
+
+        let mut tx = auth_db.begin_transaction().await.expect("tx");
+        tx.add_protected_endpoints(HashMap::from([
+            (
+                ProtectedEndpoint::new(Method::Post, RoutePath::Wildcard("/v1/".to_string())),
+                AuthRequired::Clear,
+            ),
+            (
+                ProtectedEndpoint::new(Method::Post, RoutePath::Wildcard("/v1/mint/".to_string())),
+                AuthRequired::Blind,
+            ),
+            (
+                ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::Wildcard("/v1/mint/quote/bolt".to_string()),
+                ),
+                AuthRequired::Clear,
+            ),
+            (
+                ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote("BOLT11".to_string())),
+                AuthRequired::Blind,
+            ),
+            (
+                ProtectedEndpoint::new(Method::Post, RoutePath::Melt("PayPal".to_string())),
+                AuthRequired::Blind,
+            ),
+        ]))
+        .await
+        .expect("add protected endpoints");
+        tx.commit().await.expect("commit");
+
+        for spelling in ["bolt11", "BOLT11", "Bolt11"] {
+            let endpoint = ProtectedEndpoint {
+                method: Method::Post,
+                path: RoutePath::MintQuote(spelling.to_string()),
+            };
+            assert_eq!(
+                mint.is_protected(&endpoint).await.expect("lookup"),
+                Some(AuthRequired::Blind),
+                "exact rule should win for {spelling}"
+            );
+        }
+
+        for spelling in ["bolt12", "BOLT12", "Bolt12"] {
+            let endpoint = ProtectedEndpoint {
+                method: Method::Post,
+                path: RoutePath::MintQuote(spelling.to_string()),
+            };
+            assert_eq!(
+                mint.is_protected(&endpoint).await.expect("lookup"),
+                Some(AuthRequired::Clear),
+                "method-prefix wildcard should win for {spelling}"
+            );
+        }
+
+        for spelling in ["paypal", "PAYPAL", "PayPal"] {
+            let mint_quote = ProtectedEndpoint {
+                method: Method::Post,
+                path: RoutePath::MintQuote(spelling.to_string()),
+            };
+            assert_eq!(
+                mint.is_protected(&mint_quote).await.expect("lookup"),
+                Some(AuthRequired::Blind),
+                "/v1/mint/* should win over /v1/* for {spelling}"
+            );
+
+            let melt = ProtectedEndpoint {
+                method: Method::Post,
+                path: RoutePath::Melt(spelling.to_string()),
+            };
+            assert_eq!(
+                mint.is_protected(&melt).await.expect("lookup"),
+                Some(AuthRequired::Blind),
+                "exact melt rule should win over /v1/* for {spelling}"
+            );
+
+            let unprotected = ProtectedEndpoint {
+                method: Method::Get,
+                path: RoutePath::MintQuote(spelling.to_string()),
+            };
+            assert_eq!(
+                mint.is_protected(&unprotected).await.expect("lookup"),
+                None,
+                "unconfigured GET endpoint should remain unprotected for {spelling}"
+            );
+        }
+
+        // Updating and removing using another case variant updates the same canonical row.
+        let mut tx = auth_db.begin_transaction().await.expect("tx");
+        tx.add_protected_endpoints(HashMap::from([(
+            ProtectedEndpoint {
+                method: Method::Post,
+                path: RoutePath::Melt("PAYPAL".to_string()),
+            },
+            AuthRequired::Clear,
+        )]))
+        .await
+        .expect("update protected endpoint");
+        tx.commit().await.expect("commit");
+
+        for spelling in ["paypal", "PayPal", "PAYPAL"] {
+            assert_eq!(
+                mint.is_protected(&ProtectedEndpoint {
+                    method: Method::Post,
+                    path: RoutePath::Melt(spelling.to_string()),
+                })
+                .await
+                .expect("lookup"),
+                Some(AuthRequired::Clear)
+            );
+        }
+
+        let mut tx = auth_db.begin_transaction().await.expect("tx");
+        tx.remove_protected_endpoints(vec![ProtectedEndpoint {
+            method: Method::Post,
+            path: RoutePath::Melt("pAyPaL".to_string()),
+        }])
+        .await
+        .expect("remove protected endpoint");
+        tx.commit().await.expect("commit");
+
+        // Falls back to the /v1/* wildcard rule (Clear) with no stale exact entry remaining.
+        let stored = auth_db.get_auth_for_endpoints().await.expect("stored");
+        assert!(!stored.contains_key(&ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::Melt("paypal".to_string()),
+        )));
     }
 }
