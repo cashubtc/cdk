@@ -21,9 +21,9 @@ use cdk_common::database::DynKVStore;
 use cdk_common::lightning_invoice::Currency;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
-    MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
-    WaitPaymentResponse,
+    self, Bolt11OutgoingPaymentOptions, CreateIncomingPaymentResponse, Event,
+    IncomingPaymentOptions, MakePaymentResponse, MintPayment, OutgoingPaymentOptions,
+    PaymentIdentifier, PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use cdk_common::util::{hex, unix_time};
 use cdk_common::Bolt11Invoice;
@@ -249,6 +249,185 @@ impl Lnd {
             .lock()
             .expect("event streams lock poisoned")
     }
+
+    async fn make_mpp_payment(
+        &self,
+        unit: &CurrencyUnit,
+        bolt11_options: Bolt11OutgoingPaymentOptions,
+        mpp_amount_msat: u64,
+    ) -> Result<MakePaymentResponse, payment::Error> {
+        let invoice = bolt11_options.bolt11;
+        let payment_hash_bytes = invoice.payment_hash().to_byte_array();
+        let payment_lookup_id = PaymentIdentifier::PaymentHash(payment_hash_bytes);
+
+        let (partial_amount_msat, amount_msat) = match bolt11_mpp_amounts(&invoice, mpp_amount_msat)
+        {
+            Ok(amounts) => amounts,
+            Err(err) => {
+                tracing::warn!(
+                    payment_lookup_id = %payment_lookup_id,
+                    error = %err,
+                    "LND MPP amount rejected before dispatch",
+                );
+                return Ok(outgoing_payment_failure_response(unit, payment_lookup_id));
+            }
+        };
+        let fee_limit = match mpp_fee_limit(bolt11_options.max_fee_amount.as_ref()) {
+            Ok(fee_limit) => fee_limit,
+            Err(err) => {
+                tracing::warn!(
+                    payment_lookup_id = %payment_lookup_id,
+                    error = %err,
+                    "LND MPP fee limit rejected before dispatch",
+                );
+                return Ok(outgoing_payment_failure_response(unit, payment_lookup_id));
+            }
+        };
+
+        let pub_key = invoice.get_payee_pub_key();
+        let payer_addr = invoice.payment_secret().0.to_vec();
+        let mut lnd_client = self.lnd_client.clone();
+
+        for attempt in 0..Self::MAX_ROUTE_RETRIES {
+            let route_req = lnrpc::QueryRoutesRequest {
+                pub_key: hex::encode(pub_key.serialize()),
+                amt_msat: partial_amount_msat,
+                fee_limit,
+                use_mission_control: true,
+                ..Default::default()
+            };
+
+            let mut routes_response = match lnd_client.lightning().query_routes(route_req).await {
+                Ok(response) => response.into_inner(),
+                Err(err) => {
+                    tracing::warn!(
+                        payment_lookup_id = %payment_lookup_id,
+                        attempt = attempt + 1,
+                        rpc_code = %err.code(),
+                        error = %err.message(),
+                        "LND MPP route query failed",
+                    );
+                    return mpp_route_query_failure(err, attempt, unit, payment_lookup_id);
+                }
+            };
+
+            // An empty route set means LND found no path; the payment was never dispatched.
+            let route = match routes_response.routes.first_mut() {
+                Some(route) => route,
+                None => {
+                    tracing::warn!(
+                        payment_lookup_id = %payment_lookup_id,
+                        attempt = attempt + 1,
+                        "LND MPP route query returned no routes",
+                    );
+                    return Ok(outgoing_payment_failure_response(unit, payment_lookup_id));
+                }
+            };
+
+            let last_hop: &mut Hop = match route.hops.last_mut() {
+                Some(last_hop) => last_hop,
+                None => {
+                    tracing::warn!(
+                        payment_lookup_id = %payment_lookup_id,
+                        attempt = attempt + 1,
+                        "LND MPP route has no hops",
+                    );
+                    return Ok(outgoing_payment_failure_response(unit, payment_lookup_id));
+                }
+            };
+            last_hop.mpp_record = Some(MppRecord {
+                payment_addr: payer_addr.clone(),
+                total_amt_msat: amount_msat,
+            });
+
+            let payment_response = lnd_client
+                .router()
+                .send_to_route_v2(routerrpc::SendToRouteRequest {
+                    payment_hash: payment_hash_bytes.to_vec(),
+                    route: Some(route.clone()),
+                    ..Default::default()
+                })
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        payment_lookup_id = %payment_lookup_id,
+                        attempt = attempt + 1,
+                        rpc_code = %err.code(),
+                        error = %err.message(),
+                        "LND MPP dispatch RPC failed; payment outcome requires verification",
+                    );
+                })
+                .map_err(Error::LndError)?
+                .into_inner();
+
+            if let Some(failure) = payment_response.failure {
+                if failure.code == 15 {
+                    tracing::debug!(
+                        payment_lookup_id = %payment_lookup_id,
+                        attempt = attempt + 1,
+                        failure_code = failure.code,
+                        failure_reason = failure.code().as_str_name(),
+                        failure_source_index = failure.failure_source_index,
+                        "LND MPP route failed; querying another route",
+                    );
+                    continue;
+                }
+                tracing::warn!(
+                    payment_lookup_id = %payment_lookup_id,
+                    attempt = attempt + 1,
+                    failure_code = failure.code,
+                    failure_reason = failure.code().as_str_name(),
+                    failure_source_index = failure.failure_source_index,
+                    "LND MPP attempt returned a failure",
+                );
+            }
+
+            let (status, payment_preimage) = match payment_response.status {
+                0 => (MeltQuoteState::Pending, None),
+                1 => (
+                    MeltQuoteState::Paid,
+                    Some(hex::encode(payment_response.preimage)),
+                ),
+                2 => (MeltQuoteState::Unpaid, None),
+                _ => (MeltQuoteState::Unknown, None),
+            };
+
+            let total_spent = match status {
+                MeltQuoteState::Paid => {
+                    let Some(route) = payment_response.route else {
+                        tracing::warn!(
+                            payment_lookup_id = %payment_lookup_id,
+                            "LND MPP response reported Succeeded without a route; deferring expenditure reconciliation to status lookup",
+                        );
+                        return Err(Error::UnknownPaymentStatus.into());
+                    };
+                    let total_amt_msat =
+                        u64::try_from(route.total_amt_msat).map_err(|_| Error::AmountOverflow)?;
+                    Amount::new(total_amt_msat, CurrencyUnit::Msat).convert_to_ceil(unit)?
+                }
+                MeltQuoteState::Pending
+                | MeltQuoteState::Unpaid
+                | MeltQuoteState::Failed
+                | MeltQuoteState::Unknown => Amount::new(0, unit.clone()),
+            };
+
+            return Ok(MakePaymentResponse {
+                payment_lookup_id,
+                payment_proof: payment_preimage,
+                status,
+                total_spent,
+            });
+        }
+
+        // "We have exhausted all tactical options" -- STEM, Upgrade (2018)
+        // All route attempts returned retryable failures.
+        tracing::warn!(
+            payment_lookup_id = %payment_lookup_id,
+            attempts = Self::MAX_ROUTE_RETRIES,
+            "LND MPP payment exhausted route retries",
+        );
+        Ok(outgoing_payment_failure_response(unit, payment_lookup_id))
+    }
 }
 
 /// Validate the immutable node identity and invoice network returned by LND.
@@ -340,6 +519,33 @@ fn mpp_route_query_failure(
 }
 
 fn lnrpc_payment_total_spent(payment: &lnrpc::Payment) -> Result<Amount<CurrencyUnit>, Error> {
+    // Prefer the sum of settled local HTLC routes when present. For externally
+    // coordinated MPP (NUT-15), LND populates `payment.value_msat` from the
+    // full invoice total even when this node only paid a partial shard,
+    // whereas each settled local HTLC route reflects this node's actual spend
+    // including routing fees.
+    let mut settled_htlcs = payment
+        .htlcs
+        .iter()
+        .filter(|htlc| htlc.status() == lnrpc::htlc_attempt::HtlcStatus::Succeeded)
+        .peekable();
+
+    if settled_htlcs.peek().is_some() {
+        let mut total_msat: u64 = 0;
+        for htlc in settled_htlcs {
+            let route = htlc.route.as_ref().ok_or(Error::UnknownPaymentStatus)?;
+            let route_msat =
+                u64::try_from(route.total_amt_msat).map_err(|_| Error::AmountOverflow)?;
+            total_msat = total_msat
+                .checked_add(route_msat)
+                .ok_or(Error::AmountOverflow)?;
+        }
+        return Ok(Amount::new(total_msat, CurrencyUnit::Msat));
+    }
+
+    if payment.value_msat < 0 || payment.fee_msat < 0 {
+        return Err(Error::AmountOverflow);
+    }
     let total_msat = payment
         .value_msat
         .checked_add(payment.fee_msat)
@@ -613,9 +819,9 @@ impl MintPayment for Lnd {
     ) -> Result<MakePaymentResponse, Self::Err> {
         match options {
             OutgoingPaymentOptions::Bolt11(bolt11_options) => {
-                let bolt11 = bolt11_options.bolt11;
-                let payment_lookup_id =
-                    PaymentIdentifier::PaymentHash(*bolt11.payment_hash().as_ref());
+                let bolt11_options = *bolt11_options;
+                let payment_hash = *bolt11_options.bolt11.payment_hash().as_ref();
+                let payment_lookup_id = PaymentIdentifier::PaymentHash(payment_hash);
 
                 // A prior lookup is authoritative evidence, not an error:
                 // report the already-recorded outcome so the mint reconciles
@@ -625,7 +831,7 @@ impl MintPayment for Lnd {
 
                 if let Some(response) = bolt11_pre_dispatch_response(
                     unit,
-                    &bolt11,
+                    &bolt11_options.bolt11,
                     pay_state,
                     &self.invoice_currency,
                     (!self.allow_self_payment).then_some(&self.node_pubkey),
@@ -636,196 +842,11 @@ impl MintPayment for Lnd {
                 // Detect partial payments
                 match bolt11_options.melt_options {
                     Some(MeltOptions::Mpp { mpp }) => {
-                        let (partial_amount_msat, amount_msat) =
-                            match bolt11_mpp_amounts(&bolt11, u64::from(mpp.amount)) {
-                                Ok(amounts) => amounts,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        payment_lookup_id = %payment_lookup_id,
-                                        error = %err,
-                                        "LND MPP amount rejected before dispatch",
-                                    );
-                                    return Ok(outgoing_payment_failure_response(
-                                        unit,
-                                        payment_lookup_id,
-                                    ));
-                                }
-                            };
-                        {
-                            let invoice = bolt11;
-                            let fee_limit =
-                                match mpp_fee_limit(bolt11_options.max_fee_amount.as_ref()) {
-                                    Ok(fee_limit) => fee_limit,
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            payment_lookup_id = %payment_lookup_id,
-                                            error = %err,
-                                            "LND MPP fee limit rejected before dispatch",
-                                        );
-                                        return Ok(outgoing_payment_failure_response(
-                                            unit,
-                                            payment_lookup_id,
-                                        ));
-                                    }
-                                };
-
-                            // Extract information from invoice
-                            let pub_key = invoice.get_payee_pub_key();
-                            let payer_addr = invoice.payment_secret().0.to_vec();
-                            let payment_hash = invoice.payment_hash();
-
-                            let mut lnd_client = self.lnd_client.clone();
-
-                            for attempt in 0..Self::MAX_ROUTE_RETRIES {
-                                // Create a request for the routes
-                                let route_req = lnrpc::QueryRoutesRequest {
-                                    pub_key: hex::encode(pub_key.serialize()),
-                                    amt_msat: partial_amount_msat,
-                                    fee_limit,
-                                    use_mission_control: true,
-                                    ..Default::default()
-                                };
-
-                                // Query the routes
-                                let mut routes_response =
-                                    match lnd_client.lightning().query_routes(route_req).await {
-                                        Ok(response) => response.into_inner(),
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                payment_lookup_id = %payment_lookup_id,
-                                                attempt = attempt + 1,
-                                                rpc_code = %err.code(),
-                                                error = %err.message(),
-                                                "LND MPP route query failed",
-                                            );
-                                            return mpp_route_query_failure(
-                                                err,
-                                                attempt,
-                                                unit,
-                                                payment_lookup_id,
-                                            );
-                                        }
-                                    };
-
-                                // Get first route and update its MPP record. An
-                                // empty route set means LND found no path; the
-                                // payment was never dispatched.
-                                let route = match routes_response.routes.first_mut() {
-                                    Some(route) => route,
-                                    None => {
-                                        tracing::warn!(
-                                            payment_lookup_id = %payment_lookup_id,
-                                            attempt = attempt + 1,
-                                            "LND MPP route query returned no routes",
-                                        );
-                                        return Ok(outgoing_payment_failure_response(
-                                            unit,
-                                            payment_lookup_id,
-                                        ));
-                                    }
-                                };
-
-                                // attempt it and check the result
-                                let last_hop: &mut Hop = match route.hops.last_mut() {
-                                    Some(last_hop) => last_hop,
-                                    None => {
-                                        tracing::warn!(
-                                            payment_lookup_id = %payment_lookup_id,
-                                            attempt = attempt + 1,
-                                            "LND MPP route has no hops",
-                                        );
-                                        return Ok(outgoing_payment_failure_response(
-                                            unit,
-                                            payment_lookup_id,
-                                        ));
-                                    }
-                                };
-                                let mpp_record = MppRecord {
-                                    payment_addr: payer_addr.clone(),
-                                    total_amt_msat: amount_msat,
-                                };
-                                last_hop.mpp_record = Some(mpp_record);
-
-                                let payment_response = lnd_client
-                                    .router()
-                                    .send_to_route_v2(routerrpc::SendToRouteRequest {
-                                        payment_hash: payment_hash.to_byte_array().to_vec(),
-                                        route: Some(route.clone()),
-                                        ..Default::default()
-                                    })
-                                    .await
-                                    .inspect_err(|err| {
-                                        tracing::warn!(
-                                            payment_lookup_id = %payment_lookup_id,
-                                            attempt = attempt + 1,
-                                            rpc_code = %err.code(),
-                                            error = %err.message(),
-                                            "LND MPP dispatch RPC failed; payment outcome requires verification",
-                                        );
-                                    })
-                                    .map_err(Error::LndError)?
-                                    .into_inner();
-
-                                if let Some(failure) = payment_response.failure {
-                                    if failure.code == 15 {
-                                        tracing::debug!(
-                                            payment_lookup_id = %payment_lookup_id,
-                                            attempt = attempt + 1,
-                                            failure_code = failure.code,
-                                            failure_reason = failure.code().as_str_name(),
-                                            failure_source_index = failure.failure_source_index,
-                                            "LND MPP route failed; querying another route",
-                                        );
-                                        continue;
-                                    }
-                                    tracing::warn!(
-                                        payment_lookup_id = %payment_lookup_id,
-                                        attempt = attempt + 1,
-                                        failure_code = failure.code,
-                                        failure_reason = failure.code().as_str_name(),
-                                        failure_source_index = failure.failure_source_index,
-                                        "LND MPP attempt returned a failure",
-                                    );
-                                }
-
-                                // Get status and maybe the preimage
-                                let (status, payment_preimage) = match payment_response.status {
-                                    0 => (MeltQuoteState::Pending, None),
-                                    1 => (
-                                        MeltQuoteState::Paid,
-                                        Some(hex::encode(payment_response.preimage)),
-                                    ),
-                                    2 => (MeltQuoteState::Unpaid, None),
-                                    _ => (MeltQuoteState::Unknown, None),
-                                };
-
-                                // Get the actual amount paid in msats
-                                let total_amt_msat: u64 = payment_response
-                                    .route
-                                    .map_or(0, |route| route.total_amt_msat as u64);
-
-                                return Ok(MakePaymentResponse {
-                                    payment_lookup_id: PaymentIdentifier::PaymentHash(
-                                        payment_hash.to_byte_array(),
-                                    ),
-                                    payment_proof: payment_preimage,
-                                    status,
-                                    total_spent: Amount::new(total_amt_msat, CurrencyUnit::Msat)
-                                        .convert_to_ceil(unit)?,
-                                });
-                            }
-
-                            // "We have exhausted all tactical options" -- STEM, Upgrade (2018)
-                            // All route attempts returned retryable failures.
-                            tracing::warn!(
-                                payment_lookup_id = %payment_lookup_id,
-                                attempts = Self::MAX_ROUTE_RETRIES,
-                                "LND MPP payment exhausted route retries",
-                            );
-                            Ok(outgoing_payment_failure_response(unit, payment_lookup_id))
-                        }
+                        self.make_mpp_payment(unit, bolt11_options, u64::from(mpp.amount))
+                            .await
                     }
                     _ => {
+                        let bolt11 = bolt11_options.bolt11;
                         let mut lnd_client = self.lnd_client.clone();
 
                         let max_fee: Option<Amount<CurrencyUnit>> = bolt11_options.max_fee_amount;
@@ -1730,6 +1751,109 @@ mod tests {
             .expect_err("overflowing payment total should be rejected");
 
         assert!(matches!(err, Error::AmountOverflow));
+    }
+
+    fn htlc_attempt(
+        status: lnrpc::htlc_attempt::HtlcStatus,
+        total_amt_msat: Option<i64>,
+    ) -> lnrpc::HtlcAttempt {
+        lnrpc::HtlcAttempt {
+            status: status as i32,
+            route: total_amt_msat.map(|total_amt_msat| lnrpc::Route {
+                total_amt_msat,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lnrpc_payment_total_spent_prefers_settled_local_htlc_routes_for_mpp() {
+        use lnrpc::htlc_attempt::HtlcStatus;
+
+        let payment = lnrpc::Payment {
+            // Externally coordinated NUT-15 MPP: LND sets value_msat to the
+            // full invoice total (100_000 msat) even though this node only
+            // routed a 30_000 msat shard + 250 msat fee.
+            value_msat: 100_000,
+            fee_msat: 250,
+            htlcs: vec![
+                htlc_attempt(HtlcStatus::Failed, Some(30_500)),
+                htlc_attempt(HtlcStatus::Succeeded, Some(30_250)),
+                htlc_attempt(HtlcStatus::InFlight, Some(10_000)),
+            ],
+            ..Default::default()
+        };
+
+        let total_spent = lnrpc_payment_total_spent(&payment)
+            .expect("settled HTLC route total should be calculated");
+
+        assert_eq!(total_spent, Amount::new(30_250, CurrencyUnit::Msat));
+        // Single ceiling conversion to sat: 30_250 msat -> 31 sat.
+        assert_eq!(
+            total_spent
+                .convert_to_ceil(&CurrencyUnit::Sat)
+                .expect("msat should convert to sat"),
+            Amount::new(31, CurrencyUnit::Sat)
+        );
+    }
+
+    #[test]
+    fn lnrpc_payment_total_spent_sums_multiple_settled_htlcs() {
+        use lnrpc::htlc_attempt::HtlcStatus;
+
+        let payment = lnrpc::Payment {
+            value_msat: 100_000,
+            fee_msat: 400,
+            htlcs: vec![
+                htlc_attempt(HtlcStatus::Succeeded, Some(10_150)),
+                htlc_attempt(HtlcStatus::Succeeded, Some(20_250)),
+            ],
+            ..Default::default()
+        };
+
+        let total_spent =
+            lnrpc_payment_total_spent(&payment).expect("multiple settled HTLCs should sum cleanly");
+        assert_eq!(total_spent, Amount::new(30_400, CurrencyUnit::Msat));
+    }
+
+    #[test]
+    fn lnrpc_payment_total_spent_rejects_invalid_settled_htlcs() {
+        use lnrpc::htlc_attempt::HtlcStatus;
+
+        let missing_route = lnrpc::Payment {
+            value_msat: 10_000,
+            htlcs: vec![htlc_attempt(HtlcStatus::Succeeded, None)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            lnrpc_payment_total_spent(&missing_route),
+            Err(Error::UnknownPaymentStatus)
+        ));
+
+        let negative_route = lnrpc::Payment {
+            value_msat: 10_000,
+            htlcs: vec![htlc_attempt(HtlcStatus::Succeeded, Some(-1))],
+            ..Default::default()
+        };
+        assert!(matches!(
+            lnrpc_payment_total_spent(&negative_route),
+            Err(Error::AmountOverflow)
+        ));
+
+        let overflowing_htlcs = lnrpc::Payment {
+            value_msat: 10_000,
+            htlcs: vec![
+                htlc_attempt(HtlcStatus::Succeeded, Some(i64::MAX)),
+                htlc_attempt(HtlcStatus::Succeeded, Some(i64::MAX)),
+                htlc_attempt(HtlcStatus::Succeeded, Some(2)),
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            lnrpc_payment_total_spent(&overflowing_htlcs),
+            Err(Error::AmountOverflow)
+        ));
     }
 
     #[test]
