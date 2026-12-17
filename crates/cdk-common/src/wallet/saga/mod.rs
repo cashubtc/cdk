@@ -42,8 +42,8 @@ mod swap;
 pub use issue::{IssueSagaState, MintOperationData};
 pub use melt::{MeltOperationData, MeltSagaState};
 pub use receive::{ReceiveOperationData, ReceiveSagaState};
-pub use send::{SendOperationData, SendSagaState};
-pub use swap::{SwapOperationData, SwapSagaState};
+pub use send::{SendOperationData, SendSagaState, SendSwapPreparation};
+pub use swap::{PersistedPreMint, SwapOperationData, SwapSagaState};
 
 /// Wallet saga state for different operation types
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]

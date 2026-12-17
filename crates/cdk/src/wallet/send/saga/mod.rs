@@ -67,7 +67,8 @@ use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
 use cdk_common::util::unix_time;
 use cdk_common::wallet::{
     KeysetLoadPolicy, OperationData, P2PKLockedProofSendMode, SendOperationData, SendSagaState,
-    Transaction, TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+    SendSwapPreparation, Transaction, TransactionDirection, TransactionStatus, WalletSaga,
+    WalletSagaState,
 };
 use cdk_common::Id;
 use tracing::instrument;
@@ -84,6 +85,8 @@ use crate::wallet::saga::{
     add_compensation, execute_compensations, new_compensations, Compensations,
     RevertProofReservation,
 };
+use crate::wallet::swap::saga::SwapSaga;
+use crate::wallet::swap::ProofReservation;
 use crate::wallet::util::merge_keyring_keys;
 use crate::wallet::SendKind;
 use crate::{Amount, Error, Wallet};
@@ -871,6 +874,7 @@ impl<'a> SendSaga<'a, Initial> {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                swap_preparation: None,
             }),
         );
 
@@ -1025,9 +1029,14 @@ impl<'a> SendSaga<'a, Prepared> {
             let mut final_proofs_to_send = proofs_to_send.clone();
 
             let total_send_amount = amount + send_fee;
+            let send_memo = options.memo.clone().or(memo);
+            let token_memo =
+                send_memo.and_then(|m| if m.include_memo { Some(m.memo) } else { None });
 
             let mut counter_start = None;
             let mut counter_end = None;
+            let mut child_swap_operation_id = None;
+            let parent_saga = tokio::sync::Mutex::new(self.state_data.saga.clone());
 
             // When locked-proof passthrough is opted in, sign proofs that bypass the swap
             // before including them in the token. Signing is not optional: an unsigned
@@ -1075,38 +1084,107 @@ impl<'a> SendSaga<'a, Prepared> {
                     crate::wallet::util::sign_proofs(&mut proofs_to_swap, &keys)?;
                 }
 
-                let keyset_id = self.wallet.active_keyset().await?.id;
-
-                // Capture counter start before swap
-                counter_start = Some(
-                    self.wallet
-                        .localstore
-                        .increment_keyset_counter(&keyset_id, 0)
-                        .await?,
-                );
-
-                if let Some(swapped_proofs) = self
+                let finalized_swap = self
                     .wallet
-                    .swap_no_reserve(
-                        Some(swap_amount),
-                        SplitTarget::None,
-                        proofs_to_swap,
-                        options.conditions.clone(),
-                        false,
-                        options.use_p2bk,
-                    )
-                    .await?
-                {
+                    .retry_on_inactive_keyset(|| async {
+                        let swap_saga =
+                            SwapSaga::new(self.wallet).with_parent_operation(operation_id);
+                        let swap_operation_id = swap_saga.operation_id();
+
+                        let prepared_swap = swap_saga
+                            .prepare(
+                                Some(swap_amount),
+                                SplitTarget::None,
+                                proofs_to_swap.clone(),
+                                options.conditions.clone(),
+                                options.use_p2bk,
+                                false,
+                                ProofReservation::Skip,
+                            )
+                            .await?;
+
+                        {
+                            let mut parent = parent_saga.lock().await;
+                            let mut updated = parent.clone();
+                            if let OperationData::Send(ref mut data) = updated.data {
+                                data.swap_preparation = Some(SendSwapPreparation {
+                                    swap_operation_id,
+                                    fee: total_send_fee,
+                                    token_memo: token_memo.clone(),
+                                    metadata: options.metadata.clone(),
+                                    direct_proofs: final_proofs_to_send.clone(),
+                                });
+                            }
+                            updated.update_state(WalletSagaState::Send(
+                                SendSagaState::ProofsReserved,
+                            ));
+                            match self.wallet.localstore.update_saga(updated.clone()).await {
+                                Ok(true) => {
+                                    *parent = updated;
+                                }
+                                Ok(false) => {
+                                    let _ = self
+                                        .wallet
+                                        .localstore
+                                        .delete_saga(&swap_operation_id)
+                                        .await;
+                                    return Err(Error::ConcurrentUpdate);
+                                }
+                                Err(err) => {
+                                    let _ = self
+                                        .wallet
+                                        .localstore
+                                        .delete_saga(&swap_operation_id)
+                                        .await;
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+
+                        match prepared_swap.execute().await {
+                            Ok(finalized) => Ok(finalized),
+                            Err(err) => {
+                                if err.is_definitive_failure() {
+                                    let mut parent = parent_saga.lock().await;
+                                    let mut cleared = parent.clone();
+                                    if let OperationData::Send(ref mut data) = cleared.data {
+                                        data.swap_preparation = None;
+                                    }
+                                    cleared.update_state(WalletSagaState::Send(
+                                        SendSagaState::ProofsReserved,
+                                    ));
+                                    match self.wallet.localstore.update_saga(cleared.clone()).await
+                                    {
+                                        Ok(true) => {
+                                            *parent = cleared;
+                                        }
+                                        Ok(false) => {
+                                            tracing::warn!(
+                                                "Concurrent update while clearing swap preparation on send saga {}",
+                                                operation_id
+                                            );
+                                        }
+                                        Err(update_err) => {
+                                            tracing::warn!(
+                                                "Failed to clear swap preparation on send saga {}: {}",
+                                                operation_id,
+                                                update_err
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err)
+                            }
+                        }
+                    })
+                    .await?;
+
+                child_swap_operation_id = Some(finalized_swap.operation_id());
+                counter_start = finalized_swap.counter_start();
+                counter_end = finalized_swap.counter_end();
+                if let Some(swapped_proofs) = finalized_swap.into_send_proofs() {
                     final_proofs_to_send.extend(swapped_proofs);
                 }
-
-                // Capture counter end after swap
-                counter_end = Some(
-                    self.wallet
-                        .localstore
-                        .increment_keyset_counter(&keyset_id, 0)
-                        .await?,
-                );
             }
 
             if amount > final_proofs_to_send.total_amount()? {
@@ -1119,13 +1197,8 @@ impl<'a> SendSaga<'a, Prepared> {
                 .update_proofs_state(sent_ys.clone(), State::PendingSpent)
                 .await?;
 
-            let send_memo = options.memo.clone().or(memo);
-            let token_memo =
-                send_memo.and_then(|m| if m.include_memo { Some(m.memo) } else { None });
-
             self.wallet
-                .localstore
-                .add_transaction(Transaction {
+                .upsert_transaction(Transaction {
                     mint_url: self.wallet.mint_url.clone(),
                     direction: TransactionDirection::Outgoing,
                     amount,
@@ -1151,7 +1224,7 @@ impl<'a> SendSaga<'a, Prepared> {
                 self.wallet.unit.clone(),
             );
 
-            let mut saga = self.state_data.saga.clone();
+            let mut saga = parent_saga.into_inner();
             saga.data = OperationData::Send(SendOperationData {
                 amount,
                 memo: options.memo.as_ref().map(|m| m.memo.clone()),
@@ -1159,11 +1232,22 @@ impl<'a> SendSaga<'a, Prepared> {
                 counter_end,
                 token: Some(token.to_string()),
                 proofs: Some(final_proofs_to_send.clone()),
+                swap_preparation: None,
             });
             saga.update_state(WalletSagaState::Send(SendSagaState::TokenCreated));
 
             if !self.wallet.localstore.update_saga(saga.clone()).await? {
                 return Err(Error::ConcurrentUpdate);
+            }
+
+            if let Some(child_id) = child_swap_operation_id {
+                if let Err(e) = self.wallet.localstore.delete_saga(&child_id).await {
+                    tracing::warn!(
+                        "Failed to delete completed child swap saga {}: {}",
+                        child_id,
+                        e
+                    );
+                }
             }
 
             Ok((token, final_proofs_to_send, saga))
@@ -1618,6 +1702,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: Some(vec![proof.clone()]),
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga_record).await.unwrap();
@@ -1660,6 +1745,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga_record.clone()).await.unwrap();
