@@ -648,6 +648,7 @@ async fn test_msat_total_spent_rounds_up_when_recording_sat_melt() {
         Some("rounded_msat_preimage".to_string()),
         &payment_lookup_id,
         Some(operation_id),
+        None,
     )
     .await
     .unwrap()
@@ -715,6 +716,7 @@ async fn test_melt_signs_change_after_keyset_rotation() {
         None,
         &PaymentIdentifier::CustomId("rotation-payment".to_string()),
         Some(setup.operation_id),
+        None,
     )
     .await
     .expect("accepted melt must return change after rotation")
@@ -759,6 +761,7 @@ async fn test_finalizing_recovery_uses_persisted_payment_fee() {
         total_spent: total_spent.clone(),
         payment_lookup_id: PaymentIdentifier::CustomId("recovery_lookup".to_string()),
         payment_proof: Some("recovery_preimage".to_string()),
+        bolt12_payer_proof_inputs: None,
     };
 
     let mut tx = mint.localstore.begin_transaction().await.unwrap();
@@ -3422,6 +3425,7 @@ async fn test_paid_melt_responses_wait_for_change_commit() {
             spent.clone(),
             payment_proof.clone(),
             &lookup,
+            None,
         )
         .await
         .unwrap();
@@ -3471,6 +3475,7 @@ async fn test_paid_melt_responses_wait_for_change_commit() {
             payment_proof,
             &lookup,
             Some(setup.operation_id),
+            None,
         )
         .await
         .unwrap();
@@ -3558,6 +3563,7 @@ async fn test_finalize_melt_quote_duplicate_success_is_idempotent() {
         payment_result.payment_proof.clone(),
         &payment_result.payment_lookup_id,
         Some(operation_id),
+        None,
     )
     .await
     .unwrap();
@@ -3610,6 +3616,7 @@ async fn test_concurrent_duplicate_melt_finalization_is_idempotent() {
         payment_result.payment_proof.clone(),
         &payment_result.payment_lookup_id,
         Some(operation_id),
+        None,
     );
     let second = finalize_melt_quote(
         &mint,
@@ -3620,6 +3627,7 @@ async fn test_concurrent_duplicate_melt_finalization_is_idempotent() {
         payment_result.payment_proof,
         &payment_result.payment_lookup_id,
         Some(operation_id),
+        None,
     );
 
     let (first_change, second_change) =
@@ -3703,6 +3711,7 @@ async fn test_stale_melt_cleanup_observes_completed_finalization() {
         payment_result.payment_proof,
         &payment_result.payment_lookup_id,
         Some(operation_id),
+        None,
     )
     .await
     .unwrap();
@@ -3782,6 +3791,7 @@ async fn test_finalize_melt_quote_conflicting_success_is_rejected() {
         payment_result.total_spent,
         Some("different-proof".to_string()),
         &payment_result.payment_lookup_id,
+        None,
         None,
     )
     .await
@@ -5545,6 +5555,7 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
             .payment_result
             .payment_proof
             .clone(),
+        bolt12_payer_proof_inputs: None,
     };
     let stored_saga = assert_saga_exists(&mint, &operation_id).await;
     assert_eq!(
@@ -5605,6 +5616,7 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
             .payment_lookup_id
             .clone(),
         payment_proof: Some("sentinel-handoff".to_string()),
+        bolt12_payer_proof_inputs: None,
     };
     let mut tx = mint.localstore().begin_transaction().await.unwrap();
     let mut stored_saga2 = tx
@@ -5694,6 +5706,7 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
             total_spent: Amount::new(1_000_001, CurrencyUnit::Msat),
             payment_lookup_id: payment_lookup_id.clone(),
             payment_proof: Some("converted-preimage".to_string()),
+            bolt12_payer_proof_inputs: None,
         })
     );
 
@@ -5721,6 +5734,7 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
             total_spent: Amount::new(1_001, CurrencyUnit::Sat),
             payment_lookup_id,
             payment_proof: Some("converted-preimage".to_string()),
+            bolt12_payer_proof_inputs: None,
         })
     );
 
@@ -5775,4 +5789,20 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
     assert_eq!(change_total, Amount::from(8_999));
 
     mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_bolt12_payer_proof_unavailable_without_stored_inputs() {
+    let mint = create_test_mint().await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(9_000)).await;
+
+    let err = mint
+        .create_bolt12_payer_proof(&quote.id)
+        .await
+        .expect_err("bolt11 quotes cannot produce a bolt12 payer proof");
+
+    assert!(matches!(
+        err,
+        cdk_common::Error::Payment(cdk_common::payment::Error::Bolt12PayerProofUnavailable)
+    ));
 }
