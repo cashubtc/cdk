@@ -16,3 +16,28 @@ pub mod wallet;
 pub use mint::MintSqliteDatabase;
 #[cfg(feature = "wallet")]
 pub use wallet::WalletSqliteDatabase;
+
+#[cfg(test)]
+pub(crate) mod test_utils {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        pub(crate) fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

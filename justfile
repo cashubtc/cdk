@@ -232,7 +232,7 @@ format:
   cargo fmt --all
   nixpkgs-fmt $(echo **.nix)
 
-# run doc tests
+# run workspace unit tests and the mint integration test
 test:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -242,6 +242,7 @@ test:
 
   # Unit/lib tests always run from source (not included in the nextest archive)
   cargo test --lib --workspace --exclude cdk-postgres
+  cargo test --tests -p cdk-mint-rpc
 
   # Run the mint integration test (from the pre-built nextest archive when
   # CDK_ITEST_ARCHIVE is set, otherwise via cargo test)
@@ -255,6 +256,7 @@ test-units:
     cd {{invocation_directory()}}
   fi
   cargo test --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests
+  cargo test --tests -p cdk-mint-rpc
 
   # run doc tests
   cargo test --doc
@@ -275,6 +277,7 @@ coverage:
   # Run unit tests with coverage (all workspace crates including cdk-postgres)
   echo "Running unit tests coverage..."
   cargo llvm-cov --no-report --lib --workspace --exclude cdk-integration-tests
+  cargo llvm-cov --no-report --tests -p cdk-mint-rpc
 
   # Run cdk-nostr tests with all features; its npubcash/nwc modules are
   # feature-gated, so the default-feature workspace run does not execute them.
@@ -552,26 +555,14 @@ test-nutshell:
 
   # Wait for the Nutshell service to be ready
   echo "Waiting for Nutshell to start..."
-  max_attempts=30
-  attempt=0
-  while ! curl -s http://127.0.0.1:3338/v1/info > /dev/null; do
-    attempt=$((attempt+1))
-    if [ $attempt -ge $max_attempts ]; then
-      echo "Nutshell failed to start after $max_attempts attempts"
-      echo "=== Docker container status ==="
-      docker ps -a --filter name=nutshell
-      echo "=== Docker logs ==="
-      docker logs nutshell 2>&1 || true
-      exit 1
-    fi
-    echo "Waiting for Nutshell to start (attempt $attempt/$max_attempts)..."
-    # Show container status every 10 attempts
-    if [ $((attempt % 10)) -eq 0 ]; then
-      echo "=== Container status check ==="
-      docker ps -a --filter name=nutshell
-    fi
-    sleep 1
-  done
+  if ! wait_for_http_ready "http://127.0.0.1:3338/v1/info" 30; then
+    echo "Nutshell failed to start within 30s"
+    echo "=== Docker container status ==="
+    docker ps -a --filter name=nutshell
+    echo "=== Docker logs ==="
+    docker logs nutshell 2>&1 || true
+    exit 1
+  fi
   echo "Nutshell is ready!"
 
   # Set environment variables and run tests
@@ -718,7 +709,7 @@ fake-auth-mint-itest db openid_discovery:
   set -euo pipefail
   bash ./misc/fake_auth_itests.sh "{{db}}" "{{openid_discovery}}"
 
-# Start interactive regtest environment (Bitcoin + 4 LN nodes + 2 CDK mints)
+# Start interactive regtest environment (Bitcoin + 4 LN nodes + 3 CDK mints)
 regtest db="sqlite" host="127.0.0.1":
   #!/usr/bin/env bash
   set -euo pipefail
@@ -946,9 +937,11 @@ check-docs:
     "-p cdk-signatory"
     "-p cdk-fake-wallet"
     "-p cdk"
+    "-p cdk-supabase"
     "-p cdk-ffi"
     "-p cdk-axum"
     "-p cdk-mint-rpc"
+    "-p cdk-bdk"
     "-p cdk-cln"
     "-p cdk-lnd"
     "-p cdk-ldk-node"
@@ -980,9 +973,11 @@ docs-strict:
     "-p cdk-signatory"
     "-p cdk-fake-wallet"
     "-p cdk"
+    "-p cdk-supabase"
     "-p cdk-ffi"
     "-p cdk-axum"
     "-p cdk-mint-rpc"
+    "-p cdk-bdk"
     "-p cdk-cln"
     "-p cdk-lnd"
     "-p cdk-ldk-node"

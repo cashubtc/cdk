@@ -65,6 +65,8 @@ const DATABASE_VERSION: u32 = 6;
 #[derive(Debug, Clone)]
 pub struct WalletRedbDatabase {
     db: Arc<Database>,
+    #[cfg(test)]
+    _temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl WalletRedbDatabase {
@@ -201,7 +203,11 @@ impl WalletRedbDatabase {
 
         let db = Database::create(path)?;
 
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            #[cfg(test)]
+            _temp_dir: None,
+        })
     }
 }
 
@@ -1674,17 +1680,20 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
 
 #[cfg(test)]
 mod test {
-    use std::path::PathBuf;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use cdk_common::database::{self, WalletDatabase};
     use cdk_common::{wallet_db_test, Id};
 
     use super::WalletRedbDatabase;
 
-    async fn provide_db(test_id: String) -> WalletRedbDatabase {
-        let path = PathBuf::from(format!("/tmp/cdk-test-{}.redb", test_id));
-        WalletRedbDatabase::new(&path).expect("database")
+    async fn provide_db(_test_id: String) -> WalletRedbDatabase {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let path = temp_dir.path().join("wallet.redb");
+        let mut db = WalletRedbDatabase::new(&path).expect("database");
+        db._temp_dir = Some(Arc::new(temp_dir));
+        db
     }
 
     wallet_db_test!(provide_db);

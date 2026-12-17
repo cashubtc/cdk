@@ -30,6 +30,7 @@ mod test {
 
     use super::*;
     use crate::common::Config;
+    use crate::test_utils::TestTempDir;
 
     async fn provide_db(_test_name: String) -> MintSqliteDatabase {
         memory::empty().await.unwrap()
@@ -47,12 +48,24 @@ mod test {
 
     #[tokio::test]
     async fn bug_opening_relative_path() {
-        let config: Config = "test.db".into();
+        struct RelativeFileGuard(String);
+
+        impl Drop for RelativeFileGuard {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = remove_file(format!("{}{suffix}", self.0));
+                }
+            }
+        }
+
+        let file = RelativeFileGuard(format!("cdk-sqlite-relative-{}.db", uuid::Uuid::new_v4()));
+        let config: Config = file.0.as_str().into();
 
         let pool = Pool::<SqliteConnectionManager>::new(config);
         let db = pool.get().await;
         assert!(db.is_ok());
-        let _ = remove_file("test.db");
+        drop(db);
+        drop(pool);
     }
 
     #[tokio::test]
@@ -119,10 +132,8 @@ mod test {
 
     #[tokio::test]
     async fn concurrent_blind_auth_proof_spend_allows_one_request() {
-        let path = std::env::temp_dir().join(format!(
-            "cdk-blind-auth-replay-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir = TestTempDir::new("cdk-blind-auth-replay");
+        let path = temp_dir.path().join("auth.sqlite");
 
         #[cfg(not(feature = "sqlcipher"))]
         let db = Arc::new(
@@ -132,7 +143,7 @@ mod test {
         );
         #[cfg(feature = "sqlcipher")]
         let db = Arc::new(
-            MintSqliteAuthDatabase::new((path.clone(), "test".parse().expect("non-empty key")))
+            MintSqliteAuthDatabase::new((path, "test".parse().expect("non-empty key")))
                 .await
                 .expect("auth database"),
         );
@@ -160,22 +171,18 @@ mod test {
         );
 
         drop(db);
-        remove_file(path).expect("remove auth database");
     }
 
     #[tokio::test]
     async fn open_legacy_and_migrate() {
-        let file = format!(
-            "{}/db.sqlite",
-            std::env::temp_dir().to_str().unwrap_or_default()
-        );
+        let temp_dir = TestTempDir::new("cdk-legacy-migrate");
+        let file = temp_dir.path().join("db.sqlite");
 
         {
-            let _ = remove_file(&file);
             #[cfg(not(feature = "sqlcipher"))]
-            let config: Config = file.as_str().into();
+            let config: Config = file.clone().into();
             #[cfg(feature = "sqlcipher")]
-            let config: Config = (file.as_str(), "test".parse().expect("non-empty key")).into();
+            let config: Config = (file.clone(), "test".parse().expect("non-empty key")).into();
 
             let pool = Pool::<SqliteConnectionManager>::new(config);
 
@@ -189,14 +196,11 @@ mod test {
         }
 
         #[cfg(not(feature = "sqlcipher"))]
-        let conn = MintSqliteDatabase::new(file.as_str()).await;
+        let conn = MintSqliteDatabase::new(&file).await;
 
         #[cfg(feature = "sqlcipher")]
-        let conn =
-            MintSqliteDatabase::new((file.as_str(), "test".parse().expect("non-empty key"))).await;
+        let conn = MintSqliteDatabase::new((file, "test".parse().expect("non-empty key"))).await;
 
         assert!(conn.is_ok(), "Failed with {:?}", conn.unwrap_err());
-
-        let _ = remove_file(&file);
     }
 }

@@ -522,12 +522,20 @@
         # check and its dependency layer so both resolve the same features.
         clippyAndTestCommands = cargoArgs: {
           clippy = "cargo clippy --profile ci ${cargoArgs}";
-          test = "cargo test --profile ci ${if builtins.match ".*cdk-cli.*" cargoArgs != null then "--bins" else "--lib"} ${cargoArgs}";
+          test = "cargo test --profile ci ${
+            if builtins.match ".*cdk-cli.*" cargoArgs != null then
+              "--bins"
+            else if builtins.match ".*cdk-mint-rpc.*" cargoArgs != null then
+              "--lib --tests"
+            else
+              "--lib"
+          } ${cargoArgs}";
         };
 
         prUnitTestCommands = [
           "cargo test --profile ci --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests"
           "cargo test --profile ci --bins -p cdk-cli"
+          "cargo test --profile ci --tests -p cdk-mint-rpc"
           "cargo test --profile ci --lib -p cdk-nostr --all-features"
         ];
 
@@ -730,19 +738,26 @@
               cargo doc --profile ci --no-deps \
                 -p cashu \
                 -p cdk-common \
+                -p cdk-http-client \
                 -p cdk-sql-common \
                 -p cdk \
                 -p cdk-redb \
                 -p cdk-sqlite \
+                -p cdk-postgres \
+                -p cdk-supabase \
                 -p cdk-axum \
+                -p cdk-bdk \
                 -p cdk-cln \
                 -p cdk-lnd \
+                -p cdk-ldk-node \
                 -p cdk-fake-wallet \
                 -p cdk-mint-rpc \
                 -p cdk-payment-processor \
+                -p cdk-prometheus \
                 -p cdk-signatory \
                 -p cdk-cli \
                 -p cdk-mintd
+              cargo doc --profile ci --no-deps -p cdk-nostr --all-features
             '';
             doCheck = false;
             installPhaseCommand = "mkdir -p $out";
@@ -1129,6 +1144,8 @@
           "cdk" = "-p cdk";
           "cdk-no-default" = "-p cdk --no-default-features";
           "cdk-wallet" = "-p cdk --no-default-features --features wallet";
+          "cdk-mint" = "-p cdk --no-default-features --features mint";
+          "cdk-common" = "-p cdk-common";
         };
 
         # wasm-bindgen refuses a CLI built for a different schema version, and

@@ -3,11 +3,13 @@
 # Helper script for interacting with CDK regtest environment
 # Run this after starting interactive_regtest_mprocs.sh
 
+source "$(dirname "$0")/itest_helpers.sh"
+
 # Check for environment state file first, then environment variable
 ENV_FILE="/tmp/cdk_regtest_env"
 if [ -f "$ENV_FILE" ]; then
     source "$ENV_FILE"
-elif [ ! -z "$CDK_ITESTS_DIR" ]; then
+elif [ -n "${CDK_ITESTS_DIR:-}" ]; then
     # Environment variable is set, create state file for other sessions
     echo "export CDK_ITESTS_DIR=\"$CDK_ITESTS_DIR\"" > "$ENV_FILE"
     echo "export CDK_TEST_MINT_URL=\"$CDK_TEST_MINT_URL\"" >> "$ENV_FILE"
@@ -15,6 +17,7 @@ elif [ ! -z "$CDK_ITESTS_DIR" ]; then
     echo "export CDK_TEST_MINT_URL_3=\"$CDK_TEST_MINT_URL_3\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_PID=\"$CDK_MINTD_PID\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_LND_PID=\"$CDK_MINTD_LND_PID\"" >> "$ENV_FILE"
+    echo "export CDK_MINTD_LDK_PID=\"$CDK_MINTD_LDK_PID\"" >> "$ENV_FILE"
     echo "export CDK_REGTEST_PID=\"$CDK_REGTEST_PID\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_DATABASE=\"$CDK_MINTD_DATABASE\"" >> "$ENV_FILE"
 else
@@ -47,8 +50,8 @@ show_help() {
     echo
     echo "CDK Mint Commands:"
     echo "  mint-info              - Show mint information"
-    echo "  mint-test              - Run integration tests"
-    echo "  restart-mints          - Stop, recompile, and restart both mints (log mode)"
+    echo "  mint-test              - Run regtest integration test suites"
+    echo "  restart-mints          - Stop, recompile, and restart all mints (log mode)"
     echo 
     echo "Environment Commands:"
     echo "  show-env               - Show environment variables"
@@ -121,8 +124,13 @@ mint_info() {
 }
 
 mint_test() {
-    echo "Running integration tests..."
-    cargo test -p cdk-integration-tests
+    echo "Running regtest integration tests against $CDK_TEST_MINT_URL..."
+    export CDK_TEST_REGTEST=1
+    export CDK_TEST_LIGHTNING_CLIENT="${CDK_TEST_LIGHTNING_CLIENT:-lnd}"
+    cargo test -p cdk-integration-tests --test regtest || return $?
+    cargo test -p cdk-integration-tests --test happy_path_mint_wallet -- --test-threads 1 || return $?
+    cargo test -p cdk-integration-tests --test bolt12 -- --test-threads 1 || return $?
+    cargo test -p cdk-integration-tests --test onchain_regtest -- --test-threads 1 || return $?
 }
 
 # Environment info
@@ -132,11 +140,14 @@ show_env() {
     echo "CDK_ITESTS_DIR=$CDK_ITESTS_DIR"
     echo "CDK_TEST_MINT_URL=$CDK_TEST_MINT_URL"
     echo "CDK_TEST_MINT_URL_2=$CDK_TEST_MINT_URL_2"
-    if [ ! -z "$CDK_TEST_MINT_URL_3" ]; then
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
         echo "CDK_TEST_MINT_URL_3=$CDK_TEST_MINT_URL_3"
     fi
     echo "CDK_MINTD_PID=$CDK_MINTD_PID"
     echo "CDK_MINTD_LND_PID=$CDK_MINTD_LND_PID"
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        echo "CDK_MINTD_LDK_PID=${CDK_MINTD_LDK_PID:-}"
+    fi
     echo "CDK_REGTEST_PID=$CDK_REGTEST_PID"
 }
 
@@ -207,11 +218,11 @@ procs:
     autostart: true
   
   cln-one:
-    shell: "while [ ! -f $CDK_ITESTS_DIR/cln/one/regtest/log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/cln/one/regtest/log"
+    shell: "while [ ! -f $CDK_ITESTS_DIR/cln/one/debug.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/cln/one/debug.log"
     autostart: true
   
   cln-two:
-    shell: "while [ ! -f $CDK_ITESTS_DIR/cln/two/regtest/log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/cln/two/regtest/log"
+    shell: "while [ ! -f $CDK_ITESTS_DIR/cln/two/debug.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/cln/two/debug.log"
     autostart: true
   
   lnd-one:
@@ -223,7 +234,7 @@ procs:
     autostart: true
   
   ldk-node:
-    shell: "while [ ! -f $CDK_ITESTS_DIR/ldk_node_mint/ldk_storage/ldk_node.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/ldk_node_mint/ldk_storage/ldk_node.log"
+    shell: "while [ ! -f $CDK_ITESTS_DIR/ldk_mint/ldk_node.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/ldk_mint/ldk_node.log"
     autostart: true
 
 settings:
@@ -256,10 +267,18 @@ show_status() {
         echo "  ❌ CLN Mint"
     fi
     
-    if [ ! -z "$CDK_MINTD_LND_PID" ] && kill -0 $CDK_MINTD_LND_PID 2>/dev/null; then
+    if [ -n "${CDK_MINTD_LND_PID:-}" ] && kill -0 "$CDK_MINTD_LND_PID" 2>/dev/null; then
         echo "  ✓ LND Mint (PID: $CDK_MINTD_LND_PID)"
     else
         echo "  ❌ LND Mint"
+    fi
+
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        if [ -n "${CDK_MINTD_LDK_PID:-}" ] && kill -0 "$CDK_MINTD_LDK_PID" 2>/dev/null; then
+            echo "  ✓ LDK Node Mint (PID: $CDK_MINTD_LDK_PID)"
+        else
+            echo "  ❌ LDK Node Mint"
+        fi
     fi
     
     echo
@@ -292,21 +311,31 @@ restart_mints() {
 
     # Stop existing mints
     echo "Stopping existing mints..."
-    if [ ! -z "$CDK_MINTD_PID" ] && kill -0 $CDK_MINTD_PID 2>/dev/null; then
+    if [ -n "${CDK_MINTD_PID:-}" ] && kill -0 "$CDK_MINTD_PID" 2>/dev/null; then
         echo "  Stopping CLN Mint (PID: $CDK_MINTD_PID)"
-        kill -2 $CDK_MINTD_PID
-        wait $CDK_MINTD_PID 2>/dev/null || true
+        kill -2 "$CDK_MINTD_PID"
+        wait "$CDK_MINTD_PID" 2>/dev/null || true
     fi
     
-    if [ ! -z "$CDK_MINTD_LND_PID" ] && kill -0 $CDK_MINTD_LND_PID 2>/dev/null; then
+    if [ -n "${CDK_MINTD_LND_PID:-}" ] && kill -0 "$CDK_MINTD_LND_PID" 2>/dev/null; then
         echo "  Stopping LND Mint (PID: $CDK_MINTD_LND_PID)"
-        kill -2 $CDK_MINTD_LND_PID
-        wait $CDK_MINTD_LND_PID 2>/dev/null || true
+        kill -2 "$CDK_MINTD_LND_PID"
+        wait "$CDK_MINTD_LND_PID" 2>/dev/null || true
+    fi
+
+    if [ -n "${CDK_MINTD_LDK_PID:-}" ] && kill -0 "$CDK_MINTD_LDK_PID" 2>/dev/null; then
+        echo "  Stopping LDK Node Mint (PID: $CDK_MINTD_LDK_PID)"
+        kill -2 "$CDK_MINTD_LDK_PID"
+        wait "$CDK_MINTD_LDK_PID" 2>/dev/null || true
     fi
     
     # Recompile
     echo "Recompiling cdk-mintd..."
-    if ! cargo build --bin cdk-mintd; then
+    local build_features=()
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        build_features=(--features ldk-node)
+    fi
+    if ! cargo build --bin cdk-mintd "${build_features[@]}"; then
         echo "❌ Compilation failed"
         return 1
     fi
@@ -320,60 +349,49 @@ restart_mints() {
     export CDK_REGTEST_BITCOIND_RPC_PASSWORD="testpass"
     export RUST_BACKTRACE=1
     
-    cargo run --bin cdk-mintd -- --work-dir "$CDK_MINTD_WORK_DIR" \
+    cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
         > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
-    NEW_CLN_PID=$!
+    local NEW_CLN_PID=$!
     
     # Wait for CLN mint to be ready
     echo "Waiting for CLN mint to start..."
-    local start_time=$(date +%s)
-    while true; do
-        local current_time=$(date +%s)
-        local elapsed_time=$((current_time - start_time))
-        
-        if [ $elapsed_time -ge 30 ]; then
-            echo "❌ Timeout waiting for CLN mint"
-            return 1
-        fi
-        
-        if curl -s "http://127.0.0.1:8085/v1/info" >/dev/null 2>&1; then
-            echo "✓ CLN Mint ready"
-            break
-        fi
-        sleep 1
-    done
+    wait_for_http_ready "${CDK_TEST_MINT_URL:-http://127.0.0.1:8085}/v1/info" 30 "$NEW_CLN_PID" || return 1
+    echo "✓ CLN Mint ready"
     
     # Restart LND mint
     echo "Starting LND Mint..."
     export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/lnd_mint"
     export CDK_MINTD_MNEMONIC="cattle gold bind busy sound reduce tone addict baby spend february strategy"
     
-    cargo run --bin cdk-mintd -- --work-dir "$CDK_MINTD_WORK_DIR" \
+    cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
         > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
-    NEW_LND_PID=$!
+    local NEW_LND_PID=$!
     
     # Wait for LND mint to be ready
     echo "Waiting for LND mint to start..."
-    start_time=$(date +%s)
-    while true; do
-        current_time=$(date +%s)
-        elapsed_time=$((current_time - start_time))
-        
-        if [ $elapsed_time -ge 30 ]; then
-            echo "❌ Timeout waiting for LND mint"
-            return 1
-        fi
-        
-        if curl -s "http://127.0.0.1:8087/v1/info" >/dev/null 2>&1; then
-            echo "✓ LND Mint ready"
-            break
-        fi
-        sleep 1
-    done
+    wait_for_http_ready "${CDK_TEST_MINT_URL_2:-http://127.0.0.1:8087}/v1/info" 30 "$NEW_LND_PID" || return 1
+    echo "✓ LND Mint ready"
+
+    # Restart LDK Node mint if configured
+    local NEW_LDK_PID=""
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        echo "Starting LDK Node Mint..."
+        export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/ldk_node_mint"
+        export CDK_MINTD_MNEMONIC="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+        cargo run --bin cdk-mintd --features ldk-node -- --work-dir "$CDK_MINTD_WORK_DIR" \
+            > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
+        NEW_LDK_PID=$!
+
+        echo "Waiting for LDK Node mint to start..."
+        wait_for_http_ready "$CDK_TEST_MINT_URL_3/v1/info" 60 "$NEW_LDK_PID" || return 1
+        echo "✓ LDK Node Mint ready"
+    fi
     
     # Update PIDs in state file
     CDK_MINTD_PID=$NEW_CLN_PID
     CDK_MINTD_LND_PID=$NEW_LND_PID
+    CDK_MINTD_LDK_PID=$NEW_LDK_PID
     
     # Update state file
     echo "export CDK_ITESTS_DIR=\"$CDK_ITESTS_DIR\"" > "$ENV_FILE"
@@ -382,13 +400,17 @@ restart_mints() {
     echo "export CDK_TEST_MINT_URL_3=\"$CDK_TEST_MINT_URL_3\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_PID=\"$CDK_MINTD_PID\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_LND_PID=\"$CDK_MINTD_LND_PID\"" >> "$ENV_FILE"
+    echo "export CDK_MINTD_LDK_PID=\"$CDK_MINTD_LDK_PID\"" >> "$ENV_FILE"
     echo "export CDK_REGTEST_PID=\"$CDK_REGTEST_PID\"" >> "$ENV_FILE"
     echo "export CDK_MINTD_DATABASE=\"$CDK_MINTD_DATABASE\"" >> "$ENV_FILE"
     
     echo
     echo "✅ Mints restarted successfully!"
-    echo "  CLN Mint: http://127.0.0.1:8085 (PID: $CDK_MINTD_PID)"
-    echo "  LND Mint: http://127.0.0.1:8087 (PID: $CDK_MINTD_LND_PID)"
+    echo "  CLN Mint:      ${CDK_TEST_MINT_URL:-http://127.0.0.1:8085} (PID: $CDK_MINTD_PID)"
+    echo "  LND Mint:      ${CDK_TEST_MINT_URL_2:-http://127.0.0.1:8087} (PID: $CDK_MINTD_LND_PID)"
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        echo "  LDK Node Mint: $CDK_TEST_MINT_URL_3 (PID: $CDK_MINTD_LDK_PID)"
+    fi
     echo "==============================="
 }
 

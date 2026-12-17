@@ -24,7 +24,7 @@ CDK provides a complete regtest environment with Bitcoin, Lightning nodes, and p
 # Enter the specialized shell with all dependencies
 nix develop .#regtest
 
-# Launch the full environment (Bitcoin + 4 LN nodes + 2 Mints)
+# Launch the full environment (Bitcoin + 4 LN nodes + 3 Mints)
 just regtest
 ```
 *Note: This launches `mprocs`. If running in a non-interactive environment, use `just regtest-status` to check health.*
@@ -32,13 +32,14 @@ just regtest
 ### Interacting with Mints
 - **CLN Mint:** `http://127.0.0.1:8085` (Env: `$CDK_TEST_MINT_URL`)
 - **LND Mint:** `http://127.0.0.1:8087` (Env: `$CDK_TEST_MINT_URL_2`)
+- **LDK Node Mint:** `http://127.0.0.1:8089` (Env: `$CDK_TEST_MINT_URL_3`)
 
 ### Common Helper Commands
 ```bash
-just mint-info       # Show both mints' keysets and info
+just mint-info       # Show all mints' keysets and info
 just restart-mints   # Recompile and restart mints after code changes
 just btc-mine 10     # Mine 10 blocks to confirm payments/open channels
-just mint-test       # Run the full integration test suite against the environment
+just mint-test       # Run the regtest integration test suites against the environment
 ```
 
 ## Build / Check / Test / Lint Commands
@@ -264,7 +265,7 @@ impl fmt::Display for MyType { ... }
 - `cdk-integration-tests` -- full-stack integration tests
 
 **Non-workspace**
-- `fuzz/` -- fuzzing targets (20 fuzz harnesses, excluded from workspace)
+- `fuzz/` -- fuzzing targets (42 fuzz harnesses, excluded from workspace)
 - `misc/` -- helper scripts, Docker configs, Keycloak setup, Grafana dashboards
 
 ### FFI Sync Requirement
@@ -320,6 +321,7 @@ as part of the pull request.
 
 | Document | Path |
 |---|---|
+| Testing guide & 5-tier architecture | `TESTING.md` |
 | Developer setup & workflow | `DEVELOPMENT.md` |
 | Code style guide | `CODE_STYLE.md` |
 | Regtest testing guide | `REGTEST_GUIDE.md` |
