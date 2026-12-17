@@ -15,7 +15,13 @@ use super::Mint;
 use crate::Error;
 
 mod chain;
+mod status;
+
 use self::chain::{nominee, rpc_error, Core, Policy};
+pub use self::status::{
+    DelegateRecoveryStatus, DelegationStatus, PrimaryDelegationStatus, RecoveryBlock,
+    ReserveProgress,
+};
 
 const NAMESPACE: &str = "delegation";
 const RESERVES: &str = "reserve";
@@ -260,9 +266,12 @@ impl Mint {
         let Some((record, _)) = self.load_reserve(&delegate_key(issuer)).await? else {
             return Ok(None);
         };
-        let Some(mut claim) = record.claim else {
-            return Ok(None);
-        };
+        Ok(self.checked_claim(&record).await)
+    }
+
+    async fn checked_claim(&self, record: &Record) -> Option<ReserveClaim> {
+        let mut claim = record.claim.clone()?;
+        let network = record.enrollment.network;
         if let (Some(rpc), Some((height, hash)), false, true) = (
             &self.reserve_rpc,
             record.claim_block,
@@ -271,7 +280,7 @@ impl Mint {
         ) {
             let core = rpc.0.clone();
             claim.confirmed = bitcoin_task(move || {
-                let tip = core.tip(record.enrollment.network)?;
+                let tip = core.tip(network)?;
                 Ok(core.is_active(height, hash)?
                     && tip.blocks + 1 >= height + u64::from(core.confirmations))
             })
@@ -280,7 +289,7 @@ impl Mint {
         } else {
             claim.confirmed = false;
         }
-        Ok(Some(claim))
+        Some(claim)
     }
 
     pub(super) async fn has_delegate_reserve(&self, issuer: &MintUrl) -> Result<bool, Error> {
@@ -408,14 +417,22 @@ impl Mint {
             }
             return Ok(ReserveAdmission(None));
         };
+        if self.primary_reserve_admission_open(record).await {
+            Ok(ReserveAdmission(Some(previous)))
+        } else {
+            Err(Error::DelegationInactive)
+        }
+    }
+
+    async fn primary_reserve_admission_open(&self, record: Record) -> bool {
         let Some(rpc) = &self.reserve_rpc else {
-            return Err(Error::DelegationInactive);
+            return false;
         };
         if record.fenced {
-            return Err(Error::DelegationInactive);
+            return false;
         }
         let core = rpc.0.clone();
-        let authoritative = bitcoin_task(move || {
+        bitcoin_task(move || {
             let anchor = record.current()?;
             let tip = core.tip(record.enrollment.network)?;
             let confirmations = u64::from(core.confirmations);
@@ -434,12 +451,7 @@ impl Mint {
             }) && core.node.get_best_block_hash().map_err(rpc_error)? == tip.best_block_hash)
         })
         .await
-        .unwrap_or(false);
-        if authoritative {
-            Ok(ReserveAdmission(Some(previous)))
-        } else {
-            Err(Error::DelegationInactive)
-        }
+        .unwrap_or(false)
     }
 }
 

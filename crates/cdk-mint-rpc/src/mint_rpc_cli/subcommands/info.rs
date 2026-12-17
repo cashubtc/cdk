@@ -5,8 +5,9 @@ use tonic::Request;
 
 use crate::info::mint_info_service_client::MintInfoServiceClient;
 use crate::info::{
-    AddContactRequest, AddUrlRequest, GetInfoRequest, RemoveContactRequest, RemoveUrlRequest,
-    UpdateIconUrlRequest, UpdateLongDescriptionRequest, UpdateMotdRequest, UpdateNameRequest,
+    AddContactRequest, AddUrlRequest, GetDelegationStatusRequest, GetInfoRequest,
+    RemoveContactRequest, RemoveUrlRequest, ReserveProgress, UpdateIconUrlRequest,
+    UpdateLongDescriptionRequest, UpdateMotdRequest, UpdateNameRequest,
     UpdateShortDescriptionRequest, UpdateTosUrlRequest,
 };
 
@@ -48,6 +49,63 @@ pub async fn get_info(client: &mut MintInfoServiceClient<Channel>) -> Result<()>
         println!("method: {}, info: {}", contact.method, contact.info);
     }
 
+    Ok(())
+}
+
+/// Print the local mint's reserve, mirror and recovery status.
+pub async fn get_delegation_status(client: &mut MintInfoServiceClient<Channel>) -> Result<()> {
+    let response = client
+        .get_delegation_status(GetDelegationStatusRequest {})
+        .await?
+        .into_inner();
+    if response.primary.is_none() && response.delegates.is_empty() {
+        println!("No delegation roles enrolled");
+        return Ok(());
+    }
+
+    fn print_reserve(reserve: Option<ReserveProgress>) {
+        if let Some(reserve) = reserve {
+            println!(
+                "  Reserve {} at height {}",
+                reserve.outpoint, reserve.height
+            );
+            println!("  Reserve fenced {}", reserve.fenced);
+            if let Some(txid) = reserve.prepared_txid {
+                println!("  Prepared transaction {txid}");
+            }
+        }
+    }
+
+    if let Some(primary) = response.primary {
+        println!("Primary {}", primary.issuer);
+        println!("  Latest committed sequence {}", primary.latest);
+        println!(
+            "  Reserve admission open {}",
+            primary.reserve_admission_open
+        );
+        print_reserve(primary.reserve);
+    }
+    for delegate in response.delegates {
+        println!("Delegate for {}", delegate.issuer);
+        println!(
+            "  Mirror sequence {}, bootstrapped {}, suspended {}",
+            delegate.cursor, delegate.bootstrapped, delegate.suspended
+        );
+        println!(
+            "  Recovery blocked by {}",
+            delegate
+                .blocked_by()
+                .as_str_name()
+                .trim_start_matches("RECOVERY_BLOCK_")
+        );
+        print_reserve(delegate.reserve);
+        if let Some(claim) = delegate.claim {
+            println!(
+                "  Claim {} ({} sat), confirmed {}",
+                claim.outpoint, claim.amount_sat, claim.confirmed
+            );
+        }
+    }
     Ok(())
 }
 

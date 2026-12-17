@@ -73,6 +73,8 @@ struct Cli {
 enum Commands {
     /// Get info
     GetInfo,
+    /// Show reserve, mirror and recovery status for the enrolled delegation roles.
+    GetDelegationStatus,
     /// Enroll the primary mint's proof-state feed from a JSON enrollment.
     EnrollFirehose {
         /// File containing the issuer, reserve hints and delegates' public keys.
@@ -197,6 +199,9 @@ async fn main() -> Result<()> {
         Commands::GetInfo => {
             let mut info_client = MintInfoServiceClient::new(channel);
             subcommands::get_info(&mut info_client).await?;
+        }
+        Commands::GetDelegationStatus => {
+            subcommands::get_delegation_status(&mut MintInfoServiceClient::new(channel)).await?;
         }
         Commands::EnrollFirehose { enrollment } => {
             let enrollment_json = std::fs::read_to_string(enrollment)?;

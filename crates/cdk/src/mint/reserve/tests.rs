@@ -326,6 +326,21 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
         &keys,
     )
     .unwrap();
+    let status = bob.delegation_status().await.unwrap().primary.unwrap();
+    assert!(status.reserve_admission_open);
+    assert_eq!(status.latest, tail.latest);
+    assert_eq!(status.reserve.unwrap().outpoint, primary.funding);
+    let status = dave_mint.delegation_status().await.unwrap();
+    assert!(status.primary.is_none());
+    let [delegate] = status.delegates.as_slice() else {
+        panic!("expected one delegate enrollment");
+    };
+    assert_eq!(delegate.issuer, primary.issuer);
+    assert_eq!(delegate.mirror.seq, -1);
+    assert!(delegate.mirror.bootstrapped);
+    assert_eq!(delegate.blocked_by, RecoveryBlock::ClaimUnconfirmed);
+    assert!(delegate.claim.is_none());
+
     dave_mint.start().await.unwrap();
     let (secret, _) = cdk_common::secret::Secret::generate_v3();
     let output_id = dave_mint.get_active_keysets()[&CurrencyUnit::Sat];
@@ -442,6 +457,21 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
         .unwrap()
         .unwrap();
     assert!(claim.confirmed);
+    let primary_status = bob.delegation_status().await.unwrap().primary.unwrap();
+    assert!(!primary_status.reserve_admission_open);
+    assert!(primary_status.reserve.unwrap().fenced);
+    let status = dave_mint
+        .delegation_status()
+        .await
+        .unwrap()
+        .delegates
+        .remove(0);
+    assert_eq!(status.blocked_by, RecoveryBlock::FinalStateUnverified);
+    assert_eq!(status.claim.as_ref(), Some(&claim));
+    assert_eq!(
+        status.reserve.unwrap().outpoint,
+        renewed.current().unwrap().outpoint
+    );
     println!("funding {} height {}", primary.funding, initial.height);
     println!(
         "renewal {} height {}",
@@ -514,6 +544,14 @@ async fn reserve_renews_fences_and_tracks_a_confirmed_claim() {
     );
     // Check stale confirmation at read time, then re-confirm the same spend.
     core.node.invalidate_block(&claim_block).unwrap();
+    let status = dave_mint
+        .delegation_status()
+        .await
+        .unwrap()
+        .delegates
+        .remove(0);
+    assert_eq!(status.blocked_by, RecoveryBlock::ClaimUnconfirmed);
+    assert!(!status.claim.unwrap().confirmed);
     assert!(
         !dave_mint
             .reserve_claim(&primary.issuer)

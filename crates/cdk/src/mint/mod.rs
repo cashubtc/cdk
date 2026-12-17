@@ -63,7 +63,10 @@ pub use firehose::{FirehoseDelegate, FirehoseEnrollment};
 pub use issue::MintInput;
 pub use melt::PendingMelt;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reserve::{ReserveBitcoinRpc, ReserveClaim, ReserveEnrollment, ReserveRole};
+pub use reserve::{
+    DelegateRecoveryStatus, DelegationStatus, PrimaryDelegationStatus, RecoveryBlock,
+    ReserveBitcoinRpc, ReserveClaim, ReserveEnrollment, ReserveProgress, ReserveRole,
+};
 pub use server::MintServer;
 pub use tasks::ConnectionGuard;
 pub use verification::Verification;

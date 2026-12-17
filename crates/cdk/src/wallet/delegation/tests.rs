@@ -12,7 +12,7 @@ use crate::wallet::test_utils::MockMintConnector;
 use crate::wallet::WalletBuilder;
 
 async fn v3_mint() -> Arc<crate::Mint> {
-    let mint = create_test_mint().await.unwrap();
+    let mint = create_test_mint().await.expect("test mint");
     mint.rotate_keyset_by_version(
         CurrencyUnit::Sat,
         (0..32).map(|i| 1_u64 << i).collect(),
@@ -21,7 +21,7 @@ async fn v3_mint() -> Arc<crate::Mint> {
         None,
     )
     .await
-    .unwrap();
+    .expect("active v3 keyset");
     mint
 }
 
@@ -216,7 +216,10 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
         dave_client
             .set_post_swap_response(Err(Error::HttpError(None, "response interrupted".into())));
         assert!(wallet.resume_delegated_payment(&op).await.is_err());
-        assert_eq!(dave_client.captured_swap_requests(), [request.clone()]);
+        assert_eq!(
+            dave_client.captured_swap_requests(),
+            std::slice::from_ref(&request)
+        );
         dave.test_recovery_authority.write().await.remove(&bob_url);
         let restored = dave
             .post_restore(cdk_common::RestoreRequest {
