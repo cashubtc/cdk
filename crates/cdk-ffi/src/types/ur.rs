@@ -271,7 +271,8 @@ impl TokenFountainDecoder {
     /// Feed one scanned frame, as the exact QR text
     ///
     /// Returns whether the frame added information. Errors on an invalid
-    /// frame or one from a different transfer (call `reset` to switch).
+    /// frame, or with `FfiError::FountainTransferMismatch` on one from a
+    /// different transfer (call `reset` to switch).
     pub fn receive(&self, text: String) -> Result<bool, FfiError> {
         Ok(self.lock().receive(&text)?)
     }
@@ -404,5 +405,29 @@ mod tests {
         let token = decoder.token().expect("token").expect("complete");
         assert_eq!(token.encode(), test_token().encode());
         assert!(!is_fountain_frame(TOKEN_STR.to_string()));
+    }
+
+    #[test]
+    fn test_fountain_transfer_mismatch_is_typed() {
+        // A different fragment size makes a different transfer of the same token
+        let first = test_token().fountain_encoder(Some(32)).expect("encoder");
+        let other = test_token().fountain_encoder(Some(48)).expect("encoder");
+
+        let decoder = TokenFountainDecoder::new();
+        decoder
+            .receive(first.next_frame().expect("frame"))
+            .expect("receive");
+        let other_frame = other.next_frame().expect("frame");
+        assert!(matches!(
+            decoder.receive(other_frame.clone()),
+            Err(FfiError::FountainTransferMismatch { .. })
+        ));
+        assert!(matches!(
+            decoder.receive("D+9 not a frame".to_string()),
+            Err(FfiError::Internal { .. })
+        ));
+
+        decoder.reset();
+        decoder.receive(other_frame).expect("receive after reset");
     }
 }
