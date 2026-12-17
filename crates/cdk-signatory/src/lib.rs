@@ -12,7 +12,10 @@ mod proto;
 #[cfg(feature = "grpc")]
 pub use proto::{
     client::SignatoryRpcClient,
-    server::{start_grpc_server, start_grpc_server_with_incoming, SignatoryLoader},
+    server::{
+        bind_grpc_server, start_grpc_server, start_grpc_server_with_incoming, BoundGrpcServer,
+        SignatoryLoader,
+    },
 };
 
 mod common;

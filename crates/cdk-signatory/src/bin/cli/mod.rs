@@ -12,7 +12,7 @@ use {
     bip39::Mnemonic,
     cdk_common::database::MintKeysDatabase,
     cdk_common::CurrencyUnit,
-    cdk_signatory::{db_signatory, start_grpc_server},
+    cdk_signatory::{bind_grpc_server, db_signatory},
     cdk_sqlite::MintSqliteDatabase,
     std::collections::HashMap,
     std::net::SocketAddr,
@@ -114,6 +114,29 @@ struct Cli {
     /// interval is 7776000, which is 90 days.
     #[arg(long, default_value = "0")]
     rotation_interval_secs: u64,
+    /// Rolling lifetime, in seconds, for each automatically rotated keyset's
+    /// NUT-02 `final_expiry` (`now + keyset_final_expiry_secs`). The default is
+    /// 0, and 0 is off: rotated keysets inherit the active keyset's
+    /// `final_expiry` verbatim. When both `--rotation-interval-secs` and this
+    /// option are non-zero, this value must be strictly greater than
+    /// `--rotation-interval-secs`. A reasonable value for 90-day rotation is
+    /// 31536000, which is 365 days.
+    #[arg(long, default_value = "0")]
+    keyset_final_expiry_secs: u64,
+}
+
+#[cfg(any(feature = "sqlite", test))]
+fn validate_rotation_args(
+    rotation_interval_secs: u64,
+    keyset_final_expiry_secs: u64,
+) -> Result<()> {
+    let interval = (rotation_interval_secs > 0)
+        .then(|| std::time::Duration::from_secs(rotation_interval_secs));
+    let ttl = (keyset_final_expiry_secs > 0)
+        .then(|| std::time::Duration::from_secs(keyset_final_expiry_secs));
+    cdk_signatory::db_signatory::validate_auto_rotation_config(interval, ttl).map_err(|err| {
+        anyhow::anyhow!("invalid --keyset-final-expiry-secs / --rotation-interval-secs: {err}")
+    })
 }
 
 /// Main function for the signatory standalone binary
@@ -129,6 +152,13 @@ pub async fn cli_main() -> Result<()> {
 
     // Initialize logging based on CLI arguments
     init_logging(args.common.enable_logging, args.common.log_level);
+
+    validate_rotation_args(args.rotation_interval_secs, args.keyset_final_expiry_secs)?;
+    if args.rotation_interval_secs == 0 && args.keyset_final_expiry_secs > 0 {
+        tracing::warn!(
+            "--keyset-final-expiry-secs has no effect when --rotation-interval-secs is 0"
+        );
+    }
 
     let work_dir = match &args.work_dir {
         Some(work_dir) => work_dir.clone(),
@@ -208,6 +238,11 @@ pub async fn cli_main() -> Result<()> {
             .await?,
     );
 
+    // Validate TLS and bind the gRPC listener before spawning background
+    // keyset tasks so a failed startup never rotates keysets in storage.
+    let socket_addr = SocketAddr::from_str(&format!("{}:{}", args.listen_addr, args.listen_port))?;
+    let grpc_server = bind_grpc_server(socket_addr, certs).await?;
+
     // Off by default. When enabled, periodically reload keysets from the shared
     // database so multiple signatory processes can run active/active: a rotation
     // by any instance is picked up on the next refresh without a restart.
@@ -218,11 +253,15 @@ pub async fn cli_main() -> Result<()> {
     // No shutdown future: the loop runs until the process exits.
     let rotation_interval = (args.rotation_interval_secs != 0)
         .then(|| Duration::from_secs(args.rotation_interval_secs));
-    let _rotation_task = signatory.spawn_auto_rotation(rotation_interval, std::future::pending());
+    let final_expiry_ttl = (args.keyset_final_expiry_secs != 0)
+        .then(|| Duration::from_secs(args.keyset_final_expiry_secs));
+    let _rotation_task = signatory.spawn_auto_rotation_with_final_expiry(
+        rotation_interval,
+        final_expiry_ttl,
+        std::future::pending(),
+    )?;
 
-    let socket_addr = SocketAddr::from_str(&format!("{}:{}", args.listen_addr, args.listen_port))?;
-
-    start_grpc_server(signatory, socket_addr, certs).await?;
+    grpc_server.serve(signatory).await?;
 
     Ok(())
 }
@@ -280,5 +319,34 @@ mod tests {
             .expect("an empty password must not open the database");
 
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn keyset_final_expiry_cli_and_validation() {
+        #[cfg(not(feature = "sqlcipher"))]
+        let mut args = vec!["cashu-signatory"];
+        #[cfg(feature = "sqlcipher")]
+        let mut args = vec!["cashu-signatory", "--password", "pass-value"];
+
+        assert_eq!(
+            Cli::try_parse_from(&args).unwrap().keyset_final_expiry_secs,
+            0
+        );
+
+        args.extend([
+            "--rotation-interval-secs",
+            "3600",
+            "--keyset-final-expiry-secs",
+            "7200",
+        ]);
+        let cli = Cli::try_parse_from(&args).unwrap();
+        assert_eq!(
+            (cli.rotation_interval_secs, cli.keyset_final_expiry_secs),
+            (3600, 7200)
+        );
+
+        assert!(validate_rotation_args(3600, 3601).is_ok());
+        let err = validate_rotation_args(3600, 3600).expect_err("ttl <= interval");
+        assert!(err.to_string().contains("--keyset-final-expiry-secs"));
     }
 }
