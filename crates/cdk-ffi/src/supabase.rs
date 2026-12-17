@@ -27,6 +27,22 @@ pub struct WalletSupabaseDatabase {
     inner: Arc<FfiWalletDatabaseWrapper<SupabaseWalletDatabase, CdkDatabaseError>>,
 }
 
+impl WalletSupabaseDatabase {
+    fn from_native(db: SupabaseWalletDatabase) -> Arc<Self> {
+        let wrapped = Arc::new(Self {
+            inner: FfiWalletDatabaseWrapper::new(db),
+        });
+        crate::database::register_native_wallet_db(&wrapped, wrapped.inner.inner_arc());
+        wrapped
+    }
+}
+
+impl Drop for WalletSupabaseDatabase {
+    fn drop(&mut self) {
+        crate::database::unregister_native_wallet_db(self);
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletSupabaseDatabase {
     /// Create a new WalletSupabaseDatabase with API key only (legacy behavior)
@@ -39,9 +55,7 @@ impl WalletSupabaseDatabase {
         let db = SupabaseWalletDatabase::new(url, api_key)
             .await
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(WalletSupabaseDatabase {
-            inner: FfiWalletDatabaseWrapper::new(db),
-        }))
+        Ok(Self::from_native(db))
     }
 
     /// Create a new WalletSupabaseDatabase with Supabase Auth for automatic token refresh
@@ -56,9 +70,7 @@ impl WalletSupabaseDatabase {
         let db = SupabaseWalletDatabase::with_supabase_auth(url, api_key)
             .await
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(WalletSupabaseDatabase {
-            inner: FfiWalletDatabaseWrapper::new(db),
-        }))
+        Ok(Self::from_native(db))
     }
 
     /// Create a new WalletSupabaseDatabase with external OIDC provider for automatic token refresh
@@ -77,9 +89,7 @@ impl WalletSupabaseDatabase {
         let db = SupabaseWalletDatabase::with_oidc(url, api_key, oidc_client)
             .await
             .map_err(FfiError::internal)?;
-        Ok(Arc::new(WalletSupabaseDatabase {
-            inner: FfiWalletDatabaseWrapper::new(db),
-        }))
+        Ok(Self::from_native(db))
     }
 
     /// Set or update the JWT token for authentication

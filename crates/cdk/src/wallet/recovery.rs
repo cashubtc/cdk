@@ -32,6 +32,14 @@ use crate::wallet::blind_signature::{
 use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
 
+/// Source of premint secrets for unblinding recovered outputs.
+enum OutputRecoverySecrets<'a> {
+    /// Re-derive deterministic secrets from the keyset counter range.
+    CounterRange { start: u32, end: u32 },
+    /// Use the premint secrets still held in memory (covers random spending-condition secrets).
+    PreMint(&'a PreMintSecrets),
+}
+
 /// Parameters for recovering outputs using stored blinded messages.
 ///
 /// This struct captures the common data needed across swap, receive, and issue
@@ -39,10 +47,8 @@ use crate::{Error, Wallet};
 struct OutputRecoveryParams<'a> {
     /// The blinded messages stored during the original operation
     blinded_messages: &'a [BlindedMessage],
-    /// Counter start for re-deriving secrets
-    counter_start: u32,
-    /// Counter end for re-deriving secrets
-    counter_end: u32,
+    /// Source of secrets for unblinding restored signatures
+    secrets: OutputRecoverySecrets<'a>,
 }
 
 /// Whether all requested outputs must have been signed.
@@ -279,13 +285,18 @@ impl RecoveryHelpers for Wallet {
             swap_response.signatures.len()
         );
 
+        let secrets = PreMintSecrets::restore_batch(
+            blinded_messages[0].keyset_id,
+            &self.seed,
+            counter_start,
+            counter_end,
+        )?;
         self.construct_replayed_proofs(
             saga_id,
             saga_type,
             swap_response.signatures,
             blinded_messages,
-            counter_start,
-            counter_end,
+            &secrets,
         )
         .await
     }
@@ -294,7 +305,7 @@ impl RecoveryHelpers for Wallet {
 impl Wallet {
     /// Construct the proofs for the signatures of a replayed request.
     ///
-    /// The secrets are re-derived from the stored counter range, which yields
+    /// Deterministic secrets are re-derived from the counter range, which yields
     /// them in counter order. The outputs don't have to be in that order (a
     /// swap sorts its outputs by amount), and outputs with spending conditions
     /// use random secrets that no counter derives. Each output is therefore
@@ -309,13 +320,9 @@ impl Wallet {
         saga_type: &str,
         signatures: Vec<BlindSignature>,
         blinded_messages: &[BlindedMessage],
-        counter_start: u32,
-        counter_end: u32,
+        premint_secrets: &PreMintSecrets,
     ) -> Result<Option<Vec<ProofInfo>>, Error> {
         let keyset_id = blinded_messages[0].keyset_id;
-
-        let premint_secrets =
-            PreMintSecrets::restore_batch(keyset_id, &self.seed, counter_start, counter_end)?;
 
         let premints_by_blinded_secret = premint_secrets
             .secrets
@@ -333,12 +340,9 @@ impl Wallet {
             .collect::<Option<Vec<_>>>()
         else {
             tracing::warn!(
-                "{} saga {} - stored outputs are not derived from counters {}..{}, \
-                 cannot construct proofs from the replay",
+                "{} saga {} - missing secrets for replayed outputs",
                 saga_type,
                 saga_id,
-                counter_start,
-                counter_end
             );
             return Ok(None);
         };
@@ -409,6 +413,35 @@ impl Wallet {
             .await
     }
 
+    /// Restore outputs using premint secrets still held in memory.
+    ///
+    /// Unlike [`Self::restore_outputs_with_result`], this does not re-derive
+    /// secrets from the keyset counter, so it also recovers outputs created
+    /// with random spending-condition secrets.
+    pub(crate) async fn restore_outputs_with_premint_secrets(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_type: &str,
+        blinded_messages: &[BlindedMessage],
+        premint_secrets: &PreMintSecrets,
+        mode: OutputRecoveryMode,
+    ) -> Result<OutputRecoveryResult, Error> {
+        if blinded_messages.is_empty() {
+            return Ok(OutputRecoveryResult::Unavailable);
+        }
+
+        self.recover_outputs_from_blinded_messages(
+            saga_id,
+            saga_type,
+            OutputRecoveryParams {
+                blinded_messages,
+                secrets: OutputRecoverySecrets::PreMint(premint_secrets),
+            },
+            mode,
+        )
+        .await
+    }
+
     /// Recover NUT-08 change signatures already included in a paid quote.
     pub(crate) async fn recover_melt_change_signatures(
         &self,
@@ -427,8 +460,10 @@ impl Wallet {
             "Melt",
             OutputRecoveryParams {
                 blinded_messages,
-                counter_start,
-                counter_end,
+                secrets: OutputRecoverySecrets::CounterRange {
+                    start: counter_start,
+                    end: counter_end,
+                },
             },
             OutputRecoveryMode::Partial,
             RestoreResponse {
@@ -557,34 +592,73 @@ impl Wallet {
             params.blinded_messages.len()
         );
 
-        let restore_request = RestoreRequest {
-            outputs: params.blinded_messages.to_vec(),
+        let mut chunk_size = params.blinded_messages.len();
+        let mut offset = 0usize;
+        let mut restore_response = RestoreResponse {
+            outputs: Vec::new(),
+            signatures: Vec::new(),
         };
 
-        let restore_response = match self.client.post_restore(restore_request).await {
-            Ok(response) => response,
-            Err(e) => {
-                if e.is_definitive_failure() {
-                    tracing::warn!(
-                        "{} saga {} - failed to restore from mint (definitive): {}. \
-                         Run wallet.restore() to recover any missing proofs.",
+        while offset < params.blinded_messages.len() {
+            let end = (offset + chunk_size).min(params.blinded_messages.len());
+            let chunk = &params.blinded_messages[offset..end];
+            let restore_request = RestoreRequest {
+                outputs: chunk.to_vec(),
+            };
+
+            match self.client.post_restore(restore_request).await {
+                Ok(part) => {
+                    if part.outputs.len() != part.signatures.len() {
+                        return Err(Error::InvalidMintResponse(
+                            "restore response outputs and signatures length mismatch".to_owned(),
+                        ));
+                    }
+                    restore_response.outputs.extend(part.outputs);
+                    restore_response.signatures.extend(part.signatures);
+                    offset = end;
+                }
+                Err(Error::MaxOutputsExceeded { max, .. }) if chunk.len() > 1 => {
+                    // The mint's output limit may have been lowered after the original
+                    // request was issued, or the wire-level `11015` response may omit
+                    // the numeric limit (`max == 0`). Shrink the chunk size and retry.
+                    let next_chunk_size = if max > 0 && max < chunk.len() {
+                        max
+                    } else {
+                        (chunk.len() / 2).max(1)
+                    };
+                    tracing::info!(
+                        "{} saga {} - /restore exceeded mint max_outputs ({}), reducing chunk size from {} to {}",
                         saga_type,
                         saga_id,
-                        escape_log_value(&e)
+                        max,
+                        chunk.len(),
+                        next_chunk_size
                     );
-                    return Ok(OutputRecoveryResult::Unavailable);
-                } else {
-                    tracing::warn!(
-                        "{} saga {} - failed to restore from mint (ambiguous): {}. \
-                         Skipping recovery to retry later.",
-                        saga_type,
-                        saga_id,
-                        escape_log_value(&e)
-                    );
-                    return Err(e);
+                    chunk_size = next_chunk_size;
+                }
+                Err(e) => {
+                    if e.is_definitive_failure() {
+                        tracing::warn!(
+                            "{} saga {} - failed to restore from mint (definitive): {}. \
+                             Run wallet.restore() to recover any missing proofs.",
+                            saga_type,
+                            saga_id,
+                            escape_log_value(&e)
+                        );
+                        return Ok(OutputRecoveryResult::Unavailable);
+                    } else {
+                        tracing::warn!(
+                            "{} saga {} - failed to restore from mint (ambiguous): {}. \
+                             Skipping recovery to retry later.",
+                            saga_type,
+                            saga_id,
+                            escape_log_value(&e)
+                        );
+                        return Err(e);
+                    }
                 }
             }
-        };
+        }
 
         self.construct_recovered_outputs(saga_id, saga_type, params, mode, restore_response)
             .await
@@ -637,45 +711,59 @@ impl Wallet {
         // Get keyset ID from the first blinded message
         let keyset_id = params.blinded_messages[0].keyset_id;
 
-        let premint_secrets = PreMintSecrets::restore_batch(
-            keyset_id,
-            &self.seed,
-            params.counter_start,
-            params.counter_end,
-        )?;
+        let restored_premint_secrets;
+        let premint_secrets = match params.secrets {
+            OutputRecoverySecrets::PreMint(secrets) => secrets,
+            OutputRecoverySecrets::CounterRange { start, end } => {
+                restored_premint_secrets =
+                    PreMintSecrets::restore_batch(keyset_id, &self.seed, start, end)?;
+                &restored_premint_secrets
+            }
+        };
 
         let premints_by_blinded_secret = premint_secrets
             .secrets
             .iter()
             .map(|premint| (premint.blinded_message.blinded_secret, premint))
             .collect::<HashMap<_, _>>();
-        let requested_outputs_by_blinded_secret = params
-            .blinded_messages
-            .iter()
-            .map(|output| (output.blinded_secret, output))
-            .collect::<HashMap<_, _>>();
-
-        // Match the returned outputs to our premint secrets by B_ value, preserving
-        // the mint response order used by the returned signatures.
-        let matched: Vec<_> = restore_response
+        let mut signatures_by_blinded_secret = restore_response
             .outputs
-            .iter()
-            .filter_map(|output| {
-                let premint = premints_by_blinded_secret.get(&output.blinded_secret)?;
-                let requested_output =
-                    requested_outputs_by_blinded_secret.get(&output.blinded_secret)?;
-                Some((*premint, *requested_output))
-            })
-            .collect();
+            .into_iter()
+            .zip(restore_response.signatures)
+            .map(|(output, signature)| (output.blinded_secret, signature))
+            .collect::<HashMap<_, _>>();
+        let response_signature_count = signatures_by_blinded_secret.len();
 
-        if matched.len() != restore_response.signatures.len() {
+        // Match returned signatures to requested outputs and premint secrets by B_,
+        // preserving requested output order so downstream callers (such as batch
+        // transaction attribution) do not depend on mint response ordering.
+        let mut matched = Vec::with_capacity(response_signature_count);
+        let mut signatures = Vec::with_capacity(response_signature_count);
+        for requested_output in params.blinded_messages {
+            let Some(signature) =
+                signatures_by_blinded_secret.remove(&requested_output.blinded_secret)
+            else {
+                continue;
+            };
+            let Some(premint) = premints_by_blinded_secret.get(&requested_output.blinded_secret)
+            else {
+                continue;
+            };
+            matched.push((*premint, requested_output));
+            signatures.push(signature);
+        }
+
+        if matched.len() != response_signature_count {
             tracing::warn!(
                 "{} saga {} - signature count mismatch: {} secrets, {} signatures",
                 saga_type,
                 saga_id,
                 matched.len(),
-                restore_response.signatures.len()
+                response_signature_count
             );
+            return Err(Error::InvalidMintResponse(
+                "restore response outputs do not match stored premint secrets".to_owned(),
+            ));
         }
 
         // Load keyset keys for proof construction
@@ -683,7 +771,7 @@ impl Wallet {
 
         validate_mint_response_signatures(
             self,
-            &restore_response.signatures,
+            &signatures,
             matched
                 .iter()
                 .map(|(_, requested_output)| *requested_output),
@@ -693,7 +781,7 @@ impl Wallet {
 
         // Construct proofs from signatures
         let proofs = construct_proofs(
-            restore_response.signatures,
+            signatures,
             matched.iter().map(|(p, _)| p.r.clone()).collect(),
             matched.iter().map(|(p, _)| p.secret.clone()).collect(),
             &keys,
@@ -761,8 +849,10 @@ impl Wallet {
 
         Some(OutputRecoveryParams {
             blinded_messages,
-            counter_start,
-            counter_end,
+            secrets: OutputRecoverySecrets::CounterRange {
+                start: counter_start,
+                end: counter_end,
+            },
         })
     }
 
@@ -964,8 +1054,9 @@ mod tests {
             );
         }
 
-        // A genuine subset may arrive in any order. Each proof must retain the
-        // secret and derivation index belonging to its corresponding output.
+        // A genuine subset may arrive in any order and is returned in requested
+        // output order. Each proof must retain the secret and derivation index
+        // belonging to its corresponding output.
         client._set_restore_response(Ok(RestoreResponse {
             outputs: vec![outputs[2].clone(), outputs[0].clone()],
             signatures: vec![signatures[2].clone(), signatures[0].clone()],
@@ -974,7 +1065,7 @@ mod tests {
             panic!("valid subset must restore");
         };
         assert_eq!(proofs.len(), 2);
-        for (proof, index) in proofs.iter().zip([2, 0]) {
+        for (proof, index) in proofs.iter().zip([0, 2]) {
             assert_eq!(proof.derivation_index, Some(5 + index as u32));
             assert_eq!(proof.proof.secret, premints.secrets[index].secret);
             crate::dhke::verify_message(

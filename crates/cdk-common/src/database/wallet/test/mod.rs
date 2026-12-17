@@ -2557,6 +2557,65 @@ where
     assert_eq!(unspent[0].y, proof_info_2.y);
 }
 
+/// Test that `insert_proofs_if_absent` inserts new proofs while preserving
+/// existing proofs' state, reservation, and metadata.
+pub async fn insert_proofs_if_absent<DB>(db: DB)
+where
+    DB: Database<crate::database::Error> + Sync,
+{
+    let mint_url = test_mint_url();
+    let keyset_id = test_keyset_id();
+    let op_id = uuid::Uuid::new_v4();
+
+    let mut reserved = test_proof_info(keyset_id, 10, mint_url.clone());
+    reserved.state = State::Reserved;
+    reserved.used_by_operation = Some(op_id);
+    reserved.derivation_index = Some(3);
+
+    let mut spent = test_proof_info(keyset_id, 20, mint_url.clone());
+    spent.state = State::Spent;
+
+    db.update_proofs(vec![reserved.clone(), spent.clone()], vec![])
+        .await
+        .unwrap();
+
+    let mut reserved_overwrite = reserved.clone();
+    reserved_overwrite.state = State::Unspent;
+    reserved_overwrite.used_by_operation = None;
+    reserved_overwrite.derivation_index = Some(99);
+
+    let mut spent_overwrite = spent.clone();
+    spent_overwrite.state = State::Unspent;
+
+    let fresh = test_proof_info(keyset_id, 40, mint_url);
+
+    db.insert_proofs_if_absent(vec![
+        reserved_overwrite,
+        spent_overwrite,
+        fresh.clone(),
+        fresh.clone(),
+    ])
+    .await
+    .unwrap();
+
+    let stored = db
+        .get_proofs_by_ys(vec![reserved.y, spent.y, fresh.y])
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+
+    let stored_reserved = stored.iter().find(|p| p.y == reserved.y).unwrap();
+    assert_eq!(stored_reserved.state, State::Reserved);
+    assert_eq!(stored_reserved.used_by_operation, Some(op_id));
+    assert_eq!(stored_reserved.derivation_index, Some(3));
+
+    let stored_spent = stored.iter().find(|p| p.y == spent.y).unwrap();
+    assert_eq!(stored_spent.state, State::Spent);
+
+    let stored_fresh = stored.iter().find(|p| p.y == fresh.y).unwrap();
+    assert_eq!(stored_fresh.state, State::Unspent);
+}
+
 /// Unit test that is expected to be passed for a correct wallet database implementation
 #[macro_export]
 macro_rules! wallet_db_test {
@@ -2586,6 +2645,7 @@ macro_rules! wallet_db_test {
             add_and_get_proofs,
             get_proofs_in_transaction,
             update_proofs,
+            insert_proofs_if_absent,
             update_proofs_state,
             filter_proofs_by_unit,
             filter_proofs_by_state,
