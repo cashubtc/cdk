@@ -1283,7 +1283,14 @@ mod batch_mint_tests {
         onchain_max: u64,
     ) -> (Arc<Mint>, Arc<AtomicUsize>) {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        create_test_mint_with_db_and_onchain_counter(db, onchain_min, onchain_max).await
+    }
 
+    async fn create_test_mint_with_db_and_onchain_counter(
+        db: Arc<cdk_sqlite::MintSqliteDatabase>,
+        onchain_min: u64,
+        onchain_max: u64,
+    ) -> (Arc<Mint>, Arc<AtomicUsize>) {
         let mut mint_builder = MintBuilder::new(db.clone());
 
         let fee_reserve = FeeReserve {
@@ -1361,33 +1368,7 @@ mod batch_mint_tests {
     #[tokio::test]
     async fn repeated_quote_status_checks_throttle_payment_backend() {
         let (mint, check_count) = create_test_mint_with_onchain_limits_and_counter(1, 10_000).await;
-        let quote_id = QuoteId::new();
-        let now = cdk_common::util::unix_time();
-        let pubkey = PublicKey::from_hex(
-            "03d56ce4e446a85bbdaa547b4ec2b073d40ff802831352b8272b7dd7a4de5a7cac",
-        )
-        .expect("test public key");
-        let quote = MintQuote::new(
-            Some(quote_id.clone()),
-            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
-            CurrencyUnit::Sat,
-            None,
-            0,
-            PaymentIdentifier::QuoteId(quote_id.clone()),
-            Some(pubkey),
-            Amount::new(0, CurrencyUnit::Sat),
-            Amount::new(0, CurrencyUnit::Sat),
-            PaymentMethod::Known(KnownMethod::Onchain),
-            now,
-            now,
-            vec![],
-            vec![],
-            None,
-        );
-
-        let mut tx = mint.localstore().begin_transaction().await.unwrap();
-        tx.add_mint_quote(quote).await.unwrap();
-        tx.commit().await.unwrap();
+        let (quote_id, now) = add_onchain_quote(&mint).await;
 
         let (first, second) = tokio::join!(
             mint.check_mint_quote(&quote_id),
@@ -1423,6 +1404,103 @@ mod batch_mint_tests {
             )
             .await
             .unwrap());
+    }
+
+    /// Inserts an onchain mint quote and returns it with its creation timestamp.
+    async fn add_onchain_quote(mint: &Mint) -> (QuoteId, u64) {
+        let quote_id = QuoteId::new();
+        let now = cdk_common::util::unix_time();
+        let pubkey = PublicKey::from_hex(
+            "03d56ce4e446a85bbdaa547b4ec2b073d40ff802831352b8272b7dd7a4de5a7cac",
+        )
+        .expect("test public key");
+        let quote = MintQuote::new(
+            Some(quote_id.clone()),
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
+            CurrencyUnit::Sat,
+            None,
+            0,
+            PaymentIdentifier::QuoteId(quote_id.clone()),
+            Some(pubkey),
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::Known(KnownMethod::Onchain),
+            now,
+            now,
+            vec![],
+            vec![],
+            None,
+        );
+
+        let mut tx = mint.localstore().begin_transaction().await.unwrap();
+        tx.add_mint_quote(quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        (quote_id, now)
+    }
+
+    /// Removes a file-backed test database and its WAL files when dropped.
+    struct RemoveDatabaseOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveDatabaseOnDrop {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quote_status_check_with_a_fresh_stamp_does_not_take_the_write_lock() {
+        // The conditional update only claims a stamp older than the interval. A stamp
+        // this process reads as fresh cannot be claimed, so the status check must not
+        // wait for the database write lock another connection holds.
+        let path = std::env::temp_dir().join(format!(
+            "cdk-mint-quote-last-checked-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        // Declared before the database handles, so it is dropped after them.
+        let _remove_database = RemoveDatabaseOnDrop(path.clone());
+        let db = Arc::new(cdk_sqlite::MintSqliteDatabase::new(&path).await.unwrap());
+        let (mint, check_count) = create_test_mint_with_db_and_onchain_counter(db, 1, 10_000).await;
+        let (quote_id, _) = add_onchain_quote(&mint).await;
+
+        mint.check_mint_quote(&quote_id)
+            .await
+            .expect("first quote status check");
+        assert_eq!(check_count.load(Ordering::Relaxed), 1);
+
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_millis(0))
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        // A check that asks for the write lock cannot get it while `writer` holds it: it
+        // fails with `database is locked` when the SQLite busy timeout runs out. The outer
+        // bound only keeps the test from hanging.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            mint.check_mint_quote(&quote_id),
+        )
+        .await
+        .expect("the status check must finish")
+        .expect("a fresh stamp must not need the database write lock");
+        assert_eq!(check_count.load(Ordering::Relaxed), 1);
+
+        // A stamp older than the interval still takes the claim, so the payment
+        // backend is consulted again.
+        writer.execute_batch("COMMIT").unwrap();
+        writer
+            .execute(
+                "UPDATE mint_quote SET last_checked = 0 WHERE id = ?1",
+                [quote_id.to_string()],
+            )
+            .unwrap();
+        mint.check_mint_quote(&quote_id)
+            .await
+            .expect("quote status check with an expired stamp");
+        assert_eq!(check_count.load(Ordering::Relaxed), 2);
     }
 
     async fn configure_nut29(
