@@ -6,6 +6,9 @@ package cdk_mint_keyset_v1;
 service KeysetService {
     // Rotates to the next keyset for the specified currency unit.
     rpc RotateNextKeyset(RotateNextKeysetRequest) returns (RotateNextKeysetResponse) {}
+
+    // Retrieves the cumulative issued and redeemed ecash totals of each keyset.
+    rpc GetKeysetTotals(GetKeysetTotalsRequest) returns (GetKeysetTotalsResponse) {}
 }
 
 // Version of the keyset ID to generate.
@@ -53,4 +56,27 @@ message RotateNextKeysetResponse {
     repeated uint64 amounts = 3;
     // Input fee per input, in parts per thousand, applied to this keyset.
     uint64 input_fee_ppk = 4;
+}
+
+message GetKeysetTotalsRequest {
+}
+
+// Cumulative ecash totals of one keyset, in the keyset's unit. Outstanding
+// ecash is total_issued minus total_redeemed.
+message KeysetTotal {
+    // Hex-encoded ID of the keyset.
+    string keyset_id = 1;
+    // Currency unit the keyset signs, e.g. "sat".
+    string unit = 2;
+    // Value of every signature issued, swap outputs and melt change included.
+    uint64 total_issued = 3;
+    // Value of every proof spent, swap and melt inputs included.
+    uint64 total_redeemed = 4;
+}
+
+message GetKeysetTotalsResponse {
+    // One entry per keyset, ordered by unit, then keyset ID. Inactive keysets
+    // are included and auth keysets are not. A keyset with no activity reports
+    // zeros.
+    repeated KeysetTotal keyset_totals = 1;
 }

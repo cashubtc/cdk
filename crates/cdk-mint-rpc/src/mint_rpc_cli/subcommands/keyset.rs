@@ -5,7 +5,7 @@ use tonic::transport::Channel;
 use tonic::Request;
 
 use crate::keyset::keyset_service_client::KeysetServiceClient;
-use crate::keyset::{KeysetVersion, RotateNextKeysetRequest};
+use crate::keyset::{GetKeysetTotalsRequest, KeysetVersion, RotateNextKeysetRequest};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliKeysetVersion {
@@ -74,6 +74,26 @@ pub async fn rotate_next_keyset(
         serde_json::to_string(&response.amounts)?,
         response.input_fee_ppk
     );
+
+    Ok(())
+}
+
+/// Prints the cumulative issued and redeemed ecash totals of each keyset.
+pub async fn get_keyset_totals(client: &mut KeysetServiceClient<Channel>) -> Result<()> {
+    let response = client
+        .get_keyset_totals(Request::new(GetKeysetTotalsRequest {}))
+        .await?
+        .into_inner();
+
+    for keyset_total in response.keyset_totals {
+        println!(
+            "keyset {} ({})",
+            escape_control(&keyset_total.keyset_id),
+            escape_control(&keyset_total.unit)
+        );
+        println!("  total issued:   {}", keyset_total.total_issued);
+        println!("  total redeemed: {}", keyset_total.total_redeemed);
+    }
 
     Ok(())
 }

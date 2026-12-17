@@ -421,5 +421,12 @@ mod tests {
                 .motd
                 .is_none()
         );
+
+        KeysetService::get_keyset_totals(
+            &server,
+            Request::new(crate::keyset::GetKeysetTotalsRequest {}),
+        )
+        .await
+        .expect("keyset totals read should remain available");
     }
 }
