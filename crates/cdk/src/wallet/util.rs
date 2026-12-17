@@ -1,5 +1,6 @@
 //! Wallet Utility Functions
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
@@ -147,30 +148,60 @@ pub(crate) fn sign_proofs(
             pubkeys.append(&mut refund_keys);
         }
 
-        let ephemeral_key = proof.p2pk_e;
-        if ephemeral_key.is_some() {
-            if let Some(last_index) = pubkeys.len().checked_sub(1) {
-                p2bk_slot(secret.kind(), last_index)?;
-            }
-        }
-        let mut signed_with_ephemeral_key = false;
-        for (i, pubkey) in pubkeys.iter().enumerate() {
-            let already_signed = proof
-                .witness
-                .as_ref()
-                .and_then(|witness| witness.signatures())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|signature| Signature::from_str(signature).ok())
-                .any(|signature| pubkey.verify(proof.secret.as_bytes(), &signature).is_ok());
-            if already_signed {
-                signed_with_ephemeral_key |= ephemeral_key.is_some();
-                continue;
-            }
+        sign_proof_pubkeys(proof, secret.kind(), &pubkeys, &key_map)?;
+    }
 
-            if let Some(ephemeral_key) = ephemeral_key {
-                let slot = p2bk_slot(secret.kind(), i)?;
+    Ok(())
+}
+
+/// Returns `true` if `proof` already carries a valid Schnorr signature for `pubkey`.
+pub(crate) fn has_valid_signature(proof: &Proof, pubkey: &PublicKey) -> bool {
+    proof
+        .witness
+        .as_ref()
+        .and_then(|witness| witness.signatures())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|signature| Signature::from_str(signature).ok())
+        .any(|signature| pubkey.verify(proof.secret.as_bytes(), &signature).is_ok())
+}
+
+/// Sign the listed `pubkeys` slots on `proof` using `key_map`, skipping any key
+/// that already has a valid signature on the proof.
+///
+/// `pubkeys` must preserve canonical NUT-28 slot order:
+/// - P2PK: `[data, pubkeys..., refund_keys...]` (slots `0..`)
+/// - HTLC: `[pubkeys..., refund_keys...]` (slots `1..`)
+///
+/// Successfully signed P2BK proofs have their receiver-only ephemeral-key metadata removed.
+pub(crate) fn sign_proof_pubkeys<S>(
+    proof: &mut Proof,
+    kind: Kind,
+    pubkeys: &[PublicKey],
+    key_map: &HashMap<XOnlyPublicKey, S>,
+) -> Result<(), Error>
+where
+    S: Borrow<SecretKey>,
+{
+    let ephemeral_key = proof.p2pk_e;
+    if ephemeral_key.is_some() {
+        if let Some(last_index) = pubkeys.len().checked_sub(1) {
+            p2bk_slot(kind, last_index)?;
+        }
+    }
+
+    let mut signed_with_ephemeral_key = false;
+    for (i, pubkey) in pubkeys.iter().enumerate() {
+        if has_valid_signature(proof, pubkey) {
+            signed_with_ephemeral_key |= ephemeral_key.is_some();
+            continue;
+        }
+
+        match ephemeral_key {
+            Some(ephemeral_key) => {
+                let slot = p2bk_slot(kind, i)?;
                 for signing_key in key_map.values() {
+                    let signing_key = signing_key.borrow();
                     if let Ok(r) = crate::nuts::nut28::ecdh_kdf(signing_key, &ephemeral_key, slot) {
                         if let Ok(derived_key) =
                             crate::nuts::nut28::derive_signing_key_bip340(signing_key, &r, pubkey)
@@ -181,14 +212,17 @@ pub(crate) fn sign_proofs(
                         }
                     }
                 }
-            } else if let Some(signing) = key_map.get(&pubkey.x_only_public_key()) {
-                proof.sign_p2pk((*signing).clone())?;
+            }
+            None => {
+                if let Some(signing) = key_map.get(&pubkey.x_only_public_key()) {
+                    proof.sign_p2pk(signing.borrow().clone())?;
+                }
             }
         }
+    }
 
-        if signed_with_ephemeral_key {
-            proof.p2pk_e = None;
-        }
+    if signed_with_ephemeral_key {
+        proof.p2pk_e = None;
     }
 
     Ok(())
