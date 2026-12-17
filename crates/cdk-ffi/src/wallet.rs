@@ -728,6 +728,24 @@ impl Wallet {
         Ok(result.map(|proofs| proofs.into_iter().map(|p| p.into()).collect()))
     }
 
+    /// Get the proofs still tied to an operation for this wallet.
+    ///
+    /// Returns the proof records linked to `operation_id` for this wallet's mint and unit
+    /// that are in `Reserved`, `Pending` or `PendingSpent` state. `PendingSpent` proofs belong
+    /// to a created send token that the wallet has not yet confirmed as claimed or revoked;
+    /// the recipient may already have claimed them. `Spent` inputs that stay
+    /// linked to the operation as history are excluded. An empty result does not by itself
+    /// establish payment finality or that compensation completed.
+    pub async fn get_operation_reservations(
+        &self,
+        operation_id: String,
+    ) -> Result<Vec<ProofInfo>, FfiError> {
+        let uuid = uuid::Uuid::parse_str(&operation_id)
+            .map_err(|e| FfiError::internal(format!("Invalid operation ID: {}", e)))?;
+        let proofs = self.inner.get_operation_reservations(uuid).await?;
+        Ok(proofs.into_iter().map(Into::into).collect())
+    }
+
     /// Get proofs by states
     pub async fn get_proofs_by_states(&self, states: Vec<ProofState>) -> Result<Proofs, FfiError> {
         let mut all_proofs = Vec::new();
@@ -1283,6 +1301,78 @@ mod tests {
 
     fn test_wallet() -> Wallet {
         wallet_with(None).expect("wallet should be created")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_operation_reservations_returns_held_proofs() {
+        use crate::database::WalletDatabase;
+
+        let db = WalletSqliteDatabase::new_in_memory().expect("in-memory wallet db should open");
+        let wallet = Wallet::new(
+            "https://mint.example.com".to_string(),
+            CurrencyUnit::Sat,
+            MNEMONIC.to_string(),
+            custom_wallet_store(db.clone()),
+            WalletConfig {
+                target_proof_count: None,
+                rate_limit: None,
+            },
+        )
+        .expect("wallet should be created");
+        let operation_id = uuid::Uuid::new_v4();
+        let records: Vec<cdk::types::ProofInfo> = [
+            cdk::nuts::State::Reserved,
+            cdk::nuts::State::Pending,
+            cdk::nuts::State::PendingSpent,
+            cdk::nuts::State::Spent,
+        ]
+        .into_iter()
+        .map(|state| {
+            let proof = cdk::nuts::Proof {
+                amount: 8.into(),
+                keyset_id: "00916bbf7ef91a36".parse().expect("valid keyset id"),
+                secret: cdk::secret::Secret::generate(),
+                c: cdk::nuts::SecretKey::generate().public_key(),
+                witness: None,
+                dleq: None,
+                p2pk_e: None,
+            };
+            let mut info = cdk::types::ProofInfo::new(
+                proof,
+                "https://mint.example.com".parse().expect("valid mint url"),
+                state,
+                cdk::nuts::CurrencyUnit::Sat,
+            )
+            .expect("valid proof info");
+            info.used_by_operation = Some(operation_id);
+            info
+        })
+        .collect();
+        db.update_proofs(records.iter().cloned().map(Into::into).collect(), vec![])
+            .await
+            .expect("proofs should be stored");
+
+        let held = wallet
+            .get_operation_reservations(operation_id.to_string())
+            .await
+            .expect("query should succeed");
+        let mut held_ys: Vec<_> = held.iter().map(|p| p.y.hex.clone()).collect();
+        held_ys.sort();
+        let mut expected_ys: Vec<_> = records
+            .iter()
+            .filter(|p| p.state != cdk::nuts::State::Spent)
+            .map(|p| p.y.to_hex())
+            .collect();
+        expected_ys.sort();
+        assert_eq!(held_ys, expected_ys);
+        assert!(held
+            .iter()
+            .all(|p| p.used_by_operation == Some(operation_id.to_string())));
+
+        assert!(wallet
+            .get_operation_reservations("not-a-uuid".to_string())
+            .await
+            .is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

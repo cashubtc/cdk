@@ -352,6 +352,11 @@ impl<'a> PendingMelt<'a> {
                         return WaitStep::Continue(self);
                     }
 
+                    tracing::info!(
+                        "Melt quote {} reported {} via HTTP, compensating",
+                        quote_id,
+                        response.state()
+                    );
                     match self.saga.handle_failure().await {
                         Ok(()) => WaitStep::Terminal(Err(Error::PaymentFailed)),
                         Err(error) => WaitStep::Terminal(Err(error)),
@@ -3774,6 +3779,100 @@ mod tests {
         let stored = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
         assert_eq!(stored[0].state, State::Unspent);
         assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_melt_after_swap_retains_only_spent_operation_inputs() {
+        let db = create_test_db().await;
+        let client = Arc::new(MockMintConnector::new());
+        client.enable_mint_signing();
+        let keyset_id = client.keysets.lock().unwrap()[0].id;
+        let input = test_proof_info(keyset_id, 2048, test_mint_url(), State::Unspent);
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+
+        let quote = test_melt_quote();
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+        client.set_post_melt_response(Ok(MeltQuoteResponse::Bolt11(bolt11_status(
+            &quote_id,
+            MeltQuoteState::Pending,
+            None,
+        ))));
+        let wallet = create_test_wallet_with_mock(db.clone(), client.clone()).await;
+        let prepared = wallet
+            .prepare_melt(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        let operation_id = prepared.operation_id();
+        assert!(matches!(
+            prepared.confirm_prefer_async().await.unwrap(),
+            MeltOutcome::Pending(_)
+        ));
+
+        let records = db.get_reserved_proofs(&operation_id).await.unwrap();
+        assert!(records
+            .iter()
+            .any(|p| p.y == input_y && p.state == State::Spent));
+        let pending_ys: Vec<_> = records
+            .iter()
+            .filter(|p| p.state == State::Pending)
+            .map(|p| p.y)
+            .collect();
+        assert!(!pending_ys.is_empty());
+        let held = wallet
+            .get_operation_reservations(operation_id)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), pending_ys.len());
+        assert!(held.iter().all(|p| pending_ys.contains(&p.y)));
+        assert_eq!(
+            db.get_melt_quote(&quote_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .used_by_operation,
+            Some(operation_id.to_string())
+        );
+
+        client.set_melt_quote_status_response(Ok(bolt11_status(
+            &quote_id,
+            MeltQuoteState::Failed,
+            None,
+        )));
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wallet.wait_pending_melt(operation_id, &quote_id, PaymentMethod::BOLT11),
+            )
+            .await
+            .expect("terminal failure should finish recovery"),
+            Err(Error::PaymentFailed)
+        ));
+
+        let remaining = db.get_reserved_proofs(&operation_id).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].y, input_y);
+        assert_eq!(remaining[0].state, State::Spent);
+        assert!(wallet
+            .get_operation_reservations(operation_id)
+            .await
+            .unwrap()
+            .is_empty());
+        let released = db.get_proofs_by_ys(pending_ys.clone()).await.unwrap();
+        assert_eq!(released.len(), pending_ys.len());
+        assert!(released
+            .iter()
+            .all(|p| p.state == State::Unspent && p.used_by_operation.is_none()));
+        assert!(db
+            .get_melt_quote(&quote_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .used_by_operation
+            .is_none());
+        assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+        assert_eq!(wallet.total_balance().await.unwrap(), Amount::from(2048));
     }
 
     #[tokio::test]
