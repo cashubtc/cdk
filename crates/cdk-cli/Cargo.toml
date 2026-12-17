@@ -44,5 +44,12 @@ nostr = { workspace = true }
 url.workspace = true
 lightning.workspace = true
 
+[dev-dependencies]
+axum.workspace = true
+cdk = { workspace = true, features = ["mint"] }
+cdk-axum = { workspace = true }
+cdk-fake-wallet = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true

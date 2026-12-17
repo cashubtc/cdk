@@ -1345,11 +1345,14 @@ name = "cdk-cli"
 version = "0.18.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bip39",
  "bitcoin",
  "cbor-diag",
  "cdk",
+ "cdk-axum",
  "cdk-common",
+ "cdk-fake-wallet",
  "cdk-http-client",
  "cdk-redb",
  "cdk-sqlite",
