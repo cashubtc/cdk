@@ -235,3 +235,99 @@ fn unpolled_cleanup_is_fenced_before_runtime_discards_it() {
             assert_eq!(fixture.config.creates.load(Ordering::SeqCst), 2);
         });
 }
+
+#[tokio::test]
+async fn pool_writer_wait_is_bounded_and_reports_sqlite_busy() {
+    use crate::SqliteConnectionManager;
+    use cdk_sql_common::database::ConnectionWithTransaction;
+    use cdk_sql_common::pool::Pool;
+
+    let dir = super::TestDirectory::new();
+    let pool = Pool::<SqliteConnectionManager>::new(dir.0.join("writer.sqlite").into());
+    let first = ConnectionWithTransaction::new(pool.get().await.unwrap())
+        .await
+        .unwrap();
+    let second = pool.get().await.unwrap();
+    tokio::time::pause();
+    let err = ConnectionWithTransaction::new(second).await.unwrap_err();
+    tokio::time::resume();
+    let cdk_common::database::Error::Database(source) = err else {
+        panic!("expected a database error");
+    };
+    let sqlite = source.downcast_ref::<rusqlite::Error>().unwrap();
+    assert_eq!(
+        sqlite.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    first.commit().await.unwrap();
+    ConnectionWithTransaction::new(pool.get().await.unwrap())
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_begin_releases_the_pool_writer_after_cleanup_or_disposal() {
+    use crate::SqliteConnectionManager;
+    use cdk_sql_common::database::ConnectionWithTransaction;
+    use cdk_sql_common::pool::Pool;
+
+    for rollback in [Release::Continue, Release::Fail] {
+        let dir = super::TestDirectory::new();
+        let pool = Pool::<SqliteConnectionManager>::new(dir.0.join("cancel.sqlite").into());
+        let first = pool.get().await.unwrap();
+        let second = pool.get().await.unwrap();
+        let hooks = first.hooks.clone();
+        let mut began = hooks.arm("BEGIN IMMEDIATE", Phase::After);
+        let begin = tokio::spawn(ConnectionWithTransaction::new(first));
+        began.entered().await;
+        let mut cleaning = hooks.arm("ROLLBACK", Phase::Before);
+        begin.abort();
+        assert!(begin.await.unwrap_err().is_cancelled());
+        began.release(Release::Continue);
+        cleaning.entered().await;
+        assert!(second.write_lock.try_lock().is_err());
+        cleaning.release(rollback);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ConnectionWithTransaction::new(second),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_commit_releases_the_writer_after_rollback() {
+    use crate::SqliteConnectionManager;
+    use cdk_sql_common::database::ConnectionWithTransaction;
+    use cdk_sql_common::pool::Pool;
+
+    let dir = super::TestDirectory::new();
+    let pool = Pool::<SqliteConnectionManager>::new(dir.0.join("commit.sqlite").into());
+    let first = pool.get().await.unwrap();
+    let second = pool.get().await.unwrap();
+    let hooks = first.hooks.clone();
+    let tx = ConnectionWithTransaction::new(first).await.unwrap();
+    let mut commit = hooks.arm("COMMIT", Phase::Before);
+    let task = tokio::spawn(tx.commit());
+    commit.entered().await;
+    let mut cleaning = hooks.arm("ROLLBACK", Phase::Before);
+    commit.release(Release::Fail);
+    assert!(task.await.unwrap().is_err());
+    cleaning.entered().await;
+    assert!(second.write_lock.try_lock().is_err());
+    cleaning.release(Release::Continue);
+    ConnectionWithTransaction::new(second)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+}
