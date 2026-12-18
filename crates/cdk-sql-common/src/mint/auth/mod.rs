@@ -200,6 +200,7 @@ where
         protected_endpoints: HashMap<ProtectedEndpoint, AuthRequired>,
     ) -> Result<(), database::Error> {
         for (endpoint, auth) in protected_endpoints.iter() {
+            let endpoint = endpoint.normalized();
             if let Err(err) = query(
                 r#"
                  INSERT INTO protected_endpoints
@@ -209,7 +210,7 @@ where
                  auth = EXCLUDED.auth;
                  "#,
             )?
-            .bind("endpoint", serde_json::to_string(endpoint)?)
+            .bind("endpoint", serde_json::to_string(&endpoint)?)
             .bind("auth", serde_json::to_string(auth)?)
             .execute(&self.inner)
             .await
@@ -232,7 +233,7 @@ where
                 "endpoints",
                 protected_endpoints
                     .iter()
-                    .map(serde_json::to_string)
+                    .map(|endpoint| serde_json::to_string(&endpoint.normalized()))
                     .collect::<Result<_, _>>()?,
             )?
             .execute(&self.inner)
@@ -394,6 +395,7 @@ where
         protected_endpoint: ProtectedEndpoint,
     ) -> Result<Option<AuthRequired>, Self::Err> {
         let conn = self.pool.acquire().await?;
+        let protected_endpoint = protected_endpoint.normalized();
         Ok(
             query(r#"SELECT auth FROM protected_endpoints WHERE endpoint = :endpoint"#)?
                 .bind("endpoint", serde_json::to_string(&protected_endpoint)?)
