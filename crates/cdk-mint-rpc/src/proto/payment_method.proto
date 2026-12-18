@@ -10,6 +10,9 @@ service PaymentMethodService {
     rpc UpdateMeltMethod(UpdateMeltMethodRequest) returns (UpdateMeltMethodResponse) {}
     // Enables or disables minting and melting for the whole mint.
     rpc UpdateDisabled(UpdateDisabledRequest) returns (UpdateDisabledResponse) {}
+    // Lists the payment backends of the mint, what each one is, and the units
+    // and methods it serves.
+    rpc ListPaymentBackends(ListPaymentBackendsRequest) returns (ListPaymentBackendsResponse) {}
 }
 
 // Options of a bolt11 mint (NUT-04) payment method. Setting options on any
@@ -124,3 +127,60 @@ message UpdateMeltMethodResponse {
     optional string method_name = 6;
 }
 
+message ListPaymentBackendsRequest {
+}
+
+// One unit and payment method a backend serves. Its limits and options are in
+// the mint's NUT-04 and NUT-05 settings for the same pair.
+message ServedMethod {
+    // Currency unit, e.g. "sat".
+    string unit = 1;
+    // Payment method, e.g. "bolt11".
+    string method = 2;
+}
+
+// What holds a backend's funds.
+enum BackendKind {
+    BACKEND_KIND_UNSPECIFIED = 0;
+    BACKEND_KIND_LIGHTNING_NODE = 1;
+    BACKEND_KIND_ONCHAIN_WALLET = 2;
+    BACKEND_KIND_SPARK_WALLET = 3;
+    BACKEND_KIND_ARK_WALLET = 4;
+    BACKEND_KIND_FIAT_PROCESSOR = 5;
+    BACKEND_KIND_OTHER = 6;
+}
+
+// Network a backend runs on. Unspecified means the backend could not report it.
+enum BackendNetwork {
+    BACKEND_NETWORK_UNSPECIFIED = 0;
+    BACKEND_NETWORK_MAINNET = 1;
+    BACKEND_NETWORK_TESTNET = 2;
+    BACKEND_NETWORK_TESTNET4 = 3;
+    BACKEND_NETWORK_SIGNET = 4;
+    BACKEND_NETWORK_REGTEST = 5;
+    BACKEND_NETWORK_LIVE = 6;
+    BACKEND_NETWORK_TEST = 7;
+}
+
+// Every field but serves is reported by the backend, and is unset or
+// unspecified when the backend doesn't say.
+message PaymentBackend {
+    // Every unit and method the backend serves, ordered by unit, then method.
+    repeated ServedMethod serves = 1;
+    BackendKind kind = 2;
+    // Software name, e.g. "lnd".
+    optional string implementation = 3;
+    // Software version, e.g. "0.19.1-beta".
+    optional string version = 4;
+    // Public ID whose meaning depends on the kind, e.g. a node public key.
+    optional string id = 5;
+    // Display name, e.g. a node alias.
+    optional string label = 6;
+    BackendNetwork network = 7;
+}
+
+message ListPaymentBackendsResponse {
+    // One entry per backend, ordered by its first unit and method. Backends
+    // that report the same kind and ID share one entry.
+    repeated PaymentBackend backends = 1;
+}

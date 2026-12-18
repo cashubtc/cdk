@@ -2,14 +2,17 @@
 
 use std::str::FromStr;
 
+use cdk::cdk_payment::{self, BackendInfo};
 use cdk::nuts::nut04::MintMethodSettings;
 use cdk::nuts::nut05::MeltMethodSettings;
 use cdk::nuts::{CurrencyUnit, PaymentMethod};
+use cdk::types::PaymentProcessorKey;
 use cdk::Amount;
 use tonic::{Request, Response, Status};
 
 use super::MintRPCServer;
 use crate::payment_method::payment_method_service_server::PaymentMethodService;
+use crate::payment_method::{BackendKind, BackendNetwork};
 
 impl MintRPCServer {
     /// Updates the settings of one mint (NUT-04) payment method, keeping the
@@ -273,6 +276,110 @@ impl PaymentMethodService for MintRPCServer {
                 melt_disabled,
             },
         ))
+    }
+
+    /// Lists the payment backends of the mint, what each one is, and the units and methods it
+    /// serves
+    async fn list_payment_backends(
+        &self,
+        _request: Request<crate::payment_method::ListPaymentBackendsRequest>,
+    ) -> Result<Response<crate::payment_method::ListPaymentBackendsResponse>, Status> {
+        let mut backends = Vec::new();
+        for (processor, keys) in self.mint.get_payment_processors() {
+            let info = processor
+                .get_backend_info()
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!("Payment backend did not report its info: {}", err)
+                })
+                .unwrap_or_default();
+            backends.push(build_payment_backend(info, keys));
+        }
+
+        Ok(Response::new(
+            crate::payment_method::ListPaymentBackendsResponse {
+                backends: merge_backends(backends),
+            },
+        ))
+    }
+}
+
+/// Builds a list entry from what a backend reports and the pairs it serves
+fn build_payment_backend(
+    info: BackendInfo,
+    keys: Vec<PaymentProcessorKey>,
+) -> crate::payment_method::PaymentBackend {
+    crate::payment_method::PaymentBackend {
+        serves: keys
+            .into_iter()
+            .map(|key| crate::payment_method::ServedMethod {
+                unit: key.unit.to_string(),
+                method: key.method.to_string(),
+            })
+            .collect(),
+        kind: info
+            .kind
+            .map_or(BackendKind::Unspecified, BackendKind::from)
+            .into(),
+        implementation: info.implementation,
+        version: info.version,
+        id: info.id,
+        label: info.label,
+        network: info
+            .network
+            .map_or(BackendNetwork::Unspecified, BackendNetwork::from)
+            .into(),
+    }
+}
+
+/// Merges entries that report the same kind and ID into the first of them
+fn merge_backends(
+    entries: Vec<crate::payment_method::PaymentBackend>,
+) -> Vec<crate::payment_method::PaymentBackend> {
+    let mut merged: Vec<crate::payment_method::PaymentBackend> = Vec::new();
+    for entry in entries {
+        match merged
+            .iter_mut()
+            .find(|seen| entry.id.is_some() && seen.kind == entry.kind && seen.id == entry.id)
+        {
+            Some(seen) => seen.serves.extend(entry.serves),
+            None => merged.push(entry),
+        }
+    }
+    for backend in &mut merged {
+        backend
+            .serves
+            .sort_by(|a, b| (&a.unit, &a.method).cmp(&(&b.unit, &b.method)));
+    }
+    merged
+}
+
+impl From<cdk_payment::BackendKind> for BackendKind {
+    fn from(kind: cdk_payment::BackendKind) -> Self {
+        match kind {
+            cdk_payment::BackendKind::LightningNode => Self::LightningNode,
+            cdk_payment::BackendKind::OnchainWallet => Self::OnchainWallet,
+            cdk_payment::BackendKind::SparkWallet => Self::SparkWallet,
+            cdk_payment::BackendKind::ArkWallet => Self::ArkWallet,
+            cdk_payment::BackendKind::FiatProcessor => Self::FiatProcessor,
+            cdk_payment::BackendKind::Other => Self::Other,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+impl From<cdk_payment::BackendNetwork> for BackendNetwork {
+    fn from(network: cdk_payment::BackendNetwork) -> Self {
+        match network {
+            cdk_payment::BackendNetwork::Mainnet => Self::Mainnet,
+            cdk_payment::BackendNetwork::Testnet => Self::Testnet,
+            cdk_payment::BackendNetwork::Testnet4 => Self::Testnet4,
+            cdk_payment::BackendNetwork::Signet => Self::Signet,
+            cdk_payment::BackendNetwork::Regtest => Self::Regtest,
+            cdk_payment::BackendNetwork::Live => Self::Live,
+            cdk_payment::BackendNetwork::Test => Self::Test,
+            _ => Self::Unspecified,
+        }
     }
 }
 
@@ -554,6 +661,89 @@ mod tests {
         let info = server.mint.mint_info().await.unwrap();
         assert!(info.nuts.nut04.disabled);
         assert!(info.nuts.nut05.disabled);
+    }
+
+    #[tokio::test]
+    async fn test_payment_method_service_list_payment_backends_reports_served_methods() {
+        let server = create_test_rpc_server().await;
+
+        let response = PaymentMethodService::list_payment_backends(
+            &server,
+            Request::new(crate::payment_method::ListPaymentBackendsRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(
+            response.backends,
+            vec![crate::payment_method::PaymentBackend {
+                serves: vec![crate::payment_method::ServedMethod {
+                    unit: "sat".to_owned(),
+                    method: "bolt11".to_owned(),
+                }],
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_merge_backends_joins_entries_with_the_same_kind_and_id() {
+        let node = BackendInfo {
+            kind: Some(cdk_payment::BackendKind::LightningNode),
+            id: Some("02aa".to_owned()),
+            network: Some(cdk_payment::BackendNetwork::Regtest),
+            ..Default::default()
+        };
+        let key = PaymentProcessorKey::new;
+        let served = |unit: &str, method: &str| crate::payment_method::ServedMethod {
+            unit: unit.to_owned(),
+            method: method.to_owned(),
+        };
+
+        let backends = merge_backends(vec![
+            build_payment_backend(
+                BackendInfo::default(),
+                vec![key(CurrencyUnit::Eur, PaymentMethod::BOLT11)],
+            ),
+            build_payment_backend(
+                node.clone(),
+                vec![
+                    key(CurrencyUnit::Sat, PaymentMethod::BOLT11),
+                    key(CurrencyUnit::Usd, PaymentMethod::BOLT11),
+                ],
+            ),
+            build_payment_backend(node, vec![key(CurrencyUnit::Sat, PaymentMethod::BOLT12)]),
+            build_payment_backend(
+                BackendInfo::default(),
+                vec![key(CurrencyUnit::Usd, PaymentMethod::BOLT12)],
+            ),
+        ]);
+
+        assert_eq!(
+            backends,
+            vec![
+                crate::payment_method::PaymentBackend {
+                    serves: vec![served("eur", "bolt11")],
+                    ..Default::default()
+                },
+                crate::payment_method::PaymentBackend {
+                    serves: vec![
+                        served("sat", "bolt11"),
+                        served("sat", "bolt12"),
+                        served("usd", "bolt11"),
+                    ],
+                    kind: BackendKind::LightningNode.into(),
+                    id: Some("02aa".to_owned()),
+                    network: BackendNetwork::Regtest.into(),
+                    ..Default::default()
+                },
+                crate::payment_method::PaymentBackend {
+                    serves: vec![served("usd", "bolt12")],
+                    ..Default::default()
+                },
+            ]
+        );
     }
 
     #[tokio::test]
