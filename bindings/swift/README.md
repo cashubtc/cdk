@@ -33,7 +33,7 @@ Then add `"Cdk"` as a dependency of your target:
 
 ## Requirements
 
-- iOS 14+ / macOS 13+
+- iOS 15+ / macOS 13+
 - Swift 5.9+
 
 ## Quick Start
