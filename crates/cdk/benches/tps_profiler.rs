@@ -946,6 +946,7 @@ async fn bench_mint_issue_case(label: &str, file_backed: bool, conc: usize, ops_
             unit: CurrencyUnit::Sat,
             description: None,
             pubkey: None,
+            expiry_seconds: None,
         };
         let q_resp = mint
             .get_mint_quote(MintQuoteRequest::Bolt11(q_req))
