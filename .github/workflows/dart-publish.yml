@@ -249,12 +249,71 @@ jobs:
 
       - name: Build (native)
         if: "!contains(matrix.target, 'android')"
+        env:
+          LIBSQLITE3_FLAGS: >-
+            -USQLITE_ENABLE_FTS3
+            -USQLITE_ENABLE_FTS3_PARENTHESIS
+            -USQLITE_ENABLE_FTS5
+            -USQLITE_ENABLE_RTREE
+            -USQLITE_ENABLE_DBSTAT_VTAB
+            -USQLITE_ENABLE_STAT2
+            -USQLITE_ENABLE_STAT4
+            -USQLITE_SOUNDEX
+            -USQLITE_ENABLE_LOAD_EXTENSION
+            -USQLITE_ENABLE_JSON1
+            -USQLITE_ENABLE_COLUMN_METADATA
+            -USQLITE_ENABLE_MEMORY_MANAGEMENT
+            -DSQLITE_OMIT_LOAD_EXTENSION
+            -DSQLITE_OMIT_DEPRECATED
+            -DSQLITE_OMIT_UTF16
+            -DSQLITE_OMIT_PROGRESS_CALLBACK
+            -DSQLITE_OMIT_DECLTYPE
+            -DSQLITE_OMIT_TRACE
+            -DSQLITE_OMIT_JSON
+            -DSQLITE_OMIT_SHARED_CACHE
+          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_X86_64_APPLE_IOS_RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed"
         run: |
           cargo build --locked --profile release-ffi -p cdk-ffi-dart \
             --target ${{ matrix.target }}
 
       - name: Build (cross / Android)
         if: contains(matrix.target, 'android')
+        env:
+          LIBSQLITE3_FLAGS: >-
+            -USQLITE_ENABLE_FTS3
+            -USQLITE_ENABLE_FTS3_PARENTHESIS
+            -USQLITE_ENABLE_FTS5
+            -USQLITE_ENABLE_RTREE
+            -USQLITE_ENABLE_DBSTAT_VTAB
+            -USQLITE_ENABLE_STAT2
+            -USQLITE_ENABLE_STAT4
+            -USQLITE_SOUNDEX
+            -USQLITE_ENABLE_LOAD_EXTENSION
+            -USQLITE_ENABLE_JSON1
+            -USQLITE_ENABLE_COLUMN_METADATA
+            -USQLITE_ENABLE_MEMORY_MANAGEMENT
+            -DSQLITE_OMIT_LOAD_EXTENSION
+            -DSQLITE_OMIT_DEPRECATED
+            -DSQLITE_OMIT_UTF16
+            -DSQLITE_OMIT_PROGRESS_CALLBACK
+            -DSQLITE_OMIT_DECLTYPE
+            -DSQLITE_OMIT_TRACE
+            -DSQLITE_OMIT_JSON
+            -DSQLITE_OMIT_SHARED_CACHE
+          CROSS_CONTAINER_OPTS: >-
+            -e LIBSQLITE3_FLAGS
+            -e CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS
+            -e CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS
+            -e CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O2 -C link-arg=-Wl,--exclude-libs,ALL -C llvm-args=-enable-machine-outliner=never"
+          CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O2 -C link-arg=-Wl,--exclude-libs,ALL -C llvm-args=-enable-machine-outliner=never"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O2 -C link-arg=-Wl,--exclude-libs,ALL -C llvm-args=-enable-machine-outliner=never"
         run: |
           cross build --locked --profile release-ffi -p cdk-ffi-dart \
             --target ${{ matrix.target }}
@@ -264,9 +323,10 @@ jobs:
         run: |
           FILE="target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}"
           case "${{ matrix.target }}" in
-            *apple*)    strip -S "$FILE" ;;
-            *android*)  "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all "$FILE" ;;
-            *)          strip --strip-all "$FILE" ;;
+            *apple-ios*) strip -x "$FILE" ;;
+            *apple*)     strip -S "$FILE" ;;
+            *android*)   "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all "$FILE" ;;
+            *)           strip --strip-all "$FILE" ;;
           esac
 
       - name: Generate Dart bindings (darwin only)
