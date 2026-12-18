@@ -325,6 +325,16 @@ impl Mint {
         &self,
         melt_quote_request: MeltQuoteRequest,
     ) -> Result<MeltQuoteCreateResponse<QuoteId>, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unit = match &melt_quote_request {
+                MeltQuoteRequest::Bolt11(request) => &request.unit,
+                MeltQuoteRequest::Bolt12(request) => &request.unit,
+                MeltQuoteRequest::Onchain(request) => &request.unit,
+                MeltQuoteRequest::Custom(request) => &request.unit,
+            };
+            self.check_reserve_authority(unit).await?;
+        }
         match melt_quote_request {
             MeltQuoteRequest::Bolt11(bolt11_request) => Ok(MeltQuoteCreateResponse::Bolt11(
                 self.get_melt_bolt11_quote_impl(&bolt11_request).await?,
@@ -342,6 +352,17 @@ impl Mint {
                 Ok(MeltQuoteCreateResponse::Custom((method, quote)))
             }
         }
+    }
+
+    async fn store_melt_quote(&self, quote: &MeltQuote) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = self.check_reserve_authority(&quote.unit).await?;
+        let mut tx = self.localstore.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        authority.lock(&mut tx).await?;
+        tx.add_melt_quote(quote.clone()).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Implementation of get_melt_bolt11_quote
@@ -437,9 +458,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -556,9 +575,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -702,9 +719,7 @@ impl Mint {
                 fee_options,
             )?;
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -834,9 +849,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,

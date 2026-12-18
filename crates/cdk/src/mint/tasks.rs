@@ -100,6 +100,10 @@ impl Operations {
         }
     }
 
+    pub(super) fn closing(&self) -> CancellationToken {
+        self.state.borrow().closing.clone()
+    }
+
     /// Stop admitting operations.
     pub(crate) fn close(&self) {
         self.state.send_modify(|state| {

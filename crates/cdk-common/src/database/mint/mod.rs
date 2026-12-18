@@ -132,6 +132,12 @@ pub trait KeysDatabaseTransaction<'a, Error>: DbTransactionFinalizer<Err = Error
     /// Add [`MintKeySetInfo`]
     async fn add_keyset_info(&mut self, keyset: MintKeySetInfo) -> Result<(), Error>;
 
+    /// Mark a newly derived keyset as staged for later activation.
+    async fn stage_keyset(&mut self, id: Id) -> Result<(), Error>;
+
+    /// Check whether a keyset is staged.
+    async fn is_staged_keyset(&mut self, id: Id) -> Result<bool, Error>;
+
     /// Allocate the next derivation-path index for a unit.
     ///
     /// Returns `max(derivation_path_index) + 1` for the unit (1 when the unit
@@ -779,6 +785,7 @@ pub trait Transaction<Error>:
     + KVStoreTransaction<Error>
     + SagaTransaction<Err = Error>
     + CompletedOperationsTransaction<Err = Error>
+    + RedemptionTransaction
 {
     /// Lock a set of quote identifiers for this transaction.
     ///
@@ -789,12 +796,197 @@ pub trait Transaction<Error>:
     }
 }
 
+/// A committed proof-state transition in storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProofEvent {
+    /// Sequence number.
+    pub seq: i64,
+    /// Precomputed v3 proof identifier.
+    pub y: ProofId,
+    /// Committed state.
+    pub state: State,
+}
+
+/// A page of stored transitions and its snapshot head.
+#[derive(Debug)]
+pub struct FirehosePage {
+    /// Highest observed committed sequence.
+    pub latest: i64,
+    /// Requested transitions ordered by sequence.
+    pub events: Vec<StoredProofEvent>,
+}
+
+/// Storage for the primary mint's transactional proof-state feed.
+#[async_trait]
+pub trait FirehoseDatabase {
+    /// Enroll once and bootstrap the native proof state in the same transaction.
+    async fn enroll_firehose(&self, registration: &str) -> Result<bool, Error>;
+
+    /// Read the immutable enrollment.
+    async fn firehose_registration(&self) -> Result<Option<String>, Error>;
+
+    /// Read the committed head and matching events from one snapshot.
+    async fn read_firehose(
+        &self,
+        ranges: &[crate::nutxx::SequenceRange],
+        limit: i64,
+    ) -> Result<FirehosePage, Error>;
+}
+
+/// Durable state of one issuer's mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorCursor {
+    /// Last committed sequence, or -1 before bootstrap.
+    pub seq: i64,
+    /// The mirror encountered incompatible source history.
+    pub suspended: bool,
+    /// An authenticated batch has established an initial snapshot.
+    pub bootstrapped: bool,
+}
+
+/// Result of applying an ordered set of source events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorApply {
+    /// The events are durably reflected in the cursor.
+    Applied(MirrorCursor),
+    /// Batch catch-up is needed before this event can be applied.
+    Gap,
+    /// Conflicting history has suspended the source.
+    Suspended,
+    /// A newer registration replaced the worker's source settings.
+    RegistrationChanged,
+}
+
+/// Storage for a delegate's enrolled verification keys and source mirrors.
+#[async_trait]
+pub trait DelegationDatabase {
+    /// Add a source and its keys, or extend an identical source enrollment.
+    /// An update compares against the previous registration to avoid a lost update.
+    /// Returns false if the registration or keyset ownership conflicts.
+    async fn enroll_source(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        registration: &str,
+        previous_registration: Option<&str>,
+        keysets: &[crate::KeySet],
+    ) -> Result<bool, Error>;
+
+    /// Read one source registration.
+    async fn delegation_source(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+    ) -> Result<Option<String>, Error>;
+
+    /// Read all source registrations.
+    async fn delegation_sources(&self) -> Result<Vec<(crate::mint_url::MintUrl, String)>, Error>;
+
+    /// Read the full keyset IDs of bootstrapped, unsuspended issuers.
+    async fn delegate_coverage(&self) -> Result<Vec<crate::nutxx::DelegateFor>, Error>;
+
+    /// Read the issuer and public keys of one covered keyset from a single snapshot.
+    async fn delegated_keyset(
+        &self,
+        id: Id,
+    ) -> Result<Option<(crate::mint_url::MintUrl, crate::KeySet)>, Error>;
+
+    /// Resolve an enrolled keyset for scoped state queries, including suspended issuers.
+    async fn delegated_keyset_issuer(
+        &self,
+        id: Id,
+    ) -> Result<Option<crate::mint_url::MintUrl>, Error>;
+
+    /// Merge mirrored and locally reserved states for an issuer's proof hashes.
+    async fn delegated_states(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        hashes: &[String],
+    ) -> Result<Vec<State>, Error>;
+
+    /// Read a source's durable cursor.
+    async fn mirror_cursor(&self, issuer: &crate::mint_url::MintUrl)
+        -> Result<MirrorCursor, Error>;
+
+    /// Verify overlap and commit new states and their cursor atomically.
+    async fn apply_mirror_events(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        registration: &str,
+        events: &[crate::nutxx::ProofStateEvent],
+        bootstrap: bool,
+    ) -> Result<MirrorApply, Error>;
+
+    /// Persist a conflict detected when reading a source.
+    async fn suspend_mirror(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        registration: &str,
+    ) -> Result<(), Error>;
+
+    /// Read one mirrored state. Absence conveys no proof of completeness.
+    async fn mirrored_state(
+        &self,
+        issuer: &crate::mint_url::MintUrl,
+        proof_hash: &str,
+    ) -> Result<Option<State>, Error>;
+}
+
+/// A verified foreign input, scoped to its issuer by the supplied proof hash.
+#[derive(Debug, Clone)]
+pub struct RedemptionInput {
+    /// Full keyset ID used to calculate input fees.
+    pub keyset_id: Id,
+    /// Issuer-specific proof hash.
+    pub proof_hash: String,
+    /// Full input value in millisatoshis.
+    pub amount_msat: u64,
+    /// Fee rate recorded at acceptance.
+    pub input_fee_ppk: u64,
+}
+
+/// Settlement data for a previously reserved operation.
+#[derive(Debug)]
+pub struct Redemption {
+    /// Original issuer of the proofs.
+    pub issuer: crate::mint_url::MintUrl,
+    /// Original recovered asset, stable across claim re-confirmation.
+    pub asset: String,
+    /// State of the reservation.
+    pub state: State,
+    /// Inputs covered by the reservation.
+    pub inputs: Vec<RedemptionInput>,
+}
+
+/// Writes to the foreign redemption ledger within a mint saga transaction.
+#[async_trait]
+pub trait RedemptionTransaction {
+    /// Reserve inputs against the asset budget and check the current mirror.
+    async fn reserve_redemption(
+        &mut self,
+        operation_id: &uuid::Uuid,
+        issuer: &crate::mint_url::MintUrl,
+        asset: &str,
+        capacity_msat: u64,
+        inputs: &[RedemptionInput],
+    ) -> Result<(), crate::Error>;
+
+    /// Read the foreign inputs attached to an operation.
+    async fn redemption(&mut self, operation_id: &uuid::Uuid) -> Result<Vec<Redemption>, Error>;
+
+    /// Mark reserved inputs spent. The full debit remains allocated.
+    async fn complete_redemption(&mut self, operation_id: &uuid::Uuid) -> Result<(), Error>;
+
+    /// Release only pending inputs and return their debit to the same budget.
+    async fn release_redemption(&mut self, operation_id: &uuid::Uuid) -> Result<(), Error>;
+}
+
 /// Mint Database trait
 #[async_trait]
 pub trait Database<Error>:
     KVStoreDatabase<Err = Error>
     + QuotesDatabase<Err = Error>
     + ProofsDatabase<Err = Error>
+    + FirehoseDatabase
+    + DelegationDatabase
     + SignaturesDatabase<Err = Error>
     + SagaDatabase<Err = Error>
     + CompletedOperationsDatabase<Err = Error>

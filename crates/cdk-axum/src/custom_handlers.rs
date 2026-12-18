@@ -1041,7 +1041,7 @@ mod tests {
                     serde_json::json!({"inputs": [&item], "outputs": []}),
                 )
                 .await,
-                cdk::Error::UnknownKeySet,
+                cdk::Error::DelegationKeyset,
             )
             .await;
         }
@@ -1056,6 +1056,64 @@ mod tests {
         assert_error_response(
             post_json(&router, "/v1/auth/blind/mint", outputs).await,
             cdk::Error::ClearAuthRequired,
+        )
+        .await;
+        state.mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegation_http_admits_foreign_v3_inputs_and_scopes_state() {
+        use cdk::nuts::nut01::{BlsG1PublicKey, BlsSecretKey, MintPublicKey};
+        use cdk::nuts::{Id, KeySet, Keys};
+        let state = create_test_state_with_limits(3, 2).await;
+        let db = state.mint.localstore();
+        let issuer = "https://issuer.example".parse().unwrap();
+        let public_key = MintPublicKey::Bls(BlsSecretKey::generate().unwrap().public_key_g2());
+        let keys = Keys::new([(1.into(), public_key)].into());
+        let id = Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0);
+        let keyset = KeySet {
+            id,
+            unit: CurrencyUnit::Sat,
+            active: None,
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(db
+            .enroll_source(&issuer, "issuer", None, &[keyset])
+            .await
+            .unwrap());
+        db.apply_mirror_events(&issuer, "issuer", &[], true)
+            .await
+            .unwrap();
+        let router = crate::create_mint_router(state.mint.clone(), vec!["bolt11".into()])
+            .await
+            .unwrap();
+        let y = cdk::nuts::ProofId::from(BlsG1PublicKey::hash_to_curve(b"scoped proof state"));
+        assert_error_response(
+            post_json(
+                &router,
+                "/v1/delegation/checkstate",
+                serde_json::json!({"id": id, "Ys": [y,y]}),
+            )
+            .await,
+            cdk::Error::DelegationInactive,
+        )
+        .await;
+
+        let secret = cdk_common::secret::Secret::generate_v3().0;
+        let response = post_json(
+            &router,
+            "/v1/swap",
+            serde_json::json!({
+                "inputs": [{"id": id, "amount": 1, "secret": secret, "C": y}],
+                "outputs": [],
+            }),
+        )
+        .await;
+        assert_error_response(
+            response,
+            cdk::Error::DHKE(cdk_common::dhke::Error::TokenNotVerified),
         )
         .await;
         state.mint.stop().await.unwrap();

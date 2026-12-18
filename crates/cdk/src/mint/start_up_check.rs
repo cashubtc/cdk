@@ -348,14 +348,21 @@ impl Mint {
         input_ys: &[ProofId],
         blinded_secrets: &[DhkePoint],
     ) -> Result<SwapSagaRecoveryAction, Error> {
-        if input_ys.is_empty() || blinded_secrets.is_empty() {
+        let mut tx = self.localstore.begin_transaction().await?;
+        let delegated = tx.redemption(&saga.operation_id).await?;
+        tx.rollback().await?;
+        if (input_ys.is_empty() && delegated.is_empty()) || blinded_secrets.is_empty() {
             return Ok(SwapSagaRecoveryAction::Compensate);
         }
 
-        let proof_states = self.localstore.get_proofs_states(input_ys).await?;
-        let inputs_spent = proof_states
-            .iter()
-            .all(|state| matches!(state, Some(State::Spent)));
+        let inputs_spent = delegated.iter().all(|entry| entry.state == State::Spent)
+            && (input_ys.is_empty()
+                || self
+                    .localstore
+                    .get_proofs_states(input_ys)
+                    .await?
+                    .iter()
+                    .all(|state| matches!(state, Some(State::Spent))));
 
         if !inputs_spent {
             return Ok(SwapSagaRecoveryAction::Compensate);

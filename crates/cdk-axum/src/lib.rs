@@ -25,6 +25,7 @@ mod auth;
 pub mod cache;
 mod custom_handlers;
 mod custom_router;
+mod firehose;
 mod point_request;
 mod router_handlers;
 mod ws;
@@ -159,6 +160,12 @@ pub(crate) fn create_mint_router_with_state(
         .route("/swap", post(admitted_swap))
         .route("/ws", get(ws_handler))
         .route("/checkstate", post(post_check))
+        .route(
+            "/delegation/checkstate",
+            post(router_handlers::post_delegation_check),
+        )
+        .route("/firehose/batch", post(firehose::batch))
+        .route("/firehose/sse", get(firehose::sse))
         .route("/info", get(get_mint_info))
         .route("/restore", post(post_restore));
 

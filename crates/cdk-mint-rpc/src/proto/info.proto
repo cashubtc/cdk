@@ -6,6 +6,14 @@ package cdk_mint_info_v1;
 service MintInfoService {
     // Returns the mint's public metadata.
     rpc GetInfo(GetInfoRequest) returns (GetInfoResponse) {}
+    // Returns the local status of enrolled delegation roles.
+    rpc GetDelegationStatus(GetDelegationStatusRequest) returns (GetDelegationStatusResponse) {}
+    // Enroll the primary's proof-state feed.
+    rpc EnrollFirehose(EnrollFirehoseRequest) returns (EnrollFirehoseResponse) {}
+    // Enroll an issuer and its verified keysets on a delegate.
+    rpc EnrollDelegate(EnrollDelegateRequest) returns (EnrollDelegateResponse) {}
+    // Enroll the agreed Bitcoin reserve for either delegation role.
+    rpc EnrollReserve(EnrollReserveRequest) returns (EnrollReserveResponse) {}
     // Sets the mint's name. An empty name clears it.
     rpc UpdateName(UpdateNameRequest) returns (UpdateNameResponse) {}
     // Sets the mint's message of the day. An empty message clears it.
@@ -27,6 +35,77 @@ service MintInfoService {
     // Removes a contact entry. Removing an entry that is not listed is a no-op.
     rpc RemoveContact(RemoveContactRequest) returns (RemoveContactResponse) {}
 }
+
+// Status of the enrolled NUT-XX roles.
+message GetDelegationStatusRequest {}
+
+message GetDelegationStatusResponse {
+    PrimaryDelegationStatus primary = 1;
+    repeated DelegateRecoveryStatus delegates = 2;
+}
+
+message PrimaryDelegationStatus {
+    string issuer = 1;
+    // Latest durable feed sequence, or -1 for an empty feed.
+    int64 latest = 2;
+    ReserveProgress reserve = 3;
+    bool reserve_admission_open = 4;
+}
+
+message DelegateRecoveryStatus {
+    string issuer = 1;
+    // Last event durably applied, or -1 for an empty mirror.
+    int64 cursor = 2;
+    bool bootstrapped = 3;
+    bool suspended = 4;
+    ReserveProgress reserve = 5;
+    DelegationClaim claim = 6;
+    RecoveryBlock blocked_by = 7;
+}
+
+message ReserveProgress {
+    string outpoint = 1;
+    uint64 height = 2;
+    optional string prepared_txid = 3;
+    bool fenced = 4;
+}
+
+message DelegationClaim {
+    string outpoint = 1;
+    uint64 amount_sat = 2;
+    bool confirmed = 3;
+}
+
+enum RecoveryBlock {
+    RECOVERY_BLOCK_UNSPECIFIED = 0;
+    RECOVERY_BLOCK_RESERVE_NOT_ENROLLED = 1;
+    RECOVERY_BLOCK_RESERVE_FENCED = 2;
+    RECOVERY_BLOCK_MIRROR_SUSPENDED = 3;
+    RECOVERY_BLOCK_MIRROR_NOT_BOOTSTRAPPED = 4;
+    RECOVERY_BLOCK_CLAIM_UNCONFIRMED = 5;
+    RECOVERY_BLOCK_FINAL_STATE_UNVERIFIED = 6;
+}
+
+message EnrollFirehoseRequest {
+    // The CDK FirehoseEnrollment object. Contains public keys only.
+    string enrollment_json = 1;
+}
+
+message EnrollFirehoseResponse {}
+
+message EnrollDelegateRequest {
+    // A CDK DelegateEnrollment object. Contains an issuer-specific credential.
+    string enrollment_json = 1;
+}
+
+message EnrollDelegateResponse {}
+
+message EnrollReserveRequest {
+    // The public reserve policy and the local descriptor-wallet name.
+    string enrollment_json = 1;
+}
+
+message EnrollReserveResponse {}
 
 // A way to reach the mint operator, as defined by NUT-06.
 message ContactInfo {

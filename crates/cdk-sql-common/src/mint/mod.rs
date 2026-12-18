@@ -12,7 +12,7 @@ use std::fmt::Debug;
 
 use async_trait::async_trait;
 use cdk_common::database::{self, DbTransactionFinalizer, Error, MintDatabase};
-use cdk_common::QuoteId;
+use cdk_common::{ProofId, QuoteId, State};
 
 use crate::common::migrate;
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
@@ -20,10 +20,13 @@ use crate::stmt::query;
 
 mod auth;
 mod completed_operations;
+mod delegation;
+mod firehose;
 mod keys;
 mod keyvalue;
 mod proofs;
 mod quotes;
+mod redemption;
 mod saga;
 mod signatures;
 
@@ -53,6 +56,7 @@ where
     RM: SqlBackend + 'static,
 {
     pub(crate) inner: RM::Transaction,
+    proof_events: Vec<(ProofId, State)>,
 }
 
 /// Sorted, deduplicated advisory lock keys for a batch of quotes.
@@ -85,9 +89,7 @@ where
     async fn begin_transaction_from_pool(
         pool: &RM,
     ) -> Result<Box<dyn database::MintTransaction<Error> + Send + Sync>, Error> {
-        let tx = SQLTransaction::<RM> {
-            inner: pool.begin_transaction().await?,
-        };
+        let tx = SQLTransaction::<RM>::new(pool.begin_transaction().await?);
 
         Ok(Box::new(tx))
     }
@@ -104,6 +106,13 @@ impl<RM> SQLTransaction<RM>
 where
     RM: SqlBackend + 'static,
 {
+    fn new(inner: RM::Transaction) -> Self {
+        Self {
+            inner,
+            proof_events: Vec::new(),
+        }
+    }
+
     /// Take quote advisory locks in one statement and stable key order.
     async fn take_quote_locks(&mut self, quote_ids: &[QuoteId]) -> Result<bool, Error> {
         if quote_ids.is_empty() || RM::Connection::name() != "postgres" {
@@ -147,7 +156,11 @@ where
         #[cfg(feature = "prometheus")]
         let metrics = MintMetricGuard::new("transaction_commit");
 
-        let result = self.inner.commit().await;
+        let result = async {
+            self.append_proof_events().await?;
+            self.inner.commit().await
+        }
+        .await;
 
         #[cfg(feature = "prometheus")]
         {
@@ -294,12 +307,10 @@ mod tests {
         fail_commit: bool,
         fail_rollback: bool,
     ) -> SQLTransaction<TestBackend> {
-        SQLTransaction {
-            inner: TestConnection {
-                fail_commit,
-                fail_rollback,
-            },
-        }
+        SQLTransaction::new(TestConnection {
+            fail_commit,
+            fail_rollback,
+        })
     }
 
     fn labels_match(

@@ -77,6 +77,118 @@ impl MintInfoService for MintRPCServer {
         }))
     }
 
+    async fn get_delegation_status(
+        &self,
+        _request: Request<crate::info::GetDelegationStatusRequest>,
+    ) -> Result<Response<crate::info::GetDelegationStatusResponse>, Status> {
+        use crate::info;
+        use cdk::mint::RecoveryBlock;
+
+        fn reserve(progress: cdk::mint::ReserveProgress) -> info::ReserveProgress {
+            info::ReserveProgress {
+                outpoint: progress.outpoint.to_string(),
+                height: progress.height,
+                prepared_txid: progress.prepared_txid.map(|txid| txid.to_string()),
+                fenced: progress.fenced,
+            }
+        }
+
+        let status = self.mint.delegation_status().await.map_err(|err| {
+            tracing::error!(%err, "Delegation status unavailable");
+            Status::internal("Delegation status unavailable")
+        })?;
+        let primary = status.primary.map(|primary| info::PrimaryDelegationStatus {
+            issuer: primary.issuer.to_string(),
+            latest: primary.latest,
+            reserve: primary.reserve.map(reserve),
+            reserve_admission_open: primary.reserve_admission_open,
+        });
+        let delegates = status
+            .delegates
+            .into_iter()
+            .map(|delegate| info::DelegateRecoveryStatus {
+                issuer: delegate.issuer.to_string(),
+                cursor: delegate.mirror.seq,
+                bootstrapped: delegate.mirror.bootstrapped,
+                suspended: delegate.mirror.suspended,
+                reserve: delegate.reserve.map(reserve),
+                claim: delegate.claim.map(|claim| info::DelegationClaim {
+                    outpoint: claim.outpoint.to_string(),
+                    amount_sat: claim.amount_sat,
+                    confirmed: claim.confirmed,
+                }),
+                blocked_by: (match delegate.blocked_by {
+                    RecoveryBlock::ReserveNotEnrolled => info::RecoveryBlock::ReserveNotEnrolled,
+                    RecoveryBlock::ReserveFenced => info::RecoveryBlock::ReserveFenced,
+                    RecoveryBlock::MirrorSuspended => info::RecoveryBlock::MirrorSuspended,
+                    RecoveryBlock::MirrorNotBootstrapped => {
+                        info::RecoveryBlock::MirrorNotBootstrapped
+                    }
+                    RecoveryBlock::ClaimUnconfirmed => info::RecoveryBlock::ClaimUnconfirmed,
+                    RecoveryBlock::FinalStateUnverified => {
+                        info::RecoveryBlock::FinalStateUnverified
+                    }
+                }) as i32,
+            })
+            .collect();
+        Ok(Response::new(info::GetDelegationStatusResponse {
+            primary,
+            delegates,
+        }))
+    }
+    async fn enroll_firehose(
+        &self,
+        request: Request<crate::info::EnrollFirehoseRequest>,
+    ) -> Result<Response<crate::info::EnrollFirehoseResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.mint
+            .enroll_firehose(enrollment)
+            .await
+            .map_err(|error| match error {
+                cdk::Error::Custom(message) => Status::failed_precondition(message),
+                error => {
+                    tracing::error!(%error, "Firehose enrollment failed");
+                    Status::internal("Firehose enrollment failed")
+                }
+            })?;
+        Ok(Response::new(crate::info::EnrollFirehoseResponse {}))
+    }
+
+    async fn enroll_delegate(
+        &self,
+        request: Request<crate::info::EnrollDelegateRequest>,
+    ) -> Result<Response<crate::info::EnrollDelegateResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        if request.peer_certs().is_none() {
+            return Err(Status::failed_precondition(
+                "Delegate enrollment requires mutual TLS",
+            ));
+        }
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|_| Status::invalid_argument("Invalid delegate enrollment JSON"))?;
+        self.mint
+            .enroll_delegate(enrollment)
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(crate::info::EnrollDelegateResponse {}))
+    }
+
+    async fn enroll_reserve(
+        &self,
+        request: Request<crate::info::EnrollReserveRequest>,
+    ) -> Result<Response<crate::info::EnrollReserveResponse>, Status> {
+        self.ensure_mutation_allowed().await?;
+        let enrollment = serde_json::from_str(&request.into_inner().enrollment_json)
+            .map_err(|_| Status::invalid_argument("Invalid reserve enrollment JSON"))?;
+        self.mint
+            .enroll_reserve(enrollment)
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(crate::info::EnrollReserveResponse {}))
+    }
+
     /// Sets the mint's name
     async fn update_name(
         &self,
@@ -284,6 +396,41 @@ mod tests {
         assert!(response.tos_url.is_none());
         assert!(response.urls.is_empty());
         assert!(response.contact.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delegation_status_is_available_while_mutations_are_paused() {
+        use super::super::test_utils::RejectingMutationGuard;
+        use crate::info::{GetDelegationStatusRequest, RecoveryBlock};
+
+        let server = create_test_rpc_server()
+            .await
+            .with_mutation_guard(std::sync::Arc::new(RejectingMutationGuard));
+        let status = server
+            .get_delegation_status(Request::new(GetDelegationStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(status.primary.is_none());
+        assert!(status.delegates.is_empty());
+
+        let issuer = "https://issuer.example".parse().unwrap();
+        let db = server.mint.localstore();
+        assert!(db
+            .enroll_source(&issuer, "enrolled", None, &[])
+            .await
+            .unwrap());
+        let mut status = server
+            .get_delegation_status(Request::new(GetDelegationStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let source = status.delegates.remove(0);
+        assert_eq!(source.issuer, issuer.to_string());
+        assert_eq!(source.cursor, -1);
+        assert_eq!(source.blocked_by(), RecoveryBlock::ReserveNotEnrolled);
+        assert!(source.reserve.is_none());
+        assert!(source.claim.is_none());
     }
 
     #[tokio::test]

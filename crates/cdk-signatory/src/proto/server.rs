@@ -16,6 +16,21 @@ use tonic::{Request, Response, Status};
 use crate::proto::{self, signatory_server};
 use crate::signatory::Signatory;
 
+fn rotation_response(
+    result: Result<crate::signatory::SignatoryKeySet, cdk_common::Error>,
+) -> proto::KeyRotationResponse {
+    match result {
+        Ok(keyset) => proto::KeyRotationResponse {
+            keyset: Some(keyset.into()),
+            ..Default::default()
+        },
+        Err(error) => proto::KeyRotationResponse {
+            error: Some(error.into()),
+            ..Default::default()
+        },
+    }
+}
+
 /// The server implementation for the Signatory service.
 pub struct CdkSignatoryServer<S, T>
 where
@@ -185,21 +200,33 @@ where
     ) -> Result<Response<proto::KeyRotationResponse>, Status> {
         let metadata = request.metadata();
         let signatory = self.load_signatory(metadata).await?;
-        let mint_keyset_info = match signatory
+        let result = signatory
             .rotate_keyset(request.into_inner().try_into()?)
-            .await
-        {
-            Ok(result) => proto::KeyRotationResponse {
-                keyset: Some(result.into()),
-                ..Default::default()
-            },
-            Err(err) => proto::KeyRotationResponse {
-                error: Some(err.into()),
-                ..Default::default()
-            },
-        };
+            .await;
+        Ok(Response::new(rotation_response(result)))
+    }
 
-        Ok(Response::new(mint_keyset_info))
+    async fn stage_keyset(
+        &self,
+        request: Request<proto::RotationRequest>,
+    ) -> Result<Response<proto::KeyRotationResponse>, Status> {
+        let signatory = self.load_signatory(request.metadata()).await?;
+        let result = signatory
+            .stage_keyset(request.into_inner().try_into()?)
+            .await;
+        Ok(Response::new(rotation_response(result)))
+    }
+
+    async fn activate_keyset(
+        &self,
+        request: Request<proto::ActivateKeysetRequest>,
+    ) -> Result<Response<proto::KeyRotationResponse>, Status> {
+        let signatory = self.load_signatory(request.metadata()).await?;
+        let id = cdk_common::Id::from_bytes(&request.into_inner().id)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        Ok(Response::new(rotation_response(
+            signatory.activate_keyset(id).await,
+        )))
     }
 
     #[tracing::instrument(skip_all)]

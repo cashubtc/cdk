@@ -14,6 +14,11 @@ service KeysetService {
 
     // Retrieves the cumulative issued and redeemed ecash totals of each keyset.
     rpc GetKeysetTotals(GetKeysetTotalsRequest) returns (GetKeysetTotalsResponse) {}
+
+    // Derives an inactive v3 keyset for an enrolled primary.
+    rpc StageDelegatedKeyset(RotateNextKeysetRequest) returns (RotateNextKeysetResponse) {}
+    // Activates a staged keyset after verifying nominee coverage.
+    rpc ActivateDelegatedKeyset(ActivateDelegatedKeysetRequest) returns (RotateNextKeysetResponse) {}
 }
 
 // Version of the keyset ID to generate.
@@ -50,7 +55,11 @@ message RotateNextKeysetRequest {
     optional KeysetVersion keyset_version = 6;
 }
 
-// Describes the keyset the mint activated. On failure a gRPC error status is
+message ActivateDelegatedKeysetRequest {
+    string id = 1;
+}
+
+// Describes the keyset the mint created or activated. On failure a gRPC error status is
 // returned instead.
 message RotateNextKeysetResponse {
     // Hex-encoded ID of the new active keyset.

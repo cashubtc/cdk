@@ -256,9 +256,9 @@ where
         &'a self,
     ) -> Result<Box<dyn MintAuthTransaction<database::Error> + Send + Sync + 'a>, database::Error>
     {
-        Ok(Box::new(SQLTransaction::<RM> {
-            inner: self.pool.begin_transaction().await?,
-        }))
+        Ok(Box::new(SQLTransaction::<RM>::new(
+            self.pool.begin_transaction().await?,
+        )))
     }
 
     async fn get_active_keyset_id(&self) -> Result<Option<Id>, Self::Err> {

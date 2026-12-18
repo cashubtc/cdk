@@ -14,6 +14,7 @@ use cdk_common::util::unix_time;
 use cdk_common::wallet::{
     self, MintQuote, ProofInfo, Transaction, TransactionDirection, TransactionId, TransactionStatus,
 };
+use cdk_common::ProofsMethods;
 use cdk_common::{
     database, Amount, BlindingFactor, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo,
     PaymentMethod, Proof, ProofDleq, ProofId, PublicKey, SecretKey, SpendingConditions, State,
@@ -66,6 +67,218 @@ where
         // Update any existing keys with missing keyset_u32 values
         Self::add_keyset_u32(&tx).await?;
         tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn insert_saga(
+        conn: &impl DatabaseExecutor,
+        saga: wallet::WalletSaga,
+    ) -> Result<(), Error> {
+        let state_json = serde_json::to_string(&saga.state).map_err(|e| {
+            Error::Database(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Failed to serialize saga state: {}", e),
+            )))
+        })?;
+
+        let data_json = serde_json::to_string(&saga.data).map_err(|e| {
+            Error::Database(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Failed to serialize saga data: {}", e),
+            )))
+        })?;
+
+        query(
+            r#"
+            INSERT INTO wallet_sagas
+            (id, kind, state, amount, mint_url, unit, quote_id, created_at, updated_at, data, version)
+            VALUES
+            (:id, :kind, :state, :amount, :mint_url, :unit, :quote_id, :created_at, :updated_at, :data, :version)
+            "#,
+        )?
+        .bind("id", saga.id.to_string())
+        .bind("kind", saga.kind.to_string())
+        .bind("state", state_json)
+        .bind("amount", i64::try_from(u64::from(saga.amount))?)
+        .bind("mint_url", saga.mint_url.to_string())
+        .bind("unit", saga.unit.to_string())
+        .bind("quote_id", saga.quote_id)
+        .bind("created_at", i64::try_from(saga.created_at)?)
+        .bind("updated_at", i64::try_from(saga.updated_at)?)
+        .bind("data", data_json)
+        .bind("version", i64::from(saga.version))
+        .execute(conn)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn write_proofs(
+        tx: &impl DatabaseExecutor,
+        added: Vec<ProofInfo>,
+        preserve_existing: bool,
+    ) -> Result<(), Error> {
+        // 18 parameters per row keep each batch below SQLite's legacy
+        // 999-parameter limit (55 * 18 = 990) while reducing round trips.
+        const INSERT_BATCH_SIZE: usize = 55;
+
+        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice; keep
+        // the last entry per `y` and preserve the latest non-`None` `derivation_index`
+        // to match `COALESCE(excluded.derivation_index, proof.derivation_index)`.
+        let deduped_added: Vec<ProofInfo> = if added.len() <= 1 {
+            added
+        } else {
+            let mut last_idx_by_y: HashMap<ProofId, usize> = HashMap::with_capacity(added.len());
+            for (idx, p) in added.iter().enumerate() {
+                last_idx_by_y.insert(p.y, idx);
+            }
+            if last_idx_by_y.len() == added.len() {
+                added
+            } else {
+                let mut latest_derivation_index: HashMap<ProofId, u32> = HashMap::new();
+                let mut deduped = Vec::with_capacity(last_idx_by_y.len());
+                for (idx, mut p) in added.into_iter().enumerate() {
+                    if last_idx_by_y.get(&p.y) == Some(&idx) {
+                        if p.derivation_index.is_none() {
+                            p.derivation_index = latest_derivation_index.remove(&p.y);
+                        }
+                        deduped.push(p);
+                    } else if let Some(derivation_index) = p.derivation_index {
+                        latest_derivation_index.insert(p.y, derivation_index);
+                    }
+                }
+                deduped
+            }
+        };
+
+        for chunk in deduped_added.chunks(INSERT_BATCH_SIZE) {
+            let mut sql = String::with_capacity(640 + chunk.len() * 72);
+            sql.push_str(
+                "INSERT INTO proof \
+                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e, spend_info) \
+                 VALUES ",
+            );
+            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 18);
+            let mut p = 1usize;
+
+            for (idx, proof) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(
+                    sql,
+                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                    p,
+                    p + 1,
+                    p + 2,
+                    p + 3,
+                    p + 4,
+                    p + 5,
+                    p + 6,
+                    p + 7,
+                    p + 8,
+                    p + 9,
+                    p + 10,
+                    p + 11,
+                    p + 12,
+                    p + 13,
+                    p + 14,
+                    p + 15,
+                    p + 16,
+                    p + 17
+                );
+                p += 18;
+
+                values.push(Value::from(proof.y.to_bytes().to_vec()));
+                values.push(Value::from(proof.mint_url.to_string()));
+                values.push(Value::from(proof.state.to_string()));
+                values.push(Value::from(
+                    proof
+                        .spending_condition
+                        .as_ref()
+                        .and_then(|s| serde_json::to_string(s).ok()),
+                ));
+                values.push(Value::from(proof.unit.to_string()));
+                values.push(Value::from(i64::try_from(u64::from(proof.proof.amount))?));
+                values.push(Value::from(proof.proof.keyset_id.to_string()));
+                values.push(Value::from(proof.proof.secret.to_string()));
+                values.push(Value::from(proof.proof.c.to_bytes().to_vec()));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .witness
+                        .as_ref()
+                        .and_then(|w| serde_json::to_string(w).ok()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof.used_by_operation.map(|id| id.to_string()),
+                ));
+                values.push(Value::from(
+                    proof.created_by_operation.map(|id| id.to_string()),
+                ));
+                values.push(Value::from(proof.derivation_index.map(i64::from)));
+                values.push(Value::from(
+                    proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .spend_info
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                ));
+            }
+
+            if preserve_existing {
+                sql.push_str(" ON CONFLICT(y) DO NOTHING");
+            } else {
+                sql.push_str(
+                    " ON CONFLICT(y) DO UPDATE SET \
+                        mint_url = excluded.mint_url, \
+                        state = excluded.state, \
+                        spending_condition = excluded.spending_condition, \
+                        unit = excluded.unit, \
+                        amount = excluded.amount, \
+                        keyset_id = excluded.keyset_id, \
+                        secret = excluded.secret, \
+                        c = excluded.c, \
+                        witness = excluded.witness, \
+                        dleq_e = excluded.dleq_e, \
+                        dleq_s = excluded.dleq_s, \
+                        dleq_r = excluded.dleq_r, \
+                        used_by_operation = excluded.used_by_operation, \
+                        created_by_operation = excluded.created_by_operation, \
+                        derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index), \
+                        p2pk_e = excluded.p2pk_e, \
+                        spend_info = excluded.spend_info",
+                );
+            }
+
+            Statement::from_positional(sql, values).execute(tx).await?;
+        }
 
         Ok(())
     }
@@ -815,164 +1028,8 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<ProofId>,
     ) -> Result<(), database::Error> {
-        // 18 parameters per row keep each batch below SQLite's legacy
-        // 999-parameter limit (55 * 18 = 990) while reducing round trips.
-        const INSERT_BATCH_SIZE: usize = 55;
-
         let tx = self.pool.begin_transaction().await?;
-
-        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice; keep
-        // the last entry per `y` and preserve the latest non-`None` `derivation_index`
-        // to match `COALESCE(excluded.derivation_index, proof.derivation_index)`.
-        let deduped_added: Vec<ProofInfo> = if added.len() <= 1 {
-            added
-        } else {
-            let mut last_idx_by_y: HashMap<ProofId, usize> = HashMap::with_capacity(added.len());
-            for (idx, p) in added.iter().enumerate() {
-                last_idx_by_y.insert(p.y, idx);
-            }
-            if last_idx_by_y.len() == added.len() {
-                added
-            } else {
-                let mut latest_derivation_index: HashMap<ProofId, u32> = HashMap::new();
-                let mut deduped = Vec::with_capacity(last_idx_by_y.len());
-                for (idx, mut p) in added.into_iter().enumerate() {
-                    if last_idx_by_y.get(&p.y) == Some(&idx) {
-                        if p.derivation_index.is_none() {
-                            p.derivation_index = latest_derivation_index.remove(&p.y);
-                        }
-                        deduped.push(p);
-                    } else if let Some(derivation_index) = p.derivation_index {
-                        latest_derivation_index.insert(p.y, derivation_index);
-                    }
-                }
-                deduped
-            }
-        };
-
-        for chunk in deduped_added.chunks(INSERT_BATCH_SIZE) {
-            let mut sql = String::with_capacity(640 + chunk.len() * 72);
-            sql.push_str(
-                "INSERT INTO proof \
-                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e, spend_info) \
-                 VALUES ",
-            );
-            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 18);
-            let mut p = 1usize;
-
-            for (idx, proof) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    sql.push_str(", ");
-                }
-                let _ = write!(
-                    sql,
-                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
-                    p,
-                    p + 1,
-                    p + 2,
-                    p + 3,
-                    p + 4,
-                    p + 5,
-                    p + 6,
-                    p + 7,
-                    p + 8,
-                    p + 9,
-                    p + 10,
-                    p + 11,
-                    p + 12,
-                    p + 13,
-                    p + 14,
-                    p + 15,
-                    p + 16,
-                    p + 17
-                );
-                p += 18;
-
-                values.push(Value::from(proof.y.to_bytes().to_vec()));
-                values.push(Value::from(proof.mint_url.to_string()));
-                values.push(Value::from(proof.state.to_string()));
-                values.push(Value::from(
-                    proof
-                        .spending_condition
-                        .as_ref()
-                        .and_then(|s| serde_json::to_string(s).ok()),
-                ));
-                values.push(Value::from(proof.unit.to_string()));
-                values.push(Value::from(i64::try_from(u64::from(proof.proof.amount))?));
-                values.push(Value::from(proof.proof.keyset_id.to_string()));
-                values.push(Value::from(proof.proof.secret.to_string()));
-                values.push(Value::from(proof.proof.c.to_bytes().to_vec()));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .witness
-                        .as_ref()
-                        .and_then(|w| serde_json::to_string(w).ok()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .dleq
-                        .as_ref()
-                        .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof.used_by_operation.map(|id| id.to_string()),
-                ));
-                values.push(Value::from(
-                    proof.created_by_operation.map(|id| id.to_string()),
-                ));
-                values.push(Value::from(proof.derivation_index.map(i64::from)));
-                values.push(Value::from(
-                    proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
-                ));
-                values.push(Value::from(
-                    proof
-                        .proof
-                        .spend_info
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?,
-                ));
-            }
-
-            sql.push_str(
-                " ON CONFLICT(y) DO UPDATE SET \
-                    mint_url = excluded.mint_url, \
-                    state = excluded.state, \
-                    spending_condition = excluded.spending_condition, \
-                    unit = excluded.unit, \
-                    amount = excluded.amount, \
-                    keyset_id = excluded.keyset_id, \
-                    secret = excluded.secret, \
-                    c = excluded.c, \
-                    witness = excluded.witness, \
-                    dleq_e = excluded.dleq_e, \
-                    dleq_s = excluded.dleq_s, \
-                    dleq_r = excluded.dleq_r, \
-                    used_by_operation = excluded.used_by_operation, \
-                    created_by_operation = excluded.created_by_operation, \
-                    derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index), \
-                    p2pk_e = excluded.p2pk_e, \
-                    spend_info = excluded.spend_info",
-            );
-
-            Statement::from_positional(sql, values).execute(&tx).await?;
-        }
+        Self::write_proofs(&tx, added, false).await?;
 
         if !removed_ys.is_empty() {
             query(r#"DELETE FROM proof WHERE y IN (:ys)"#)?
@@ -1602,42 +1659,65 @@ where
     async fn add_saga(&self, saga: wallet::WalletSaga) -> Result<(), database::Error> {
         let conn = self.pool.acquire().await?;
 
-        let state_json = serde_json::to_string(&saga.state).map_err(|e| {
-            Error::Database(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Failed to serialize saga state: {}", e),
-            )))
-        })?;
+        Self::insert_saga(&conn, saga).await
+    }
 
-        let data_json = serde_json::to_string(&saga.data).map_err(|e| {
-            Error::Database(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Failed to serialize saga data: {}", e),
-            )))
-        })?;
-
-        query(
-            r#"
-            INSERT INTO wallet_sagas
-            (id, kind, state, amount, mint_url, unit, quote_id, created_at, updated_at, data, version)
-            VALUES
-            (:id, :kind, :state, :amount, :mint_url, :unit, :quote_id, :created_at, :updated_at, :data, :version)
-            "#,
-        )?
-        .bind("id", saga.id.to_string())
-        .bind("kind", saga.kind.to_string())
-        .bind("state", state_json)
-        .bind("amount", i64::try_from(u64::from(saga.amount))?)
-        .bind("mint_url", saga.mint_url.to_string())
-        .bind("unit", saga.unit.to_string())
-        .bind("quote_id", saga.quote_id)
-        .bind("created_at", i64::try_from(saga.created_at)?)
-        .bind("updated_at", i64::try_from(saga.updated_at)?)
-        .bind("data", data_json)
-        .bind("version", i64::from(saga.version))
-        .execute(&conn)
-        .await?;
-
+    async fn add_delegated_saga(&self, saga: wallet::WalletSaga) -> Result<(), Error> {
+        let wallet::OperationData::Delegated(data) = &saga.data else {
+            return Err(Error::InvalidDbResponse);
+        };
+        let ys = data.inputs.ys()?;
+        let issuer = data.issuer.to_string();
+        let tx = self.pool.begin_transaction().await?;
+        // All attempts for one issuer use this row, even for a received token
+        // with no entry in the local proofs table.
+        let found = query("UPDATE mint SET mint_url = mint_url WHERE mint_url = :issuer")?
+            .bind("issuer", issuer.as_str())
+            .execute(&tx)
+            .await?;
+        if found == 0 {
+            tx.rollback().await?;
+            return Err(Error::InvalidDbResponse);
+        }
+        let row_query = query("SELECT data FROM wallet_sagas WHERE unit = :unit")?
+            .bind("unit", saga.unit.to_string());
+        for row in row_query.fetch_all(&tx).await? {
+            unpack_into!(let (stored) = row);
+            let existing: wallet::OperationData = serde_json::from_str(&column_as_string!(stored))?;
+            if let wallet::OperationData::Delegated(existing) = existing {
+                if existing.issuer == data.issuer
+                    && existing.inputs.ys()?.iter().any(|y| ys.contains(y))
+                {
+                    tx.rollback().await?;
+                    return Err(Error::ProofNotUnspent);
+                }
+            }
+        }
+        for chunk in ys.chunks(500) {
+            let params: Vec<_> = chunk.iter().map(|y| y.to_bytes().to_vec()).collect();
+            let count =
+                query("SELECT y FROM proof WHERE mint_url = :issuer AND y IN (:ys) FOR UPDATE")?
+                    .bind("issuer", issuer.as_str())
+                    .bind_vec("ys", params.clone())?
+                    .fetch_all(&tx)
+                    .await?
+                    .len();
+            let reserved = query(
+                "UPDATE proof SET state = 'RESERVED', used_by_operation = :op
+                                  WHERE mint_url = :issuer AND state = 'UNSPENT' AND y IN (:ys)",
+            )?
+            .bind("issuer", issuer.as_str())
+            .bind("op", saga.id.to_string())
+            .bind_vec("ys", params)?
+            .execute(&tx)
+            .await?;
+            if reserved != count {
+                tx.rollback().await?;
+                return Err(Error::ProofNotUnspent);
+            }
+        }
+        Self::insert_saga(&tx, saga).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1725,6 +1805,37 @@ where
             .await?;
 
         Ok(())
+    }
+
+    async fn complete_delegated_saga(
+        &self,
+        id: &Uuid,
+        issuer: &MintUrl,
+        inputs: &[ProofId],
+        outputs: Vec<ProofInfo>,
+    ) -> Result<bool, Error> {
+        let tx = self.pool.begin_transaction().await?;
+        let removed = query("DELETE FROM wallet_sagas WHERE id = :id")?
+            .bind("id", id.to_string())
+            .execute(&tx)
+            .await?;
+        if removed == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        for chunk in inputs.chunks(500) {
+            query(
+                "UPDATE proof SET state = 'SPENT'
+                   WHERE mint_url = :issuer AND y IN (:ys)",
+            )?
+            .bind("issuer", issuer.to_string())
+            .bind_vec("ys", chunk.iter().map(|y| y.to_bytes().to_vec()).collect())?
+            .execute(&tx)
+            .await?;
+        }
+        Self::write_proofs(&tx, outputs, true).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     #[instrument(skip(self))]

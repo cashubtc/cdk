@@ -163,8 +163,8 @@ where
         &self,
     ) -> Result<Box<dyn cdk_common::database::KVStoreTransaction<Self::Err> + Send + Sync>, Error>
     {
-        Ok(Box::new(SQLTransaction::<RM> {
-            inner: self.pool.begin_transaction().await?,
-        }))
+        Ok(Box::new(SQLTransaction::<RM>::new(
+            self.pool.begin_transaction().await?,
+        )))
     }
 }

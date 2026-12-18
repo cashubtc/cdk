@@ -309,6 +309,8 @@ impl Mint {
         let result = async {
             // Use the new getters for cleaner code
             let unit = mint_quote_request.unit();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.check_reserve_authority(&unit).await?;
             let amount = mint_quote_request.amount();
             let payment_method = mint_quote_request.payment_method();
 
@@ -473,7 +475,11 @@ impl Mint {
                 Some(create_invoice_response.extra_json.unwrap_or_default()),
             );
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let authority = self.check_reserve_authority(&unit).await?;
             let mut tx = self.localstore.begin_transaction().await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            authority.lock(&mut tx).await?;
             tx.add_mint_quote(quote.clone()).await?;
             tx.commit().await?;
 
@@ -1145,6 +1151,9 @@ impl Mint {
                 false => None,
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
+            self.check_reserve_authority(outputs_amount.unit()).await?;
+
             // Phase 4: Generate blind signatures (stateless, safe outside transaction).
             // Nothing is reserved until Phase 5, so an overloaded signatory may
             // refuse and the client retries the whole request.
@@ -1157,6 +1166,8 @@ impl Mint {
                 .map(|p| p.blinded_secret)
                 .collect::<Vec<DhkePoint>>();
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let authority = self.check_reserve_authority(outputs_amount.unit()).await?;
             // Phase 5: Atomic database transaction
             let mut tx = self.localstore.begin_transaction().await?;
 
@@ -1164,6 +1175,8 @@ impl Mint {
             // locks. The database returns the quotes in request order, while locking
             // them by ID, so reversed batch requests cannot deadlock each other.
             let locked_quotes = tx.get_mint_quotes_by_ids(&quote_ids).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            authority.lock(&mut tx).await?;
             let mut issuance_events = Vec::with_capacity(quote_ids.len());
 
             // The witnesses sign each quote's lock key and `amount_issued`,

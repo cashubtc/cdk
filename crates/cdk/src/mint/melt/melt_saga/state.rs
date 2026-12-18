@@ -23,6 +23,7 @@ pub struct Initial {
 /// persisted to the database during setup and retrieved from there during
 /// finalization via the single shared finalization path.
 pub struct SetupComplete {
+    pub issuers: Vec<cdk_common::mint_url::MintUrl>,
     pub quote: MeltQuote,
 }
 

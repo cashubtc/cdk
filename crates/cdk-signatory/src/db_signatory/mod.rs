@@ -393,6 +393,37 @@ impl DbSignatory {
     }
 }
 
+impl DbSignatory {
+    #[tracing::instrument(skip(self))]
+    async fn create_keyset(
+        &self,
+        args: RotateKeyArguments,
+        activate: bool,
+    ) -> Result<SignatoryKeySet, Error> {
+        args.keyset_id_type.validate_unit(&args.unit)?;
+        // Serialize local rotations. The standalone signatory gRPC server
+        // invokes this directly (no embedded single-runner), so without this two
+        // concurrent local rotations could open nested transactions on a
+        // single-connection backend. Held for the whole method. Cross-process
+        // rotations are serialized by the global keyset lock in the database.
+        let _rotation = self.rotation_lock.lock().await;
+
+        // Persist the rotation. Opening the transaction takes the global keyset
+        // advisory lock, held to commit, so all keyset transactions serialize
+        // across processes: index allocation is authoritative and two rotations
+        // cannot interleave.
+        let mut tx = self.localstore.begin_transaction().await?;
+
+        // Reload in-memory keysets from committed state through this
+        // transaction, under the global lock just taken. Both the default
+        // amounts and the collision check in `commit_rotation` then see peers'
+        // committed rotations rather than a possibly-stale in-memory snapshot.
+        self.reload_from_tx(&mut *tx).await?;
+
+        self.commit_rotation(tx, args, activate).await
+    }
+}
+
 #[async_trait::async_trait]
 impl Signatory for DbSignatory {
     fn name(&self) -> String {
@@ -439,31 +470,43 @@ impl Signatory for DbSignatory {
         Ok(self.keyset_updates.subscribe())
     }
 
-    /// Add current keyset to inactive keysets
-    /// Generate new keyset
-    #[tracing::instrument(skip(self))]
     async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
-        args.keyset_id_type.validate_unit(&args.unit)?;
-        // Serialize local rotations. The standalone signatory gRPC server
-        // invokes this directly (no embedded single-runner), so without this two
-        // concurrent local rotations could open nested transactions on a
-        // single-connection backend. Held for the whole method. Cross-process
-        // rotations are serialized by the global keyset lock in the database.
+        self.create_keyset(args, true).await
+    }
+
+    async fn stage_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, Error> {
+        self.create_keyset(args, false).await
+    }
+
+    async fn activate_keyset(&self, id: cdk_common::Id) -> Result<SignatoryKeySet, Error> {
         let _rotation = self.rotation_lock.lock().await;
-
-        // Persist the rotation. Opening the transaction takes the global keyset
-        // advisory lock, held to commit, so all keyset transactions serialize
-        // across processes: index allocation is authoritative and two rotations
-        // cannot interleave.
         let mut tx = self.localstore.begin_transaction().await?;
-
-        // Reload in-memory keysets from committed state through this
-        // transaction, under the global lock just taken. Both the default
-        // amounts and the collision check in `commit_rotation` then see peers'
-        // committed rotations rather than a possibly-stale in-memory snapshot.
-        self.reload_from_tx(&mut *tx).await?;
-
-        self.commit_rotation(tx, args).await
+        let keysets = tx.get_keyset_infos().await?;
+        let keyset = keysets
+            .iter()
+            .find(|keyset| keyset.id == id)
+            .ok_or(Error::UnknownKeySet)?;
+        if keyset.is_expired() {
+            return Err(Error::ExpiredKeyset);
+        }
+        if !keyset.active {
+            if keysets.iter().any(|current| {
+                current.unit == keyset.unit
+                    && current.active
+                    && current.derivation_path_index >= keyset.derivation_path_index
+            }) || !tx.is_staged_keyset(id).await?
+            {
+                return Err(Error::InactiveKeyset);
+            }
+            tx.set_active_keyset(keyset.unit.clone(), id).await?;
+        }
+        tx.commit().await?;
+        self.load_keys_from_db().await?;
+        self.keysets_snapshot()
+            .keysets
+            .into_iter()
+            .find(|keyset| keyset.id == id)
+            .ok_or(Error::UnknownKeySet)
     }
 
     /// Reconstruction re-signs every entry, so it runs on the work pool. Like

@@ -16,6 +16,8 @@ pub struct Initial {
 /// After successful setup, the saga transitions to this state.
 /// Only the `sign_outputs` method is available.
 pub struct SetupComplete {
+    pub unit: cdk_common::CurrencyUnit,
+    pub issuers: Vec<cdk_common::mint_url::MintUrl>,
     pub blinded_messages: Vec<BlindedMessage>,
     pub blinded_secrets: Vec<DhkePoint>,
     pub ys: Vec<ProofId>,
@@ -28,6 +30,7 @@ pub struct SetupComplete {
 /// After successful signing, the saga transitions to this state.
 /// Only the `finalize` method is available.
 pub struct Signed {
+    pub unit: cdk_common::CurrencyUnit,
     pub blinded_secrets: Vec<DhkePoint>,
     pub ys: Vec<ProofId>,
     pub signatures: Vec<BlindSignature>,

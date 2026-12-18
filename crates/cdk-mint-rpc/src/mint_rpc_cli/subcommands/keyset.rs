@@ -49,6 +49,9 @@ pub struct RotateNextKeysetCommand {
     /// Final expiry unix timestamp for the keyset
     #[arg(long)]
     final_expiry: Option<u64>,
+    /// Prepare a v3 delegation keyset without activating it.
+    #[arg(long)]
+    stage: bool,
 }
 
 /// Executes the rotate_next_keyset command against the mint server
@@ -64,8 +67,9 @@ pub async fn rotate_next_keyset(
     sub_command_args: &RotateNextKeysetCommand,
 ) -> Result<()> {
     let request = sub_command_args.to_request()?;
-    let response = match sub_command_args.keyset_version {
-        Some(CliKeysetVersion::V3) => client
+    let response = match (sub_command_args.stage, sub_command_args.keyset_version) {
+        (true, _) => client.stage_delegated_keyset(Request::new(request)).await?,
+        (false, Some(CliKeysetVersion::V3)) => client
             .rotate_next_keyset_with_version(Request::new(request))
             .await
             .map_err(|status| match status.code() {
@@ -80,7 +84,12 @@ pub async fn rotate_next_keyset(
     let response = response.into_inner();
 
     println!(
-        "Rotated to new keyset {} for unit {} with amounts {} and fee of {}",
+        "{} keyset {} for unit {} with amounts {} and fee of {}",
+        if sub_command_args.stage {
+            "Staged"
+        } else {
+            "Activated"
+        },
         escape_control(&response.id),
         escape_control(&response.unit),
         serde_json::to_string(&response.amounts)?,

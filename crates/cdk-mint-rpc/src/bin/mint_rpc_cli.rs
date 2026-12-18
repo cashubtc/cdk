@@ -73,6 +73,28 @@ struct Cli {
 enum Commands {
     /// Get info
     GetInfo,
+    /// Show reserve, mirror and recovery status for the enrolled delegation roles.
+    GetDelegationStatus,
+    /// Enroll the primary mint's proof-state feed from a JSON enrollment.
+    EnrollFirehose {
+        /// File containing the issuer, reserve hints and delegates' public keys.
+        enrollment: PathBuf,
+    },
+    /// Enroll a primary mint on this delegate.
+    EnrollDelegate {
+        /// File with the issuer enrollment and its private feed credential.
+        enrollment: PathBuf,
+    },
+    /// Enroll the Bitcoin reserve and its local descriptor wallet.
+    EnrollReserve {
+        /// File containing the agreed reserve policy and wallet name.
+        enrollment: PathBuf,
+    },
+    /// Activate a staged v3 keyset when all nominees advertise coverage.
+    ActivateDelegatedKeyset {
+        /// Full staged keyset ID.
+        id: String,
+    },
     /// Update motd
     UpdateMotd(subcommands::UpdateMotdCommand),
     /// Update short description
@@ -177,6 +199,42 @@ async fn main() -> Result<()> {
         Commands::GetInfo => {
             let mut info_client = MintInfoServiceClient::new(channel);
             subcommands::get_info(&mut info_client).await?;
+        }
+        Commands::GetDelegationStatus => {
+            subcommands::get_delegation_status(&mut MintInfoServiceClient::new(channel)).await?;
+        }
+        Commands::EnrollFirehose { enrollment } => {
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_firehose(cdk_mint_rpc::info::EnrollFirehoseRequest { enrollment_json })
+                .await?;
+            println!("Primary mint proof-state feed enrolled");
+        }
+        Commands::EnrollDelegate { enrollment } => {
+            if !work_dir.join("tls").is_dir() || !cli.addr.starts_with("https://") {
+                anyhow::bail!("Delegate enrollment requires management mutual TLS");
+            }
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_delegate(cdk_mint_rpc::info::EnrollDelegateRequest { enrollment_json })
+                .await?;
+            println!("Delegate enrollment saved");
+        }
+        Commands::EnrollReserve { enrollment } => {
+            let enrollment_json = std::fs::read_to_string(enrollment)?;
+            MintInfoServiceClient::new(channel)
+                .enroll_reserve(cdk_mint_rpc::info::EnrollReserveRequest { enrollment_json })
+                .await?;
+            println!("Bitcoin reserve enrolled");
+        }
+        Commands::ActivateDelegatedKeyset { id } => {
+            let result = KeysetServiceClient::new(channel)
+                .activate_delegated_keyset(cdk_mint_rpc::keyset::ActivateDelegatedKeysetRequest {
+                    id,
+                })
+                .await?
+                .into_inner();
+            println!("{}", result.id);
         }
         Commands::UpdateMotd(sub_command_args) => {
             let mut info_client = MintInfoServiceClient::new(channel);

@@ -350,6 +350,15 @@ pub enum Error {
     /// Unknown Keyset
     #[error("Unknown Keyset")]
     UnknownKeySet,
+    /// An unknown or ambiguous delegated keyset.
+    #[error("Unknown or ambiguous delegated keyset")]
+    DelegationKeyset,
+    /// Delegation backing is inactive.
+    #[error("Delegation not active")]
+    DelegationInactive,
+    /// The recovered asset has insufficient unallocated backing.
+    #[error("Recovered reserve exhausted")]
+    DelegationReserveExhausted,
     /// BlindedMessage is already signed
     #[error("Blinded Message is already signed")]
     BlindedMessageAlreadySigned,
@@ -853,6 +862,9 @@ impl Error {
             | Self::PaidQuote
             | Self::MeltingDisabled
             | Self::UnknownKeySet
+            | Self::DelegationKeyset
+            | Self::DelegationInactive
+            | Self::DelegationReserveExhausted
             | Self::InactiveKeyset
             | Self::ExpiredKeyset
             | Self::TransactionUnbalanced(_, _, _)
@@ -1182,6 +1194,17 @@ impl From<Error> for ErrorResponse {
                 code: ErrorCode::TokensAlreadyIssued,
                 detail: err.to_string(),
             },
+            Error::DelegationReserveExhausted => ErrorResponse {
+                code: ErrorCode::DelegationReserveExhausted,
+                detail: err.to_string(),
+            },
+            Error::DelegationInactive => ErrorResponse {
+                code: ErrorCode::DelegationInactive, detail: err.to_string(),
+            },
+            Error::DelegationKeyset => ErrorResponse {
+                code: ErrorCode::DelegationKeyset,
+                detail: err.to_string(),
+            },
             Error::UnknownKeySet => ErrorResponse {
                 code: ErrorCode::KeysetNotFound,
                 detail: err.to_string(),
@@ -1416,6 +1439,9 @@ impl From<ErrorResponse> for Error {
             ErrorCode::IncorrectQuoteAmount => Self::IncorrectQuoteAmount,
             ErrorCode::UnsupportedUnit => Self::UnsupportedUnit,
             // 12xxx - Keyset errors
+            ErrorCode::DelegationKeyset => Self::DelegationKeyset,
+            ErrorCode::DelegationInactive => Self::DelegationInactive,
+            ErrorCode::DelegationReserveExhausted => Self::DelegationReserveExhausted,
             ErrorCode::KeysetNotFound => Self::UnknownKeySet,
             ErrorCode::KeysetInactive => Self::InactiveKeyset,
             ErrorCode::KeysetExpired => Self::ExpiredKeyset,
@@ -1540,6 +1566,13 @@ pub enum ErrorCode {
     /// BAT mint rate limit exceeded (31004)
     BatRateLimitExceeded,
 
+    /// Unknown or ambiguous delegated keyset (33001)
+    DelegationKeyset,
+    /// Delegation backing is inactive (33002).
+    DelegationInactive,
+    /// The recovered reserve is exhausted (33003).
+    DelegationReserveExhausted,
+
     /// Concurrent update detected
     ConcurrentUpdate,
 
@@ -1593,6 +1626,9 @@ impl ErrorCode {
             31002 => Self::BlindAuthFailed,
             31003 => Self::BatMintMaxExceeded,
             31004 => Self::BatRateLimitExceeded,
+            33001 => Self::DelegationKeyset,
+            33002 => Self::DelegationInactive,
+            33003 => Self::DelegationReserveExhausted,
             _ => Self::Unknown(code),
         }
     }
@@ -1642,6 +1678,9 @@ impl ErrorCode {
             Self::BlindAuthFailed => 31002,
             Self::BatMintMaxExceeded => 31003,
             Self::BatRateLimitExceeded => 31004,
+            Self::DelegationKeyset => 33001,
+            Self::DelegationInactive => 33002,
+            Self::DelegationReserveExhausted => 33003,
             Self::ConcurrentUpdate => 50000,
             Self::Unknown(code) => *code,
         }

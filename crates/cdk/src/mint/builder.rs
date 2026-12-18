@@ -64,6 +64,11 @@ pub struct KeysetRotation {
 /// Cashu Mint Builder
 pub struct MintBuilder {
     mint_info: MintInfo,
+    pub(super) firehose_enrollment: Option<super::FirehoseEnrollment>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reserve_rpc: Option<super::ReserveBitcoinRpc>,
+    #[cfg(not(target_arch = "wasm32"))]
+    require_reserves: bool,
     localstore: DynMintDatabase,
     auth_localstore: Option<DynMintAuthDatabase>,
     clear_auth_endpoints: Vec<ProtectedEndpoint>,
@@ -116,6 +121,11 @@ impl MintBuilder {
 
         MintBuilder {
             mint_info,
+            firehose_enrollment: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            reserve_rpc: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            require_reserves: false,
             localstore,
             auth_localstore: None,
             clear_auth_endpoints: Vec::new(),
@@ -657,6 +667,15 @@ impl MintBuilder {
         Ok(())
     }
 
+    /// Require verified Bitcoin reserves before advertising delegation or accepting
+    /// operations against an enrolled primary's backing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_delegation_reserves(mut self, rpc: Option<super::ReserveBitcoinRpc>) -> Self {
+        self.reserve_rpc = rpc;
+        self.require_reserves = true;
+        self
+    }
+
     /// Build the mint with the provided signatory
     pub async fn build_with_signatory(
         self,
@@ -673,6 +692,7 @@ impl MintBuilder {
     ) -> Result<Mint, Error> {
         // Check active keysets and rotate if necessary
         let active_keysets = signatory.keysets().await?;
+        let delegated = self.localstore.firehose_registration().await?.is_some();
 
         // Ensure Auth keyset is created when auth is enabled
         if self.auth_localstore.is_some() {
@@ -730,6 +750,16 @@ impl MintBuilder {
                 rotate = true;
             }
 
+            if rotate && delegated && *unit != CurrencyUnit::Auth {
+                if keyset.is_none() {
+                    return Err(Error::Custom(
+                        "An enrolled primary requires an active covered keyset".to_owned(),
+                    ));
+                }
+                tracing::warn!(%unit, "Leaving the active keyset in place until nominees cover its replacement");
+                continue;
+            }
+
             if rotate {
                 signatory
                     .rotate_keyset(RotateKeyArguments {
@@ -745,6 +775,11 @@ impl MintBuilder {
 
         // Execute configured keyset rotations (e.g. for test keysets)
         for rotation in &self.keyset_rotations {
+            if delegated && rotation.unit != CurrencyUnit::Auth {
+                return Err(Error::Custom(
+                    "An enrolled primary must stage keyset rotations".to_owned(),
+                ));
+            }
             signatory
                 .rotate_keyset(RotateKeyArguments {
                     unit: rotation.unit.clone(),
@@ -765,7 +800,8 @@ impl MintBuilder {
             ));
         }
 
-        if let Some(auth_localstore) = self.auth_localstore {
+        #[allow(unused_mut)]
+        let mut mint = if let Some(auth_localstore) = self.auth_localstore {
             let mut protected_endpoints = HashMap::new();
             for endpoint in self.clear_auth_endpoints {
                 protected_endpoints.insert(endpoint, AuthRequired::Clear);
@@ -780,7 +816,7 @@ impl MintBuilder {
                 tx.commit().await?;
             }
 
-            return Mint::new_with_auth(
+            Mint::new_with_auth(
                 self.mint_info,
                 signatory,
                 self.localstore,
@@ -789,17 +825,27 @@ impl MintBuilder {
                 self.max_inputs,
                 self.max_outputs,
             )
-            .await;
+            .await?
+        } else {
+            Mint::new(
+                self.mint_info,
+                signatory,
+                self.localstore,
+                self.payment_processors,
+                self.max_inputs,
+                self.max_outputs,
+            )
+            .await?
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mint.reserve_rpc = self.reserve_rpc;
+            mint.require_reserves = self.require_reserves;
         }
-        Mint::new(
-            self.mint_info,
-            signatory,
-            self.localstore,
-            self.payment_processors,
-            self.max_inputs,
-            self.max_outputs,
-        )
-        .await
+        if let Some(enrollment) = self.firehose_enrollment {
+            mint.enroll_firehose(enrollment).await?;
+        }
+        Ok(mint)
     }
 
     /// Units configured so far, with their input fee and denominations
@@ -829,9 +875,16 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
-        let keyset_rotation = self
-            .keyset_rotation_interval
-            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
+        let enrolled_primary = self.firehose_enrollment.is_some()
+            || self.localstore.firehose_registration().await?.is_some();
+        let keyset_rotation = self.keyset_rotation_interval.and_then(|interval| {
+            if enrolled_primary {
+                tracing::warn!("Enrolled primaries stage keysets before activation");
+                None
+            } else {
+                Some((Arc::clone(&in_memory_signatory), interval))
+            }
+        });
 
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 

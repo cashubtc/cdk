@@ -2,7 +2,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::cmp::Ordering;
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
@@ -48,53 +47,24 @@ fn main() {
         // Step 2: Collect all files inside the migrations dir
         let mut files = Vec::new();
         visit_dirs(&migration_path, &mut files).expect("Failed to read migrations directory");
-        files.sort_by(|path_a, path_b| {
-            let parts_a = path_a.to_str().unwrap().replace("\\", "/")[skip_name + 1..]
-                .split("/")
-                .map(|x| x.to_owned())
-                .collect::<Vec<_>>();
-            let parts_b = path_b.to_str().unwrap().replace("\\", "/")[skip_name + 1..]
-                .split("/")
-                .map(|x| x.to_owned())
-                .collect::<Vec<_>>();
-
-            let prefix_a = if parts_a.len() == 2 {
-                parts_a.first().map(|x| x.to_owned()).unwrap_or_default()
-            } else {
-                "".to_owned()
-            };
-
-            let prefix_b = if parts_a.len() == 2 {
-                parts_b.first().map(|x| x.to_owned()).unwrap_or_default()
-            } else {
-                "".to_owned()
-            };
-
-            let prefix_cmp = prefix_a.cmp(&prefix_b);
-
-            if prefix_cmp != Ordering::Equal {
-                return prefix_cmp;
-            }
-
-            let path_a = path_a.file_name().unwrap().to_str().unwrap();
-            let path_b = path_b.file_name().unwrap().to_str().unwrap();
-
-            let prefix_a = path_a
-                .split("_")
+        // Shared migrations can reference tables created by a backend.
+        files.sort_by_cached_key(|path| {
+            let path = path.strip_prefix(&migration_path).expect("migration path");
+            let backend = path.parent().and_then(Path::to_str).unwrap_or_default();
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("migration name");
+            let version = filename
+                .split('_')
                 .next()
-                .and_then(|prefix| prefix.parse::<usize>().ok())
-                .unwrap_or_default();
-            let prefix_b = path_b
-                .split("_")
-                .next()
-                .and_then(|prefix| prefix.parse::<usize>().ok())
-                .unwrap_or_default();
-
-            if prefix_a != 0 && prefix_b != 0 {
-                prefix_a.cmp(&prefix_b)
-            } else {
-                path_a.cmp(path_b)
-            }
+                .and_then(|version| version.parse::<u64>().ok());
+            (
+                backend.is_empty(),
+                backend.to_owned(),
+                version,
+                filename.to_owned(),
+            )
         });
 
         writeln!(out_file, "/// @generated").unwrap();

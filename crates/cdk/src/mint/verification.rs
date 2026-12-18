@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cdk_common::nuts::nut01;
 use cdk_common::nuts::nut02::KeySetVersion;
@@ -73,6 +73,7 @@ pub struct Verification {
     /// Verified amount with unit
     pub amount: Amount<CurrencyUnit>,
     ys: Vec<ProofId>,
+    pub(super) foreign: super::delegation::redemption::ForeignKeysets,
 }
 
 impl Verification {
@@ -81,7 +82,27 @@ impl Verification {
         Ok(Self {
             amount,
             ys: inputs.ys()?,
+            foreign: Default::default(),
         })
+    }
+
+    pub(super) fn fees(
+        &self,
+        mint: &Mint,
+        proofs: &Proofs,
+    ) -> Result<crate::fees::ProofsFeeBreakdown, Error> {
+        use super::delegation::redemption::proof_fees;
+        let (foreign, native): (Vec<_>, Proofs) = proofs
+            .iter()
+            .cloned()
+            .partition(|proof| self.foreign.contains_key(&proof.keyset_id));
+        proof_fees(
+            mint,
+            &native,
+            foreign
+                .iter()
+                .map(|proof| (proof.keyset_id, self.foreign[&proof.keyset_id].fee_ppk())),
+        )
     }
 
     /// Y values of the verified inputs, in input order. Empty for outputs.
@@ -91,7 +112,11 @@ impl Verification {
 
     /// Build from Ys the caller has already computed from the inputs, in order
     pub(crate) fn from_parts(amount: Amount<CurrencyUnit>, ys: Vec<ProofId>) -> Self {
-        Self { amount, ys }
+        Self {
+            amount,
+            ys,
+            foreign: Default::default(),
+        }
     }
 
     /// Split into the amount and the input Ys
@@ -380,7 +405,30 @@ impl Mint {
             }
         }
 
-        let unit = self.verify_inputs_keyset(inputs).await?;
+        let mut foreign = HashMap::new();
+        let mut unit = None;
+        for id in inputs
+            .iter()
+            .map(|proof| proof.keyset_id)
+            .collect::<HashSet<_>>()
+        {
+            let current = match self.get_keyset_info(&id) {
+                Some(keyset) if !keyset.is_expired() => keyset.unit.clone(),
+                Some(_) => return Err(Error::ExpiredKeyset),
+                None if id.get_version() == KeySetVersion::Version02 => {
+                    let (issuer, keyset) = self.delegated_keyset(id).await?;
+                    let unit = keyset.unit.clone();
+                    foreign.insert(id, (issuer, keyset));
+                    unit
+                }
+                None => return Err(Error::UnknownKeySet),
+            };
+            if unit.as_ref().is_some_and(|unit| *unit != current) {
+                return Err(Error::MultipleUnits);
+            }
+            unit = Some(current);
+        }
+        let unit = unit.ok_or(Error::MultipleUnits)?;
 
         if unit == CurrencyUnit::Auth {
             return Err(Error::UnsupportedUnit);
@@ -391,7 +439,9 @@ impl Mint {
         // duplicate secrets early.
         let mut seen_secrets = HashSet::with_capacity(inputs_count);
         for proof in inputs {
+            let issuer = foreign.get(&proof.keyset_id).map(|(issuer, _)| issuer);
             if !seen_secrets.insert((
+                issuer,
                 proof.keyset_id.get_version() == KeySetVersion::Version02,
                 &proof.secret,
             )) {
@@ -401,6 +451,14 @@ impl Mint {
         }
 
         let amount = inputs.total_amount()?.with_unit(unit);
+        if !foreign.is_empty() {
+            let (ys, foreign) = self.verify_recovery_inputs(inputs, foreign).await?;
+            return Ok(Verification {
+                amount,
+                ys,
+                foreign,
+            });
+        }
 
         // Compute Ys once inside the signatory's bounded work pool while
         // verifying signatures, keeping BLS hash_to_curve off Tokio workers
@@ -422,20 +480,17 @@ impl Mint {
         self.verify_amounts_balanced(
             &input_verification.amount,
             &output_verification.amount,
-            inputs,
-        )
-        .await?;
+            input_verification.fees(self, inputs)?,
+        )?;
         Ok(())
     }
 
-    pub(super) async fn verify_amounts_balanced(
+    pub(super) fn verify_amounts_balanced(
         &self,
         input_amount: &Amount<CurrencyUnit>,
         output_amount: &Amount<CurrencyUnit>,
-        inputs: &Proofs,
+        fee_breakdown: crate::fees::ProofsFeeBreakdown,
     ) -> Result<crate::fees::ProofsFeeBreakdown, Error> {
-        let fee_breakdown = self.get_proofs_fee(inputs).await?;
-
         // Units are now embedded in the typed amounts - check they match
         if output_amount.unit() != input_amount.unit() {
             tracing::debug!(

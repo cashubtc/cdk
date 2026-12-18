@@ -36,12 +36,16 @@ use crate::{Amount, OidcClient};
 pub(crate) mod auth;
 mod builder;
 mod check_spendable;
+mod delegation;
+mod firehose;
 mod issue;
 mod keysets;
 mod melt;
 mod nutroot;
 mod payment_backend;
 mod proofs;
+#[cfg(not(target_arch = "wasm32"))]
+mod reserve;
 mod saga_recovery;
 mod server;
 mod start_up_check;
@@ -53,8 +57,16 @@ mod verification;
 pub use builder::{KeysetRotation, MintBuilder, MintMeltLimits, UnitConfig};
 pub use cdk_common::mint::{MeltQuote, MintKeySetInfo, MintQuote};
 pub use cdk_common::mint_quote::{MintQuoteRequest, MintQuoteResponse};
+#[cfg(not(target_arch = "wasm32"))]
+pub use delegation::DelegateEnrollment;
+pub use firehose::{FirehoseDelegate, FirehoseEnrollment};
 pub use issue::MintInput;
 pub use melt::PendingMelt;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reserve::{
+    DelegateRecoveryStatus, DelegationStatus, PrimaryDelegationStatus, RecoveryBlock,
+    ReserveBitcoinRpc, ReserveClaim, ReserveEnrollment, ReserveProgress, ReserveRole,
+};
 pub use server::MintServer;
 pub use tasks::ConnectionGuard;
 pub use verification::Verification;
@@ -107,6 +119,13 @@ pub struct Mint {
     /// mint's background services. The interval is both the cadence of the
     /// sweep and the age at which a keyset is due.
     keyset_rotation: Option<(Arc<cdk_signatory::db_signatory::DbSignatory>, Duration)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reserve_rpc: Option<ReserveBitcoinRpc>,
+    #[cfg(not(target_arch = "wasm32"))]
+    require_reserves: bool,
+    #[cfg(test)]
+    pub(crate) test_recovery_authority:
+        tokio::sync::RwLock<HashMap<cdk_common::mint_url::MintUrl, (String, u64)>>,
     /// Owner of the swaps and melts that run in their own tasks
     operations: tasks::Operations,
     /// Owner of the long-lived client connections served for this mint
@@ -469,6 +488,12 @@ impl Mint {
             })),
             keyset_refresh: None,
             keyset_rotation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            reserve_rpc: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            require_reserves: false,
+            #[cfg(test)]
+            test_recovery_authority: Default::default(),
             operations: tasks::Operations::new(),
             connections,
             max_inputs,
@@ -654,14 +679,29 @@ impl Mint {
         // recording the handles below: a caller that drops this future would
         // detach a supervisor that no `stop()` can reach.
         let supervisor_handle = tokio::spawn(async move {
-            Self::wait_for_paid_invoices(
-                mint_clone,
-                &payment_processors,
-                localstore,
-                pubsub_manager,
-                shutdown_clone,
-            )
-            .await
+            #[cfg(not(target_arch = "wasm32"))]
+            let mirror = mint_clone.clone().run_delegation(shutdown_clone.clone());
+            #[cfg(target_arch = "wasm32")]
+            let mirror = std::future::ready(());
+            #[cfg(not(target_arch = "wasm32"))]
+            let reserve_mint = mint_clone.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let reserves = reserve_mint.run_reserves(shutdown_clone.clone());
+            #[cfg(target_arch = "wasm32")]
+            let reserves = std::future::ready(());
+            let payments = async {
+                let result = Self::wait_for_paid_invoices(
+                    mint_clone,
+                    &payment_processors,
+                    localstore,
+                    pubsub_manager,
+                    shutdown_clone.clone(),
+                )
+                .await;
+                shutdown_clone.cancel();
+                result
+            };
+            tokio::join!(payments, mirror, reserves).0
         });
 
         // Store the handles

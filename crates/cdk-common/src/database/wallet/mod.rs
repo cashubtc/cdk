@@ -258,6 +258,23 @@ where
     /// Delete a wallet saga.
     async fn delete_saga(&self, id: &uuid::Uuid) -> Result<(), Err>;
 
+    /// Atomically persist a delegate request and reserve its locally held inputs.
+    async fn add_delegated_saga(&self, _saga: wallet::WalletSaga) -> Result<(), Err> {
+        Err(Error::Internal("Wallet database does not support delegated payments".into()).into())
+    }
+
+    /// Atomically record a delegate's outputs and consume the issuer's inputs.
+    /// Returns false if another worker already completed the operation.
+    async fn complete_delegated_saga(
+        &self,
+        _id: &uuid::Uuid,
+        _issuer: &MintUrl,
+        _inputs: &[ProofId],
+        _outputs: Vec<ProofInfo>,
+    ) -> Result<bool, Err> {
+        Err(Error::Internal("Wallet database does not support delegated payments".into()).into())
+    }
+
     /// Get all incomplete sagas.
     async fn get_incomplete_sagas(&self) -> Result<Vec<wallet::WalletSaga>, Err>;
 

@@ -177,18 +177,27 @@ impl<'a> SwapSaga<'a, Initial> {
             err
         })?;
 
-        // Verify balance within the transaction
-        let fee_breakdown = self
+        let redemption = self
             .mint
-            .verify_amounts_balanced(
-                &input_verification.amount,
-                &output_verification.amount,
+            .recovery_admission(
                 input_proofs,
+                input_verification.ys(),
+                input_verification.amount.unit(),
+                &input_verification.foreign,
             )
             .await?;
+        let fee = input_verification.fees(self.mint, input_proofs)?;
+
+        // Verify balance within the transaction
+        let fee_breakdown = self.mint.verify_amounts_balanced(
+            &input_verification.amount,
+            &output_verification.amount,
+            fee,
+        )?;
 
         // Calculate amounts to create Operation
-        let (total_redeemed, ys) = input_verification.into_parts();
+        let total_redeemed = input_verification.amount;
+        let ys = redemption.native_ys.clone();
         let total_issued = output_verification.amount;
 
         // Create Operation with actual amounts now that we know them
@@ -203,35 +212,60 @@ impl<'a> SwapSaga<'a, Initial> {
             None, // payment_method (not applicable for swap)
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = self
+            .mint
+            .check_reserve_authority(total_issued.unit())
+            .await?;
         let mut tx = self.db.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        authority.lock(&mut tx).await?;
 
-        // Add input proofs to DB
-        let mut new_proofs = match tx
-            .add_proofs(input_proofs.clone(), &ys, quote_id.clone(), &operation)
-            .await
-        {
-            Ok(proofs) => proofs,
-            Err(err) => {
-                tx.rollback().await?;
-                return Err(match err {
-                    database::Error::Duplicate => Error::TokenPending,
-                    database::Error::AttemptUpdateSpentProof => Error::TokenAlreadySpent,
-                    _ => Error::Database(err),
-                });
-            }
-        };
-
-        if !input_digests.is_empty() {
-            if let Err(err) = tx.add_input_digests(input_digests).await {
-                tx.rollback().await?;
-                return Err(Error::Database(err));
-            }
-        }
-
-        if let Err(err) = Mint::update_proofs_state(&mut tx, &mut new_proofs, State::Pending).await
-        {
+        if let Err(err) = redemption.reserve(&mut tx, &self.operation_id).await {
             tx.rollback().await?;
             return Err(err);
+        }
+        let issuers = redemption.issuers();
+
+        // Add native input proofs to the existing ledger.
+        if !ys.is_empty() {
+            let mut new_proofs = match tx
+                .add_proofs(redemption.native, &ys, quote_id.clone(), &operation)
+                .await
+            {
+                Ok(proofs) => proofs,
+                Err(err) => {
+                    tx.rollback().await?;
+                    return Err(match err {
+                        database::Error::Duplicate => Error::TokenPending,
+                        database::Error::AttemptUpdateSpentProof => Error::TokenAlreadySpent,
+                        _ => Error::Database(err),
+                    });
+                }
+            };
+
+            if !input_digests.is_empty() {
+                let native_digests = input_proofs
+                    .iter()
+                    .filter(|proof| {
+                        proof.keyset_id.get_version() == cdk_common::KeySetVersion::Version02
+                    })
+                    .zip(input_digests)
+                    .filter(|(proof, _)| !input_verification.foreign.contains_key(&proof.keyset_id))
+                    .map(|(_, digest)| *digest)
+                    .collect::<Vec<_>>();
+                if let Err(err) = tx.add_input_digests(&native_digests).await {
+                    tx.rollback().await?;
+                    return Err(Error::Database(err));
+                }
+            }
+
+            if let Err(err) =
+                Mint::update_proofs_state(&mut tx, &mut new_proofs, State::Pending).await
+            {
+                tx.rollback().await?;
+                return Err(err);
+            }
         }
 
         // Add output blinded messages
@@ -282,11 +316,13 @@ impl<'a> SwapSaga<'a, Initial> {
             compensations: self.compensations,
             operation_id: self.operation_id,
             state_data: SetupComplete {
+                unit: total_issued.unit().clone(),
                 blinded_messages: blinded_messages_vec,
                 blinded_secrets,
                 ys,
                 operation,
                 fee_breakdown,
+                issuers,
             },
         })
     }
@@ -315,17 +351,32 @@ impl<'a> SwapSaga<'a, SetupComplete> {
     #[instrument(skip_all)]
     pub async fn sign_outputs(self) -> Result<SwapSaga<'a, Signed>, Error> {
         let SetupComplete {
+            unit,
             blinded_messages,
             blinded_secrets,
             ys,
             operation,
             fee_breakdown,
+            issuers,
         } = self.state_data;
         let mint = self.mint;
         let db = self.db;
         let pubsub = self.pubsub;
         let compensations = self.compensations;
         let operation_id = self.operation_id;
+
+        if let Err(error) = mint.recheck_redemption(&unit, &issuers).await {
+            let rollback = SwapSaga {
+                mint,
+                db,
+                pubsub,
+                compensations,
+                operation_id,
+                state_data: Initial { operation_id },
+            };
+            rollback.compensate_all().await?;
+            return Err(error);
+        }
 
         // Inputs are already reserved by `setup_swap`, so wait for the signatory.
         match mint
@@ -344,6 +395,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
                     compensations,
                     operation_id,
                     state_data: Signed {
+                        unit,
                         blinded_secrets,
                         ys,
                         signatures,
@@ -401,7 +453,25 @@ impl SwapSaga<'_, Signed> {
     /// - Propagates any database errors
     #[instrument(skip_all)]
     pub async fn finalize(mut self) -> Result<cdk_common::nuts::SwapResponse, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = match self
+            .mint
+            .check_reserve_authority(&self.state_data.unit)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                self.compensate_all().await?;
+                return Err(error);
+            }
+        };
         let mut tx = self.db.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = authority.lock(&mut tx).await {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(error);
+        }
 
         // Add blind signatures to outputs
         // TODO: WE should move the should fail to the db so the there is not this extra rollback.
@@ -444,20 +514,23 @@ impl SwapSaga<'_, Signed> {
             }
         }
 
-        let mut proofs = match tx.get_proofs(&self.state_data.ys).await {
-            Ok(proofs) => proofs,
-            Err(err) => {
+        if !self.state_data.ys.is_empty() {
+            let mut proofs = match tx.get_proofs(&self.state_data.ys).await {
+                Ok(proofs) => proofs,
+                Err(err) => {
+                    tx.rollback().await?;
+                    self.compensate_all().await?;
+                    return Err(err.into());
+                }
+            };
+
+            if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
                 tx.rollback().await?;
                 self.compensate_all().await?;
-                return Err(err.into());
+                return Err(err);
             }
-        };
-
-        if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
-            tx.rollback().await?;
-            self.compensate_all().await?;
-            return Err(err);
         }
+        tx.complete_redemption(&self.operation_id).await?;
 
         if let Err(err) = tx
             .add_completed_operation(

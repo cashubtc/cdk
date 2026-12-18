@@ -637,7 +637,7 @@ impl crate::config::Bdk {
         Ok(())
     }
 
-    fn chain_source(&self) -> anyhow::Result<cdk_bdk::ChainSource> {
+    pub(crate) fn chain_source(&self) -> anyhow::Result<cdk_bdk::ChainSource> {
         use anyhow::bail;
 
         let chain_source_type = self

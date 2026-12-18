@@ -565,6 +565,8 @@ pub struct MockMintConnector {
     pub websocket_connect_gate: Mutex<Option<Arc<Notify>>>,
     /// Response for post_restore calls
     pub restore_response: Mutex<Option<Result<RestoreResponse, Error>>>,
+    pub delegation_check_response:
+        Mutex<Option<Result<cdk_common::nutxx::DelegationCheckStateResponse, Error>>>,
     /// Response for get_melt_quote_status calls
     pub melt_quote_status_response: Mutex<Option<Result<MeltQuoteBolt11Response<String>, Error>>>,
     /// Queue of responses for successive get_melt_quote_status calls.
@@ -676,6 +678,7 @@ impl MockMintConnector {
             websocket_attempts: Mutex::new(0),
             websocket_connect_gate: Mutex::new(None),
             restore_response: Mutex::new(None),
+            delegation_check_response: Mutex::new(None),
             melt_quote_status_response: Mutex::new(None),
             melt_quote_status_responses: Mutex::new(std::collections::VecDeque::new()),
             post_mint_response: Mutex::new(None),
@@ -1283,6 +1286,17 @@ impl MintConnector for MockMintConnector {
             .unwrap()
             .clone()
             .expect("MockMintConnector: post_check_state called without configured response"))
+    }
+
+    async fn post_delegation_check_state(
+        &self,
+        _request: cdk_common::nutxx::DelegationCheckStateRequest,
+    ) -> Result<cdk_common::nutxx::DelegationCheckStateResponse, Error> {
+        self.delegation_check_response
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(Err(Error::DelegationInactive))
     }
 
     async fn post_restore(&self, _request: RestoreRequest) -> Result<RestoreResponse, Error> {

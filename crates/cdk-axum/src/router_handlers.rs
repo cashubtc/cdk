@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use cdk::error::ErrorResponse;
 use cdk::mint::MintServer;
 use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
+use cdk::nuts::nutxx::{DelegationCheckStateRequest, DelegationCheckStateResponse};
 use cdk::nuts::{
     CheckStateRequest, CheckStateResponse, Id, KeysResponse, KeysetResponse, MintInfo,
     RestoreRequest, RestoreResponse, SwapRequest,
@@ -216,6 +217,27 @@ pub(crate) async fn post_check(
     })?;
 
     Ok(Json(state))
+}
+
+/// Read proof state scoped to an enrolled issuer.
+#[instrument(skip_all)]
+pub(crate) async fn post_delegation_check(
+    auth: AuthHeader,
+    State(state): State<MintState>,
+    Json(payload): Json<DelegationCheckStateRequest>,
+) -> Result<Json<DelegationCheckStateResponse>, Response> {
+    state
+        .verify_auth(
+            auth,
+            &ProtectedEndpoint::new(Method::Post, RoutePath::Checkstate),
+        )
+        .await?;
+    state
+        .mint
+        .check_delegated_state(payload)
+        .await
+        .map(Json)
+        .map_err(into_response)
 }
 
 /// Mint information, operator contact information, and other info

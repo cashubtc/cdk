@@ -1089,6 +1089,19 @@ where
         self.transport_http_post(url, auth_token, &request).await
     }
 
+    async fn post_delegation_check_state(
+        &self,
+        request: cdk_common::nutxx::DelegationCheckStateRequest,
+    ) -> Result<cdk_common::nutxx::DelegationCheckStateResponse, Error> {
+        let url = self
+            .mint_url
+            .join_paths(&["v1", "delegation", "checkstate"])?;
+        let auth_token = self
+            .get_auth_token(Method::Post, RoutePath::Checkstate)
+            .await?;
+        self.transport_http_post(url, auth_token, &request).await
+    }
+
     /// Restore request [NUT-13]
     #[instrument(skip(self, request), fields(mint_url = %self.mint_url))]
     async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, Error> {

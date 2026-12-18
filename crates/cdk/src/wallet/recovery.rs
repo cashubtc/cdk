@@ -36,13 +36,13 @@ use crate::{Error, Wallet};
 ///
 /// This struct captures the common data needed across swap, receive, and issue
 /// saga recovery operations.
-struct OutputRecoveryParams<'a> {
+pub(super) struct OutputRecoveryParams<'a> {
     /// The blinded messages stored during the original operation
-    blinded_messages: &'a [BlindedMessage],
+    pub(super) blinded_messages: &'a [BlindedMessage],
     /// Counter start for re-deriving secrets
-    counter_start: u32,
+    pub(super) counter_start: u32,
     /// Counter end for re-deriving secrets
-    counter_end: u32,
+    pub(super) counter_end: u32,
 }
 
 /// Whether all requested outputs must have been signed.
@@ -471,10 +471,14 @@ impl Wallet {
         counter_end: u32,
     ) -> Result<Vec<SwapOutput>, Error> {
         if let Some(saga) = self.localstore.get_saga(saga_id).await? {
-            if let OperationData::Swap(data) = saga.data {
-                if let Some(outputs) = data.pending_outputs {
-                    return Ok(outputs);
+            match saga.data {
+                OperationData::Swap(data) => {
+                    if let Some(outputs) = data.pending_outputs {
+                        return Ok(outputs);
+                    }
                 }
+                OperationData::Delegated(data) => return Ok(data.outputs),
+                _ => {}
             }
         }
         Ok(
@@ -686,26 +690,31 @@ impl Wallet {
                 saga.state.state_str()
             );
 
-            let result: Result<RecoveryAction, Error> = match &saga.state {
-                WalletSagaState::Swap(_) => self.resume_swap_saga(&saga).await,
-                WalletSagaState::Send(_) => self.resume_send_saga(&saga).await,
-                WalletSagaState::Receive(_) => self.resume_receive_saga(&saga).await,
-                WalletSagaState::Issue(_) => self.resume_issue_saga(&saga).await,
-                WalletSagaState::Melt(_) => {
-                    // Melt saga returns Option<FinalizedMelt>, convert to RecoveryAction
-                    self.resume_melt_saga(&saga).await.map(|opt| match opt {
-                        Some(finalized) => {
-                            use cdk_common::MeltQuoteState;
-                            if finalized.state() == MeltQuoteState::Paid {
-                                RecoveryAction::Recovered
-                            } else {
-                                RecoveryAction::Compensated
-                            }
+            let result: Result<RecoveryAction, Error> =
+                if let OperationData::Delegated(data) = &saga.data {
+                    self.resume_delegated_saga(&saga.id, data).await
+                } else {
+                    match &saga.state {
+                        WalletSagaState::Swap(_) => self.resume_swap_saga(&saga).await,
+                        WalletSagaState::Send(_) => self.resume_send_saga(&saga).await,
+                        WalletSagaState::Receive(_) => self.resume_receive_saga(&saga).await,
+                        WalletSagaState::Issue(_) => self.resume_issue_saga(&saga).await,
+                        WalletSagaState::Melt(_) => {
+                            // Melt saga returns Option<FinalizedMelt>, convert to RecoveryAction
+                            self.resume_melt_saga(&saga).await.map(|opt| match opt {
+                                Some(finalized) => {
+                                    use cdk_common::MeltQuoteState;
+                                    if finalized.state() == MeltQuoteState::Paid {
+                                        RecoveryAction::Recovered
+                                    } else {
+                                        RecoveryAction::Compensated
+                                    }
+                                }
+                                None => RecoveryAction::Skipped,
+                            })
                         }
-                        None => RecoveryAction::Skipped,
-                    })
-                }
-            };
+                    }
+                };
 
             match result {
                 Ok(RecoveryAction::Recovered) => {
@@ -803,7 +812,7 @@ impl Wallet {
     }
 
     /// Validate and construct proofs identically for restore and quote responses.
-    async fn construct_recovered_outputs(
+    pub(super) async fn construct_recovered_outputs(
         &self,
         saga_id: &uuid::Uuid,
         saga_type: &str,

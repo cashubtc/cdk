@@ -58,6 +58,8 @@ impl CompensatingAction for RemoveSwapSetup {
             tx.remove_proofs(&self.input_ys, None).await?;
         }
 
+        tx.release_redemption(&self.operation_id).await?;
+
         // Delete saga state record
         if let Err(e) = tx.delete_saga(&self.operation_id).await {
             tracing::warn!(
