@@ -290,7 +290,7 @@ fn proxy_http_client(
 ) -> Result<crate::wallet::HttpClient, Error> {
     validate_proxy_url(proxy_url)?;
 
-    crate::wallet::HttpClient::with_proxy(mint_url, proxy_url.clone(), None, accept_invalid_certs)
+    crate::wallet::HttpClient::with_proxy(mint_url, proxy_url.clone(), accept_invalid_certs)
 }
 
 fn proxy_auth_http_client(
@@ -303,7 +303,6 @@ fn proxy_auth_http_client(
     crate::wallet::AuthHttpClient::with_proxy(
         mint_url,
         proxy_url.clone(),
-        None,
         accept_invalid_certs,
         None,
     )
