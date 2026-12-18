@@ -48,8 +48,14 @@ struct OutputRecoveryParams<'a> {
 /// Whether all requested outputs must have been signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputRecoveryMode {
-    /// Fixed outputs from swap, receive, or issuance must all be recovered.
+    /// Fixed outputs from swap or issuance must all be recovered.
     Complete,
+    /// Fixed outputs from receive must either all be recovered or all be absent.
+    ///
+    /// An empty restore response for a receive with spent inputs indicates the
+    /// mint signed none of this wallet's outputs because the incoming token was
+    /// spent elsewhere. A non-empty partial subset is still rejected.
+    CompleteOrEmpty,
     /// Melt change may leave some blank outputs unsigned.
     Partial,
 }
@@ -617,14 +623,13 @@ impl Wallet {
                 "restore response contains duplicate, unrequested, or unpaired outputs".to_owned(),
             ));
         }
-        // A subset is not enough to finish an operation with fixed outputs.
-        if mode == OutputRecoveryMode::Complete && !expected.is_empty() {
-            return Err(Error::InvalidMintResponse(
-                "restore response does not cover every expected output exactly once".to_owned(),
-            ));
-        }
-
         if restore_response.signatures.is_empty() {
+            if mode == OutputRecoveryMode::Complete && !expected.is_empty() {
+                return Err(Error::InvalidMintResponse(
+                    "restore response does not cover every expected output exactly once".to_owned(),
+                ));
+            }
+
             tracing::warn!(
                 "{} saga {} - mint returned no signatures. \
                  Outputs may have already been saved or mint doesn't have them.",
@@ -632,6 +637,17 @@ impl Wallet {
                 saga_id
             );
             return Ok(OutputRecoveryResult::EmptyResponse);
+        }
+
+        // A non-empty subset is not enough to finish an operation with fixed outputs.
+        if matches!(
+            mode,
+            OutputRecoveryMode::Complete | OutputRecoveryMode::CompleteOrEmpty
+        ) && !expected.is_empty()
+        {
+            return Err(Error::InvalidMintResponse(
+                "restore response does not cover every expected output exactly once".to_owned(),
+            ));
         }
 
         // Get keyset ID from the first blinded message
@@ -1141,11 +1157,9 @@ mod tests {
             unknown_outputs[0].blinded_secret = test_proof(keyset_id, 1).c;
             // Repeated denominations let a valid duplicate signature preserve
             // both count and total amount while omitting an expected identity.
-            let invalid_responses = [
-                RestoreResponse {
-                    outputs: vec![],
-                    signatures: vec![],
-                },
+            // Receive sagas treat an empty restore response as an externally
+            // spent incoming token rather than an incomplete response.
+            let mut invalid_responses = vec![
                 RestoreResponse {
                     outputs: outputs[..1].to_vec(),
                     signatures: signatures[..1].to_vec(),
@@ -1163,6 +1177,15 @@ mod tests {
                     signatures: signatures[..1].to_vec(),
                 },
             ];
+            if !receive {
+                invalid_responses.insert(
+                    0,
+                    RestoreResponse {
+                        outputs: vec![],
+                        signatures: vec![],
+                    },
+                );
+            }
             for (case, response) in invalid_responses.into_iter().enumerate() {
                 client._set_restore_response(Ok(response));
                 stage_spent_inputs();
