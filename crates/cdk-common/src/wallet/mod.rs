@@ -219,6 +219,9 @@ pub struct MintQuote {
     pub expiry: u64,
     /// Secretkey for signing mint quotes [NUT-20]
     pub secret_key: Option<SecretKey>,
+    /// Mint NUT-06 identity public key used to derive a NUT-13 type `0x04` quote lock key
+    #[serde(default)]
+    pub lock_key_mint_pubkey: Option<PublicKey>,
     /// Amount minted
     #[serde(default)]
     pub amount_issued: Amount,
@@ -334,6 +337,7 @@ impl MintQuote {
             state: MintQuoteState::Unpaid,
             expiry,
             secret_key,
+            lock_key_mint_pubkey: None,
             amount_issued: Amount::ZERO,
             amount_paid: Amount::ZERO,
             updated_at: 0,

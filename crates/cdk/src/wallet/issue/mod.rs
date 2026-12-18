@@ -16,7 +16,9 @@ pub(crate) use saga::MintSaga;
 use tracing::instrument;
 
 use crate::amount::SplitTarget;
-use crate::nuts::{BatchCheckMintQuoteRequest, Proofs, SecretKey, SpendingConditions};
+use crate::nuts::{
+    BatchCheckMintQuoteRequest, MintInfo, Proofs, PublicKey, SecretKey, SpendingConditions,
+};
 use crate::util::unix_time;
 use crate::wallet::recovery::RecoveryAction;
 use crate::wallet::{DerivationCounterNamespace, MintQuote, MintQuoteState};
@@ -25,6 +27,19 @@ use crate::{Amount, Error, Wallet};
 /// Keep automatic batches bounded when a mint advertises NUT-29 without a
 /// `max_batch_size`.
 const DEFAULT_BATCH_SIZE: usize = 100;
+
+/// Exclusive counter range searched for NUT-13 type `0x04` quote lock keys.
+///
+/// Unlike BIP32 non-hardened derivation, type `0x04` encodes the full `u32`
+/// counter without a 31-bit cap.
+fn v3_quote_lock_search_range(key_search_limit: u32) -> std::ops::Range<u32> {
+    0..key_search_limit
+}
+
+/// Exclusive counter range searched for legacy NUT-20 BIP32 quote lock keys.
+fn bip32_quote_lock_search_range(key_search_limit: u32) -> std::ops::Range<u32> {
+    0..key_search_limit.min(1 << 31)
+}
 
 fn automatic_batch_size(
     settings: &cdk_common::nut29::Settings,
@@ -196,14 +211,34 @@ fn mint_quote_response_amount(response: &MintQuoteResponse<String>) -> Option<Am
 }
 
 impl Wallet {
-    async fn next_mint_quote_signing_key(&self) -> Result<SecretKey, Error> {
-        let counter = self
-            .reserve_derivation_index(DerivationCounterNamespace::Nut20Quote, 0)
-            .await?;
-
-        Ok(crate::nuts::nut20::derive_quote_locking_key(
-            &self.seed, counter,
-        )?)
+    /// Derive the lock key for a new mint quote
+    ///
+    /// CDK uses NUT-13 type `0x04` with a per-identity quote counter when
+    /// the mint publishes a NUT-06 pubkey. Otherwise it uses NUT-20 BIP32.
+    ///
+    /// Takes the mint info the caller already loaded, so a failed metadata
+    /// lookup can never be mistaken for a mint without a pubkey.
+    async fn next_mint_quote_signing_key(&self, mint_info: &MintInfo) -> Result<SecretKey, Error> {
+        match mint_info.pubkey {
+            Some(mint_pubkey) => {
+                let counter = self
+                    .reserve_derivation_index(DerivationCounterNamespace::QuoteLock(mint_pubkey), 0)
+                    .await?;
+                Ok(crate::nuts::nut13::derive_v3_quote_lock_key(
+                    &self.seed,
+                    &mint_pubkey,
+                    counter,
+                )?)
+            }
+            None => {
+                let counter = self
+                    .reserve_derivation_index(DerivationCounterNamespace::Nut20Quote, 0)
+                    .await?;
+                Ok(crate::nuts::nut20::derive_quote_locking_key(
+                    &self.seed, counter,
+                )?)
+            }
+        }
     }
 
     /// Resolve the NUT-20 signing key for a mint quote
@@ -279,7 +314,7 @@ impl Wallet {
 
         self.keysets(Default::default()).await?;
 
-        let secret_key = self.next_mint_quote_signing_key().await?;
+        let secret_key = self.next_mint_quote_signing_key(&mint_info).await?;
 
         let request = match &method {
             PaymentMethod::Known(KnownMethod::Bolt11) => {
@@ -335,6 +370,7 @@ impl Wallet {
             expiry.unwrap_or(0),
             Some(secret_key),
         );
+        quote.lock_key_mint_pubkey = mint_info.pubkey;
         apply_mint_quote_response(&mut quote, &response);
 
         Ok(quote)
@@ -844,21 +880,29 @@ impl Wallet {
             .await
     }
 
-    /// Fetch a mint quote and try to recover its NUT-20 signing key from the seed.
+    /// Fetch a mint quote and try to recover its locking signing key from the seed.
     ///
     /// Use this after restoring a wallet from seed to claim a quote whose ID is
     /// known but whose signing key was lost with the old database. Plain
     /// [`Self::fetch_mint_quote`] never searches.
     ///
-    /// The mint reports the public key the quote is locked to. This method derives
-    /// the wallet's NUT-20 keys at counters `0..key_search_limit` (capped at the
-    /// BIP32 non-hardened index boundary) and stores the first one that matches.
-    /// On a match, the wallet's NUT-20 counter is advanced past that index so new
-    /// quotes never reuse it.
+    /// The mint reports the public key the quote is locked to. This method
+    /// derives NUT-13 type `0x04` candidates at counters `0..key_search_limit`
+    /// (for the stored quote derivation identity, if any, and the mint's
+    /// published NUT-06 identity), then falls back to NUT-20 BIP32 at counters
+    /// `0..key_search_limit.min(1 << 31)`. A match stores the key and advances
+    /// its counter namespace past that index.
     ///
-    /// Returns `Ok` even if no key matched. Check `quote.secret_key.is_some()` on
-    /// the result: if set, call [`Self::mint`]; if not, retry with a larger limit.
-    /// The quote stays stored either way.
+    /// Recovering a type `0x04` key requires the original mint identity. If the
+    /// mint rotated or stopped publishing its NUT-06 identity, call
+    /// [`Self::fetch_mint_quote_with_key_search_and_mint_pubkey`] and pass the
+    /// original mint pubkey.
+    ///
+    /// Returns `Ok` even if no key matched or if mint metadata could not be
+    /// loaded (in which case the BIP32 fallback still runs and the quote is
+    /// still stored). Check `quote.secret_key.is_some()` on the result: if set,
+    /// call [`Self::mint`]; if not, retry with a larger limit or supply the
+    /// original mint identity. The quote stays stored either way.
     ///
     /// The search is skipped when the quote already has a key, is not locked, is
     /// an NpubCash quote (its key comes from the NpubCash identity), or
@@ -872,7 +916,9 @@ impl Wallet {
     /// * `payment_method` - As for [`Self::fetch_mint_quote`]
     /// * `key_search_limit` - Exclusive upper bound on counters to try. It must
     ///   exceed the index the original wallet used for this quote, which is below
-    ///   the number of locked quotes it created. Each key costs a BIP32 derivation.
+    ///   the number of locked quotes it created in that counter namespace. Type
+    ///   `0x04` searches the full `0..key_search_limit` `u32` range; the NUT-20
+    ///   BIP32 fallback is capped at the non-hardened index boundary (`2^31`).
     ///
     /// # Errors
     /// Same as [`Self::fetch_mint_quote`], plus key derivation or database errors.
@@ -882,6 +928,30 @@ impl Wallet {
         quote_id: &str,
         payment_method: Option<PaymentMethod>,
         key_search_limit: u32,
+    ) -> Result<MintQuote, Error> {
+        self.fetch_mint_quote_with_key_search_and_mint_pubkey(
+            quote_id,
+            payment_method,
+            key_search_limit,
+            None,
+        )
+        .await
+    }
+
+    /// Fetch a mint quote and try to recover its locking signing key from the
+    /// seed, optionally supplying a historical NUT-06 mint identity public key.
+    ///
+    /// Behaves like [`Self::fetch_mint_quote_with_key_search`], trying
+    /// `mint_pubkey` first for NUT-13 type `0x04` derivation before any stored
+    /// quote identity, the mint's currently published NUT-06 identity, and the
+    /// NUT-20 BIP32 fallback.
+    #[instrument(skip_all)]
+    pub async fn fetch_mint_quote_with_key_search_and_mint_pubkey(
+        &self,
+        quote_id: &str,
+        payment_method: Option<PaymentMethod>,
+        key_search_limit: u32,
+        mint_pubkey: Option<PublicKey>,
     ) -> Result<MintQuote, Error> {
         // Check if we already have this quote stored locally
         let existing_quote = self.localstore.get_mint_quote(quote_id).await?;
@@ -942,34 +1012,81 @@ impl Wallet {
                 MintQuoteResponse::Onchain(r) => Some(r.pubkey),
                 MintQuoteResponse::Custom { response: r, .. } => r.pubkey,
             };
+
             if let Some(pubkey) = pubkey {
-                let counters = 0..key_search_limit.min(1 << 31);
-                let keys =
-                    crate::nuts::nut20::derive_quote_locking_keys(&self.seed, counters.clone())?;
-                for (counter, key) in counters.zip(keys) {
-                    let key = key?;
-                    if key.public_key() == pubkey {
-                        let namespace = DerivationCounterNamespace::Nut20Quote.as_str();
-                        let current = self
-                            .localstore
-                            .increment_derivation_counter(namespace, 0)
-                            .await?;
-                        self.localstore
-                            .increment_derivation_counter(
-                                namespace,
-                                (counter + 1).saturating_sub(current),
-                            )
-                            .await?;
-                        quote.secret_key = Some(key);
-                        break;
-                    }
-                    // Keep long recovery scans cooperative, including on WASM.
-                    if counter % 100 == 99 {
-                        tokio::task::yield_now().await;
+                // Try caller-supplied identity, stored quote identity, then the
+                // mint's current NUT-06 identity. If mint info cannot be loaded,
+                // keep the seed-only BIP32 scan and still persist the quote.
+                let mut candidate_identities = Vec::new();
+                if let Some(pk) = mint_pubkey {
+                    candidate_identities.push(pk);
+                }
+                if let Some(pk) = quote.lock_key_mint_pubkey {
+                    if !candidate_identities.contains(&pk) {
+                        candidate_identities.push(pk);
                     }
                 }
+                match self.load_mint_info().await {
+                    Ok(info) => {
+                        if let Some(pk) = info.pubkey {
+                            if !candidate_identities.contains(&pk) {
+                                candidate_identities.push(pk);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Could not load mint info for key search, skipping current-identity NUT-13 type 0x04 candidates: {}",
+                            e
+                        );
+                    }
+                }
+
+                // NUT-13 type 0x04 encodes the full u32 counter range.
+                let v3_range = v3_quote_lock_search_range(key_search_limit);
+                for candidate_mint_pubkey in candidate_identities {
+                    if let Some((counter, key)) = self
+                        .search_v3_quote_lock_key_in_range(
+                            &candidate_mint_pubkey,
+                            &pubkey,
+                            v3_range.clone(),
+                        )
+                        .await?
+                    {
+                        let namespace =
+                            DerivationCounterNamespace::QuoteLock(candidate_mint_pubkey).as_str();
+                        self.advance_quote_lock_counter(&namespace, counter).await?;
+                        quote.secret_key = Some(key);
+                        quote.lock_key_mint_pubkey = Some(candidate_mint_pubkey);
+                        break;
+                    }
+                }
+
                 if quote.secret_key.is_none() {
-                    tracing::warn!(key_search_limit, "Quote signing key not recovered; try a larger key search limit or restore the original key backup");
+                    let counters = bip32_quote_lock_search_range(key_search_limit);
+                    let keys = crate::nuts::nut20::derive_quote_locking_keys(
+                        &self.seed,
+                        counters.clone(),
+                    )?;
+                    for (counter, key) in counters.zip(keys) {
+                        let key = key?;
+                        if key.public_key() == pubkey {
+                            let namespace = DerivationCounterNamespace::Nut20Quote.as_str();
+                            self.advance_quote_lock_counter(&namespace, counter).await?;
+                            quote.secret_key = Some(key);
+                            break;
+                        }
+                        // Keep long recovery scans cooperative, including on WASM.
+                        if counter % 100 == 99 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    if quote.secret_key.is_none() {
+                        tracing::warn!(
+                            key_search_limit,
+                            "Quote signing key not recovered; try a larger key search limit, supply the mint's original NUT-06 identity pubkey if it changed, or restore the original key backup"
+                        );
+                    }
                 }
             }
         }
@@ -980,6 +1097,43 @@ impl Wallet {
             .get_mint_quote(quote_id)
             .await?
             .ok_or(Error::UnknownQuote)
+    }
+
+    async fn search_v3_quote_lock_key_in_range(
+        &self,
+        mint_pubkey: &PublicKey,
+        target: &PublicKey,
+        counters: std::ops::Range<u32>,
+    ) -> Result<Option<(u32, SecretKey)>, Error> {
+        for counter in counters {
+            let key =
+                crate::nuts::nut13::derive_v3_quote_lock_key(&self.seed, mint_pubkey, counter)?;
+            if key.public_key() == *target {
+                return Ok(Some((counter, key)));
+            }
+            if counter % 100 == 99 {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn advance_quote_lock_counter(
+        &self,
+        namespace: &str,
+        matched_counter: u32,
+    ) -> Result<(), Error> {
+        let current = self
+            .localstore
+            .increment_derivation_counter(namespace, 0)
+            .await?;
+        self.localstore
+            .increment_derivation_counter(
+                namespace,
+                matched_counter.saturating_add(1).saturating_sub(current),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Batch check status of multiple mint quotes from the mint.
@@ -1204,11 +1358,26 @@ mod tests {
         assert_eq!(quote.state, MintQuoteState::Paid);
         assert_eq!(quote.amount, None);
         assert_eq!(db.get_mint_quote("lost-quote").await.unwrap(), Some(quote));
-        let next_key = wallet.next_mint_quote_signing_key().await.unwrap();
+        // The recovered BIP32 key advanced its counter past index 3.
         assert_eq!(
-            next_key,
-            crate::nuts::nut20::derive_quote_locking_key(&seed, 4).unwrap()
+            db.increment_derivation_counter("nut20_quote", 0)
+                .await
+                .unwrap(),
+            4
         );
+        // Recovering a BIP32 key leaves the per-identity counter untouched.
+        let mint_info = wallet.load_mint_info().await.unwrap();
+        let next_key = wallet
+            .next_mint_quote_signing_key(&mint_info)
+            .await
+            .unwrap();
+        let expected = match mint_info.pubkey {
+            Some(mint_pubkey) => {
+                crate::nuts::nut13::derive_v3_quote_lock_key(&seed, &mint_pubkey, 0).unwrap()
+            }
+            None => crate::nuts::nut20::derive_quote_locking_key(&seed, 4).unwrap(),
+        };
+        assert_eq!(next_key, expected);
 
         // Existing keys survive even with recovery disabled, and fetching does
         // not consume another derivation index.
@@ -1221,7 +1390,7 @@ mod tests {
             db.increment_derivation_counter("nut20_quote", 0)
                 .await
                 .unwrap(),
-            5
+            4
         );
 
         // Claiming uses the recovered key to sign the mint request.
@@ -1322,6 +1491,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mint_quote_signing_key_uses_the_given_mint_identity() {
+        let seed = [7; 64];
+        let db = crate::wallet::test_utils::create_test_db().await;
+        let wallet = Wallet::new(
+            "https://mint.example.com",
+            CurrencyUnit::Sat,
+            db.clone(),
+            seed,
+            None,
+        )
+        .expect("wallet should build");
+        let mint_pubkey = SecretKey::generate().public_key();
+        let mint_info = MintInfo {
+            pubkey: Some(mint_pubkey),
+            ..Default::default()
+        };
+
+        // The mint itself is unreachable; the given identity decides the path.
+        let key = wallet
+            .next_mint_quote_signing_key(&mint_info)
+            .await
+            .expect("key should derive");
+        assert_eq!(
+            key,
+            crate::nuts::nut13::derive_v3_quote_lock_key(&seed, &mint_pubkey, 0).unwrap()
+        );
+        assert_eq!(
+            db.increment_derivation_counter("nut20_quote", 0)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn mint_quote_signing_keys_follow_nut20_counter_across_wallet_instances() {
         let mnemonic = Mnemonic::from_str(
             "half depart obvious quality work element tank gorilla view sugar picture humble",
@@ -1337,13 +1541,15 @@ mod tests {
             None,
         )
         .expect("wallet should build");
+        // A mint without an identity pubkey keeps the BIP32 NUT-20 keys.
+        let legacy_mint_info = MintInfo::default();
 
         let first = wallet
-            .next_mint_quote_signing_key()
+            .next_mint_quote_signing_key(&legacy_mint_info)
             .await
             .expect("first key should derive");
         let second = wallet
-            .next_mint_quote_signing_key()
+            .next_mint_quote_signing_key(&legacy_mint_info)
             .await
             .expect("second key should derive");
 
@@ -1356,7 +1562,7 @@ mod tests {
         )
         .expect("wallet should rebuild");
         let third = restarted_wallet
-            .next_mint_quote_signing_key()
+            .next_mint_quote_signing_key(&legacy_mint_info)
             .await
             .expect("third key should derive");
 
@@ -1764,6 +1970,217 @@ mod tests {
             mock_client.post_mint_requests().len(),
             0,
             "ambiguous writes must not be retried as individual mints"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_quote_recovers_v3_key_after_mint_identity_rotation() {
+        use cdk_common::nuts::MintQuoteBolt11Response;
+
+        use crate::wallet::test_utils::{
+            create_test_db, test_mint_info, test_mint_url, MockMintConnector,
+        };
+
+        let seed = [11; 64];
+        let original_identity = SecretKey::generate().public_key();
+        let rotated_identity = SecretKey::generate().public_key();
+        let derived_key =
+            crate::nuts::nut13::derive_v3_quote_lock_key(&seed, &original_identity, 2).unwrap();
+
+        let quote_response = MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+            quote: "rotated-id-quote".to_owned(),
+            request: "lnbc1test".to_owned(),
+            state: MintQuoteState::Paid,
+            expiry: Some(1_900_000_000),
+            pubkey: Some(derived_key.public_key()),
+            amount: Some(Amount::from(100)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::BOLT11,
+            amount_paid: Amount::from(100),
+            amount_issued: Amount::ZERO,
+            updated_at: 1,
+        });
+
+        let mut rotated_info = test_mint_info();
+        rotated_info.pubkey = Some(rotated_identity);
+
+        // 1. Fresh restore on empty storage where mint now reports rotated identity P':
+        //    passing the original identity P recovers the key and persists the scope.
+        let db = create_test_db().await;
+        let mock = MockMintConnector::new();
+        mock.set_mint_info_response(Ok(rotated_info.clone()));
+        mock.set_mint_quote_status_response("rotated-id-quote", quote_response.clone());
+        let wallet = crate::wallet::WalletBuilder::new()
+            .mint_url(test_mint_url())
+            .unit(CurrencyUnit::Sat)
+            .localstore(db.clone())
+            .seed(seed)
+            .client(mock)
+            .build()
+            .unwrap();
+
+        let unrecovered = wallet
+            .fetch_mint_quote_with_key_search("rotated-id-quote", Some(PaymentMethod::BOLT11), 5)
+            .await
+            .unwrap();
+        assert!(unrecovered.secret_key.is_none());
+
+        let recovered = wallet
+            .fetch_mint_quote_with_key_search_and_mint_pubkey(
+                "rotated-id-quote",
+                Some(PaymentMethod::BOLT11),
+                5,
+                Some(original_identity),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.secret_key, Some(derived_key.clone()));
+        assert_eq!(recovered.lock_key_mint_pubkey, Some(original_identity));
+
+        // 2. Stored quote with persisted `lock_key_mint_pubkey = Some(P)` recovers
+        //    automatically even when the mint now advertises P' and caller passes None.
+        let db2 = create_test_db().await;
+        let mut stored_quote = MintQuote::new(
+            "rotated-id-quote".to_owned(),
+            test_mint_url(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(100)),
+            CurrencyUnit::Sat,
+            "lnbc1test".to_owned(),
+            1_900_000_000,
+            None,
+        );
+        stored_quote.lock_key_mint_pubkey = Some(original_identity);
+        db2.add_mint_quote(stored_quote).await.unwrap();
+
+        let mock2 = MockMintConnector::new();
+        mock2.set_mint_info_response(Ok(rotated_info));
+        mock2.set_mint_quote_status_response("rotated-id-quote", quote_response);
+        let wallet2 = crate::wallet::WalletBuilder::new()
+            .mint_url(test_mint_url())
+            .unit(CurrencyUnit::Sat)
+            .localstore(db2)
+            .seed(seed)
+            .client(mock2)
+            .build()
+            .unwrap();
+
+        let recovered_from_stored = wallet2
+            .fetch_mint_quote_with_key_search("rotated-id-quote", None, 5)
+            .await
+            .unwrap();
+        assert_eq!(recovered_from_stored.secret_key, Some(derived_key));
+        assert_eq!(
+            recovered_from_stored.lock_key_mint_pubkey,
+            Some(original_identity)
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_quote_key_search_falls_back_to_bip32_and_stores_quote_when_mint_info_fails() {
+        use cdk_common::nuts::MintQuoteBolt11Response;
+
+        use crate::wallet::test_utils::{create_test_db, test_mint_url, MockMintConnector};
+
+        let seed = [12; 64];
+        let bip32_key = crate::nuts::nut20::derive_quote_locking_key(&seed, 3).unwrap();
+        let db = create_test_db().await;
+        let mock = MockMintConnector::new();
+        // Simulate degraded /v1/info while quote-status still responds.
+        mock.set_mint_info_response(Err(Error::Custom("mint info unavailable".to_owned())));
+        mock.set_mint_quote_status_response(
+            "bip32-degraded-info",
+            MintQuoteResponse::Bolt11(MintQuoteBolt11Response {
+                quote: "bip32-degraded-info".to_owned(),
+                request: "lnbc1bip32".to_owned(),
+                state: MintQuoteState::Paid,
+                expiry: Some(1_900_000_000),
+                pubkey: Some(bip32_key.public_key()),
+                amount: Some(Amount::from(50)),
+                unit: Some(CurrencyUnit::Sat),
+                method: PaymentMethod::BOLT11,
+                amount_paid: Amount::from(50),
+                amount_issued: Amount::ZERO,
+                updated_at: 1,
+            }),
+        );
+
+        let wallet = crate::wallet::WalletBuilder::new()
+            .mint_url(test_mint_url())
+            .unit(CurrencyUnit::Sat)
+            .localstore(db.clone())
+            .seed(seed)
+            .client(mock)
+            .build()
+            .unwrap();
+
+        let recovered = wallet
+            .fetch_mint_quote_with_key_search("bip32-degraded-info", Some(PaymentMethod::BOLT11), 5)
+            .await
+            .expect("mint info failure must not abort BIP32 fallback or drop the quote");
+        assert_eq!(recovered.secret_key, Some(bip32_key));
+        assert_eq!(
+            db.get_mint_quote("bip32-degraded-info").await.unwrap(),
+            Some(recovered)
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_quote_lock_recovery_supports_counters_at_and_above_2_to_31() {
+        use crate::wallet::test_utils::{create_test_db, test_mint_url};
+
+        let seed = [13; 64];
+        let mint_pubkey = SecretKey::generate().public_key();
+        let boundary: u32 = 1 << 31; // 0x8000_0000
+
+        // Verify range bounds: type 0x04 includes >= 0x8000_0000, BIP32 caps at 2^31.
+        assert_eq!(v3_quote_lock_search_range(boundary + 1), 0..(boundary + 1));
+        assert_eq!(bip32_quote_lock_search_range(boundary + 1), 0..boundary);
+
+        let db = create_test_db().await;
+        let namespace = DerivationCounterNamespace::QuoteLock(mint_pubkey).as_str();
+        db.increment_derivation_counter(&namespace, boundary)
+            .await
+            .unwrap();
+
+        let mint_url = test_mint_url().to_string();
+        let wallet = Wallet::new(&mint_url, CurrencyUnit::Sat, db.clone(), seed, None).unwrap();
+        let mint_info = MintInfo {
+            pubkey: Some(mint_pubkey),
+            ..Default::default()
+        };
+        let created_key = wallet
+            .next_mint_quote_signing_key(&mint_info)
+            .await
+            .unwrap();
+        let expected_key =
+            crate::nuts::nut13::derive_v3_quote_lock_key(&seed, &mint_pubkey, boundary).unwrap();
+        assert_eq!(created_key, expected_key);
+
+        // Fresh wallet recovers the boundary key without scanning 2^31 indices.
+        let restore_db = create_test_db().await;
+        let restore_wallet =
+            Wallet::new(&mint_url, CurrencyUnit::Sat, restore_db.clone(), seed, None).unwrap();
+        let found = restore_wallet
+            .search_v3_quote_lock_key_in_range(
+                &mint_pubkey,
+                &created_key.public_key(),
+                boundary..(boundary + 2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found, Some((boundary, expected_key)));
+
+        restore_wallet
+            .advance_quote_lock_counter(&namespace, boundary)
+            .await
+            .unwrap();
+        assert_eq!(
+            restore_db
+                .increment_derivation_counter(&namespace, 0)
+                .await
+                .unwrap(),
+            boundary + 1
         );
     }
 }

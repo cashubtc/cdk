@@ -68,6 +68,7 @@ fn merge_npubcash_quote(mut incoming: MintQuote, existing: MintQuote) -> MintQuo
     incoming.amount_issued = incoming.amount_issued.max(existing.amount_issued);
     incoming.updated_at = incoming.updated_at.max(existing.updated_at);
     incoming.secret_key = existing.secret_key;
+    incoming.lock_key_mint_pubkey = existing.lock_key_mint_pubkey;
     incoming.estimated_blocks = existing.estimated_blocks;
     incoming.used_by_operation = existing.used_by_operation;
     incoming.version = existing.version;
