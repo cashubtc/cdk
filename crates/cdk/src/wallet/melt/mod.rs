@@ -639,6 +639,15 @@ impl<'a> PreparedMelt<'a> {
             .await
     }
 
+    /// Ephemeral in-memory v3 input signing keys resolved at prepare time.
+    ///
+    /// Used internally by `cdk-ffi`'s owned `PreparedMelt` wrapper so keys
+    /// derived from `E` are never persisted onto proofs or database rows.
+    #[doc(hidden)]
+    pub fn v3_signing_keys(&self) -> &HashMap<crate::nuts::PublicKey, crate::nuts::SecretKey> {
+        self.saga.v3_signing_keys()
+    }
+
     /// Confirm the prepared melt with custom options.
     ///
     /// This method waits for the payment to complete and returns the finalized melt.
@@ -656,7 +665,7 @@ impl<'a> PreparedMelt<'a> {
     ) -> Result<FinalizedMelt, Error> {
         self.saga
             .wallet
-            .confirm_prepared_melt_with_options(
+            .confirm_prepared_melt_with_options_and_v3_keys(
                 self.saga.operation_id(),
                 self.saga.quote().clone(),
                 self.saga.proofs().clone(),
@@ -665,6 +674,7 @@ impl<'a> PreparedMelt<'a> {
                 self.saga.input_fee_without_swap(),
                 self.metadata,
                 options,
+                self.saga.v3_signing_keys().clone(),
             )
             .await
     }
@@ -1119,7 +1129,7 @@ impl Wallet {
     /// Prepare a melt operation with specific proofs and additional options.
     ///
     /// P2PK/HTLC-locked proofs are signed before being reserved, using
-    /// `options.p2pk_signing_keys` plus any signing keys known to the wallet,
+    /// `options.signing_keys` plus any signing keys known to the wallet,
     /// mirroring how [`receive_proofs`](Wallet::receive_proofs) resolves keys.
     /// HTLC preimages from `options.preimages` are attached to matching
     /// proofs. SIG_ALL-locked proofs are rejected: their witness must commit
@@ -1282,6 +1292,37 @@ impl Wallet {
         metadata: HashMap<String, String>,
         options: MeltConfirmOptions,
     ) -> Result<FinalizedMelt, Error> {
+        self.confirm_prepared_melt_with_options_and_v3_keys(
+            operation_id,
+            quote,
+            proofs,
+            proofs_to_swap,
+            input_fee,
+            input_fee_without_swap,
+            metadata,
+            options,
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Internal method called by `PreparedMelt::confirm_with_options` and `cdk-ffi`
+    /// with ephemeral in-memory v3 signing keys.
+    #[doc(hidden)]
+    #[instrument(skip(self, proofs, proofs_to_swap, metadata, options, v3_signing_keys))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_prepared_melt_with_options_and_v3_keys(
+        &self,
+        operation_id: Uuid,
+        quote: MeltQuote,
+        proofs: Proofs,
+        proofs_to_swap: Proofs,
+        input_fee: Amount,
+        input_fee_without_swap: Amount,
+        metadata: HashMap<String, String>,
+        options: MeltConfirmOptions,
+        v3_signing_keys: HashMap<crate::nuts::PublicKey, crate::nuts::SecretKey>,
+    ) -> Result<FinalizedMelt, Error> {
         // Fetch saga from DB for optimistic locking
         let db_saga = self
             .localstore
@@ -1300,7 +1341,8 @@ impl Wallet {
             input_fee,
             input_fee_without_swap,
             db_saga,
-        );
+        )
+        .with_v3_signing_keys(v3_signing_keys);
 
         let melt_requested = match saga.request_melt_with_options(options).await {
             Ok(melt_requested) => melt_requested,
@@ -1350,6 +1392,36 @@ impl Wallet {
         metadata: HashMap<String, String>,
         options: MeltConfirmOptions,
     ) -> Result<MeltOutcome<'_>, Error> {
+        self.confirm_prepared_melt_prefer_async_with_options_and_v3_keys(
+            operation_id,
+            quote,
+            proofs,
+            proofs_to_swap,
+            input_fee,
+            input_fee_without_swap,
+            metadata,
+            options,
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Internal method called by `cdk-ffi` with ephemeral in-memory v3 signing keys.
+    #[doc(hidden)]
+    #[instrument(skip(self, proofs, proofs_to_swap, metadata, options, v3_signing_keys))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_prepared_melt_prefer_async_with_options_and_v3_keys(
+        &self,
+        operation_id: Uuid,
+        quote: MeltQuote,
+        proofs: Proofs,
+        proofs_to_swap: Proofs,
+        input_fee: Amount,
+        input_fee_without_swap: Amount,
+        metadata: HashMap<String, String>,
+        options: MeltConfirmOptions,
+        v3_signing_keys: HashMap<crate::nuts::PublicKey, crate::nuts::SecretKey>,
+    ) -> Result<MeltOutcome<'_>, Error> {
         let db_saga = self
             .localstore
             .get_saga(&operation_id)
@@ -1367,7 +1439,8 @@ impl Wallet {
             input_fee,
             input_fee_without_swap,
             db_saga,
-        );
+        )
+        .with_v3_signing_keys(v3_signing_keys);
 
         let melt_requested = match saga.request_melt_with_options(options).await {
             Ok(melt_requested) => melt_requested,

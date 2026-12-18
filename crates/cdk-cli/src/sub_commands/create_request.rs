@@ -1,5 +1,6 @@
 use anyhow::Result;
 use cdk::mint_url::MintUrl;
+use cdk::nuts::nut18::PaymentRequestLock;
 use cdk::nuts::{CurrencyUnit, SupportedMethod};
 use cdk::wallet::{payment_request as pr, NostrWaitInfo, WalletRepository};
 use clap::Args;
@@ -14,6 +15,9 @@ pub(super) struct StoredNostrWaitInfo {
     pub(super) mints: Vec<MintUrl>,
     #[serde(default)]
     pub(super) mint_preferred: Option<bool>,
+    /// The request's locking options, enforced when the payment is received
+    #[serde(default)]
+    pub(super) payment_request_lock: Option<PaymentRequestLock>,
 }
 
 impl StoredNostrWaitInfo {
@@ -25,6 +29,7 @@ impl StoredNostrWaitInfo {
 impl From<NostrWaitInfo> for StoredNostrWaitInfo {
     fn from(info: NostrWaitInfo) -> Self {
         Self {
+            payment_request_lock: info.payment_request_lock().cloned(),
             secret_key_hex: info.keys.secret_key().to_secret_hex(),
             relays: info.relays,
             pubkey_hex: info.pubkey.to_hex(),
@@ -84,6 +89,10 @@ pub struct CreateRequestSubCommand {
     /// Use bech32 encoding (CREQ-B)
     #[arg(short, long)]
     bech32: bool,
+    /// NUT-18 nutroot option for payments from v3 keysets, as JSON, eg
+    /// `{"k":"<receiver key hex>","l":["<leaf hex>"],"b":["<key hex>"]}`
+    #[arg(long)]
+    nutroot: Option<String>,
 }
 
 pub async fn create_request(
@@ -106,6 +115,11 @@ pub async fn create_request(
         mints: sub_command_args.mints.clone(),
         mint_preferred: sub_command_args.mint_preferred.then_some(true),
         supported_methods: sub_command_args.supported_methods.clone(),
+        nutroot: sub_command_args
+            .nutroot
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
         ..Default::default()
     };
 
@@ -197,6 +211,7 @@ mod tests {
 
         assert!(info.mints.is_empty());
         assert!(info.mint_preferred.is_none());
+        assert!(info.payment_request_lock.is_none());
     }
 
     #[test]
@@ -219,6 +234,7 @@ mod tests {
             pubkey_hex: "pubkey".to_string(),
             mints,
             mint_preferred,
+            payment_request_lock: None,
         }
     }
 }

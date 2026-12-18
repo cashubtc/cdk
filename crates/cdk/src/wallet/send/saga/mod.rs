@@ -152,6 +152,7 @@ struct SendSplitContext<'a> {
 struct InputFeeCoverageContext<'a> {
     amount: Amount,
     send_fee: Amount,
+    output_send_fee: Amount,
     active_keyset_ids: &'a Vec<Id>,
     keyset_fees: &'a KeysetFeeAndAmounts,
     send_amounts: &'a [Amount],
@@ -183,19 +184,31 @@ fn ensure_selected_proofs_cover_input_fees(
         .collect();
 
     loop {
+        let force_swap = context.force_swap
+            || selected_proofs
+                .iter()
+                .any(|p| crate::wallet::nutroot::needs_v3_swap(p, context.derivation_indices));
+        // When a mandatory swap runs, the recipient receives fresh outputs on
+        // the active output keyset (fee `output_send_fee`), not the input
+        // proofs being swapped (whose fee is already paid as swap input fee).
+        let effective_send_fee = if force_swap {
+            context.output_send_fee
+        } else {
+            context.send_fee
+        };
         let selected_net = selected_proofs_net_after_swap_fees(
             selected_proofs.clone(),
             SendSplitContext {
                 send_amounts: context.send_amounts,
                 amount: context.amount,
-                send_fee: context.send_fee,
+                send_fee: effective_send_fee,
                 keyset_fees: &keyset_fee_map,
-                force_swap: context.force_swap,
+                force_swap,
                 is_exact_or_offline: context.is_exact_or_offline,
             },
         )?;
 
-        if selected_net >= context.amount + context.send_fee {
+        if selected_net >= context.amount + effective_send_fee {
             return Ok(selected_proofs);
         }
 
@@ -203,7 +216,7 @@ fn ensure_selected_proofs_cover_input_fees(
             return Err(Error::InsufficientFunds);
         }
 
-        let shortfall = (context.amount + context.send_fee)
+        let shortfall = (context.amount + effective_send_fee)
             .checked_sub(selected_net)
             .unwrap_or(Amount::ZERO);
         let additional = Wallet::select_proofs_with_derivation_indices(
@@ -231,7 +244,7 @@ fn split_proofs_for_send_respecting_p2pk_locks(
 ) -> Result<super::ProofSplitResult, Error> {
     // When the wallet holds P2PK-locked proofs and passthrough is not opted in, route them
     // through a swap so the token contains fresh, unlocked proofs. The signing key may come
-    // from `SendOptions.p2pk_signing_keys` or be discovered automatically from the wallet
+    // from `SendOptions.signing_keys` or be discovered automatically from the wallet
     // keyring at confirm time; we partition eagerly regardless so that the swap is set up
     // correctly even when only keyring keys will be used.
     //
@@ -619,7 +632,14 @@ impl<'a> SendSaga<'a, Initial> {
         let snapshot = self.wallet.load_keysets_with_active(keyset_policy).await?;
         let keyset_fees = snapshot.fees_and_amounts();
         let all_keysets = &snapshot.keysets;
-        let signable_keyset = snapshot.active_keyset;
+        let signable_keyset = snapshot.active_keyset.and_then(|_| {
+            Wallet::select_active_keyset_info_for_lock(
+                all_keysets.iter().map(|k| k.as_ref()),
+                opts.conditions.is_some(),
+                opts.nutroot.is_some(),
+            )
+            .cloned()
+        });
 
         let basis = match signable_keyset {
             Ok(keyset) => SplitBasis {
@@ -641,7 +661,12 @@ impl<'a> SendSaga<'a, Initial> {
         };
 
         let active_keyset_ids = active_keyset_ids(all_keysets);
-
+        if let Some(request) = &opts.nutroot {
+            if let Some(verdict) = basis.unsignable {
+                return Err(verdict);
+            }
+            self.wallet.validate_nutroot_lock(basis.id, request).await?;
+        }
         let fee_and_amounts = keyset_fees
             .get(&basis.id)
             .cloned()
@@ -665,14 +690,34 @@ impl<'a> SendSaga<'a, Initial> {
         // surfaces a clean InsufficientFunds error if nothing else is available.
         if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
             available_proofs =
-                filter_signable_proofs(self.wallet, available_proofs, &opts.p2pk_signing_keys)
-                    .await?;
+                filter_signable_proofs(self.wallet, available_proofs, &opts.signing_keys).await?;
             if opts.send_kind.is_offline() {
                 available_proofs.retain(|proof| !crate::wallet::util::is_p2pk_locked(proof));
             }
         }
+        // Exclude v3 proofs whose signing key is unavailable (e.g. external
+        // receiver-keyed proofs left Unspent after a cancelled explicit melt),
+        // so selection uses spendable seed-derived proofs instead of failing
+        // at confirmation time.
+        available_proofs = self
+            .wallet
+            .filter_spendable_v3_proofs(available_proofs, &derivation_indices, &opts.signing_keys)
+            .await?;
 
-        let mut force_swap = false;
+        // Unswept non-bearer or external Check-2 v3 proofs MUST be swept before
+        // sending (NUT-10), so they cannot be sent offline.
+        if opts.send_kind.is_offline() {
+            available_proofs
+                .retain(|proof| !crate::wallet::nutroot::needs_v3_swap(proof, &derivation_indices));
+        }
+
+        // A nutroot send locks fresh secrets, so it always swaps (online).
+        let mut force_swap = opts.nutroot.is_some();
+        if force_swap && opts.send_kind.is_offline() {
+            return Err(Error::Custom(
+                "A nutroot-locked send needs a swap and cannot be offline".to_string(),
+            ));
+        }
         let available_sum = available_proofs.total_amount()?;
         if available_sum < amount {
             if opts.conditions.is_none() || opts.send_kind.is_offline() {
@@ -684,13 +729,18 @@ impl<'a> SendSaga<'a, Initial> {
                     self.wallet.selectable_proofs(Some(vec![])).await?;
 
                 if opts.p2pk_locked_proof_send_mode == P2PKLockedProofSendMode::Swap {
-                    available_proofs = filter_signable_proofs(
-                        self.wallet,
+                    available_proofs =
+                        filter_signable_proofs(self.wallet, available_proofs, &opts.signing_keys)
+                            .await?;
+                }
+                available_proofs = self
+                    .wallet
+                    .filter_spendable_v3_proofs(
                         available_proofs,
-                        &opts.p2pk_signing_keys,
+                        &derivation_indices,
+                        &opts.signing_keys,
                     )
                     .await?;
-                }
             }
         }
 
@@ -702,7 +752,6 @@ impl<'a> SendSaga<'a, Initial> {
         } else {
             (amount.split(&fee_and_amounts)?, Amount::ZERO)
         };
-
         let keyset_fee_map: HashMap<Id, u64> = keyset_fees
             .iter()
             .map(|(key, values)| (*key, values.fee()))
@@ -748,7 +797,14 @@ impl<'a> SendSaga<'a, Initial> {
                 };
 
                 let tried_all = selected_proofs.len() == available_proofs.len();
-                match pricing.split_covering_redemption_fee(&selected_proofs) {
+                let selection_pricing = SendPricing {
+                    force_swap: pricing.force_swap
+                        || selected_proofs
+                            .iter()
+                            .any(|p| crate::wallet::nutroot::needs_v3_swap(p, &derivation_indices)),
+                    ..pricing
+                };
+                match selection_pricing.split_covering_redemption_fee(&selected_proofs) {
                     Ok(priced) => break priced,
                     Err(Error::InsufficientFunds) if !tried_all => {
                         let input_fee = fee_metadata
@@ -774,7 +830,12 @@ impl<'a> SendSaga<'a, Initial> {
                 && available_proofs
                     .iter()
                     .any(crate::wallet::util::is_p2pk_locked);
-            let proof_pool = may_swap_p2pk_locked.then(|| available_proofs.clone());
+            let may_swap_non_bearer_v3 = !opts.send_kind.is_offline()
+                && available_proofs
+                    .iter()
+                    .any(|p| crate::wallet::nutroot::needs_v3_swap(p, &derivation_indices));
+            let proof_pool =
+                (may_swap_p2pk_locked || may_swap_non_bearer_v3).then(|| available_proofs.clone());
             let selection_amount = amount
                 .checked_add(send_amounts.1)
                 .ok_or(Error::AmountOverflow)?;
@@ -806,6 +867,7 @@ impl<'a> SendSaga<'a, Initial> {
                     InputFeeCoverageContext {
                         amount,
                         send_fee: selection_send_fee,
+                        output_send_fee: send_amounts.1,
                         active_keyset_ids: &active_keyset_ids,
                         keyset_fees: &keyset_fees,
                         send_amounts: &send_amounts.0,
@@ -817,6 +879,10 @@ impl<'a> SendSaga<'a, Initial> {
             }
 
             let selected_total = selected_proofs.total_amount()?;
+            let force_swap = force_swap
+                || selected_proofs
+                    .iter()
+                    .any(|p| crate::wallet::nutroot::needs_v3_swap(p, &derivation_indices));
             if selected_total != amount + selection_send_fee {
                 match opts.send_kind {
                     SendKind::OfflineExact => return Err(Error::InsufficientFunds),
@@ -829,7 +895,11 @@ impl<'a> SendSaga<'a, Initial> {
                 }
             }
 
-            pricing.split_for_options(selected_proofs)?
+            let selection_pricing = SendPricing {
+                force_swap,
+                ..pricing
+            };
+            selection_pricing.split_for_options(selected_proofs)?
         };
 
         self.reserve_prepared(amount, opts, basis, send_fee, split_result)
@@ -870,6 +940,7 @@ impl<'a> SendSaga<'a, Initial> {
         proof_ys.extend(split_result.proofs_to_send.ys()?);
 
         let memo_text = opts.memo.as_ref().map(|m| m.memo.clone());
+        let include_memo = opts.memo.as_ref().is_some_and(|m| m.include_memo);
         let saga = WalletSaga::new(
             self.state_data.operation_id,
             WalletSagaState::Send(SendSagaState::ProofsReserved),
@@ -879,6 +950,9 @@ impl<'a> SendSaga<'a, Initial> {
             OperationData::Send(SendOperationData {
                 amount,
                 memo: memo_text.clone(),
+                include_memo,
+                fee: Some(split_result.swap_fee + send_fee),
+                metadata: opts.metadata.clone(),
                 counter_start: None,
                 counter_end: None,
                 token: None,
@@ -1019,6 +1093,24 @@ impl<'a> SendSaga<'a, Prepared> {
         let swap_fee = self.state_data.swap_fee;
         let send_fee = self.state_data.send_fee;
 
+        // When reconstructed via `SendSaga::from_prepared` (used by
+        // `PreparedSend::confirm`), the compensation queue starts empty.
+        // Register reservation rollback so a definitive failure during confirm
+        // reverts proofs from `Reserved` back to `Unspent` and deletes the saga.
+        if self.compensations.is_empty() {
+            let mut reserved_ys = proofs_to_swap.ys()?;
+            reserved_ys.extend(proofs_to_send.ys()?);
+            add_compensation(
+                &mut self.compensations,
+                Box::new(RevertProofReservation {
+                    localstore: self.wallet.localstore.clone(),
+                    proof_ys: reserved_ys,
+                    saga_id: operation_id,
+                }),
+            )
+            .await;
+        }
+
         tracing::info!("Confirming prepared send for operation {}", operation_id);
 
         if !proofs_to_send.is_empty() {
@@ -1057,12 +1149,9 @@ impl<'a> SendSaga<'a, Prepared> {
                 if sig_flag == SigFlag::SigAll {
                     return Err(crate::nuts::nut11::Error::SigAllNotSupportedHere.into());
                 }
-                let keys = merge_keyring_keys(
-                    self.wallet,
-                    &final_proofs_to_send,
-                    &options.p2pk_signing_keys,
-                )
-                .await?;
+                let keys =
+                    merge_keyring_keys(self.wallet, &final_proofs_to_send, &options.signing_keys)
+                        .await?;
                 if !keys.is_empty() {
                     crate::wallet::util::sign_proofs(&mut final_proofs_to_send, &keys)?;
                 }
@@ -1081,13 +1170,20 @@ impl<'a> SendSaga<'a, Prepared> {
                 tracing::debug!("Swapping proofs; swap_amount={:?}", swap_amount);
 
                 let keys =
-                    merge_keyring_keys(self.wallet, &proofs_to_swap, &options.p2pk_signing_keys)
-                        .await?;
+                    merge_keyring_keys(self.wallet, &proofs_to_swap, &options.signing_keys).await?;
                 if !keys.is_empty() {
                     crate::wallet::util::sign_proofs(&mut proofs_to_swap, &keys)?;
                 }
 
-                let keyset_id = self.wallet.active_keyset().await?.id;
+                let keyset_id = self
+                    .wallet
+                    .active_keyset_for_lock_with_policy(
+                        options.conditions.is_some(),
+                        options.nutroot.is_some(),
+                        Default::default(),
+                    )
+                    .await?
+                    .id;
 
                 // Capture counter start before swap
                 counter_start = Some(
@@ -1097,15 +1193,66 @@ impl<'a> SendSaga<'a, Prepared> {
                         .await?,
                 );
 
+                // Persist any confirm-time memo override and exact fee accounting
+                // on the parent send saga BEFORE running the child swap, so crash
+                // recovery produces the exact same token memo and transaction record.
+                let effective_memo = options.memo.clone().or_else(|| memo.clone());
+                let mut parent_saga = self.state_data.saga.clone();
+                if let OperationData::Send(ref mut send_data) = parent_saga.data {
+                    let desired_memo = effective_memo.as_ref().map(|m| m.memo.clone());
+                    let desired_include = effective_memo.as_ref().is_some_and(|m| m.include_memo);
+                    if send_data.memo != desired_memo
+                        || send_data.include_memo != desired_include
+                        || send_data.fee != Some(total_send_fee)
+                        || send_data.metadata != options.metadata
+                    {
+                        send_data.memo = desired_memo;
+                        send_data.include_memo = desired_include;
+                        send_data.fee = Some(total_send_fee);
+                        send_data.metadata = options.metadata.clone();
+                        parent_saga.version = parent_saga.version.wrapping_add(1);
+                        if !self
+                            .wallet
+                            .localstore
+                            .update_saga(parent_saga.clone())
+                            .await?
+                        {
+                            return Err(Error::ConcurrentUpdate);
+                        }
+                        self.state_data.saga = parent_saga;
+                    }
+                }
+
+                let v3_spends: crate::wallet::nutroot::V3Spends = if proofs_to_swap
+                    .iter()
+                    .any(|p| p.keyset_id.get_version() == KeySetVersion::Version02)
+                {
+                    let all_signing_keys = self
+                        .wallet
+                        .wallet_and_caller_signing_keys(&options.signing_keys)
+                        .await?;
+                    self.wallet
+                        .resolve_v3_input_keys(&proofs_to_swap, &all_signing_keys)
+                        .await?
+                        .into_iter()
+                        .map(|(point, key)| (point, crate::wallet::nutroot::V3Spend::KeyPath(key)))
+                        .collect()
+                } else {
+                    Default::default()
+                };
+
                 if let Some(swapped_proofs) = self
                     .wallet
-                    .swap_no_reserve(
+                    .swap_no_reserve_with_v3_spends(
+                        self.state_data.operation_id,
                         Some(swap_amount),
                         SplitTarget::None,
                         proofs_to_swap,
                         options.conditions.clone(),
                         false,
                         options.use_p2bk,
+                        options.nutroot.clone(),
+                        v3_spends,
                     )
                     .await?
                 {
@@ -1125,6 +1272,29 @@ impl<'a> SendSaga<'a, Prepared> {
                 return Err(Error::InsufficientFunds);
             }
 
+            // Prepare the outgoing token proofs BEFORE marking proofs PendingSpent
+            // or recording the transaction, so a key-resolution failure reverts
+            // cleanly from Reserved to Unspent.
+            // v3 proofs travel with their spend info: nutroot sends carry the
+            // receiver-targeted spend info constructed by the swap, while
+            // bearer sends hand over each proof's bearer `k` (NUT-00).
+            let token_proofs = if options.nutroot.is_some() {
+                final_proofs_to_send
+                    .iter()
+                    .cloned()
+                    .map(|mut proof| {
+                        if proof.keyset_id.get_version() == KeySetVersion::Version02 {
+                            proof.witness = None;
+                        }
+                        proof
+                    })
+                    .collect()
+            } else {
+                self.wallet
+                    .with_bearer_spend_info(&final_proofs_to_send)
+                    .await?
+            };
+
             let sent_ys = final_proofs_to_send.ys()?;
             self.wallet
                 .localstore
@@ -1132,8 +1302,13 @@ impl<'a> SendSaga<'a, Prepared> {
                 .await?;
 
             let send_memo = options.memo.clone().or(memo);
-            let token_memo =
-                send_memo.and_then(|m| if m.include_memo { Some(m.memo) } else { None });
+            let token_memo = send_memo.as_ref().and_then(|m| {
+                if m.include_memo {
+                    Some(m.memo.clone())
+                } else {
+                    None
+                }
+            });
 
             self.wallet
                 .localstore
@@ -1158,7 +1333,7 @@ impl<'a> SendSaga<'a, Prepared> {
 
             let token = Token::new(
                 self.wallet.mint_url.clone(),
-                final_proofs_to_send.clone(),
+                token_proofs,
                 token_memo,
                 self.wallet.unit.clone(),
             );
@@ -1166,7 +1341,10 @@ impl<'a> SendSaga<'a, Prepared> {
             let mut saga = self.state_data.saga.clone();
             saga.data = OperationData::Send(SendOperationData {
                 amount,
-                memo: options.memo.as_ref().map(|m| m.memo.clone()),
+                memo: send_memo.as_ref().map(|m| m.memo.clone()),
+                include_memo: send_memo.as_ref().is_some_and(|m| m.include_memo),
+                fee: Some(total_send_fee),
+                metadata: options.metadata.clone(),
                 counter_start,
                 counter_end,
                 token: Some(token.to_string()),
@@ -1267,12 +1445,14 @@ impl<'a> SendSaga<'a, TokenCreated> {
         let swap_result = self
             .wallet
             .swap_no_reserve(
+                self.state_data.operation_id,
                 None, // Swap all
                 SplitTarget::default(),
                 self.state_data.proofs.clone(),
                 None,
                 false,
                 false,
+                None,
             )
             .await;
 
@@ -1632,6 +1812,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: Some(vec![proof.clone()]),
+                ..Default::default()
             }),
         );
         db.add_saga(saga_record).await.unwrap();
@@ -1755,6 +1936,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                ..Default::default()
             }),
         );
         db.add_saga(saga_record.clone()).await.unwrap();
@@ -1948,6 +2130,7 @@ mod tests {
             InputFeeCoverageContext {
                 amount: Amount::from(63),
                 send_fee: Amount::ZERO,
+                output_send_fee: Amount::ZERO,
                 active_keyset_ids: &active_keyset_ids,
                 keyset_fees: &keyset_fees,
                 send_amounts: &send_amounts,
@@ -1983,6 +2166,7 @@ mod tests {
             InputFeeCoverageContext {
                 amount: Amount::from(63),
                 send_fee: Amount::ZERO,
+                output_send_fee: Amount::ZERO,
                 active_keyset_ids: &active_keyset_ids,
                 keyset_fees: &keyset_fees,
                 send_amounts: &send_amounts,
@@ -2014,6 +2198,7 @@ mod tests {
             InputFeeCoverageContext {
                 amount: Amount::from(10),
                 send_fee: Amount::ZERO,
+                output_send_fee: Amount::ZERO,
                 active_keyset_ids: &active_keyset_ids,
                 keyset_fees: &keyset_fees,
                 send_amounts: &send_amounts,
@@ -2771,5 +2956,42 @@ mod tests {
             .await
             .unwrap();
         assert!(reserved.is_empty());
+    }
+
+    /// A 16-sat proof with a 1-sat input fee on an old keyset funding a 15-sat
+    /// `include_fee = true` mandatory swap onto a zero-fee active output keyset
+    /// must use the output keyset's fee (0), not double-count the old keyset's
+    /// 1-sat fee as both swap fee and recipient fee (R5-3).
+    #[test]
+    fn test_mandatory_swap_uses_output_send_fee_not_old_keyset_fee() {
+        let old_keyset_id = test_keyset_id();
+        let selected_proofs = vec![test_proof(old_keyset_id, 16)];
+        let active_keyset_ids = vec![old_keyset_id];
+        let keyset_fees = keyset_fees_with_ppk(1000);
+        let send_amounts = vec![
+            Amount::from(8),
+            Amount::from(4),
+            Amount::from(2),
+            Amount::from(1),
+        ];
+
+        let selected = ensure_selected_proofs_cover_input_fees(
+            selected_proofs.clone(),
+            selected_proofs,
+            InputFeeCoverageContext {
+                amount: Amount::from(15),
+                send_fee: Amount::from(1),     // old keyset provisional fee
+                output_send_fee: Amount::ZERO, // zero-fee active output keyset
+                active_keyset_ids: &active_keyset_ids,
+                keyset_fees: &keyset_fees,
+                send_amounts: &send_amounts,
+                force_swap: true,
+                is_exact_or_offline: false,
+                derivation_indices: &HashMap::new(),
+            },
+        )
+        .expect("16-sat input with 1-sat swap fee covers 15-sat send onto zero-fee keyset");
+
+        assert_eq!(selected.total_amount().unwrap(), Amount::from(16));
     }
 }

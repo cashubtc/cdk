@@ -274,6 +274,33 @@ impl Wallet {
             .collect())
     }
 
+    /// Returns the encoded token for a pending send operation, if available.
+    ///
+    /// Useful for redelivering a token whose transport delivery failed (for
+    /// example, a receiver-keyed Nutroot payment request token that the sender
+    /// cannot reclaim via [`Self::revoke_send`]).
+    #[instrument(skip(self))]
+    pub async fn get_pending_send_token(&self, operation_id: Uuid) -> Result<Option<Token>, Error> {
+        let Some(saga_record) = self.localstore.get_saga(&operation_id).await? else {
+            return Ok(None);
+        };
+        if saga_record.mint_url != self.mint_url || saga_record.unit != self.unit {
+            return Ok(None);
+        }
+        if let cdk_common::wallet::WalletSagaState::Send(
+            cdk_common::wallet::SendSagaState::TokenCreated,
+        ) = saga_record.state
+        {
+            if let cdk_common::wallet::OperationData::Send(data) = saga_record.data {
+                return data
+                    .token
+                    .map(|encoded| encoded.parse::<Token>().map_err(Error::from))
+                    .transpose();
+            }
+        }
+        Ok(None)
+    }
+
     /// Reclaims funds by swapping proofs back to the wallet.
     #[instrument(skip(self))]
     pub async fn revoke_send(&self, operation_id: Uuid) -> Result<Amount, Error> {

@@ -85,6 +85,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         )
     }

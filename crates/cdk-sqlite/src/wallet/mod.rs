@@ -842,4 +842,61 @@ mod tests {
         drop(conn);
         drop(db);
     }
+
+    #[tokio::test]
+    async fn get_proofs_malformed_spend_info_returns_error() {
+        use cdk_common::mint_url::MintUrl;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, SecretKey};
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::Amount;
+
+        let path = std::env::temp_dir().join(format!(
+            "cdk-malformed-spend-info-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let db = WalletSqliteDatabase::new(&path).await.expect("open db");
+        let conn = sqlite_thin::Connection::open(&path).expect("open raw sqlite");
+
+        let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");
+        let keyset_id = Id::from_str("00deadbeef123456").expect("keyset id");
+        let proof = Proof::new(
+            Amount::from(64),
+            keyset_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let proof_info = ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Sat)
+            .expect("proof info");
+
+        db.update_proofs(vec![proof_info.clone()], vec![])
+            .await
+            .expect("insert proof");
+
+        conn.execute(
+            "UPDATE proof SET spend_info = 'not-valid-json' WHERE y = ?1",
+            [proof_info.y.to_bytes().to_vec()],
+        )
+        .expect("corrupt spend_info");
+
+        let result = db
+            .get_proofs(
+                Some(mint_url),
+                Some(CurrencyUnit::Sat),
+                Some(vec![State::Unspent]),
+                None,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "malformed spend_info JSON must return a database error instead of silently becoming None"
+        );
+        assert!(
+            db.get_proofs_by_ys(vec![proof_info.y]).await.is_err(),
+            "get_proofs_by_ys must also surface malformed spend_info JSON errors"
+        );
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 }

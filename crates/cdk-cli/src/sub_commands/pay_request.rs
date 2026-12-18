@@ -127,7 +127,8 @@ pub async fn pay_request(
         }) => Err(anyhow!(
             "Payment token was created but delivery failed: {source}. \
              Pending send operation: {operation_id}. Do not pay the request again; \
-             reclaim it with Wallet::revoke_send if the receiver has not claimed it."
+             run `cdk-cli pending-send-token {operation_id}` to retrieve the token \
+             for manual redelivery."
         )),
         Err(error) => Err(anyhow!(error.to_string())),
     }
@@ -164,6 +165,7 @@ mod tests {
             description: None,
             transports: vec![],
             nut10: None,
+            nutroot: None,
         };
         let sub_command_args = PayRequestSubCommand {
             payment_request,

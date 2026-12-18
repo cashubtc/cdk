@@ -24,6 +24,121 @@ use cdk::Amount;
 use cdk_fake_wallet::create_fake_invoice;
 use cdk_integration_tests::init_pure_tests::*;
 
+/// Outputs on v3 keyset `keyset_id` whose spend keys are not kept
+///
+/// `PreMintSecrets::random` refuses v3 keysets; these tests only need the
+/// blinded messages.
+fn v3_outputs(keyset_id: Id, amount: Amount) -> PreMintSecrets {
+    let amounts = amount
+        .split_targeted(
+            &SplitTarget::default(),
+            &(0, (0..32).map(|i| 1u64 << i).collect::<Vec<_>>()).into(),
+        )
+        .unwrap();
+    let secrets = amounts
+        .iter()
+        .map(|_| cashu::secret::Secret::generate_v3().0)
+        .collect();
+    PreMintSecrets::from_secrets(keyset_id, amounts, secrets).unwrap()
+}
+
+/// A script-path witness commits to the outputs, and a rejected mutation
+/// leaves both the proofs and the originally authorized swap usable.
+#[tokio::test]
+async fn test_v3_script_path_swap_binds_outputs() {
+    use cashu::nuts::nut10::nutroot::{
+        merkle_path, script_digest, sign_digest, Control, Leaf, NutrootWitness,
+    };
+    use cashu::nuts::nut18::NutrootOption;
+    use cdk::wallet::SendOptions;
+
+    let mint = create_and_start_v3_test_mint().await.unwrap();
+    let wallet = create_test_wallet_for_mint(mint.clone()).await.unwrap();
+    fund_wallet(&wallet, 32, None).await.unwrap();
+    let receiver = SecretKey::generate();
+    let request = NutrootOption {
+        k: SecretKey::generate().public_key(),
+        l: Some(vec![Leaf::Threshold {
+            n: 1,
+            keys: vec![receiver.public_key()],
+        }
+        .to_leaf_bytes()
+        .unwrap()]),
+        b: None,
+    };
+    let token = wallet
+        .prepare_send(
+            Amount::from(16),
+            SendOptions {
+                nutroot: Some(request),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .confirm(None)
+        .await
+        .unwrap();
+    let keyset = mint.pubkeys().keysets.first().unwrap().clone();
+    let infos = vec![cashu::KeySetInfo {
+        id: keyset.id,
+        unit: keyset.unit,
+        active: true,
+        input_fee_ppk: keyset.input_fee_ppk,
+        final_expiry: keyset.final_expiry,
+    }];
+    let proofs = token.proofs(&infos).unwrap();
+    let spend_info: Vec<_> = proofs
+        .iter()
+        .map(|proof| proof.spend_info.clone().unwrap())
+        .collect();
+    let outputs = v3_outputs(keyset.id, Amount::from(16));
+    let mut swap = SwapRequest::new(proofs, outputs.blinded_messages());
+    let transaction = swap.transaction().unwrap();
+    for (index, proof) in swap.inputs_mut().iter_mut().enumerate() {
+        let info = &spend_info[index];
+        let tree = info.tree.as_ref().unwrap();
+        let witness = NutrootWitness {
+            signatures: vec![sign_digest(
+                &receiver,
+                &script_digest(&transaction.input_digest(index).unwrap(), &tree[0].hash()),
+            )],
+            leaf: Some(tree[0].clone()),
+            control: Some(Control {
+                internal_key: info.internal_key.unwrap(),
+                path: merkle_path(tree, 0).unwrap(),
+            }),
+            preimage: None,
+        };
+        proof.witness = Some(witness.into());
+    }
+    let mut changed = swap.clone();
+    let other = v3_outputs(keyset.id, Amount::from(16));
+    // Retain the authorized witnesses while replacing the output commitments.
+    changed = SwapRequest::new(changed.inputs().clone(), other.blinded_messages());
+    assert!(matches!(
+        mint.process_swap_request(changed).await,
+        Err(cdk_common::Error::SignatureMissingOrInvalid)
+    ));
+    let response = mint.process_swap_request(swap.clone()).await.unwrap();
+    assert_eq!(response.signatures.len(), outputs.blinded_messages().len());
+    let states = mint
+        .check_state(&cashu::CheckStateRequest {
+            ys: swap.inputs().ys().unwrap(),
+        })
+        .await
+        .unwrap();
+    for (index, state) in states.states.iter().enumerate() {
+        assert_eq!(state.state, State::Spent);
+        assert_eq!(
+            state.input_digest,
+            Some(transaction.input_digest(index).unwrap())
+        );
+        assert_eq!(state.witness, swap.inputs()[index].witness);
+    }
+    mint.stop().await.unwrap();
+}
+
 /// Helper to get the active keyset ID from a mint
 async fn get_keyset_id(mint: &Mint) -> Id {
     let keys = mint.pubkeys().keysets.first().unwrap().clone();
@@ -1757,4 +1872,138 @@ async fn test_wallet_multi_keyset_counter_updates() {
     // 3. The keyset_counter table correctly handles counters for different keysets independently
     // 4. The database upsert logic in increment_keyset_counter works for multiple keysets
     // 5. Total issued and redeemed are tracked correctly per keyset during multi-keyset swaps
+}
+
+#[tokio::test]
+async fn test_v3_wallet_swap_send_proofs_carry_bearer_spend_info() {
+    use cdk::nuts::Token;
+    use cdk::wallet::{ReceiveOptions, SendOptions};
+
+    setup_tracing();
+    let mint = create_and_start_v3_test_mint().await.expect("v3 mint");
+    let alice = create_test_wallet_for_mint(mint.clone()).await.unwrap();
+    let carol = create_test_wallet_for_mint(mint.clone()).await.unwrap();
+
+    fund_wallet(
+        &alice,
+        64,
+        Some(SplitTarget::Values(vec![Amount::from(64)])),
+    )
+    .await
+    .expect("fund alice");
+
+    // 1. Direct `Wallet::swap(Some(amount), ...)` returns unlocked v3 `send_proofs`
+    // with bearer `spend_info` so a caller-built `Token::new` is spendable by the
+    // recipient, while `localstore` keeps `spend_info: None` on seed-derived proofs.
+    let inputs = alice.get_unspent_proofs().await.unwrap();
+    let send_proofs = alice
+        .swap(
+            Some(Amount::from(20)),
+            SplitTarget::default(),
+            inputs,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("v3 swap")
+        .expect("send proofs");
+
+    assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(20));
+    assert!(send_proofs.iter().all(|p| p
+        .spend_info
+        .as_ref()
+        .and_then(|si| si.k.as_ref())
+        .is_some()));
+    assert!(send_proofs.iter().all(|p| p.witness.is_none()));
+    assert_eq!(alice.total_balance().await.unwrap(), Amount::from(44));
+
+    let stored = alice
+        .localstore
+        .get_proofs(
+            None,
+            None,
+            Some(vec![State::Reserved, State::Unspent]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(stored.iter().all(|info| info.proof.spend_info.is_none()));
+
+    let token = Token::new(
+        alice.mint_url.clone(),
+        send_proofs,
+        None,
+        alice.unit.clone(),
+    );
+    let received = carol
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("carol receives token built from Wallet::swap");
+    assert_eq!(received, Amount::from(20));
+    assert_eq!(carol.total_balance().await.unwrap(), Amount::from(20));
+
+    // 2. If the sender decides not to send the reserved swap outputs and calls
+    // `unreserve_proofs`, they return to the spendable balance and spend cleanly.
+    let remaining_inputs = alice.get_unspent_proofs().await.unwrap();
+    let cancelled_send_proofs = alice
+        .swap(
+            Some(Amount::from(12)),
+            SplitTarget::default(),
+            remaining_inputs,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("second v3 swap")
+        .expect("send proofs");
+    assert_eq!(alice.total_balance().await.unwrap(), Amount::from(32));
+
+    alice
+        .unreserve_proofs(cancelled_send_proofs.ys().unwrap())
+        .await
+        .expect("unreserve swap outputs");
+    assert_eq!(alice.total_balance().await.unwrap(), Amount::from(44));
+
+    let follow_up_token = alice
+        .prepare_send(Amount::from(44), SendOptions::default())
+        .await
+        .expect("prepare send using unreserved proofs")
+        .confirm(None)
+        .await
+        .expect("confirm send");
+    let received_more = carol
+        .receive(&follow_up_token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("carol receives follow-up send");
+    assert_eq!(received_more, Amount::from(44));
+
+    // 3. Melt swap-before-melt (`swap_no_reserve`) keeps `spend_info: None` in `localstore`.
+    let invoice = create_fake_invoice(10_000, String::new());
+    let melt_quote = carol
+        .melt_quote(PaymentMethod::BOLT11, invoice.to_string(), None, None)
+        .await
+        .expect("melt quote");
+    let melted = carol
+        .prepare_melt(&melt_quote.id, HashMap::new())
+        .await
+        .expect("prepare melt")
+        .confirm()
+        .await
+        .expect("confirm melt");
+    assert_eq!(melted.amount(), Amount::from(10));
+    let carol_stored = carol
+        .localstore
+        .get_proofs(
+            None,
+            None,
+            Some(vec![State::Unspent, State::Pending, State::Reserved]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(carol_stored
+        .iter()
+        .all(|info| info.proof.spend_info.is_none()));
 }

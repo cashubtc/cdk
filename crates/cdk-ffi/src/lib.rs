@@ -87,7 +87,7 @@ mod tests {
         assert!(!options.include_fee);
         assert!(options.max_proofs.is_none());
         assert!(options.metadata.is_empty());
-        assert!(options.p2pk_signing_keys.is_empty());
+        assert!(options.signing_keys.is_empty());
         assert_eq!(
             options.p2pk_locked_proof_send_mode,
             P2PKLockedProofSendMode::Swap
@@ -98,7 +98,7 @@ mod tests {
     fn test_receive_options_default() {
         let options = ReceiveOptions::default();
         assert!(matches!(options.amount_split_target, SplitTarget::None));
-        assert!(options.p2pk_signing_keys.is_empty());
+        assert!(options.signing_keys.is_empty());
         assert!(options.preimages.is_empty());
         assert!(options.metadata.is_empty());
     }
@@ -213,8 +213,9 @@ mod tests {
             max_proofs: Some(10),
             metadata,
             use_p2bk: false,
-            p2pk_signing_keys: Vec::new(),
+            signing_keys: Vec::new(),
             p2pk_locked_proof_send_mode: P2PKLockedProofSendMode::Swap,
+            nutroot: None,
         };
 
         assert!(options.memo.is_some());
@@ -244,16 +245,19 @@ mod tests {
             amount_split_target: SplitTarget::Values {
                 amounts: vec![Amount::new(100), Amount::new(200)],
             },
-            p2pk_signing_keys: vec![secret_key],
+            signing_keys: vec![secret_key],
             preimages: vec!["preimage1".to_string(), "preimage2".to_string()],
             metadata,
+            v3_min_refund_horizon: None,
+            payment_request_lock: None,
+            v3_script_path: false,
         };
 
         assert!(matches!(
             options.amount_split_target,
             SplitTarget::Values { .. }
         ));
-        assert_eq!(options.p2pk_signing_keys.len(), 1);
+        assert_eq!(options.signing_keys.len(), 1);
         assert_eq!(options.preimages.len(), 2);
         assert!(!options.metadata.is_empty());
     }
@@ -262,11 +266,14 @@ mod tests {
     fn test_receive_options_invalid_secret_key_returns_error() {
         let options = ReceiveOptions {
             amount_split_target: SplitTarget::None,
-            p2pk_signing_keys: vec![SecretKey {
+            signing_keys: vec![SecretKey {
                 hex: "z".repeat(64),
             }],
             preimages: Vec::new(),
             metadata: Default::default(),
+            v3_min_refund_horizon: None,
+            payment_request_lock: None,
+            v3_script_path: false,
         };
 
         let result: Result<cdk::wallet::ReceiveOptions, _> = options.try_into();
@@ -277,7 +284,7 @@ mod tests {
     #[test]
     fn test_send_options_invalid_secret_key_returns_error() {
         let options = SendOptions {
-            p2pk_signing_keys: vec![SecretKey {
+            signing_keys: vec![SecretKey {
                 hex: "z".repeat(64),
             }],
             ..Default::default()
@@ -304,11 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn test_send_options_json_preserves_p2pk_signing_keys() {
+    fn test_send_options_json_preserves_signing_keys() {
         let secret_hex =
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string();
         let options = SendOptions {
-            p2pk_signing_keys: vec![SecretKey {
+            signing_keys: vec![SecretKey {
                 hex: secret_hex.clone(),
             }],
             ..Default::default()
@@ -319,20 +326,20 @@ mod tests {
         let debug = format!("{:?}", options);
 
         assert!(to_json.contains(&secret_hex));
-        assert!(to_json.contains("p2pk_signing_keys"));
+        assert!(to_json.contains("signing_keys"));
         assert!(encoded.contains(&secret_hex));
-        assert!(encoded.contains("p2pk_signing_keys"));
+        assert!(encoded.contains("signing_keys"));
         assert!(!debug.contains(&secret_hex));
         assert!(debug.contains("[REDACTED]"));
 
         let decoded = crate::types::wallet::decode_send_options(encoded).unwrap();
 
-        assert_eq!(decoded.p2pk_signing_keys.len(), 1);
-        assert_eq!(decoded.p2pk_signing_keys[0].hex, secret_hex);
+        assert_eq!(decoded.signing_keys.len(), 1);
+        assert_eq!(decoded.signing_keys[0].hex, secret_hex);
     }
 
     #[test]
-    fn test_send_options_json_still_decodes_p2pk_signing_keys() {
+    fn test_send_options_json_still_decodes_the_former_signing_keys_name() {
         let secret_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let json = format!(
             r#"{{
@@ -352,8 +359,8 @@ mod tests {
 
         let options = crate::types::wallet::decode_send_options(json).unwrap();
 
-        assert_eq!(options.p2pk_signing_keys.len(), 1);
-        assert_eq!(options.p2pk_signing_keys[0].hex, secret_hex);
+        assert_eq!(options.signing_keys.len(), 1);
+        assert_eq!(options.signing_keys[0].hex, secret_hex);
         assert_eq!(
             options.p2pk_locked_proof_send_mode,
             P2PKLockedProofSendMode::SignAndSend
@@ -361,11 +368,11 @@ mod tests {
     }
 
     #[test]
-    fn test_receive_options_json_preserves_p2pk_signing_keys() {
+    fn test_receive_options_json_preserves_signing_keys() {
         let secret_hex =
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string();
         let options = ReceiveOptions {
-            p2pk_signing_keys: vec![SecretKey {
+            signing_keys: vec![SecretKey {
                 hex: secret_hex.clone(),
             }],
             ..Default::default()
@@ -376,16 +383,16 @@ mod tests {
         let debug = format!("{:?}", options);
 
         assert!(to_json.contains(&secret_hex));
-        assert!(to_json.contains("p2pk_signing_keys"));
+        assert!(to_json.contains("signing_keys"));
         assert!(encoded.contains(&secret_hex));
-        assert!(encoded.contains("p2pk_signing_keys"));
+        assert!(encoded.contains("signing_keys"));
         assert!(!debug.contains(&secret_hex));
         assert!(debug.contains("[REDACTED]"));
 
         let decoded = crate::types::wallet::decode_receive_options(encoded).unwrap();
 
-        assert_eq!(decoded.p2pk_signing_keys.len(), 1);
-        assert_eq!(decoded.p2pk_signing_keys[0].hex, secret_hex);
+        assert_eq!(decoded.signing_keys.len(), 1);
+        assert_eq!(decoded.signing_keys[0].hex, secret_hex);
     }
 
     #[test]
@@ -403,7 +410,7 @@ mod tests {
 
         let options = crate::types::wallet::decode_send_options(json.to_string()).unwrap();
 
-        assert!(options.p2pk_signing_keys.is_empty());
+        assert!(options.signing_keys.is_empty());
         assert_eq!(
             options.p2pk_locked_proof_send_mode,
             P2PKLockedProofSendMode::Swap
@@ -424,6 +431,7 @@ mod tests {
                 r: "b".repeat(64),
             }),
             p2pk_e: None,
+            spend_info: None,
         };
 
         let result: Result<cdk::nuts::Proof, _> = proof.try_into();

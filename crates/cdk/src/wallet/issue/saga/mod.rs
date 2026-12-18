@@ -34,7 +34,9 @@
 
 use std::collections::HashMap;
 
+use cdk_common::nut00::transaction::MintQuoteState as QuoteInputState;
 use cdk_common::nut00::KnownMethod;
+use cdk_common::nuts::nut10::nutroot::sign_input_key_path;
 use cdk_common::wallet::{
     IssueSagaState, MintOperationData, OperationData, ProofInfo, Transaction, TransactionDirection,
     TransactionStatus, WalletSaga, WalletSagaState,
@@ -132,6 +134,13 @@ async fn post_unsigned_mint_fallback(
     }
 }
 
+/// v3 mint requests sign a transcript; the legacy NUT-20 retry never applies
+fn v3_outputs(outputs: &[crate::nuts::BlindedMessage]) -> bool {
+    outputs
+        .iter()
+        .any(|output| output.keyset_id.get_version() == KeySetVersion::Version02)
+}
+
 async fn post_mint_request_with_legacy_fallback(
     wallet: &Wallet,
     payment_method: &PaymentMethod,
@@ -148,7 +157,10 @@ async fn post_mint_request_with_legacy_fallback(
             .await
         {
             Ok(response) => Ok(response),
-            Err(error) if should_retry_with_legacy_quote_signature(&error) => {
+            Err(error)
+                if should_retry_with_legacy_quote_signature(&error)
+                    && !v3_outputs(&request.outputs) =>
+            {
                 let secret_key = match wallet.mint_quote_signing_key(quote_info).await {
                     Ok(Some(secret_key)) => secret_key,
                     Ok(None) => return Err(error),
@@ -208,7 +220,10 @@ async fn post_mint_request_with_legacy_fallback(
                 .await
             {
                 Ok(response) => Ok(response),
-                Err(error) if should_retry_with_legacy_quote_signature(&error) => {
+                Err(error)
+                    if should_retry_with_legacy_quote_signature(&error)
+                        && !v3_outputs(&request.outputs) =>
+                {
                     let legacy_signatures = match legacy_batch_signatures(
                         wallet,
                         request,
@@ -325,8 +340,6 @@ impl<'a> MintSaga<'a, Initial> {
     async fn prepare_common(
         mut self,
         quote_id: &str,
-        quote_info: cdk_common::wallet::MintQuote,
-        amount: Amount,
         amount_split_target: SplitTarget,
         spending_conditions: Option<SpendingConditions>,
         fee_and_amounts: cdk_common::amount::FeeAndAmounts,
@@ -356,8 +369,6 @@ impl<'a> MintSaga<'a, Initial> {
         let prepare_result = self
             .prepare_after_reserve(
                 quote_id,
-                &quote_info,
-                amount,
                 amount_split_target,
                 spending_conditions,
                 &fee_and_amounts,
@@ -375,16 +386,12 @@ impl<'a> MintSaga<'a, Initial> {
                 })
             }
             Err(e) => {
-                if e.is_definitive_failure() {
-                    tracing::warn!(
-                        "Mint saga prepare failed (definitive): {}. Running compensations.",
-                        e
-                    );
-                    if let Err(comp_err) = execute_compensations(&mut self.compensations).await {
-                        tracing::error!("Compensation failed during prepare: {}", comp_err);
-                    }
-                } else {
-                    tracing::warn!("Mint saga prepare failed (ambiguous): {}.", e);
+                // No mint request has been dispatched yet, so release the
+                // reserved quote on any preparation error (including transient
+                // quote-status lookup timeouts) so a direct retry can proceed.
+                tracing::warn!("Mint saga prepare failed: {}. Running compensations.", e);
+                if let Err(comp_err) = execute_compensations(&mut self.compensations).await {
+                    tracing::error!("Compensation failed during prepare: {}", comp_err);
                 }
                 Err(e)
             }
@@ -395,17 +402,25 @@ impl<'a> MintSaga<'a, Initial> {
     ///
     /// Separated from `prepare_common` so that the caller can execute
     /// compensations (releasing the reserved quote) if this method fails.
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_after_reserve(
         &mut self,
         quote_id: &str,
-        quote_info: &cdk_common::wallet::MintQuote,
-        amount: Amount,
         amount_split_target: SplitTarget,
         spending_conditions: Option<SpendingConditions>,
         fee_and_amounts: &cdk_common::amount::FeeAndAmounts,
         active_keyset_id: cdk_common::nut02::Id,
     ) -> Result<Prepared, Error> {
+        // Reload after reserving so we sign against the latest local accounting
+        // and carry the current optimistic-lock version without doing any
+        // network await while holding an unbacked quote reservation.
+        let quote_info = self
+            .wallet
+            .localstore
+            .get_mint_quote(quote_id)
+            .await?
+            .ok_or(Error::UnknownQuote)?;
+        let amount = quote_info.amount_mintable();
+
         if amount == Amount::ZERO {
             tracing::debug!("Amount mintable 0.");
             return Err(Error::AmountUndefined);
@@ -468,7 +483,23 @@ impl<'a> MintSaga<'a, Initial> {
             signature: None,
         };
 
-        if let Some(secret_key) = self.wallet.mint_quote_signing_key(quote_info).await? {
+        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+            // Minting onto v3 is a transaction: the locked quote signs its
+            // input digest, which binds the quote's current amount_issued.
+            // Accounting was refreshed before reserving the quote so no network
+            // await runs while an unbacked reservation is held.
+            let secret_key = self
+                .wallet
+                .mint_quote_signing_key(&quote_info)
+                .await?
+                .ok_or(Error::PubkeyRequired)?;
+            let transaction = request.transaction(&QuoteInputState {
+                lock_key: secret_key.public_key(),
+                issued: quote_info.amount_issued,
+            })?;
+            request.signature =
+                Some(sign_input_key_path(&transaction, 0, &secret_key)?.to_string());
+        } else if let Some(secret_key) = self.wallet.mint_quote_signing_key(&quote_info).await? {
             request.sign(&secret_key)?;
         } else if quote_info.payment_method.is_bolt12() {
             // Bolt12 requires signature
@@ -488,28 +519,41 @@ impl<'a> MintSaga<'a, Initial> {
 
         let operation_id = self.state_data.operation_id;
 
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+        // Record the exact counter range allocated for these outputs
+        let (counter_start, counter_end) =
+            match crate::wallet::recovery::counter_range_from_premints(&premint_secrets) {
+                Some(range) => range,
+                None => {
+                    let end = self
+                        .wallet
+                        .localstore
+                        .increment_keyset_counter(&active_keyset_id, 0)
+                        .await?;
+                    (
+                        end.saturating_sub(premint_secrets.secrets.len() as u32),
+                        end,
+                    )
+                }
+            };
 
-        // Persist saga state for crash recovery
+        // Persist saga state for crash recovery (including signed authorization
+        // so recovery replays the exact request for NUT-19 cache hits).
         let saga = WalletSaga::new(
             operation_id,
             WalletSagaState::Issue(IssueSagaState::SecretsPrepared),
             amount,
             self.wallet.mint_url.clone(),
             self.wallet.unit.clone(),
-            OperationData::Mint(MintOperationData::new_single(
-                quote_id.to_string(),
-                amount,
-                Some(counter_start),
-                Some(counter_end),
-                Some(request.outputs.clone()),
-            )),
+            OperationData::Mint(
+                MintOperationData::new_single(
+                    quote_id.to_string(),
+                    amount,
+                    Some(counter_start),
+                    Some(counter_end),
+                    Some(request.outputs.clone()),
+                )
+                .with_signature(request.signature.clone()),
+            ),
         );
 
         self.wallet.localstore.add_saga(saga.clone()).await?;
@@ -567,44 +611,89 @@ impl<'a> MintSaga<'a, Initial> {
             quote_info.payment_method
         );
 
-        let mut amount = quote_info.amount_mintable();
-
-        if amount == Amount::ZERO {
-            self.wallet
-                .inner_check_mint_quote_status(quote_info.clone())
-                .await?;
-
+        let mut refreshed = false;
+        if quote_info.amount_mintable() == Amount::ZERO {
             quote_info = self
                 .wallet
-                .localstore
-                .get_mint_quote(quote_id)
-                .await?
-                .ok_or(Error::UnknownQuote)?;
-
-            amount = quote_info.amount_mintable();
+                .inner_check_mint_quote_status(quote_info)
+                .await?;
+            refreshed = true;
         }
 
         let keyset_policy = self.state_data.keyset_policy;
         let active_keyset_id = self
-            .wallet
-            .active_keyset_with_policy(keyset_policy)
-            .await?
-            .id;
+            .select_active_keyset_for_quotes(&[&quote_info], None, keyset_policy)
+            .await?;
+        ensure_conditions_supported(active_keyset_id, spending_conditions.as_ref())?;
         let fee_and_amounts = self
             .wallet
             .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
             .await?;
 
+        // v3 minting signs over the quote's current amount_issued. Refresh
+        // quote accounting before reserving the quote so no network await runs
+        // while an unbacked reservation is held (preventing concurrent status
+        // polling from releasing the reservation as orphaned).
+        if active_keyset_id.get_version() == KeySetVersion::Version02 && !refreshed {
+            self.wallet
+                .inner_check_mint_quote_status(quote_info)
+                .await?;
+        }
+
         self.prepare_common(
             quote_id,
-            quote_info,
-            amount,
             amount_split_target,
             spending_conditions,
             fee_and_amounts,
             active_keyset_id,
         )
         .await
+    }
+
+    /// Select the cheapest active keyset compatible with the quotes' lock state.
+    ///
+    /// NUT-04 requires a lock key for v3 (`Version02`) issuance and recommends
+    /// keeping an active pre-v3 keyset during rollout for outstanding unlocked
+    /// quotes. When any quote is unlocked, prefer active pre-v3 keysets before
+    /// ranking by fee, falling back to the cheapest active keyset only if no
+    /// active pre-v3 keyset exists.
+    async fn select_active_keyset_for_quotes(
+        &self,
+        quotes: &[&MintQuote],
+        external_keys: Option<&std::collections::HashMap<String, SecretKey>>,
+        keyset_policy: cdk_common::wallet::KeysetLoadPolicy,
+    ) -> Result<cdk_common::nut02::Id, Error> {
+        let mut all_locked = true;
+        for quote in quotes {
+            let has_key = self.wallet.mint_quote_signing_key(quote).await?.is_some()
+                || external_keys.is_some_and(|keys| keys.contains_key(&quote.id));
+            if !has_key {
+                all_locked = false;
+                break;
+            }
+        }
+        if all_locked {
+            return Ok(self
+                .wallet
+                .active_keyset_with_policy(keyset_policy)
+                .await?
+                .id);
+        }
+        let keysets = self.wallet.keysets(keyset_policy).await?;
+        if let Some(pre_v3) = keysets
+            .iter()
+            .filter(|ks| {
+                ks.active.unwrap_or(false) && ks.id.get_version() != KeySetVersion::Version02
+            })
+            .min_by_key(|ks| ks.input_fee_ppk)
+        {
+            return Ok(pre_v3.id);
+        }
+        Ok(self
+            .wallet
+            .active_keyset_with_policy(keyset_policy)
+            .await?
+            .id)
     }
 
     /// Prepare a batch mint operation for multiple quotes.
@@ -654,31 +743,38 @@ impl<'a> MintSaga<'a, Initial> {
             }
         }
 
+        // Select active keyset compatible with the batch's lock state (NUT-04)
+        // and fetch its fee table before reserving any quotes, so no network
+        // awaits run while unbacked quote reservations are held.
+        let keyset_policy = self.state_data.keyset_policy;
+        let quote_refs: Vec<&MintQuote> = quote_infos.iter().collect();
+        let active_keyset_id = self
+            .select_active_keyset_for_quotes(&quote_refs, external_keys, keyset_policy)
+            .await?;
+        ensure_conditions_supported(active_keyset_id, spending_conditions.as_ref())?;
+        let fee_and_amounts = self
+            .wallet
+            .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
+            .await?;
+        let is_v3 = active_keyset_id.get_version() == KeySetVersion::Version02;
+
         // Calculate total mintable amount and canonical per-quote amounts.
-        // If we refresh a quote state, keep quote_infos and quote_amounts in sync.
+        // For v3 batches, also refresh each quote's accounting before reserving
+        // so the signature commits to current `amount_issued` without holding
+        // an unbacked reservation across a network await.
         let mut total_amount = Amount::ZERO;
-        let mut quote_amounts: Vec<Amount> = Vec::with_capacity(quote_infos.len());
         for quote in &mut quote_infos {
             let mut mintable = quote.amount_mintable();
-            if mintable == Amount::ZERO {
-                // Refresh quote status
-                self.wallet
-                    .inner_check_mint_quote_status(quote.clone())
-                    .await?;
-
+            if mintable == Amount::ZERO || is_v3 {
                 let refreshed = self
                     .wallet
-                    .localstore
-                    .get_mint_quote(&quote.id)
-                    .await?
-                    .ok_or(Error::UnknownQuote)?;
-
+                    .inner_check_mint_quote_status(quote.clone())
+                    .await?;
                 mintable = refreshed.amount_mintable();
                 *quote = refreshed;
             }
 
             total_amount += mintable;
-            quote_amounts.push(mintable);
         }
 
         if total_amount == Amount::ZERO {
@@ -719,9 +815,8 @@ impl<'a> MintSaga<'a, Initial> {
         let prepare_result = self
             .prepare_batch_after_reserve(
                 quote_ids,
-                quote_infos,
-                quote_amounts,
-                total_amount,
+                active_keyset_id,
+                &fee_and_amounts,
                 payment_method,
                 amount_split_target,
                 spending_conditions,
@@ -760,9 +855,8 @@ impl<'a> MintSaga<'a, Initial> {
     async fn prepare_batch_after_reserve(
         &mut self,
         quote_ids: &[&str],
-        mut quote_infos: Vec<MintQuote>,
-        quote_amounts: Vec<Amount>,
-        total_amount: Amount,
+        active_keyset_id: cdk_common::nut02::Id,
+        fee_and_amounts: &cdk_common::amount::FeeAndAmounts,
         payment_method: PaymentMethod,
         amount_split_target: SplitTarget,
         spending_conditions: Option<SpendingConditions>,
@@ -770,18 +864,26 @@ impl<'a> MintSaga<'a, Initial> {
     ) -> Result<Prepared, Error> {
         use crate::nuts::BatchMintRequest;
 
-        // Get active keyset
-        let keyset_policy = self.state_data.keyset_policy;
-        let active_keyset_id = self
-            .wallet
-            .active_keyset_with_policy(keyset_policy)
-            .await?
-            .id;
-        ensure_conditions_supported(active_keyset_id, spending_conditions.as_ref())?;
-        let fee_and_amounts = self
-            .wallet
-            .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
-            .await?;
+        // Reload each reserved quote from localstore so amounts, `amount_issued`,
+        // and optimistic-lock versions reflect the latest committed state.
+        let mut quote_infos: Vec<MintQuote> = Vec::with_capacity(quote_ids.len());
+        let mut quote_amounts: Vec<Amount> = Vec::with_capacity(quote_ids.len());
+        let mut total_amount = Amount::ZERO;
+        for quote_id in quote_ids {
+            let quote = self
+                .wallet
+                .localstore
+                .get_mint_quote(quote_id)
+                .await?
+                .ok_or(Error::UnknownQuote)?;
+            let mintable = quote.amount_mintable();
+            total_amount += mintable;
+            quote_amounts.push(mintable);
+            quote_infos.push(quote);
+        }
+        if total_amount == Amount::ZERO {
+            return Err(Error::AmountUndefined);
+        }
 
         // Generate a consecutive output segment for each quote. NUT-29 sends
         // one shared output list, so retaining these boundaries is what lets
@@ -792,7 +894,7 @@ impl<'a> MintSaga<'a, Initial> {
             let split_target = match &amount_split_target {
                 SplitTarget::None => {
                     self.wallet
-                        .determine_split_target_values(*quote_amount, &fee_and_amounts)
+                        .determine_split_target_values(*quote_amount, fee_and_amounts)
                         .await?
                 }
                 split_target => split_target.clone(),
@@ -804,11 +906,11 @@ impl<'a> MintSaga<'a, Initial> {
                     *quote_amount,
                     &split_target,
                     sc,
-                    &fee_and_amounts,
+                    fee_and_amounts,
                 )?,
                 None => {
                     let amount_split =
-                        quote_amount.split_targeted(&split_target, &fee_and_amounts)?;
+                        quote_amount.split_targeted(&split_target, fee_and_amounts)?;
                     let num_secrets =
                         u32::try_from(amount_split.len()).map_err(|_| Error::AmountOverflow)?;
                     let new_counter = self
@@ -824,7 +926,7 @@ impl<'a> MintSaga<'a, Initial> {
                         &self.wallet.seed,
                         *quote_amount,
                         &split_target,
-                        &fee_and_amounts,
+                        fee_and_amounts,
                     )?
                 }
             };
@@ -846,7 +948,38 @@ impl<'a> MintSaga<'a, Initial> {
         // Build signatures for each quote (NUT-20)
         let mut signatures: Vec<Option<String>> = Vec::new();
 
-        for quote in &quote_infos {
+        if active_keyset_id.get_version() == KeySetVersion::Version02 {
+            // A v3 batch is one transaction: every quote is locked and signs
+            // its own input digest over the batch transcript. Accounting was
+            // refreshed before reserving so no network await runs here.
+            let mut keys = Vec::with_capacity(quote_infos.len());
+            let mut states = Vec::with_capacity(quote_infos.len());
+            for quote in &quote_infos {
+                let secret_key = match self.wallet.mint_quote_signing_key(quote).await? {
+                    Some(secret_key) => secret_key,
+                    None => external_keys
+                        .and_then(|keys| keys.get(&quote.id))
+                        .cloned()
+                        .ok_or(Error::PubkeyRequired)?,
+                };
+                states.push(QuoteInputState {
+                    lock_key: secret_key.public_key(),
+                    issued: quote.amount_issued,
+                });
+                keys.push(secret_key);
+            }
+            let transaction = batch_request.transaction(&states)?;
+            for (index, key) in keys.iter().enumerate() {
+                signatures.push(Some(
+                    sign_input_key_path(&transaction, index, key)?.to_string(),
+                ));
+            }
+        }
+
+        for quote in quote_infos
+            .iter()
+            .filter(|_| active_keyset_id.get_version() != KeySetVersion::Version02)
+        {
             let secret_key = match self.wallet.mint_quote_signing_key(quote).await? {
                 Some(secret_key) => Some(secret_key),
                 None => external_keys.and_then(|keys| keys.get(&quote.id)).cloned(),
@@ -882,30 +1015,42 @@ impl<'a> MintSaga<'a, Initial> {
         let signatures_to_send = if has_locked { Some(signatures) } else { None };
         batch_request.signatures = signatures_to_send;
 
-        // Get counter range for recovery
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+        // Record the exact counter range allocated for these outputs
+        let (counter_start, counter_end) =
+            match crate::wallet::recovery::counter_range_from_premints(&premint_secrets) {
+                Some(range) => range,
+                None => {
+                    let end = self
+                        .wallet
+                        .localstore
+                        .increment_keyset_counter(&active_keyset_id, 0)
+                        .await?;
+                    (
+                        end.saturating_sub(premint_secrets.secrets.len() as u32),
+                        end,
+                    )
+                }
+            };
 
-        // Persist saga state
+        // Persist saga state (including signed batch authorizations for NUT-19 replay)
         let saga = WalletSaga::new(
             self.state_data.operation_id,
             WalletSagaState::Issue(IssueSagaState::SecretsPrepared),
             total_amount,
             self.wallet.mint_url.clone(),
             self.wallet.unit.clone(),
-            OperationData::Mint(MintOperationData::new_partitioned_batch(
-                quote_ids.iter().map(|s| s.to_string()).collect(),
-                total_amount,
-                Some(counter_start),
-                Some(counter_end),
-                Some(outputs),
-                output_counts.clone(),
-                quote_amounts,
-            )),
+            OperationData::Mint(
+                MintOperationData::new_partitioned_batch(
+                    quote_ids.iter().map(|s| s.to_string()).collect(),
+                    total_amount,
+                    Some(counter_start),
+                    Some(counter_end),
+                    Some(outputs),
+                    output_counts.clone(),
+                    quote_amounts,
+                )
+                .with_batch_signatures(batch_request.signatures.clone()),
+            ),
         );
 
         self.wallet.localstore.add_saga(saga.clone()).await?;
@@ -932,7 +1077,7 @@ impl<'a> MintSaga<'a, Initial> {
                 request: batch_request,
             },
             payment_method,
-            keyset_policy,
+            keyset_policy: self.state_data.keyset_policy,
             saga,
         })
     }
@@ -993,13 +1138,31 @@ impl<'a> MintSaga<'a, Prepared> {
         );
 
         let logic_res = async {
-            // Get counter range for recovery
-            let counter_end = wallet
-                .localstore
-                .increment_keyset_counter(&active_keyset_id, 0)
-                .await?;
-            let counter_start =
-                counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
+            // Preserve the exact counter range recorded when these outputs were
+            // allocated during preparation; rereading the shared counter here
+            // would shift the range if another operation advanced it meanwhile.
+            let prepared_range = match &saga.data {
+                OperationData::Mint(data) => match (data.counter_start, data.counter_end) {
+                    (Some(start), Some(end)) => Some((start, end)),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .or_else(|| crate::wallet::recovery::counter_range_from_premints(&premint_secrets));
+
+            let (counter_start, counter_end) = match prepared_range {
+                Some(range) => range,
+                None => {
+                    let end = wallet
+                        .localstore
+                        .increment_keyset_counter(&active_keyset_id, 0)
+                        .await?;
+                    (
+                        end.saturating_sub(premint_secrets.secrets.len() as u32),
+                        end,
+                    )
+                }
+            };
 
             // Get outputs for saga update and for mint call
             let outputs = premint_secrets.blinded_messages();
@@ -1257,9 +1420,13 @@ mod tests {
 
     use bitcoin::secp256k1::schnorr::Signature;
     use cdk_common::nuts::MintQuoteState;
+    use cdk_common::MintQuoteResponse;
 
     use super::*;
-    use crate::nuts::{BatchMintRequest, BlindSignature, BlindedMessage, MintResponse};
+
+    use crate::nuts::{
+        BatchMintRequest, BlindSignature, BlindedMessage, CurrencyUnit, Keys, MintResponse,
+    };
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, test_mint_quote, test_mint_url,
         MockMintConnector,
@@ -1624,6 +1791,138 @@ mod tests {
         assert_eq!(requests[0].1.outputs, requests[2].1.outputs);
     }
 
+    type TestDb =
+        Arc<dyn cdk_common::database::WalletDatabase<cdk_common::database::Error> + Send + Sync>;
+
+    /// A v3 wallet whose mock reports each quote paid with `amount_issued`
+    async fn v3_issue_fixture(quotes: &[MintQuote], amount_issued: Amount) -> (Wallet, TestDb) {
+        let keys = Keys::new(
+            (0..8u32)
+                .map(|power| {
+                    (
+                        Amount::from(1u64 << power),
+                        crate::nuts::MintSecretKey::generate_bls()
+                            .expect("OS randomness")
+                            .public_key(),
+                    )
+                })
+                .collect(),
+        );
+        let keyset = crate::nuts::KeySet {
+            id: cdk_common::nut02::Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+
+        let db = create_test_db().await;
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_active_keyset(keyset);
+        for quote in quotes {
+            mock_client.set_mint_quote_status_response(
+                &quote.id,
+                MintQuoteResponse::Bolt11(cdk_common::nut23::MintQuoteBolt11Response {
+                    quote: quote.id.clone(),
+                    request: quote.request.clone(),
+                    amount: quote.amount,
+                    unit: Some(CurrencyUnit::Sat),
+                    method: quote.payment_method.clone(),
+                    amount_paid: quote.amount_paid,
+                    amount_issued,
+                    updated_at: 1,
+                    state: cdk_common::nut23::QuoteState::Paid,
+                    expiry: Some(quote.expiry),
+                    pubkey: quote.secret_key.as_ref().map(SecretKey::public_key),
+                }),
+            );
+            db.add_mint_quote(quote.clone())
+                .await
+                .expect("add mint quote");
+        }
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        (wallet, db)
+    }
+
+    async fn assert_quote_owned_by(db: &TestDb, quote_id: &str, operation_id: uuid::Uuid) {
+        let quote = db
+            .get_mint_quote(quote_id)
+            .await
+            .expect("get mint quote")
+            .expect("mint quote exists");
+        assert_eq!(
+            quote.used_by_operation,
+            Some(operation_id.to_string()),
+            "quote {quote_id} lost its reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_prepare_keeps_quote_reservation_while_refreshing_accounting() {
+        let quote =
+            paid_signed_mint_quote(test_mint_url(), Amount::from(64), SecretKey::generate());
+        let (wallet, db) = v3_issue_fixture(std::slice::from_ref(&quote), Amount::from(8)).await;
+
+        let prepared = MintSaga::new(&wallet)
+            .prepare(&quote.id, SplitTarget::Values(vec![Amount::from(64)]), None)
+            .await
+            .expect("prepare v3 mint saga");
+        let operation_id = prepared.state_data.operation_id;
+
+        assert_quote_owned_by(&db, &quote.id, operation_id).await;
+        assert!(db
+            .get_saga(&operation_id)
+            .await
+            .expect("get saga")
+            .is_some());
+        match &prepared.state_data.mint_request {
+            PreparedMintRequest::Single { quote_info, .. } => {
+                assert_eq!(quote_info.amount_issued, Amount::from(8));
+                assert_eq!(quote_info.used_by_operation, Some(operation_id.to_string()));
+            }
+            PreparedMintRequest::Batch { .. } => panic!("expected single mint request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_prepare_batch_keeps_quote_reservations_while_refreshing_accounting() {
+        let quotes = [
+            paid_signed_mint_quote(test_mint_url(), Amount::from(64), SecretKey::generate()),
+            paid_signed_mint_quote(test_mint_url(), Amount::from(32), SecretKey::generate()),
+        ];
+        let (wallet, db) = v3_issue_fixture(&quotes, Amount::from(4)).await;
+
+        let prepared = MintSaga::new(&wallet)
+            .prepare_batch(
+                &[quotes[0].id.as_str(), quotes[1].id.as_str()],
+                SplitTarget::None,
+                None,
+                None,
+            )
+            .await
+            .expect("prepare v3 batch mint saga");
+        let operation_id = prepared.state_data.operation_id;
+
+        for quote in &quotes {
+            assert_quote_owned_by(&db, &quote.id, operation_id).await;
+        }
+        assert!(db
+            .get_saga(&operation_id)
+            .await
+            .expect("get saga")
+            .is_some());
+        match &prepared.state_data.mint_request {
+            PreparedMintRequest::Batch { quote_infos, .. } => {
+                for quote_info in quote_infos {
+                    assert_eq!(quote_info.amount_issued, Amount::from(4));
+                    assert_eq!(quote_info.used_by_operation, Some(operation_id.to_string()));
+                }
+            }
+            PreparedMintRequest::Single { .. } => panic!("expected batch mint request"),
+        }
+    }
+
     #[tokio::test]
     async fn prepare_batch_failure_releases_reserved_quotes() {
         let db = create_test_db().await;
@@ -1865,5 +2164,83 @@ mod tests {
             .prepare_batch(&batch, SplitTarget::None, None, None)
             .await
             .expect("retry prepares the batch");
+    }
+
+    /// When both a cheaper active v3 keyset and a more expensive active pre-v3
+    /// keyset are present (NUT-04 rollout), unlocked paid quotes select the
+    /// active pre-v3 keyset in both single and batch preparation instead of
+    /// failing with `PubkeyRequired`.
+    #[tokio::test]
+    async fn prepare_and_prepare_batch_prefer_pre_v3_keyset_for_unlocked_quotes() {
+        use std::collections::BTreeMap;
+
+        use cdk_common::nuts::nut01::BlsSecretKey;
+        use cdk_common::nuts::{CurrencyUnit, KeySet, Keys, MintPublicKey};
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let mock_client = Arc::new(MockMintConnector::new());
+
+        // Set up an active pre-v3 keyset (fee 100 ppk) alongside a cheaper
+        // active v3 keyset (fee 0 ppk).
+        let pre_v3_id = mock_client.keysets.lock().unwrap()[0].id;
+        mock_client.keysets.lock().unwrap()[0].input_fee_ppk = 100;
+
+        let mut v3_keys_map = BTreeMap::new();
+        for exp in 0..8 {
+            let amt = Amount::from(1u64 << exp);
+            let pk = BlsSecretKey::generate().unwrap().public_key_g2();
+            v3_keys_map.insert(amt, MintPublicKey::Bls(pk));
+        }
+        let v3_keys = Keys::new(v3_keys_map);
+        let v3_id = cdk_common::nuts::Id::v3_from_data(&v3_keys, &CurrencyUnit::Sat, 0);
+        mock_client.keysets.lock().unwrap().push(KeySet {
+            id: v3_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys: v3_keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        });
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+
+        // 1. Single unlocked paid quote selects the pre-v3 keyset.
+        let mut unlocked_single = test_mint_quote(mint_url.clone());
+        unlocked_single.state = MintQuoteState::Paid;
+        unlocked_single.amount = Some(Amount::from(16));
+        unlocked_single.amount_paid = Amount::from(16);
+        unlocked_single.secret_key = None;
+        let single_id = unlocked_single.id.clone();
+        db.add_mint_quote(unlocked_single).await.unwrap();
+
+        let prepared_single = MintSaga::new(&wallet)
+            .prepare(&single_id, SplitTarget::None, None)
+            .await
+            .expect("unlocked quote must prepare on active pre-v3 keyset");
+        assert_eq!(prepared_single.state_data.active_keyset_id, pre_v3_id);
+
+        // 2. Batch containing an unlocked paid quote also selects the pre-v3 keyset.
+        let mut unlocked_b1 = test_mint_quote(mint_url.clone());
+        unlocked_b1.state = MintQuoteState::Paid;
+        unlocked_b1.amount = Some(Amount::from(8));
+        unlocked_b1.amount_paid = Amount::from(8);
+        unlocked_b1.secret_key = None;
+        let locked_b2 = paid_signed_mint_quote(mint_url, Amount::from(8), SecretKey::generate());
+        let b1_id = unlocked_b1.id.clone();
+        let b2_id = locked_b2.id.clone();
+        db.add_mint_quote(unlocked_b1).await.unwrap();
+        db.add_mint_quote(locked_b2).await.unwrap();
+
+        let prepared_batch = MintSaga::new(&wallet)
+            .prepare_batch(
+                &[b1_id.as_str(), b2_id.as_str()],
+                SplitTarget::None,
+                None,
+                None,
+            )
+            .await
+            .expect("mixed batch with unlocked quote must prepare on active pre-v3 keyset");
+        assert_eq!(prepared_batch.state_data.active_keyset_id, pre_v3_id);
     }
 }
