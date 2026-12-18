@@ -174,8 +174,8 @@ impl Lnd {
             .await
             .map_err(Error::GetInfo)?
             .into_inner();
-        let (node_pubkey, invoice_currency) = lnd_node_identity(&info)?;
-        let backend_info = lnd_backend_info(&info, node_pubkey);
+        let (node_pubkey, invoice_currency, network) = lnd_node_identity(&info)?;
+        let backend_info = lnd_backend_info(&info, network);
 
         let unit = CurrencyUnit::Msat;
         Ok(Self {
@@ -262,8 +262,12 @@ impl Lnd {
     }
 }
 
-/// Validate the immutable node identity and invoice network returned by LND.
-fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Currency), Error> {
+/// Validate the immutable node identity and network returned by LND.
+///
+/// The network comes back as the invoice currency and, except on simnet, the backend network.
+fn lnd_node_identity(
+    info: &lnrpc::GetInfoResponse,
+) -> Result<(PublicKey, Currency, Option<BackendNetwork>), Error> {
     let node_pubkey = PublicKey::from_str(&info.identity_pubkey).map_err(|_| {
         Error::InvalidConfig("LND GetInfo returned an invalid identity pubkey".to_owned())
     })?;
@@ -275,12 +279,13 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
             ))
         }
     };
-    let invoice_currency = match chain.network.as_str() {
-        "mainnet" => Currency::Bitcoin,
-        "testnet" | "testnet4" => Currency::BitcoinTestnet,
-        "regtest" => Currency::Regtest,
-        "simnet" => Currency::Simnet,
-        "signet" => Currency::Signet,
+    let (invoice_currency, network) = match chain.network.as_str() {
+        "mainnet" => (Currency::Bitcoin, Some(BackendNetwork::Mainnet)),
+        "testnet" => (Currency::BitcoinTestnet, Some(BackendNetwork::Testnet)),
+        "testnet4" => (Currency::BitcoinTestnet, Some(BackendNetwork::Testnet4)),
+        "regtest" => (Currency::Regtest, Some(BackendNetwork::Regtest)),
+        "simnet" => (Currency::Simnet, None),
+        "signet" => (Currency::Signet, Some(BackendNetwork::Signet)),
         _ => {
             return Err(Error::InvalidConfig(format!(
                 "LND GetInfo returned an unsupported network: {}",
@@ -288,29 +293,17 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
             )))
         }
     };
-    Ok((node_pubkey, invoice_currency))
+    Ok((node_pubkey, invoice_currency, network))
 }
 
 /// Describe the node from the `GetInfo` response already validated by [`lnd_node_identity`].
-fn lnd_backend_info(info: &lnrpc::GetInfoResponse, node_pubkey: PublicKey) -> BackendInfo {
-    let network = info
-        .chains
-        .first()
-        .and_then(|chain| match chain.network.as_str() {
-            "mainnet" => Some(BackendNetwork::Mainnet),
-            "testnet" => Some(BackendNetwork::Testnet),
-            "testnet4" => Some(BackendNetwork::Testnet4),
-            "signet" => Some(BackendNetwork::Signet),
-            "regtest" => Some(BackendNetwork::Regtest),
-            _ => None,
-        });
-
+fn lnd_backend_info(info: &lnrpc::GetInfoResponse, network: Option<BackendNetwork>) -> BackendInfo {
     BackendInfo {
         kind: Some(BackendKind::LightningNode),
         implementation: Some("lnd".to_owned()),
         // LND reports e.g. "0.19.1-beta commit=v0.19.1-beta"
         version: info.version.split_whitespace().next().map(str::to_owned),
-        id: Some(node_pubkey.to_string()),
+        id: Some(info.identity_pubkey.clone()),
         label: Some(info.alias.clone()).filter(|alias| !alias.is_empty()),
         network,
     }
@@ -1430,13 +1423,21 @@ mod tests {
     fn node_info_maps_supported_invoice_networks() {
         let invoice = invoice_with_timestamp(Duration::from_secs(unix_time()));
         let pubkey = invoice.get_payee_pub_key();
-        for (network, currency) in [
-            ("mainnet", Currency::Bitcoin),
-            ("testnet", Currency::BitcoinTestnet),
-            ("testnet4", Currency::BitcoinTestnet),
-            ("regtest", Currency::Regtest),
-            ("simnet", Currency::Simnet),
-            ("signet", Currency::Signet),
+        for (network, currency, backend_network) in [
+            ("mainnet", Currency::Bitcoin, Some(BackendNetwork::Mainnet)),
+            (
+                "testnet",
+                Currency::BitcoinTestnet,
+                Some(BackendNetwork::Testnet),
+            ),
+            (
+                "testnet4",
+                Currency::BitcoinTestnet,
+                Some(BackendNetwork::Testnet4),
+            ),
+            ("regtest", Currency::Regtest, Some(BackendNetwork::Regtest)),
+            ("simnet", Currency::Simnet, None),
+            ("signet", Currency::Signet, Some(BackendNetwork::Signet)),
         ] {
             let info = lnrpc::GetInfoResponse {
                 identity_pubkey: pubkey.to_string(),
@@ -1446,33 +1447,31 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            assert_eq!(lnd_node_identity(&info).unwrap(), (pubkey, currency));
+            assert_eq!(
+                lnd_node_identity(&info).unwrap(),
+                (pubkey, currency, backend_network)
+            );
         }
     }
 
     #[test]
-    fn backend_info_reports_node_identity_and_network() {
-        let pubkey = invoice_with_timestamp(Duration::from_secs(unix_time())).get_payee_pub_key();
+    fn backend_info_reports_node_identity() {
         let info = lnrpc::GetInfoResponse {
-            identity_pubkey: pubkey.to_string(),
+            identity_pubkey: "02aa".to_owned(),
             alias: "alice".to_owned(),
             version: "0.19.1-beta commit=v0.19.1-beta".to_owned(),
-            chains: vec![lnrpc::Chain {
-                network: "testnet4".to_owned(),
-                ..Default::default()
-            }],
             ..Default::default()
         };
 
         assert_eq!(
-            lnd_backend_info(&info, pubkey),
+            lnd_backend_info(&info, Some(BackendNetwork::Regtest)),
             BackendInfo {
                 kind: Some(BackendKind::LightningNode),
                 implementation: Some("lnd".to_owned()),
                 version: Some("0.19.1-beta".to_owned()),
-                id: Some(pubkey.to_string()),
+                id: Some("02aa".to_owned()),
                 label: Some("alice".to_owned()),
-                network: Some(BackendNetwork::Testnet4),
+                network: Some(BackendNetwork::Regtest),
             }
         );
     }

@@ -745,9 +745,11 @@ pub enum BackendKind {
     /// Lightning node, such as LND or CLN
     LightningNode,
     /// On-chain bitcoin wallet
-    BitcoinWallet,
-    /// Layer-2 wallet, such as Spark or Ark
-    Layer2Wallet,
+    OnchainWallet,
+    /// Spark wallet
+    SparkWallet,
+    /// Ark wallet
+    ArkWallet,
     /// Fiat processor, such as a card processor
     FiatProcessor,
     /// Anything else

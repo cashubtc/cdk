@@ -101,7 +101,7 @@ enum Commands {
     UpdateMeltMethod(subcommands::UpdateMeltMethodCommand),
     /// Enable or disable minting and melting
     UpdateDisabled(subcommands::UpdateDisabledCommand),
-    /// List payment backends and the units and methods each serves
+    /// List payment backends, what each one is, and the units and methods it serves
     ListPaymentBackends,
     /// Update quote ttl
     UpdateQuoteTtl(subcommands::UpdateQuoteTtlCommand),

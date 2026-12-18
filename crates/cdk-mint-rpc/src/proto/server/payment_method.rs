@@ -278,21 +278,22 @@ impl PaymentMethodService for MintRPCServer {
         ))
     }
 
-    /// Lists the payment backends of the mint and the units and methods each serves
+    /// Lists the payment backends of the mint, what each one is, and the units and methods it
+    /// serves
     async fn list_payment_backends(
         &self,
         _request: Request<crate::payment_method::ListPaymentBackendsRequest>,
     ) -> Result<Response<crate::payment_method::ListPaymentBackendsResponse>, Status> {
         let mut backends = Vec::new();
         for (processor, keys) in self.mint.get_payment_processors() {
-            let info = match processor.get_backend_info().await {
-                Ok(info) => info,
-                Err(err) => {
-                    tracing::warn!("Payment backend did not report its info: {}", err);
-                    BackendInfo::default()
-                }
-            };
-            backends.push(payment_backend(info, keys));
+            let info = processor
+                .get_backend_info()
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!("Payment backend did not report its info: {}", err)
+                })
+                .unwrap_or_default();
+            backends.push(build_payment_backend(info, keys));
         }
 
         Ok(Response::new(
@@ -304,29 +305,10 @@ impl PaymentMethodService for MintRPCServer {
 }
 
 /// Builds a list entry from what a backend reports and the pairs it serves
-fn payment_backend(
+fn build_payment_backend(
     info: BackendInfo,
     keys: Vec<PaymentProcessorKey>,
 ) -> crate::payment_method::PaymentBackend {
-    let kind = match info.kind {
-        Some(cdk_payment::BackendKind::LightningNode) => BackendKind::LightningNode,
-        Some(cdk_payment::BackendKind::BitcoinWallet) => BackendKind::BitcoinWallet,
-        Some(cdk_payment::BackendKind::Layer2Wallet) => BackendKind::Layer2Wallet,
-        Some(cdk_payment::BackendKind::FiatProcessor) => BackendKind::FiatProcessor,
-        Some(cdk_payment::BackendKind::Other) => BackendKind::Other,
-        _ => BackendKind::Unspecified,
-    };
-    let network = match info.network {
-        Some(cdk_payment::BackendNetwork::Mainnet) => BackendNetwork::Mainnet,
-        Some(cdk_payment::BackendNetwork::Testnet) => BackendNetwork::Testnet,
-        Some(cdk_payment::BackendNetwork::Testnet4) => BackendNetwork::Testnet4,
-        Some(cdk_payment::BackendNetwork::Signet) => BackendNetwork::Signet,
-        Some(cdk_payment::BackendNetwork::Regtest) => BackendNetwork::Regtest,
-        Some(cdk_payment::BackendNetwork::Live) => BackendNetwork::Live,
-        Some(cdk_payment::BackendNetwork::Test) => BackendNetwork::Test,
-        _ => BackendNetwork::Unspecified,
-    };
-
     crate::payment_method::PaymentBackend {
         serves: keys
             .into_iter()
@@ -335,12 +317,18 @@ fn payment_backend(
                 method: key.method.to_string(),
             })
             .collect(),
-        kind: kind.into(),
+        kind: info
+            .kind
+            .map_or(BackendKind::Unspecified, BackendKind::from)
+            .into(),
         implementation: info.implementation,
         version: info.version,
         id: info.id,
         label: info.label,
-        network: network.into(),
+        network: info
+            .network
+            .map_or(BackendNetwork::Unspecified, BackendNetwork::from)
+            .into(),
     }
 }
 
@@ -354,15 +342,45 @@ fn merge_backends(
             .iter_mut()
             .find(|seen| entry.id.is_some() && seen.kind == entry.kind && seen.id == entry.id)
         {
-            Some(seen) => {
-                seen.serves.extend(entry.serves);
-                seen.serves
-                    .sort_by(|a, b| (&a.unit, &a.method).cmp(&(&b.unit, &b.method)));
-            }
+            Some(seen) => seen.serves.extend(entry.serves),
             None => merged.push(entry),
         }
     }
+    for backend in &mut merged {
+        backend
+            .serves
+            .sort_by(|a, b| (&a.unit, &a.method).cmp(&(&b.unit, &b.method)));
+    }
     merged
+}
+
+impl From<cdk_payment::BackendKind> for BackendKind {
+    fn from(kind: cdk_payment::BackendKind) -> Self {
+        match kind {
+            cdk_payment::BackendKind::LightningNode => Self::LightningNode,
+            cdk_payment::BackendKind::OnchainWallet => Self::OnchainWallet,
+            cdk_payment::BackendKind::SparkWallet => Self::SparkWallet,
+            cdk_payment::BackendKind::ArkWallet => Self::ArkWallet,
+            cdk_payment::BackendKind::FiatProcessor => Self::FiatProcessor,
+            cdk_payment::BackendKind::Other => Self::Other,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+impl From<cdk_payment::BackendNetwork> for BackendNetwork {
+    fn from(network: cdk_payment::BackendNetwork) -> Self {
+        match network {
+            cdk_payment::BackendNetwork::Mainnet => Self::Mainnet,
+            cdk_payment::BackendNetwork::Testnet => Self::Testnet,
+            cdk_payment::BackendNetwork::Testnet4 => Self::Testnet4,
+            cdk_payment::BackendNetwork::Signet => Self::Signet,
+            cdk_payment::BackendNetwork::Regtest => Self::Regtest,
+            cdk_payment::BackendNetwork::Live => Self::Live,
+            cdk_payment::BackendNetwork::Test => Self::Test,
+            _ => Self::Unspecified,
+        }
+    }
 }
 
 impl From<MintMethodSettings> for crate::payment_method::UpdateMintMethodResponse {
@@ -684,19 +702,19 @@ mod tests {
         };
 
         let backends = merge_backends(vec![
-            payment_backend(
+            build_payment_backend(
                 BackendInfo::default(),
                 vec![key(CurrencyUnit::Eur, PaymentMethod::BOLT11)],
             ),
-            payment_backend(
+            build_payment_backend(
                 node.clone(),
                 vec![
                     key(CurrencyUnit::Sat, PaymentMethod::BOLT11),
                     key(CurrencyUnit::Usd, PaymentMethod::BOLT11),
                 ],
             ),
-            payment_backend(node, vec![key(CurrencyUnit::Sat, PaymentMethod::BOLT12)]),
-            payment_backend(
+            build_payment_backend(node, vec![key(CurrencyUnit::Sat, PaymentMethod::BOLT12)]),
+            build_payment_backend(
                 BackendInfo::default(),
                 vec![key(CurrencyUnit::Usd, PaymentMethod::BOLT12)],
             ),

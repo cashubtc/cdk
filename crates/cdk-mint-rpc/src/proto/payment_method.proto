@@ -10,7 +10,8 @@ service PaymentMethodService {
     rpc UpdateMeltMethod(UpdateMeltMethodRequest) returns (UpdateMeltMethodResponse) {}
     // Enables or disables minting and melting for the whole mint.
     rpc UpdateDisabled(UpdateDisabledRequest) returns (UpdateDisabledResponse) {}
-    // Lists the payment backends of the mint and the units and methods each serves.
+    // Lists the payment backends of the mint, what each one is, and the units
+    // and methods it serves.
     rpc ListPaymentBackends(ListPaymentBackendsRequest) returns (ListPaymentBackendsResponse) {}
 }
 
@@ -142,10 +143,11 @@ message ServedMethod {
 enum BackendKind {
     BACKEND_KIND_UNSPECIFIED = 0;
     BACKEND_KIND_LIGHTNING_NODE = 1;
-    BACKEND_KIND_BITCOIN_WALLET = 2;
-    BACKEND_KIND_LAYER2_WALLET = 3;
-    BACKEND_KIND_FIAT_PROCESSOR = 4;
-    BACKEND_KIND_OTHER = 5;
+    BACKEND_KIND_ONCHAIN_WALLET = 2;
+    BACKEND_KIND_SPARK_WALLET = 3;
+    BACKEND_KIND_ARK_WALLET = 4;
+    BACKEND_KIND_FIAT_PROCESSOR = 5;
+    BACKEND_KIND_OTHER = 6;
 }
 
 // Network a backend runs on. Only mainnet and live are real money.
