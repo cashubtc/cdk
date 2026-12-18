@@ -20,9 +20,9 @@ use cdk_common::database::DynKVStore;
 use cdk_common::lightning_invoice::Currency;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
-    MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
-    WaitPaymentResponse,
+    self, BackendInfo, BackendKind, BackendNetwork, CreateIncomingPaymentResponse, Event,
+    IncomingPaymentOptions, MakePaymentResponse, MintPayment, OutgoingPaymentOptions,
+    PaymentIdentifier, PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use cdk_common::util::{hex, unix_time};
 use cdk_common::Bolt11Invoice;
@@ -63,6 +63,7 @@ pub struct Lnd {
     wait_invoice_cancel_token: CancellationToken,
     wait_invoice_is_active: Arc<AtomicBool>,
     settings: SettingsResponse,
+    backend_info: BackendInfo,
     unit: CurrencyUnit,
 }
 
@@ -174,6 +175,7 @@ impl Lnd {
             .map_err(Error::GetInfo)?
             .into_inner();
         let (node_pubkey, invoice_currency) = lnd_node_identity(&info)?;
+        let backend_info = lnd_backend_info(&info, node_pubkey);
 
         let unit = CurrencyUnit::Msat;
         Ok(Self {
@@ -199,6 +201,7 @@ impl Lnd {
                 onchain: None,
                 custom: std::collections::HashMap::new(),
             },
+            backend_info,
             unit,
         })
     }
@@ -286,6 +289,31 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
         }
     };
     Ok((node_pubkey, invoice_currency))
+}
+
+/// Describe the node from the `GetInfo` response already validated by [`lnd_node_identity`].
+fn lnd_backend_info(info: &lnrpc::GetInfoResponse, node_pubkey: PublicKey) -> BackendInfo {
+    let network = info
+        .chains
+        .first()
+        .and_then(|chain| match chain.network.as_str() {
+            "mainnet" => Some(BackendNetwork::Mainnet),
+            "testnet" => Some(BackendNetwork::Testnet),
+            "testnet4" => Some(BackendNetwork::Testnet4),
+            "signet" => Some(BackendNetwork::Signet),
+            "regtest" => Some(BackendNetwork::Regtest),
+            _ => None,
+        });
+
+    BackendInfo {
+        kind: Some(BackendKind::LightningNode),
+        implementation: Some("lnd".to_owned()),
+        // LND reports e.g. "0.19.1-beta commit=v0.19.1-beta"
+        version: info.version.split_whitespace().next().map(str::to_owned),
+        id: Some(node_pubkey.to_string()),
+        label: Some(info.alias.clone()).filter(|alias| !alias.is_empty()),
+        network,
+    }
 }
 
 /// Validate a full payment's amount and select the amount sent to LND.
@@ -416,6 +444,11 @@ impl MintPayment for Lnd {
     #[instrument(skip_all)]
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         Ok(self.settings.clone())
+    }
+
+    #[instrument(skip_all)]
+    async fn get_backend_info(&self) -> Result<BackendInfo, Self::Err> {
+        Ok(self.backend_info.clone())
     }
 
     #[instrument(skip_all)]
@@ -1415,6 +1448,33 @@ mod tests {
             };
             assert_eq!(lnd_node_identity(&info).unwrap(), (pubkey, currency));
         }
+    }
+
+    #[test]
+    fn backend_info_reports_node_identity_and_network() {
+        let pubkey = invoice_with_timestamp(Duration::from_secs(unix_time())).get_payee_pub_key();
+        let info = lnrpc::GetInfoResponse {
+            identity_pubkey: pubkey.to_string(),
+            alias: "alice".to_owned(),
+            version: "0.19.1-beta commit=v0.19.1-beta".to_owned(),
+            chains: vec![lnrpc::Chain {
+                network: "testnet4".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            lnd_backend_info(&info, pubkey),
+            BackendInfo {
+                kind: Some(BackendKind::LightningNode),
+                implementation: Some("lnd".to_owned()),
+                version: Some("0.19.1-beta".to_owned()),
+                id: Some(pubkey.to_string()),
+                label: Some("alice".to_owned()),
+                network: Some(BackendNetwork::Testnet4),
+            }
+        );
     }
 
     #[test]

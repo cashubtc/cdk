@@ -6,8 +6,9 @@ use tonic::Request;
 
 use crate::payment_method::payment_method_service_client::PaymentMethodServiceClient;
 use crate::payment_method::{
-    Bolt11MeltMethodOptions, Bolt11MintMethodOptions, ListPaymentBackendsRequest,
-    UpdateDisabledRequest, UpdateMeltMethodRequest, UpdateMintMethodRequest,
+    BackendKind, BackendNetwork, Bolt11MeltMethodOptions, Bolt11MintMethodOptions,
+    ListPaymentBackendsRequest, UpdateDisabledRequest, UpdateMeltMethodRequest,
+    UpdateMintMethodRequest,
 };
 
 /// Command to update the settings of a mint (NUT-04) payment method
@@ -217,7 +218,8 @@ pub async fn update_disabled(
     Ok(())
 }
 
-/// Prints each payment backend of the mint and the units and methods it serves.
+/// Prints each payment backend of the mint, what it reports about itself, and the units and
+/// methods it serves.
 pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Channel>) -> Result<()> {
     let response = client
         .list_payment_backends(Request::new(ListPaymentBackendsRequest {}))
@@ -226,14 +228,49 @@ pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Chann
 
     for (index, backend) in response.backends.iter().enumerate() {
         println!("backend {}", index + 1);
-        for served in &backend.serves {
-            println!(
-                "  {} {}",
-                escape_control(&served.unit),
-                escape_control(&served.method)
-            );
+        let kind = backend.kind();
+        let network = backend.network();
+        let details = [
+            (
+                "kind",
+                (kind != BackendKind::Unspecified)
+                    .then(|| enum_words(kind.as_str_name(), "BACKEND_KIND_")),
+            ),
+            ("implementation", backend.implementation.clone()),
+            ("version", backend.version.clone()),
+            ("id", backend.id.clone()),
+            ("label", backend.label.clone()),
+            (
+                "network",
+                (network != BackendNetwork::Unspecified)
+                    .then(|| enum_words(network.as_str_name(), "BACKEND_NETWORK_")),
+            ),
+        ];
+        for (name, value) in details {
+            if let Some(value) = value {
+                println!("  {name}: {}", escape_control(&value));
+            }
         }
+        let serves: Vec<String> = backend
+            .serves
+            .iter()
+            .map(|served| {
+                format!(
+                    "{} {}",
+                    escape_control(&served.unit),
+                    escape_control(&served.method)
+                )
+            })
+            .collect();
+        println!("  serves: {}", serves.join(", "));
     }
 
     Ok(())
+}
+
+/// Turns a proto enum name such as `BACKEND_KIND_LIGHTNING_NODE` into `lightning node`
+fn enum_words(name: &str, prefix: &str) -> String {
+    name.trim_start_matches(prefix)
+        .to_lowercase()
+        .replace('_', " ")
 }

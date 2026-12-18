@@ -461,6 +461,13 @@ pub trait MintPayment {
     /// Base Settings
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err>;
 
+    /// What the backend reports about itself
+    ///
+    /// Answer from what was read at startup. The default reports nothing.
+    async fn get_backend_info(&self) -> Result<BackendInfo, Self::Err> {
+        Ok(BackendInfo::default())
+    }
+
     /// Create a new invoice
     async fn create_incoming_payment_request(
         &self,
@@ -731,6 +738,61 @@ impl TryFrom<Value> for SettingsResponse {
     }
 }
 
+/// What holds a payment backend's funds
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BackendKind {
+    /// Lightning node, such as LND or CLN
+    LightningNode,
+    /// On-chain bitcoin wallet
+    BitcoinWallet,
+    /// Layer-2 wallet, such as Spark or Ark
+    Layer2Wallet,
+    /// Fiat processor, such as a card processor
+    FiatProcessor,
+    /// Anything else
+    Other,
+}
+
+/// Network a payment backend runs on
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BackendNetwork {
+    /// Bitcoin mainnet
+    Mainnet,
+    /// Bitcoin testnet3
+    Testnet,
+    /// Bitcoin testnet4
+    Testnet4,
+    /// Bitcoin signet
+    Signet,
+    /// Bitcoin regtest
+    Regtest,
+    /// Live mode of a fiat processor
+    Live,
+    /// Test mode of a fiat processor, or a fake backend
+    Test,
+}
+
+/// What a payment backend reports about itself
+///
+/// Every field is optional: `None` means the backend didn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BackendInfo {
+    /// What holds the funds
+    pub kind: Option<BackendKind>,
+    /// Software name, such as `lnd`
+    pub implementation: Option<String>,
+    /// Software version
+    pub version: Option<String>,
+    /// Public ID whose meaning depends on the kind, such as a node public key
+    pub id: Option<String>,
+    /// Display name, such as a node alias
+    pub label: Option<String>,
+    /// Network the backend runs on
+    pub network: Option<BackendNetwork>,
+}
+
 /// Metrics wrapper for MintPayment implementations
 ///
 /// This wrapper implements the Decorator pattern to collect metrics on all
@@ -793,6 +855,16 @@ where
         let metrics = MintMetricGuard::new("get_settings");
 
         let result = self.inner.get_settings().await;
+
+        metrics.record(result.is_ok());
+
+        result
+    }
+
+    async fn get_backend_info(&self) -> Result<BackendInfo, Self::Err> {
+        let metrics = MintMetricGuard::new("get_backend_info");
+
+        let result = self.inner.get_backend_info().await;
 
         metrics.record(result.is_ok());
 

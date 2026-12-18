@@ -2,14 +2,17 @@
 
 use std::str::FromStr;
 
+use cdk::cdk_payment::{self, BackendInfo};
 use cdk::nuts::nut04::MintMethodSettings;
 use cdk::nuts::nut05::MeltMethodSettings;
 use cdk::nuts::{CurrencyUnit, PaymentMethod};
+use cdk::types::PaymentProcessorKey;
 use cdk::Amount;
 use tonic::{Request, Response, Status};
 
 use super::MintRPCServer;
 use crate::payment_method::payment_method_service_server::PaymentMethodService;
+use crate::payment_method::{BackendKind, BackendNetwork};
 
 impl MintRPCServer {
     /// Updates the settings of one mint (NUT-04) payment method, keeping the
@@ -280,25 +283,86 @@ impl PaymentMethodService for MintRPCServer {
         &self,
         _request: Request<crate::payment_method::ListPaymentBackendsRequest>,
     ) -> Result<Response<crate::payment_method::ListPaymentBackendsResponse>, Status> {
-        let backends = self
-            .mint
-            .get_payment_processors()
-            .into_iter()
-            .map(|(_, keys)| crate::payment_method::PaymentBackend {
-                serves: keys
-                    .into_iter()
-                    .map(|key| crate::payment_method::ServedMethod {
-                        unit: key.unit.to_string(),
-                        method: key.method.to_string(),
-                    })
-                    .collect(),
-            })
-            .collect();
+        let mut backends = Vec::new();
+        for (processor, keys) in self.mint.get_payment_processors() {
+            let info = match processor.get_backend_info().await {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::warn!("Payment backend did not report its info: {}", err);
+                    BackendInfo::default()
+                }
+            };
+            backends.push(payment_backend(info, keys));
+        }
 
         Ok(Response::new(
-            crate::payment_method::ListPaymentBackendsResponse { backends },
+            crate::payment_method::ListPaymentBackendsResponse {
+                backends: merge_backends(backends),
+            },
         ))
     }
+}
+
+/// Builds a list entry from what a backend reports and the pairs it serves
+fn payment_backend(
+    info: BackendInfo,
+    keys: Vec<PaymentProcessorKey>,
+) -> crate::payment_method::PaymentBackend {
+    let kind = match info.kind {
+        Some(cdk_payment::BackendKind::LightningNode) => BackendKind::LightningNode,
+        Some(cdk_payment::BackendKind::BitcoinWallet) => BackendKind::BitcoinWallet,
+        Some(cdk_payment::BackendKind::Layer2Wallet) => BackendKind::Layer2Wallet,
+        Some(cdk_payment::BackendKind::FiatProcessor) => BackendKind::FiatProcessor,
+        Some(cdk_payment::BackendKind::Other) => BackendKind::Other,
+        _ => BackendKind::Unspecified,
+    };
+    let network = match info.network {
+        Some(cdk_payment::BackendNetwork::Mainnet) => BackendNetwork::Mainnet,
+        Some(cdk_payment::BackendNetwork::Testnet) => BackendNetwork::Testnet,
+        Some(cdk_payment::BackendNetwork::Testnet4) => BackendNetwork::Testnet4,
+        Some(cdk_payment::BackendNetwork::Signet) => BackendNetwork::Signet,
+        Some(cdk_payment::BackendNetwork::Regtest) => BackendNetwork::Regtest,
+        Some(cdk_payment::BackendNetwork::Live) => BackendNetwork::Live,
+        Some(cdk_payment::BackendNetwork::Test) => BackendNetwork::Test,
+        _ => BackendNetwork::Unspecified,
+    };
+
+    crate::payment_method::PaymentBackend {
+        serves: keys
+            .into_iter()
+            .map(|key| crate::payment_method::ServedMethod {
+                unit: key.unit.to_string(),
+                method: key.method.to_string(),
+            })
+            .collect(),
+        kind: kind.into(),
+        implementation: info.implementation,
+        version: info.version,
+        id: info.id,
+        label: info.label,
+        network: network.into(),
+    }
+}
+
+/// Merges entries that report the same kind and ID into the first of them
+fn merge_backends(
+    entries: Vec<crate::payment_method::PaymentBackend>,
+) -> Vec<crate::payment_method::PaymentBackend> {
+    let mut merged: Vec<crate::payment_method::PaymentBackend> = Vec::new();
+    for entry in entries {
+        match merged
+            .iter_mut()
+            .find(|seen| entry.id.is_some() && seen.kind == entry.kind && seen.id == entry.id)
+        {
+            Some(seen) => {
+                seen.serves.extend(entry.serves);
+                seen.serves
+                    .sort_by(|a, b| (&a.unit, &a.method).cmp(&(&b.unit, &b.method)));
+            }
+            None => merged.push(entry),
+        }
+    }
+    merged
 }
 
 impl From<MintMethodSettings> for crate::payment_method::UpdateMintMethodResponse {
@@ -600,7 +664,67 @@ mod tests {
                     unit: "sat".to_owned(),
                     method: "bolt11".to_owned(),
                 }],
+                ..Default::default()
             }]
+        );
+    }
+
+    #[test]
+    fn test_merge_backends_joins_entries_with_the_same_kind_and_id() {
+        let node = BackendInfo {
+            kind: Some(cdk_payment::BackendKind::LightningNode),
+            id: Some("02aa".to_owned()),
+            network: Some(cdk_payment::BackendNetwork::Regtest),
+            ..Default::default()
+        };
+        let key = PaymentProcessorKey::new;
+        let served = |unit: &str, method: &str| crate::payment_method::ServedMethod {
+            unit: unit.to_owned(),
+            method: method.to_owned(),
+        };
+
+        let backends = merge_backends(vec![
+            payment_backend(
+                BackendInfo::default(),
+                vec![key(CurrencyUnit::Eur, PaymentMethod::BOLT11)],
+            ),
+            payment_backend(
+                node.clone(),
+                vec![
+                    key(CurrencyUnit::Sat, PaymentMethod::BOLT11),
+                    key(CurrencyUnit::Usd, PaymentMethod::BOLT11),
+                ],
+            ),
+            payment_backend(node, vec![key(CurrencyUnit::Sat, PaymentMethod::BOLT12)]),
+            payment_backend(
+                BackendInfo::default(),
+                vec![key(CurrencyUnit::Usd, PaymentMethod::BOLT12)],
+            ),
+        ]);
+
+        assert_eq!(
+            backends,
+            vec![
+                crate::payment_method::PaymentBackend {
+                    serves: vec![served("eur", "bolt11")],
+                    ..Default::default()
+                },
+                crate::payment_method::PaymentBackend {
+                    serves: vec![
+                        served("sat", "bolt11"),
+                        served("sat", "bolt12"),
+                        served("usd", "bolt11"),
+                    ],
+                    kind: BackendKind::LightningNode.into(),
+                    id: Some("02aa".to_owned()),
+                    network: BackendNetwork::Regtest.into(),
+                    ..Default::default()
+                },
+                crate::payment_method::PaymentBackend {
+                    serves: vec![served("usd", "bolt12")],
+                    ..Default::default()
+                },
+            ]
         );
     }
 

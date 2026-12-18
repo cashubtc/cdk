@@ -138,13 +138,47 @@ message ServedMethod {
     string method = 2;
 }
 
+// What holds a backend's funds.
+enum BackendKind {
+    BACKEND_KIND_UNSPECIFIED = 0;
+    BACKEND_KIND_LIGHTNING_NODE = 1;
+    BACKEND_KIND_BITCOIN_WALLET = 2;
+    BACKEND_KIND_LAYER2_WALLET = 3;
+    BACKEND_KIND_FIAT_PROCESSOR = 4;
+    BACKEND_KIND_OTHER = 5;
+}
+
+// Network a backend runs on. Only mainnet and live are real money.
+enum BackendNetwork {
+    BACKEND_NETWORK_UNSPECIFIED = 0;
+    BACKEND_NETWORK_MAINNET = 1;
+    BACKEND_NETWORK_TESTNET = 2;
+    BACKEND_NETWORK_TESTNET4 = 3;
+    BACKEND_NETWORK_SIGNET = 4;
+    BACKEND_NETWORK_REGTEST = 5;
+    BACKEND_NETWORK_LIVE = 6;
+    BACKEND_NETWORK_TEST = 7;
+}
+
+// Every field but serves is reported by the backend, and is unset or
+// unspecified when the backend doesn't say.
 message PaymentBackend {
     // Every unit and method the backend serves, ordered by unit, then method.
     repeated ServedMethod serves = 1;
+    BackendKind kind = 2;
+    // Software name, e.g. "lnd".
+    optional string implementation = 3;
+    // Software version, e.g. "0.19.1-beta".
+    optional string version = 4;
+    // Public ID whose meaning depends on the kind, e.g. a node public key.
+    optional string id = 5;
+    // Display name, e.g. a node alias.
+    optional string label = 6;
+    BackendNetwork network = 7;
 }
 
 message ListPaymentBackendsResponse {
-    // One entry per backend, ordered by its first unit and method. A node set
-    // up separately for each unit, as mintd does, is listed once per unit.
+    // One entry per backend, ordered by its first unit and method. Backends
+    // that report the same kind and ID share one entry.
     repeated PaymentBackend backends = 1;
 }
