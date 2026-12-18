@@ -875,9 +875,16 @@ impl MintBuilder {
             .filter(|interval| interval.as_millis() > 0)
             .map(|interval| (Arc::clone(&in_memory_signatory), interval));
 
-        let keyset_rotation = self
-            .keyset_rotation_interval
-            .map(|interval| (Arc::clone(&in_memory_signatory), interval));
+        let enrolled_primary = self.firehose_enrollment.is_some()
+            || self.localstore.firehose_registration().await?.is_some();
+        let keyset_rotation = self.keyset_rotation_interval.and_then(|interval| {
+            if enrolled_primary {
+                tracing::warn!("Enrolled primaries stage keysets before activation");
+                None
+            } else {
+                Some((Arc::clone(&in_memory_signatory), interval))
+            }
+        });
 
         let signatory = Arc::new(cdk_signatory::embedded::Service::new(in_memory_signatory));
 

@@ -120,6 +120,11 @@ impl Mint {
     /// Repeating an identical enrollment preserves the existing sequence.
     pub async fn enroll_firehose(&self, enrollment: FirehoseEnrollment) -> Result<(), Error> {
         enrollment.settings()?;
+        if self.keyset_rotation.is_some() {
+            return Err(Error::Custom(
+                "Disable automatic keyset rotation before enrolling a primary".to_owned(),
+            ));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.require_reserves && self.reserve_rpc.is_none() {
             return Err(Error::Custom(

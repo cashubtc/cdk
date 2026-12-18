@@ -107,6 +107,7 @@ message EnrollReserveRequest {
 
 message EnrollReserveResponse {}
 
+// A way to reach the mint operator, as defined by NUT-06.
 message ContactInfo {
     // Contact method, e.g. "email" or "nostr".
     string method = 1;

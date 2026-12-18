@@ -113,10 +113,8 @@ impl Wallet {
             return Err(Error::DuplicateInputs);
         }
 
-        let delegated = self
-            .client
-            .get_mint_info()
-            .await?
+        let delegate_info = self.client.get_mint_info().await?;
+        let delegated = delegate_info
             .nuts
             .nutxx
             .filter(|settings| settings.supported)
@@ -159,6 +157,7 @@ impl Wallet {
                 options
                     .v3_script_path
                     .then_some(options.preimages.as_slice()),
+                &delegate_info.nuts.nut10,
             )?;
             keys.insert(proof.secret.v3_point()?, spend);
         }

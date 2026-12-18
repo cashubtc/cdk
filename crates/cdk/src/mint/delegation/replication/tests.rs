@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use cdk_common::database::mint::{Database, DelegationDatabase};
+use cdk_common::database::mint::{Database, DelegationDatabase, FirehoseDatabase};
 use cdk_common::secret::Secret;
 use cdk_fake_wallet::FakeWallet;
 use cdk_sqlite::mint::{memory, MintSqliteDatabase};
@@ -19,6 +19,14 @@ use crate::nuts::{PaymentMethod, ProofId};
 use crate::types::FeeReserve;
 
 async fn mint(db: Arc<MintSqliteDatabase>, seed: u8) -> Arc<Mint> {
+    mint_with_rotation(db, seed, None).await
+}
+
+async fn mint_with_rotation(
+    db: Arc<MintSqliteDatabase>,
+    seed: u8,
+    interval: Option<std::time::Duration>,
+) -> Arc<Mint> {
     let backend = FakeWallet::new(
         FeeReserve {
             min_fee_reserve: 1.into(),
@@ -29,8 +37,9 @@ async fn mint(db: Arc<MintSqliteDatabase>, seed: u8) -> Arc<Mint> {
         1,
         CurrencyUnit::Sat,
     );
-    let mut builder =
-        MintBuilder::new(db.clone()).with_keyset_version(Some(KeySetVersion::Version02));
+    let mut builder = MintBuilder::new(db.clone())
+        .with_keyset_version(Some(KeySetVersion::Version02))
+        .with_keyset_rotation_interval(interval);
     builder
         .add_payment_processor(
             CurrencyUnit::Sat,
@@ -303,6 +312,29 @@ async fn until(mut check: impl AsyncFnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn primary_enrollment_requires_staged_keyset_activation() {
+    let db = Arc::new(memory::empty().await.unwrap());
+    let interval = Some(std::time::Duration::from_secs(60));
+    let primary = mint_with_rotation(db.clone(), 25, interval).await;
+    let peer = Peer::new(primary.clone(), None, 1, false).await;
+    let mut enrollment = peer.enrollment.clone();
+    enrollment.delegates[0].delegate.mint_url = "https://delegate.example".parse().unwrap();
+    assert!(primary.enroll_firehose(enrollment.clone()).await.is_err());
+    assert!(db.firehose_registration().await.unwrap().is_none());
+
+    let primary = mint(db.clone(), 25).await;
+    primary.enroll_firehose(enrollment).await.unwrap();
+
+    let restarted = mint_with_rotation(db, 25, interval).await;
+    assert!(restarted.keyset_rotation.is_none());
+    let keyset = restarted
+        .stage_delegated_keyset(CurrencyUnit::Sat, vec![], 1, None)
+        .await
+        .unwrap();
+    assert!(!keyset.active);
+}
+
+#[tokio::test]
 async fn delegate_mirrors_two_https_sources_and_covers_staged_keys() {
     let path = std::env::temp_dir().join(format!("delegate-http-{}.sqlite", uuid::Uuid::new_v4()));
     let db = Arc::new(
@@ -538,7 +570,7 @@ async fn interrupted_mirror_write_rolls_back_states_and_cursor() {
         proof_hash: "fe".repeat(32),
         state: State::Pending,
     };
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = sqlite_thin::Connection::open(&path).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER interrupt_cursor BEFORE UPDATE OF bootstrapped ON delegation_source
          BEGIN SELECT RAISE(ABORT, 'interrupted mirror write'); END;",

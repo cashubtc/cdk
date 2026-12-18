@@ -91,9 +91,8 @@ impl Mint {
                     self.verify_amounts_balanced(
                         &input_verification.amount,
                         &output_verification.amount,
-                        input_proofs,
-                    )
-                    .await?;
+                        input_verification.fees(self, input_proofs)?,
+                    )?;
                     self.verify_v3_proof_inputs(
                         swap_request.transaction_with_ys(input_verification.ys())?,
                         input_proofs.clone(),
