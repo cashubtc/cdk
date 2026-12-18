@@ -150,7 +150,7 @@ enum BackendKind {
     BACKEND_KIND_OTHER = 6;
 }
 
-// Network a backend runs on. Only mainnet and live are real money.
+// Network a backend runs on. Unspecified means the backend could not report it.
 enum BackendNetwork {
     BACKEND_NETWORK_UNSPECIFIED = 0;
     BACKEND_NETWORK_MAINNET = 1;
