@@ -9,6 +9,7 @@ use axum::Json;
 use cdk_common::error::{ErrorCode, ErrorResponse};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nutxx::{BatchRequest, SequenceRange};
+use futures::StreamExt;
 
 use crate::{into_response, MintState};
 
@@ -76,6 +77,7 @@ pub(crate) async fn sse(
             .ok_or_else(bad_sequence)?,
     };
     let guard = state.mint.track_connection().map_err(into_response)?;
+    let mint = state.mint.clone();
     let stream = futures::stream::unfold(
         (
             state.mint,
@@ -97,10 +99,7 @@ pub(crate) async fn sse(
                     ranges: vec![SequenceRange { from, to: None }],
                     indexes: Vec::new(),
                 };
-                let page = tokio::select! {
-                    _ = guard.closed() => return None,
-                    page = mint.firehose_batch(&issuer, request) => page,
-                };
+                let page = mint.firehose_batch(&issuer, request).await;
                 let page = match page {
                     Ok(Some(page)) => page,
                     Ok(None) => return None,
@@ -134,14 +133,12 @@ pub(crate) async fn sse(
                         .ok()?
                         .into_iter();
                 } else {
-                    tokio::select! {
-                        _ = guard.closed() => return None,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         },
-    );
+    )
+    .take_until(async move { mint.firehose_closed().await });
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Sse::new(stream).keep_alive(KeepAlive::default()),

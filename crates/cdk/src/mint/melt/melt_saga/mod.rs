@@ -672,7 +672,11 @@ impl MeltSaga<SetupComplete> {
         self,
         melt_request: &MeltRequest<QuoteId>,
     ) -> Result<(Self, SettlementDecision), Error> {
-        if let Err(error) = self.mint.recheck_redemption(&self.state_data.issuers).await {
+        if let Err(error) = self
+            .mint
+            .recheck_redemption(&self.state_data.quote.unit, &self.state_data.issuers)
+            .await
+        {
             self.compensate_all().await?;
             return Err(error);
         }
@@ -863,7 +867,11 @@ impl MeltSaga<SetupComplete> {
                 (self.handle_internal_payment(amount), false)
             }
             SettlementDecision::RequiresExternalPayment => {
-                if let Err(error) = self.mint.recheck_redemption(&self.state_data.issuers).await {
+                if let Err(error) = self
+                    .mint
+                    .recheck_redemption(&self.state_data.quote.unit, &self.state_data.issuers)
+                    .await
+                {
                     self.compensate_all().await?;
                     return Err(error);
                 }

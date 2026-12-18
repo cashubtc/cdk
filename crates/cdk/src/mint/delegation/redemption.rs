@@ -231,8 +231,13 @@ impl Mint {
 
     pub(in crate::mint) async fn recheck_redemption(
         &self,
+        unit: &CurrencyUnit,
         issuers: &[MintUrl],
     ) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_reserve_authority(unit).await?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = unit;
         for issuer in issuers {
             self.recovery_authority(issuer).await?;
         }

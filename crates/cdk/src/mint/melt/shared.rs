@@ -546,6 +546,11 @@ pub(super) async fn process_melt_change(
         blinded_messages_to_sign.push(blinded_message);
     }
 
+    // Settlement is durable. Keep unsigned change for reconciliation while
+    // this mint cannot issue against its own reserve.
+    #[cfg(not(target_arch = "wasm32"))]
+    mint.check_reserve_authority(inputs_amount.unit()).await?;
+
     // External call: sign change outputs (no DB transaction held). The melt is
     // already paid, so wait for the signatory rather than be refused.
     let change_sigs = mint
@@ -561,6 +566,8 @@ pub(super) async fn process_melt_change(
             );
         })?;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let authority = mint.check_reserve_authority(inputs_amount.unit()).await?;
     // Open a transaction with quote, melt-request, and change-output locks
     // acquired in the same order as finalization and rollback.
     let mut tx = match begin_melt_cleanup_transaction(db, quote_id).await? {
@@ -575,6 +582,8 @@ pub(super) async fn process_melt_change(
         .map(|bm| bm.blinded_secret)
         .collect();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    authority.lock(&mut tx).await?;
     tx.add_blind_signatures(&blinded_secrets, &change_sigs, Some(quote_id.clone()))
         .await?;
 

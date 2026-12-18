@@ -199,6 +199,13 @@ impl Mint {
                     .firehose_enrollment()
                     .await?
                     .ok_or_else(|| invalid("Enroll the primary firehose first"))?;
+                if firehose
+                    .delegates
+                    .iter()
+                    .any(|entry| entry.feed_key.x_only_public_key() == enrollment.internal_key)
+                {
+                    return Err(invalid("Feed and reserve keys must be distinct"));
+                }
                 if firehose.mint_url != enrollment.issuer {
                     return Err(invalid("Reserve issuer differs from the firehose"));
                 }
@@ -212,7 +219,7 @@ impl Mint {
                 )
             }
             ReserveRole::Delegate { mint_url, .. } => {
-                self.reserve_nomination(&enrollment.issuer, mint_url)
+                self.reserve_nomination(&enrollment.issuer, mint_url, enrollment.internal_key)
                     .await?
             }
         };
@@ -282,7 +289,8 @@ impl Mint {
             claim.confirmed = bitcoin_task(move || {
                 let tip = core.tip(network)?;
                 Ok(core.is_active(height, hash)?
-                    && tip.blocks + 1 >= height + u64::from(core.confirmations))
+                    && tip.blocks + 1 >= height + u64::from(core.confirmations)
+                    && core.node.get_best_block_hash().map_err(rpc_error)? == tip.best_block_hash)
             })
             .await
             .unwrap_or(false);
@@ -436,8 +444,26 @@ impl Mint {
             let anchor = record.current()?;
             let tip = core.tip(record.enrollment.network)?;
             let confirmations = u64::from(core.confirmations);
-            let deadline = anchor.height + u64::from(record.delay()?) - confirmations;
-            if tip.blocks >= deadline || !core.is_active(anchor.height, anchor.hash)? {
+            let maturity = anchor.height + u64::from(record.delay()?);
+            if tip.blocks + confirmations >= maturity
+                || !core.is_active(anchor.height, anchor.hash)?
+            {
+                return Ok(false);
+            }
+            #[derive(Deserialize)]
+            struct WalletInfo {
+                private_keys_enabled: bool,
+                unlocked_until: Option<u64>,
+            }
+            let wallet: WalletInfo = core
+                .wallet(&record.enrollment.wallet)?
+                .call("getwalletinfo", &[])
+                .map_err(rpc_error)?;
+            if !wallet.private_keys_enabled
+                || wallet
+                    .unlocked_until
+                    .is_some_and(|until| until <= cdk_common::util::unix_time())
+            {
                 return Ok(false);
             }
             let utxo = core
@@ -447,7 +473,7 @@ impl Mint {
             Ok(utxo.is_some_and(|utxo| {
                 utxo.bestblock == tip.best_block_hash
                     && u64::from(utxo.confirmations) >= confirmations
-                    && u64::from(utxo.confirmations) == tip.blocks + 1 - anchor.height
+                    && anchor.height + u64::from(utxo.confirmations) == tip.blocks + 1
             }) && core.node.get_best_block_hash().map_err(rpc_error)? == tip.best_block_hash)
         })
         .await
@@ -478,6 +504,14 @@ fn reconcile(
 ) -> Result<(Record, Option<Transaction>), Error> {
     let policy = Policy::new(&record.enrollment)?;
     let tip = core.tip(record.enrollment.network)?;
+    // Once the tracked claim is on the active chain its block suffices for
+    // confirmation updates. Rescan the lineage only if that block changes.
+    if let (Some(claim), Some((height, hash))) = (&mut record.claim, record.claim_block) {
+        if core.is_active(height, hash)? {
+            claim.confirmed = tip.blocks + 1 >= height + u64::from(core.confirmations);
+            return Ok((record, None));
+        }
+    }
     while !core.is_active(record.current()?.height, record.current()?.hash)? {
         if record.lineage.len() == 1 {
             if let Some(claim) = &mut record.claim {

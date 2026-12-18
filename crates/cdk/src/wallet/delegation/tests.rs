@@ -113,6 +113,28 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
             ));
         }
         let token = Token::new(bob_url.clone(), proofs.clone(), None, CurrencyUnit::Sat);
+        let y = proofs[0].y().unwrap();
+        let reply = |y, state| {
+            dave_client
+                .delegation_check_response
+                .lock()
+                .unwrap()
+                .replace(Ok(DelegationCheckStateResponse {
+                    states: vec![DelegationProofState { y, state }],
+                }));
+        };
+        assert!(matches!(
+            wallet
+                .prepare_delegated_payment(
+                    &issuer,
+                    &token,
+                    DelegatedPayment::Swap,
+                    &ReceiveOptions::default()
+                )
+                .await,
+            Err(Error::DelegationInactive)
+        ));
+        reply(y, State::Unspent);
         let op = wallet
             .prepare_delegated_payment(
                 &issuer,
@@ -131,6 +153,7 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
         .unwrap();
         // A conflicting saga for the same issuer and proof is rejected even
         // if the original token wasn't stored locally when prepared.
+        reply(y, State::Unspent);
         let result = wallet
             .prepare_delegated_payment(
                 &issuer,
@@ -201,16 +224,7 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
             .await
             .insert(bob_url.clone(), ("test-reserve".into(), 4_000));
         let y = proofs[0].y().unwrap();
-        dave_client
-            .delegation_check_response
-            .lock()
-            .unwrap()
-            .replace(Ok(DelegationCheckStateResponse {
-                states: vec![DelegationProofState {
-                    y,
-                    state: State::Unspent,
-                }],
-            }));
+        reply(y, State::Unspent);
         dave_client._set_restore_response(Ok(empty));
         let committed = dave.process_swap_request(request.clone()).await.unwrap();
         dave_client
@@ -281,6 +295,7 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
                 panic!("expected a BOLT11 quote");
             };
             dave_client.set_melt_quote_status_response(Ok(unpaid.clone()));
+            reply(y, State::Unspent);
             let op = wallet
                 .prepare_delegated_payment(
                     &issuer,
@@ -321,16 +336,7 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
                 signatures: vec![],
             }));
             dave_client.set_melt_quote_status_response(Ok(unpaid));
-            dave_client
-                .delegation_check_response
-                .lock()
-                .unwrap()
-                .replace(Ok(DelegationCheckStateResponse {
-                    states: vec![DelegationProofState {
-                        y,
-                        state: State::Unspent,
-                    }],
-                }));
+            reply(y, State::Unspent);
             dave_client
                 .set_post_melt_response(Err(Error::HttpError(None, "response interrupted".into())));
             assert!(wallet.resume_delegated_payment(&op).await.is_err());
@@ -350,7 +356,16 @@ async fn recovery_uses_the_accepting_mint_and_preserves_original_keyset_ownershi
             let change = Amount::try_sum(restored.signatures.iter().map(|sig| sig.amount)).unwrap();
             dave.test_recovery_authority.write().await.remove(&bob_url);
             dave_client._set_restore_response(Ok(restored));
+            dave_client.set_melt_quote_status_response(Ok(paid.clone()));
+            reply(y, State::Pending);
+            assert!(!wallet.resume_delegated_payment(&op).await.unwrap());
+            assert!(db.get_saga(&op).await.unwrap().is_some());
+            dave_client._set_restore_response(Ok(RestoreResponse {
+                outputs: vec![],
+                signatures: vec![],
+            }));
             dave_client.set_melt_quote_status_response(Ok(paid));
+            reply(y, State::Spent);
             let report = delegate().recover_incomplete_sagas().await.unwrap();
             assert_eq!(report.recovered, 1);
             assert!(db.get_saga(&op).await.unwrap().is_none());

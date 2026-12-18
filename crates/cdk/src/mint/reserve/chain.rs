@@ -390,7 +390,7 @@ impl Core {
         network: bitcoin::Network,
     ) -> Result<bitcoincore_rpc::json::GetBlockchainInfoResult, Error> {
         let info = self.node.get_blockchain_info().map_err(rpc_error)?;
-        if info.chain != network || info.initial_block_download {
+        if info.chain != network || info.initial_block_download || info.headers > info.blocks {
             return Err(invalid(
                 "Bitcoin Core is not ready on the enrolled reserve network",
             ));

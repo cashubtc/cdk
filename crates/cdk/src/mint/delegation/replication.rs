@@ -86,10 +86,11 @@ impl Mint {
         } = enrollment;
         let origin = checked_url(issuer.join("")?)?;
         checked_url(delegate_url.join("")?)?;
+        let feed_key = feed_secret.public_key().x_only_public_key();
         if issuer == delegate_url
             || delay == 0
             || reserve.method != "onchain"
-            || feed_secret.public_key().x_only_public_key() == reserve_key
+            || feed_key == reserve_key
         {
             return Err(precondition("Invalid delegate enrollment policy"));
         }
@@ -151,6 +152,13 @@ impl Mint {
             return Err(precondition(
                 "Issuer reserve or nomination does not match enrollment",
             ));
+        }
+        if settings
+            .delegates
+            .iter()
+            .any(|entry| entry.pubkey == feed_key.to_string())
+        {
+            return Err(precondition("Feed and reserve keys must be distinct"));
         }
         if previous.as_ref().is_some_and(|source| {
             !source.nominees.is_empty() && source.nominees != settings.delegates
@@ -261,6 +269,7 @@ impl Mint {
         &self,
         issuer: &MintUrl,
         delegate: &MintUrl,
+        internal_key: XOnlyPublicKey,
     ) -> Result<(Reserve, Vec<cdk_common::nutxx::Delegate>), Error> {
         let encoded = self
             .localstore
@@ -268,6 +277,9 @@ impl Mint {
             .await?
             .ok_or_else(|| precondition("Enroll the issuer's feed first"))?;
         let source: Source = serde_json::from_str(&encoded)?;
+        if source.feed_secret.public_key().x_only_public_key() == internal_key {
+            return Err(precondition("Feed and reserve keys must be distinct"));
+        }
         if &source.delegate_url != delegate {
             return Err(precondition(
                 "Reserve delegate differs from the issuer enrollment",
@@ -403,15 +415,14 @@ impl Mint {
         if cursor.suspended {
             return Ok(false);
         }
+        // Verify one overlapping event on reconnect. Subsequent pages start
+        // after the last returned event, even when the peer caps pages at one.
+        let mut from = cursor.seq.max(0);
         loop {
-            // Verify an overlap on reconnect so a rewritten head cannot be
-            // mistaken for a continuation. Concurrent workers can advance the
-            // cursor while the request is in flight.
-            let page = page(client, source, cursor.seq.max(0)).await?;
+            let page = page(client, source, from).await?;
             if !valid_page(&page)
                 || page.latest < cursor.seq
-                || (page.latest >= 0
-                    && page.events.first().map(|e| e.seq) != Some(cursor.seq.max(0)))
+                || (page.latest >= 0 && page.events.first().map(|e| e.seq) != Some(from))
             {
                 self.localstore.suspend_mirror(issuer, registration).await?;
                 return Ok(false);
@@ -429,6 +440,7 @@ impl Mint {
             if last == page.latest {
                 break;
             }
+            from = last + 1;
         }
 
         self.stream(client, issuer, source, cursor, registration)

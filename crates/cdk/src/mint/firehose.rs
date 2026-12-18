@@ -40,13 +40,17 @@ pub struct FirehoseDelegate {
 
 impl FirehoseEnrollment {
     fn settings(&self) -> Result<PrimarySettings, Error> {
-        let url = self.mint_url.join("")?;
-        if url.scheme() != "https"
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+        let valid_url = |mint: &MintUrl| {
+            mint.join("").is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+        };
+        if !valid_url(&self.mint_url)
             || self.reserve.method != "onchain"
             || self.delegates.is_empty()
         {
@@ -64,7 +68,8 @@ impl FirehoseEnrollment {
                 .pubkey
                 .parse()
                 .map_err(|_| Error::Custom("Invalid delegate reserve key".to_owned()))?;
-            if nominee.pubkey != key.to_string()
+            if !valid_url(&nominee.mint_url)
+                || nominee.pubkey != key.to_string()
                 || nominee.delay <= delay
                 || (delay == 0 && nominee.delay < 2)
                 || nominee.mint_url == self.mint_url
@@ -104,17 +109,40 @@ impl MintBuilder {
 }
 
 impl Mint {
+    /// End the streaming HTTP response when admission closes so the server
+    /// can drain. Delegates resume from their last durable event.
+    pub async fn firehose_closed(&self) {
+        self.operations.closing().cancelled().await;
+    }
+
     /// Atomically enroll this primary and snapshot its existing proof states.
     ///
     /// Repeating an identical enrollment preserves the existing sequence.
     pub async fn enroll_firehose(&self, enrollment: FirehoseEnrollment) -> Result<(), Error> {
         enrollment.settings()?;
-        if !self.keysets().keysets.iter().any(|keyset| {
-            keyset.unit != cdk_common::CurrencyUnit::Auth
-                && keyset.id.get_version() == cdk_common::KeySetVersion::Version02
-        }) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.require_reserves && self.reserve_rpc.is_none() {
             return Err(Error::Custom(
-                "Firehose enrollment requires a v3 ecash keyset".to_owned(),
+                "Firehose enrollment requires a reserve RPC".to_owned(),
+            ));
+        }
+        let now = cdk_common::util::unix_time();
+        let mut has_sat = false;
+        for keyset in self.keysets().keysets {
+            if keyset.id.get_version() == cdk_common::KeySetVersion::Version02
+                && keyset.final_expiry.is_none_or(|expiry| expiry >= now)
+            {
+                if keyset.unit != cdk_common::CurrencyUnit::Sat {
+                    return Err(Error::Custom(
+                        "Only v3 sat keysets support delegation".to_owned(),
+                    ));
+                }
+                has_sat = true;
+            }
+        }
+        if !has_sat {
+            return Err(Error::Custom(
+                "Firehose enrollment requires a v3 sat keyset".to_owned(),
             ));
         }
         if !self

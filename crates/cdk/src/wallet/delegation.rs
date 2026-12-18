@@ -136,6 +136,10 @@ impl Wallet {
         let inputs = issuer
             .verify_received_signatures(inputs, KeysetLoadPolicy::CacheOnly, LegacyDleq::Optional)
             .await?;
+        // Check eligibility before reserving issuer proofs in the wallet.
+        if !self.delegated_inputs_match(&inputs, State::Unspent).await? {
+            return Err(Error::DelegationInactive);
+        }
         let rates = keysets
             .into_iter()
             .map(|keyset| (keyset.id, keyset.input_fee_ppk))
@@ -338,7 +342,10 @@ impl Wallet {
         let (restored, mode, change_range) = match &data.request {
             DelegatedRequest::Swap(request) => {
                 let restored = if restored.signatures.is_empty() && restored.outputs.is_empty() {
-                    if !self.delegated_inputs_unspent(&data.inputs).await? {
+                    if !self
+                        .delegated_inputs_match(&data.inputs, State::Unspent)
+                        .await?
+                    {
                         return Ok(RecoveryAction::Skipped);
                     }
                     let response = self.client.post_swap(request.clone()).await?;
@@ -367,12 +374,18 @@ impl Wallet {
                     && quote.payment_proof().is_none()
                     && restored.signatures.is_empty()
                     && restored.outputs.is_empty()
-                    && self.delegated_inputs_unspent(&data.inputs).await?
+                    && self
+                        .delegated_inputs_match(&data.inputs, State::Unspent)
+                        .await?
                 {
                     quote = self.client.post_melt(method, request.clone()).await?;
                     validate_quote(self, &quote, method, quote_id)?;
                 }
-                if quote.state() != MeltQuoteState::Paid {
+                if quote.state() != MeltQuoteState::Paid
+                    || !self
+                        .delegated_inputs_match(&data.inputs, State::Spent)
+                        .await?
+                {
                     return Ok(RecoveryAction::Skipped);
                 }
                 let restored = if restored.signatures.is_empty() && restored.outputs.is_empty() {
@@ -421,7 +434,11 @@ impl Wallet {
         })
     }
 
-    async fn delegated_inputs_unspent(&self, inputs: &Proofs) -> Result<bool, Error> {
+    async fn delegated_inputs_match(
+        &self,
+        inputs: &Proofs,
+        expected: State,
+    ) -> Result<bool, Error> {
         let mut grouped = BTreeMap::<Id, Vec<ProofId>>::new();
         for proof in inputs {
             grouped.entry(proof.keyset_id).or_default().push(proof.y()?);
@@ -431,7 +448,7 @@ impl Wallet {
                 .delegated_proof_states(id, ys)
                 .await?
                 .iter()
-                .any(|state| state.state != State::Unspent)
+                .any(|state| state.state != expected)
             {
                 return Ok(false);
             }

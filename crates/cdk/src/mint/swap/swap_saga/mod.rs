@@ -316,6 +316,7 @@ impl<'a> SwapSaga<'a, Initial> {
             compensations: self.compensations,
             operation_id: self.operation_id,
             state_data: SetupComplete {
+                unit: total_issued.unit().clone(),
                 blinded_messages: blinded_messages_vec,
                 blinded_secrets,
                 ys,
@@ -350,6 +351,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
     #[instrument(skip_all)]
     pub async fn sign_outputs(self) -> Result<SwapSaga<'a, Signed>, Error> {
         let SetupComplete {
+            unit,
             blinded_messages,
             blinded_secrets,
             ys,
@@ -363,7 +365,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
         let compensations = self.compensations;
         let operation_id = self.operation_id;
 
-        if let Err(error) = mint.recheck_redemption(&issuers).await {
+        if let Err(error) = mint.recheck_redemption(&unit, &issuers).await {
             let rollback = SwapSaga {
                 mint,
                 db,
@@ -393,6 +395,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
                     compensations,
                     operation_id,
                     state_data: Signed {
+                        unit,
                         blinded_secrets,
                         ys,
                         signatures,
@@ -450,7 +453,25 @@ impl SwapSaga<'_, Signed> {
     /// - Propagates any database errors
     #[instrument(skip_all)]
     pub async fn finalize(mut self) -> Result<cdk_common::nuts::SwapResponse, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = match self
+            .mint
+            .check_reserve_authority(&self.state_data.unit)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                self.compensate_all().await?;
+                return Err(error);
+            }
+        };
         let mut tx = self.db.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = authority.lock(&mut tx).await {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(error);
+        }
 
         // Add blind signatures to outputs
         // TODO: WE should move the should fail to the db so the there is not this extra rollback.

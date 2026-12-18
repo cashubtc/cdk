@@ -53,7 +53,7 @@ async fn add(
     let y = proof.y().unwrap();
     let mut stored = tx
         .add_proofs(
-            vec![proof].into(),
+            vec![proof],
             &[y],
             None,
             &Operation::new_swap(1.into(), 1.into(), 0.into()),
@@ -412,7 +412,6 @@ async fn primary_firehose_serves_enrolled_delegate() {
         .events,
         batch.events
     );
-    drop(resumed);
 
     let old_id = mint.pubkeys().keysets[0].id;
     let staged = mint
@@ -459,6 +458,20 @@ async fn primary_firehose_serves_enrolled_delegate() {
             .iter()
             .any(|e| &e.proof_hash == hash && e.state == State::Pending));
     }
+    // The HTTP response must finish during the server drain, before stop().
+    mint.begin_stop().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(resumed.read_line(&mut line).await.unwrap(), 0);
+            if line == "0\r\n" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("SSE response ended with the final HTTP chunk");
     server.abort();
     mint.stop().await.unwrap();
 }

@@ -241,7 +241,7 @@ impl Peer {
                 let request: BatchRequest = serde_json::from_slice(body).unwrap();
                 let events = self.events.lock().unwrap();
                 let from = request.ranges[0].from;
-                json!({"events":events.iter().filter(|event| event.seq >= from).collect::<Vec<_>>(),
+                json!({"events":events.iter().filter(|event| event.seq >= from).take(1).collect::<Vec<_>>(),
                     "latest":events.len() as i64 - 1})
             }
             "/v1/firehose/sse" => {
@@ -571,34 +571,37 @@ async fn interrupted_mirror_write_rolls_back_states_and_cursor() {
     std::fs::remove_file(path).unwrap();
 }
 
-const CA_CERT: &str = r#"-----BEGIN CERTIFICATE-----
-MIIBZjCCAQygAwIBAgIUF9ih0i8xT88tgqodHkvFZ6Cd62EwCgYIKoZIzj0EAwIw
-JjEkMCIGA1UEAwwbQ0RLIGRlbGVnYXRpb24gdW5pdCB0ZXN0IENBMCAXDTIwMDEw
-MTAwMDAwMFoYDzIwNzAwMTAxMDAwMDAwWjAmMSQwIgYDVQQDDBtDREsgZGVsZWdh
-dGlvbiB1bml0IHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4gM1n
-FZpVDctEa1OaATDpL27M+cC6+eNaEip4FkMx+CHcj82AFP6AycZEvhu3zR6fUujZ
-C4CgsInz6x7HlyC1oxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMAoGCCqGSM49BAMC
-A0gAMEUCIQCSUDK5BicUglO+R+QrgHN7DXF3Yt0bqWnTa+uV6zyizQIgE9qi8rex
-WWVP/W0NDxEgxTWVosdax45O2xWjL/BJ9Ys=
------END CERTIFICATE-----
-"#;
+const CA_CERT: &str = concat!(
+    "-----BEGIN CERTIFICATE-----\n",
+    "MIIBZjCCAQygAwIBAgIUF9ih0i8xT88tgqodHkvFZ6Cd62EwCgYIKoZIzj0EAwIw\n", // typos: ignore
+    "JjEkMCIGA1UEAwwbQ0RLIGRlbGVnYXRpb24gdW5pdCB0ZXN0IENBMCAXDTIwMDEw\n", // typos: ignore
+    "MTAwMDAwMFoYDzIwNzAwMTAxMDAwMDAwWjAmMSQwIgYDVQQDDBtDREsgZGVsZWdh\n", // typos: ignore
+    "dGlvbiB1bml0IHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4gM1n\n", // typos: ignore
+    "FZpVDctEa1OaATDpL27M+cC6+eNaEip4FkMx+CHcj82AFP6AycZEvhu3zR6fUujZ\n", // typos: ignore
+    "C4CgsInz6x7HlyC1oxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMAoGCCqGSM49BAMC\n", // typos: ignore
+    "A0gAMEUCIQCSUDK5BicUglO+R+QrgHN7DXF3Yt0bqWnTa+uV6zyizQIgE9qi8rex\n", // typos: ignore
+    "WWVP/W0NDxEgxTWVosdax45O2xWjL/BJ9Ys=\n",                             // typos: ignore
+    "-----END CERTIFICATE-----\n",
+);
 
-const SERVER_CERT: &str = r#"-----BEGIN CERTIFICATE-----
-MIIBgjCCASmgAwIBAgIUVNMwAMha9jkA87Wgs/vaepwUitwwCgYIKoZIzj0EAwIw
-JjEkMCIGA1UEAwwbQ0RLIGRlbGVnYXRpb24gdW5pdCB0ZXN0IENBMCAXDTIwMDEw
-MTAwMDAwMFoYDzIwNzAwMTAxMDAwMDAwWjAjMSEwHwYDVQQDDBhDREsgZGVsZWdh
-dGlvbiB1bml0IHRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARs+OApcSkI
-X5hO2rnwqwRW7/26iSdZkR5sIJpDJ0LLeUb5XGAgzFVGC1J2riRo18nfLZsby37a
-aDDRsTWv8Y73ozYwNDAMBgNVHRMBAf8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwEwYD
-VR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDRwAwRAIgDrn3S0+zj3M1Etad
-+hKOiS6YoA1PlPUTMkB7PTXGBSICIFhYe8MnLgxgn7Nd4x2xl7o2PnsbLSTg3nyQ
-2CmHG9vk
------END CERTIFICATE-----
-"#;
+const SERVER_CERT: &str = concat!(
+    "-----BEGIN CERTIFICATE-----\n",
+    "MIIBgjCCASmgAwIBAgIUVNMwAMha9jkA87Wgs/vaepwUitwwCgYIKoZIzj0EAwIw\n", // typos: ignore
+    "JjEkMCIGA1UEAwwbQ0RLIGRlbGVnYXRpb24gdW5pdCB0ZXN0IENBMCAXDTIwMDEw\n", // typos: ignore
+    "MTAwMDAwMFoYDzIwNzAwMTAxMDAwMDAwWjAjMSEwHwYDVQQDDBhDREsgZGVsZWdh\n", // typos: ignore
+    "dGlvbiB1bml0IHRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARs+OApcSkI\n", // typos: ignore
+    "X5hO2rnwqwRW7/26iSdZkR5sIJpDJ0LLeUb5XGAgzFVGC1J2riRo18nfLZsby37a\n", // typos: ignore
+    "aDDRsTWv8Y73ozYwNDAMBgNVHRMBAf8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwEwYD\n", // typos: ignore
+    "VR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDRwAwRAIgDrn3S0+zj3M1Etad\n", // typos: ignore
+    "+hKOiS6YoA1PlPUTMkB7PTXGBSICIFhYe8MnLgxgn7Nd4x2xl7o2PnsbLSTg3nyQ\n", // typos: ignore
+    "2CmHG9vk\n",                                                         // typos: ignore
+    "-----END CERTIFICATE-----\n",
+);
 
-const SERVER_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyEdWaXUVFNV8NhNZ
-J0ABnUrhTxUsajhu5F3o/1o1N6GhRANCAARs+OApcSkIX5hO2rnwqwRW7/26iSdZ
-kR5sIJpDJ0LLeUb5XGAgzFVGC1J2riRo18nfLZsby37aaDDRsTWv8Y73
------END PRIVATE KEY-----
-"#;
+const SERVER_KEY: &str = concat!(
+    "-----BEGIN PRIVATE KEY-----\n",
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyEdWaXUVFNV8NhNZ\n", // typos: ignore
+    "J0ABnUrhTxUsajhu5F3o/1o1N6GhRANCAARs+OApcSkIX5hO2rnwqwRW7/26iSdZ\n", // typos: ignore
+    "kR5sIJpDJ0LLeUb5XGAgzFVGC1J2riRo18nfLZsby37aaDDRsTWv8Y73\n",         // typos: ignore
+    "-----END PRIVATE KEY-----\n",
+);

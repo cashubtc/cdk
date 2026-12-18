@@ -64,6 +64,118 @@ fn swap(dave: &Mint, inputs: Proofs, keys: &V3Keys, amount: u64) -> SwapRequest 
 }
 
 #[tokio::test]
+async fn reciprocal_recovery_keeps_each_issuers_feed_separate() {
+    use cdk_common::nutxx::{BatchRequest, Delegate, Reserve, SequenceRange};
+    use cdk_common::SecretKey;
+
+    use crate::mint::{FirehoseDelegate, FirehoseEnrollment};
+
+    for (url, peer) in [
+        ("https://bob.example", "https://dave.example"),
+        ("https://dave.example", "https://bob.example"),
+    ] {
+        let primary = v3_mint(0).await;
+        let survivor = v3_mint(0).await;
+        for (mint, other, own, source) in [
+            (&primary, &survivor, url, peer),
+            (&survivor, &primary, peer, url),
+        ] {
+            mint.enroll_firehose(FirehoseEnrollment {
+                mint_url: own.parse().unwrap(),
+                reserve: Reserve {
+                    method: "onchain".into(),
+                    descriptor: None,
+                    address: None,
+                },
+                delegates: vec![FirehoseDelegate {
+                    delegate: Delegate {
+                        mint_url: source.parse().unwrap(),
+                        pubkey: SecretKey::generate()
+                            .public_key()
+                            .x_only_public_key()
+                            .to_string(),
+                        delay: 16,
+                    },
+                    feed_key: SecretKey::generate().public_key(),
+                }],
+            })
+            .await
+            .unwrap();
+            enroll(mint, other, source, 8_000).await;
+            mint.test_recovery_authority.write().await.clear();
+        }
+
+        let (spent, spent_keys) = mint_v3_test_proofs(&primary, 4.into()).await.unwrap();
+        let (fresh, keys) = mint_v3_test_proofs(&primary, 8.into()).await.unwrap();
+        primary
+            .process_swap_request(swap(&primary, spent.clone(), &spent_keys, 4))
+            .await
+            .unwrap();
+        let issuer = url.parse::<MintUrl>().unwrap();
+        let all = || BatchRequest {
+            ranges: vec![SequenceRange { from: 0, to: None }],
+            indexes: vec![],
+        };
+        let page = primary
+            .firehose_batch(&issuer, all())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|e| (e.seq, e.state))
+                .collect::<Vec<_>>(),
+            [(0, State::Pending), (1, State::Spent)]
+        );
+        primary.stop().await.unwrap();
+        survivor
+            .localstore
+            .apply_mirror_events(&issuer, "registration", &page.events, true)
+            .await
+            .unwrap();
+
+        let request = swap(&survivor, fresh, &keys, 8);
+        assert!(matches!(
+            survivor.process_swap_request(request.clone()).await,
+            Err(Error::DelegationInactive)
+        ));
+        survivor
+            .test_recovery_authority
+            .write()
+            .await
+            .insert(issuer, (url.into(), 8_000));
+        assert!(matches!(
+            survivor
+                .process_swap_request(swap(&survivor, spent, &spent_keys, 4))
+                .await,
+            Err(Error::TokenAlreadySpent)
+        ));
+        let reply = survivor
+            .process_swap_request(request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.signatures[0].keyset_id,
+            survivor.get_active_keysets()[&CurrencyUnit::Sat]
+        );
+        assert!(matches!(
+            survivor.process_swap_request(request).await,
+            Err(Error::TokenAlreadySpent)
+        ));
+        assert_eq!(
+            survivor
+                .firehose_batch(&peer.parse().unwrap(), all())
+                .await
+                .unwrap()
+                .unwrap()
+                .latest,
+            -1
+        );
+    }
+}
+
+#[tokio::test]
 async fn swaps_use_issuer_state_and_consume_the_shared_budget() {
     let bob = v3_mint(1).await;
     let carol = v3_mint(0).await;

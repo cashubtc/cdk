@@ -179,7 +179,7 @@ async fn exercise(db: &(dyn Database<Error> + Send + Sync)) {
     db.apply_mirror_events(&bob, "new", &[pending.clone(), spent.clone()], true)
         .await
         .unwrap();
-    db.apply_mirror_events(&carol, "carol", &[pending.clone()], true)
+    db.apply_mirror_events(&carol, "carol", std::slice::from_ref(&pending), true)
         .await
         .unwrap();
 

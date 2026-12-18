@@ -354,6 +354,17 @@ impl Mint {
         }
     }
 
+    async fn store_melt_quote(&self, quote: &MeltQuote) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let authority = self.check_reserve_authority(&quote.unit).await?;
+        let mut tx = self.localstore.begin_transaction().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        authority.lock(&mut tx).await?;
+        tx.add_melt_quote(quote.clone()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Implementation of get_melt_bolt11_quote
     #[instrument(skip_all)]
     async fn get_melt_bolt11_quote_impl(
@@ -447,9 +458,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -566,9 +575,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -712,9 +719,7 @@ impl Mint {
                 fee_options,
             )?;
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,
@@ -844,9 +849,7 @@ impl Mint {
                 payment_quote.estimated_blocks,
             );
 
-            let mut tx = self.localstore.begin_transaction().await?;
-            tx.add_melt_quote(quote.clone()).await?;
-            tx.commit().await?;
+            self.store_melt_quote(&quote).await?;
 
             tracing::info!(
                 quote_id = %quote.id,

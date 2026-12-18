@@ -1151,6 +1151,9 @@ impl Mint {
                 false => None,
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
+            self.check_reserve_authority(outputs_amount.unit()).await?;
+
             // Phase 4: Generate blind signatures (stateless, safe outside transaction).
             // Nothing is reserved until Phase 5, so an overloaded signatory may
             // refuse and the client retries the whole request.
