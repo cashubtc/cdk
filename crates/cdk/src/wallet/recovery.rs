@@ -17,15 +17,18 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, WalletSagaState};
+use cdk_common::wallet::{
+    OperationData, PersistedPreMint, ProofInfo, SendSagaState, SwapOperationData, WalletSagaState,
+};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
-use crate::dhke::construct_proofs;
+use crate::dhke::{construct_proofs, hash_to_curve};
 use crate::nuts::{
-    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, RestoreRequest, RestoreResponse,
-    State, SwapRequest,
+    BlindSignature, CheckStateRequest, Id, PreMintSecrets, Proofs, PublicKey, RestoreRequest,
+    RestoreResponse, SecretKey, State, SwapRequest,
 };
+use crate::secret::Secret;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
@@ -39,10 +42,47 @@ use crate::{Error, Wallet};
 struct OutputRecoveryParams<'a> {
     /// The blinded messages stored during the original operation
     blinded_messages: &'a [BlindedMessage],
-    /// Counter start for re-deriving secrets
-    counter_start: u32,
-    /// Counter end for re-deriving secrets
-    counter_end: u32,
+    /// Counter range `(start, end)` for re-deriving deterministic secrets, if any
+    counter_range: Option<(u32, u32)>,
+    /// Persisted unblinding material for non-deterministic (e.g. conditional) outputs
+    persisted_premints: Option<&'a [PersistedPreMint]>,
+}
+
+/// Resolved unblinding material for a single swap output.
+pub(crate) struct ResolvedPreMint {
+    pub(crate) secret: Secret,
+    pub(crate) r: SecretKey,
+    pub(crate) derivation_index: Option<u32>,
+    pub(crate) p2pk_e: Option<PublicKey>,
+}
+
+/// A recovered output proof paired with its original blinded secret (`B_`).
+#[derive(Debug, Clone)]
+pub(crate) struct RecoveredOutput {
+    pub(crate) blinded_secret: PublicKey,
+    pub(crate) proof_info: ProofInfo,
+}
+
+/// Aggregate state reported by the mint for a saga's input proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MintProofStates {
+    /// Every input proof is reported as `Spent` by the mint.
+    AllSpent,
+    /// Every input proof is reported as `Unspent` by the mint.
+    AllUnspent,
+    /// Input proofs are `Pending`, mixed, or missing from the response.
+    Ambiguous,
+}
+
+/// Detailed result of a restore attempt that preserves output `B_` associations.
+#[derive(Debug, Clone)]
+pub(crate) enum DetailedOutputRecoveryResult {
+    /// The mint returned signatures and the wallet reconstructed outputs.
+    Restored(Vec<RecoveredOutput>),
+    /// The mint accepted the restore request but had no matching signatures.
+    EmptyResponse,
+    /// The restore attempt could not be made definitively.
+    Unavailable,
 }
 
 /// Whether all requested outputs must have been signed.
@@ -292,6 +332,328 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
+    /// Query the mint for the states of `ys` and classify them as all spent,
+    /// all unspent, or ambiguous (e.g. `Pending`, mixed, or incomplete).
+    pub(crate) async fn check_mint_proof_states(
+        &self,
+        ys: &[PublicKey],
+    ) -> Result<MintProofStates, Error> {
+        if ys.is_empty() {
+            return Ok(MintProofStates::Ambiguous);
+        }
+
+        let response = self
+            .client
+            .post_check_state(CheckStateRequest { ys: ys.to_vec() })
+            .await?;
+
+        let states_by_y: HashMap<PublicKey, State> = response
+            .states
+            .into_iter()
+            .map(|s| (s.y, s.state))
+            .collect();
+
+        let mut all_spent = true;
+        let mut all_unspent = true;
+
+        for y in ys {
+            match states_by_y.get(y) {
+                Some(State::Spent) => {
+                    all_unspent = false;
+                }
+                Some(State::Unspent) => {
+                    all_spent = false;
+                }
+                _ => {
+                    return Ok(MintProofStates::Ambiguous);
+                }
+            }
+        }
+
+        if all_spent {
+            Ok(MintProofStates::AllSpent)
+        } else if all_unspent {
+            Ok(MintProofStates::AllUnspent)
+        } else {
+            Ok(MintProofStates::Ambiguous)
+        }
+    }
+
+    /// Build a lookup map from blinded secret (`B_`) to unblinding material by
+    /// combining deterministic counter derivation with any persisted
+    /// non-deterministic pre-mint secrets.
+    pub(crate) fn resolve_premints_by_blinded_secret(
+        &self,
+        keyset_id: Id,
+        counter_range: Option<(u32, u32)>,
+        persisted_premints: Option<&[PersistedPreMint]>,
+    ) -> Result<HashMap<PublicKey, ResolvedPreMint>, Error> {
+        let mut premints = HashMap::new();
+
+        if let Some((start, end)) = counter_range {
+            if start < end {
+                let restored = PreMintSecrets::restore_batch(keyset_id, &self.seed, start, end)?;
+                for premint in restored.secrets {
+                    premints.insert(
+                        premint.blinded_message.blinded_secret,
+                        ResolvedPreMint {
+                            secret: premint.secret,
+                            r: premint.r,
+                            derivation_index: premint.derivation_index,
+                            p2pk_e: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(persisted) = persisted_premints {
+            for entry in persisted {
+                premints.insert(
+                    entry.pre_mint.blinded_message.blinded_secret,
+                    ResolvedPreMint {
+                        secret: entry.pre_mint.secret.clone(),
+                        r: entry.pre_mint.r.clone(),
+                        derivation_index: entry.pre_mint.derivation_index,
+                        p2pk_e: entry.p2pk_e,
+                    },
+                );
+            }
+        }
+
+        Ok(premints)
+    }
+
+    /// Check whether all expected output proofs for a swap saga are already
+    /// stored in local storage.
+    pub(crate) async fn find_existing_swap_outputs(
+        &self,
+        data: &SwapOperationData,
+    ) -> Result<Option<Vec<RecoveredOutput>>, Error> {
+        let Some(blinded_messages) = data.blinded_messages.as_deref() else {
+            return Ok(None);
+        };
+        if blinded_messages.is_empty() {
+            return Ok(None);
+        }
+
+        let keyset_id = blinded_messages[0].keyset_id;
+        let counter_range = match (data.counter_start, data.counter_end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => None,
+        };
+        let persisted_premints = data.pre_mint_secrets.as_deref();
+        if counter_range.is_none() && persisted_premints.is_none_or(<[_]>::is_empty) {
+            return Ok(None);
+        }
+
+        let premints =
+            self.resolve_premints_by_blinded_secret(keyset_id, counter_range, persisted_premints)?;
+
+        let mut expected = Vec::with_capacity(blinded_messages.len());
+        let mut expected_ys = Vec::with_capacity(blinded_messages.len());
+        for output in blinded_messages {
+            let Some(resolved) = premints.get(&output.blinded_secret) else {
+                return Ok(None);
+            };
+            let y = hash_to_curve(&resolved.secret.to_bytes())?;
+            expected_ys.push(y);
+            expected.push((y, output.blinded_secret, resolved));
+        }
+
+        let existing_proofs = self.localstore.get_proofs_by_ys(expected_ys).await?;
+        if existing_proofs.len() < expected.len() {
+            return Ok(None);
+        }
+
+        let mut existing_by_y: HashMap<PublicKey, ProofInfo> =
+            existing_proofs.into_iter().map(|p| (p.y, p)).collect();
+
+        let mut recovered = Vec::with_capacity(expected.len());
+        for (y, blinded_secret, resolved) in expected {
+            let Some(mut proof_info) = existing_by_y.remove(&y) else {
+                return Ok(None);
+            };
+            if proof_info.proof.p2pk_e.is_none() {
+                proof_info.proof.p2pk_e = resolved.p2pk_e;
+            }
+            if proof_info.derivation_index.is_none() {
+                proof_info.derivation_index = resolved.derivation_index;
+            }
+            recovered.push(RecoveredOutput {
+                blinded_secret,
+                proof_info,
+            });
+        }
+
+        Ok(Some(recovered))
+    }
+
+    /// Attempt to replay a swap request using stored swap operation data
+    /// (including persisted non-deterministic pre-mint secrets), returning
+    /// reconstructed outputs paired with their `B_` values.
+    pub(crate) async fn try_replay_swap_outputs(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_type: &str,
+        data: &SwapOperationData,
+        input_proofs: &[ProofInfo],
+    ) -> Result<Option<Vec<RecoveredOutput>>, Error> {
+        let blinded_messages = match data.blinded_messages.as_deref() {
+            Some(bm) if !bm.is_empty() => bm,
+            _ => {
+                tracing::debug!(
+                    "{} saga {} - no blinded messages stored, cannot replay",
+                    saga_type,
+                    saga_id
+                );
+                return Ok(None);
+            }
+        };
+
+        let counter_range = match (data.counter_start, data.counter_end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => None,
+        };
+        let persisted_premints = data.pre_mint_secrets.as_deref();
+        if counter_range.is_none() && persisted_premints.is_none_or(<[_]>::is_empty) {
+            tracing::debug!(
+                "{} saga {} - no counter range or persisted secrets stored, cannot replay",
+                saga_type,
+                saga_id
+            );
+            return Ok(None);
+        }
+
+        let inputs: Proofs = input_proofs.iter().map(|pi| pi.proof.clone()).collect();
+        if inputs.is_empty() {
+            tracing::debug!(
+                "{} saga {} - no input proofs available, cannot replay",
+                saga_type,
+                saga_id
+            );
+            return Ok(None);
+        }
+
+        let swap_request = SwapRequest::new(inputs, blinded_messages.to_vec());
+
+        tracing::info!(
+            "{} saga {} - attempting replay of post_swap request",
+            saga_type,
+            saga_id
+        );
+
+        let swap_response = match self.client.post_swap(swap_request).await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::info!(
+                    "{} saga {} - replay failed ({}), falling back to other recovery",
+                    saga_type,
+                    saga_id,
+                    escape_log_value(&e)
+                );
+                return Ok(None);
+            }
+        };
+
+        tracing::info!(
+            "{} saga {} - replay succeeded, got {} signatures",
+            saga_type,
+            saga_id,
+            swap_response.signatures.len()
+        );
+
+        self.construct_replayed_outputs(
+            saga_id,
+            saga_type,
+            swap_response.signatures,
+            blinded_messages,
+            counter_range,
+            persisted_premints,
+        )
+        .await
+    }
+
+    /// Construct the proofs for the signatures of a replayed request.
+    ///
+    /// Each output is matched to its secret by `B_`, combining deterministic
+    /// counter derivation with any persisted non-deterministic pre-mint secrets.
+    ///
+    /// Returns `Ok(None)` if an output has no matching secret, so the caller
+    /// can fall back to `/restore`, which matches outputs the same way.
+    pub(crate) async fn construct_replayed_outputs(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_type: &str,
+        signatures: Vec<BlindSignature>,
+        blinded_messages: &[BlindedMessage],
+        counter_range: Option<(u32, u32)>,
+        persisted_premints: Option<&[PersistedPreMint]>,
+    ) -> Result<Option<Vec<RecoveredOutput>>, Error> {
+        let keyset_id = blinded_messages[0].keyset_id;
+
+        let premints_by_blinded_secret =
+            self.resolve_premints_by_blinded_secret(keyset_id, counter_range, persisted_premints)?;
+
+        let Some(premints) = blinded_messages
+            .iter()
+            .map(|output| {
+                premints_by_blinded_secret
+                    .get(&output.blinded_secret)
+                    .map(|resolved| (output.blinded_secret, resolved))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            tracing::warn!(
+                "{} saga {} - stored outputs are missing unblinding secrets, \
+                 cannot construct proofs from the replay",
+                saga_type,
+                saga_id
+            );
+            return Ok(None);
+        };
+
+        let keys = self.keyset(keyset_id).await?.keys;
+
+        validate_mint_response_signatures(
+            self,
+            &signatures,
+            blinded_messages.iter(),
+            SignatureAmountValidation::Exact,
+        )
+        .await?;
+
+        let proofs = construct_proofs(
+            signatures,
+            premints.iter().map(|(_, p)| p.r.clone()).collect(),
+            premints.iter().map(|(_, p)| p.secret.clone()).collect(),
+            &keys,
+        )?;
+
+        proofs
+            .into_iter()
+            .zip(premints)
+            .map(|(mut proof, (blinded_secret, premint))| {
+                proof.p2pk_e = premint.p2pk_e;
+                let proof_info = ProofInfo::new(
+                    proof,
+                    self.mint_url.clone(),
+                    State::Unspent,
+                    self.unit.clone(),
+                )?;
+                let proof_info = match premint.derivation_index {
+                    Some(index) => proof_info.with_derivation_index(index),
+                    None => proof_info,
+                };
+                Ok(RecoveredOutput {
+                    blinded_secret,
+                    proof_info,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()
+            .map(Some)
+    }
+
     /// Construct the proofs for the signatures of a replayed request.
     ///
     /// The secrets are re-derived from the stored counter range, which yields
@@ -312,74 +674,48 @@ impl Wallet {
         counter_start: u32,
         counter_end: u32,
     ) -> Result<Option<Vec<ProofInfo>>, Error> {
-        let keyset_id = blinded_messages[0].keyset_id;
-
-        let premint_secrets =
-            PreMintSecrets::restore_batch(keyset_id, &self.seed, counter_start, counter_end)?;
-
-        let premints_by_blinded_secret = premint_secrets
-            .secrets
-            .iter()
-            .map(|premint| (premint.blinded_message.blinded_secret, premint))
-            .collect::<HashMap<_, _>>();
-
-        let Some(premints) = blinded_messages
-            .iter()
-            .map(|output| {
-                premints_by_blinded_secret
-                    .get(&output.blinded_secret)
-                    .copied()
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            tracing::warn!(
-                "{} saga {} - stored outputs are not derived from counters {}..{}, \
-                 cannot construct proofs from the replay",
-                saga_type,
+        let outputs = self
+            .construct_replayed_outputs(
                 saga_id,
-                counter_start,
-                counter_end
-            );
-            return Ok(None);
+                saga_type,
+                signatures,
+                blinded_messages,
+                Some((counter_start, counter_end)),
+                None,
+            )
+            .await?;
+
+        Ok(outputs.map(|items| items.into_iter().map(|o| o.proof_info).collect()))
+    }
+
+    /// Restore all outputs for a swap saga (supporting both deterministic
+    /// outputs and persisted non-deterministic outputs), preserving output `B_`
+    /// associations.
+    pub(crate) async fn restore_swap_outputs(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_type: &str,
+        data: &SwapOperationData,
+    ) -> Result<DetailedOutputRecoveryResult, Error> {
+        let params = match Self::extract_recovery_params(
+            saga_id,
+            saga_type,
+            data.blinded_messages.as_deref(),
+            data.counter_start,
+            data.counter_end,
+            data.pre_mint_secrets.as_deref(),
+        ) {
+            Some(p) => p,
+            None => return Ok(DetailedOutputRecoveryResult::Unavailable),
         };
 
-        let keys = self.keyset(keyset_id).await?.keys;
-
-        validate_mint_response_signatures(
-            self,
-            &signatures,
-            blinded_messages.iter(),
-            SignatureAmountValidation::Exact,
+        self.recover_outputs_from_blinded_messages_detailed(
+            saga_id,
+            saga_type,
+            params,
+            OutputRecoveryMode::Complete,
         )
-        .await?;
-
-        let proofs = construct_proofs(
-            signatures,
-            premints.iter().map(|premint| premint.r.clone()).collect(),
-            premints
-                .iter()
-                .map(|premint| premint.secret.clone())
-                .collect(),
-            &keys,
-        )?;
-
-        proofs
-            .into_iter()
-            .zip(premints)
-            .map(|(proof, premint)| {
-                let proof_info = ProofInfo::new(
-                    proof,
-                    self.mint_url.clone(),
-                    State::Unspent,
-                    self.unit.clone(),
-                )?;
-                Ok(match premint.derivation_index {
-                    Some(index) => proof_info.with_derivation_index(index),
-                    None => proof_info,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()
-            .map(Some)
+        .await
     }
 
     /// Restore outputs, requiring complete coverage for fixed-output operations.
@@ -392,21 +728,28 @@ impl Wallet {
         counter_end: Option<u32>,
         mode: OutputRecoveryMode,
     ) -> Result<OutputRecoveryResult, Error> {
-        let blinded_messages_owned = blinded_messages.map(|bm| bm.to_vec());
-
         let params = match Self::extract_recovery_params(
             saga_id,
             saga_type,
-            blinded_messages_owned.as_ref(),
+            blinded_messages,
             counter_start,
             counter_end,
+            None,
         ) {
             Some(p) => p,
             None => return Ok(OutputRecoveryResult::Unavailable),
         };
 
-        self.recover_outputs_from_blinded_messages(saga_id, saga_type, params, mode)
-            .await
+        match self
+            .recover_outputs_from_blinded_messages_detailed(saga_id, saga_type, params, mode)
+            .await?
+        {
+            DetailedOutputRecoveryResult::Restored(outputs) => Ok(OutputRecoveryResult::Restored(
+                outputs.into_iter().map(|o| o.proof_info).collect(),
+            )),
+            DetailedOutputRecoveryResult::EmptyResponse => Ok(OutputRecoveryResult::EmptyResponse),
+            DetailedOutputRecoveryResult::Unavailable => Ok(OutputRecoveryResult::Unavailable),
+        }
     }
 
     /// Recover NUT-08 change signatures already included in a paid quote.
@@ -422,21 +765,31 @@ impl Wallet {
         let outputs = blinded_messages.get(..signatures.len()).ok_or_else(|| {
             Error::InvalidMintResponse("melt change exceeds the requested output count".to_owned())
         })?;
-        self.construct_recovered_outputs(
-            saga_id,
-            "Melt",
-            OutputRecoveryParams {
-                blinded_messages,
-                counter_start,
-                counter_end,
-            },
-            OutputRecoveryMode::Partial,
-            RestoreResponse {
-                outputs: outputs.to_vec(),
-                signatures,
-            },
-        )
-        .await
+        match self
+            .construct_recovered_outputs_detailed(
+                saga_id,
+                "Melt",
+                OutputRecoveryParams {
+                    blinded_messages,
+                    counter_range: Some((counter_start, counter_end)),
+                    persisted_premints: None,
+                },
+                OutputRecoveryMode::Partial,
+                RestoreResponse {
+                    outputs: outputs.to_vec(),
+                    signatures,
+                },
+            )
+            .await?
+        {
+            DetailedOutputRecoveryResult::Restored(recovered) => {
+                Ok(OutputRecoveryResult::Restored(
+                    recovered.into_iter().map(|o| o.proof_info).collect(),
+                ))
+            }
+            DetailedOutputRecoveryResult::EmptyResponse => Ok(OutputRecoveryResult::EmptyResponse),
+            DetailedOutputRecoveryResult::Unavailable => Ok(OutputRecoveryResult::Unavailable),
+        }
     }
 
     /// Recover from incomplete operations after a crash. Call on startup.
@@ -452,7 +805,7 @@ impl Wallet {
         let sagas = self.localstore.get_incomplete_sagas().await?;
 
         // Filter to only include sagas for this wallet (mint and unit)
-        let sagas: Vec<_> = sagas
+        let mut sagas: Vec<_> = sagas
             .into_iter()
             .filter(|s| s.mint_url == self.mint_url && s.unit == self.unit)
             .collect();
@@ -462,11 +815,35 @@ impl Wallet {
             return Ok(RecoveryReport::default());
         }
 
+        // Process parent sagas before child swaps linked to a parent operation so
+        // the parent coordinates preparation-swap recovery and finalization.
+        sagas.sort_by_key(|saga| match &saga.data {
+            OperationData::Swap(data) if data.parent_operation_id.is_some() => 1u8,
+            _ => 0u8,
+        });
+
         tracing::info!("Found {} incomplete saga(s) to recover", sagas.len());
 
         let mut report = RecoveryReport::default();
+        let mut handled_child_swaps: HashSet<uuid::Uuid> = HashSet::new();
 
         for saga in sagas {
+            if handled_child_swaps.contains(&saga.id) {
+                tracing::debug!(
+                    "Skipping child swap saga {} already handled by its parent saga",
+                    saga.id
+                );
+                continue;
+            }
+
+            if saga.state == WalletSagaState::Send(SendSagaState::ProofsReserved) {
+                if let OperationData::Send(ref send_data) = saga.data {
+                    if let Some(ref prep) = send_data.swap_preparation {
+                        handled_child_swaps.insert(prep.swap_operation_id);
+                    }
+                }
+            }
+
             tracing::info!(
                 "Recovering saga {} (kind: {:?}, state: {})",
                 saga.id,
@@ -534,22 +911,15 @@ impl Wallet {
     ///
     /// This is the core recovery logic shared between swap, receive, and issue saga
     /// recovery. It queries the mint for signatures using the stored blinded messages
-    /// and reconstructs the proofs.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(OutputRecoveryResult::Restored(proofs))` - Successfully recovered proofs
-    /// - `Ok(OutputRecoveryResult::EmptyResponse)` - Mint had no matching signatures
-    /// - `Ok(OutputRecoveryResult::Unavailable)` - Could not make a definitive restore attempt
-    /// - `Err(_)` - Unrecoverable error (e.g., cryptographic failure)
+    /// and reconstructs the proofs paired with their `B_` values.
     #[instrument(skip(self, params))]
-    async fn recover_outputs_from_blinded_messages(
+    async fn recover_outputs_from_blinded_messages_detailed(
         &self,
         saga_id: &uuid::Uuid,
         saga_type: &str,
         params: OutputRecoveryParams<'_>,
         mode: OutputRecoveryMode,
-    ) -> Result<OutputRecoveryResult, Error> {
+    ) -> Result<DetailedOutputRecoveryResult, Error> {
         tracing::info!(
             "{} saga {} - attempting to recover {} outputs using stored blinded messages",
             saga_type,
@@ -572,7 +942,7 @@ impl Wallet {
                         saga_id,
                         escape_log_value(&e)
                     );
-                    return Ok(OutputRecoveryResult::Unavailable);
+                    return Ok(DetailedOutputRecoveryResult::Unavailable);
                 } else {
                     tracing::warn!(
                         "{} saga {} - failed to restore from mint (ambiguous): {}. \
@@ -586,19 +956,25 @@ impl Wallet {
             }
         };
 
-        self.construct_recovered_outputs(saga_id, saga_type, params, mode, restore_response)
-            .await
+        self.construct_recovered_outputs_detailed(
+            saga_id,
+            saga_type,
+            params,
+            mode,
+            restore_response,
+        )
+        .await
     }
 
     /// Validate and construct proofs identically for restore and quote responses.
-    async fn construct_recovered_outputs(
+    async fn construct_recovered_outputs_detailed(
         &self,
         saga_id: &uuid::Uuid,
         saga_type: &str,
         params: OutputRecoveryParams<'_>,
         mode: OutputRecoveryMode,
         restore_response: RestoreResponse,
-    ) -> Result<OutputRecoveryResult, Error> {
+    ) -> Result<DetailedOutputRecoveryResult, Error> {
         // Even partial change must map each signature to a distinct requested
         // output. Counting the same proof twice would overstate recovered value.
         let mut expected: HashSet<_> = params
@@ -631,24 +1007,17 @@ impl Wallet {
                 saga_type,
                 saga_id
             );
-            return Ok(OutputRecoveryResult::EmptyResponse);
+            return Ok(DetailedOutputRecoveryResult::EmptyResponse);
         }
 
         // Get keyset ID from the first blinded message
         let keyset_id = params.blinded_messages[0].keyset_id;
 
-        let premint_secrets = PreMintSecrets::restore_batch(
+        let premints_by_blinded_secret = self.resolve_premints_by_blinded_secret(
             keyset_id,
-            &self.seed,
-            params.counter_start,
-            params.counter_end,
+            params.counter_range,
+            params.persisted_premints,
         )?;
-
-        let premints_by_blinded_secret = premint_secrets
-            .secrets
-            .iter()
-            .map(|premint| (premint.blinded_message.blinded_secret, premint))
-            .collect::<HashMap<_, _>>();
         let requested_outputs_by_blinded_secret = params
             .blinded_messages
             .iter()
@@ -664,7 +1033,7 @@ impl Wallet {
                 let premint = premints_by_blinded_secret.get(&output.blinded_secret)?;
                 let requested_output =
                     requested_outputs_by_blinded_secret.get(&output.blinded_secret)?;
-                Some((*premint, *requested_output))
+                Some((output.blinded_secret, premint, *requested_output))
             })
             .collect();
 
@@ -676,6 +1045,11 @@ impl Wallet {
                 matched.len(),
                 restore_response.signatures.len()
             );
+            return Err(Error::Custom(format!(
+                "{saga_type} saga {saga_id} - missing unblinding secrets for {} of {} restored outputs",
+                restore_response.signatures.len() - matched.len(),
+                restore_response.signatures.len()
+            )));
         }
 
         // Load keyset keys for proof construction
@@ -686,7 +1060,7 @@ impl Wallet {
             &restore_response.signatures,
             matched
                 .iter()
-                .map(|(_, requested_output)| *requested_output),
+                .map(|(_, _, requested_output)| *requested_output),
             SignatureAmountValidation::AllowZeroAmountPlaceholder,
         )
         .await?;
@@ -694,8 +1068,8 @@ impl Wallet {
         // Construct proofs from signatures
         let proofs = construct_proofs(
             restore_response.signatures,
-            matched.iter().map(|(p, _)| p.r.clone()).collect(),
-            matched.iter().map(|(p, _)| p.secret.clone()).collect(),
+            matched.iter().map(|(_, p, _)| p.r.clone()).collect(),
+            matched.iter().map(|(_, p, _)| p.secret.clone()).collect(),
             &keys,
         )?;
 
@@ -706,32 +1080,39 @@ impl Wallet {
             proofs.len()
         );
 
-        // Convert to ProofInfo
-        let proof_infos: Vec<ProofInfo> = proofs
+        // Convert to RecoveredOutput
+        let recovered_outputs: Vec<RecoveredOutput> = proofs
             .into_iter()
             .zip(matched)
-            .map(|(p, (premint, _))| {
+            .map(|(mut p, (blinded_secret, premint, _))| {
+                p.p2pk_e = premint.p2pk_e;
                 let proof_info =
                     ProofInfo::new(p, self.mint_url.clone(), State::Unspent, self.unit.clone())?;
-                Ok::<_, Error>(match premint.derivation_index {
+                let proof_info = match premint.derivation_index {
                     Some(index) => proof_info.with_derivation_index(index),
                     None => proof_info,
+                };
+                Ok::<_, Error>(RecoveredOutput {
+                    blinded_secret,
+                    proof_info,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(OutputRecoveryResult::Restored(proof_infos))
+        Ok(DetailedOutputRecoveryResult::Restored(recovered_outputs))
     }
 
     /// Extract recovery parameters from operation data.
     ///
-    /// Returns `None` if the required data (blinded messages, counter range) is missing.
+    /// Returns `None` if the required data (blinded messages, and either a
+    /// counter range or persisted pre-mint secrets) is missing.
     fn extract_recovery_params<'a>(
         saga_id: &uuid::Uuid,
         saga_type: &str,
-        blinded_messages: Option<&'a Vec<BlindedMessage>>,
+        blinded_messages: Option<&'a [BlindedMessage]>,
         counter_start: Option<u32>,
         counter_end: Option<u32>,
+        persisted_premints: Option<&'a [PersistedPreMint]>,
     ) -> Option<OutputRecoveryParams<'a>> {
         let blinded_messages = match blinded_messages {
             Some(bm) if !bm.is_empty() => bm,
@@ -746,23 +1127,26 @@ impl Wallet {
             }
         };
 
-        let (counter_start, counter_end) = match (counter_start, counter_end) {
-            (Some(start), Some(end)) => (start, end),
-            _ => {
-                tracing::warn!(
-                    "{} saga {} - no counter range stored, cannot recover outputs. \
-                     Run wallet.restore() to recover any missing proofs.",
-                    saga_type,
-                    saga_id
-                );
-                return None;
-            }
+        let counter_range = match (counter_start, counter_end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => None,
         };
+
+        let has_persisted = persisted_premints.is_some_and(|p| !p.is_empty());
+        if counter_range.is_none() && !has_persisted {
+            tracing::warn!(
+                "{} saga {} - no counter range or persisted secrets stored, cannot recover outputs. \
+                 Run wallet.restore() to recover any missing proofs.",
+                saga_type,
+                saga_id
+            );
+            return None;
+        }
 
         Some(OutputRecoveryParams {
             blinded_messages,
-            counter_start,
-            counter_end,
+            counter_range,
+            persisted_premints,
         })
     }
 
@@ -1102,6 +1486,10 @@ mod tests {
                         counter_start: Some(0),
                         counter_end: Some(output_count as u32),
                         blinded_messages: Some(outputs.clone()),
+                        pre_mint_secrets: None,
+                        send_blinded_secrets: None,
+                        input_ys: None,
+                        parent_operation_id: None,
                     }),
                 ),
             };

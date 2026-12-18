@@ -4,14 +4,21 @@
 //! by a crash. It determines the actual state by querying the mint and
 //! either completes the operation or compensates.
 
+use std::collections::{HashMap, HashSet};
+
+use cdk_common::util::unix_time;
 use cdk_common::wallet::{
-    OperationData, ProofInfo, SendOperationData, SendSagaState, TransactionStatus, WalletSaga,
+    OperationData, ProofInfo, SendOperationData, SendSagaState, SendSwapPreparation,
+    SwapOperationData, SwapSagaState, Transaction, TransactionDirection, TransactionStatus,
+    WalletSaga, WalletSagaState,
 };
 use tracing::instrument;
 
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::State;
-use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
+use crate::nuts::{nut10, PublicKey, State, Token};
+use crate::wallet::recovery::{
+    DetailedOutputRecoveryResult, MintProofStates, RecoveredOutput, RecoveryAction, RecoveryHelpers,
+};
 use crate::wallet::saga::{CompensatingAction, RevertProofReservation};
 use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
@@ -24,7 +31,7 @@ impl Wallet {
         saga: &WalletSaga,
     ) -> Result<RecoveryAction, Error> {
         let state = match &saga.state {
-            cdk_common::wallet::WalletSagaState::Send(s) => s,
+            WalletSagaState::Send(s) => s,
             _ => {
                 return Err(Error::Custom(format!(
                     "Invalid saga state type for send saga {}",
@@ -44,15 +51,26 @@ impl Wallet {
         };
 
         match state {
-            SendSagaState::ProofsReserved => {
-                tracing::info!(
-                    "Send saga {} in ProofsReserved state - compensating",
-                    saga.id
-                );
-                self.mark_transaction_failed(saga.id).await?;
-                self.compensate_send(&saga.id).await?;
-                Ok(RecoveryAction::Compensated)
-            }
+            SendSagaState::ProofsReserved => match &data.swap_preparation {
+                Some(swap_prep) => {
+                    tracing::info!(
+                        "Send saga {} in ProofsReserved state has linked preparation swap {} - coordinating recovery",
+                        saga.id,
+                        swap_prep.swap_operation_id
+                    );
+                    self.recover_send_with_preparation_swap(saga, data, swap_prep)
+                        .await
+                }
+                None => {
+                    tracing::info!(
+                        "Send saga {} in ProofsReserved state - compensating",
+                        saga.id
+                    );
+                    self.mark_transaction_failed(saga.id).await?;
+                    self.compensate_send(&saga.id).await?;
+                    Ok(RecoveryAction::Compensated)
+                }
+            },
             SendSagaState::TokenCreated => {
                 tracing::info!(
                     "Send saga {} in TokenCreated state - checking proof states",
@@ -68,6 +86,440 @@ impl Wallet {
                 self.recover_rolling_back_send(&saga.id, data).await
             }
         }
+    }
+
+    /// Coordinate recovery of a `ProofsReserved` send saga that started a child
+    /// preparation swap.
+    async fn recover_send_with_preparation_swap(
+        &self,
+        saga: &WalletSaga,
+        data: &SendOperationData,
+        swap_prep: &SendSwapPreparation,
+    ) -> Result<RecoveryAction, Error> {
+        let child_saga = self
+            .localstore
+            .get_saga(&swap_prep.swap_operation_id)
+            .await?;
+
+        let child = match child_saga {
+            Some(child) => child,
+            None => {
+                // Child swap saga is absent (for example, it failed definitively
+                // and was deleted before the parent cleared swap_preparation).
+                // Verify input proof states at the mint before compensating.
+                let reserved = self.localstore.get_reserved_proofs(&saga.id).await?;
+                if reserved.is_empty() {
+                    self.mark_transaction_failed(saga.id).await?;
+                    self.compensate_send(&saga.id).await?;
+                    return Ok(RecoveryAction::Compensated);
+                }
+                let ys: Vec<_> = reserved.iter().map(|p| p.y).collect();
+                return match self.check_mint_proof_states(&ys).await {
+                    Ok(MintProofStates::AllUnspent) => {
+                        self.mark_transaction_failed(saga.id).await?;
+                        self.compensate_send(&saga.id).await?;
+                        Ok(RecoveryAction::Compensated)
+                    }
+                    Ok(MintProofStates::Ambiguous) => {
+                        tracing::warn!(
+                            "Send saga {} missing child swap {} and input proof states are ambiguous - skipping",
+                            saga.id,
+                            swap_prep.swap_operation_id
+                        );
+                        Ok(RecoveryAction::Skipped)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Send saga {} missing child swap {} and mint check failed ({}) - skipping",
+                            saga.id,
+                            swap_prep.swap_operation_id,
+                            escape_log_value(&e)
+                        );
+                        Ok(RecoveryAction::Skipped)
+                    }
+                    Ok(MintProofStates::AllSpent) => Err(Error::Custom(format!(
+                        "Send saga {} inputs are spent at mint but child swap saga {} is missing",
+                        saga.id, swap_prep.swap_operation_id
+                    ))),
+                };
+            }
+        };
+
+        let child_state = match &child.state {
+            WalletSagaState::Swap(s) => s,
+            _ => {
+                return Err(Error::Custom(format!(
+                    "Invalid child saga state type for send saga {} child {}",
+                    saga.id, child.id
+                )))
+            }
+        };
+
+        let swap_data = match &child.data {
+            OperationData::Swap(d) => d,
+            _ => {
+                return Err(Error::Custom(format!(
+                    "Invalid child operation data type for send saga {} child {}",
+                    saga.id, child.id
+                )))
+            }
+        };
+
+        match child_state {
+            SwapSagaState::ProofsReserved => {
+                // Child swap was never submitted to the mint; safe to roll back both.
+                tracing::info!(
+                    "Send saga {} child swap {} still in ProofsReserved - compensating both",
+                    saga.id,
+                    child.id
+                );
+                self.localstore.delete_saga(&child.id).await?;
+                self.mark_transaction_failed(saga.id).await?;
+                self.compensate_send(&saga.id).await?;
+                Ok(RecoveryAction::Compensated)
+            }
+            SwapSagaState::SwapRequested => {
+                let swap_input_ys = match &swap_data.input_ys {
+                    Some(ys) if !ys.is_empty() => ys.clone(),
+                    _ => {
+                        let direct_ys: HashSet<PublicKey> =
+                            swap_prep.direct_proofs.ys()?.into_iter().collect();
+                        self.localstore
+                            .get_reserved_proofs(&saga.id)
+                            .await?
+                            .into_iter()
+                            .map(|p| p.y)
+                            .filter(|y| !direct_ys.contains(y))
+                            .collect()
+                    }
+                };
+
+                // 1. Fast path: all swap output proofs are already stored in DB.
+                if let Some(recovered_outputs) = self.find_existing_swap_outputs(swap_data).await? {
+                    tracing::info!(
+                        "Send saga {} child swap {} outputs already in DB - finalizing token",
+                        saga.id,
+                        child.id
+                    );
+                    return self
+                        .finalize_recovered_send_from_swap(
+                            saga,
+                            data,
+                            swap_prep,
+                            &child.id,
+                            swap_data,
+                            &swap_input_ys,
+                            recovered_outputs,
+                        )
+                        .await;
+                }
+
+                // 2. Check mint state of swap input proofs before any replay or restore.
+                // Never replay an uncommitted preparation swap; only recover outputs
+                // once the mint confirms the inputs are spent.
+                if swap_input_ys.is_empty() {
+                    return Err(Error::Custom(format!(
+                        "Send saga {} child swap {} has no input proofs recorded",
+                        saga.id, child.id
+                    )));
+                }
+
+                match self.check_mint_proof_states(&swap_input_ys).await {
+                    Ok(MintProofStates::AllUnspent) => {
+                        tracing::info!(
+                            "Send saga {} child swap {} inputs are unspent at mint - compensating both",
+                            saga.id,
+                            child.id
+                        );
+                        self.localstore.delete_saga(&child.id).await?;
+                        self.mark_transaction_failed(saga.id).await?;
+                        self.compensate_send(&saga.id).await?;
+                        return Ok(RecoveryAction::Compensated);
+                    }
+                    Ok(MintProofStates::Ambiguous) => {
+                        tracing::warn!(
+                            "Send saga {} child swap {} input states are ambiguous (e.g. pending) - skipping",
+                            saga.id,
+                            child.id
+                        );
+                        return Ok(RecoveryAction::Skipped);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Send saga {} child swap {} - can't check input states ({}), skipping",
+                            saga.id,
+                            child.id,
+                            escape_log_value(&e)
+                        );
+                        return Ok(RecoveryAction::Skipped);
+                    }
+                    Ok(MintProofStates::AllSpent) => {
+                        tracing::info!(
+                            "Send saga {} child swap {} committed at mint - recovering outputs",
+                            saga.id,
+                            child.id
+                        );
+                    }
+                }
+
+                // 3. Inputs are confirmed spent: try NUT-19 cached replay first, then
+                // fall back to NUT-09 /v1/restore with complete output validation.
+                let input_proofs = self
+                    .localstore
+                    .get_proofs_by_ys(swap_input_ys.clone())
+                    .await?;
+                let replayed = if !input_proofs.is_empty() {
+                    self.try_replay_swap_outputs(&child.id, "Swap", swap_data, &input_proofs)
+                        .await?
+                } else {
+                    None
+                };
+
+                let recovered_outputs = match replayed {
+                    Some(outputs) => outputs,
+                    None => match self
+                        .restore_swap_outputs(&child.id, "Swap", swap_data)
+                        .await?
+                    {
+                        DetailedOutputRecoveryResult::Restored(outputs) => outputs,
+                        DetailedOutputRecoveryResult::EmptyResponse
+                        | DetailedOutputRecoveryResult::Unavailable => {
+                            return Err(Error::Custom(format!(
+                                "Send saga {} child swap {} committed at mint but outputs could not be restored",
+                                saga.id, child.id
+                            )));
+                        }
+                    },
+                };
+
+                self.finalize_recovered_send_from_swap(
+                    saga,
+                    data,
+                    swap_prep,
+                    &child.id,
+                    swap_data,
+                    &swap_input_ys,
+                    recovered_outputs,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Persist recovered preparation-swap outputs, build the outgoing token and
+    /// pending transaction, transition the send saga to `TokenCreated`, delete
+    /// the child swap saga, and settle immediately if the recipient already
+    /// redeemed the outgoing token.
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_recovered_send_from_swap(
+        &self,
+        saga: &WalletSaga,
+        data: &SendOperationData,
+        swap_prep: &SendSwapPreparation,
+        child_saga_id: &uuid::Uuid,
+        swap_data: &SwapOperationData,
+        swap_input_ys: &[PublicKey],
+        recovered_outputs: Vec<RecoveredOutput>,
+    ) -> Result<RecoveryAction, Error> {
+        let (mut swapped_send_infos, change_infos) = match &swap_data.send_blinded_secrets {
+            Some(send_blinded_secrets) => {
+                let send_order: HashMap<PublicKey, usize> = send_blinded_secrets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, pk)| (*pk, idx))
+                    .collect();
+
+                let mut send_with_order: Vec<(usize, ProofInfo)> = Vec::new();
+                let mut change_infos = Vec::new();
+
+                for output in recovered_outputs {
+                    match send_order.get(&output.blinded_secret) {
+                        Some(&order) => send_with_order.push((order, output.proof_info)),
+                        None => change_infos.push(output.proof_info),
+                    }
+                }
+
+                send_with_order.sort_by_key(|(order, _)| *order);
+                let send_infos: Vec<ProofInfo> =
+                    send_with_order.into_iter().map(|(_, info)| info).collect();
+                (send_infos, change_infos)
+            }
+            None => {
+                let mut send_infos = Vec::new();
+                let mut change_infos = Vec::new();
+                for output in recovered_outputs {
+                    if nut10::Secret::try_from(&output.proof_info.proof.secret).is_ok() {
+                        send_infos.push(output.proof_info);
+                    } else {
+                        change_infos.push(output.proof_info);
+                    }
+                }
+                (send_infos, change_infos)
+            }
+        };
+
+        let mut final_proofs_to_send = swap_prep.direct_proofs.clone();
+        final_proofs_to_send.extend(swapped_send_infos.iter().map(|pi| pi.proof.clone()));
+
+        if data.amount > final_proofs_to_send.total_amount()? {
+            return Err(Error::InsufficientFunds);
+        }
+
+        let existing_change_by_y: HashMap<PublicKey, ProofInfo> = if change_infos.is_empty() {
+            HashMap::new()
+        } else {
+            let change_ys: Vec<PublicKey> = change_infos.iter().map(|pi| pi.y).collect();
+            self.localstore
+                .get_proofs_by_ys(change_ys)
+                .await?
+                .into_iter()
+                .map(|pi| (pi.y, pi))
+                .collect()
+        };
+
+        // Preserve any already-persisted change proof state (e.g., spent or reserved
+        // by another operation after the child swap persisted outputs) instead of
+        // resetting it to Unspent.
+        let mut change_updates = Vec::with_capacity(change_infos.len());
+        for mut proof_info in change_infos {
+            match existing_change_by_y.get(&proof_info.y) {
+                Some(existing)
+                    if existing.state != State::Reserved
+                        || (existing.used_by_operation != Some(saga.id)
+                            && existing.used_by_operation != Some(*child_saga_id)) => {}
+                _ => {
+                    proof_info.state = State::Unspent;
+                    proof_info.used_by_operation = None;
+                    change_updates.push(proof_info);
+                }
+            }
+        }
+        for proof_info in &mut swapped_send_infos {
+            proof_info.state = State::PendingSpent;
+            proof_info.used_by_operation = Some(saga.id);
+        }
+
+        let mut all_proof_updates = Vec::with_capacity(
+            change_updates.len()
+                + swapped_send_infos.len()
+                + swap_prep.direct_proofs.len()
+                + swap_input_ys.len(),
+        );
+        all_proof_updates.extend(change_updates);
+        all_proof_updates.extend(swapped_send_infos);
+
+        if !swap_prep.direct_proofs.is_empty() {
+            let direct_ys = swap_prep.direct_proofs.ys()?;
+            let existing_direct_by_y: HashMap<PublicKey, ProofInfo> = self
+                .localstore
+                .get_proofs_by_ys(direct_ys.clone())
+                .await?
+                .into_iter()
+                .map(|pi| (pi.y, pi))
+                .collect();
+
+            for (direct_proof, y) in swap_prep.direct_proofs.iter().zip(direct_ys) {
+                let mut info = match existing_direct_by_y.get(&y) {
+                    Some(existing) => existing.clone(),
+                    None => ProofInfo::new(
+                        direct_proof.clone(),
+                        self.mint_url.clone(),
+                        State::PendingSpent,
+                        self.unit.clone(),
+                    )?,
+                };
+                info.state = State::PendingSpent;
+                info.used_by_operation = Some(saga.id);
+                all_proof_updates.push(info);
+            }
+        }
+
+        if !swap_input_ys.is_empty() {
+            let mut spent_inputs = self
+                .localstore
+                .get_proofs_by_ys(swap_input_ys.to_vec())
+                .await?;
+            for input in &mut spent_inputs {
+                input.state = State::Spent;
+                input.used_by_operation = None;
+            }
+            all_proof_updates.extend(spent_inputs);
+        }
+
+        self.localstore
+            .update_proofs(all_proof_updates, vec![])
+            .await?;
+
+        let token = Token::new(
+            self.mint_url.clone(),
+            final_proofs_to_send.clone(),
+            swap_prep.token_memo.clone(),
+            self.unit.clone(),
+        );
+
+        let sent_ys = final_proofs_to_send.ys()?;
+        self.upsert_transaction(Transaction {
+            mint_url: self.mint_url.clone(),
+            direction: TransactionDirection::Outgoing,
+            amount: data.amount,
+            fee: swap_prep.fee,
+            unit: self.unit.clone(),
+            ys: sent_ys.clone(),
+            timestamp: unix_time(),
+            memo: swap_prep.token_memo.clone(),
+            metadata: swap_prep.metadata.clone(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(saga.id),
+            status: TransactionStatus::Pending,
+        })
+        .await?;
+
+        let mut updated_saga = saga.clone();
+        updated_saga.data = OperationData::Send(SendOperationData {
+            amount: data.amount,
+            memo: data.memo.clone(),
+            counter_start: swap_data.counter_start,
+            counter_end: swap_data.counter_end,
+            token: Some(token.to_string()),
+            proofs: Some(final_proofs_to_send),
+            swap_preparation: None,
+        });
+        updated_saga.update_state(WalletSagaState::Send(SendSagaState::TokenCreated));
+
+        if !self.localstore.update_saga(updated_saga).await? {
+            return Err(Error::ConcurrentUpdate);
+        }
+
+        if let Err(e) = self.localstore.delete_saga(child_saga_id).await {
+            tracing::warn!(
+                "Failed to delete completed child swap saga {}: {}",
+                child_saga_id,
+                escape_log_value(&e)
+            );
+        }
+
+        // If the outgoing token proofs were already redeemed by the recipient,
+        // settle the send saga immediately; otherwise keep it in TokenCreated.
+        let token_proof_infos = self.localstore.get_proofs_by_ys(sent_ys.clone()).await?;
+        if !token_proof_infos.is_empty() {
+            if let Ok(true) = self.are_proofs_spent(&token_proof_infos).await {
+                tracing::info!(
+                    "Send saga {} - recovered outgoing token proofs are already spent, completing send",
+                    saga.id
+                );
+                self.localstore
+                    .update_proofs_state(sent_ys, State::Spent)
+                    .await?;
+                self.update_transaction_status_by_saga_id(saga.id, TransactionStatus::Completed)
+                    .await?;
+                self.localstore.delete_saga(&saga.id).await?;
+            }
+        }
+
+        Ok(RecoveryAction::Recovered)
     }
 
     /// Proofs that make up the token of a send saga.
@@ -296,6 +748,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -343,6 +796,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -387,6 +841,7 @@ mod tests {
                 counter_end: None,
                 token: None,
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -433,6 +888,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -510,6 +966,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -567,6 +1024,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -644,6 +1102,7 @@ mod tests {
                 counter_end: None,
                 token: Some("cashuA...".to_string()),
                 proofs: None,
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -714,6 +1173,7 @@ mod tests {
                 counter_end: Some(4),
                 token: Some("cashuB...".to_string()),
                 proofs: Some(proofs),
+                swap_preparation: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -820,5 +1280,496 @@ mod tests {
 
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions[0].status, TransactionStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn test_recover_send_preparation_swap_pending_inputs_skips_both() {
+        use cdk_common::wallet::{SendSwapPreparation, SwapOperationData, SwapSagaState};
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let parent_id = uuid::Uuid::new_v4();
+        let child_id = uuid::Uuid::new_v4();
+
+        let input = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        db.reserve_proofs(vec![input_y], &parent_id).await.unwrap();
+
+        let parent = WalletSaga::new(
+            parent_id,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+            Amount::from(10),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(10),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: None,
+                proofs: None,
+                swap_preparation: Some(SendSwapPreparation {
+                    swap_operation_id: child_id,
+                    fee: Amount::ZERO,
+                    token_memo: None,
+                    metadata: HashMap::new(),
+                    direct_proofs: Vec::new(),
+                }),
+            }),
+        );
+        let child = WalletSaga::new(
+            child_id,
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(100),
+                output_amount: Amount::from(100),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                blinded_messages: None,
+                pre_mint_secrets: None,
+                send_blinded_secrets: None,
+                input_ys: Some(vec![input_y]),
+                parent_operation_id: Some(parent_id),
+            }),
+        );
+        db.add_saga(parent).await.unwrap();
+        db.add_saga(child).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_check_state_response(Ok(CheckStateResponse {
+            states: vec![ProofState {
+                y: input_y,
+                state: State::Pending,
+                witness: None,
+            }],
+        }));
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.compensated, 0);
+        assert_eq!(report.recovered, 0);
+        assert_eq!(report.failed, 0);
+        assert!(db.get_saga(&parent_id).await.unwrap().is_some());
+        assert!(db.get_saga(&child_id).await.unwrap().is_some());
+        let stored = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(parent_id));
+    }
+
+    #[tokio::test]
+    async fn test_recover_send_preparation_swap_mint_unreachable_skips_both() {
+        use cdk_common::wallet::{SendSwapPreparation, SwapOperationData, SwapSagaState};
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let parent_id = uuid::Uuid::new_v4();
+        let child_id = uuid::Uuid::new_v4();
+
+        let input = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        db.reserve_proofs(vec![input_y], &parent_id).await.unwrap();
+
+        let parent = WalletSaga::new(
+            parent_id,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+            Amount::from(10),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(10),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: None,
+                proofs: None,
+                swap_preparation: Some(SendSwapPreparation {
+                    swap_operation_id: child_id,
+                    fee: Amount::ZERO,
+                    token_memo: None,
+                    metadata: HashMap::new(),
+                    direct_proofs: Vec::new(),
+                }),
+            }),
+        );
+        let child = WalletSaga::new(
+            child_id,
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(100),
+                output_amount: Amount::from(100),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                blinded_messages: None,
+                pre_mint_secrets: None,
+                send_blinded_secrets: None,
+                input_ys: Some(vec![input_y]),
+                parent_operation_id: Some(parent_id),
+            }),
+        );
+        db.add_saga(parent).await.unwrap();
+        db.add_saga(child).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client
+            .set_check_state_response(Err(crate::Error::Custom("mint unreachable".to_string())));
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.compensated, 0);
+        assert_eq!(report.recovered, 0);
+        assert_eq!(report.failed, 0);
+        assert!(db.get_saga(&parent_id).await.unwrap().is_some());
+        assert!(db.get_saga(&child_id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_recover_send_preparation_swap_handles_child_created_before_parent() {
+        use cdk_common::amount::{FeeAndAmounts, SplitTarget};
+        use cdk_common::wallet::{
+            PersistedPreMint, SendSwapPreparation, SwapOperationData, SwapSagaState,
+        };
+
+        use crate::nuts::{
+            BlindSignature, PreMintSecrets, RestoreResponse, SecretKey, SpendingConditions,
+        };
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let parent_id = uuid::Uuid::new_v4();
+        let child_id = uuid::Uuid::new_v4();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+
+        let input = test_proof_info(keyset_id, 16, mint_url.clone(), State::Unspent);
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        db.reserve_proofs(vec![input_y], &parent_id).await.unwrap();
+
+        let receiver_sk = SecretKey::generate();
+        let conditions = SpendingConditions::new_p2pk(receiver_sk.public_key(), None);
+        let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8, 16]));
+
+        let mut send_secrets = PreMintSecrets::with_conditions(
+            keyset_id,
+            Amount::from(8),
+            &SplitTarget::default(),
+            &conditions,
+            &fee_and_amounts,
+        )
+        .unwrap();
+        let change_secrets = PreMintSecrets::from_seed(
+            keyset_id,
+            0,
+            &wallet.seed,
+            Amount::from(8),
+            &SplitTarget::default(),
+            &fee_and_amounts,
+        )
+        .unwrap();
+
+        let send_blinded_secrets: Vec<_> = send_secrets
+            .secrets
+            .iter()
+            .map(|pm| pm.blinded_message.blinded_secret)
+            .collect();
+        let persisted_premints: Vec<_> = send_secrets
+            .secrets
+            .iter()
+            .map(|pm| PersistedPreMint {
+                pre_mint: pm.clone(),
+                p2pk_e: None,
+            })
+            .collect();
+        send_secrets.combine(change_secrets);
+        send_secrets.sort_secrets();
+
+        let outputs = send_secrets.blinded_messages();
+        let signatures: Vec<BlindSignature> = {
+            let signing_keys = mock_client.mint_signing_keys.lock().unwrap();
+            let signing_keys = signing_keys.as_ref().unwrap();
+            outputs
+                .iter()
+                .map(|output| BlindSignature {
+                    amount: output.amount,
+                    keyset_id: output.keyset_id,
+                    c: crate::dhke::sign_message(
+                        &signing_keys[&output.amount],
+                        &output.blinded_secret,
+                    )
+                    .unwrap(),
+                    dleq: None,
+                })
+                .collect()
+        };
+
+        mock_client.set_post_swap_response(Err(crate::Error::TokenAlreadySpent));
+        mock_client.set_proof_state(input_y, State::Spent);
+        mock_client._set_restore_response(Ok(RestoreResponse {
+            outputs: outputs.clone(),
+            signatures,
+        }));
+
+        // Force child to sort BEFORE parent by created_at in get_incomplete_sagas().
+        let mut child = WalletSaga::new(
+            child_id,
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            Amount::from(16),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(16),
+                output_amount: Amount::from(16),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                blinded_messages: Some(outputs),
+                pre_mint_secrets: Some(persisted_premints),
+                send_blinded_secrets: Some(send_blinded_secrets),
+                input_ys: Some(vec![input_y]),
+                parent_operation_id: Some(parent_id),
+            }),
+        );
+        child.created_at = 100;
+
+        let mut parent = WalletSaga::new(
+            parent_id,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+            Amount::from(8),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(8),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: None,
+                proofs: None,
+                swap_preparation: Some(SendSwapPreparation {
+                    swap_operation_id: child_id,
+                    fee: Amount::ZERO,
+                    token_memo: Some("ordered".to_string()),
+                    metadata: HashMap::new(),
+                    direct_proofs: Vec::new(),
+                }),
+            }),
+        );
+        parent.created_at = 200;
+
+        db.add_saga(child).await.unwrap();
+        db.add_saga(parent).await.unwrap();
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.compensated, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.failed, 0);
+
+        assert!(db.get_saga(&child_id).await.unwrap().is_none());
+        let recovered_parent = db.get_saga(&parent_id).await.unwrap().unwrap();
+        assert_eq!(
+            recovered_parent.state,
+            WalletSagaState::Send(SendSagaState::TokenCreated)
+        );
+        match recovered_parent.data {
+            OperationData::Send(data) => {
+                assert!(data.token.is_some());
+                assert!(data.swap_preparation.is_none());
+                let proofs = data.proofs.expect("recovered send proofs");
+                assert_eq!(proofs.len(), 1);
+                assert_eq!(proofs[0].amount, Amount::from(8));
+            }
+            other => panic!("expected Send data, got {other:?}"),
+        }
+
+        let unspent = db
+            .get_proofs(None, None, Some(vec![State::Unspent]), None)
+            .await
+            .unwrap();
+        assert_eq!(unspent.len(), 1);
+        assert_eq!(unspent[0].proof.amount, Amount::from(8));
+        assert_eq!(unspent[0].used_by_operation, None);
+
+        let pending_spent = db
+            .get_proofs(None, None, Some(vec![State::PendingSpent]), None)
+            .await
+            .unwrap();
+        assert_eq!(pending_spent.len(), 1);
+        assert_eq!(pending_spent[0].proof.amount, Amount::from(8));
+        assert_eq!(pending_spent[0].used_by_operation, Some(parent_id));
+
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].status, TransactionStatus::Pending);
+        assert_eq!(transactions[0].memo.as_deref(), Some("ordered"));
+    }
+
+    #[tokio::test]
+    async fn test_recover_send_preparation_swap_db_fast_path_finalizes_token() {
+        use cdk_common::amount::{FeeAndAmounts, SplitTarget};
+        use cdk_common::wallet::{
+            PersistedPreMint, ProofInfo, SendSwapPreparation, SwapOperationData, SwapSagaState,
+        };
+
+        use crate::nuts::{PreMintSecrets, Proof, SecretKey, SpendingConditions};
+
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let parent_id = uuid::Uuid::new_v4();
+        let child_id = uuid::Uuid::new_v4();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+
+        let input = test_proof_info(keyset_id, 16, mint_url.clone(), State::Unspent);
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        db.reserve_proofs(vec![input_y], &parent_id).await.unwrap();
+
+        let receiver_sk = SecretKey::generate();
+        let conditions = SpendingConditions::new_p2pk(receiver_sk.public_key(), None);
+        let fee_and_amounts = FeeAndAmounts::from((0, vec![1, 2, 4, 8, 16]));
+
+        let mut send_secrets = PreMintSecrets::with_conditions(
+            keyset_id,
+            Amount::from(8),
+            &SplitTarget::default(),
+            &conditions,
+            &fee_and_amounts,
+        )
+        .unwrap();
+        let change_secrets = PreMintSecrets::from_seed(
+            keyset_id,
+            0,
+            &wallet.seed,
+            Amount::from(8),
+            &SplitTarget::default(),
+            &fee_and_amounts,
+        )
+        .unwrap();
+
+        let send_blinded_secrets: Vec<_> = send_secrets
+            .secrets
+            .iter()
+            .map(|pm| pm.blinded_message.blinded_secret)
+            .collect();
+        let persisted_premints: Vec<_> = send_secrets
+            .secrets
+            .iter()
+            .map(|pm| PersistedPreMint {
+                pre_mint: pm.clone(),
+                p2pk_e: None,
+            })
+            .collect();
+        send_secrets.combine(change_secrets);
+        send_secrets.sort_secrets();
+
+        // Simulate a crash after the child swap persisted the output proofs in DB
+        // and the change proof was already spent before recovery ran.
+        let mut stored_outputs = Vec::new();
+        let mut change_y = None;
+        for pm in &send_secrets.secrets {
+            let is_send = send_blinded_secrets.contains(&pm.blinded_message.blinded_secret);
+            let proof = Proof::new(
+                pm.amount,
+                keyset_id,
+                pm.secret.clone(),
+                SecretKey::generate().public_key(),
+            );
+            let state = if is_send {
+                State::Reserved
+            } else {
+                State::Spent
+            };
+            let mut info =
+                ProofInfo::new(proof, mint_url.clone(), state, CurrencyUnit::Sat).unwrap();
+            if is_send {
+                info.used_by_operation = Some(parent_id);
+            } else {
+                change_y = Some(info.y);
+            }
+            stored_outputs.push(info);
+        }
+        let change_y = change_y.unwrap();
+        db.update_proofs(stored_outputs, vec![]).await.unwrap();
+
+        let parent = WalletSaga::new(
+            parent_id,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+            Amount::from(8),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(8),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: None,
+                proofs: None,
+                swap_preparation: Some(SendSwapPreparation {
+                    swap_operation_id: child_id,
+                    fee: Amount::ZERO,
+                    token_memo: None,
+                    metadata: HashMap::new(),
+                    direct_proofs: Vec::new(),
+                }),
+            }),
+        );
+        let child = WalletSaga::new(
+            child_id,
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            Amount::from(16),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(16),
+                output_amount: Amount::from(16),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                blinded_messages: Some(send_secrets.blinded_messages()),
+                pre_mint_secrets: Some(persisted_premints),
+                send_blinded_secrets: Some(send_blinded_secrets),
+                input_ys: Some(vec![input_y]),
+                parent_operation_id: Some(parent_id),
+            }),
+        );
+        db.add_saga(parent).await.unwrap();
+        db.add_saga(child).await.unwrap();
+
+        // /v1/restore is not mocked (would panic if called) and check_state fails
+        // as offline, proving the DB fast path finalizes to TokenCreated without
+        // needing network access.
+        mock_client.set_check_state_response(Err(crate::Error::Custom("offline".to_string())));
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.failed, 0);
+        assert!(db.get_saga(&child_id).await.unwrap().is_none());
+
+        let recovered_parent = db.get_saga(&parent_id).await.unwrap().unwrap();
+        assert_eq!(
+            recovered_parent.state,
+            WalletSagaState::Send(SendSagaState::TokenCreated)
+        );
+        let input_after = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(input_after[0].state, State::Spent);
+        assert_eq!(input_after[0].used_by_operation, None);
+        let change_after = db.get_proofs_by_ys(vec![change_y]).await.unwrap();
+        assert_eq!(change_after[0].state, State::Spent);
     }
 }
