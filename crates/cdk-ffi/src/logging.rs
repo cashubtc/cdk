@@ -46,14 +46,22 @@ pub fn init_logging(level: String) {
 
         #[cfg(not(target_os = "android"))]
         {
-            use tracing_subscriber::{fmt, EnvFilter};
+            use std::str::FromStr;
 
-            let filter = EnvFilter::try_new(&level).unwrap_or_else(|_| EnvFilter::new("info"));
+            use tracing_subscriber::filter::{LevelFilter, Targets};
+            use tracing_subscriber::layer::SubscriberExt;
+            use tracing_subscriber::util::SubscriberInitExt;
 
-            fmt()
-                .with_env_filter(filter)
-                .with_target(true)
-                .with_ansi(false)
+            let filter = Targets::from_str(&level)
+                .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::INFO));
+
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_ansi(false),
+                )
                 .init();
         }
     });

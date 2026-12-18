@@ -37,7 +37,7 @@ impl WsError {
                 | Error::Capacity(_)
                 | Error::Protocol(_)
                 | Error::WriteBufferFull(_)
-                | Error::Utf8
+                | Error::Utf8(_)
                 | Error::AttackAttempt
                 | Error::Url(_)
                 | Error::Http(_)
@@ -59,12 +59,12 @@ mod tests {
         use tokio_tungstenite::tungstenite::Error;
 
         let error_for_status = |status| {
-            Error::Http(
+            Error::Http(Box::new(
                 Response::builder()
                     .status(status)
                     .body(None)
                     .expect("valid HTTP response"),
-            )
+            ))
         };
 
         assert!(matches!(
