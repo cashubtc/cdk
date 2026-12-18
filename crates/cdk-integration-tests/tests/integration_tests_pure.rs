@@ -4383,3 +4383,260 @@ async fn test_receive_expired_htlc_through_refund_path() {
         balance_after_send + received
     );
 }
+
+/// Legacy P2PK tokens listing the same key in both the primary pathway and the
+/// refund pathway can be received both before locktime (primary pathway) and
+/// after locktime (refund pathway) without adding duplicate signatures.
+#[tokio::test]
+async fn test_receive_p2pk_shared_key_primary_and_refund() {
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+    fund_wallet(&sender, 64, None)
+        .await
+        .expect("Failed to fund sender wallet");
+
+    let shared_key = SecretKey::generate();
+    let other_key = SecretKey::generate();
+
+    // Case 1: Before locktime (primary pathway) with shared key in data and refund.
+    let before_locktime_conditions = Conditions {
+        locktime: Some(cdk_common::util::unix_time() + 3600),
+        refund_keys: Some(vec![shared_key.public_key()]),
+        ..Default::default()
+    };
+    let token_before = sender
+        .prepare_send(
+            Amount::from(10),
+            SendOptions {
+                conditions: Some(SpendingConditions::new_p2pk(
+                    shared_key.public_key(),
+                    Some(before_locktime_conditions),
+                )),
+                use_p2bk: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let received_before = receiver
+        .receive(
+            &token_before.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![shared_key.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("receiving P2PK token with shared key before locktime should succeed");
+    assert_eq!(received_before, Amount::from(10));
+
+    // Case 2: After locktime (refund pathway only: primary requires 2-of-2, refund requires 1-of-1).
+    let after_locktime_conditions = Conditions {
+        locktime: Some(1),
+        pubkeys: Some(vec![other_key.public_key()]),
+        refund_keys: Some(vec![shared_key.public_key()]),
+        num_sigs: Some(2),
+        num_sigs_refund: Some(1),
+        ..Default::default()
+    };
+    let token_after = sender
+        .prepare_send(
+            Amount::from(10),
+            SendOptions {
+                conditions: Some(SpendingConditions::new_p2pk(
+                    shared_key.public_key(),
+                    Some(after_locktime_conditions),
+                )),
+                use_p2bk: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let received_after = receiver
+        .receive(
+            &token_after.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![shared_key],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("receiving P2PK token with shared key via refund path should succeed");
+    assert_eq!(received_after, Amount::from(10));
+    assert_eq!(receiver.total_balance().await.unwrap(), Amount::from(20));
+}
+
+/// HTLC tokens listing the same key in both `pubkeys` and `refund` can be
+/// received through either the main pathway (with preimage) or the refund
+/// pathway (after locktime, without preimage).
+#[tokio::test]
+async fn test_receive_htlc_shared_key_pubkeys_and_refund() {
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+    fund_wallet(&sender, 64, None)
+        .await
+        .expect("Failed to fund sender wallet");
+
+    let shared_key = SecretKey::generate();
+    let preimage = cdk::util::hex::encode([9u8; 32]);
+
+    // Main pathway: before locktime, with preimage.
+    let main_conditions = Conditions {
+        locktime: Some(cdk_common::util::unix_time() + 3600),
+        pubkeys: Some(vec![shared_key.public_key()]),
+        refund_keys: Some(vec![shared_key.public_key()]),
+        ..Default::default()
+    };
+    let main_token = sender
+        .prepare_send(
+            Amount::from(10),
+            SendOptions {
+                conditions: Some(
+                    SpendingConditions::new_htlc(preimage.clone(), Some(main_conditions)).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let received_main = receiver
+        .receive(
+            &main_token.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![shared_key.clone()],
+                preimages: vec![preimage.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("receiving HTLC token with shared key via main pathway should succeed");
+    assert_eq!(received_main, Amount::from(10));
+
+    // Refund pathway: after locktime, without preimage.
+    let refund_conditions = Conditions {
+        locktime: Some(1),
+        pubkeys: Some(vec![shared_key.public_key()]),
+        refund_keys: Some(vec![shared_key.public_key()]),
+        ..Default::default()
+    };
+    let refund_token = sender
+        .prepare_send(
+            Amount::from(10),
+            SendOptions {
+                conditions: Some(
+                    SpendingConditions::new_htlc(preimage, Some(refund_conditions)).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let received_refund = receiver
+        .receive(
+            &refund_token.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![shared_key],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("receiving HTLC token with shared key via refund pathway should succeed");
+    assert_eq!(received_refund, Amount::from(10));
+    assert_eq!(receiver.total_balance().await.unwrap(), Amount::from(20));
+}
+
+/// Receiving a partially signed 2-of-2 P2PK token when the receiver holds both
+/// signing keys adds only the missing signature rather than duplicating the
+/// existing signature.
+#[tokio::test]
+async fn test_receive_partially_signed_p2pk_token() {
+    let mint = create_and_start_test_mint()
+        .await
+        .expect("Failed to create test mint");
+    let sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+    fund_wallet(&sender, 64, None)
+        .await
+        .expect("Failed to fund sender wallet");
+
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let conditions = Conditions {
+        pubkeys: Some(vec![key_b.public_key()]),
+        num_sigs: Some(2),
+        ..Default::default()
+    };
+    let token = sender
+        .prepare_send(
+            Amount::from(10),
+            SendOptions {
+                conditions: Some(SpendingConditions::new_p2pk(
+                    key_a.public_key(),
+                    Some(conditions),
+                )),
+                use_p2bk: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed")
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let keysets_info = to_keyset_infos(&sender.keysets(Default::default()).await.unwrap());
+    let mut proofs = token.proofs(&keysets_info).unwrap();
+    for proof in &mut proofs {
+        proof.sign_p2pk(key_a.clone()).unwrap();
+    }
+    let partially_signed_token =
+        cashu::Token::new(token.mint_url().unwrap(), proofs, None, CurrencyUnit::Sat);
+
+    let received = receiver
+        .receive(
+            &partially_signed_token.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![key_a, key_b],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("receiving partially signed P2PK token with both keys should succeed");
+    assert_eq!(received, Amount::from(10));
+    assert_eq!(receiver.total_balance().await.unwrap(), Amount::from(10));
+}
