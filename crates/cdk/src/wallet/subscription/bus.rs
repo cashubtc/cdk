@@ -808,6 +808,7 @@ mod tests {
                 y: PublicKey::from_str(PROOF_Y).expect("a valid y").into(),
                 state: State::Unspent,
                 witness: None,
+                input_digest: None,
             })
             .expect("publish");
         drop(pubsub);

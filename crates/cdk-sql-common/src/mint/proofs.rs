@@ -1,23 +1,25 @@
 //! Proofs database implementation
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use cdk_common::database::mint::Acquired;
 use cdk_common::database::{self, Error, MintProofsDatabase};
 use cdk_common::mint::{Operation, ProofsWithState};
-use cdk_common::nuts::Witness;
 use cdk_common::quote_id::QuoteId;
 use cdk_common::secret::Secret;
 use cdk_common::util::unix_time;
-use cdk_common::{Amount, Id, Proof, ProofId, Proofs, State};
+use cdk_common::{Amount, Id, Proof, ProofId, Proofs, State, Witness};
 
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::common::column_as_point;
 use crate::database::{DatabaseExecutor, SqlBackend};
 use crate::stmt::{query, Column};
 use crate::{column_as_nullable_string, column_as_number, column_as_string, unpack_into};
+
+/// Maximum inputs whose digests are recorded by one statement
+const INPUT_DIGEST_BATCH_SIZE: usize = 100;
 
 pub(super) async fn get_current_states<C>(
     conn: &C,
@@ -278,6 +280,45 @@ where
         Ok(())
     }
 
+    async fn add_input_digests(
+        &mut self,
+        digests: &[(ProofId, [u8; 32])],
+    ) -> Result<(), Self::Err> {
+        // One statement per chunk instead of one per input. Later entries for
+        // the same Y win, as with sequential updates.
+        let digests: BTreeMap<Vec<u8>, String> = digests
+            .iter()
+            .map(|(y, digest)| (y.to_bytes().to_vec(), cdk_common::util::hex::encode(digest)))
+            .collect();
+        let digests = digests.into_iter().collect::<Vec<_>>();
+
+        for chunk in digests.chunks(INPUT_DIGEST_BATCH_SIZE) {
+            let cases = (0..chunk.len())
+                .map(|i| format!("WHEN :y{i} THEN :digest{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut statement = query(&format!(
+                r#"UPDATE proof SET input_digest = CASE y {cases} END WHERE y IN (:ys)"#
+            ))?;
+            for (i, (y, digest)) in chunk.iter().enumerate() {
+                statement = statement
+                    .bind(format!("y{i}"), y.clone())
+                    .bind(format!("digest{i}"), digest.clone());
+            }
+            let updated = statement
+                .bind_vec("ys", chunk.iter().map(|(y, _)| y.clone()).collect())?
+                .execute(&self.inner)
+                .await?;
+            if updated != chunk.len() {
+                return Err(Error::Internal(format!(
+                    "Input digests recorded for {updated} of {} stored proofs",
+                    chunk.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn remove_proofs(
         &mut self,
         ys: &[ProofId],
@@ -523,6 +564,72 @@ where
         let current_states = get_current_states(&conn, ys, false).await?;
 
         Ok(ys.iter().map(|y| current_states.get(y).copied()).collect())
+    }
+
+    async fn get_proof_states_with_witnesses(
+        &self,
+        ys: &[ProofId],
+    ) -> Result<Vec<Option<cdk_common::nuts::ProofState>>, Self::Err> {
+        if ys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.pool.acquire().await?;
+        let states: HashMap<ProofId, cdk_common::nuts::ProofState> = query(
+            r#"
+            SELECT y, keyset_id, state, witness, input_digest
+            FROM proof
+            WHERE y IN (:ys)
+            "#,
+        )?
+        .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
+        .fetch_all(&conn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            unpack_into!(
+                let (y, keyset_id, state, witness, input_digest) = row
+            );
+            let y = sql_column_to_y(y)?;
+            let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+            let state = column_as_nullable_string!(state)
+                .and_then(|s| State::from_str(&s).ok())
+                .unwrap_or(State::Pending);
+            let exposes_witness = match state {
+                State::Spent => true,
+                State::Pending => y.is_v3(),
+                _ => false,
+            };
+            let (witness, input_digest) = match exposes_witness {
+                true => {
+                    let witness =
+                        parse_stored_witness(column_as_nullable_string!(witness), &keyset_id);
+                    let input_digest = column_as_nullable_string!(input_digest)
+                        .map(|hex| {
+                            cdk_common::util::hex::decode(&hex)
+                                .ok()
+                                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                                .ok_or_else(|| {
+                                    Error::Internal("Invalid stored input digest".to_string())
+                                })
+                        })
+                        .transpose()?;
+                    (witness, input_digest)
+                }
+                false => (None, None),
+            };
+            Ok((
+                y,
+                cdk_common::nuts::ProofState {
+                    y,
+                    state,
+                    witness,
+                    input_digest,
+                },
+            ))
+        })
+        .collect::<Result<HashMap<_, _>, Error>>()?;
+
+        Ok(ys.iter().map(|y| states.get(y).cloned()).collect())
     }
 
     async fn get_proofs_by_keyset_id(
