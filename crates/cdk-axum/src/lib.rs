@@ -199,6 +199,7 @@ pub(crate) fn create_mint_router_with_state(
         metrics::global_metrics_middleware,
     ));
     let mint_router = mint_router
+        .layer(from_fn(auth::blind_auth_request_context))
         .layer(from_fn(cors_middleware))
         .with_state(state);
 

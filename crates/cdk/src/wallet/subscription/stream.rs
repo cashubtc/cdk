@@ -19,7 +19,7 @@ use cdk_common::pub_sub::{DemandHandle, Error as PubsubError, LocalDelivery, Shu
 use cdk_common::subscription::WalletParams;
 use cdk_common::task::{sleep, Instant};
 use cdk_common::ws_client::{WsError, WsReceiver, WsSender};
-use cdk_common::{Method, RoutePath};
+use cdk_common::{AuthToken, Method, RoutePath};
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use uuid::Uuid;
@@ -27,6 +27,8 @@ use uuid::Uuid;
 use super::bus::MintBus;
 use super::{poll, MintSubTopics, NotificationPayload};
 use crate::event::MintEvent;
+use crate::mint_url::MintUrl;
+use crate::wallet::mint_connector::http_client::authorize_request;
 use crate::wallet::util::escape_log_value;
 
 /// Topic this client is subscribed to, and what it is subscribed under.
@@ -89,20 +91,23 @@ pub(super) async fn run(
         biased;
         _ = &mut shutdown => return Outcome::Done,
         connected = async {
-            let headers = auth_headers(bus).await;
+            let headers = auth_headers(bus, &url).await?;
             let header_refs: Vec<(&str, &str)> =
                 headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-            bus.connector.connect_websocket(&url, &header_refs).await
+            bus.connector
+                .connect_websocket(url.as_str(), &header_refs)
+                .await
+                .map_err(|err| {
+                    tracing::error!("Error connecting: {err:?}");
+                    map_ws_error(err)
+                })
         } => connected,
     };
 
     let (sender, receiver) = match connected {
         Ok(pair) => pair,
-        Err(err) => {
-            tracing::error!("Error connecting: {err:?}");
-            return Outcome::ConnectFailed(map_ws_error(err));
-        }
+        Err(err) => return Outcome::ConnectFailed(err),
     };
 
     tracing::debug!("Connected to {}", url);
@@ -512,7 +517,7 @@ fn next_request_id(req_id: &mut usize) -> usize {
 }
 
 /// The mint's `/v1/ws` endpoint, on the scheme matching its HTTP one.
-fn websocket_url(bus: &MintBus) -> Result<String, PubsubError> {
+fn websocket_url(bus: &MintBus) -> Result<url::Url, PubsubError> {
     let mut url = bus
         .mint_url
         .join_paths(&["v1", "ws"])
@@ -522,45 +527,89 @@ fn websocket_url(bus: &MintBus) -> Result<String, PubsubError> {
     url.set_scheme(scheme)
         .map_err(|()| PubsubError::InternalStr(format!("could not set the {scheme} scheme")))?;
 
-    Ok(url.to_string())
+    Ok(url)
+}
+
+/// The auth header for the websocket handshake to `url`
+///
+/// A v3 BAT signs the handshake as the mint records it (NUT-22): `GET`, the
+/// path relative to the mint URL, and an empty body.
+fn ws_auth_header(
+    mint_url: &MintUrl,
+    url: &url::Url,
+    auth_token: AuthToken,
+) -> Result<(&'static str, String), crate::Error> {
+    let auth_token = authorize_request(mint_url, Some(auth_token), "GET", url, &[])?
+        .ok_or_else(|| crate::Error::Custom("Authorization dropped the auth token".to_string()))?;
+    let header_key = match &auth_token {
+        AuthToken::ClearAuth(_) => "Clear-auth",
+        AuthToken::BlindAuth(_) => "Blind-auth",
+    };
+    Ok((header_key, auth_token.to_string()))
+}
+
+/// Build WebSocket upgrade authentication headers when `/v1/ws` is protected.
+///
+/// When `supports_custom_headers` is `false` (browser WASM WebSockets cannot
+/// attach custom HTTP headers to the upgrade request), refuses the upgrade
+/// BEFORE consuming a blind-auth token so the subscription client falls back
+/// to authenticated HTTP polling without wasting a BAT.
+async fn ws_auth_headers_for_target(
+    auth_wallet: Option<&crate::wallet::AuthWallet>,
+    mint_url: &MintUrl,
+    url: &url::Url,
+    supports_custom_headers: bool,
+) -> Result<Vec<(&'static str, String)>, PubsubError> {
+    let mut headers: Vec<(&'static str, String)> = Vec::new();
+    let Some(auth_wallet) = auth_wallet else {
+        return Ok(headers);
+    };
+
+    let endpoint = cdk_common::ProtectedEndpoint::new(Method::Get, RoutePath::Ws);
+    if !supports_custom_headers && auth_wallet.is_protected(&endpoint).await.is_some() {
+        tracing::info!(
+            "Skipping protected WebSocket upgrade on transport without custom header support; falling back to HTTP polling"
+        );
+        return Err(PubsubError::InternalStr(
+            "WebSocket authentication headers are not supported on this transport".to_string(),
+        ));
+    }
+
+    let token = match auth_wallet.get_auth_for_request(&endpoint).await {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::warn!("Failed to get auth token: {:?}", err);
+            None
+        }
+    };
+
+    if let Some(auth_token) = token {
+        let header = ws_auth_header(mint_url, url, auth_token).map_err(|err| {
+            tracing::error!("Could not authorize websocket request: {err}");
+            PubsubError::InternalStr(err.to_string())
+        })?;
+        headers.push(header);
+    }
+
+    Ok(headers)
 }
 
 /// NUT-22 auth headers for the upgrade request, when the wallet has a token.
 ///
 /// A missing token is not fatal: an unauthenticated mint needs none, and one
 /// that does will reject the upgrade and say so.
-async fn auth_headers(bus: &MintBus) -> Vec<(&'static str, String)> {
+async fn auth_headers(
+    bus: &MintBus,
+    url: &url::Url,
+) -> Result<Vec<(&'static str, String)>, PubsubError> {
     let auth_wallet = bus.connector.get_auth_wallet().await;
-
-    let token = match auth_wallet.as_ref() {
-        Some(auth_wallet) => {
-            let endpoint = cdk_common::ProtectedEndpoint::new(Method::Get, RoutePath::Ws);
-            match auth_wallet.get_auth_for_request(&endpoint).await {
-                Ok(token) => token,
-                Err(err) => {
-                    tracing::warn!("Failed to get auth token: {:?}", err);
-                    None
-                }
-            }
-        }
-        None => None,
-    };
-
-    match token {
-        Some(cdk_common::AuthToken::ClearAuth(token)) => {
-            vec![(
-                "Clear-auth",
-                cdk_common::AuthToken::ClearAuth(token).to_string(),
-            )]
-        }
-        Some(cdk_common::AuthToken::BlindAuth(token)) => {
-            vec![(
-                "Blind-auth",
-                cdk_common::AuthToken::BlindAuth(token).to_string(),
-            )]
-        }
-        None => Vec::new(),
-    }
+    ws_auth_headers_for_target(
+        auth_wallet.as_ref(),
+        &bus.mint_url,
+        url,
+        !cfg!(target_arch = "wasm32"),
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -798,6 +847,56 @@ mod tests {
             started.elapsed() >= CLOSE_TIMEOUT,
             "the close returned after {:?}, so it never waited on the socket",
             started.elapsed()
+        );
+    }
+
+    /// A v3 BAT on the websocket handshake signs the request the mint
+    /// records for it: `GET /v1/ws` relative to the mint URL, empty body
+    #[test]
+    fn ws_handshake_signs_v3_blind_auth() {
+        use std::str::FromStr;
+
+        use cdk_common::nuts::nut01::BlsG1PublicKey;
+        use cdk_common::nuts::nut22::AuthorizedRequest;
+        use cdk_common::{AuthProof, BlindAuthToken, Id};
+
+        for mint in ["https://mint.example", "https://mint.example/Bitcoin"] {
+            let mint_url = MintUrl::from_str(mint).expect("mint url");
+            let mut url = mint_url.join_paths(&["v1", "ws"]).expect("ws url");
+            url.set_scheme("wss").expect("scheme");
+
+            let (secret, key) = crate::secret::Secret::generate_v3();
+            let mut token = BlindAuthToken::new(AuthProof {
+                keyset_id: Id::from_bytes(&[[2u8].as_slice(), &[1; 32]].concat()).expect("v3 id"),
+                secret,
+                c: BlsG1PublicKey::hash_to_curve(b"c").into(),
+                dleq: None,
+                witness: None,
+            });
+            token.signing_key = Some(key);
+
+            let (header_key, header_value) =
+                ws_auth_header(&mint_url, &url, AuthToken::BlindAuth(Box::new(token)))
+                    .expect("authorized");
+            assert_eq!(header_key, "Blind-auth");
+
+            let sent = BlindAuthToken::from_str(&header_value).expect("token");
+            sent.auth_proof
+                .verify_request(&AuthorizedRequest::new("GET", "/v1/ws", b""))
+                .expect("witness signs the handshake the mint records");
+            assert!(sent
+                .auth_proof
+                .verify_request(&AuthorizedRequest::new("POST", "/v1/ws", b""))
+                .is_err());
+        }
+
+        // Clear auth passes through unchanged.
+        let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");
+        let url = mint_url.join_paths(&["v1", "ws"]).expect("ws url");
+        assert_eq!(
+            ws_auth_header(&mint_url, &url, AuthToken::ClearAuth("cat".to_string()))
+                .expect("clear auth"),
+            ("Clear-auth", "cat".to_string())
         );
     }
 
@@ -1486,5 +1585,79 @@ mod tests {
             payload,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_ws_without_header_support_skips_protected_upgrade_before_consuming_bat() {
+        use std::collections::HashMap;
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::nuts::nut01::BlsG1PublicKey;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, State};
+        use cdk_common::secret::Secret;
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::{Amount, AuthRequired, Method, ProtectedEndpoint, RoutePath};
+
+        let localstore = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let mint_url = MintUrl::from_str("https://mint.example.com").unwrap();
+        let (secret, spend_key) = Secret::generate_v3();
+        let mut proof = Proof::new(
+            Amount::from(1),
+            Id::from_str("020000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap(),
+            secret,
+            BlsG1PublicKey::hash_to_curve(b"ws-bat"),
+        );
+        proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(spend_key));
+        localstore
+            .update_proofs(
+                vec![
+                    ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Auth)
+                        .unwrap(),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let mut protected = HashMap::new();
+        protected.insert(
+            ProtectedEndpoint::new(Method::Get, RoutePath::Ws),
+            AuthRequired::Blind,
+        );
+        let auth_wallet = crate::wallet::AuthWallet::new(
+            mint_url.clone(),
+            None,
+            localstore.clone(),
+            Arc::new(crate::wallet::MintMetadataCache::new(mint_url.clone())),
+            protected,
+            None,
+        );
+
+        let ws_url = url::Url::parse("wss://mint.example.com/v1/ws").unwrap();
+        // Browser WASM path (`supports_custom_headers = false`): must refuse
+        // before popping the wallet's last BAT.
+        let err = ws_auth_headers_for_target(Some(&auth_wallet), &mint_url, &ws_url, false)
+            .await
+            .expect_err("protected WS upgrade without header support must fail");
+        assert!(err.to_string().contains("not supported"));
+        assert_eq!(
+            auth_wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::from(1),
+            "browser fallback must not consume the wallet's BAT"
+        );
+
+        // Native path (`supports_custom_headers = true`): pops and signs the v3 BAT.
+        let headers = ws_auth_headers_for_target(Some(&auth_wallet), &mint_url, &ws_url, true)
+            .await
+            .expect("native WS upgrade must sign v3 BAT");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "Blind-auth");
+        assert_eq!(
+            auth_wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::ZERO
+        );
     }
 }
