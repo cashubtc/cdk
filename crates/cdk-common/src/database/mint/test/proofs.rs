@@ -30,6 +30,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -39,6 +40,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -93,6 +95,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -102,6 +105,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -146,6 +150,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -155,6 +160,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -203,6 +209,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     };
     let y = proof.y().unwrap();
 
@@ -250,6 +257,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -259,6 +267,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -325,6 +334,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     }];
     let ys: Vec<_> = proofs.iter().map(|p| p.y().unwrap()).collect();
 
@@ -376,6 +386,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -385,6 +396,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
     let ys: Vec<_> = proofs.iter().map(|p| p.y().unwrap()).collect();
@@ -440,6 +452,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     }];
 
     let ys: Vec<_> = proofs.iter().map(|p| p.y().unwrap()).collect();
@@ -501,6 +514,7 @@ pub async fn concurrent_multi_keyset_spends_use_consistent_lock_order(db: DynMin
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     };
 
     // The transactions use disjoint proof rows but update the same two
@@ -582,6 +596,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -591,6 +606,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -644,6 +660,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -653,6 +670,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(300),
@@ -662,6 +680,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -723,6 +742,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -732,6 +752,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -743,6 +764,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     }];
 
     let unknown_quote_id = QuoteId::new();
@@ -914,6 +936,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -923,6 +946,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -1005,6 +1029,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     };
 
     let y = proof.y().unwrap();
@@ -1050,6 +1075,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     };
 
     let y = proof.y().unwrap();
@@ -1088,6 +1114,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         })
         .collect();
 
@@ -1138,6 +1165,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -1147,6 +1175,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -1264,6 +1293,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -1273,6 +1303,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(300),
@@ -1282,6 +1313,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -1360,6 +1392,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         Proof {
             amount: Amount::from(200),
@@ -1369,6 +1402,7 @@ where
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
     ];
 
@@ -1381,6 +1415,7 @@ where
         witness: None,
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     };
 
     let stored_ys: Vec<_> = stored_proofs.iter().map(|p| p.y().unwrap()).collect();
@@ -1418,5 +1453,88 @@ where
         "get_proofs should fail when some proofs don't exist (got 2 of 3)"
     );
 
+    tx.rollback().await.unwrap();
+}
+
+/// Test storing and reading back v3 proofs carrying key-path and script-path nutroot witnesses.
+pub async fn v3_proof_witness_round_trips<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    use cashu::nuts::nut10::nutroot::RawNutrootWitness;
+    use cashu::nuts::Witness;
+
+    let keyset_id = setup_bls_keyset(&db).await;
+    let key_path_raw = r#"{"signatures":["8e78d060669184b2aad25d26dc7b332c3c75c4f669d3cfcb39c203e84ebaa8db61e8b28e161b2009b524c3bd8f554aaa498e7bf583b2870948b2c17bbca0dc7e"]}"#;
+    let script_path_raw = r#"{"signatures":["8e78d060669184b2aad25d26dc7b332c3c75c4f669d3cfcb39c203e84ebaa8db61e8b28e161b2009b524c3bd8f554aaa498e7bf583b2870948b2c17bbca0dc7e"],"leaf":"00020200010104002102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1306000468a3be80","control":{"K":"03a3e12cc077e5605f36441046f50c114fcc883b079a34028bed66732e3a419e51","path":[]}}"#;
+
+    let key_path_witness =
+        Witness::Nutroot(RawNutrootWitness::new(key_path_raw.to_string()).unwrap());
+    let script_path_witness =
+        Witness::Nutroot(RawNutrootWitness::new(script_path_raw.to_string()).unwrap());
+
+    let proofs = vec![
+        Proof {
+            amount: Amount::from(64),
+            keyset_id,
+            secret: Secret::from_str(&SecretKey::generate().public_key().to_hex()).unwrap(),
+            c: BlsG1PublicKey::hash_to_curve(b"test_v3_witness_kp").into(),
+            witness: Some(key_path_witness.clone()),
+            dleq: None,
+            p2pk_e: None,
+            spend_info: None,
+        },
+        Proof {
+            amount: Amount::from(128),
+            keyset_id,
+            secret: Secret::from_str(&SecretKey::generate().public_key().to_hex()).unwrap(),
+            c: BlsG1PublicKey::hash_to_curve(b"test_v3_witness_sp").into(),
+            witness: Some(script_path_witness.clone()),
+            dleq: None,
+            p2pk_e: None,
+            spend_info: None,
+        },
+    ];
+    let ys = proofs.ys().unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_proofs(
+        proofs.clone(),
+        &ys,
+        None,
+        &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Verify get_proofs_by_ys (used by NUT-07 checkstate)
+    let fetched = db.get_proofs_by_ys(&ys).await.unwrap();
+    assert_eq!(fetched.len(), 2);
+    assert_eq!(
+        fetched[0].as_ref().unwrap().witness,
+        Some(key_path_witness.clone())
+    );
+    assert_eq!(
+        fetched[1].as_ref().unwrap().witness,
+        Some(script_path_witness.clone())
+    );
+
+    // Verify get_proofs_by_keyset_id (uses sql_row_to_proof_with_state)
+    let (by_ks, _) = db.get_proofs_by_keyset_id(&keyset_id).await.unwrap();
+    assert_eq!(by_ks.len(), 2);
+    assert!(by_ks
+        .iter()
+        .any(|p| p.witness == Some(key_path_witness.clone())));
+    assert!(by_ks
+        .iter()
+        .any(|p| p.witness == Some(script_path_witness.clone())));
+
+    // Verify transactional get_proofs (uses sql_row_to_proof)
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let in_tx = tx.get_proofs(&ys).await.unwrap();
+    assert_eq!(in_tx.len(), 2);
+    assert_eq!(in_tx[0].witness, Some(key_path_witness));
+    assert_eq!(in_tx[1].witness, Some(script_path_witness));
     tx.rollback().await.unwrap();
 }

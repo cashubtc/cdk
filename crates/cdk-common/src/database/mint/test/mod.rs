@@ -464,6 +464,7 @@ macro_rules! mint_db_test {
             remove_spent_proofs_should_fail,
             get_proofs_with_inconsistent_states_fails,
             get_proofs_fails_when_some_not_found,
+            v3_proof_witness_round_trips,
             update_proofs_state_updates_proofs_with_state,
             update_proofs_state_refuses_stale_state,
             update_proofs_state_refuses_partially_stale_state,

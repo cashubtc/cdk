@@ -333,6 +333,7 @@ mod tests {
             witness: None,
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         };
         let operation =
             Operation::new_swap(Amount::from(issued), Amount::from(redeemed), Amount::ZERO);
