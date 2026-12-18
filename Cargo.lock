@@ -1528,7 +1528,6 @@ dependencies = [
  "hyper 0.14.32",
  "js-sys",
  "mockito",
- "regex",
  "reqwest 0.13.5",
  "rustls",
  "rustls-webpki",

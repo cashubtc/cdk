@@ -50,12 +50,7 @@ impl Default for CustomHttp {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl HttpTransport for CustomHttp {
-    fn with_proxy(
-        &mut self,
-        _proxy: Url,
-        _host_matcher: Option<&str>,
-        _accept_invalid_certs: bool,
-    ) -> Result<(), HttpError> {
+    fn with_proxy(&mut self, _proxy: Url, _accept_invalid_certs: bool) -> Result<(), HttpError> {
         panic!("Not supported");
     }
 

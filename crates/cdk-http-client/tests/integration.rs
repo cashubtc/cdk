@@ -132,7 +132,7 @@ async fn test_fetch_no_redirects_returns_redirect_status() {
 
 #[cfg(feature = "reqwest")]
 #[tokio::test]
-async fn test_reqwest_proxy_matcher_applies_after_redirect() {
+async fn test_reqwest_proxy_routes_requests_through_proxy() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -158,31 +158,23 @@ async fn test_reqwest_proxy_matcher_applies_after_redirect() {
         request
     });
 
-    let mut server = mockito::Server::new_async().await;
-    let redirect = server
-        .mock("GET", "/api/redirect")
-        .with_status(302)
-        .with_header("location", "http://matched.example/proxied")
-        .create_async()
-        .await;
-
     let proxy_url = url::Url::parse(&format!("http://{}", proxy_addr)).expect("valid proxy URL");
     let client = HttpClientBuilder::default()
-        .proxy_with_matcher(proxy_url, r"^matched\.example$")
-        .expect("valid proxy matcher")
+        .proxy(proxy_url)
         .build()
         .expect("reqwest client with proxy should build");
 
-    let url = format!("{}/api/redirect", server.url());
-    let response: TestResponse = client.fetch(&url).await.expect("redirect should use proxy");
+    let response: TestResponse = client
+        .fetch("http://proxied.example/api/data")
+        .await
+        .expect("request should use proxy");
 
     assert_eq!(response.data, "proxied");
-    redirect.assert_async().await;
 
     let proxied_request = proxy_task.await.expect("proxy task should finish");
     assert!(
-        proxied_request.starts_with("GET http://matched.example/proxied "),
-        "redirected request should be sent through HTTP proxy, got: {proxied_request}"
+        proxied_request.starts_with("GET http://proxied.example/api/data "),
+        "request should be sent through HTTP proxy, got: {proxied_request}"
     );
 }
 
