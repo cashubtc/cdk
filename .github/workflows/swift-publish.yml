@@ -215,27 +215,13 @@ jobs:
 
       - name: Build
         env:
-          LIBSQLITE3_FLAGS: >-
-            -USQLITE_ENABLE_FTS3
-            -USQLITE_ENABLE_FTS3_PARENTHESIS
-            -USQLITE_ENABLE_FTS5
-            -USQLITE_ENABLE_RTREE
-            -USQLITE_ENABLE_DBSTAT_VTAB
-            -USQLITE_ENABLE_STAT2
-            -USQLITE_ENABLE_STAT4
-            -USQLITE_SOUNDEX
-            -USQLITE_ENABLE_LOAD_EXTENSION
-            -USQLITE_ENABLE_JSON1
-            -USQLITE_ENABLE_COLUMN_METADATA
-            -USQLITE_ENABLE_MEMORY_MANAGEMENT
-            -DSQLITE_OMIT_LOAD_EXTENSION
-            -DSQLITE_OMIT_DEPRECATED
-            -DSQLITE_OMIT_UTF16
-            -DSQLITE_OMIT_PROGRESS_CALLBACK
-            -DSQLITE_OMIT_DECLTYPE
-            -DSQLITE_OMIT_TRACE
-            -DSQLITE_OMIT_JSON
-            -DSQLITE_OMIT_SHARED_CACHE
+          # iOS 15+ (SQLite 3.36+) and macOS 13+ (SQLite 3.39+) ship SQLite with
+          # RETURNING and ALTER TABLE DROP COLUMN, so link Apple's system
+          # libsqlite3 instead of bundling SQLite. PKG_CONFIG=/usr/bin/false
+          # prevents libsqlite3-sys from picking up a Homebrew sqlite3 on the
+          # macOS runner.
+          LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
+          PKG_CONFIG: "/usr/bin/false"
           CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,-dead_strip"
@@ -245,11 +231,26 @@ jobs:
           export DEVELOPER_DIR
           if [[ "${{ matrix.unset_macos_env }}" == "true" ]]; then
             env -u MACOSX_DEPLOYMENT_TARGET -u SDKROOT \
+              IPHONEOS_DEPLOYMENT_TARGET=15.0 \
               cargo build --locked --profile release-ffi -p cdk-ffi-swift \
                 --target ${{ matrix.target }}
           else
             cargo build --locked --profile release-ffi -p cdk-ffi-swift \
               --target ${{ matrix.target }}
+          fi
+
+      - name: Verify macOS dylib links system libsqlite3
+        if: endsWith(matrix.artifact, '.dylib')
+        run: |
+          LIB="target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}"
+          otool -L "$LIB"
+          if ! otool -L "$LIB" | grep -q '/usr/lib/libsqlite3\.dylib'; then
+            echo "::error::Expected $LIB to link Apple's /usr/lib/libsqlite3.dylib"
+            exit 1
+          fi
+          if otool -L "$LIB" | grep -qE '/opt/homebrew/|/usr/local/'; then
+            echo "::error::$LIB unexpectedly links a non-system library"
+            exit 1
           fi
 
       - name: Fix dylib install name
@@ -391,6 +392,21 @@ jobs:
             "$MAC_FW/Versions/A/Modules" --xcframework --modulemap \
             --module-name CashuDevKitFFI --modulemap-filename module.modulemap
 
+          # Auto-link Apple's system libsqlite3 for static framework consumers
+          # (including CocoaPods and direct XCFramework integration).
+          for map in \
+            "$IOS_FW/Modules/module.modulemap" \
+            "$SIM_FW/Modules/module.modulemap" \
+            "$MAC_FW/Versions/A/Modules/module.modulemap"
+          do
+            awk '/^}$/ { print "    link \"sqlite3\"" } { print }' "$map" > "${map}.tmp"
+            mv "${map}.tmp" "$map"
+            if ! grep -q 'link "sqlite3"' "$map"; then
+              echo "::error::Failed to inject link \"sqlite3\" into $map"
+              exit 1
+            fi
+          done
+
           # Generate Swift source files
           SOURCES_DIR="build/Sources/Cdk"
           mkdir -p "$SOURCES_DIR"
@@ -499,7 +515,7 @@ jobs:
 
           let package = Package(
               name: "cdk-swift",
-              platforms: [.iOS(.v14), .macOS(.v13)],
+              platforms: [.iOS(.v15), .macOS(.v13)],
               products: [
                   .library(name: "Cdk", targets: ["Cdk"]),
               ],
@@ -511,7 +527,10 @@ jobs:
                   .target(
                       name: "Cdk",
                       dependencies: ["CashuDevKitFFI"],
-                      path: "Sources/Cdk"
+                      path: "Sources/Cdk",
+                      linkerSettings: [
+                          .linkedLibrary("sqlite3"),
+                      ]
                   ),
               ]
           )
