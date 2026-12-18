@@ -34,7 +34,7 @@ serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-cdk-sqlite = { workspace = true }
+cdk-sqlite = { workspace = true, features = ["mint", "wallet"] }
 tempfile = "3"
 
 [lints]
