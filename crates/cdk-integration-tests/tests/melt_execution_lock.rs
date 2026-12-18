@@ -253,7 +253,10 @@ impl Signatory for GatedSignatory {
         self.inner.blind_sign(messages, admission).await
     }
 
-    async fn verify_proofs(&self, proofs: Vec<cdk_common::Proof>) -> Result<(), cdk::Error> {
+    async fn verify_proofs(
+        &self,
+        proofs: Vec<cdk_common::Proof>,
+    ) -> Result<Vec<cdk_common::ProofId>, cdk::Error> {
         self.inner.verify_proofs(proofs).await
     }
 

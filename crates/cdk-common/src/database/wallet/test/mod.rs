@@ -16,8 +16,8 @@ use cashu::{Amount, CurrencyUnit, MeltQuoteState, MintQuoteState, SecretKey};
 use super::*;
 use crate::mint_url::MintUrl;
 use crate::nuts::{
-    Id, KeySetInfo, Keys, MintInfo, P2PKWitness, Proof, ProofDleq, SpendingConditions, State,
-    Witness,
+    Id, KeySetInfo, Keys, MintInfo, P2PKWitness, Proof, ProofDleq, ProofId, SpendingConditions,
+    State, Witness,
 };
 use crate::wallet::{
     MeltQuote, MintQuote, OperationData, ProofInfo, SwapOperationData, SwapSagaState, Transaction,
@@ -41,7 +41,7 @@ fn test_keys_with_id() -> (Keys, Id) {
     for (i, amount) in [1u64, 2, 4, 8].iter().enumerate() {
         let sk = SecretKey::from_slice(&secret_bytes[i]).expect("valid secret key");
         let pk = sk.public_key();
-        keys_map.insert(Amount::from(*amount), pk);
+        keys_map.insert(Amount::from(*amount), pk.into());
     }
 
     let keys = Keys::new(keys_map);
@@ -87,7 +87,7 @@ fn test_proof(keyset_id: Id, amount: u64) -> Proof {
         amount: Amount::from(amount),
         keyset_id,
         secret: Secret::generate(),
-        c: SecretKey::generate().public_key(),
+        c: SecretKey::generate().public_key().into(),
         witness: None,
         dleq: None,
         p2pk_e: None,
@@ -136,7 +136,7 @@ fn test_melt_quote() -> MeltQuote {
 
 /// Create a test transaction
 fn test_transaction(mint_url: MintUrl, direction: TransactionDirection) -> Transaction {
-    let ys = vec![SecretKey::generate().public_key()];
+    let ys = vec![SecretKey::generate().public_key().into()];
     Transaction {
         mint_url,
         direction,
@@ -936,7 +936,7 @@ where
             proof_info.proof.dleq = Some(ProofDleq::new(
                 SecretKey::generate(),
                 SecretKey::generate(),
-                SecretKey::generate(),
+                cashu::BlindingFactor::generate(),
             ));
             proof_info.created_by_operation = Some(op_created);
             proof_info.used_by_operation = Some(op_used);
@@ -1609,24 +1609,19 @@ where
     assert_eq!(retrieved.unwrap().id(), tx_id);
 }
 
-/// Preserve duplicates and ordering in transaction history.
+/// Preserve point kinds, duplicates and ordering in transaction history.
 pub async fn transaction_proof_identifiers<DB>(db: DB)
 where
     DB: Database<crate::database::Error>,
 {
-    let secp = SecretKey::generate().public_key();
-    let second = SecretKey::generate().public_key();
+    let secp: ProofId = SecretKey::generate().public_key().into();
+    let bls: ProofId =
+        crate::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"transaction proof").into();
     // Cross multiple SQL insert batches, including a partial final batch.
     let many = (0..601)
-        .map(|index| if index % 2 == 0 { second } else { secp })
+        .map(|index| if index % 2 == 0 { bls } else { secp })
         .collect();
-    let cases = [
-        vec![],
-        vec![secp],
-        vec![second],
-        vec![second, secp, second],
-        many,
-    ];
+    let cases = [vec![], vec![secp], vec![bls], vec![bls, secp, bls], many];
     let mut expected = Vec::new();
     for ys in cases {
         let mut transaction = test_transaction(test_mint_url(), TransactionDirection::Incoming);
@@ -1652,7 +1647,7 @@ where
 
     let mut updated = expected.pop().unwrap();
     let id = updated.id();
-    updated.ys = vec![secp, second];
+    updated.ys = vec![secp, bls];
     db.add_transaction(updated.clone()).await.unwrap();
     assert_eq!(
         db.get_transaction(id).await.unwrap().unwrap().ys,
@@ -1793,8 +1788,8 @@ where
         let mut tx = test_transaction(mint.clone(), direction);
         tx.unit = unit;
         tx.ys = vec![
-            SecretKey::generate().public_key(),
-            SecretKey::generate().public_key(),
+            SecretKey::generate().public_key().into(),
+            SecretKey::generate().public_key().into(),
         ];
         tx
     };

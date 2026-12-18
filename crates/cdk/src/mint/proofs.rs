@@ -62,6 +62,7 @@ mod tests {
             let mut tx = db.begin_transaction().await.unwrap();
             tx.add_proofs(
                 proofs.clone(),
+                &ys,
                 None,
                 &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
             )
@@ -101,6 +102,7 @@ mod tests {
             let mut tx = db.begin_transaction().await.unwrap();
             tx.add_proofs(
                 proofs.clone(),
+                &ys,
                 None,
                 &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
             )
@@ -150,6 +152,7 @@ mod tests {
             let mut tx = db.begin_transaction().await.unwrap();
             tx.add_proofs(
                 proofs.clone(),
+                &ys,
                 None,
                 &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
             )
@@ -192,6 +195,7 @@ mod tests {
             let mut tx = db.begin_transaction().await.unwrap();
             tx.add_proofs(
                 proofs.clone(),
+                &ys,
                 None,
                 &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
             )
@@ -237,6 +241,7 @@ mod tests {
             let mut tx = db.begin_transaction().await.unwrap();
             tx.add_proofs(
                 proofs.clone(),
+                &ys,
                 None,
                 &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
             )

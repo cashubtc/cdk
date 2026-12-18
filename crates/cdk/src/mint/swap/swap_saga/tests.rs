@@ -3340,7 +3340,10 @@ impl Signatory for BlindSignGate {
         self.inner.blind_sign(blinded_messages, admission).await
     }
 
-    async fn verify_proofs(&self, proofs: Proofs) -> Result<(), cdk_common::Error> {
+    async fn verify_proofs(
+        &self,
+        proofs: Proofs,
+    ) -> Result<Vec<cdk_common::ProofId>, cdk_common::Error> {
         self.inner.verify_proofs(proofs).await
     }
 

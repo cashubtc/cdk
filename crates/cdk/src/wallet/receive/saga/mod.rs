@@ -32,7 +32,6 @@
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
@@ -50,7 +49,7 @@ use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, Id, Keys, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{Conditions, LegacyDleq, Proofs, PublicKey, SecretKey, SigFlag, State};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -96,7 +95,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
 
     /// Prepare proofs for receiving.
     ///
-    /// Verifies DLEQ proofs, signs P2PK proofs if keys provided, and adds HTLC preimages.
+    /// Verifies proof signatures, signs P2PK proofs if keys provided, and adds HTLC preimages.
     /// No database changes are made in this step.
     #[instrument(skip_all)]
     pub async fn prepare(
@@ -112,7 +111,10 @@ impl<'a> ReceiveSaga<'a, Initial> {
             self.state_data.operation_id
         );
 
-        let _mint_info = self.wallet.load_mint_info().await?;
+        let mint_info = self.wallet.load_mint_info().await?;
+        if let Some(max) = mint_info.max_array_length {
+            super::check_proof_count(proofs.len(), usize::try_from(max).unwrap_or(usize::MAX))?;
+        }
 
         let keyset_policy = self.state_data.keyset_policy;
         let active_keyset_id = self
@@ -121,10 +123,16 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .await?
             .id;
 
-        let mut proofs = proofs;
         let proofs_amount = proofs.total_amount()?;
 
         let mut _sig_flag = SigFlag::SigInputs;
+
+        // Verify the mint's signatures: DLEQ proofs where present on legacy
+        // proofs, and one batched pairing check for all v3 proofs.
+        let mut proofs = self
+            .wallet
+            .verify_received_signatures(proofs, keyset_policy, LegacyDleq::Optional)
+            .await?;
 
         // Map hash of preimage to preimage
         let hashed_to_preimage: HashMap<String, &String> = opts
@@ -142,25 +150,8 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
 
-        // Process each proof: verify DLEQ, handle P2PK/HTLC
-        let mut cached_keyset_keys: Option<(Id, Arc<Keys>)> = None;
+        // Handle P2PK/HTLC
         for proof in &mut proofs {
-            // Verify that proof DLEQ is valid
-            if proof.dleq.is_some() {
-                let keys = match &cached_keyset_keys {
-                    Some((cached_id, keys)) if *cached_id == proof.keyset_id => keys,
-                    _ => {
-                        let keys = self
-                            .wallet
-                            .keyset_keys_with_policy(proof.keyset_id, keyset_policy)
-                            .await?;
-                        &cached_keyset_keys.insert((proof.keyset_id, keys)).1
-                    }
-                };
-                let key = keys.amount_key(proof.amount).ok_or(Error::AmountKey)?;
-                proof.verify_dleq(key)?;
-            }
-
             if let Ok(secret) = crate::nuts::nut10::Secret::try_from(&proof.secret) {
                 let conditions: Result<Conditions, _> = secret
                     .secret_data()
@@ -297,21 +288,26 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         let operation_id = self.state_data.operation_id;
 
-        let proofs_info = proofs
-            .clone()
-            .into_iter()
-            .map(|p| {
-                ProofInfo::new_with_operations(
-                    p,
-                    self.wallet.mint_url.clone(),
-                    State::Pending,
-                    self.wallet.unit.clone(),
-                    Some(operation_id),
-                    None,
-                )
-            })
-            .collect::<Result<Vec<ProofInfo>, _>>()?;
-        let proofs_ys: Vec<PublicKey> = proofs_info.iter().map(|p| p.y).collect();
+        let inputs = proofs.clone();
+        let mint_url = self.wallet.mint_url.clone();
+        let unit = self.wallet.unit.clone();
+        let proofs_info = super::proof_work(move || {
+            inputs
+                .into_iter()
+                .map(|proof| {
+                    ProofInfo::new_with_operations(
+                        proof,
+                        mint_url.clone(),
+                        State::Pending,
+                        unit.clone(),
+                        Some(operation_id),
+                        None,
+                    )
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .await?;
+        let proofs_ys: Vec<_> = proofs_info.iter().map(|info| info.y).collect();
 
         self.wallet
             .localstore
@@ -460,37 +456,42 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             );
         })?;
 
-        let recv_proofs = construct_proofs(
-            swap_response.signatures,
-            pre_swap.pre_mint_secrets.rs(),
-            pre_swap.pre_mint_secrets.secrets(),
-            &keys,
-        )?;
+        let mint_url = self.wallet.mint_url.clone();
+        let unit = self.wallet.unit.clone();
+        let premints = pre_swap.pre_mint_secrets;
+        let (recv_proof_infos, total_amount) = super::proof_work(move || {
+            let proofs = construct_proofs(
+                swap_response.signatures,
+                premints.rs(),
+                premints.secrets(),
+                &keys,
+            )?;
+            let amount = proofs.total_amount()?;
+            let infos = proofs
+                .into_iter()
+                .zip(premints.secrets)
+                .map(|(proof, premint)| {
+                    let info =
+                        ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone())?;
+                    Ok::<_, Error>(match premint.derivation_index {
+                        Some(index) => info.with_derivation_index(index),
+                        None => info,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((infos, amount))
+        })
+        .await?;
 
         self.wallet
             .localstore
-            .increment_keyset_counter(&self.state_data.active_keyset_id, recv_proofs.len() as u32)
+            .increment_keyset_counter(
+                &self.state_data.active_keyset_id,
+                recv_proof_infos.len() as u32,
+            )
             .await?;
 
-        let total_amount = recv_proofs.total_amount()?;
         let fee = self.state_data.proofs_amount - total_amount;
-
-        let recv_proof_infos = recv_proofs
-            .into_iter()
-            .zip(&pre_swap.pre_mint_secrets.secrets)
-            .map(|(proof, premint)| {
-                let proof_info = ProofInfo::new(
-                    proof,
-                    self.wallet.mint_url.clone(),
-                    State::Unspent,
-                    self.wallet.unit.clone(),
-                )?;
-                Ok::<_, Error>(match premint.derivation_index {
-                    Some(index) => proof_info.with_derivation_index(index),
-                    None => proof_info,
-                })
-            })
-            .collect::<Result<Vec<ProofInfo>, _>>()?;
 
         self.wallet
             .localstore
@@ -592,8 +593,8 @@ mod tests {
         nut00, BlindSignature, PreMintSecrets, Proof, SecretKey, State, SwapResponse,
     };
     use crate::wallet::test_utils::{
-        create_test_db, create_test_wallet_with_mock_seed, test_keyset_id, test_proof,
-        MockMintConnector,
+        create_test_db, create_test_wallet_with_mock_seed, test_keyset_id, test_mint_info,
+        test_proof, MockMintConnector,
     };
     use crate::wallet::ReceiveOptions;
     use crate::{Amount, Error, Wallet};
@@ -609,8 +610,8 @@ mod tests {
         let mint_key = mock.mint_signing_keys.lock().unwrap().as_ref().unwrap()[&amount].clone();
 
         let mut input = test_proof(keyset_id, 2);
-        input.c =
-            sign_message(&mint_key, &hash_to_curve(input.secret.as_bytes()).unwrap()).unwrap();
+        let message_point = hash_to_curve(input.secret.as_bytes()).unwrap().into();
+        input.c = sign_message(&mint_key, &message_point).unwrap();
 
         let premints = PreMintSecrets::restore_batch(keyset_id, &seed, 0, 1).unwrap();
         let blinded_message = premints.blinded_messages()[0].blinded_secret;
@@ -669,6 +670,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(transaction.status, TransactionStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn test_receive_rejects_excess_proofs_before_hashing_or_storage() {
+        let (wallet, mock, proof, _) = receive_fixture().await;
+        let max = crate::wallet::MAX_RECEIVE_PROOFS;
+        let result = wallet
+            .receive_proofs(vec![proof; max + 1], ReceiveOptions::default(), None, None)
+            .await;
+        assert!(
+            matches!(result, Err(Error::MaxInputsExceeded { actual, max: limit }) if actual == max + 1 && limit == max)
+        );
+        assert!(wallet
+            .localstore
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(mock.captured_swap_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_receive_respects_lower_mint_input_limit() {
+        let (wallet, mock, input, signature) = receive_fixture().await;
+        mock.set_mint_info_response(Ok(test_mint_info().max_array_length(0)));
+        let result = receive_response(&wallet, &mock, &input, vec![signature]).await;
+        assert!(matches!(
+            result,
+            Err(Error::MaxInputsExceeded { actual: 1, max: 0 })
+        ));
+        assert!(mock.captured_swap_requests().is_empty());
+        assert!(wallet
+            .localstore
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

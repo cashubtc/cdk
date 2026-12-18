@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cdk_common::work_pool::Admission;
-use cdk_common::{BlindSignature, BlindedMessage, Error, Proof};
+use cdk_common::{BlindSignature, BlindedMessage, Error, Proof, ProofId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -20,7 +20,7 @@ enum Request {
         admission: Admission,
         response: oneshot::Sender<Result<Vec<BlindSignature>, Error>>,
     },
-    VerifyProof((Vec<Proof>, oneshot::Sender<Result<(), Error>>)),
+    VerifyProof((Vec<Proof>, oneshot::Sender<Result<Vec<ProofId>, Error>>)),
     Keysets(oneshot::Sender<Result<SignatoryKeysets, Error>>),
     SubscribeKeysets(oneshot::Sender<Result<watch::Receiver<SignatoryKeysets>, Error>>),
     RotateKeyset(
@@ -182,7 +182,7 @@ impl Signatory for Service {
     }
 
     #[tracing::instrument(skip_all)]
-    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<(), Error> {
+    async fn verify_proofs(&self, proofs: Vec<Proof>) -> Result<Vec<ProofId>, Error> {
         let (tx, rx) = oneshot::channel();
         self.pipeline
             .send(Request::VerifyProof((proofs, tx)))
@@ -293,10 +293,10 @@ mod tests {
             }
         }
 
-        async fn verify_proofs(&self, _: Vec<Proof>) -> Result<(), Error> {
+        async fn verify_proofs(&self, _: Vec<Proof>) -> Result<Vec<ProofId>, Error> {
             self.started.notify_one();
             self.release.notified().await;
-            Ok(())
+            Ok(Vec::new())
         }
 
         async fn keysets(&self) -> Result<SignatoryKeysets, Error> {

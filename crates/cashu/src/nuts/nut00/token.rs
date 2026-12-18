@@ -11,12 +11,30 @@ use bitcoin::base64::{alphabet, Engine as _};
 use bitcoin::hashes::sha256;
 use serde::{Deserialize, Serialize};
 
-use super::{Error, Proof, ProofV3, ProofV4, Proofs};
+use super::{deserialize_v4_pubkey_option, Error, Proof, ProofV3, ProofV4, Proofs, Witness};
 use crate::mint_url::MintUrl;
 use crate::nut02::ShortKeysetId;
 use crate::nuts::nut10::SpendingConditions;
-use crate::nuts::{CurrencyUnit, Id, Kind, PublicKey};
+use crate::nuts::nut12::ProofDleq;
+use crate::nuts::{CurrencyUnit, DhkePoint, Id, Kind, PublicKey};
+use crate::secret::Secret;
 use crate::{ensure_cdk, Amount, KeySetInfo};
+
+fn token_value<'a>(
+    proofs: impl Iterator<Item = (&'a crate::secret::Secret, Amount)>,
+) -> Result<Amount, Error> {
+    let mut seen = HashSet::new();
+    let mut total = Some(Amount::ZERO);
+    for (secret, amount) in proofs {
+        // NUT-00 receive-time verification counts each secret at most once,
+        // even across keyset versions with different hash-to-curve functions.
+        if !seen.insert(secret) {
+            return Err(Error::DuplicateProofs);
+        }
+        total = total.and_then(|sum| sum.checked_add(amount));
+    }
+    total.ok_or(crate::amount::Error::AmountOverflow.into())
+}
 
 /// Token Enum
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +238,17 @@ impl FromStr for Token {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::decode(s, None)
+    }
+}
+
+impl Token {
+    /// Decode a token, checking its total proof count before decoding curve points.
+    pub fn from_str_with_proof_limit(s: &str, max: usize) -> Result<Self, Error> {
+        Self::decode(s, Some(max))
+    }
+
+    fn decode(s: &str, max: Option<usize>) -> Result<Self, Error> {
         let (is_v3, s) = match (s.strip_prefix("cashuA"), s.strip_prefix("cashuB")) {
             (Some(s), None) => (true, s),
             (None, Some(s)) => (false, s),
@@ -230,16 +259,81 @@ impl FromStr for Token {
             .with_decode_padding_mode(bitcoin::base64::engine::DecodePaddingMode::Indifferent);
         let decoded = GeneralPurpose::new(&alphabet::URL_SAFE, decode_config).decode(s)?;
 
-        match is_v3 {
-            true => {
-                let decoded_str = String::from_utf8(decoded)?;
-                let token: TokenV3 = serde_json::from_str(&decoded_str)?;
-                Ok(Token::TokenV3(token))
+        if is_v3 {
+            if let Some(max) = max {
+                #[derive(Deserialize)]
+                struct Envelope {
+                    token: Vec<Group>,
+                    #[serde(default, rename = "memo")]
+                    _memo: Option<serde::de::IgnoredAny>,
+                    #[serde(default, rename = "unit")]
+                    _unit: Option<serde::de::IgnoredAny>,
+                }
+                #[derive(Deserialize)]
+                struct Group {
+                    #[serde(rename = "mint")]
+                    _mint: serde::de::IgnoredAny,
+                    proofs: Vec<serde::de::IgnoredAny>,
+                }
+
+                let envelope: Envelope = serde_json::from_slice(&decoded)?;
+                Self::check_proof_count(envelope.token.iter().map(|g| g.proofs.len()).sum(), max)?;
             }
-            false => {
-                let token: TokenV4 = ciborium::from_reader(&decoded[..])?;
-                Ok(Token::TokenV4(token))
+            let decoded_str = String::from_utf8(decoded)?;
+            Ok(Self::TokenV3(serde_json::from_str(&decoded_str)?))
+        } else {
+            Self::decode_cbor(&decoded, max)
+        }
+    }
+
+    fn check_proof_count(actual: usize, max: usize) -> Result<(), Error> {
+        if actual > max {
+            return Err(Error::TooManyProofs { actual, max });
+        }
+        Ok(())
+    }
+
+    fn decode_cbor(bytes: &[u8], max: Option<usize>) -> Result<Self, Error> {
+        if let Some(max) = max {
+            // Match the wire structs' field order for positional CBOR as well as maps.
+            #[derive(Deserialize)]
+            struct Envelope {
+                #[serde(rename = "m")]
+                _mint: serde::de::IgnoredAny,
+                #[serde(rename = "u")]
+                _unit: serde::de::IgnoredAny,
+                #[serde(rename = "d", default)]
+                _memo: Option<serde::de::IgnoredAny>,
+                t: Vec<Group>,
             }
+            #[derive(Deserialize)]
+            struct Group {
+                #[serde(rename = "i")]
+                _id: serde::de::IgnoredAny,
+                p: Vec<serde::de::IgnoredAny>,
+            }
+
+            let envelope: Envelope = ciborium::from_reader(bytes)?;
+            Self::check_proof_count(envelope.t.iter().map(|g| g.p.len()).sum(), max)?;
+        }
+        Ok(Self::TokenV4(ciborium::from_reader(bytes)?))
+    }
+
+    /// Decode a raw binary token with a limit across all keyset groups.
+    pub fn from_raw_with_proof_limit(bytes: &[u8], max: usize) -> Result<Self, Error> {
+        Self::decode_cbor(
+            bytes
+                .strip_prefix(b"crawB")
+                .ok_or(Error::UnsupportedToken)?,
+            Some(max),
+        )
+    }
+
+    /// Number of proofs across all mint or keyset groups.
+    pub fn proof_count(&self) -> usize {
+        match self {
+            Self::TokenV3(t) => t.token.iter().map(|g| g.proofs.len()).sum(),
+            Self::TokenV4(t) => t.token.iter().map(|g| g.proofs.len()).sum(),
         }
     }
 }
@@ -249,16 +343,9 @@ impl TryFrom<&Vec<u8>> for Token {
 
     fn try_from(bytes: &Vec<u8>) -> Result<Self, Self::Error> {
         ensure_cdk!(bytes.len() >= 5, Error::UnsupportedToken);
-
         let prefix = String::from_utf8(bytes[..5].to_vec())?;
-
-        match prefix.as_str() {
-            "crawB" => {
-                let token: TokenV4 = ciborium::from_reader(&bytes[5..])?;
-                Ok(Token::TokenV4(token))
-            }
-            _ => Err(Error::UnsupportedToken),
-        }
+        ensure_cdk!(prefix == "crawB", Error::UnsupportedToken);
+        Self::decode_cbor(&bytes[5..], None)
     }
 }
 
@@ -326,25 +413,11 @@ impl TokenV3 {
     /// Value - errors if duplicate proofs are found
     #[inline]
     pub fn value(&self) -> Result<Amount, Error> {
-        let proof_count = self.token.iter().map(|t| t.proofs.len()).sum::<usize>();
-        let unique_count = self
-            .token
-            .iter()
-            .flat_map(|t| t.proofs.iter().map(|p| &p.secret))
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-
-        // Check if there are any duplicate proofs
-        if unique_count != proof_count {
-            return Err(Error::DuplicateProofs);
-        }
-
-        Ok(Amount::try_sum(
+        token_value(
             self.token
                 .iter()
-                .map(|t| Amount::try_sum(t.proofs.iter().map(|p| p.amount)))
-                .collect::<Result<Vec<Amount>, _>>()?,
-        )?)
+                .flat_map(|group| group.proofs.iter().map(|p| (&p.secret, p.amount))),
+        )
     }
 
     /// Memo
@@ -461,25 +534,11 @@ impl TokenV4 {
     /// Value - errors if duplicate proofs are found
     #[inline]
     pub fn value(&self) -> Result<Amount, Error> {
-        let proof_count = self.token.iter().map(|t| t.proofs.len()).sum::<usize>();
-        let unique_count = self
-            .token
-            .iter()
-            .flat_map(|t| t.proofs.iter().map(|p| &p.secret))
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-
-        // Check if there are any duplicate proofs
-        if unique_count != proof_count {
-            return Err(Error::DuplicateProofs);
-        }
-
-        Ok(Amount::try_sum(
+        token_value(
             self.token
                 .iter()
-                .map(|t| Amount::try_sum(t.proofs.iter().map(|p| p.amount)))
-                .collect::<Result<Vec<Amount>, _>>()?,
-        )?)
+                .flat_map(|group| group.proofs.iter().map(|p| (&p.secret, p.amount))),
+        )
     }
 
     /// Memo
@@ -579,7 +638,7 @@ impl TryFrom<TokenV3> for TokenV4 {
 }
 
 /// Token V4 Token
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TokenV4Token {
     /// `Keyset id`
     #[serde(
@@ -591,6 +650,69 @@ pub struct TokenV4Token {
     /// Proofs
     #[serde(rename = "p")]
     pub proofs: Vec<ProofV4>,
+}
+
+impl<'de> Deserialize<'de> for TokenV4Token {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// A V4 proof with `c` still encoded. The proof does not carry its
+        /// keyset id, so `c` is decoded once the token's keyset version, and
+        /// with it the curve, is known.
+        #[derive(Deserialize)]
+        struct EncodedProofV4 {
+            #[serde(rename = "a")]
+            amount: Amount,
+            #[serde(rename = "s")]
+            secret: Secret,
+            c: Vec<u8>,
+            #[serde(rename = "w", alias = "witness", default)]
+            witness: Option<Witness>,
+            #[serde(rename = "d", default)]
+            dleq: Option<ProofDleq>,
+            #[serde(
+                rename = "pe",
+                default,
+                deserialize_with = "deserialize_v4_pubkey_option"
+            )]
+            p2pk_e: Option<PublicKey>,
+        }
+
+        #[derive(Deserialize)]
+        struct EncodedTokenV4Token {
+            #[serde(rename = "i", deserialize_with = "deserialize_v4_keyset_id")]
+            keyset_id: ShortKeysetId,
+            #[serde(rename = "p")]
+            proofs: Vec<EncodedProofV4>,
+        }
+
+        let encoded = EncodedTokenV4Token::deserialize(deserializer)?;
+        let version = encoded.keyset_id.get_version();
+        let proofs = encoded
+            .proofs
+            .into_iter()
+            .map(|proof| {
+                let c = DhkePoint::from_slice_for_version(&proof.c, version).map_err(|err| {
+                    serde::de::Error::custom(format!(
+                        "invalid proof signature for keyset version {version}: {err}"
+                    ))
+                })?;
+                Ok(ProofV4 {
+                    amount: proof.amount,
+                    secret: proof.secret,
+                    c,
+                    witness: proof.witness,
+                    dleq: proof.dleq,
+                    p2pk_e: proof.p2pk_e,
+                })
+            })
+            .collect::<Result<Vec<_>, D::Error>>()?;
+        Ok(Self {
+            keyset_id: encoded.keyset_id,
+            proofs,
+        })
+    }
 }
 
 fn serialize_v4_keyset_id<S>(keyset_id: &ShortKeysetId, serializer: S) -> Result<S::Ok, S::Error>
@@ -631,10 +753,41 @@ mod tests {
     use super::*;
     use crate::dhke::hash_to_curve;
     use crate::mint_url::MintUrl;
+    use crate::nuts::nut01::{BlsG1PublicKey, DhkePoint};
+    use crate::nuts::nut02::KeySetVersion;
     use crate::nuts::nut10::{Conditions, SpendingConditions};
     use crate::nuts::nut11::SigFlag;
     use crate::secret::Secret;
     use crate::util::hex;
+
+    #[test]
+    fn token_proof_limits_cover_all_groups_before_point_decoding() {
+        // Placeholders are intentionally not decodable as proofs.
+        let v3 = serde_json::json!({"token": [
+            {"mint": "https://mint.test", "proofs": [null]},
+            {"mint": "https://mint.test", "proofs": [null]}
+        ]});
+        let encoded = format!("cashuA{}", general_purpose::URL_SAFE.encode(v3.to_string()));
+        assert!(matches!(
+            Token::from_str_with_proof_limit(&encoded, 1),
+            Err(Error::TooManyProofs { actual: 2, max: 1 })
+        ));
+        let v4 = serde_json::json!({"m": "https://mint.test", "u": "sat", "t": [
+            {"i": [], "p": [null]}, {"i": [], "p": [null]}
+        ]});
+        let mut raw = b"crawB".to_vec();
+        ciborium::into_writer(&v4, &mut raw).unwrap();
+        let encoded = format!("cashuB{}", general_purpose::URL_SAFE.encode(&raw[5..]));
+        for result in [
+            Token::from_raw_with_proof_limit(&raw, 1),
+            Token::from_str_with_proof_limit(&encoded, 1),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::TooManyProofs { actual: 2, max: 1 })
+            ));
+        }
+    }
 
     #[test]
     fn test_token_padding() {
@@ -647,6 +800,10 @@ mod tests {
         let token_without = TokenV3::from_str(token_str_without_padding).unwrap();
 
         assert_eq!(token, token_without);
+        assert_eq!(
+            Token::from_str_with_proof_limit(token_str_with_padding, 2).unwrap(),
+            Token::TokenV3(token)
+        );
     }
 
     #[test]
@@ -756,7 +913,7 @@ mod tests {
     fn test_token_v4_multi_keyset() {
         let token_str_multi_keysets = "cashuBo2F0gqJhaUgA_9SLj17PgGFwgaNhYQFhc3hAYWNjMTI0MzVlN2I4NDg0YzNjZjE4NTAxNDkyMThhZjkwZjcxNmE1MmJmNGE1ZWQzNDdlNDhlY2MxM2Y3NzM4OGFjWCECRFODGd5IXVW-07KaZCvuWHk3WrnnpiDhHki6SCQh88-iYWlIAK0mjE0fWCZhcIKjYWECYXN4QDEzMjNkM2Q0NzA3YTU4YWQyZTIzYWRhNGU5ZjFmNDlmNWE1YjRhYzdiNzA4ZWIwZDYxZjczOGY0ODMwN2U4ZWVhY1ghAjRWqhENhLSsdHrr2Cw7AFrKUL9Ffr1XN6RBT6w659lNo2FhAWFzeEA1NmJjYmNiYjdjYzY0MDZiM2ZhNWQ1N2QyMTc0ZjRlZmY4YjQ0MDJiMTc2OTI2ZDNhNTdkM2MzZGNiYjU5ZDU3YWNYIQJzEpxXGeWZN5qXSmJjY8MzxWyvwObQGr5G1YCCgHicY2FtdWh0dHA6Ly9sb2NhbGhvc3Q6MzMzOGF1Y3NhdA==";
 
-        let token = Token::from_str(token_str_multi_keysets).unwrap();
+        let token = Token::from_str_with_proof_limit(token_str_multi_keysets, 3).unwrap();
         let amount = token.value().expect("valid amount");
 
         assert_eq!(amount, Amount::from(4));
@@ -790,8 +947,35 @@ mod tests {
         let token_v3 =
             TokenV3::from_str(token_v3_str).expect("TokenV3 should be created from string");
         let token_v4 = TokenV4::try_from(token_v3).expect("TokenV3 should be converted to TokenV4");
-        let token_v4_expected = "cashuBpGFtd2h0dHBzOi8vODMzMy5zcGFjZTozMzM4YXVjc2F0YWRqVGhhbmsgeW91LmF0gaJhaUgAmh8pMlPkHmFwgqRhYQJhc3hANDA3OTE1YmMyMTJiZTYxYTc3ZTNlNmQyYWViNGM3Mjc5ODBiZGE1MWNkMDZhNmFmYzI5ZTI4NjE3NjhhNzgzN2FjWCECvJCXmX2Br7LMc0a15DRak0a9KlBut5WFmKcvDPhRY-phZPakYWEIYXN4QGZlMTUxMDkzMTRlNjFkNzc1NmIwZjhlZTBmMjNhNjI0YWNhYTNmNGUwNDJmNjE0MzNjNzI4YzcwNTdiOTMxYmVhY1ghAp6OUFC4kKfWwJaNsWvB1dX6BA6h3ihPbsadYSmfZxBZYWT2";
+        let token_v4_expected = "cashuBpGFtd2h0dHBzOi8vODMzMy5zcGFjZTozMzM4YXVjc2F0YWRqVGhhbmsgeW91LmF0gaJhaUgAmh8pMlPkHmFwgqNhYQJhc3hANDA3OTE1YmMyMTJiZTYxYTc3ZTNlNmQyYWViNGM3Mjc5ODBiZGE1MWNkMDZhNmFmYzI5ZTI4NjE3NjhhNzgzN2FjWCECvJCXmX2Br7LMc0a15DRak0a9KlBut5WFmKcvDPhRY-qjYWEIYXN4QGZlMTUxMDkzMTRlNjFkNzc1NmIwZjhlZTBmMjNhNjI0YWNhYTNmNGUwNDJmNjE0MzNjNzI4YzcwNTdiOTMxYmVhY1ghAp6OUFC4kKfWwJaNsWvB1dX6BA6h3ihPbsadYSmfZxBZ";
         assert_eq!(token_v4.to_string(), token_v4_expected);
+    }
+
+    #[test]
+    fn test_token_v4_omits_empty_dleq() {
+        let mint_url = MintUrl::from_str("https://example.com").unwrap();
+        let keyset_id =
+            Id::from_bytes(&[vec![KeySetVersion::Version02.to_byte()], vec![1; 32]].concat())
+                .expect("valid keyset id");
+        let proof = Proof {
+            amount: Amount::from(1),
+            keyset_id,
+            secret: Secret::generate(),
+            c: BlsG1PublicKey::hash_to_curve(b"signature").into(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+
+        let token = Token::new(
+            mint_url,
+            vec![proof].into_iter().collect(),
+            None,
+            CurrencyUnit::Sat,
+        );
+        let raw = token.to_raw_bytes().expect("token serializes");
+
+        assert!(!raw.windows(3).any(|window| window == [0x61, 0x64, 0xf6]));
     }
 
     #[test]
@@ -868,9 +1052,10 @@ mod tests {
             amount: Amount::from(10),
             keyset_id,
             secret: secret.clone(),
-            c: "02bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea"
-                .parse()
-                .unwrap(),
+            c: crate::nuts::DhkePoint::from_hex_any_curve(
+                "02bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea",
+            )
+            .unwrap(),
             witness: None,
             dleq: None,
             p2pk_e: None,
@@ -910,9 +1095,10 @@ mod tests {
             amount: Amount::from(10),
             keyset_id,
             secret: Secret::generate(),
-            c: "03bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea"
-                .parse()
-                .unwrap(), // Different C value
+            c: crate::nuts::DhkePoint::from_hex_any_curve(
+                "03bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea",
+            )
+            .unwrap(), // Different C value
             witness: None,
             dleq: None,
             p2pk_e: None,
@@ -925,6 +1111,40 @@ mod tests {
         let result = token.value();
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), Amount::from(20));
+    }
+
+    #[test]
+    fn token_value_rejects_duplicate_secrets_across_keyset_versions() {
+        let mint = MintUrl::from_str("https://example.com").unwrap();
+        let (secret, _) = Secret::generate_v3();
+        let legacy = Proof {
+            amount: Amount::from(1),
+            keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+            secret: secret.clone(),
+            c: crate::dhke::hash_to_curve(secret.as_bytes())
+                .unwrap()
+                .into(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+        for version in ["01", "02"] {
+            let id = format!("{version}{}", "ab".repeat(32))
+                .parse::<Id>()
+                .unwrap();
+            let other = Proof {
+                keyset_id: id,
+                c: crate::dhke::hash_secret_to_curve(&secret, id.get_version()).unwrap(),
+                ..legacy.clone()
+            };
+            let proofs = vec![legacy.clone(), other];
+            let v3 =
+                TokenV3::new(mint.clone(), proofs.clone(), None, Some(CurrencyUnit::Sat)).unwrap();
+            let v4 = Token::new(mint.clone(), proofs, None, CurrencyUnit::Sat);
+            for value in [v3.value(), v4.value()] {
+                assert!(matches!(value, Err(Error::DuplicateProofs)));
+            }
+        }
     }
 
     #[test]
@@ -1351,7 +1571,7 @@ mod tests {
         );
         assert_eq!(
             p2pk.c,
-            PublicKey::from_hex(
+            DhkePoint::from_hex_any_curve(
                 "0381855ddcc434a9a90b3564f29ef78e7271f8544d0056763b418b00e88525c0ff"
             )
             .unwrap()
@@ -1367,7 +1587,7 @@ mod tests {
                     "6178978456c42eee8eefb50830fc3146be27b05619f04e3490dc596005f0cc78"
                 )
                 .unwrap(),
-                r: crate::nuts::SecretKey::from_hex(
+                r: crate::nuts::BlindingFactor::from_hex(
                     "d26a55aa39ca50957fdaf54036b01053b0de42048b96a6fb2a167e03f00d0a0f"
                 )
                 .unwrap(),
@@ -1395,7 +1615,7 @@ mod tests {
         );
         assert_eq!(
             htlc.c,
-            PublicKey::from_hex(
+            DhkePoint::from_hex_any_curve(
                 "0270aba098c920adafa1ce75acefb06d8cc541ef80270f70cc7b66375b789ed9be"
             )
             .unwrap()
@@ -1411,7 +1631,7 @@ mod tests {
                     "bd6ed079b954151898cadac38c3b8d3371c20d67e8c5f06af3cee4152ac317b4"
                 )
                 .unwrap(),
-                r: crate::nuts::SecretKey::from_hex(
+                r: crate::nuts::BlindingFactor::from_hex(
                     "e8349cf88e5a9f025f0072bf8a2db48d394bad9f7be3d8023f9ee90de1c1924d"
                 )
                 .unwrap(),
@@ -1535,5 +1755,66 @@ mod tests {
         ] {
             assert!(TokenV4::from_str(&nut28_token_with_pe(Some(pe))).is_err());
         }
+    }
+
+    #[test]
+    fn token_v4_rejects_proofs_on_the_wrong_curve() {
+        use crate::nuts::nut01::BlsG1PublicKey;
+        use crate::nuts::nut02::KeySetVersion;
+        use crate::nuts::DhkePoint;
+
+        let secp: DhkePoint = crate::nuts::SecretKey::generate().public_key().into();
+        let bls: DhkePoint = BlsG1PublicKey::hash_to_curve(b"signature").into();
+        let legacy_id = Id::from_str("009a1f293253e41e").unwrap();
+        let mut v3_id_bytes = [1u8; 33];
+        v3_id_bytes[0] = KeySetVersion::Version02.to_byte();
+        let v3_id = Id::from_bytes(&v3_id_bytes).unwrap();
+
+        let roundtrip = |keyset_id: Id, c: DhkePoint| {
+            let proof = Proof::new(Amount::from(1), keyset_id, Secret::generate(), c);
+            let token = TokenV4Token::new(keyset_id, vec![proof]);
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&token, &mut cbor).expect("encode");
+            ciborium::from_reader::<TokenV4Token, _>(cbor.as_slice())
+        };
+
+        roundtrip(legacy_id, secp).expect("secp256k1 point on a legacy keyset");
+        roundtrip(v3_id, bls).expect("BLS point on a v3 keyset");
+        assert!(roundtrip(legacy_id, bls).is_err());
+        assert!(roundtrip(v3_id, secp).is_err());
+    }
+
+    #[test]
+    fn token_v4_rejects_uncompressed_secp256k1_signatures() {
+        use ciborium::Value;
+
+        let key = crate::nuts::SecretKey::generate().public_key();
+        let keyset_id = Id::from_str("009a1f293253e41e").unwrap();
+        let token_with_c = |c: Vec<u8>| {
+            let token = Value::Map(vec![
+                (
+                    Value::Text("i".to_string()),
+                    Value::Bytes(keyset_id.to_bytes()),
+                ),
+                (
+                    Value::Text("p".to_string()),
+                    Value::Array(vec![Value::Map(vec![
+                        (Value::Text("a".to_string()), Value::Integer(1.into())),
+                        (
+                            Value::Text("s".to_string()),
+                            Value::Text(Secret::generate().to_string()),
+                        ),
+                        (Value::Text("c".to_string()), Value::Bytes(c)),
+                    ])]),
+                ),
+            ]);
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&token, &mut cbor).expect("encode");
+            ciborium::from_reader::<TokenV4Token, _>(cbor.as_slice())
+        };
+
+        let decoded = token_with_c(key.to_bytes().to_vec()).expect("compressed signature");
+        assert_eq!(decoded.proofs[0].c, key.into());
+        assert!(token_with_c(key.to_uncompressed_bytes().to_vec()).is_err());
     }
 }

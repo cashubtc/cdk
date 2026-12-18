@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use bip39::Mnemonic;
 use cdk::amount::{FeeAndAmounts, SplitTarget};
-use cdk::nuts::nut01::{PublicKey, SecretKey};
+use cdk::nuts::nut01::{DhkePoint, MintSecretKey, PublicKey, SecretKey};
 use cdk::nuts::nut10::SpendingConditionVerification;
 use cdk::nuts::{BlindSignature, CurrencyUnit, Id, PreMintSecrets, Proof, SwapRequest};
 use cdk::secret::Secret;
@@ -76,14 +76,16 @@ fn bench_nut10(c: &mut Criterion) {
 
 fn bench_nut12(c: &mut Criterion) {
     let mint_secret_key =
-        SecretKey::from_hex("0000000000000000000000000000000000000000000000000000000000000002")
+        MintSecretKey::from_hex("0000000000000000000000000000000000000000000000000000000000000002")
             .unwrap();
-    let blinded_message =
+    let blinded_message = DhkePoint::from(
         PublicKey::from_str("02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2")
-            .unwrap();
-    let blinded_signature =
+            .unwrap(),
+    );
+    let blinded_signature = DhkePoint::from(
         PublicKey::from_str("0244eccfc7a348274458bb38044c7f3c389b3c2086c7ec18b5812d2877ab937787")
-            .unwrap();
+            .unwrap(),
+    );
     let keyset_id = Id::from_str("00882760bfa2eb41").unwrap();
 
     c.bench_function("nut12/blind_signature_new", |b| {

@@ -113,8 +113,9 @@ where
         }
 
         let result = match signatory.verify_proofs(converted_proofs).await {
-            Ok(()) => proto::BooleanResponse {
+            Ok(ys) => proto::BooleanResponse {
                 success: true,
+                ys: ys.into_iter().map(|y| y.to_bytes().to_vec()).collect(),
                 ..Default::default()
             },
 

@@ -7,6 +7,11 @@ service KeysetService {
     // Rotates to the next keyset for the specified currency unit.
     rpc RotateNextKeyset(RotateNextKeysetRequest) returns (RotateNextKeysetResponse) {}
 
+    // Rotates to the next keyset with an explicit keyset_version. Older servers
+    // that do not support versions beyond v1/v2 reject this RPC with
+    // UNIMPLEMENTED rather than silently rotating to a default version.
+    rpc RotateNextKeysetWithVersion(RotateNextKeysetRequest) returns (RotateNextKeysetResponse) {}
+
     // Retrieves the cumulative issued and redeemed ecash totals of each keyset.
     rpc GetKeysetTotals(GetKeysetTotalsRequest) returns (GetKeysetTotalsResponse) {}
 }
@@ -16,6 +21,7 @@ enum KeysetVersion {
     KEYSET_VERSION_UNSPECIFIED = 0;
     KEYSET_VERSION_V1 = 1;
     KEYSET_VERSION_V2 = 2;
+    KEYSET_VERSION_V3 = 3;
 }
 
 message RotateNextKeysetRequest {
@@ -38,8 +44,8 @@ message RotateNextKeysetRequest {
     // Absolute expiry as seconds since the UNIX epoch. Omit for a keyset
     // that never expires.
     optional uint64 final_expiry = 5;
-    // Version selector: v1 or v2. Defaults to v2 when
-    // neither version selector is supplied. Conflicting selectors are rejected.
+    // Version selector: v1, v2, or v3. Defaults to v2 when
+    // neither version selector is supplied; v3 (BLS) is opt-in. Conflicting selectors are rejected.
     // Explicit UNSPECIFIED and unknown enum values are rejected.
     optional KeysetVersion keyset_version = 6;
 }

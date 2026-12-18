@@ -805,7 +805,7 @@ mod tests {
         let Harness { pubsub, connector } = harness;
         pubsub
             .publish_now(ProofState {
-                y: PublicKey::from_str(PROOF_Y).expect("a valid y"),
+                y: PublicKey::from_str(PROOF_Y).expect("a valid y").into(),
                 state: State::Unspent,
                 witness: None,
             })

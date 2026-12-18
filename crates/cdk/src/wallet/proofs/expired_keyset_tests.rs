@@ -7,8 +7,7 @@ use cdk_common::database::WalletDatabase;
 use cdk_common::wallet::{ProofInfo, Transaction, TransactionDirection, TransactionStatus};
 
 use crate::nuts::{
-    CheckStateResponse, CurrencyUnit, KeySet, KeySetInfo, ProofState, ProofsMethods, PublicKey,
-    State,
+    CheckStateResponse, CurrencyUnit, KeySet, KeySetInfo, ProofId, ProofState, ProofsMethods, State,
 };
 use crate::wallet::melt::saga::MeltSaga;
 use crate::wallet::send::saga::SendSaga;
@@ -344,12 +343,12 @@ async fn pending_expired_proofs_are_still_reconciled_with_the_mint() {
     fixture.set_state(fixture.expired.id, State::Pending).await;
 
     let stored = fixture.db.get_proofs(None, None, None, None).await.unwrap();
-    let spent_expired_y: PublicKey = stored
+    let spent_expired_y: ProofId = stored
         .iter()
         .find(|p| p.proof.keyset_id == fixture.expired.id && p.y != still_pending_expired_y)
         .map(|p| p.y)
         .unwrap();
-    let active_y: PublicKey = stored
+    let active_y: ProofId = stored
         .iter()
         .find(|p| p.proof.keyset_id == fixture.active.id)
         .map(|p| p.y)

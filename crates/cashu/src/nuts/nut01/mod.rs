@@ -11,24 +11,41 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+mod dhke_point;
+mod mint_key;
+mod proof_id;
 mod public_key;
+mod scalar;
 mod secret_key;
 
+pub use self::bls::{BlsG1PublicKey, BlsG2PublicKey, BlsSecretKey};
+pub use self::dhke_point::DhkePoint;
+pub use self::mint_key::MintPublicKey;
+pub use self::proof_id::ProofId;
 pub use self::public_key::PublicKey;
+pub use self::scalar::{BlindingFactor, MintSecretKey};
 pub use self::secret_key::SecretKey;
 use super::nut02::KeySet;
 use crate::amount::Amount;
-use crate::util::serde_helpers::deserialize_vec_skip_invalid;
+use crate::util::serde_helpers::deserialize_vec_skip_invalid_with_limit;
+
+pub(crate) mod bls;
 
 /// Nut01 Error
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Imported public and secret mint keys do not correspond.
+    #[error("Mint public and secret keys do not match")]
+    MismatchedKeyPair,
     /// Secp256k1 Error
     #[error(transparent)]
     Secp256k1(#[from] secp256k1::Error),
     /// Json Error
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// Hex Error
+    #[error(transparent)]
+    Hex(#[from] crate::util::hex::Error),
     /// Invalid Pubkey size
     #[error("Invalid public key size: expected={expected}, found={found}")]
     InvalidPublicKeySize {
@@ -37,7 +54,41 @@ pub enum Error {
         /// Actual size
         found: usize,
     },
+    /// Invalid secret key size
+    #[error("Invalid secret key size: expected={expected}, found={found}")]
+    InvalidSecretKeySize {
+        /// Expected size
+        expected: usize,
+        /// Actual size
+        found: usize,
+    },
+    /// Invalid public key
+    #[error("Invalid public key")]
+    InvalidPublicKey,
+    /// Invalid secret key
+    #[error("Invalid secret key")]
+    InvalidSecretKey,
+    /// Operating-system randomness is unavailable
+    #[error("Operating-system randomness is unavailable")]
+    RandomnessUnavailable,
+    /// Wrong key kind for operation
+    #[error("Wrong key kind for operation")]
+    WrongKeyKind,
+    /// BLS12-381 point hex is not lowercase (NUT-00)
+    #[error("BLS12-381 point hex must be lowercase")]
+    NonLowercaseHex,
 }
+
+/// Maximum number of denomination keys accepted when deserializing [`Keys`].
+///
+/// Standard power-of-two `u64` keysets carry at most 64 entries; this cap
+/// leaves room for custom denominations while bounding BLS12-381 G2 point
+/// decompression on untrusted responses.
+pub const MAX_KEYSET_KEYS: usize = 256;
+
+/// Maximum number of keyset entries accepted when deserializing a
+/// [`KeysResponse`].
+pub const MAX_KEYS_RESPONSE_KEYSETS: usize = 64;
 
 /// Mint public keys per amount.
 ///
@@ -45,7 +96,7 @@ pub enum Error {
 ///
 /// See [NUT-01]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Keys(BTreeMap<Amount, PublicKey>);
+pub struct Keys(BTreeMap<Amount, MintPublicKey>);
 
 impl Serialize for Keys {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -77,13 +128,20 @@ impl<'de> Deserialize<'de> for Keys {
             {
                 let mut btree_map = BTreeMap::new();
 
-                while let Some((key, value)) = map.next_entry::<String, _>()? {
+                while let Some(key) = map.next_key::<String>()? {
+                    if btree_map.len() >= MAX_KEYSET_KEYS {
+                        return Err(de::Error::custom(format!(
+                            "too many keys in keyset: max {MAX_KEYSET_KEYS}"
+                        )));
+                    }
                     let parsed_key = key.parse::<Amount>().map_err(de::Error::custom)?;
-                    if btree_map.insert(parsed_key, value).is_some() {
+                    if btree_map.contains_key(&parsed_key) {
                         return Err(de::Error::custom(format!(
                             "duplicate key for amount {parsed_key}"
                         )));
                     }
+                    let value = map.next_value()?;
+                    btree_map.insert(parsed_key, value);
                 }
 
                 Ok(Keys(btree_map))
@@ -95,7 +153,7 @@ impl<'de> Deserialize<'de> for Keys {
 }
 
 impl Deref for Keys {
-    type Target = BTreeMap<Amount, PublicKey>;
+    type Target = BTreeMap<Amount, MintPublicKey>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -116,34 +174,41 @@ impl From<MintKeys> for Keys {
 impl Keys {
     /// Create new [`Keys`]
     #[inline]
-    pub fn new(keys: BTreeMap<Amount, PublicKey>) -> Self {
+    pub fn new(keys: BTreeMap<Amount, MintPublicKey>) -> Self {
         Self(keys)
     }
 
     /// Get [`Keys`]
     #[inline]
-    pub fn keys(&self) -> &BTreeMap<Amount, PublicKey> {
+    pub fn keys(&self) -> &BTreeMap<Amount, MintPublicKey> {
         &self.0
     }
 
     /// Get [`PublicKey`] for [`Amount`]
     #[inline]
-    pub fn amount_key(&self, amount: Amount) -> Option<PublicKey> {
+    pub fn amount_key(&self, amount: Amount) -> Option<MintPublicKey> {
         self.0.get(&amount).copied()
     }
 
     /// Iterate through the (`Amount`, `PublicKey`) entries in the Map
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&Amount, &PublicKey)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&Amount, &MintPublicKey)> {
         self.0.iter()
     }
+}
+
+fn deserialize_keys_response_keysets<'de, D>(deserializer: D) -> Result<Vec<KeySet>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec_skip_invalid_with_limit::<D, KeySet, MAX_KEYS_RESPONSE_KEYSETS>(deserializer)
 }
 
 /// Mint Public Keys [NUT-01]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeysResponse {
     /// Keysets
-    #[serde(deserialize_with = "deserialize_vec_skip_invalid")]
+    #[serde(deserialize_with = "deserialize_keys_response_keysets")]
     pub keysets: Vec<KeySet>,
 }
 
@@ -191,17 +256,43 @@ impl MintKeys {
 /// assert_serialize::<cashu::nuts::nut01::MintKeyPair>();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "EncodedMintKeyPair")]
 pub struct MintKeyPair {
     /// Publickey
-    pub public_key: PublicKey,
+    pub public_key: MintPublicKey,
     /// Secretkey
-    pub secret_key: SecretKey,
+    pub secret_key: MintSecretKey,
+}
+
+#[derive(Deserialize)]
+struct EncodedMintKeyPair {
+    public_key: MintPublicKey,
+    // Every canonical BLS scalar also fits the legacy 32-byte scalar encoding.
+    secret_key: SecretKey,
+}
+
+impl TryFrom<EncodedMintKeyPair> for MintKeyPair {
+    type Error = Error;
+
+    fn try_from(encoded: EncodedMintKeyPair) -> Result<Self, Error> {
+        let secret_key = match encoded.public_key {
+            MintPublicKey::Secp256k1(_) => encoded.secret_key.into(),
+            MintPublicKey::Bls(_) => {
+                MintSecretKey::bls_from_slice(encoded.secret_key.as_secret_bytes())?
+            }
+        };
+        let pair = Self::from_secret_key(secret_key);
+        if pair.public_key != encoded.public_key {
+            return Err(Error::MismatchedKeyPair);
+        }
+        Ok(pair)
+    }
 }
 
 impl MintKeyPair {
     /// [`MintKeyPair`] from secret key
     #[inline]
-    pub fn from_secret_key(secret_key: SecretKey) -> Self {
+    pub fn from_secret_key(secret_key: MintSecretKey) -> Self {
         Self {
             public_key: secret_key.public_key(),
             secret_key,
@@ -226,6 +317,37 @@ mod tests {
         let pubkey_str = "04918dfc36c93e7db6cc0d60f37e1522f1c36b64d3f4b424c532d7c595febbc5";
         let pubkey = PublicKey::from_hex(pubkey_str.to_string()).unwrap();
         assert_eq!(pubkey_str, pubkey.to_hex())*/
+    }
+
+    #[test]
+    fn import_mint_key_pair_uses_public_key_curve() {
+        for key in [
+            MintSecretKey::generate(),
+            MintSecretKey::generate_bls().unwrap(),
+        ] {
+            let mut encoded = serde_json::json!({
+                "secret_key": key,
+                "public_key": key.public_key(),
+            });
+            let pair: MintKeyPair = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(pair.secret_key, key);
+
+            let wire = ciborium::Value::Map(vec![
+                (
+                    "secret_key".into(),
+                    ciborium::Value::Bytes(key.to_secret_bytes().to_vec()),
+                ),
+                ("public_key".into(), key.public_key().to_hex().into()),
+            ]);
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&wire, &mut bytes).unwrap();
+            let binary_pair: MintKeyPair = ciborium::from_reader(bytes.as_slice()).unwrap();
+            assert_eq!(binary_pair, pair);
+
+            encoded["secret_key"] =
+                serde_json::to_value(MintSecretKey::generate_bls().unwrap()).unwrap();
+            assert!(serde_json::from_value::<MintKeyPair>(encoded).is_err());
+        }
     }
 
     #[test]
@@ -274,11 +396,12 @@ mod tests {
         )
         .unwrap();
 
-        let keys = Keys::new(BTreeMap::from([(Amount::ONE, pubkey)]));
+        let mint_pubkey = MintPublicKey::from(pubkey);
+        let keys = Keys::new(BTreeMap::from([(Amount::ONE, mint_pubkey)]));
 
         assert_eq!(keys.deref().len(), 1);
         assert_eq!(keys.keys().len(), 1);
-        assert_eq!(keys.amount_key(Amount::ONE), Some(pubkey));
+        assert_eq!(keys.amount_key(Amount::ONE), Some(mint_pubkey));
         assert!(keys.amount_key(Amount::from(2_u64)).is_none());
     }
 
@@ -294,8 +417,48 @@ mod tests {
     }
 
     #[test]
+    fn test_keys_deserialize_enforces_max_keyset_keys_before_decoding_value() {
+        let valid_pk = "03a40f20667ed53513075dc51e715ff2046cad64eb68960632269ba7f0210e38bc";
+
+        let at_limit: String = (1..=MAX_KEYSET_KEYS)
+            .map(|amount| format!(r#""{amount}":"{valid_pk}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let parsed: Keys = serde_json::from_str(&format!("{{{at_limit}}}")).unwrap();
+        assert_eq!(parsed.len(), MAX_KEYSET_KEYS);
+
+        // Entry past the limit carries an invalid key value; the cap must trip
+        // before attempting to parse or decompress that value.
+        let over_limit = format!(
+            r#"{{{at_limit},"{}":"not-a-valid-key"}}"#,
+            MAX_KEYSET_KEYS + 1
+        );
+        let err = serde_json::from_str::<Keys>(&over_limit).unwrap_err();
+        assert!(
+            err.to_string().contains("too many keys in keyset"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_keys_response_enforces_max_keysets_including_invalid_entries() {
+        let invalid_entries = vec!["{}"; MAX_KEYS_RESPONSE_KEYSETS].join(",");
+        let at_limit: KeysResponse =
+            serde_json::from_str(&format!(r#"{{"keysets":[{invalid_entries}]}}"#)).unwrap();
+        assert!(at_limit.keysets.is_empty());
+
+        let over_limit = vec!["{}"; MAX_KEYS_RESPONSE_KEYSETS + 1].join(",");
+        let err = serde_json::from_str::<KeysResponse>(&format!(r#"{{"keysets":[{over_limit}]}}"#))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sequence exceeds maximum length"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_mint_keys_deref_and_deref_mut_access_underlying_map() {
-        let secret_key = SecretKey::generate();
+        let secret_key = MintSecretKey::generate();
         let keypair = MintKeyPair::from_secret_key(secret_key);
         let amount = Amount::ONE;
 

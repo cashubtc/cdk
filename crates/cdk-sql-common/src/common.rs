@@ -9,6 +9,29 @@ use crate::stmt::query;
 
 const SLOW_QUERY_THRESHOLD_MS: u128 = 20;
 
+/// Decode a stored blind-signature point on the curve of the keyset stored
+/// with it, so a point on another curve is refused.
+#[cfg(any(feature = "mint", feature = "wallet"))]
+pub(crate) fn column_as_point(
+    column: &crate::stmt::Column,
+    keyset_id: &cdk_common::Id,
+) -> Result<cdk_common::DhkePoint, cdk_common::database::ConversionError> {
+    use cdk_common::database::ConversionError;
+    use cdk_common::DhkePoint;
+
+    use crate::stmt::Column;
+
+    let version = keyset_id.get_version();
+    match column {
+        Column::Text(hex) => Ok(DhkePoint::from_hex_for_version(hex, version)?),
+        Column::Blob(bytes) => Ok(DhkePoint::from_slice_for_version(bytes, version)?),
+        _ => Err(ConversionError::InvalidType(
+            "String".to_owned(),
+            "point".to_owned(),
+        )),
+    }
+}
+
 /// Run a database operation and log slow operations, it also converts and logs any error with a
 /// given info for more context. This function is expecting a synchronous database operation
 #[inline(always)]
@@ -112,4 +135,34 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "mint", feature = "wallet")))]
+mod tests {
+    use std::str::FromStr;
+
+    use cdk_common::nuts::nut01::BlsG1PublicKey;
+    use cdk_common::{DhkePoint, Id, SecretKey};
+
+    use super::column_as_point;
+    use crate::stmt::Column;
+
+    #[test]
+    fn column_as_point_refuses_a_point_on_another_curve() {
+        let legacy_id = Id::from_str("009a1f293253e41e").expect("valid id");
+        let v3_id = Id::from_str(&format!("02{}", "11".repeat(32))).expect("valid id");
+        let secp = DhkePoint::from(SecretKey::generate().public_key());
+        let bls = DhkePoint::from(BlsG1PublicKey::hash_to_curve(b"stored point"));
+
+        for (point, own_id, other_id) in [(secp, legacy_id, v3_id), (bls, v3_id, legacy_id)] {
+            for column in [Column::Blob(point.to_bytes()), Column::Text(point.to_hex())] {
+                assert_eq!(
+                    column_as_point(&column, &own_id).expect("matching curve"),
+                    point
+                );
+                assert!(column_as_point(&column, &other_id).is_err());
+            }
+        }
+        assert!(column_as_point(&Column::Null, &legacy_id).is_err());
+    }
 }
