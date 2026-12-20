@@ -272,13 +272,32 @@ impl FederationSyncStatus {
     pub fn is_reset_required(&self) -> bool {
         matches!(self, Self::ResetRequired { .. })
     }
+
+    /// Whether the member is in a terminal halted state (`Halted` or `ResetRequired`).
+    pub fn is_halted(&self) -> bool {
+        matches!(self, Self::Halted { .. } | Self::ResetRequired { .. })
+    }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FederationSyncState {
     pub status: FederationSyncStatus,
     #[cfg(any(test, feature = "test-utils"))]
     pub transition_stats: FederationSyncTransitionStats,
+    status_tx: std::sync::Arc<tokio::sync::watch::Sender<FederationSyncStatus>>,
+}
+
+impl Default for FederationSyncState {
+    fn default() -> Self {
+        let status = FederationSyncStatus::default();
+        let (status_tx, _) = tokio::sync::watch::channel(status.clone());
+        Self {
+            status,
+            #[cfg(any(test, feature = "test-utils"))]
+            transition_stats: FederationSyncTransitionStats::default(),
+            status_tx: std::sync::Arc::new(status_tx),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -290,15 +309,22 @@ pub struct FederationSyncTransitionStats {
 
 impl FederationSyncState {
     pub fn for_aleph_bft() -> Self {
+        let status = FederationSyncStatus::AwaitingQuorum { operation_count: 0 };
+        let (status_tx, _) = tokio::sync::watch::channel(status.clone());
         Self {
-            status: FederationSyncStatus::AwaitingQuorum { operation_count: 0 },
+            status,
             #[cfg(any(test, feature = "test-utils"))]
             transition_stats: FederationSyncTransitionStats::default(),
+            status_tx: std::sync::Arc::new(status_tx),
         }
     }
 
     pub fn status(&self) -> FederationSyncStatus {
         self.status.clone()
+    }
+
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<FederationSyncStatus> {
+        self.status_tx.subscribe()
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -327,6 +353,14 @@ impl FederationSyncState {
         F: FnOnce(&mut Self),
     {
         update(self);
+        let _ = self.status_tx.send_if_modified(|current| {
+            if *current != self.status {
+                *current = self.status.clone();
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn mark_lagging(

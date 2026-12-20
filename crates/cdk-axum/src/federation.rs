@@ -615,12 +615,16 @@ pub(crate) async fn federation_public_route_guard_middleware(
                 "This mint is a federation member and returns threshold shares; use a federated wallet connector".to_string(),
             ));
         }
-        if is_federation_authoritative_quote_read_path(method, path) {
+        if is_federation_authoritative_read_path(method, path) {
             if let Err(err) = state
                 .node
                 .ensure_federation_ready_for_authoritative_read()
                 .await
             {
+                return crate::router_handlers::into_response(err);
+            }
+        } else if is_federation_public_submit_path(method, path) {
+            if let Err(err) = state.node.ensure_federation_ready_for_public_submit().await {
                 return crate::router_handlers::into_response(err);
             }
         }
@@ -651,14 +655,25 @@ fn request_has_federation_share_flag(query: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-fn is_federation_authoritative_quote_read_path(method: &axum::http::Method, path: &str) -> bool {
+fn is_federation_authoritative_read_path(method: &axum::http::Method, path: &str) -> bool {
     if *method == axum::http::Method::GET {
-        return path.starts_with("/v1/mint/quote/") || path.starts_with("/v1/melt/quote/");
+        return path == "/v1/ws"
+            || path.starts_with("/v1/mint/quote/")
+            || path.starts_with("/v1/melt/quote/");
     }
     if *method == axum::http::Method::POST {
-        return path.starts_with("/v1/mint/quote/") && path.ends_with("/check");
+        return path == "/v1/checkstate"
+            || path == "/v1/restore"
+            || (path.starts_with("/v1/mint/quote/") && path.ends_with("/check"));
     }
     false
+}
+
+fn is_federation_public_submit_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::POST {
+        return false;
+    }
+    path == "/v1/swap" || path.starts_with("/v1/mint/") || path.starts_with("/v1/melt/")
 }
 
 pub(crate) async fn federation_invalid_operation_alert_middleware(

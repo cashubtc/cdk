@@ -1,5 +1,5 @@
 CREATE TABLE federation_saga_links (
-    saga_operation_id TEXT PRIMARY KEY NOT NULL,
+    saga_operation_id TEXT PRIMARY KEY NOT NULL REFERENCES saga_state(operation_id) ON DELETE CASCADE,
     federation_operation_id TEXT NOT NULL
 );
 

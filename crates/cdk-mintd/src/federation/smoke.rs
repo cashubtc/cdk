@@ -79,12 +79,11 @@ pub(crate) async fn run_smoke_operations_command(
     let unit = CurrencyUnit::from_str(&args.unit)
         .with_context(|| format!("invalid federation smoke unit {}", args.unit))?;
     let member_connectors = member_connectors(&public_config, transport.clone());
-    let federation_connector = FederatedMintConnector::new_with_config(
-        public_config.clone(),
-        member_connectors.clone(),
-        smoke_connector_config(args),
-    )
-    .context("federated wallet connector")?;
+    let federation_connector = FederatedMintConnector::builder(public_config.clone())
+        .with_transport(transport.clone())
+        .with_config(smoke_connector_config(args))
+        .build()
+        .context("federated wallet connector")?;
     let connector = Arc::new(federation_connector);
     let context = SmokeContext {
         args,
@@ -552,12 +551,11 @@ async fn run_keyset_rotation_smoke(
     .await?;
 
     let rotated_connector = Arc::new(
-        FederatedMintConnector::new_with_config(
-            rotated_public_config.clone(),
-            member_connectors.clone(),
-            smoke_connector_config(args),
-        )
-        .context("rotated federated wallet connector")?,
+        FederatedMintConnector::builder(rotated_public_config.clone())
+            .with_transport(transport.clone())
+            .with_config(smoke_connector_config(args))
+            .build()
+            .context("rotated federated wallet connector")?,
     );
     let restored_wallet = smoke_wallet(
         &rotated_public_config,

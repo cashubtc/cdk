@@ -36,6 +36,17 @@ pub(crate) async fn handle(
         return Err(WsError::InvalidParams);
     }
 
+    #[cfg(feature = "federation")]
+    if let Err(err) = context
+        .state
+        .node
+        .ensure_federation_ready_for_authoritative_read()
+        .await
+    {
+        tracing::warn!("Rejected WebSocket subscribe while federation node is not ready: {err}");
+        return Err(WsError::InternalError);
+    }
+
     let mut subscription = context
         .state
         .mint

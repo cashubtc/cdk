@@ -227,7 +227,7 @@ pub fn federation_peer_sync_disabled_value(value: &str) -> bool {
 }
 
 /// Return current wall-clock time as milliseconds since the Unix epoch.
-#[cfg(any(test, feature = "federation-bdk", feature = "federation-bark"))]
+#[cfg(any(test, feature = "federation-bdk"))]
 pub(crate) fn current_epoch_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

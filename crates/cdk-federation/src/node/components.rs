@@ -152,6 +152,13 @@ impl FederationReadinessCoordinator {
         Some(sync.lock().await.status())
     }
 
+    pub async fn subscribe_status(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<FederationSyncStatus>> {
+        let sync = self.sync.as_ref()?;
+        Some(sync.lock().await.subscribe_status())
+    }
+
     pub async fn update<F>(&self, update: F)
     where
         F: FnOnce(&mut FederationSyncState),

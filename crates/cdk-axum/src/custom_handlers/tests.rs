@@ -2306,23 +2306,6 @@ fn assert_aggregate_signatures_verify(
 }
 
 #[cfg(feature = "federation")]
-fn threshold_http_member_connectors(
-    public_config: &FederationConfig,
-) -> BTreeMap<MemberId, Arc<dyn MintConnector + Send + Sync>> {
-    public_config
-        .members
-        .iter()
-        .map(|(member_id, member)| {
-            (
-                *member_id,
-                Arc::new(cdk::HttpClient::new(member.public_mint_url.clone(), None))
-                    as Arc<dyn MintConnector + Send + Sync>,
-            )
-        })
-        .collect()
-}
-
-#[cfg(feature = "federation")]
 async fn wait_for_federated_http_members(connector: &FederatedMintConnector) {
     for _ in 0..100 {
         if connector.get_mint_keys().await.is_ok() {
@@ -7399,11 +7382,8 @@ async fn federated_wallet_connector_aggregates_real_axum_member_routes() {
 
     let handles = spawn_member_routers(&mints, listeners).await;
 
-    let connector = FederatedMintConnector::new(
-        bundle.public_config.clone(),
-        threshold_http_member_connectors(&bundle.public_config),
-    )
-    .expect("federated HTTP connector");
+    let connector = FederatedMintConnector::from_public_config_urls(bundle.public_config.clone())
+        .expect("federated HTTP connector");
     wait_for_federated_http_members(&connector).await;
 
     let keyset = &bundle.public_config.keysets[0];
@@ -7589,11 +7569,8 @@ async fn federated_wallet_connector_aggregates_rotated_real_axum_member_routes()
     .await;
 
     let handles = spawn_member_routers(&mints, listeners).await;
-    let connector = FederatedMintConnector::new(
-        rotated_public_config.clone(),
-        threshold_http_member_connectors(&rotated_public_config),
-    )
-    .expect("rotated federated HTTP connector");
+    let connector = FederatedMintConnector::from_public_config_urls(rotated_public_config.clone())
+        .expect("rotated federated HTTP connector");
     wait_for_federated_http_members(&connector).await;
 
     let active_keysets = connector.get_mint_keys().await.expect("active keys");

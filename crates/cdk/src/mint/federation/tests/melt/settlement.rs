@@ -2164,3 +2164,108 @@ async fn over_reserve_paid_melt_observation_finalizes_with_zero_change() {
         "over-reserve melt must issue zero change signatures"
     );
 }
+
+#[tokio::test]
+async fn refused_failure_rollback_preserves_federation_saga_link_until_finalization() {
+    let runtime_config = runtime_config();
+    let (mint, localstore) = federated_test_mint(runtime_config.clone()).await;
+    let mut journal = InMemoryFederationJournal::new();
+    let (quote_id, _) =
+        setup_pending_federated_melt(&mint, &localstore, &runtime_config, &mut journal).await;
+
+    let saga = localstore
+        .get_melt_saga_by_quote_id(&quote_id)
+        .await
+        .expect("saga lookup")
+        .expect("pending melt saga");
+    let linked_op = localstore
+        .get_federation_saga_operation_id(&saga.operation_id)
+        .await
+        .expect("saga link lookup")
+        .expect("federation saga link must exist");
+
+    // Advance the saga to Finalizing (e.g. crash after payment succeeded).
+    let mut tx = localstore.begin_transaction().await.expect("begin tx");
+    let mut acquired_saga = tx
+        .get_saga_for_update(&saga.operation_id)
+        .await
+        .expect("lock saga")
+        .expect("saga exists");
+    tx.update_acquired_saga(
+        &mut acquired_saga,
+        SagaStateEnum::Melt(MeltSagaState::Finalizing),
+    )
+    .await
+    .expect("update saga to finalizing");
+    tx.commit().await.expect("commit finalizing state");
+    let finalizing_saga = acquired_saga.inner();
+
+    let mut quote = localstore
+        .get_melt_quote(&quote_id)
+        .await
+        .expect("quote lookup")
+        .expect("quote");
+    let failed_response = cdk_common::payment::MakePaymentResponse {
+        payment_lookup_id: cdk_common::payment::PaymentIdentifier::CustomId(
+            "late-failed".to_string(),
+        ),
+        payment_proof: None,
+        status: MeltQuoteState::Failed,
+        total_spent: Amount::new(0, CurrencyUnit::Sat),
+    };
+
+    // A late negative outcome is ignored while Finalizing and must NOT delete
+    // the federation saga link while the saga row is still alive.
+    let mut tx = localstore.begin_transaction().await.expect("begin tx");
+    let _ = crate::mint::federation::melt::process_federation_melt_saga_outcome_in_transaction(
+        &mut tx,
+        &runtime_config,
+        &finalizing_saga,
+        &mut quote,
+        &failed_response,
+    )
+    .await
+    .expect("ignored failure outcome should succeed");
+    tx.commit().await.expect("commit ignored outcome");
+
+    assert_eq!(
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("saga link after refused rollback"),
+        Some(linked_op),
+        "refused rollback must preserve federation_saga_links for the live saga"
+    );
+
+    // Once the saga is actually finalized and deleted, the link must be gone.
+    let paid_observation = FederationMeltQuotePaymentObservation {
+        quote: quote_id.to_string(),
+        observer: MemberId::new(1).expect("member 1"),
+        method: PaymentMethod::Known(KnownMethod::Bolt11),
+        state: MeltQuoteState::Paid,
+        amount: Amount::from(1),
+        fee_reserve: Amount::from(1),
+        total_spent: Some(Amount::from(1)),
+        payment_id: None,
+        payment_proof: Some("finalized-preimage".to_string()),
+    };
+    let paid_entry = appended_entry(
+        &mut journal,
+        runtime_config.operation_envelope(FederationOperation::MeltQuotePayment(paid_observation)),
+    );
+    persist_and_apply_entry(&mint, &paid_entry).await;
+
+    assert!(localstore
+        .get_melt_saga_by_quote_id(&quote_id)
+        .await
+        .expect("saga lookup after finalization")
+        .is_none());
+    assert_eq!(
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("saga link after finalization"),
+        None,
+        "finalizing the saga must leave no orphaned federation_saga_links row"
+    );
+}

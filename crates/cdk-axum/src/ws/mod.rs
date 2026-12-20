@@ -157,6 +157,19 @@ impl Drop for WsContext {
 
 /// Main function for websocket connections
 ///
+#[cfg(feature = "federation")]
+async fn wait_until_federation_halted(
+    rx: &mut Option<tokio::sync::watch::Receiver<cdk_federation::FederationSyncStatus>>,
+) {
+    let Some(rx) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let _ = rx
+        .wait_for(cdk_federation::FederationSyncStatus::is_halted)
+        .await;
+}
+
 /// This function will handle all incoming websocket connections and keep them in their own loop.
 ///
 /// For simplicity sake this function will spawn tasks for each subscription and
@@ -168,9 +181,26 @@ pub async fn main_websocket(mut socket: WebSocket, state: MintState) {
         subscriptions: HashMap::new(),
         publisher,
     };
+    #[cfg(feature = "federation")]
+    let mut federation_sync_rx = context.state.node.subscribe_federation_sync_status().await;
 
     loop {
+        #[cfg(feature = "federation")]
+        let halted_fut = wait_until_federation_halted(&mut federation_sync_rx);
+        #[cfg(not(feature = "federation"))]
+        let halted_fut = std::future::pending::<()>();
+
         tokio::select! {
+            _ = halted_fut => {
+                tracing::warn!("Federation node halted; closing websocket");
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: axum::extract::ws::close_code::AWAY,
+                        reason: "federation node halted".into(),
+                    })))
+                    .await;
+                break;
+            }
             Some((sub_id, payload)) = subscriber.recv() => {
                 if !context.subscriptions.contains_key(&sub_id) {
                     // It may be possible an incoming message has come from a dropped Subscriptions that has not yet been

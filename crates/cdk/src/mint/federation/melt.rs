@@ -486,6 +486,7 @@ pub(crate) async fn finalize_federation_melt_in_transaction(
         // the saga if present so recovery doesn't retry.
         if let Some(op_id) = operation_id {
             tx.delete_saga(&op_id).await?;
+            tx.delete_federation_saga_link(&op_id).await?;
         }
         return Ok(FederationMeltFinalization::already_completed());
     };
@@ -498,6 +499,7 @@ pub(crate) async fn finalize_federation_melt_in_transaction(
         );
         if let Some(op_id) = operation_id {
             tx.delete_saga(&op_id).await?;
+            tx.delete_federation_saga_link(&op_id).await?;
         }
         return Ok(FederationMeltFinalization::already_completed());
     }
@@ -780,6 +782,7 @@ async fn settle_federation_internal_melt_in_transaction(
 
     if delete_saga {
         tx.delete_saga(&operation_id).await?;
+        tx.delete_federation_saga_link(&operation_id).await?;
     }
 
     let paid_mint_quote = mint_quote.inner();
@@ -1153,10 +1156,7 @@ pub(crate) async fn process_federation_melt_saga_outcome_in_transaction(
             )
             .await?;
 
-            let notifications =
-                recover_recorded_payment_failure_in_transaction(tx, saga, quote).await?;
-            tx.delete_federation_saga_link(&saga.operation_id).await?;
-            Ok(notifications)
+            recover_recorded_payment_failure_in_transaction(tx, saga, quote).await
         }
         MeltQuoteState::Pending => {
             crate::mint::saga_recovery::persist_payment_lookup_id_in_transaction(
@@ -1231,6 +1231,7 @@ async fn recover_recorded_payment_failure_in_transaction(
 
     match rollback {
         Ok(notifications) => {
+            tx.delete_federation_saga_link(&saga.operation_id).await?;
             *quote = tx
                 .get_melt_quote(&quote.id)
                 .await?

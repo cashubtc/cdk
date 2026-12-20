@@ -33,6 +33,7 @@ use cdk_federation::*;
 use tower::ServiceExt;
 
 use super::*;
+#[cfg(feature = "federation-bdk")]
 use crate::auth::AuthHeader;
 
 mod aleph_bft_routes;

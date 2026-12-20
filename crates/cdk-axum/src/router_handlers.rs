@@ -138,6 +138,13 @@ pub(crate) async fn ws_handler(
         .await
         .map_err(into_response)?;
 
+    #[cfg(feature = "federation")]
+    state
+        .node
+        .ensure_federation_ready_for_authoritative_read()
+        .await
+        .map_err(into_response)?;
+
     Ok(ws.on_upgrade(|ws| main_websocket(ws, state)))
 }
 

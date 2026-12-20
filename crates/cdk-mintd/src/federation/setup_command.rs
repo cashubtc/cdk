@@ -3,6 +3,7 @@
 
 #[cfg(feature = "sqlite")]
 use std::collections::BTreeSet;
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 #[cfg(feature = "sqlite")]
 use std::str::FromStr;

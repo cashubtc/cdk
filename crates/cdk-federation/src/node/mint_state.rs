@@ -806,6 +806,12 @@ impl FederationNode {
         self.federation.sync_status().await
     }
 
+    pub async fn subscribe_federation_sync_status(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<FederationSyncStatus>> {
+        self.federation.subscribe_sync_status().await
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn federation_sync_transition_stats(&self) -> Option<FederationSyncTransitionStats> {
         let sync = self.federation.sync_handle()?;

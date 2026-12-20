@@ -167,6 +167,7 @@ pub(crate) async fn operator_transport(args: &CLIArgs) -> Result<FederationTrans
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) async fn setup_transport(args: &CLIArgs) -> Result<FederationTransport> {
     #[cfg(feature = "iroh")]
     {
@@ -180,6 +181,7 @@ pub(crate) async fn setup_transport(args: &CLIArgs) -> Result<FederationTranspor
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) async fn setup_server_transport(args: &CLIArgs) -> Result<(FederationTransport, bool)> {
     #[cfg(feature = "iroh")]
     {

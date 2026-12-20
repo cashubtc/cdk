@@ -1482,3 +1482,144 @@ async fn poisoned_melt_quote_cannot_starve_observer_round() {
         "the poisoned quote must remain pending, never a terminal failure"
     );
 }
+
+#[tokio::test]
+async fn halted_federation_member_blocks_public_submits_cache_hits_and_ws() {
+    let (state, _, _) = federation_route_state().await;
+
+    // Seed a NUT-19 cached swap response before the node halts.
+    let swap_request = cdk::nuts::SwapRequest::new(vec![], vec![]);
+    let cache_key = state
+        .cache
+        .calculate_key(&swap_request)
+        .expect("swap cache key");
+    state
+        .cache
+        .set(cache_key, &cdk::nuts::SwapResponse::new(vec![]))
+        .await;
+
+    let mut sync_rx = state
+        .node
+        .subscribe_federation_sync_status()
+        .await
+        .expect("federation sync status watch");
+    assert!(!sync_rx.borrow().is_halted());
+
+    let router =
+        crate::build_mint_router_from_state(state.clone(), vec!["bolt11".to_string()], false, true)
+            .expect("mint router");
+
+    state.node.mark_federation_halted("audit mismatch").await;
+    sync_rx
+        .wait_for(cdk_federation::FederationSyncStatus::is_halted)
+        .await
+        .expect("sync status watch must notify on halt");
+
+    async fn assert_halted_cashu_error(response: axum::response::Response, label: &str) {
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{label}: NUT-00 error responses use HTTP 400"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("error body bytes");
+        let body: cdk::error::ErrorResponse =
+            serde_json::from_slice(&bytes).expect("NUT-00 ErrorResponse JSON");
+        assert!(
+            !body.detail.to_lowercase().contains("unknown quote"),
+            "{label}: halted member must not return UnknownQuote before readiness check: {:?}",
+            body
+        );
+        assert!(
+            body.detail.to_lowercase().contains("halted"),
+            "{label}: expected halted error detail, got {:?}",
+            body
+        );
+    }
+
+    let unknown_quote = QuoteId::new();
+    let mint_body = serde_json::to_vec(&MintRequest {
+        quote: unknown_quote.clone(),
+        outputs: vec![],
+        signature: None,
+    })
+    .expect("mint request json");
+    let mint_res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/mint/bolt11?federation_share=1")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(mint_body))
+                .expect("mint request"),
+        )
+        .await
+        .expect("mint response");
+    assert_halted_cashu_error(mint_res, "/v1/mint").await;
+
+    let melt_body = serde_json::json!({
+        "quote": unknown_quote.to_string(),
+        "inputs": [],
+        "outputs": []
+    })
+    .to_string();
+    let melt_res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/melt/bolt11?federation_share=1")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(melt_body))
+                .expect("melt request"),
+        )
+        .await
+        .expect("melt response");
+    assert_halted_cashu_error(melt_res, "/v1/melt").await;
+
+    let swap_body = serde_json::to_vec(&swap_request).expect("swap json");
+    let swap_res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/swap?federation_share=1")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(swap_body))
+                .expect("swap request"),
+        )
+        .await
+        .expect("swap response");
+    assert_halted_cashu_error(swap_res, "cached /v1/swap").await;
+
+    let ws_res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/v1/ws")
+                .body(axum::body::Body::empty())
+                .expect("ws request"),
+        )
+        .await
+        .expect("ws response");
+    assert_halted_cashu_error(ws_res, "/v1/ws").await;
+
+    let info_res = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/v1/info")
+                .body(axum::body::Body::empty())
+                .expect("info request"),
+        )
+        .await
+        .expect("info response");
+    assert_eq!(
+        info_res.status(),
+        axum::http::StatusCode::OK,
+        "/v1/info metadata must stay reachable while halted"
+    );
+}

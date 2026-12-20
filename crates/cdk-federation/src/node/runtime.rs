@@ -671,6 +671,12 @@ impl FederationNodeRuntime {
         self.components.readiness.status().await
     }
 
+    pub async fn subscribe_sync_status(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<FederationSyncStatus>> {
+        self.components.readiness.subscribe_status().await
+    }
+
     pub async fn restore_startup_readiness(&self) {
         let Some(sync) = &self.components.readiness.sync else {
             return;
