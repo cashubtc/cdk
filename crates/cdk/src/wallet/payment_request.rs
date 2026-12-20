@@ -181,7 +181,7 @@ impl PreparedPaymentRequest {
 
         let delivery_result = self
             .wallet
-            .deliver_payment_request(&self.payment_request, &self.transport, &token)
+            .deliver_payment_request(&self.payment_request, &self.transport, token)
             .await;
 
         payment_request_delivery_result(operation_id, delivery_result)
@@ -393,17 +393,15 @@ impl Wallet {
         &self,
         payment_request: &PaymentRequest,
         transport: &Transport,
-        token: &crate::nuts::Token,
+        token: crate::nuts::Token,
     ) -> Result<(), Error> {
-        // We need the keysets information to properly convert from token proof to proof
-        let proofs = self.token_proofs(token).await?;
-
+        let token = match token {
+            crate::nuts::Token::TokenV4(token) => token,
+            crate::nuts::Token::TokenV3(token) => token.try_into()?,
+        };
         let payload = PaymentRequestPayload {
             id: payment_request.payment_id.clone(),
-            memo: None,
-            mint: self.mint_url.clone(),
-            unit: self.unit.clone(),
-            proofs,
+            token,
         };
 
         match transport._type {
@@ -1328,7 +1326,7 @@ mod tests {
             .deliver_payment_request(
                 &payment_request(Some(CurrencyUnit::Sat), Some(Amount::from(1)), vec![]),
                 &transport,
-                &token,
+                token,
             )
             .await
             .expect_err("delivery should fail");
@@ -2375,27 +2373,23 @@ impl WalletRepository {
 
         while let Some(item) = stream.next().await {
             match item {
-                Ok(payload) => {
+                Ok(PaymentRequestPayload { token, .. }) => {
                     if !payment_request_mint_policy_accepts_mint(
                         &mints,
                         mint_preferred,
-                        &payload.mint,
+                        &token.mint_url,
                     ) {
                         continue;
                     }
 
-                    let token = crate::nuts::Token::new(
-                        payload.mint.clone(),
-                        payload.proofs,
-                        payload.memo,
-                        payload.unit.clone(),
-                    );
-
                     // Get or create wallet for the token's mint
-                    let unit = payload.unit.clone();
-                    let wallet = match self.get_wallet(&payload.mint, &unit).await {
+                    let mint = &token.mint_url;
+                    let wallet = match self.get_wallet(mint, &token.unit).await {
                         Ok(w) => w,
-                        Err(_) => self.create_wallet(payload.mint.clone(), unit, None).await?,
+                        Err(_) => {
+                            self.create_wallet(mint.clone(), token.unit.clone(), None)
+                                .await?
+                        }
                     };
 
                     // Receive using the individual wallet
@@ -2461,28 +2455,22 @@ impl WalletRepository {
                     Ok(unwrapped) => {
                         let rumor = unwrapped.rumor;
                         match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
-                            Ok(payload) => {
+                            Ok(PaymentRequestPayload { token, .. }) => {
                                 if !payment_request_mint_policy_accepts_mint(
                                     &mints,
                                     mint_preferred,
-                                    &payload.mint,
+                                    &token.mint_url,
                                 ) {
                                     continue;
                                 }
 
-                                let token = crate::nuts::Token::new(
-                                    payload.mint.clone(),
-                                    payload.proofs,
-                                    payload.memo,
-                                    payload.unit.clone(),
-                                );
-
                                 // Get or create wallet for the token's mint
-                                let unit = payload.unit.clone();
-                                let wallet = match self.get_wallet(&payload.mint, &unit).await {
+                                let mint = &token.mint_url;
+                                let wallet = match self.get_wallet(mint, &token.unit).await {
                                     Ok(w) => w,
                                     Err(_) => {
-                                        self.create_wallet(payload.mint.clone(), unit, None).await?
+                                        self.create_wallet(mint.clone(), token.unit.clone(), None)
+                                            .await?
                                     }
                                 };
 
