@@ -1,7 +1,6 @@
 //! Consensus-stepped outgoing Bark execution and local checkpoint projection.
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 
 use cdk::federation::{
     federation_bark_signer_set_for_attempt, FederationAlephBftError, FederationBarkActionKind,
@@ -930,11 +929,12 @@ async fn propose_new_lightning_send(
         .get_melt_saga_by_quote_id(quote_id)
         .await?
         .ok_or(cdk::Error::Internal)?;
-    let predecessor_operation_id = FederationOperationId::from_str(
-        saga.federation_operation_id
-            .as_deref()
-            .ok_or(cdk::Error::Internal)?,
-    )?;
+    let predecessor_operation_id = state
+        .mint()
+        .localstore()
+        .get_federation_saga_operation_id(&saga.operation_id)
+        .await?
+        .ok_or(cdk::Error::Internal)?;
     let actor = state
         .mint()
         .federation_melt_payment_actor(predecessor_operation_id)

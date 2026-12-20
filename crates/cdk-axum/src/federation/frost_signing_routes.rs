@@ -72,6 +72,7 @@ where
     let verified = admit_private_request(&state, &payload, kind).await?;
     if require_ready {
         state
+            .node
             .ensure_federation_ready_for_authoritative_read()
             .await
             .map_err(signing_error_response)?;
@@ -79,7 +80,7 @@ where
     let runtime_config = federation_runtime_config(&state)?;
     let federation_id = runtime_config.federation_id();
     let member_id = runtime_config.member_id();
-    let signing = signing_runtime(&state)
+    let signing = signing_runtime(&state.node)
         .cloned()
         .ok_or_else(signing_unavailable_response)?;
     let ctx = CustodyRouteContext {
@@ -93,6 +94,7 @@ where
         .await
         .map_err(signing_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     sign_federation_response(&state, &verified, kind, response_payload)

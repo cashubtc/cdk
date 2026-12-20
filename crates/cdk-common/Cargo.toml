@@ -29,7 +29,7 @@ grpc = ["dep:tonic"]
 bip353 = ["cdk-http-client?/bip353"]
 # Wallet-facing federation types (config, invite, roster, keysets, error)
 # without pulling in `mint`, `cdk-frost`, or server-only consensus/DKG/KV engines.
-federation-wallet = []
+federation-wallet = ["cdk-prometheus?/federation"]
 federation = [
     "federation-wallet",
     # Canonical operations use the shared mint quote and payment types.

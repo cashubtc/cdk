@@ -230,7 +230,12 @@ async fn apply_federation_melt_rejects_pending_quote_reuse_before_payment_attemp
         .expect("pending quote saga lookup")
         .expect("pending quote saga");
     assert_ne!(
-        saga.federation_operation_id.as_deref(),
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("pending quote saga federation link")
+            .map(|id| id.to_string())
+            .as_deref(),
         Some(conflicting_operation_id_string.as_str()),
         "conflicting operation must not take over the pending quote saga"
     );

@@ -33,6 +33,7 @@ mod dkg_routes;
 mod frost_signing_routes;
 mod operator_routes;
 mod private_request;
+pub(crate) mod public_handlers;
 mod setup;
 mod state_transfer_routes;
 mod status_routes;
@@ -260,7 +261,7 @@ fn acquire_private_rest_admission(
     state: &MintState,
     kind: FederationRestMessageKind,
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
-    let Some(admission) = state.federation.private_rest_admission() else {
+    let Some(admission) = state.node.federation.private_rest_admission() else {
         return Ok(None);
     };
     match admission.clone().try_acquire_owned() {
@@ -295,8 +296,8 @@ fn acquire_private_dkg_member_admission(
     sender: cdk::federation::MemberId,
     kind: FederationRestMessageKind,
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
-    let Some(admissions) = state.federation.dkg_member_admission() else {
-        if state.federation.dkg_auto_start_config().is_none() {
+    let Some(admissions) = state.node.federation.dkg_member_admission() else {
+        if state.node.federation.dkg_auto_start_config().is_none() {
             return Ok(None);
         }
         tracing::error!(
@@ -390,6 +391,7 @@ async fn post_operation(
     let admission = verify_operation_admission(&state, &payload).await?;
     let envelope = admission.operation_envelope().clone();
     let response = state
+        .node
         .submit_federation_envelope_to_consensus(envelope)
         .await
         .map_err(cdk_error_response)?;
@@ -505,6 +507,7 @@ fn federation_runtime_config(
 
 fn federation_sequences(state: &MintState) -> Result<SequenceHandle, Response> {
     state
+        .node
         .federation
         .sequences()
         .cloned()
@@ -613,7 +616,11 @@ pub(crate) async fn federation_public_route_guard_middleware(
             ));
         }
         if is_federation_authoritative_quote_read_path(method, path) {
-            if let Err(err) = state.ensure_federation_ready_for_authoritative_read().await {
+            if let Err(err) = state
+                .node
+                .ensure_federation_ready_for_authoritative_read()
+                .await
+            {
                 return crate::router_handlers::into_response(err);
             }
         }
@@ -665,6 +672,7 @@ pub(crate) async fn federation_invalid_operation_alert_middleware(
     if monitor && federation_invalid_operation_alert_status(response.status()) {
         if let Some(source) = source {
             state
+                .node
                 .record_federation_invalid_operation_alert(source)
                 .await;
         }

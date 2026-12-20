@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn private_operation_route_accepts_signed_peer_request() {
     let (state, public_config, peer_private) = federation_route_state().await;
-    let envelope = test_operation_envelope_for_state(&state, "accepted private operation");
+    let envelope = test_operation_envelope_for_state(&state.node, "accepted private operation");
     let request = signed_operation_request(
         &public_config,
         &peer_private,
@@ -22,7 +22,7 @@ async fn private_operation_route_accepts_signed_peer_request() {
         response.0.operation_id,
         envelope.operation_id().expect("operation id")
     );
-    assert_eq!(consensus_operation_count(&state).await, 1);
+    assert_eq!(consensus_operation_count(&state.node).await, 1);
     let persisted = state
         .mint
         .localstore()
@@ -59,7 +59,7 @@ async fn private_operation_route_rejects_oversized_request_before_mutation() {
         .expect_err("oversized request must fail");
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(consensus_operation_count(&state).await, 0);
+    assert_eq!(consensus_operation_count(&state.node).await, 0);
     let sequences = state
         .mint
         .localstore()
@@ -72,8 +72,8 @@ async fn private_operation_route_rejects_oversized_request_before_mutation() {
 #[tokio::test]
 async fn private_operation_route_rejects_tampered_payload_before_mutation() {
     let (state, public_config, peer_private) = federation_route_state().await;
-    let first = test_operation_envelope_for_state(&state, "signed private operation");
-    let second = test_operation_envelope_for_state(&state, "tampered private operation");
+    let first = test_operation_envelope_for_state(&state.node, "signed private operation");
+    let second = test_operation_envelope_for_state(&state.node, "tampered private operation");
     let mut request = signed_operation_request(
         &public_config,
         &peer_private,
@@ -88,14 +88,14 @@ async fn private_operation_route_rejects_tampered_payload_before_mutation() {
         .expect_err("tampered request must fail");
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(consensus_operation_count(&state).await, 0);
+    assert_eq!(consensus_operation_count(&state.node).await, 0);
 }
 
 #[tokio::test]
 async fn private_operation_route_rejects_unknown_sender_before_mutation() {
     let (state, public_config, _) = federation_route_state().await;
     let unknown_private = private_member(3);
-    let envelope = test_operation_envelope_for_state(&state, "unknown sender operation");
+    let envelope = test_operation_envelope_for_state(&state.node, "unknown sender operation");
     let request = signed_operation_request(
         &public_config,
         &unknown_private,
@@ -109,7 +109,7 @@ async fn private_operation_route_rejects_unknown_sender_before_mutation() {
         .expect_err("unknown sender must fail");
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(consensus_operation_count(&state).await, 0);
+    assert_eq!(consensus_operation_count(&state.node).await, 0);
     let sequences = state
         .mint
         .localstore()
@@ -122,7 +122,7 @@ async fn private_operation_route_rejects_unknown_sender_before_mutation() {
 #[tokio::test]
 async fn private_operation_route_rejects_kind_mismatch_before_mutation() {
     let (state, public_config, peer_private) = federation_route_state().await;
-    let envelope = test_operation_envelope_for_state(&state, "wrong message kind operation");
+    let envelope = test_operation_envelope_for_state(&state.node, "wrong message kind operation");
     let request = signed_operation_request(
         &public_config,
         &peer_private,
@@ -136,7 +136,7 @@ async fn private_operation_route_rejects_kind_mismatch_before_mutation() {
         .expect_err("wrong message kind must fail");
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(consensus_operation_count(&state).await, 0);
+    assert_eq!(consensus_operation_count(&state.node).await, 0);
     let sequences = state
         .mint
         .localstore()
@@ -149,7 +149,7 @@ async fn private_operation_route_rejects_kind_mismatch_before_mutation() {
 #[tokio::test]
 async fn private_operation_route_replay_is_idempotent_by_operation_id() {
     let (state, public_config, peer_private) = federation_route_state().await;
-    let envelope = test_operation_envelope_for_state(&state, "replayed operation");
+    let envelope = test_operation_envelope_for_state(&state.node, "replayed operation");
     let request = signed_operation_request(
         &public_config,
         &peer_private,
@@ -172,14 +172,14 @@ async fn private_operation_route_replay_is_idempotent_by_operation_id() {
         replay.outcome,
         FederationJournalAppendOutcome::Duplicate(_)
     ));
-    assert_eq!(consensus_operation_count(&state).await, 1);
+    assert_eq!(consensus_operation_count(&state.node).await, 1);
 }
 
 #[tokio::test]
 async fn private_operation_route_allows_sequence_reuse_by_operation_id_policy() {
     let (state, public_config, peer_private) = federation_route_state().await;
-    let first = test_operation_envelope_for_state(&state, "first sequenced operation");
-    let second = test_operation_envelope_for_state(&state, "stale sequenced operation");
+    let first = test_operation_envelope_for_state(&state.node, "first sequenced operation");
+    let second = test_operation_envelope_for_state(&state.node, "stale sequenced operation");
     let first_request = signed_operation_request(
         &public_config,
         &peer_private,
@@ -206,7 +206,7 @@ async fn private_operation_route_allows_sequence_reuse_by_operation_id_policy() 
         second_response.0.operation_id,
         first_response.0.operation_id
     );
-    assert_eq!(consensus_operation_count(&state).await, 2);
+    assert_eq!(consensus_operation_count(&state.node).await, 2);
     assert!(state
         .mint
         .localstore()

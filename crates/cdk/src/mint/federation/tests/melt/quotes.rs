@@ -432,20 +432,21 @@ async fn add_federation_melt_change_signs_rotated_keyset() {
     let consensus_evidence =
         FederationJournalConsensusEvidence::new(7, 11, 13, effective.member_id(), 17);
     entry.consensus_evidence = Some(consensus_evidence);
-    let signature_share_provenance = melt_shared::FederationSignatureShareProvenance::new(entry);
+    let signature_share_provenance =
+        crate::mint::federation::melt::FederationSignatureShareProvenance::new(entry);
 
     let mut tx = mint
         .localstore()
         .begin_transaction()
         .await
         .expect("change transaction");
-    let change_sigs = melt_shared::add_federation_melt_change(
+    let change_sigs = crate::mint::federation::melt::add_federation_melt_change(
         &mut tx,
         &effective,
         &quote,
         operation_id,
         signature_share_provenance,
-        melt_shared::FederationMeltChange {
+        crate::mint::federation::melt::FederationMeltChange {
             inputs_amount: Amount::new(3, CurrencyUnit::Sat),
             total_spent: Amount::new(2, CurrencyUnit::Sat),
             inputs_fee: Amount::ZERO.with_unit(CurrencyUnit::Sat),

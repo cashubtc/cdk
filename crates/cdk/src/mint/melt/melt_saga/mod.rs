@@ -441,22 +441,19 @@ impl MeltSaga<Initial> {
             MeltSagaState::SetupComplete,
             quote.id.to_string(),
         );
-        #[cfg(feature = "federation")]
-        {
-            let mut saga = saga;
-            saga.federation_operation_id = self
-                .federation_operation_id
-                .map(|operation_id| operation_id.to_string());
-            if let Err(err) = tx.add_saga(&saga).await {
-                tx.rollback().await?;
-                return Err(err.into());
-            }
-        }
-
-        #[cfg(not(feature = "federation"))]
         if let Err(err) = tx.add_saga(&saga).await {
             tx.rollback().await?;
             return Err(err.into());
+        }
+        #[cfg(feature = "federation")]
+        if let Some(federation_operation_id) = self.federation_operation_id {
+            if let Err(err) = tx
+                .set_federation_saga_link(&saga.operation_id, &federation_operation_id)
+                .await
+            {
+                tx.rollback().await?;
+                return Err(err.into());
+            }
         }
 
         tx.commit().await?;
@@ -515,21 +512,17 @@ impl MeltSaga<Initial> {
 
 impl MeltSaga<SetupComplete> {
     #[cfg(feature = "federation")]
-    pub(super) fn resume_federation_external_payment(
+    pub(crate) fn resume_federation_external_payment(
         mint: Arc<super::Mint>,
         db: DynMintDatabase,
         pubsub: Arc<PubSubManager>,
         quote: cdk_common::mint::MeltQuote,
         saga: Saga,
+        federation_operation_id: FederationOperationId,
     ) -> Result<Self, Error> {
         if saga.state != SagaStateEnum::Melt(MeltSagaState::SetupComplete) {
             return Err(Error::Internal);
         }
-        let federation_operation_id = saga
-            .federation_operation_id
-            .as_deref()
-            .ok_or(Error::Internal)?
-            .parse::<FederationOperationId>()?;
         let quote_id = quote.id.to_string();
         if saga.operation_id != federation_operation_uuid(federation_operation_id)
             || saga.quote_id.as_deref() != Some(quote_id.as_str())
@@ -551,7 +544,7 @@ impl MeltSaga<SetupComplete> {
     }
 
     #[cfg(feature = "federation")]
-    pub(super) async fn attempt_external_payment_for_federation_observation(
+    pub(crate) async fn attempt_external_payment_for_federation_observation(
         self,
     ) -> Result<Option<MakePaymentResponse>, Error> {
         let ln = self.external_payment_processor()?;
@@ -1341,7 +1334,7 @@ impl MeltSaga<PaymentConfirmed> {
 
         #[cfg(feature = "federation")]
         let change = if let Some(federation_operation_id) = federation_operation_id {
-            shared::finalize_federation_melt_quote(
+            crate::mint::federation::melt::finalize_federation_melt_quote(
                 &self.mint,
                 &self.db,
                 &self.pubsub,

@@ -12,6 +12,7 @@ description = "Prometheus metrics export server for CDK applications"
 [features]
 default = ["system-metrics"]
 system-metrics = ["sysinfo"]
+federation = []
 
 [dependencies]
 # Prometheus

@@ -350,7 +350,7 @@ async fn onchain_mint_quote_collapses_address_allocation_and_quote_into_single_u
         pubkey,
     });
     let (speculative_quote, lookup_id, predecessor) =
-        crate::custom_handlers::prepare_federated_onchain_mint_quote_group(
+        crate::federation::public_handlers::prepare_federated_onchain_mint_quote_group(
             &state,
             quote_request.clone(),
         )
@@ -365,21 +365,23 @@ async fn onchain_mint_quote_collapses_address_allocation_and_quote_into_single_u
         )
         .expect("interloper allocation");
     state
+        .node
         .submit_federation_envelope(interloper)
         .await
         .expect("submit interloper")
         .ensure_accepted()
         .expect("accept interloper");
 
-    let fallback_quote = crate::custom_handlers::submit_federation_onchain_mint_quote_operation(
-        &state,
-        quote_request,
-        speculative_quote.clone(),
-        lookup_id,
-        predecessor,
-    )
-    .await
-    .expect("raced speculative quote must recover via fallback");
+    let fallback_quote =
+        crate::federation::public_handlers::submit_federation_onchain_mint_quote_operation(
+            &state,
+            quote_request,
+            speculative_quote.clone(),
+            lookup_id,
+            predecessor,
+        )
+        .await
+        .expect("raced speculative quote must recover via fallback");
     assert_ne!(fallback_quote.quote(), speculative_quote.quote());
     assert_ne!(fallback_quote.request(), speculative_quote.request());
     let persisted = state

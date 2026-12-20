@@ -58,6 +58,12 @@ mod retention;
 mod setup;
 mod state_transfer;
 
+mod migrations {
+    include!(concat!(env!("OUT_DIR"), "/migrations_mint_federation.rs"));
+}
+
+pub(super) use migrations::MIGRATIONS;
+
 use async_trait::async_trait;
 use cdk_common::database::mint::{
     FederationAlephBftBackupMetadata, FederationApplicationDatabase,

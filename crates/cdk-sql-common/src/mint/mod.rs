@@ -102,6 +102,8 @@ where
     async fn migrate(conn: PooledResource<RM>) -> Result<(), Error> {
         let tx = ConnectionWithTransaction::new(conn).await?;
         migrate(&tx, RM::Connection::name(), MIGRATIONS).await?;
+        #[cfg(feature = "federation")]
+        migrate(&tx, RM::Connection::name(), federation::MIGRATIONS).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -199,6 +201,7 @@ mod migration_tests {
     use super::MIGRATIONS;
 
     const FAILED_STATE_MIGRATION: &str = "20260707170000_allow_failed_melt_quote_state.sql";
+    #[cfg(feature = "federation")]
     const BARK_PROJECTION_MIGRATION: &str = "20260719000000_create_federation_bark_projection.sql";
 
     fn historical_migration_digest(backend: &str) -> (usize, String) {
@@ -273,8 +276,19 @@ mod migration_tests {
     }
 
     #[test]
+    fn standalone_migrations_exclude_federation_schema() {
+        for (_, name, _) in MIGRATIONS {
+            assert!(
+                !name.contains("federation"),
+                "standalone mint migrations must not include federation migration {name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "federation")]
+    #[test]
     fn bark_projection_is_one_new_paired_migration() {
-        let backends = MIGRATIONS
+        let backends = super::federation::MIGRATIONS
             .iter()
             .filter_map(|(backend, name, sql)| {
                 (*name == BARK_PROJECTION_MIGRATION).then_some((*backend, *sql))
@@ -651,7 +665,6 @@ mod quote_lock_tests {
             .to_ascii_uppercase();
 
         for (table, column) in [
-            ("FEDERATION_SIGNATURE_SHARES", "AMOUNT"),
             ("PROOF", "AMOUNT"),
             ("PROOF", "CREATED_TIME"),
             ("BLIND_SIGNATURE", "AMOUNT"),
@@ -681,6 +694,21 @@ mod quote_lock_tests {
             assert!(
                 combined.contains(&expected),
                 "postgres migrations must widen {table}.{column} to BIGINT ({expected})"
+            );
+        }
+
+        #[cfg(feature = "federation")]
+        {
+            let federation_combined = federation::MIGRATIONS
+                .iter()
+                .filter(|(backend, _, _)| *backend == "postgres")
+                .map(|(_, _, sql)| *sql)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_ascii_uppercase();
+            assert!(
+                federation_combined.contains("AMOUNT BIGINT NOT NULL"),
+                "postgres federation schema must define federation_signature_shares.amount as BIGINT"
             );
         }
     }

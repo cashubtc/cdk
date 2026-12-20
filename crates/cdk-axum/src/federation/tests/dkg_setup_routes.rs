@@ -152,7 +152,10 @@ async fn private_dkg_setup_route_rejects_when_no_ceremony_is_active() {
         .federation_config()
         .expect("federation config")
         .member_id();
-    state.federation.set_dkg_auto_start_config_for_test(None);
+    state
+        .node
+        .federation
+        .set_dkg_auto_start_config_for_test(None);
     let request = signed_dkg_commitment_request(
         &public_config,
         &peer_private,
@@ -271,6 +274,7 @@ async fn saturated_dkg_member_admission_does_not_block_another_member() {
     let (state, public_config, local_private, first_peer, second_peer) =
         federation_route_state_three_with_local_private().await;
     let admissions = state
+        .node
         .federation
         .dkg_member_admission()
         .expect("DKG member admission");
@@ -341,14 +345,15 @@ async fn saturated_dkg_member_admission_does_not_block_another_member() {
 async fn sustained_dkg_member_rate_limit_preserves_fairness_and_retry() {
     let (mut state, public_config, local_private, first_peer, second_peer) =
         federation_route_state_three_with_local_private().await;
-    state.federation.set_dkg_member_admission_for_test(Some(
-        cdk_federation::federation_dkg_member_admission(
+    state
+        .node
+        .federation
+        .set_dkg_member_admission_for_test(Some(cdk_federation::federation_dkg_member_admission(
             &public_config,
             1,
             // Long enough that request handling under load never spans a refill.
             std::time::Duration::from_secs(2),
-        ),
-    ));
+        )));
     let first_commitment = dkg_commitment_request(&public_config, first_peer.member_id, 21);
     let first_request = signed_dkg_commitment_request(
         &public_config,
@@ -423,7 +428,10 @@ async fn active_dkg_route_fails_closed_without_member_admission() {
         .federation_config()
         .expect("federation config")
         .member_id();
-    state.federation.set_dkg_member_admission_for_test(None);
+    state
+        .node
+        .federation
+        .set_dkg_member_admission_for_test(None);
     let request = signed_dkg_commitment_request(
         &public_config,
         &peer_private,
@@ -556,7 +564,7 @@ async fn completed_secret_share_duplicate_skips_cpu_derivation() {
     for sequence in 4..14 {
         tokio::time::timeout(
             Duration::from_millis(100),
-            state.persist_federation_dkg_secret_share_contribution(
+            state.node.persist_federation_dkg_secret_share_contribution(
                 &contribution,
                 peer_private.member_id,
                 sequence,
@@ -730,11 +738,12 @@ async fn private_dkg_secret_share_route_acks_before_driver_keyset_derivation() {
     let (state, public_config, local_private, peer_private) =
         federation_route_state_with_local_private().await;
     let local_member = local_private.member_id;
-    persist_complete_dkg_round(&state, &public_config, &local_private, &peer_private).await;
+    persist_complete_dkg_round(&state.node, &public_config, &local_private, &peer_private).await;
 
     let local_contribution =
         dkg_secret_share_request(&public_config, local_member, local_member, 11);
     state
+        .node
         .persist_federation_dkg_secret_share_contribution(&local_contribution, local_member, 3)
         .await
         .expect("persist local secret-share contribution");
@@ -782,7 +791,8 @@ async fn private_dkg_secret_share_route_acks_before_driver_keyset_derivation() {
         shares.is_empty(),
         "HTTP persistence must not derive the keyset"
     );
-    let keyset_share = derive_and_persist_dkg_member_keyset_share(&state, &public_config).await;
+    let keyset_share =
+        derive_and_persist_dkg_member_keyset_share(&state.node, &public_config).await;
     assert_eq!(keyset_share.member_id, local_member);
     assert_eq!(keyset_share.secret_shares.len(), 1);
     keyset_share
@@ -811,7 +821,7 @@ async fn private_dkg_secret_share_route_rejects_bad_share_before_persistence() {
     let (state, public_config, local_private, peer_private) =
         federation_route_state_with_local_private().await;
     let local_member = local_private.member_id;
-    persist_complete_dkg_round(&state, &public_config, &local_private, &peer_private).await;
+    persist_complete_dkg_round(&state.node, &public_config, &local_private, &peer_private).await;
 
     let bad_peer_contribution =
         dkg_secret_share_request(&public_config, peer_private.member_id, local_member, 31);
@@ -882,7 +892,7 @@ async fn federation_restart_activates_driver_derived_dkg_records() {
     .await;
     let local_member = setup_local_private.member_id;
     persist_complete_dkg_round(
-        &state,
+        &state.node,
         &setup_public_config,
         &setup_local_private,
         &setup_peer_private,
@@ -891,6 +901,7 @@ async fn federation_restart_activates_driver_derived_dkg_records() {
     let local_contribution =
         dkg_secret_share_request(&setup_public_config, local_member, local_member, 11);
     state
+        .node
         .persist_federation_dkg_secret_share_contribution(&local_contribution, local_member, 3)
         .await
         .expect("persist local secret-share contribution");
@@ -912,7 +923,7 @@ async fn federation_restart_activates_driver_derived_dkg_records() {
         .expect("peer secret-share accepted");
 
     let keyset_share =
-        derive_and_persist_dkg_member_keyset_share(&state, &setup_public_config).await;
+        derive_and_persist_dkg_member_keyset_share(&state.node, &setup_public_config).await;
     let mut final_public_config = FederationConfig::new(
         setup_public_config.setup_authorization,
         setup_public_config.threshold_params,
@@ -1135,6 +1146,7 @@ async fn private_dkg_reveal_route_rejects_conflict_before_sequence_persistence()
         .member_id();
     let commitment = dkg_commitment_request(&public_config, peer_private.member_id, 21).commitment;
     state
+        .node
         .persist_federation_dkg_commitment(&commitment, peer_private.member_id, 1)
         .await
         .expect("persist DKG commitment");

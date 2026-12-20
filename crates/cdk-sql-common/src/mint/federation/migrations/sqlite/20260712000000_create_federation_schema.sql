@@ -1,9 +1,15 @@
-ALTER TABLE saga_state ADD COLUMN federation_operation_id TEXT;
+CREATE TABLE federation_saga_links (
+    saga_operation_id TEXT PRIMARY KEY NOT NULL,
+    federation_operation_id TEXT NOT NULL
+);
+
+CREATE INDEX idx_federation_saga_links_operation_id
+ON federation_saga_links (federation_operation_id);
 
 -- An operation id may repeat once its earlier entry has left the operation
 -- validity window, so it is indexed but not unique; lookups take the latest.
 CREATE TABLE federation_journal_entries (
-    operation_index BIGINT PRIMARY KEY,
+    operation_index INTEGER PRIMARY KEY,
     operation_id TEXT NOT NULL,
     envelope_json TEXT NOT NULL,
     conflict_keys_json TEXT NOT NULL,
@@ -12,8 +18,8 @@ CREATE TABLE federation_journal_entries (
     consensus_evidence_json TEXT,
     -- Session and finalized-item index from the consensus evidence, so the
     -- validity window and retention floor are found without parsing JSON.
-    ordered_session BIGINT,
-    ordered_item_index BIGINT,
+    ordered_session INTEGER,
+    ordered_item_index INTEGER,
     rejection_json TEXT,
     application_digest TEXT,
     status TEXT NOT NULL CHECK (
@@ -35,7 +41,7 @@ ON federation_journal_entries (operation_id, operation_index);
 -- only holders inside the validity window guard new operations.
 CREATE TABLE federation_journal_conflict_keys (
     conflict_key_json TEXT NOT NULL,
-    operation_index BIGINT NOT NULL REFERENCES federation_journal_entries(operation_index),
+    operation_index INTEGER NOT NULL REFERENCES federation_journal_entries(operation_index),
     operation_id TEXT NOT NULL,
     PRIMARY KEY (conflict_key_json, operation_index)
 );
@@ -45,7 +51,7 @@ ON federation_journal_conflict_keys (operation_index);
 
 CREATE TABLE federation_dkg_member_sequences (
     member_id INTEGER PRIMARY KEY,
-    last_sequence BIGINT NOT NULL
+    last_sequence INTEGER NOT NULL
 );
 
 CREATE TABLE federation_checkpoints (
@@ -53,10 +59,10 @@ CREATE TABLE federation_checkpoints (
     checkpoint_kind TEXT NOT NULL CHECK (
         checkpoint_kind IN ('scheduled', 'recovery')
     ),
-    scheduled_checkpoint_sequence BIGINT NOT NULL,
+    scheduled_checkpoint_sequence INTEGER NOT NULL,
     scheduled_anchor_id TEXT,
-    journal_next_index BIGINT NOT NULL,
-    finalized_next_item_index BIGINT NOT NULL,
+    journal_next_index INTEGER NOT NULL,
+    finalized_next_item_index INTEGER NOT NULL,
     checkpoint_json TEXT NOT NULL
 );
 
@@ -88,11 +94,11 @@ CREATE TABLE federation_checkpoint_quorums (
 
 CREATE TABLE federation_checkpoint_state (
     state_key TEXT PRIMARY KEY NOT NULL CHECK (state_key = 'active'),
-    journal_next_index BIGINT NOT NULL,
+    journal_next_index INTEGER NOT NULL,
     journal_order_digest TEXT NOT NULL,
-    finalized_next_item_index BIGINT NOT NULL,
+    finalized_next_item_index INTEGER NOT NULL,
     finalized_item_digest TEXT NOT NULL,
-    application_next_index BIGINT NOT NULL,
+    application_next_index INTEGER NOT NULL,
     application_digest TEXT NOT NULL,
     trusted_checkpoint_id TEXT,
     latest_audited_checkpoint_id TEXT,
@@ -107,8 +113,8 @@ CREATE TABLE federation_checkpoint_state (
 
 CREATE TABLE federation_state_snapshots (
     checkpoint_id TEXT PRIMARY KEY NOT NULL,
-    scheduled_checkpoint_sequence BIGINT NOT NULL,
-    row_count BIGINT NOT NULL,
+    scheduled_checkpoint_sequence INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
     materialized_state_digest TEXT NOT NULL
 );
 
@@ -117,7 +123,7 @@ ON federation_state_snapshots (scheduled_checkpoint_sequence);
 
 CREATE TABLE federation_state_snapshot_rows (
     checkpoint_id TEXT NOT NULL REFERENCES federation_state_snapshots(checkpoint_id) ON DELETE CASCADE,
-    row_index BIGINT NOT NULL,
+    row_index INTEGER NOT NULL,
     row_json TEXT NOT NULL,
     PRIMARY KEY (checkpoint_id, row_index)
 );
@@ -125,7 +131,7 @@ CREATE TABLE federation_state_snapshot_rows (
 CREATE TABLE federation_materialized_state_keys (
     state_kind TEXT NOT NULL,
     state_key TEXT NOT NULL,
-    operation_index BIGINT NOT NULL,
+    operation_index INTEGER NOT NULL,
     operation_id TEXT NOT NULL,
     record_json TEXT NOT NULL,
     PRIMARY KEY (state_kind, state_key)
@@ -136,7 +142,7 @@ ON federation_materialized_state_keys (operation_index, operation_id);
 
 CREATE TABLE federation_payment_observations (
     operation_id TEXT PRIMARY KEY NOT NULL,
-    operation_index BIGINT NOT NULL,
+    operation_index INTEGER NOT NULL,
     context TEXT NOT NULL,
     quote TEXT NOT NULL,
     observer_member_id INTEGER NOT NULL,
@@ -144,7 +150,7 @@ CREATE TABLE federation_payment_observations (
     observation_json TEXT NOT NULL,
     -- Journal index at which the observed quote became terminal; operations
     -- never read a retired observation again.
-    terminal_operation_index BIGINT
+    terminal_operation_index INTEGER
 );
 
 CREATE INDEX idx_federation_payment_observations_member_state
@@ -160,10 +166,10 @@ CREATE TABLE federation_signature_shares (
     operation_id TEXT NOT NULL,
     output_index INTEGER NOT NULL,
     member_id INTEGER NOT NULL,
-    blinded_message BYTEA NOT NULL,
+    blinded_message BLOB NOT NULL,
     amount INTEGER NOT NULL,
     keyset_id TEXT NOT NULL,
-    signature_share BYTEA NOT NULL,
+    signature_share BLOB NOT NULL,
     share_json TEXT NOT NULL,
     PRIMARY KEY (operation_id, output_index, member_id)
 );
@@ -181,12 +187,12 @@ CREATE TABLE federation_config (
 );
 
 CREATE TABLE federation_aleph_bft_finalized_items (
-    accepted_item_index BIGINT PRIMARY KEY NOT NULL,
-    session BIGINT NOT NULL,
-    unit_finalization_index BIGINT NOT NULL,
+    accepted_item_index INTEGER PRIMARY KEY NOT NULL,
+    session INTEGER NOT NULL,
+    unit_finalization_index INTEGER NOT NULL,
     unit_submitting_member INTEGER NOT NULL,
-    unit_index BIGINT NOT NULL,
-    item_index_in_unit BIGINT NOT NULL,
+    unit_index INTEGER NOT NULL,
+    item_index_in_unit INTEGER NOT NULL,
     operation_id TEXT,
     status TEXT NOT NULL,
     unit_body_hash TEXT NOT NULL,
@@ -205,15 +211,15 @@ CREATE INDEX idx_federation_aleph_bft_finalized_items_operation_id
 ON federation_aleph_bft_finalized_items (operation_id);
 
 CREATE TABLE federation_aleph_bft_backups (
-    session BIGINT NOT NULL,
-    chunk_index BIGINT NOT NULL CHECK (chunk_index >= 0),
-    backup_bytes BYTEA NOT NULL,
+    session INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    backup_bytes BLOB NOT NULL,
     PRIMARY KEY (session, chunk_index)
 );
 
 CREATE TABLE federation_aleph_bft_pending_operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
-    session BIGINT NOT NULL,
+    session INTEGER NOT NULL,
     envelope_json TEXT NOT NULL
 );
 
@@ -222,7 +228,7 @@ ON federation_aleph_bft_pending_operations (session);
 
 CREATE TABLE federation_aleph_bft_session_state (
     session_key TEXT PRIMARY KEY,
-    active_session BIGINT NOT NULL CHECK (active_session >= 0)
+    active_session INTEGER NOT NULL CHECK (active_session >= 0)
 );
 
 CREATE TABLE federation_dkg_setup_messages (
@@ -277,7 +283,7 @@ ON federation_dkg_transcript_signatures (member_id);
 
 CREATE TABLE federation_dkg_activations (
     ceremony_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (ceremony_id, member_id)
 );
@@ -293,8 +299,8 @@ CREATE TABLE federation_dkg_ceremonies (
 CREATE TABLE federation_frost_dkg_records (
     ceremony_id TEXT NOT NULL,
     record_kind TEXT NOT NULL,
-    sender_id BIGINT NOT NULL,
-    receiver_id BIGINT NOT NULL,
+    sender_id INTEGER NOT NULL,
+    receiver_id INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (ceremony_id, record_kind, sender_id, receiver_id)
 );
@@ -304,9 +310,9 @@ ON federation_frost_dkg_records (record_kind, ceremony_id, sender_id, receiver_i
 
 CREATE TABLE federation_frost_wallet_config (
     record_kind TEXT NOT NULL,
-    root_key_epoch BIGINT NOT NULL,
+    root_key_epoch INTEGER NOT NULL,
     application_id TEXT NOT NULL,
-    application_key_epoch BIGINT NOT NULL,
+    application_key_epoch INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (record_kind, root_key_epoch, application_id, application_key_epoch)
 );
@@ -320,7 +326,7 @@ CREATE TABLE federation_setup_sessions (
     local_role TEXT NOT NULL CHECK (
         local_role IN ('coordinator', 'member')
     ),
-    local_member_id BIGINT NOT NULL,
+    local_member_id INTEGER NOT NULL,
     coordinator_phase TEXT CHECK (
         coordinator_phase IS NULL OR coordinator_phase IN (
             'collecting_enrollments',
@@ -343,8 +349,8 @@ CREATE TABLE federation_setup_sessions (
             'aborted'
         )
     ),
-    created_at_unix BIGINT NOT NULL,
-    updated_at_unix BIGINT NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     CHECK (
         (local_role = 'coordinator' AND coordinator_phase IS NOT NULL)
@@ -355,8 +361,8 @@ CREATE TABLE federation_setup_sessions (
 CREATE TABLE federation_setup_invitations (
     setup_id TEXT NOT NULL,
     invitation_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
-    expires_at_unix BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
+    expires_at_unix INTEGER NOT NULL,
     capability_hash TEXT NOT NULL,
     invitation_state TEXT NOT NULL CHECK (
         invitation_state IN ('available', 'consumed', 'expired')
@@ -371,7 +377,7 @@ ON federation_setup_invitations (setup_id, member_id, invitation_id);
 
 CREATE TABLE federation_setup_enrollments (
     setup_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
     invitation_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (setup_id, member_id),
@@ -386,7 +392,7 @@ CREATE TABLE federation_setup_proposals (
 
 CREATE TABLE federation_setup_approval_fences (
     setup_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
     proposal_hash TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (setup_id, member_id)
@@ -394,7 +400,7 @@ CREATE TABLE federation_setup_approval_fences (
 
 CREATE TABLE federation_setup_approvals (
     setup_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
     proposal_hash TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (setup_id, member_id)
@@ -409,12 +415,12 @@ CREATE TABLE federation_setup_manifests (
 
 CREATE TABLE federation_setup_activations (
     setup_id TEXT NOT NULL,
-    member_id BIGINT NOT NULL,
+    member_id INTEGER NOT NULL,
     manifest_hash TEXT NOT NULL,
     setup_authorization TEXT NOT NULL,
     federation_id TEXT NOT NULL,
     final_config_digest TEXT NOT NULL,
-    activated_at_unix BIGINT NOT NULL,
+    activated_at_unix INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     PRIMARY KEY (setup_id, member_id)
 );

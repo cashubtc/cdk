@@ -7,11 +7,9 @@ use bitcoin::bip32::DerivationPath;
 use cdk_common::database::{DynMintAuthDatabase, DynMintDatabase, MintKeysDatabase};
 use cdk_common::error::Error;
 #[cfg(all(feature = "federation", test))]
-use cdk_common::federation::FederationDkgActivationRequest;
-#[cfg(feature = "federation")]
 use cdk_common::federation::{
-    FederationDkgCeremonyState, FederationDkgError, FederationDkgFinalizedMemberConfig,
-    FederationDkgSetupMethod, FederationError,
+    FederationDkgActivationRequest, FederationDkgError, FederationDkgFinalizedMemberConfig,
+    FederationError,
 };
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nut02::KeySetVersion;
@@ -207,126 +205,6 @@ impl MintBuilder {
     #[must_use]
     pub fn federation_config(&self) -> Option<&FederationRuntimeConfig> {
         self.federation_config.as_ref()
-    }
-
-    #[cfg(feature = "federation")]
-    async fn activate_federation_dkg_records_if_complete(&mut self) -> Result<(), Error> {
-        let Some(runtime_config) = self.federation_config.as_ref() else {
-            return Ok(());
-        };
-        if !runtime_config.public_config().keysets.is_empty()
-            || runtime_config.public_config().setup_transcript.is_some()
-        {
-            let public_config = runtime_config.public_config();
-            if public_config
-                .setup_transcript
-                .as_ref()
-                .is_some_and(|transcript| {
-                    transcript.payload.setup_method == FederationDkgSetupMethod::PedersenDkg
-                })
-            {
-                let mut setup_public_config = public_config.clone();
-                setup_public_config.keysets.clear();
-                setup_public_config.setup_transcript = None;
-                setup_public_config.frost_wallet = None;
-                let finalized = FederationDkgFinalizedMemberConfig {
-                    public_config: public_config.clone(),
-                    private_config: runtime_config.private_config().clone(),
-                };
-                let activations = self.localstore.get_federation_dkg_activations().await?;
-                finalized.validate_activation_records(&setup_public_config, &activations)?;
-            }
-            return Ok(());
-        }
-
-        let setup_public_config = runtime_config.public_config().clone();
-        let local_private_config = runtime_config.private_config().clone();
-        let ceremonies = self.localstore.get_federation_dkg_ceremonies().await?;
-        let current_ceremonies = ceremonies
-            .iter()
-            .filter(|record| record.replacement_ceremony_id.is_none())
-            .filter(|record| record.state != FederationDkgCeremonyState::Aborted)
-            .collect::<Vec<_>>();
-        if current_ceremonies.len() > 1 {
-            return Err(FederationError::Dkg(FederationDkgError::Transcript {
-                reason: "multiple unreplaced DKG ceremony lifecycle records are durable",
-            })
-            .into());
-        }
-        let current_ceremony_id = current_ceremonies.first().map(|record| record.ceremony_id);
-
-        let mut keyset_shares = self
-            .localstore
-            .get_federation_dkg_member_keyset_shares()
-            .await?;
-        if let Some(ceremony_id) = current_ceremony_id {
-            keyset_shares.retain(|share| share.public_ceremony.ceremony_id() == ceremony_id);
-        } else if !ceremonies.is_empty() {
-            keyset_shares.clear();
-        }
-        let transcript_signatures = self
-            .localstore
-            .get_federation_dkg_transcript_signatures()
-            .await?;
-        let mut activations = self.localstore.get_federation_dkg_activations().await?;
-        if let Some(ceremony_id) = current_ceremony_id {
-            activations.retain(|activation| activation.ceremony_id == ceremony_id);
-        } else if !ceremonies.is_empty() {
-            activations.clear();
-        }
-
-        if keyset_shares.is_empty() && transcript_signatures.is_empty() {
-            return Ok(());
-        }
-        if keyset_shares.is_empty() {
-            tracing::info!("Federation DKG startup activation waiting for keyset shares");
-            return Ok(());
-        }
-        if transcript_signatures.is_empty() {
-            tracing::info!("Federation DKG startup activation waiting for transcript signatures");
-            return Ok(());
-        }
-
-        match FederationDkgFinalizedMemberConfig::from_records(
-            &setup_public_config,
-            &local_private_config,
-            &keyset_shares,
-            &transcript_signatures,
-        ) {
-            Ok(finalized) => {
-                match finalized.validate_activation_records(&setup_public_config, &activations) {
-                    Ok(()) => {}
-                    Err(FederationError::Dkg(FederationDkgError::MissingActivation { .. })) => {
-                        tracing::info!(
-                            "Federation DKG startup activation waiting for all-member confirmation"
-                        );
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                let member_id = finalized.private_config.member_id;
-                let keyset_count = finalized.public_config.keysets.len();
-                self.federation_config = Some(FederationRuntimeConfig::new(
-                    finalized.public_config,
-                    finalized.private_config,
-                )?);
-                tracing::info!(
-                    %member_id,
-                    keyset_count,
-                    "Activated finalized federation DKG config from durable records"
-                );
-                Ok(())
-            }
-            Err(FederationError::Dkg(FederationDkgError::MissingTranscriptSignature {
-                ..
-            })) => {
-                tracing::info!(
-                    "Federation DKG startup activation waiting for complete transcript signatures"
-                );
-                Ok(())
-            }
-            Err(err) => Err(err.into()),
-        }
     }
 
     /// Set use keyset v2
@@ -838,7 +716,11 @@ impl MintBuilder {
         signatory: Arc<dyn Signatory + Send + Sync>,
     ) -> Result<Mint, Error> {
         #[cfg(feature = "federation")]
-        self.activate_federation_dkg_records_if_complete().await?;
+        super::federation::activate_federation_dkg_records_if_complete(
+            &self.localstore,
+            &mut self.federation_config,
+        )
+        .await?;
 
         #[cfg(feature = "federation")]
         let federation_has_active_keyset = self

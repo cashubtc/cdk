@@ -25,7 +25,7 @@ federation-bark = [
     "cdk-sqlite?/federation-bark",
 ]
 iroh = ["cdk/iroh", "dep:cdk-iroh", "dep:http", "dep:bytes"]
-prometheus = ["dep:cdk-prometheus", "cdk-common/prometheus"]
+prometheus = ["dep:cdk-prometheus", "cdk-prometheus/federation", "cdk-common/prometheus"]
 # Test-only hooks, fixtures and constructors shared by federation unit and integration tests.
 test-utils = [
     "cdk-common/test",

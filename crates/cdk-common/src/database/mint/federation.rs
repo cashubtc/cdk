@@ -728,6 +728,25 @@ pub trait FederationApplicationTransaction {
         entry: &FederationJournalEntry,
         operation: &FederationApplicationOperation,
     ) -> Result<(), Self::Err>;
+
+    /// Associate a mint saga with the federation operation that authorized it.
+    async fn set_federation_saga_link(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+        federation_operation_id: &FederationOperationId,
+    ) -> Result<(), Self::Err>;
+
+    /// Look up the federation operation that authorized a mint saga inside this transaction.
+    async fn get_federation_saga_operation_id(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<Option<FederationOperationId>, Self::Err>;
+
+    /// Remove the federation operation link for a deleted mint saga.
+    async fn delete_federation_saga_link(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<(), Self::Err>;
 }
 
 #[async_trait]
@@ -1113,6 +1132,12 @@ pub trait FederationApplicationDatabase {
         &self,
         key: FederationSignatureShareKey,
     ) -> Result<Vec<FederationSignatureShareRecord>, Self::Err>;
+
+    /// Look up the federation operation that authorized a mint saga.
+    async fn get_federation_saga_operation_id(
+        &self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<Option<FederationOperationId>, Self::Err>;
 }
 
 #[async_trait]

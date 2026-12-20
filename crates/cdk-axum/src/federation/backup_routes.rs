@@ -18,10 +18,12 @@ pub(super) async fn post_aleph_bft_backup(
     let kind = FederationRestMessageKind::AlephBftBackup;
     let verified = admit_private_request(&state, &payload, kind).await?;
     let response = state
+        .node
         .aleph_bft_backup_page(payload.payload)
         .await
         .map_err(cdk_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     sign_federation_response(&state, &verified, kind, response)

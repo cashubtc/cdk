@@ -209,8 +209,10 @@ where
         r#"
         SELECT MIN(j.operation_index)
         FROM saga_state AS s
+        INNER JOIN federation_saga_links AS l
+            ON l.saga_operation_id = s.operation_id
         INNER JOIN federation_journal_entries AS j
-            ON j.operation_id = s.federation_operation_id
+            ON j.operation_id = l.federation_operation_id
         "#,
     ];
     for extension in super::extensions::FEDERATION_SQL_EXTENSIONS {
@@ -251,6 +253,7 @@ const FEDERATION_MEMBER_RESET_TABLES: &[&str] = &[
     "federation_state_snapshot_rows",
     "federation_state_snapshots",
     // Federation application state.
+    "federation_saga_links",
     "federation_materialized_state_keys",
     "federation_payment_observations",
     "federation_signature_shares",

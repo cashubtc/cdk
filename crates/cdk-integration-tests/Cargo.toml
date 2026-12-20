@@ -20,6 +20,7 @@ federation = [
     "cdk-axum/integration-tests",
     "cdk-sqlite/federation",
     "dep:cdk-federation",
+    "cdk-prometheus?/federation",
 ]
 federation-bdk = [
     "federation",

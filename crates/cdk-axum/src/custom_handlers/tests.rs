@@ -1,4 +1,12 @@
 #[cfg(feature = "federation")]
+use crate::federation::public_handlers::{
+    federation_melt_quote_is_failed_terminal, federation_melt_response_from_store,
+    mint_quote_response_to_string, process_federation_mint_input, submit_federation_mint_operation,
+    wait_for_federation_mint_quotes_paid_locally,
+    wait_for_federation_mint_quotes_paid_locally_with_fallback,
+    FEDERATION_MINT_PAYMENT_WAIT_FALLBACK_INTERVAL,
+};
+#[cfg(feature = "federation")]
 use cdk_common::database::mint::{
     FederationIndexRange, FederationJournalEntryKey, FederationPaymentObservationSelection,
     FederationSignatureShareKey,
@@ -658,6 +666,7 @@ async fn finalize_next_local_aleph_bft_unit(
 async fn apply_next_local_aleph_bft_unit(state: &MintState) -> FederationOperationId {
     let unit = {
         let mut consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -669,6 +678,7 @@ async fn apply_next_local_aleph_bft_unit(state: &MintState) -> FederationOperati
             .expect("queued AlephBFT unit")
     };
     let finalized = state
+        .node
         .apply_federation_aleph_bft_finalized_unit(unit)
         .await
         .expect("local AlephBFT finality");
@@ -681,6 +691,7 @@ async fn finalize_local_test_operation(state: &MintState, envelope: FederationOp
     let operation_id = envelope.operation_id().expect("test operation id");
     let unit = {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -706,6 +717,7 @@ async fn finalize_local_test_operation(state: &MintState, envelope: FederationOp
         .expect("local finalized test unit")
     };
     let finalized = state
+        .node
         .apply_federation_aleph_bft_finalized_unit(unit)
         .await
         .expect("local finalized test operation");
@@ -819,8 +831,10 @@ async fn restart_federated_test_state_from_db(db_file: &TempMintDbFile, seed: &[
     let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recreate federation runtime state from sqlite");
-    state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
-    state.federation.member_mut_for_test().sequences = sequences.expect("configured member handle");
+    state.node.federation.member_mut_for_test().consensus =
+        consensus.expect("configured member handle");
+    state.node.federation.member_mut_for_test().sequences =
+        sequences.expect("configured member handle");
     state
 }
 
@@ -840,14 +854,16 @@ async fn restart_federated_test_state_from_db_with_backend(
     let (consensus, sequences) = cdk_federation::create_federation_runtime_state(&state.mint)
         .await
         .expect("recreate federation runtime state from sqlite");
-    state.federation.member_mut_for_test().consensus = consensus.expect("configured member handle");
-    state.federation.member_mut_for_test().sequences = sequences.expect("configured member handle");
+    state.node.federation.member_mut_for_test().consensus =
+        consensus.expect("configured member handle");
+    state.node.federation.member_mut_for_test().sequences =
+        sequences.expect("configured member handle");
     state
 }
 
 #[cfg(feature = "federation")]
 fn limit_federation_response_cache_to_one(state: &mut MintState) {
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             response_cache_limit: 1,
             ..cdk_federation::FederationPeerSyncConfig::default()
@@ -859,6 +875,7 @@ async fn federation_operation_kinds(
     state: &MintState,
 ) -> Vec<cdk::federation::FederationOperationKind> {
     let consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -923,7 +940,11 @@ fn finalize_test_operation(
 
 #[cfg(feature = "federation")]
 async fn apply_peer_catch_up(state: &MintState, peer_consensus: &FederationConsensusRuntime) {
-    let local_consensus = state.federation.consensus().expect("federation consensus");
+    let local_consensus = state
+        .node
+        .federation
+        .consensus()
+        .expect("federation consensus");
     let request = local_consensus.lock().await.catch_up_request();
     let finalized_from = usize::try_from(request.aleph_bft_next_item_index).unwrap_or_default();
     let catch_up_response = cdk::federation::FederationJournalCatchUpResponse::from_journal(
@@ -944,6 +965,7 @@ async fn apply_peer_catch_up(state: &MintState, peer_consensus: &FederationConse
     );
 
     state
+        .node
         .apply_federation_catch_up_response(&catch_up_response)
         .await
         .expect("apply peer catch-up response");
@@ -1083,14 +1105,16 @@ async fn create_federation_paid_bolt11_quote(state: &MintState) -> QuoteId {
         description: None,
         pubkey: None,
     });
-    let (response, request_lookup_id, _) = create_mint_quote_for_route(state, request.clone())
+    let (response, request_lookup_id) = state
+        .mint
+        .prepare_mint_quote(request.clone())
         .await
         .expect("prepare federation mint quote");
     let quote_id = response.quote().clone();
     let config = state.mint.federation_config().expect("federation config");
     let envelope = config.mint_quote_operation_with_lookup_id(
         quote_id.clone(),
-        request_lookup_id.expect("federation mint quote lookup id"),
+        request_lookup_id,
         request,
         mint_quote_response_to_string(&response),
     );
@@ -1692,6 +1716,7 @@ impl DirectRouteMeltCoordinator {
                 })?;
             let envelope = config.melt_operation(request.clone())?;
             state
+                .node
                 .submit_federation_envelope_to_consensus(envelope)
                 .await?;
         }
@@ -1737,6 +1762,7 @@ impl DirectRouteMeltCoordinator {
 
             for state in &self.states {
                 state
+                    .node
                     .submit_federation_envelope_to_consensus(envelope.clone())
                     .await?;
             }
@@ -1885,6 +1911,7 @@ impl MintConnector for DirectRouteMemberConnector {
         let envelope = config.mint_operation(input.clone())?;
         let response = self
             .state
+            .node
             .submit_federation_envelope_to_consensus(envelope)
             .await?;
 
@@ -1943,6 +1970,7 @@ impl MintConnector for DirectRouteMemberConnector {
                 })?;
             let envelope = config.melt_operation(request.clone())?;
             self.state
+                .node
                 .submit_federation_envelope_to_consensus(envelope)
                 .await?;
         }
@@ -1966,6 +1994,7 @@ impl MintConnector for DirectRouteMemberConnector {
         let envelope = config.swap_operation(request.clone())?;
         let response = self
             .state
+            .node
             .submit_federation_envelope_to_consensus(envelope)
             .await?;
 
@@ -2331,6 +2360,7 @@ async fn reserve_federated_melt_for_observer(state: &MintState, label: &str) -> 
         .expect("effective federation config")
         .expect("federation config");
     state
+        .node
         .submit_federation_envelope(config.melt_operation(request).expect("melt operation"))
         .await
         .expect("accepted melt reserve");
@@ -2372,12 +2402,13 @@ async fn finalize_federated_melt_quote_with_description(
         unit: CurrencyUnit::Sat,
         options: None,
     });
-    let (response, metadata) = create_melt_quote_for_route(state, request.clone())
+    let (response, metadata) = state
+        .mint
+        .prepare_melt_quote(request.clone())
         .await
         .expect("prepare federated melt quote");
     let quote_id = response.quote().expect("melt quote id").clone();
     let config = state.mint.federation_config().expect("federation config");
-    let metadata = metadata.expect("federation melt quote metadata");
     let envelope =
         config.melt_quote_operation(quote_id.clone(), request, response.clone(), metadata);
     finalize_local_test_operation(state, envelope).await;
@@ -2487,6 +2518,7 @@ async fn assert_no_aleph_bft_public_submit_work(state: &MintState, accepted_befo
         "halted AlephBFT public route must not append a journal entry"
     );
     let consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -2504,7 +2536,7 @@ async fn assert_no_aleph_bft_public_submit_work(state: &MintState, accepted_befo
     );
     drop(consensus);
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "halted AlephBFT public route must not register a response waiter"
     );
@@ -2518,6 +2550,7 @@ async fn assert_no_federation_public_submit_work(state: &MintState, accepted_bef
         "not-ready federation public route must not append a journal entry"
     );
     let consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -2535,7 +2568,7 @@ async fn assert_no_federation_public_submit_work(state: &MintState, accepted_bef
     );
     drop(consensus);
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "not-ready federation public route must not register a response waiter"
     );
@@ -2735,9 +2768,9 @@ async fn repeated_standard_federation_quote_requests_create_distinct_quotes() {
 #[tokio::test]
 async fn pending_aleph_bft_mint_quote_is_not_persisted_before_consensus() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             ..cdk_federation::FederationPeerSyncConfig::default()
@@ -2769,6 +2802,7 @@ async fn pending_aleph_bft_mint_quote_is_not_persisted_before_consensus() {
         .expect("pending mint quotes lookup")
         .is_empty());
     let consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -3044,9 +3078,10 @@ async fn mint_payment_observer_round_submits_paid_quote_observation() {
     let mut submitted = 0;
     for _ in 0..10 {
         submitted = state
+            .node
             .federation
             .payment_observer
-            .run_round(&state)
+            .run_round(&state.node)
             .await
             .expect("observer round");
         if submitted == 1 {
@@ -3071,9 +3106,10 @@ async fn mint_payment_observer_round_submits_paid_quote_observation() {
     assert_eq!(checked[0].state(), Some(cdk::nuts::MintQuoteState::Paid));
 
     let duplicate = state
+        .node
         .federation
         .payment_observer
-        .run_round(&state)
+        .run_round(&state.node)
         .await
         .expect("duplicate observer round");
     assert_eq!(duplicate, 0);
@@ -3107,9 +3143,10 @@ async fn payment_notification_wakes_observer_without_direct_quote_mutation() {
     assert_eq!(stored_before_consensus.state(), MintQuoteState::Unpaid);
 
     let submitted = state
+        .node
         .federation
         .payment_observer
-        .observe_event(&state, event)
+        .observe_event(&state.node, event)
         .await
         .expect("event observation");
 
@@ -3138,9 +3175,10 @@ async fn mint_payment_observer_round_skips_consensus_finalized_quote() {
     let _quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
 
     let duplicate = state
+        .node
         .federation
         .payment_observer
-        .run_round(&state)
+        .run_round(&state.node)
         .await
         .expect("observer round");
 
@@ -3185,9 +3223,10 @@ async fn mint_payment_observer_round_skips_unpaid_quotes() {
         .expect("bolt11 quote");
 
     let submitted = state
+        .node
         .federation
         .payment_observer
-        .run_round(&state)
+        .run_round(&state.node)
         .await
         .expect("observer round");
 
@@ -3203,7 +3242,7 @@ async fn mint_payment_observer_round_skips_unpaid_quotes() {
 async fn post_batch_check_mint_quote_records_observation_while_sync_not_ready() {
     let state = create_federated_test_state().await;
     let quote_id = create_federation_paid_bolt11_quote(&state).await;
-    state.mark_federation_awaiting_quorum(1).await;
+    state.node.mark_federation_awaiting_quorum(1).await;
 
     let result = post_batch_check_mint_quote(
         AuthHeader::None,
@@ -3260,7 +3299,7 @@ async fn get_check_melt_custom_quote_records_federation_payment_observation() {
 async fn get_check_melt_custom_quote_records_observation_while_sync_not_ready() {
     let state = create_federated_test_state().await;
     let quote_id = reserve_federated_melt_for_observer(&state, "sync-not-ready observation").await;
-    state.mark_federation_awaiting_quorum(1).await;
+    state.node.mark_federation_awaiting_quorum(1).await;
 
     let result = get_check_melt_custom_quote(
         AuthHeader::None,
@@ -3490,7 +3529,7 @@ async fn process_federation_mint_input_waits_for_paid_quote_before_queueing() {
         CurrencyUnit::Sat,
     );
     let mut state = create_federated_test_state_with_backend(Arc::new(fake)).await;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             ..cdk_federation::FederationPeerSyncConfig::default()
@@ -3673,9 +3712,9 @@ async fn cache_post_batch_mint_aleph_bft_public_route_fails_closed_before_queuei
 #[tokio::test]
 async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_issuing_twice() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             response_waiter_limit: 2,
@@ -3715,12 +3754,13 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
         "pending mint timeout should be retryable: {body}"
     );
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "timed-out mint waiters must be released"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -3744,7 +3784,7 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
         "pending AlephBFT mint must not issue signature shares"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 2,
@@ -3763,10 +3803,11 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
     });
 
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "retrying an already queued mint should wait on the pending operation"
     );
@@ -3807,6 +3848,7 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -3816,11 +3858,11 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
         assert_eq!(consensus.peer_status().operation_count, 3);
     }
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "accepted retry should release its waiter"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 
     let duplicate = cache_post_batch_mint(
@@ -3858,9 +3900,9 @@ async fn batch_mint_pending_aleph_bft_retry_returns_persisted_response_without_i
 #[tokio::test]
 async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_issuing_twice() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             response_waiter_limit: 2,
@@ -3900,12 +3942,13 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
         "pending single mint timeout should be retryable: {body}"
     );
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "timed-out single mint waiters must be released"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -3951,7 +3994,7 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
         "pending AlephBFT single mint must not persist blind signatures"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 2,
@@ -3970,10 +4013,11 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
     });
 
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "retrying an already queued single mint should wait on the pending operation"
     );
@@ -4035,6 +4079,7 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4044,11 +4089,11 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
         assert_eq!(consensus.peer_status().operation_count, 3);
     }
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "accepted retry should release its waiter"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 
     let duplicate = cache_post_mint_custom(
@@ -4086,9 +4131,9 @@ async fn post_mint_pending_aleph_bft_retry_returns_persisted_response_without_is
 #[tokio::test]
 async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 4,
@@ -4126,15 +4171,17 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "first mint request should wait for AlephBFT finality"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4156,15 +4203,17 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(2)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         2,
         "duplicate pending mint request should join the existing waiter"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4187,7 +4236,7 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
             .is_empty(),
         "duplicate pending mint requests must not issue before finality"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     assert_eq!(stats.duplicate_pending_waiter_joins, 1);
 
@@ -4230,10 +4279,11 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
             cdk::federation::FederationOperationKind::Mint
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 3);
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 3);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4248,9 +4298,9 @@ async fn duplicate_batch_mint_aleph_bft_pending_requests_join_one_queue_item() {
 #[tokio::test]
 async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 4,
@@ -4287,15 +4337,17 @@ async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "first single mint request should wait for AlephBFT finality"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4318,15 +4370,17 @@ async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(2)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         2,
         "duplicate pending single mint request should join the existing waiter"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4361,7 +4415,7 @@ async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
         MintQuoteState::Paid,
         "duplicate pending single mint requests must not mark the quote issued"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     assert_eq!(stats.duplicate_pending_waiter_joins, 1);
 
@@ -4415,10 +4469,11 @@ async fn duplicate_post_mint_aleph_bft_pending_requests_join_one_queue_item() {
             cdk::federation::FederationOperationKind::Mint
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 3);
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 3);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -4460,7 +4515,7 @@ async fn duplicate_federation_batch_mint_returns_persisted_signature_shares() {
             cdk::federation::FederationOperationKind::Mint
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -4482,7 +4537,7 @@ async fn duplicate_federation_mint_after_cache_eviction_returns_persisted_shares
         .await
         .expect("first federation mint submit")
         .expect("first federation mint response");
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let second_quote_id = create_federation_observed_paid_bolt11_quote(&state).await;
     let second_outputs = outputs_for_amount_with_label(&state, 2, "mint-cache-eviction-second");
@@ -4497,7 +4552,7 @@ async fn duplicate_federation_mint_after_cache_eviction_returns_persisted_shares
         .expect("second federation mint submit")
         .expect("second federation mint response");
     assert_ne!(second, first);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let duplicate = process_federation_mint_input(&state, &first_input)
         .await
@@ -4505,7 +4560,7 @@ async fn duplicate_federation_mint_after_cache_eviction_returns_persisted_shares
         .expect("duplicate federation mint response");
 
     assert_eq!(duplicate, first);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
     assert_eq!(
         federation_operation_kinds(&state).await,
         vec![
@@ -4517,7 +4572,7 @@ async fn duplicate_federation_mint_after_cache_eviction_returns_persisted_shares
             cdk::federation::FederationOperationKind::Mint,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -4601,7 +4656,9 @@ async fn duplicate_federation_mint_after_sqlite_restart_returns_persisted_shares
             cdk::federation::FederationOperationKind::Mint
         ]
     );
-    let stats = restarted_state.federation_operation_notification_stats();
+    let stats = restarted_state
+        .node
+        .federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -4688,7 +4745,7 @@ async fn duplicate_federation_mint_after_catch_up_returns_persisted_shares() {
             cdk::federation::FederationOperationKind::Mint,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -4743,7 +4800,7 @@ async fn concurrent_identical_value_routes_are_idempotent() {
             cdk::federation::FederationOperationKind::Mint
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 3);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 3);
 
     let swap_request = cdk::nuts::SwapRequest::new(
         vec![proof_for_amount(&state, 2, "concurrent-swap-input")],
@@ -4781,7 +4838,7 @@ async fn concurrent_identical_value_routes_are_idempotent() {
             cdk::federation::FederationOperationKind::Swap,
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 4);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 4);
 
     let mut change_output = outputs_for_amount_with_label(&state, 2, "concurrent-melt-change")
         .into_iter()
@@ -4840,13 +4897,13 @@ async fn concurrent_identical_value_routes_are_idempotent() {
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 7);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 7);
     assert_eq!(
         payment_calls.load(Ordering::SeqCst),
         1,
         "concurrent identical melt requests must make one outgoing payment attempt"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert!(
         stats.duplicate_submissions >= (request_count - 1) as u64,
         "concurrent duplicate requests should be recorded as duplicate submissions"
@@ -4917,7 +4974,7 @@ async fn batch_mint_rejects_same_quote_with_different_outputs_without_signing() 
         entries[3].status(),
         cdk::federation::FederationOperationStatus::Rejected
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 4);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 4);
 
     let unsigned_output = second_outputs
         .first()
@@ -5031,7 +5088,7 @@ async fn post_swap_reports_typed_federation_catch_up_error() {
         .copied()
         .find(|member| *member != config.member_id())
         .expect("peer member");
-    state.mark_federation_catching_up(peer).await;
+    state.node.mark_federation_catching_up(peer).await;
     let request = cdk::nuts::SwapRequest::new(
         vec![proof_for_amount(&state, 2, "catch-up-swap-input")],
         outputs_for_amount_with_label(&state, 2, "catch-up-swap-output"),
@@ -5073,9 +5130,9 @@ async fn post_swap_aleph_bft_public_route_fails_closed_before_queueing() {
 #[tokio::test]
 async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_finality() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             response_waiter_limit: 2,
@@ -5110,12 +5167,13 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
         "pending swap timeout should be retryable: {body}"
     );
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "timed-out swap waiters must be released"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -5152,7 +5210,7 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
         "pending AlephBFT swap must not issue signature shares before finality"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 2,
@@ -5166,10 +5224,11 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
     });
 
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "retrying an already queued swap should wait on the pending operation"
     );
@@ -5212,16 +5271,16 @@ async fn post_swap_pending_aleph_bft_retry_returns_persisted_response_after_fina
         federation_operation_kinds(&state).await,
         vec![cdk::federation::FederationOperationKind::Swap]
     );
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
 }
 
 #[cfg(feature = "federation")]
 #[tokio::test]
 async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 4,
@@ -5250,10 +5309,11 @@ async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
             .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "first swap request should wait for AlephBFT finality"
     );
@@ -5269,15 +5329,17 @@ async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(2)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         2,
         "duplicate pending swap request should join the existing waiter"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -5326,7 +5388,7 @@ async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
         vec![None],
         "duplicate pending swap requests must not persist signatures before finality"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     assert_eq!(stats.duplicate_pending_waiter_joins, 1);
 
@@ -5372,10 +5434,11 @@ async fn duplicate_post_swap_aleph_bft_pending_requests_join_one_queue_item() {
         federation_operation_kinds(&state).await,
         vec![cdk::federation::FederationOperationKind::Swap]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -5411,7 +5474,7 @@ async fn duplicate_post_swap_returns_persisted_signature_shares() {
         federation_operation_kinds(&state).await,
         vec![cdk::federation::FederationOperationKind::Swap]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -5432,7 +5495,7 @@ async fn duplicate_post_swap_after_cache_eviction_returns_persisted_signature_sh
     )
     .await
     .expect("first federation swap should return share response");
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let second_request = cdk::nuts::SwapRequest::new(
         vec![proof_for_amount(&state, 2, "swap-cache-eviction-second")],
@@ -5446,7 +5509,7 @@ async fn duplicate_post_swap_after_cache_eviction_returns_persisted_signature_sh
     .await
     .expect("second federation swap should return share response");
     assert_ne!(second.0, first.0);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let duplicate = crate::router_handlers::post_swap(
         AuthHeader::None,
@@ -5457,7 +5520,7 @@ async fn duplicate_post_swap_after_cache_eviction_returns_persisted_signature_sh
     .expect("duplicate federation swap should return persisted share response");
 
     assert_eq!(duplicate.0, first.0);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
     assert_eq!(
         federation_operation_kinds(&state).await,
         vec![
@@ -5465,7 +5528,7 @@ async fn duplicate_post_swap_after_cache_eviction_returns_persisted_signature_sh
             cdk::federation::FederationOperationKind::Swap,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -5531,7 +5594,9 @@ async fn duplicate_post_swap_after_sqlite_restart_returns_persisted_signature_sh
         federation_operation_kinds(&restarted_state).await,
         vec![cdk::federation::FederationOperationKind::Swap]
     );
-    let stats = restarted_state.federation_operation_notification_stats();
+    let stats = restarted_state
+        .node
+        .federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -5570,7 +5635,7 @@ async fn duplicate_post_swap_after_catch_up_returns_persisted_signature_shares()
         federation_operation_kinds(&state).await,
         vec![cdk::federation::FederationOperationKind::Swap]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -5702,7 +5767,10 @@ async fn concurrent_conflicting_swaps_spend_one_input_once_without_signing_loser
         request_count - 1,
         "losing conflicting swaps should be terminal rejected or failed outcomes"
     );
-    assert_eq!(state.federation_response_cache_entry_count(), request_count);
+    assert_eq!(
+        state.node.federation_response_cache_entry_count(),
+        request_count
+    );
 }
 
 #[cfg(feature = "federation")]
@@ -5855,9 +5923,9 @@ async fn process_melt_request_aleph_bft_public_route_fails_closed_before_queuein
 #[tokio::test]
 async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_finality() {
     let mut state = create_aleph_bft_federated_test_state().await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_millis(10),
             response_waiter_limit: 2,
@@ -5912,12 +5980,13 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
         ) if found_operation_id == operation_id
     ));
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         0,
         "timed-out melt waiters must be released"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -5967,7 +6036,7 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
         "pending AlephBFT melt must not sign change before finality"
     );
 
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 2,
@@ -5988,16 +6057,18 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
     });
 
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "retrying an already queued melt should wait on the pending operation"
     );
     finalize_next_local_aleph_bft_unit(&state, operation_id).await;
     for _ in 0..100 {
         let queued = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -6010,6 +6081,7 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let payment_operation_id = if state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -6084,7 +6156,7 @@ async fn process_melt_pending_aleph_bft_retry_returns_persisted_response_after_f
     );
     assert_eq!(kinds[1], cdk::federation::FederationOperationKind::Melt);
     assert!(matches!(kinds.len(), 2 | 3));
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
 }
 
 #[cfg(feature = "federation")]
@@ -6102,9 +6174,9 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
         ),
     )
     .await;
-    state.mark_federation_healthy().await;
-    state.federation.finality = cdk_federation::FederationFinalityMode::Manual;
-    state.federation.member_mut_for_test().peer_sync_config =
+    state.node.mark_federation_healthy().await;
+    state.node.federation.finality = cdk_federation::FederationFinalityMode::Manual;
+    state.node.federation.member_mut_for_test().peer_sync_config =
         cdk_federation::FederationPeerSyncConfig {
             operation_submission_timeout: Duration::from_secs(5),
             response_waiter_limit: 4,
@@ -6153,10 +6225,11 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(1)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         1,
         "first melt request should wait for AlephBFT finality"
     );
@@ -6175,15 +6248,17 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
         .await
     });
     state
+        .node
         .wait_for_federation_pending_response_waiter_count(2)
         .await;
     assert_eq!(
-        state.federation_pending_response_waiter_count(),
+        state.node.federation_pending_response_waiter_count(),
         2,
         "duplicate pending melt request should join the existing waiter"
     );
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -6250,13 +6325,14 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
         0,
         "duplicate pending melt requests must not attempt payment before finality"
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     assert_eq!(stats.duplicate_pending_waiter_joins, 1);
 
     finalize_next_local_aleph_bft_unit(&state, operation_id).await;
     for _ in 0..100 {
         let queued = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -6269,6 +6345,7 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let payment_operation_id = if state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -6349,10 +6426,11 @@ async fn duplicate_process_melt_aleph_bft_pending_requests_join_one_queue_item()
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    assert_eq!(state.federation_response_cache_entry_count(), 3);
-    assert_eq!(state.federation_pending_response_waiter_count(), 0);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 3);
+    assert_eq!(state.node.federation_pending_response_waiter_count(), 0);
     {
         let consensus = state
+            .node
             .federation
             .consensus()
             .expect("federation consensus")
@@ -6392,7 +6470,7 @@ async fn value_routes_fail_closed_while_catching_up_and_resume_when_healthy() {
     .await;
     let melt_quote_id = melt_request.quote().clone();
 
-    state.mark_federation_catching_up(peer).await;
+    state.node.mark_federation_catching_up(peer).await;
 
     let mint_error = cache_post_batch_mint(
         AuthHeader::None,
@@ -6435,7 +6513,7 @@ async fn value_routes_fail_closed_while_catching_up_and_resume_when_healthy() {
         .expect("melt quote");
     assert_eq!(quote.state, MeltQuoteState::Unpaid);
 
-    state.mark_federation_healthy().await;
+    state.node.mark_federation_healthy().await;
 
     let mint_response = cache_post_batch_mint(
         AuthHeader::None,
@@ -6759,7 +6837,7 @@ async fn duplicate_federation_melt_returns_persisted_response() {
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -6793,7 +6871,7 @@ async fn duplicate_federation_melt_after_cache_eviction_returns_persisted_respon
     )
     .await
     .expect("first federated fake-wallet melt should settle");
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let mut second_change_output =
         outputs_for_amount_with_label(&state, 2, "melt-cache-eviction-second")
@@ -6820,7 +6898,7 @@ async fn duplicate_federation_melt_after_cache_eviction_returns_persisted_respon
     .await
     .expect("second federated fake-wallet melt should settle");
     assert_ne!(second, first);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
 
     let duplicate = process_melt_request(
         PreferHeader {
@@ -6834,7 +6912,7 @@ async fn duplicate_federation_melt_after_cache_eviction_returns_persisted_respon
     .expect("duplicate federated fake-wallet melt should return persisted response");
 
     assert_eq!(duplicate, first);
-    assert_eq!(state.federation_response_cache_entry_count(), 1);
+    assert_eq!(state.node.federation_response_cache_entry_count(), 1);
     assert_eq!(
         federation_operation_kinds(&state).await,
         vec![
@@ -6846,7 +6924,7 @@ async fn duplicate_federation_melt_after_cache_eviction_returns_persisted_respon
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -6951,7 +7029,9 @@ async fn duplicate_federation_melt_after_sqlite_restart_returns_persisted_respon
     );
     assert_eq!(kinds[1], cdk::federation::FederationOperationKind::Melt);
     assert!(matches!(kinds.len(), 2 | 3));
-    let stats = restarted_state.federation_operation_notification_stats();
+    let stats = restarted_state
+        .node
+        .federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -6977,6 +7057,7 @@ async fn duplicate_federation_melt_after_catch_up_returns_persisted_response() {
         .melt_operation(request.clone())
         .expect("melt operation envelope");
     let mut peer_consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -7024,7 +7105,7 @@ async fn duplicate_federation_melt_after_catch_up_returns_persisted_response() {
     );
     assert_eq!(kinds[1], cdk::federation::FederationOperationKind::Melt);
     assert!(matches!(kinds.len(), 2 | 3));
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -7103,7 +7184,7 @@ async fn concurrent_federated_wallet_mint_fanout_aggregates_once_per_member() {
                 cdk::federation::FederationOperationKind::Mint,
             ]
         );
-        assert_eq!(state.federation_response_cache_entry_count(), 1);
+        assert_eq!(state.node.federation_response_cache_entry_count(), 1);
     }
 }
 
@@ -7163,7 +7244,7 @@ async fn concurrent_federated_wallet_swap_fanout_aggregates_once_per_member() {
             federation_operation_kinds(state).await,
             vec![cdk::federation::FederationOperationKind::Swap]
         );
-        assert_eq!(state.federation_response_cache_entry_count(), 1);
+        assert_eq!(state.node.federation_response_cache_entry_count(), 1);
         let proof_states = state
             .mint
             .localstore()
@@ -7701,10 +7782,17 @@ async fn process_pending_melt_request_persists_federation_operation_id() {
         .expect("saga query")
         .expect("pending saga");
 
+    let linked_operation_id = state
+        .mint
+        .localstore()
+        .get_federation_saga_operation_id(&saga.operation_id)
+        .await
+        .expect("saga federation link lookup");
+
     assert_eq!(response.state(), MeltQuoteState::Pending);
     assert!(response.change().is_none());
     assert_eq!(
-        saga.federation_operation_id.as_deref(),
+        linked_operation_id.map(|id| id.to_string()).as_deref(),
         Some(expected_operation_id.as_str())
     );
 
@@ -7795,7 +7883,7 @@ async fn duplicate_pending_federation_melt_returns_pending_without_second_paymen
             cdk::federation::FederationOperationKind::Melt,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     assert_eq!(
         state
@@ -7909,7 +7997,13 @@ async fn duplicate_pending_federation_melt_after_sqlite_restart_avoids_second_pa
         saga.state.state(),
         "setup_complete" | "payment_attempted"
     ));
-    assert!(saga.federation_operation_id.is_some());
+    assert!(restarted_state
+        .mint
+        .localstore()
+        .get_federation_saga_operation_id(&saga.operation_id)
+        .await
+        .expect("restarted saga federation link lookup")
+        .is_some());
 }
 
 #[cfg(feature = "federation")]
@@ -8440,7 +8534,7 @@ async fn process_failed_melt_request_releases_inputs_without_change_shares() {
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     let quote = state
         .mint
@@ -8690,7 +8784,9 @@ async fn duplicate_failed_federation_melt_after_sqlite_restart_stays_failed_with
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    let stats = restarted_state.federation_operation_notification_stats();
+    let stats = restarted_state
+        .node
+        .federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
     let quote = restarted_state
         .mint
@@ -8742,6 +8838,7 @@ async fn duplicate_failed_federation_melt_after_catch_up_stays_failed_without_pa
         .melt_operation(request.clone())
         .expect("melt operation envelope");
     let mut peer_consensus = state
+        .node
         .federation
         .consensus()
         .expect("federation consensus")
@@ -8798,7 +8895,7 @@ async fn duplicate_failed_federation_melt_after_catch_up_stays_failed_without_pa
             cdk::federation::FederationOperationKind::MeltQuotePayment,
         ]
     );
-    let stats = state.federation_operation_notification_stats();
+    let stats = state.node.federation_operation_notification_stats();
     assert_eq!(stats.duplicate_submissions, 1);
 }
 
@@ -9208,6 +9305,7 @@ async fn wait_for_federation_mint_quotes_paid_locally_wakes_immediately_on_appli
         // Advance only the finalized journal frontier (no pubsub publish) to prove
         // the watch channel independently wakes waiters.
         state_for_task
+            .node
             .federation
             .notifications()
             .expect("federation notifications")
@@ -9347,6 +9445,7 @@ async fn wait_for_federation_mint_quotes_paid_locally_wakes_immediately_on_state
         }),
     );
     state
+        .node
         .submit_federation_envelope(quote_envelope)
         .await
         .expect("submit mint quote")
@@ -9371,6 +9470,7 @@ async fn wait_for_federation_mint_quotes_paid_locally_wakes_immediately_on_state
         Some("paid-event-driven".to_string()),
     );
     state
+        .node
         .submit_federation_envelope(paid_envelope)
         .await
         .expect("submit payment observation")
@@ -9466,6 +9566,7 @@ async fn cache_post_melt_custom_does_not_cache_pending_and_treats_failed_as_term
             },
         ));
     state
+        .node
         .submit_federation_envelope(paid_env)
         .await
         .expect("submit paid obs")

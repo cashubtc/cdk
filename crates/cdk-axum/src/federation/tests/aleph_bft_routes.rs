@@ -63,9 +63,9 @@ async fn local_status_includes_aleph_bft_adapter_counters() {
         .expect("federation config")
         .member_id();
     let quote_id = QuoteId::new();
-    let envelope = mint_quote_envelope(&state, &quote_id);
+    let envelope = mint_quote_envelope(&state.node, &quote_id);
     {
-        let consensus = state.federation.consensus().expect("consensus handle");
+        let consensus = state.node.federation.consensus().expect("consensus handle");
         consensus
             .lock()
             .await
@@ -106,7 +106,7 @@ async fn local_status_includes_aleph_bft_adapter_counters() {
 async fn private_aleph_bft_activity_route_wakes_live_session_and_preserves_rejected_sequence() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let handle = start_federation_aleph_bft_live_session_with_transport(
-        &state,
+        &state.node,
         FederationPeerSyncConfig::default(),
         CdkAlephBftNetworkPumpConfig::default(),
         MockFederationTransport::default(),
@@ -114,7 +114,7 @@ async fn private_aleph_bft_activity_route_wakes_live_session_and_preserves_rejec
     .await
     .expect("start AlephBFT live session")
     .expect("live session handle");
-    let operation_id = mint_quote_envelope(&state, &QuoteId::new())
+    let operation_id = mint_quote_envelope(&state.node, &QuoteId::new())
         .operation_id()
         .expect("activity operation id");
     let wrong_session =
@@ -155,7 +155,12 @@ async fn private_aleph_bft_network_message_route_accepts_signed_peer_request() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (mut network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
     let activity_hint = CdkAlephBftActivityHint::default();
-    *state.federation.aleph_bft_network_inbound.write().await = Some(Arc::new(
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(
         CdkAlephBftNetworkInboundHandle::with_activity_hint(0, &handle, activity_hint.clone()),
     ));
     let request = signed_aleph_bft_network_message_request(
@@ -192,8 +197,12 @@ async fn private_aleph_bft_network_message_route_accepts_signed_peer_request() {
 async fn private_aleph_bft_network_message_route_rejects_same_sequence_equivocation() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (mut network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
-    *state.federation.aleph_bft_network_inbound.write().await =
-        Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
     let first_request = signed_aleph_bft_network_message_request(
         &public_config,
         &peer_private,
@@ -310,8 +319,12 @@ async fn private_aleph_bft_network_message_route_rejects_missing_inbound_before_
 async fn private_aleph_bft_network_message_route_rejects_bad_scale_before_sequence() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (_network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
-    *state.federation.aleph_bft_network_inbound.write().await =
-        Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
     let request = signed_aleph_bft_network_message_request(
         &public_config,
         &peer_private,
@@ -343,8 +356,12 @@ async fn private_aleph_bft_network_message_route_rejects_bad_scale_before_sequen
 async fn private_aleph_bft_network_message_route_rejects_trailing_scale_bytes_before_sequence() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (mut network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
-    *state.federation.aleph_bft_network_inbound.write().await =
-        Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(0, &handle)));
     let mut message = 42u64.encode();
     message.extend_from_slice(&[99]);
     let request = signed_aleph_bft_network_message_request(
@@ -384,8 +401,12 @@ async fn private_aleph_bft_network_message_route_rejects_trailing_scale_bytes_be
 async fn private_aleph_bft_network_message_route_rejects_session_mismatch_before_sequence() {
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (_network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
-    *state.federation.aleph_bft_network_inbound.write().await =
-        Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(2, &handle)));
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(CdkAlephBftNetworkInboundHandle::new(2, &handle)));
     let request = signed_aleph_bft_network_message_request(
         &public_config,
         &peer_private,
@@ -508,7 +529,12 @@ async fn private_aleph_bft_network_message_batch_route_accepts_signed_batch_and_
     let (state, public_config, peer_private) = aleph_bft_route_state().await;
     let (mut network, handle) = CdkAlephBftNetwork::<u64>::new_pair();
     let activity_hint = CdkAlephBftActivityHint::default();
-    *state.federation.aleph_bft_network_inbound.write().await = Some(Arc::new(
+    *state
+        .node
+        .federation
+        .aleph_bft_network_inbound
+        .write()
+        .await = Some(Arc::new(
         CdkAlephBftNetworkInboundHandle::with_activity_hint(0, &handle, activity_hint.clone()),
     ));
 

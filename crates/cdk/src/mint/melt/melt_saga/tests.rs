@@ -5183,12 +5183,11 @@ async fn federation_bolt12_saga_fixture() -> FederationBolt12SagaFixture {
 
     let federation_operation_id = FederationOperationId::from_bytes([7; 32]);
     let operation_id = federation_operation_uuid(federation_operation_id);
-    let mut saga = Saga::new_melt(
+    let saga = Saga::new_melt(
         operation_id,
         MeltSagaState::SetupComplete,
         quote.id.to_string(),
     );
-    saga.federation_operation_id = Some(federation_operation_id.to_string());
 
     let keyset_id = *mint
         .get_active_keysets()
@@ -5237,6 +5236,9 @@ async fn federation_bolt12_saga_fixture() -> FederationBolt12SagaFixture {
         .await
         .expect("pending proofs");
     tx.add_saga(&saga).await.expect("persist saga");
+    tx.set_federation_saga_link(&saga.operation_id, &federation_operation_id)
+        .await
+        .expect("persist federation saga link");
     tx.commit().await.expect("fixture transaction commit");
 
     FederationBolt12SagaFixture {

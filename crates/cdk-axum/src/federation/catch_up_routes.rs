@@ -18,6 +18,7 @@ pub(super) async fn post_journal(
     let verified =
         admit_private_request(&state, &payload, FederationRestMessageKind::CatchUp).await?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::CatchUp,
             verified.sender(),
@@ -30,6 +31,7 @@ pub(super) async fn post_journal(
         "Received federation journal catch-up request"
     );
     state
+        .node
         .durable_catch_up_response(&payload.payload)
         .await
         .map(Json)

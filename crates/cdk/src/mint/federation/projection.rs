@@ -94,7 +94,7 @@ pub(super) fn verify_bark_evidence_certificate(
 impl Mint {
     /// Keyed reads of the accepted Bark projection.
     pub fn federation_bark_store(&self) -> Result<&DynFederationBarkStore, Error> {
-        self.federation_bark_store.as_ref().ok_or_else(|| {
+        self.federation.bark_store.as_ref().ok_or_else(|| {
             Error::Custom("federated Bark requires a Bark projection store".to_owned())
         })
     }

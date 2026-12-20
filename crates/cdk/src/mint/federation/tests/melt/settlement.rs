@@ -58,10 +58,12 @@ async fn apply_federation_melt_retries_failed_quote_state_with_payment_attempt()
         .await
         .expect("failed quote retry saga lookup")
         .expect("failed quote retry saga");
-    let operation_id = melt_entry.operation_id.to_string();
     assert_eq!(
-        saga.federation_operation_id.as_deref(),
-        Some(operation_id.as_str())
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("saga federation link"),
+        Some(melt_entry.operation_id)
     );
     assert_eq!(
         localstore
@@ -169,10 +171,12 @@ async fn apply_federation_melt_keeps_quote_pending_when_backend_status_is_unknow
         saga.state,
         SagaStateEnum::Melt(MeltSagaState::PaymentAttempted)
     );
-    let operation_id = melt_entry.operation_id.to_string();
     assert_eq!(
-        saga.federation_operation_id.as_deref(),
-        Some(operation_id.as_str())
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("saga federation link"),
+        Some(melt_entry.operation_id)
     );
     assert!(
         localstore
@@ -367,8 +371,11 @@ async fn accepted_federation_melt_persists_reserve_before_payment_attempt() {
         SagaStateEnum::Melt(MeltSagaState::SetupComplete)
     );
     assert_eq!(
-        saga.federation_operation_id,
-        Some(melt_entry.operation_id.to_string())
+        localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await
+            .expect("melt saga federation link"),
+        Some(melt_entry.operation_id)
     );
     assert_eq!(
         saga.operation_id,

@@ -212,7 +212,8 @@ async fn effective_federation_config_replays_keyset_rotations() {
 #[tokio::test]
 async fn effective_federation_config_is_built_once_at_construction() {
     let (mint, _) = federated_test_mint(runtime_config()).await;
-    mint.federation_effective_config_rebuild_count
+    mint.federation
+        .effective_config_rebuild_count
         .store(0, std::sync::atomic::Ordering::SeqCst);
 
     mint.effective_federation_config()
@@ -225,7 +226,8 @@ async fn effective_federation_config_is_built_once_at_construction() {
         .expect("federation config");
 
     assert_eq!(
-        mint.federation_effective_config_rebuild_count
+        mint.federation
+            .effective_config_rebuild_count
             .load(std::sync::atomic::Ordering::SeqCst),
         0,
         "construction builds the effective config; an unchanged config must not be rebuilt"

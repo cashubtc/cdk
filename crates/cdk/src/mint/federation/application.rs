@@ -47,8 +47,8 @@ use super::helpers::{
     mint_quote_state_label, payment_observation_record_from_entry, quote_id_from_federation,
     validate_federation_mint_quote_states_for_signing, validate_federation_onchain_melt_receipt,
 };
+use super::melt::ensure_melt_quote_matches_request;
 use super::transaction_state::persist_pending_onchain_intent;
-use crate::mint::melt::ensure_melt_quote_matches_request;
 use crate::mint::melt::shared::MeltNotifications;
 use crate::mint::swap::{plan_swap, SwapPlan};
 use crate::mint::verification::{self, Verification};
@@ -388,7 +388,7 @@ impl Mint {
         &self,
         quote_id: &QuoteId,
     ) -> Option<FederationActiveMeltPayment> {
-        let mut active = match self.federation_active_melt_payments.lock() {
+        let mut active = match self.federation.active_melt_payments.lock() {
             Ok(active) => active,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -397,7 +397,7 @@ impl Mint {
         }
 
         Some(FederationActiveMeltPayment {
-            active: std::sync::Arc::clone(&self.federation_active_melt_payments),
+            active: std::sync::Arc::clone(&self.federation.active_melt_payments),
             quote_id: quote_id.clone(),
         })
     }
@@ -693,11 +693,11 @@ impl Mint {
         if saga.state != SagaStateEnum::Melt(MeltSagaState::SetupComplete) {
             return Ok(None);
         }
-        let operation_id = saga
-            .federation_operation_id
-            .as_deref()
-            .ok_or(Error::Internal)?
-            .parse::<FederationOperationId>()?;
+        let operation_id = self
+            .localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await?
+            .ok_or(Error::Internal)?;
         let entry = self
             .localstore
             .get_federation_journal_entry(FederationJournalEntryKey::Operation(operation_id), None)
@@ -752,11 +752,11 @@ impl Mint {
         let Some(saga) = self.localstore.get_melt_saga_by_quote_id(quote_id).await? else {
             return Ok(None);
         };
-        let operation_id = saga
-            .federation_operation_id
-            .as_deref()
-            .ok_or(Error::Internal)?
-            .parse::<FederationOperationId>()?;
+        let operation_id = self
+            .localstore
+            .get_federation_saga_operation_id(&saga.operation_id)
+            .await?
+            .ok_or(Error::Internal)?;
         if quote.payment_method.is_onchain() && config.public_config().frost_wallet.is_some() {
             if quote.unit != CurrencyUnit::Sat {
                 return Err(Error::UnsupportedUnit);
@@ -1000,7 +1000,7 @@ impl Mint {
         if self.federation_config().is_none() {
             return Ok(None);
         }
-        if let Some(effective) = self.federation_effective_config.load_full() {
+        if let Some(effective) = self.federation.effective_config.load_full() {
             return Ok(Some(effective));
         }
 
@@ -1017,15 +1017,16 @@ impl Mint {
         force: bool,
     ) -> Result<Arc<FederationRuntimeConfig>, Error> {
         let config = self.federation_config().ok_or(Error::Internal)?;
-        let _rebuild = self.federation_effective_config_rebuild.lock().await;
+        let _rebuild = self.federation.effective_config_rebuild.lock().await;
         if !force {
-            if let Some(effective) = self.federation_effective_config.load_full() {
+            if let Some(effective) = self.federation.effective_config.load_full() {
                 return Ok(effective);
             }
         }
 
         #[cfg(test)]
-        self.federation_effective_config_rebuild_count
+        self.federation
+            .effective_config_rebuild_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut effective = config.clone();
         let mut rotations = self
@@ -1048,7 +1049,8 @@ impl Mint {
         }
 
         let effective = Arc::new(effective);
-        self.federation_effective_config
+        self.federation
+            .effective_config
             .store(Some(Arc::clone(&effective)));
         Ok(effective)
     }
@@ -1061,7 +1063,7 @@ impl Mint {
         F: FnOnce(&[FederatedKeyset]) -> R,
     {
         let config = self.federation_config()?;
-        let effective = self.federation_effective_config.load();
+        let effective = self.federation.effective_config.load();
         let keysets = match effective.as_deref() {
             Some(effective) => &effective.public_config().keysets,
             None => &config.public_config().keysets,
@@ -3095,11 +3097,10 @@ impl Mint {
             let mut notifications = MeltNotifications::default();
             if let Some(saga) = tx.get_melt_saga_by_quote_id(&quote_id).await? {
                 if saga.state == SagaStateEnum::Melt(MeltSagaState::Finalizing) {
-                    let melt_operation_id = saga
-                        .federation_operation_id
-                        .as_deref()
-                        .ok_or(Error::Internal)?
-                        .parse::<FederationOperationId>()?;
+                    let melt_operation_id = tx
+                        .get_federation_saga_operation_id(&saga.operation_id)
+                        .await?
+                        .ok_or(Error::Internal)?;
                     notifications.extend(
                         Self::resume_paid_federation_melt_finalization_in_transaction(
                             tx,
@@ -3184,7 +3185,7 @@ impl Mint {
                                     onchain_receipt.as_ref(),
                                 )?;
                                 notifications.extend(
-                                    crate::mint::saga_recovery::process_federation_melt_saga_outcome_in_transaction(
+                                    super::melt::process_federation_melt_saga_outcome_in_transaction(
                                         tx,
                                         config,
                                         &saga,
@@ -3218,11 +3219,10 @@ impl Mint {
             ensure_melt_quote_payment_proof_matches(&quote, observation)?;
             if observation.state == cdk_common::MeltQuoteState::Paid {
                 if let Some(saga) = tx.get_melt_saga_by_quote_id(&quote_id).await? {
-                    let melt_operation_id = saga
-                        .federation_operation_id
-                        .as_deref()
-                        .ok_or(Error::Internal)?
-                        .parse::<FederationOperationId>()?;
+                    let melt_operation_id = tx
+                        .get_federation_saga_operation_id(&saga.operation_id)
+                        .await?
+                        .ok_or(Error::Internal)?;
                     notifications.extend(
                         Self::resume_paid_federation_melt_finalization_in_transaction(
                             tx,
@@ -3270,7 +3270,7 @@ impl Mint {
         )?;
         let payment_response =
             melt_quote_payment_response(operation_id, quote, observation, onchain_receipt)?;
-        crate::mint::saga_recovery::process_federation_melt_saga_outcome_in_transaction(
+        super::melt::process_federation_melt_saga_outcome_in_transaction(
             tx,
             config,
             &saga,
@@ -3332,11 +3332,10 @@ impl Mint {
                 "federation on-chain melt observation has no completed payment in ordered state",
         })?;
         let melt_operation_id = match tx.get_melt_saga_by_quote_id(&quote.id).await? {
-            Some(saga) => saga
-                .federation_operation_id
-                .as_deref()
-                .ok_or(Error::Internal)?
-                .parse::<FederationOperationId>()?,
+            Some(saga) => tx
+                .get_federation_saga_operation_id(&saga.operation_id)
+                .await?
+                .ok_or(Error::Internal)?,
             None if quote.state == cdk_common::MeltQuoteState::Paid => receipt.melt_operation_id,
             None => {
                 return Err(FederationError::OperationStateInvalid {
@@ -3444,7 +3443,7 @@ impl Mint {
             )
             .await?;
 
-            let execution = crate::mint::melt::shared::execute_federation_melt_in_transaction(
+            let execution = super::melt::execute_federation_melt_in_transaction(
                 &mut transaction,
                 &config,
                 &request,

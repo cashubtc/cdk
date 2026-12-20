@@ -1199,7 +1199,22 @@ mod test {
             .await
             .expect("postgres saga federation column")
             .get::<_, i64>(0);
-        assert_eq!(saga_column_count, 1);
+        assert_eq!(saga_column_count, 0);
+        let saga_link_column_count = client
+            .query_one(
+                r#"
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_schema = $1
+                  AND table_name = 'federation_saga_links'
+                  AND column_name IN ('saga_operation_id', 'federation_operation_id')
+                "#,
+                &[&schema],
+            )
+            .await
+            .expect("postgres federation_saga_links columns")
+            .get::<_, i64>(0);
+        assert_eq!(saga_link_column_count, 2);
 
         let federation_migration_query = format!(
             r#"

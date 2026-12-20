@@ -29,17 +29,20 @@ pub(super) async fn post_checkpoint_summary(
         .validate()
         .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     if payload.payload.request_recovery_checkpoint {
-        state.federation.request_recovery_checkpoint().await;
+        state.node.federation.request_recovery_checkpoint().await;
         let recovery_state = state.clone();
         let requester = verified.sender();
         state
+            .node
             .federation
             .tasks
             .spawn("checkpoint recovery request", false, async move {
                 if let Err(err) = recovery_state
+                    .node
                     .federation
                     .propose_recovery_barrier_if_requested()
                     .await
@@ -53,6 +56,7 @@ pub(super) async fn post_checkpoint_summary(
             });
     }
     let response = state
+        .node
         .federation
         .checkpoint_summary(payload.payload.next_scheduled_quorum_after)
         .await
@@ -72,9 +76,11 @@ pub(super) async fn post_checkpoint_fetch(
         .validate()
         .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     state
+        .node
         .federation
         .fetch_checkpoint(payload.payload.checkpoint_id)
         .await
@@ -94,9 +100,11 @@ pub(super) async fn post_checkpoint_signature(
         .validate()
         .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     state
+        .node
         .federation
         .local_checkpoint_signature(payload.payload.checkpoint_id)
         .await
@@ -117,9 +125,11 @@ pub(super) async fn post_checkpoint_quorum(
         .validate_for_validated_config(runtime_config.public_config())
         .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     state
+        .node
         .federation
         .persist_checkpoint_quorum(&payload.payload.quorum)
         .await
@@ -149,9 +159,11 @@ pub(super) async fn post_checkpoint_audit(
         .validate()
         .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     state
+        .node
         .audit_trusted_federation_checkpoint()
         .await
         .map(Json)

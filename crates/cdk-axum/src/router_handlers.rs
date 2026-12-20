@@ -161,6 +161,7 @@ pub(crate) async fn post_check(
 
     #[cfg(feature = "federation")]
     state
+        .node
         .ensure_federation_ready_for_authoritative_read()
         .await
         .map_err(into_response)?;
@@ -213,9 +214,10 @@ pub(crate) async fn post_swap(
         .map_err(into_response)?;
 
     #[cfg(feature = "federation")]
-    if let Some(swap_response) = process_federation_swap(&state, &payload)
-        .await
-        .map_err(into_response)?
+    if let Some(swap_response) =
+        crate::federation::public_handlers::process_federation_swap(&state, &payload)
+            .await
+            .map_err(into_response)?
     {
         return Ok(Json(swap_response));
     }
@@ -230,45 +232,6 @@ pub(crate) async fn post_swap(
         })?;
 
     Ok(Json(swap_response))
-}
-
-#[cfg(feature = "federation")]
-async fn process_federation_swap(
-    state: &MintState,
-    payload: &SwapRequest,
-) -> Result<Option<SwapResponse>, cdk::Error> {
-    let Some(config) = state.mint.effective_federation_config().await? else {
-        return Ok(None);
-    };
-    let envelope =
-        if cdk_common::SpendingConditionVerification::verify_spending_conditions_at(payload, 0)
-            .is_ok()
-        {
-            config.swap_operation_async(payload.clone()).await?
-        } else {
-            let attestations = state.node.collect_federation_time_attestations().await?;
-            config
-                .swap_operation_with_time_attestations_async(payload.clone(), attestations)
-                .await?
-        };
-    let operation_id = envelope.operation_id()?;
-    let timer = cdk::federation::latency::FederationLatencyTimer::start(
-        cdk::federation::latency::FederationLatencyCorrelation::Operation,
-        operation_id.to_string(),
-        cdk::federation::latency::FederationLatencyBackend::CASHU,
-        cdk::federation::latency::FederationLatencyDirection::Internal,
-        cdk::federation::latency::FederationLatencyPhase::CASHU_SWAP,
-    );
-    let result = async {
-        let response = state.submit_federation_envelope(envelope).await?;
-        state
-            .mint
-            .persisted_swap_share_response(response.operation_id, payload)
-            .await
-    }
-    .await;
-    timer.finish(cdk::federation::latency::FederationLatencyOutcome::from_success(result.is_ok()));
-    result.map(Some)
 }
 
 /// Restores blind signature for a set of outputs.
@@ -289,6 +252,7 @@ pub(crate) async fn post_restore(
 
     #[cfg(feature = "federation")]
     state
+        .node
         .ensure_federation_ready_for_authoritative_read()
         .await
         .map_err(into_response)?;

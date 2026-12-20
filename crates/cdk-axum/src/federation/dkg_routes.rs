@@ -69,6 +69,7 @@ fn active_dkg_config(
     state: &MintState,
 ) -> Result<std::sync::Arc<FederationDkgAutoStartConfig>, Response> {
     state
+        .node
         .federation
         .dkg_auto_start_config()
         .cloned()
@@ -152,6 +153,7 @@ pub(super) async fn post_dkg_readiness(
         )
         .map_err(federation_error_response)?;
         ctx.state
+            .node
             .record_federation_sequence(kind, ctx.verified.sender, ctx.verified.sequence)
             .await;
         Ok(ctx.verified.sender)
@@ -174,6 +176,7 @@ pub(super) async fn post_dkg_commitment(
         )
         .map_err(federation_error_response)?;
         ctx.state
+            .node
             .federation
             .persist_dkg_commitment(&body.commitment, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -199,6 +202,7 @@ pub(super) async fn post_dkg_reveal(
         )
         .map_err(federation_error_response)?;
         ctx.state
+            .node
             .federation
             .persist_dkg_reveal(&body.reveal, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -225,6 +229,7 @@ pub(super) async fn post_dkg_secret_share(
         )
         .map_err(federation_error_response)?;
         ctx.state
+            .node
             .federation
             .persist_dkg_secret_share_contribution(
                 &body,
@@ -258,6 +263,7 @@ pub(super) async fn post_frost_dkg_round1(
         body.decode_package(runtime.public_config(), ctx.verified.sender)
             .map_err(federation_error_response)?;
         ctx.state
+            .node
             .federation
             .persist_frost_dkg_round1(&body, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -275,6 +281,7 @@ pub(super) async fn post_frost_dkg_round2(
     let kind = FederationRestMessageKind::FrostDkgRound2;
     handle_dkg_request(state, payload, kind, |ctx, body| async move {
         ctx.state
+            .node
             .federation
             .ingest_frost_dkg_round2(&body, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -292,6 +299,7 @@ pub(super) async fn post_frost_dkg_confirmation(
     let kind = FederationRestMessageKind::FrostDkgConfirmation;
     handle_dkg_request(state, payload, kind, |ctx, body| async move {
         ctx.state
+            .node
             .federation
             .ingest_frost_dkg_confirmation(&body, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -312,6 +320,7 @@ pub(super) async fn post_dkg_transcript_signature(
         body.validate_sender(runtime.public_config(), ctx.verified.sender)
             .map_err(federation_error_response)?;
         ctx.state
+            .node
             .federation
             .persist_dkg_transcript_signature(&body, ctx.verified.sender, ctx.verified.sequence)
             .await
@@ -329,6 +338,7 @@ pub(super) async fn post_dkg_activation(
     let kind = FederationRestMessageKind::DkgActivation;
     handle_dkg_request(state, payload, kind, |ctx, body| async move {
         ctx.state
+            .node
             .federation
             .ingest_dkg_activation(&body, ctx.verified.sender, ctx.verified.sequence)
             .await

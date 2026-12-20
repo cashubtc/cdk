@@ -433,9 +433,9 @@ pub(crate) struct MintDatabases {
     pub(crate) kv: Arc<dyn KVStore<Err = cdk_database::Error> + Send + Sync>,
     pub(crate) configuration_store:
         Arc<dyn KVStoreCompareAndSwap<Err = cdk_database::Error> + Send + Sync>,
-    /// Keyed reads of the accepted Bark projection.
-    #[cfg(feature = "federation-bark")]
-    pub(crate) bark_store: cdk_federation_bark::DynFederationBarkStore,
+    /// Federation-specific database handles.
+    #[cfg(feature = "federation")]
+    pub(crate) federation: federation::FederationDatabases,
 }
 
 async fn initial_setup(
@@ -1033,16 +1033,16 @@ async fn setup_database(
             let configuration_store: Arc<
                 dyn KVStoreCompareAndSwap<Err = cdk_database::Error> + Send + Sync,
             > = db.clone();
-            #[cfg(feature = "federation-bark")]
-            let bark_store: cdk_federation_bark::DynFederationBarkStore = db.clone();
+            #[cfg(feature = "federation")]
+            let federation = federation::FederationDatabases::from_db(&db);
             let keystore: Arc<dyn MintKeysDatabase<Err = cdk_database::Error> + Send + Sync> = db;
             Ok(MintDatabases {
                 localstore,
                 keystore,
                 kv,
                 configuration_store,
-                #[cfg(feature = "federation-bark")]
-                bark_store,
+                #[cfg(feature = "federation")]
+                federation,
             })
         }
         #[cfg(feature = "postgres")]
@@ -1075,8 +1075,8 @@ async fn setup_database(
             let configuration_store: Arc<
                 dyn KVStoreCompareAndSwap<Err = cdk_database::Error> + Send + Sync,
             > = pg_db.clone();
-            #[cfg(feature = "federation-bark")]
-            let bark_store: cdk_federation_bark::DynFederationBarkStore = pg_db.clone();
+            #[cfg(all(feature = "postgres", feature = "federation"))]
+            let federation = federation::FederationDatabases::from_db(&pg_db);
             #[cfg(feature = "postgres")]
             let keystore: Arc<
                 dyn MintKeysDatabase<Err = cdk_database::Error> + Send + Sync,
@@ -1087,8 +1087,8 @@ async fn setup_database(
                 keystore,
                 kv,
                 configuration_store,
-                #[cfg(feature = "federation-bark")]
-                bark_store,
+                #[cfg(feature = "federation")]
+                federation,
             });
 
             #[cfg(not(feature = "postgres"))]
@@ -3052,8 +3052,8 @@ async fn run_mintd_with_database_and_shutdown(
         localstore,
         keystore,
         kv,
-        #[cfg(feature = "federation-bark")]
-        bark_store,
+        #[cfg(feature = "federation")]
+            federation: federation_databases,
         ..
     } = databases;
     // The member's federation config is read once here and passed down.
@@ -3067,8 +3067,8 @@ async fn run_mintd_with_database_and_shutdown(
     reconcile_federation_dkg_ceremony(federation.as_ref(), &localstore).await?;
 
     let mint_builder = MintBuilder::new(localstore);
-    #[cfg(feature = "federation-bark")]
-    let mint_builder = mint_builder.with_federation_bark_store(bark_store);
+    #[cfg(feature = "federation")]
+    let mint_builder = federation_databases.apply_to_builder(mint_builder);
 
     // If RPC is enabled and DB contains mint_info already, initialize the builder from DB.
     // This ensures subsequent builder modifications (like version injection) can respect stored values.

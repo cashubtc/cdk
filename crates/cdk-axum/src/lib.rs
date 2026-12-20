@@ -43,27 +43,8 @@ pub struct MintState {
     mint: Arc<Mint>,
     cache: Arc<cache::HttpCache>,
     /// The federation member this mint serves, in member mode.
-    ///
-    /// `MintState` dereferences to it, so handlers reach the node's runtime
-    /// and methods directly.
     #[cfg(feature = "federation")]
-    node: cdk_federation::FederationNode,
-}
-
-#[cfg(feature = "federation")]
-impl std::ops::Deref for MintState {
-    type Target = cdk_federation::FederationNode;
-
-    fn deref(&self) -> &Self::Target {
-        &self.node
-    }
-}
-
-#[cfg(feature = "federation")]
-impl std::ops::DerefMut for MintState {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.node
-    }
+    pub(crate) node: cdk_federation::FederationNode,
 }
 
 /// Create mint [`Router`] with required endpoints for cashu mint with the default cache

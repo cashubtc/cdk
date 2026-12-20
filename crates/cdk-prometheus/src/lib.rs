@@ -2,6 +2,8 @@
 
 /// Error definitions
 pub mod error;
+#[cfg(feature = "federation")]
+mod federation;
 /// Metrics definitions
 pub mod metrics;
 /// Server implementation
@@ -13,11 +15,12 @@ pub mod process;
 
 // Re-exports for convenience
 pub use error::{PrometheusError, Result};
-pub use metrics::{
-    CdkMetrics, FederationCheckpointOperation, FederationCheckpointWork,
-    FederationPerformanceOperation, FederationPerformanceOutcome, FederationPerformanceWork,
-    FederationSyncTransition, MintMetricGuard, METRICS,
+#[cfg(feature = "federation")]
+pub use federation::{
+    FederationCheckpointOperation, FederationCheckpointWork, FederationPerformanceOperation,
+    FederationPerformanceOutcome, FederationPerformanceWork, FederationSyncTransition,
 };
+pub use metrics::{CdkMetrics, MintMetricGuard, METRICS};
 #[cfg(feature = "system-metrics")]
 pub use process::SystemMetrics;
 // Re-export prometheus crate for custom metrics

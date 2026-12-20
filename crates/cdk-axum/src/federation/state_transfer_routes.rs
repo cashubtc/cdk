@@ -20,6 +20,7 @@ pub(super) async fn post_state_transfer(
     let verified =
         admit_private_request(&state, &payload, FederationRestMessageKind::StateTransfer).await?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::StateTransfer,
             verified.sender(),
@@ -32,6 +33,7 @@ pub(super) async fn post_state_transfer(
         "Received federation state transfer request"
     );
     state
+        .node
         .state_transfer_page(&payload.payload)
         .await
         .map(Json)
@@ -46,6 +48,7 @@ pub(super) async fn post_state_transfer_window(
     let verified =
         admit_private_request(&state, &payload, FederationRestMessageKind::StateTransfer).await?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::StateTransfer,
             verified.sender(),
@@ -53,6 +56,7 @@ pub(super) async fn post_state_transfer_window(
         )
         .await;
     state
+        .node
         .state_transfer_window_page(&payload.payload)
         .await
         .map(Json)

@@ -29,10 +29,12 @@ pub(super) async fn post_aleph_bft_activity(
     .await?;
     let runtime_config = federation_runtime_config(&state)?;
     state
+        .node
         .mark_aleph_bft_peer_activity(payload.payload.session_id, payload.payload.operation_id)
         .await
         .map_err(cdk_error_response)?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::AlephBftActivity,
             verified.sender(),
@@ -51,6 +53,7 @@ async fn inbound_network_receiver(
     state: &MintState,
 ) -> Result<cdk_federation::FederationAlephBftNetworkInboundHandle, Response> {
     state
+        .node
         .federation
         .aleph_bft_network_inbound
         .read()
@@ -82,6 +85,7 @@ pub(super) async fn post_aleph_bft_network_message(
         .queue_request(&payload.payload)
         .map_err(cdk_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
 
@@ -108,6 +112,7 @@ pub(super) async fn post_aleph_bft_network_message_batch(
         .queue_batch_request(&payload.payload)
         .map_err(cdk_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
 

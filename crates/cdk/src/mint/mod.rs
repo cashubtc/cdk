@@ -1,11 +1,7 @@
 //! Cashu Mint
 
 use std::collections::HashMap;
-#[cfg(feature = "federation")]
-use std::collections::HashSet;
 use std::pin::Pin;
-#[cfg(all(test, feature = "federation"))]
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -68,8 +64,6 @@ const CDK_MINT_PRIMARY_NAMESPACE: &str = "cdk_mint";
 const CDK_MINT_CONFIG_SECONDARY_NAMESPACE: &str = "config";
 const CDK_MINT_CONFIG_KV_KEY: &str = "mint_info";
 const CDK_MINT_QUOTE_TTL_KV_KEY: &str = "quote_ttl";
-#[cfg(feature = "federation")]
-const FEDERATION_PAYMENT_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Cashu Mint
 #[derive(Clone)]
@@ -112,30 +106,9 @@ pub struct Mint {
     max_inputs: usize,
     /// Maximum number of outputs allowed per transaction
     max_outputs: usize,
-    /// Validated federation config for member mode.
+    /// Federation member state (config, effective keysets, payment events, guards).
     #[cfg(feature = "federation")]
-    federation_config: Option<FederationRuntimeConfig>,
-    /// Keyed reads of the accepted Bark projection, when Bark is enabled.
-    #[cfg(feature = "federation-bark")]
-    federation_bark_store: Option<cdk_federation_bark::DynFederationBarkStore>,
-    /// Federation config after applying accepted keyset rotations.
-    ///
-    /// The one source of federation keysets once built. Empty until the first
-    /// rebuild; keyset accessors fall back to `federation_config` until then.
-    #[cfg(feature = "federation")]
-    federation_effective_config: Arc<arc_swap::ArcSwapOption<FederationRuntimeConfig>>,
-    /// Serializes rebuilds of `federation_effective_config`.
-    #[cfg(feature = "federation")]
-    federation_effective_config_rebuild: Arc<Mutex<()>>,
-    /// Number of journal replays used to rebuild the effective federation config in tests.
-    #[cfg(all(test, feature = "federation"))]
-    federation_effective_config_rebuild_count: Arc<AtomicUsize>,
-    /// Backend payment events consumed by the consensus-aware observer.
-    #[cfg(feature = "federation")]
-    federation_payment_events: broadcast::Sender<cdk_common::payment::Event>,
-    /// Quote-scoped local guard for outgoing federation payment probes.
-    #[cfg(feature = "federation")]
-    federation_active_melt_payments: Arc<std::sync::Mutex<HashSet<QuoteId>>>,
+    federation: federation::FederationMintState,
 }
 
 impl std::fmt::Debug for Mint {
@@ -218,7 +191,7 @@ impl SupervisedStream for PaymentWaiter {
     async fn on_message(&mut self, event: Self::Item) {
         #[cfg(feature = "federation")]
         if self.mint.federation_config().is_some() {
-            let _ = self.mint.federation_payment_events.send(event);
+            let _ = self.mint.federation.payment_events.send(event);
             return;
         }
         match event {
@@ -362,11 +335,7 @@ impl Mint {
         #[cfg(feature = "federation")] federation: MintFederationParts,
     ) -> Result<Self, Error> {
         #[cfg(feature = "federation")]
-        let MintFederationParts {
-            config: federation_config,
-            #[cfg(feature = "federation-bark")]
-                bark_store: federation_bark_store,
-        } = federation;
+        let federation = federation::FederationMintState::from_parts(federation);
         let MintLimits {
             inputs: max_inputs,
             outputs: max_outputs,
@@ -465,12 +434,9 @@ impl Mint {
 
         let payment_processors = Arc::new(payment_processors);
         #[cfg(feature = "federation")]
-        let pubsub_queries_mutate_payment_state = federation_config.is_none();
+        let pubsub_queries_mutate_payment_state = federation.config.is_none();
         #[cfg(not(feature = "federation"))]
         let pubsub_queries_mutate_payment_state = true;
-        #[cfg(feature = "federation")]
-        let (federation_payment_events, _) =
-            broadcast::channel(FEDERATION_PAYMENT_EVENT_CHANNEL_CAPACITY);
 
         let mint = Self {
             signatory,
@@ -498,25 +464,13 @@ impl Mint {
             max_inputs,
             max_outputs,
             #[cfg(feature = "federation")]
-            federation_config,
-            #[cfg(feature = "federation-bark")]
-            federation_bark_store,
-            #[cfg(feature = "federation")]
-            federation_effective_config: Arc::new(arc_swap::ArcSwapOption::empty()),
-            #[cfg(feature = "federation")]
-            federation_effective_config_rebuild: Arc::new(Mutex::new(())),
-            #[cfg(all(test, feature = "federation"))]
-            federation_effective_config_rebuild_count: Arc::new(AtomicUsize::new(0)),
-            #[cfg(feature = "federation")]
-            federation_payment_events,
-            #[cfg(feature = "federation")]
-            federation_active_melt_payments: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            federation,
         };
 
         // A member's keysets come from the effective federation config, which
         // includes accepted rotations; build it before the mint serves requests.
         #[cfg(feature = "federation")]
-        if mint.federation_config.is_some() {
+        if mint.federation.config.is_some() {
             mint.rebuild_effective_federation_config(false).await?;
         }
 
@@ -848,7 +802,7 @@ impl Mint {
     #[cfg(feature = "federation")]
     #[inline]
     pub fn federation_mode(&self) -> FederationMode {
-        match self.federation_config {
+        match self.federation.config {
             Some(_) => FederationMode::Member,
             None => FederationMode::Standalone,
         }
@@ -858,7 +812,7 @@ impl Mint {
     #[cfg(feature = "federation")]
     #[inline]
     pub fn federation_config(&self) -> Option<&FederationRuntimeConfig> {
-        self.federation_config.as_ref()
+        self.federation.config.as_ref()
     }
 
     /// Subscribe to backend payment events without applying standalone state transitions.
@@ -866,7 +820,7 @@ impl Mint {
     pub fn subscribe_federation_payment_events(
         &self,
     ) -> broadcast::Receiver<cdk_common::payment::Event> {
-        self.federation_payment_events.subscribe()
+        self.federation.payment_events.subscribe()
     }
 
     /// Pub Sub manager

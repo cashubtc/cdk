@@ -113,6 +113,52 @@ where
             )
         }
     }
+
+    async fn set_federation_saga_link(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+        federation_operation_id: &FederationOperationId,
+    ) -> Result<(), Self::Err> {
+        query(
+            r#"
+            INSERT INTO federation_saga_links (saga_operation_id, federation_operation_id)
+            VALUES (:saga_operation_id, :federation_operation_id)
+            ON CONFLICT (saga_operation_id) DO UPDATE SET
+                federation_operation_id = EXCLUDED.federation_operation_id
+            "#,
+        )?
+        .bind("saga_operation_id", saga_operation_id.to_string())
+        .bind(
+            "federation_operation_id",
+            federation_operation_id.to_string(),
+        )
+        .execute(&self.inner)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_federation_saga_operation_id(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<Option<FederationOperationId>, Self::Err> {
+        get_federation_saga_operation_id_inner(&self.inner, saga_operation_id).await
+    }
+
+    async fn delete_federation_saga_link(
+        &mut self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<(), Self::Err> {
+        query(
+            r#"
+            DELETE FROM federation_saga_links
+            WHERE saga_operation_id = :saga_operation_id
+            "#,
+        )?
+        .bind("saga_operation_id", saga_operation_id.to_string())
+        .execute(&self.inner)
+        .await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -221,6 +267,41 @@ where
             .map(sql_row_to_federation_signature_share_record)
             .collect()
     }
+
+    async fn get_federation_saga_operation_id(
+        &self,
+        saga_operation_id: &uuid::Uuid,
+    ) -> Result<Option<FederationOperationId>, Self::Err> {
+        let conn = self.conn().await?;
+        get_federation_saga_operation_id_inner(&*conn, saga_operation_id).await
+    }
+}
+
+async fn get_federation_saga_operation_id_inner<C>(
+    connection: &C,
+    saga_operation_id: &uuid::Uuid,
+) -> Result<Option<FederationOperationId>, Error>
+where
+    C: DatabaseExecutor,
+{
+    let Some(column) = query(
+        r#"
+        SELECT federation_operation_id
+        FROM federation_saga_links
+        WHERE saga_operation_id = :saga_operation_id
+        "#,
+    )?
+    .bind("saga_operation_id", saga_operation_id.to_string())
+    .pluck(connection)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let raw = column_as_string!(&column);
+    raw.parse::<FederationOperationId>()
+        .map(Some)
+        .map_err(|err| Error::Internal(format!("Invalid federation_operation_id: {err}")))
 }
 
 async fn insert_payment_observation<C>(

@@ -16,6 +16,7 @@ federation = [
     "cdk/federation",
     "cdk-http-client/reqwest",
     "dep:cdk-federation",
+    "cdk-prometheus?/federation",
 ]
 federation-bdk = ["federation", "cdk-federation/federation-bdk"]
 federation-bark = ["federation", "cdk-federation/federation-bark", "cdk/federation-bark", "cdk-sqlite/federation-bark"]

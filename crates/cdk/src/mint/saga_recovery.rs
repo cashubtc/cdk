@@ -3,19 +3,11 @@
 //! This module contains functions used by both startup recovery and on-demand quote checking
 //! to process melt saga outcomes consistently.
 
-#[cfg(feature = "federation")]
-use cdk_common::database::DynMintTransaction;
-#[cfg(feature = "federation")]
-use cdk_common::federation::{FederationError, FederationOperationId};
 use cdk_common::mint::{MeltFinalizationData, MeltQuote, MeltSagaState, Saga, SagaStateEnum};
 use cdk_common::nuts::MeltQuoteState;
 use cdk_common::payment::MakePaymentResponse;
 use tracing::instrument;
 
-#[cfg(feature = "federation")]
-use crate::mint::federation::FederationRuntimeConfig;
-#[cfg(feature = "federation")]
-use crate::mint::melt::shared::MeltNotifications;
 use crate::mint::subscription::PubSubManager;
 use crate::mint::Mint;
 use crate::Error;
@@ -112,82 +104,6 @@ pub(crate) async fn process_melt_saga_outcome(
     }
 }
 
-/// Apply an authoritative observation already finalized by federation quorum
-/// inside the caller's transaction.
-///
-/// Non-actor members may still have `SetupComplete` because they never
-/// dispatch. Every branch takes the same decision as the standalone outcome
-/// processor, but writes only through `tx` and never commits. The caller
-/// commits and then publishes the returned notifications.
-///
-/// Unlike the standalone processor, an error while checking for internal
-/// settlement is returned: the shared transaction cannot continue after a
-/// failed statement, so the caller rolls back and replay retries.
-#[cfg(feature = "federation")]
-pub(crate) async fn process_federation_melt_saga_outcome_in_transaction(
-    tx: &mut DynMintTransaction,
-    config: &FederationRuntimeConfig,
-    saga: &Saga,
-    quote: &mut MeltQuote,
-    payment_response: &MakePaymentResponse,
-) -> Result<MeltNotifications, Error> {
-    match payment_response.status {
-        MeltQuoteState::Paid => {
-            finalize_paid_federation_melt_outcome_in_transaction(
-                tx,
-                config,
-                saga,
-                quote,
-                payment_response,
-            )
-            .await
-        }
-        MeltQuoteState::Unpaid | MeltQuoteState::Failed => {
-            if let Some(internal_response) =
-                Mint::internal_melt_settlement_response_tx(tx, quote).await?
-            {
-                return finalize_paid_federation_melt_outcome_in_transaction(
-                    tx,
-                    config,
-                    saga,
-                    quote,
-                    &internal_response,
-                )
-                .await;
-            }
-
-            persist_permanent_payment_failure_in_transaction(
-                tx,
-                saga,
-                quote,
-                payment_response,
-                true,
-            )
-            .await?;
-
-            recover_recorded_payment_failure_in_transaction(tx, saga, quote).await
-        }
-        MeltQuoteState::Pending => {
-            persist_payment_lookup_id_in_transaction(tx, saga, quote, payment_response).await?;
-            tracing::trace!(
-                "Melt quote {} (saga {}) payment remains Pending",
-                quote.id,
-                saga.operation_id
-            );
-            Ok(MeltNotifications::default())
-        }
-        MeltQuoteState::Unknown => {
-            tracing::trace!(
-                quote_id = %quote.id,
-                saga_id = %saga.operation_id,
-                payment_lookup_id = %payment_response.payment_lookup_id,
-                "payment status is unknown; quote and proofs remain pending because payment failure is not authoritative",
-            );
-            Ok(MeltNotifications::default())
-        }
-    }
-}
-
 /// Process a permanent failure delivered by the payment-backend event stream.
 ///
 /// [`cdk_common::payment::Event::PaymentFailed`] is an orchestration-level
@@ -244,7 +160,7 @@ async fn persist_permanent_payment_failure(
 ///
 /// A saga that no longer exists, already failed, or is in a state that must
 /// not record a failure is left unchanged.
-async fn persist_permanent_payment_failure_in_transaction(
+pub(crate) async fn persist_permanent_payment_failure_in_transaction(
     tx: &mut cdk_common::database::DynMintTransaction,
     stale_saga: &Saga,
     quote: &mut MeltQuote,
@@ -255,10 +171,26 @@ async fn persist_permanent_payment_failure_in_transaction(
         return Ok(());
     };
 
+    #[cfg(feature = "federation")]
+    let is_federation_saga = if finalized_federation_observation
+        && matches!(
+            current_saga.state,
+            SagaStateEnum::Melt(MeltSagaState::SetupComplete)
+        ) {
+        tx.get_federation_saga_operation_id(&current_saga.operation_id)
+            .await?
+            .is_some()
+    } else {
+        false
+    };
+    #[cfg(not(feature = "federation"))]
+    let is_federation_saga = {
+        let _ = finalized_federation_observation;
+        false
+    };
+
     match &current_saga.state {
-        SagaStateEnum::Melt(MeltSagaState::SetupComplete)
-            if finalized_federation_observation
-                && current_saga.federation_operation_id.is_some() => {}
+        SagaStateEnum::Melt(MeltSagaState::SetupComplete) if is_federation_saga => {}
         SagaStateEnum::Melt(MeltSagaState::PaymentAttempted | MeltSagaState::PaymentPending) => {}
         SagaStateEnum::Melt(MeltSagaState::PaymentFailed) => {
             return Ok(());
@@ -358,74 +290,6 @@ pub(crate) async fn recover_recorded_payment_failure(
     Ok(())
 }
 
-/// Compensate a melt inside `tx` only when a durable authoritative failure
-/// was recorded.
-///
-/// Returns the rollback notifications to publish after the caller commits.
-#[cfg(feature = "federation")]
-async fn recover_recorded_payment_failure_in_transaction(
-    tx: &mut DynMintTransaction,
-    stale_saga: &Saga,
-    quote: &mut MeltQuote,
-) -> Result<MeltNotifications, Error> {
-    let Some(saga) = tx.get_melt_saga_by_quote_id(&quote.id).await? else {
-        *quote = tx
-            .get_melt_quote(&quote.id)
-            .await?
-            .ok_or(Error::UnknownQuote)?
-            .inner();
-        return Ok(MeltNotifications::default());
-    };
-
-    if saga.operation_id != stale_saga.operation_id
-        || saga.state != SagaStateEnum::Melt(MeltSagaState::PaymentFailed)
-    {
-        tracing::warn!(
-            "Ignoring negative payment observation for melt quote {} because saga {} is {}",
-            quote.id,
-            saga.operation_id,
-            saga.state.state()
-        );
-        return Ok(MeltNotifications::default());
-    }
-
-    let input_ys = tx.get_proof_ys_by_operation_id(&saga.operation_id).await?;
-    let blinded_secrets = tx
-        .get_blinded_secrets_by_operation_id(&saga.operation_id)
-        .await?;
-    let rollback = super::melt::shared::rollback_melt_quote_in_transaction(
-        tx,
-        &quote.id,
-        &input_ys,
-        &blinded_secrets,
-        &saga.operation_id,
-        Some(MeltSagaState::PaymentFailed),
-    )
-    .await;
-
-    match rollback {
-        Ok(notifications) => {
-            *quote = tx
-                .get_melt_quote(&quote.id)
-                .await?
-                .ok_or(Error::UnknownQuote)?
-                .inner();
-            Ok(notifications.unwrap_or_default())
-        }
-        Err(Error::UnknownPaymentState) => {
-            // The refusal happens before any write, so the transaction
-            // remains usable.
-            tracing::info!(
-                "Rollback refused for melt quote {}; finalization owns terminality (saga {})",
-                quote.id,
-                saga.operation_id
-            );
-            Ok(MeltNotifications::default())
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// Persists a backend-provided lookup id so later checks can recover a pending
 /// payment even when no identifier was available at quote creation.
 async fn persist_payment_lookup_id(
@@ -440,7 +304,7 @@ async fn persist_payment_lookup_id(
     Ok(())
 }
 
-async fn persist_payment_lookup_id_in_transaction(
+pub(crate) async fn persist_payment_lookup_id_in_transaction(
     tx: &mut cdk_common::database::DynMintTransaction,
     saga: &Saga,
     quote: &mut MeltQuote,
@@ -550,15 +414,13 @@ async fn finalize_paid_melt_outcome(
     tx.commit().await?;
 
     #[cfg(feature = "federation")]
-    if let Some(federation_operation_id) = saga
-        .federation_operation_id
-        .as_deref()
-        .map(str::parse::<FederationOperationId>)
-        .transpose()?
+    if let Some(federation_operation_id) = db
+        .get_federation_saga_operation_id(&saga.operation_id)
+        .await?
     {
         // finalize_melt_quote handles the rest of the atomic cleanup:
         // operation recording, saga deletion, and melt request cleanup.
-        super::melt::shared::finalize_federation_melt_quote(
+        super::federation::melt::finalize_federation_melt_quote(
             mint,
             db,
             pubsub,
@@ -607,92 +469,6 @@ async fn finalize_paid_melt_outcome(
     quote.request_lookup_id = Some(payment_response.payment_lookup_id.clone());
 
     Ok(())
-}
-
-/// Finalize a paid federated melt outcome inside `tx`.
-///
-/// The standalone path persists a `Finalizing` handoff in its own transaction
-/// before finalizing. Here the handoff and the finalization would commit
-/// together, and the finalization deletes the saga, so no handoff is written.
-#[cfg(feature = "federation")]
-pub(crate) async fn finalize_paid_federation_melt_outcome_in_transaction(
-    tx: &mut DynMintTransaction,
-    config: &FederationRuntimeConfig,
-    saga: &Saga,
-    quote: &mut MeltQuote,
-    payment_response: &MakePaymentResponse,
-) -> Result<MeltNotifications, Error> {
-    tracing::info!(
-        "Finalizing paid melt quote {} (saga {})",
-        quote.id,
-        saga.operation_id
-    );
-
-    let total_spent =
-        super::melt::shared::total_spent_for_quote_unit(&payment_response.total_spent, &quote.unit)
-            .map_err(|e| {
-                tracing::error!(
-                    "Failed to convert recovered total_spent for quote {}: {:?}",
-                    quote.id,
-                    e
-                );
-                Error::UnitMismatch
-            })?;
-
-    // The saga row is the recovery record for this melt. If it is already
-    // gone, either finalization completed earlier (idempotent re-delivery of a
-    // paid outcome) or a concurrent path removed the record; only the former
-    // may succeed silently.
-    if tx.get_saga_for_update(&saga.operation_id).await?.is_none() {
-        return match tx.get_melt_quote(&quote.id).await? {
-            Some(current) if current.state == MeltQuoteState::Paid => {
-                tracing::info!(
-                    "Melt quote {} already finalized; ignoring paid outcome for missing saga {}",
-                    quote.id,
-                    saga.operation_id
-                );
-                *quote = current.inner();
-                Ok(MeltNotifications::default())
-            }
-            _ => {
-                tracing::error!(
-                    "Paid outcome for melt quote {} but saga {} is missing and quote is not Paid",
-                    quote.id,
-                    saga.operation_id
-                );
-                Err(Error::Internal)
-            }
-        };
-    }
-
-    let federation_operation_id = saga
-        .federation_operation_id
-        .as_deref()
-        .ok_or(FederationError::OperationStateInvalid {
-            reason:
-                "federation melt payment evidence found a melt saga without a federation operation",
-        })?
-        .parse::<FederationOperationId>()?;
-
-    let finalization = super::melt::shared::finalize_federation_melt_in_transaction(
-        tx,
-        config,
-        quote,
-        total_spent,
-        payment_response.payment_proof.clone(),
-        &payment_response.payment_lookup_id,
-        Some(saga.operation_id),
-        federation_operation_id,
-    )
-    .await?;
-
-    // Reflect the finalized state in the caller's in-memory copy so responses
-    // built from it are accurate.
-    quote.state = MeltQuoteState::Paid;
-    quote.payment_proof = payment_response.payment_proof.clone();
-    quote.request_lookup_id = Some(payment_response.payment_lookup_id.clone());
-
-    Ok(finalization.into_notifications())
 }
 
 #[cfg(test)]
@@ -1364,7 +1140,6 @@ mod tests {
             state: SagaStateEnum::Melt(MeltSagaState::PaymentAttempted),
             created_at: 0,
             finalization_data: None,
-            federation_operation_id: None,
             updated_at: 0,
         };
         let payment_response = MakePaymentResponse {

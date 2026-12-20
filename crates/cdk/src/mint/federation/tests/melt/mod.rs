@@ -6,7 +6,6 @@ use cdk_common::database::mint::{
 use super::super::federation_operation_uuid;
 use super::super::helpers;
 use super::{address_allocation, transaction_signing, *};
-use crate::mint::melt::shared as melt_shared;
 
 mod internal_and_onchain;
 mod quotes;

@@ -185,6 +185,9 @@ pub struct ApplyConfigArgs {
     pub allow_new_bdk_wallet: bool,
 }
 
+#[cfg(feature = "federation")]
+pub use crate::federation::cli::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,9 +464,6 @@ pub struct IrohTicketArgs {
     #[arg(long)]
     pub bind_addr: std::net::SocketAddr,
 }
-
-#[cfg(feature = "federation")]
-pub use crate::federation::cli::*;
 
 #[cfg(all(test, feature = "iroh"))]
 mod iroh_tests {

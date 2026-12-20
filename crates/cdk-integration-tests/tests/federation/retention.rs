@@ -506,14 +506,11 @@ async fn unfinished_melt_saga_pins_the_retention_floor() {
     let (operations, _) = order_and_promote(&members, &spaced_sessions(0, 2)).await;
     // The second operation stands in for the melt operation the saga runs.
     let pinned_operation = operations[1];
-    let saga = Saga {
-        federation_operation_id: Some(pinned_operation.to_string()),
-        ..Saga::new_melt(
-            uuid::Uuid::new_v4(),
-            MeltSagaState::PaymentPending,
-            QuoteId::new().to_string(),
-        )
-    };
+    let saga = Saga::new_melt(
+        uuid::Uuid::new_v4(),
+        MeltSagaState::PaymentPending,
+        QuoteId::new().to_string(),
+    );
     let mut tx = first
         .mint
         .localstore()
@@ -521,6 +518,9 @@ async fn unfinished_melt_saga_pins_the_retention_floor() {
         .await
         .expect("begin saga transaction");
     tx.add_saga(&saga).await.expect("add saga");
+    tx.set_federation_saga_link(&saga.operation_id, &pinned_operation)
+        .await
+        .expect("link federation saga");
     tx.commit().await.expect("commit saga");
 
     let (_, quorums) = order_and_promote(&members, &spaced_sessions(2, 6)).await;

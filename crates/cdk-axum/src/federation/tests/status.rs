@@ -13,7 +13,8 @@ async fn private_local_status_route_returns_consensus_and_sync_state() {
         .expect("federation config")
         .member_id();
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &QuoteId::new()))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &QuoteId::new()))
         .await
         .expect("submit mint quote");
     let mut tx = state
@@ -103,10 +104,11 @@ async fn private_local_status_full_rows_replace_stale_cached_audit_digest() {
         federation_route_state_with_local_private().await;
     let local_member = local_private.member_id;
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &QuoteId::new()))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &QuoteId::new()))
         .await
         .expect("submit state captured by audit");
-    let checkpoint = recovery_checkpoint_for_state(&state, &public_config, None).await;
+    let checkpoint = recovery_checkpoint_for_state(&state.node, &public_config, None).await;
     let checkpoint_id = checkpoint.id().expect("audited checkpoint id");
     let cached_audit_digest = checkpoint.materialized_state_digest;
     let mut tx = state
@@ -124,10 +126,11 @@ async fn private_local_status_full_rows_replace_stale_cached_audit_digest() {
     tx.commit().await.expect("commit cached audit");
 
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &QuoteId::new()))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &QuoteId::new()))
         .await
         .expect("advance materialized state after audit");
-    let current_digest = materialized_state_digest(&state, &[])
+    let current_digest = materialized_state_digest(&state.node, &[])
         .await
         .expect("current materialized-state digest");
     assert_ne!(current_digest, cached_audit_digest);
@@ -186,12 +189,14 @@ async fn private_local_status_route_includes_unresolved_payment_observation_fing
     let local_member = local_private.member_id;
     let quote_id = QuoteId::new();
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &quote_id))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &quote_id))
         .await
         .expect("submit mint quote");
     state
+        .node
         .submit_federation_envelope(mint_payment_observation_envelope_for_member(
-            &state,
+            &state.node,
             &quote_id,
             1,
             1,
@@ -236,7 +241,7 @@ async fn private_local_status_route_includes_completed_operation_fingerprints() 
         .clone();
     let local_member = config.member_id();
     let quote_id = QuoteId::new();
-    let output = mint_output(&state, &quote_id);
+    let output = mint_output(&state.node, &quote_id);
     let mint_envelope = config
         .mint_operation(MintInput::Single(MintRequest {
             quote: quote_id.clone(),
@@ -247,14 +252,17 @@ async fn private_local_status_route_includes_completed_operation_fingerprints() 
     let mint_operation_id = mint_envelope.operation_id().expect("mint operation id");
 
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &quote_id))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &quote_id))
         .await
         .expect("submit mint quote");
     state
-        .submit_federation_envelope(paid_observation_envelope(&state, &quote_id))
+        .node
+        .submit_federation_envelope(paid_observation_envelope(&state.node, &quote_id))
         .await
         .expect("submit paid observation");
     state
+        .node
         .submit_federation_envelope(mint_envelope)
         .await
         .expect("submit mint issuance");
@@ -293,6 +301,7 @@ async fn private_local_status_route_reports_invalid_operation_alerts() {
         .member_id();
     for _ in 0..cdk_federation::FEDERATION_INVALID_OPERATION_ALERT_THRESHOLD {
         state
+            .node
             .record_federation_invalid_operation_alert(
                 cdk_federation::FederationInvalidOperationSource::auth_token(
                     "clear",
@@ -325,18 +334,25 @@ async fn private_local_status_route_reports_payment_observation_conflicts() {
         .member_id();
     let quote_id = QuoteId::new();
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &quote_id))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &quote_id))
         .await
         .expect("submit mint quote");
     state
+        .node
         .submit_federation_envelope(mint_payment_observation_envelope_for_member(
-            &state, &quote_id, 1, 1, "settled",
+            &state.node,
+            &quote_id,
+            1,
+            1,
+            "settled",
         ))
         .await
         .expect("submit first payment observation");
     state
+        .node
         .submit_federation_envelope(mint_payment_observation_envelope_for_member(
-            &state,
+            &state.node,
             &quote_id,
             2,
             2,
@@ -391,13 +407,19 @@ async fn private_local_status_route_reports_stale_payment_observations() {
     let local_member = local_private.member_id;
     let quote_id = QuoteId::new();
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &quote_id))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &quote_id))
         .await
         .expect("submit old mint quote");
 
     state
+        .node
         .submit_federation_envelope(mint_payment_observation_envelope_for_member(
-            &state, &quote_id, 1, 1, "settled",
+            &state.node,
+            &quote_id,
+            1,
+            1,
+            "settled",
         ))
         .await
         .expect("submit first payment observation");
@@ -442,6 +464,7 @@ async fn private_status_routes_read_persisted_journal_after_runtime_reset() {
     );
     let operation_id = envelope.operation_id().expect("operation id");
     state
+        .node
         .submit_federation_envelope(envelope)
         .await
         .expect("submit restore");
@@ -454,8 +477,8 @@ async fn private_status_routes_read_persisted_journal_after_runtime_reset() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].operation_id, operation_id);
 
-    reset_federation_runtime_journal(&mut state);
-    assert_eq!(consensus_operation_count(&state).await, 0);
+    reset_federation_runtime_journal(&mut state.node);
+    assert_eq!(consensus_operation_count(&state.node).await, 0);
 
     let status_request = signed_status_request(&public_config, &peer_private, local_member, 1);
     let status = post_status(State(state.clone()), Json(status_request))
@@ -577,10 +600,12 @@ async fn private_status_route_rejects_inbound_overflow_before_sequence_persisten
         .expect("federation config")
         .member_id();
     state
+        .node
         .federation
         .member_mut_for_test()
         .private_rest_admission = Arc::new(tokio::sync::Semaphore::new(1));
     let held_permit = state
+        .node
         .federation
         .private_rest_admission()
         .expect("admission")
@@ -622,7 +647,7 @@ async fn private_local_status_route_reports_lagging_sync_state() {
         .expect("federation config")
         .member_id();
     let peer_member = peer_private.member_id;
-    state.mark_federation_lagging(peer_member, 0, 3).await;
+    state.node.mark_federation_lagging(peer_member, 0, 3).await;
 
     let request = signed_status_request(&public_config, &peer_private, local_member, 1);
     let response = post_local_status(State(state), Json(request))
@@ -647,7 +672,7 @@ async fn private_local_status_route_reports_catching_up_sync_state() {
         .expect("federation config")
         .member_id();
     let peer_member = peer_private.member_id;
-    state.mark_federation_catching_up(peer_member).await;
+    state.node.mark_federation_catching_up(peer_member).await;
 
     let request = signed_status_request(&public_config, &peer_private, local_member, 1);
     let response = post_local_status(State(state), Json(request))
@@ -665,13 +690,14 @@ async fn private_local_status_route_reports_catching_up_sync_state() {
 async fn replay_readiness_does_not_override_a_newer_catching_up_state() {
     let (state, _, peer_private) = federation_route_state().await;
     state
+        .node
         .mark_federation_catching_up(peer_private.member_id)
         .await;
 
-    state.federation.mark_healthy_after_replay().await;
+    state.node.federation.mark_healthy_after_replay().await;
 
     assert_eq!(
-        state.federation_sync_status().await,
+        state.node.federation_sync_status().await,
         Some(cdk_federation::FederationSyncStatus::CatchingUp {
             peer: peer_private.member_id,
         })
@@ -683,18 +709,19 @@ async fn replay_readiness_does_not_override_a_newer_catching_up_state() {
 async fn catching_up_member_blocks_wallet_observer_and_broadcaster_work() {
     let (state, _, peer_private) = federation_route_state().await;
     state
+        .node
         .mark_federation_catching_up(peer_private.member_id)
         .await;
 
     assert!(
         cdk_federation::payments::observation::FederationPaymentObserver::default()
-            .run_round(&state)
+            .run_round(&state.node)
             .await
             .is_err()
     );
     assert!(
         cdk_federation::custody::broadcast::FederationTransactionBroadcaster::default()
-            .run_round(&state)
+            .run_round(&state.node)
             .await
             .is_err()
     );
@@ -716,6 +743,7 @@ async fn private_local_status_route_reports_redacted_halted_sync_state() {
         .expect("federation config")
         .member_id();
     state
+        .node
         .mark_federation_halted("digest mismatch token=operator-secret")
         .await;
 
@@ -736,18 +764,19 @@ async fn private_local_status_route_reports_redacted_halted_sync_state() {
 async fn startup_discards_transient_federation_sync_status() {
     let (state, _, peer_private) = federation_route_state().await;
     let peer_member = peer_private.member_id;
-    state.mark_federation_lagging(peer_member, 2, 5).await;
+    state.node.mark_federation_lagging(peer_member, 2, 5).await;
 
     let mut restarted = state.clone();
     restarted
+        .node
         .federation
         .set_sync_handle(Some(Arc::new(tokio::sync::Mutex::new(
             cdk_federation::FederationSyncState::for_aleph_bft(),
         ))));
-    restarted.restore_federation_startup_readiness().await;
+    restarted.node.restore_federation_startup_readiness().await;
 
     assert_eq!(
-        restarted.federation_sync_status().await,
+        restarted.node.federation_sync_status().await,
         Some(cdk_federation::FederationSyncStatus::AwaitingQuorum { operation_count: 0 })
     );
 }
@@ -758,15 +787,17 @@ async fn private_journal_route_pages_to_checkpoint_without_range_signing() {
         federation_route_state_with_local_private().await;
     let local_member = local_private.member_id;
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &QuoteId::new()))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &QuoteId::new()))
         .await
         .expect("first checkpoint operation");
     state
-        .submit_federation_envelope(mint_quote_envelope(&state, &QuoteId::new()))
+        .node
+        .submit_federation_envelope(mint_quote_envelope(&state.node, &QuoteId::new()))
         .await
         .expect("second checkpoint operation");
     let (checkpoint, _quorum) = recovery_checkpoint_quorum_for_state(
-        &state,
+        &state.node,
         &public_config,
         None,
         &[&local_private, &peer_private],
@@ -858,12 +889,13 @@ async fn private_journal_route_returns_whole_aleph_bft_finalized_item_units() {
         0,
         0,
         vec![
-            FederationConsensusItem::operation(mint_quote_envelope(&state, &first_quote_id)),
-            FederationConsensusItem::operation(mint_quote_envelope(&state, &second_quote_id)),
+            FederationConsensusItem::operation(mint_quote_envelope(&state.node, &first_quote_id)),
+            FederationConsensusItem::operation(mint_quote_envelope(&state.node, &second_quote_id)),
         ],
     )
     .expect("two-item AlephBFT unit");
     state
+        .node
         .apply_federation_aleph_bft_finalized_unit(unit)
         .await
         .expect("apply AlephBFT unit");
@@ -924,7 +956,7 @@ async fn private_journal_route_aligns_claims_with_duplicate_finalized_items() {
         &mnemonic.to_seed_normalized(""),
     )
     .await;
-    let envelope = mint_quote_envelope(&state, &QuoteId::new());
+    let envelope = mint_quote_envelope(&state.node, &QuoteId::new());
     let unit = FederationAlephBftUnitPayload::new(
         public_config.federation_id,
         peer_private.member_id,
@@ -937,6 +969,7 @@ async fn private_journal_route_aligns_claims_with_duplicate_finalized_items() {
     )
     .expect("duplicate-operation unit");
     state
+        .node
         .apply_federation_aleph_bft_finalized_unit(unit)
         .await
         .expect("apply duplicate-operation unit");
@@ -987,7 +1020,7 @@ async fn finalized_item_catch_up_pages_mixed_suffix_without_count_mismatch() {
     // operation; unit 2 carries only another duplicate. Six finalized items
     // reconstruct two journal entries, so any one-to-one page alignment
     // assumption produces the reported count mismatch.
-    let accepted_a = mint_quote_envelope(&state, &QuoteId::new());
+    let accepted_a = mint_quote_envelope(&state.node, &QuoteId::new());
     let invalid_barrier =
         FederationRecoveryBarrier::new(public_config.federation_id, 0, None, u64::MAX)
             .expect("out-of-position recovery barrier");
@@ -1008,7 +1041,7 @@ async fn finalized_item_catch_up_pages_mixed_suffix_without_count_mismatch() {
         ],
     )
     .expect("mixed unit");
-    let accepted_b = mint_quote_envelope(&state, &QuoteId::new());
+    let accepted_b = mint_quote_envelope(&state.node, &QuoteId::new());
     let unit_one = FederationAlephBftUnitPayload::new(
         public_config.federation_id,
         peer_private.member_id,
@@ -1027,6 +1060,7 @@ async fn finalized_item_catch_up_pages_mixed_suffix_without_count_mismatch() {
     .expect("duplicate-only unit");
     for unit in [unit_zero, unit_one, unit_two] {
         state
+            .node
             .apply_federation_aleph_bft_finalized_unit(unit)
             .await
             .expect("apply finalized unit");
@@ -1341,18 +1375,20 @@ async fn submit_observer_test_melt(
     let quote_envelope =
         melt_quote_operation_with_lookup_id(&config, quote_id.clone(), request, request_lookup_id);
     state
+        .node
         .submit_federation_envelope(quote_envelope)
         .await
         .expect("submit melt quote");
 
     let proofs = vec![
-        proof_for_amount(state, 1, &format!("{label}-one")),
-        proof_for_amount(state, 1, &format!("{label}-two")),
+        proof_for_amount(&state.node, 1, &format!("{label}-one")),
+        proof_for_amount(&state.node, 1, &format!("{label}-two")),
     ];
     let melt_envelope = config
         .melt_operation(cdk::nuts::MeltRequest::new(quote_id, proofs, None))
         .expect("melt operation");
     state
+        .node
         .submit_federation_envelope(melt_envelope)
         .await
         .expect("submit melt");
@@ -1406,7 +1442,7 @@ async fn poisoned_melt_quote_cannot_starve_observer_round() {
     // pending rather than being translated into a terminal failure.
     let observer = cdk_federation::payments::observation::FederationPaymentObserver::default();
     let submitted = observer
-        .run_round(&state)
+        .run_round(&state.node)
         .await
         .expect("poisoned quote must not abort the observer round");
     assert!(submitted >= 1, "healthy quote must be observed");

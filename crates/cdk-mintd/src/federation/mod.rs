@@ -40,6 +40,43 @@ use crate::cli::{CLIArgs, FederationCommand};
 #[cfg(feature = "iroh")]
 use crate::{config as mint_config, iroh_runtime};
 
+/// Federation-specific database handles carried alongside the standalone mint database.
+pub(crate) struct FederationDatabases {
+    #[cfg(feature = "federation-bark")]
+    bark_store: cdk_federation_bark::DynFederationBarkStore,
+}
+
+impl FederationDatabases {
+    #[cfg(feature = "federation-bark")]
+    pub(crate) fn from_db<DB>(db: &std::sync::Arc<DB>) -> Self
+    where
+        DB: cdk_federation_bark::FederationBarkStore + Send + Sync + 'static,
+    {
+        Self {
+            bark_store: db.clone(),
+        }
+    }
+
+    #[cfg(not(feature = "federation-bark"))]
+    pub(crate) fn from_db<DB>(_db: &std::sync::Arc<DB>) -> Self {
+        Self {}
+    }
+
+    pub(crate) fn apply_to_builder(
+        self,
+        mint_builder: cdk::mint::MintBuilder,
+    ) -> cdk::mint::MintBuilder {
+        #[cfg(feature = "federation-bark")]
+        {
+            mint_builder.with_federation_bark_store(self.bark_store)
+        }
+        #[cfg(not(feature = "federation-bark"))]
+        {
+            mint_builder
+        }
+    }
+}
+
 pub(crate) async fn run_command(args: &CLIArgs, command: &FederationCommand) -> Result<()> {
     match command {
         FederationCommand::AuditCheckpoint(audit) => {

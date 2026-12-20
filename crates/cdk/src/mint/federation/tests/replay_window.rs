@@ -1321,13 +1321,15 @@ async fn seed_bark_spendable_and_cosigned_send() -> BarkForgedCertFixture {
         tx.add_federation_journal_entry(&melt_entry)
             .await
             .expect("add melt entry");
-        let mut saga = cdk_common::mint::Saga::new_melt(
+        let saga = cdk_common::mint::Saga::new_melt(
             saga_id,
             cdk_common::mint::MeltSagaState::PaymentAttempted,
             quote_id.to_string(),
         );
-        saga.federation_operation_id = Some(melt_entry.operation_id.to_string());
         tx.add_saga(&saga).await.expect("add melt saga");
+        tx.set_federation_saga_link(&saga.operation_id, &melt_entry.operation_id)
+            .await
+            .expect("link melt saga");
         tx.commit().await.expect("commit melt quote");
     }
 

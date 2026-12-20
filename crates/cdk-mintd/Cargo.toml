@@ -28,7 +28,7 @@ redis = ["cdk-axum/redis"]
 prometheus = ["cdk/prometheus", "dep:cdk-prometheus", "cdk-sqlite?/prometheus", "cdk-axum/prometheus", "cdk-federation?/prometheus"]
 info-page = ["cdk-axum/info-page"]
 iroh = ["cdk/iroh", "cdk-axum/iroh", "dep:cdk-iroh", "cdk-iroh/server", "cdk-federation?/iroh"]
-federation = ["cdk/federation", "cdk-common/federation", "cdk-axum/federation", "dep:cdk-federation", "cdk-sqlite?/federation", "cdk-postgres?/federation"]
+federation = ["cdk/federation", "cdk-common/federation", "cdk-axum/federation", "dep:cdk-federation", "cdk-sqlite?/federation", "cdk-postgres?/federation", "cdk-prometheus?/federation"]
 # Federated on-chain payments are independent from the base consensus runtime.
 federation-bdk = ["federation", "bdk", "cdk-axum/federation-bdk", "cdk-federation/federation-bdk"]
 # Federated Bark is deliberately separate so ordinary federation builds do not

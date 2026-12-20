@@ -38,8 +38,8 @@ use super::helpers::{
     federation_share_signatures, melt_quote_request_string, mint_input_from_federation_request,
     mint_request_from_input, quote_id_from_federation, validate_payment_method_name,
 };
+use super::melt::ensure_melt_quote_matches_request;
 use crate::mint::keysets::federated_keyset_to_mint_keyset_info;
-use crate::mint::melt::ensure_melt_quote_matches_request;
 use crate::mint::verification::{validate_proof_content_bounds, KeysetView};
 use crate::mint::{Mint, MintInput};
 

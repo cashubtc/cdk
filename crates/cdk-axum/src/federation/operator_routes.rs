@@ -42,11 +42,13 @@ where
     let verified = admit_private_request(state, payload, kind).await?;
     validate(&payload.payload).map_err(federation_error_response)?;
     state
+        .node
         .ensure_federation_ready_for_authoritative_read()
         .await
         .map_err(cdk_error_response)?;
     let response = execute().await.map_err(cdk_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     Ok(Json(response))
@@ -63,7 +65,11 @@ pub(super) async fn post_wallet_transaction_status(
         &payload,
         FederationRestMessageKind::WalletTransactionStatus,
         FederationWalletTransactionRequest::validate,
-        || state.wallet_transaction_status(payload.payload.proposal_id),
+        || {
+            state
+                .node
+                .wallet_transaction_status(payload.payload.proposal_id)
+        },
     )
     .await
 }
@@ -79,7 +85,7 @@ pub(super) async fn post_wallet_rebroadcast(
         &payload,
         FederationRestMessageKind::WalletRebroadcast,
         FederationWalletTransactionRequest::validate,
-        || state.wallet_rebroadcast(payload.payload.proposal_id),
+        || state.node.wallet_rebroadcast(payload.payload.proposal_id),
     )
     .await
 }
@@ -95,7 +101,7 @@ pub(super) async fn post_bark_reconcile(
         &payload,
         FederationRestMessageKind::ApplicationReconcile,
         |request| request.validate(),
-        || state.bark_reconcile(),
+        || state.node.bark_reconcile(),
     )
     .await
 }
@@ -111,7 +117,7 @@ pub(super) async fn post_bark_action_retry(
         &payload,
         FederationRestMessageKind::ApplicationActionRetry,
         |request| request.validate(),
-        || state.bark_retry_action(payload.payload.action_id),
+        || state.node.bark_retry_action(payload.payload.action_id),
     )
     .await
 }
@@ -127,7 +133,7 @@ pub(super) async fn post_bark_recovery_address(
         &payload,
         FederationRestMessageKind::ApplicationWalletAddress,
         FederationBarkRecoveryAddressRequest::validate,
-        || state.bark_recovery_address(&payload.payload),
+        || state.node.bark_recovery_address(&payload.payload),
     )
     .await
 }

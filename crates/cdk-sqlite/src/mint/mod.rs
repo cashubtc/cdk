@@ -1186,7 +1186,17 @@ mod test {
             .into_iter()
             .map(|row| text_column(&row, 1))
             .collect::<BTreeSet<_>>();
-        assert!(saga_columns.contains("federation_operation_id"));
+        assert!(!saga_columns.contains("federation_operation_id"));
+        let saga_link_columns = query("PRAGMA table_info(federation_saga_links)")
+            .expect("federation saga links column query")
+            .fetch_all(&*conn)
+            .await
+            .expect("federation saga links column rows")
+            .into_iter()
+            .map(|row| text_column(&row, 1))
+            .collect::<BTreeSet<_>>();
+        assert!(saga_link_columns.contains("saga_operation_id"));
+        assert!(saga_link_columns.contains("federation_operation_id"));
 
         drop(conn);
         drop(pool);

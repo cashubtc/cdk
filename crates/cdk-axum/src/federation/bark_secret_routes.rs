@@ -29,6 +29,7 @@ pub async fn post_bark_receive_secret(
     let kind = FederationRestMessageKind::ApplicationSecretPrepare;
     let verified = admit_private_request(&state, &payload, kind).await?;
     state
+        .node
         .ensure_federation_ready_for_authoritative_read()
         .await
         .map_err(bark_secret_unavailable_response)?;
@@ -37,6 +38,7 @@ pub async fn post_bark_receive_secret(
     let private_config = runtime_config.private_config().clone();
     let federation_id = runtime_config.federation_id();
     let store = state
+        .node
         .federation
         .bark_receive_secrets()
         .ok_or_else(bark_secret_store_unavailable_response)?;
@@ -95,6 +97,7 @@ pub async fn post_bark_receive_secret(
     .map_err(|_| bark_secret_store_unavailable_response())?
     .map_err(bark_secret_request_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     sign_federation_response(&state, &verified, kind, acknowledgement)
@@ -108,6 +111,7 @@ pub async fn post_bark_evidence_attestation(
     let kind = FederationRestMessageKind::ApplicationEvidenceAttestation;
     let verified = admit_private_request(&state, &payload, kind).await?;
     state
+        .node
         .ensure_federation_ready_for_authoritative_read()
         .await
         .map_err(bark_secret_unavailable_response)?;
@@ -147,6 +151,7 @@ pub async fn post_bark_evidence_attestation(
     let collector_fallback_round = u32::try_from(collector_fallback_round)
         .map_err(|_| bark_secret_store_unavailable_response())?;
     let store = state
+        .node
         .federation
         .bark_receive_secrets()
         .ok_or_else(bark_secret_store_unavailable_response)?;
@@ -165,6 +170,7 @@ pub async fn post_bark_evidence_attestation(
     )
     .map_err(federation_error_response)?;
     state
+        .node
         .record_federation_sequence(kind, verified.sender(), verified.sequence())
         .await;
     let response = sign_federation_response(&state, &verified, kind, response_payload)?;
@@ -173,6 +179,7 @@ pub async fn post_bark_evidence_attestation(
     if let Ok(quote) = quote {
         let wake_state = state.clone();
         state
+            .node
             .federation
             .tasks
             .spawn("Bark evidence wake", false, async move {

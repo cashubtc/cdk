@@ -18,13 +18,14 @@ pub(super) async fn post_status(
     let verified =
         admit_private_request(&state, &payload, FederationRestMessageKind::Status).await?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::Status,
             verified.sender(),
             verified.sequence(),
         )
         .await;
-    let peer_status = cdk_federation::local_peer_status(&state)
+    let peer_status = cdk_federation::local_peer_status(&state.node)
         .await
         .map_err(anyhow_response)?;
     Ok(Json(peer_status))
@@ -38,6 +39,7 @@ pub(super) async fn post_local_status(
     let verified =
         admit_private_request(&state, &payload, FederationRestMessageKind::Status).await?;
     state
+        .node
         .record_federation_sequence(
             FederationRestMessageKind::Status,
             verified.sender(),
@@ -45,6 +47,7 @@ pub(super) async fn post_local_status(
         )
         .await;
     let response = state
+        .node
         .local_status_response(payload.payload.include_materialized_rows)
         .await
         .map_err(anyhow_response)?;
