@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use cdk_common::database::mint::Acquired;
 use cdk_common::database::{self, Error, MintProofsDatabase};
 use cdk_common::mint::{Operation, ProofsWithState};
+use cdk_common::nuts::Witness;
 use cdk_common::quote_id::QuoteId;
 use cdk_common::secret::Secret;
 use cdk_common::util::unix_time;
@@ -45,6 +46,11 @@ where
     .collect::<Result<HashMap<_, _>, _>>()
 }
 
+/// Parse a stored witness by its proof's keyset version
+fn parse_stored_witness(witness: Option<String>, keyset_id: &Id) -> Option<Witness> {
+    witness.and_then(|w| Witness::from_stored_json(&w, keyset_id).ok())
+}
+
 pub(super) fn sql_row_to_proof(row: Vec<Column>) -> Result<Proof, Error> {
     unpack_into!(
         let (
@@ -60,12 +66,13 @@ pub(super) fn sql_row_to_proof(row: Vec<Column>) -> Result<Proof, Error> {
     let keyset_id = column_as_string!(keyset_id, Id::from_str);
     Ok(Proof {
         amount: Amount::from(amount),
+        keyset_id,
         secret: column_as_string!(secret, Secret::from_str),
         c: column_as_point(&c, &keyset_id)?,
-        keyset_id,
-        witness: column_as_nullable_string!(witness).and_then(|w| serde_json::from_str(&w).ok()),
+        witness: parse_stored_witness(column_as_nullable_string!(witness), &keyset_id),
         dleq: None,
         p2pk_e: None,
+        spend_info: None,
     })
 }
 
@@ -80,18 +87,18 @@ pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, St
     let state = column_as_nullable_string!(state)
         .and_then(|s| State::from_str(&s).ok())
         .unwrap_or(State::Pending);
-    let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
 
+    let keyset_id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
     Ok((
         Proof {
             amount: Amount::from(amount),
+            keyset_id,
             secret: column_as_string!(secret, Secret::from_str),
             c: column_as_point(&c, &keyset_id)?,
-            keyset_id,
-            witness: column_as_nullable_string!(witness)
-                .and_then(|w| serde_json::from_str(&w).ok()),
+            witness: parse_stored_witness(column_as_nullable_string!(witness), &keyset_id),
             dleq: None,
             p2pk_e: None,
+            spend_info: None,
         },
         state,
     ))
