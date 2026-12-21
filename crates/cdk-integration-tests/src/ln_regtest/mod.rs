@@ -1,7 +1,6 @@
 pub mod bitcoin_client;
 pub mod bitcoind;
 pub mod cln;
-pub mod hex;
 pub mod lnd;
 
 pub mod ln_client;

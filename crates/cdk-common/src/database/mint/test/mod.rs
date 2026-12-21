@@ -351,6 +351,7 @@ macro_rules! mint_db_test {
             add_and_find_proofs,
             add_duplicate_proofs,
             kvstore_functionality,
+            kvstore_compare_and_swap,
             kvstore_write_if_absent,
             kvstore_write_if_equals,
             add_mint_quote,
