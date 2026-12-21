@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use cashu::BlindedMessage;
+use cashu::{BlindedMessage, ProofId};
 use serde::{Deserialize, Serialize};
 
 use crate::{Amount, Error};
@@ -54,6 +54,10 @@ pub struct ReceiveOperationData {
     /// we can use these to query the mint for signatures and reconstruct proofs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blinded_messages: Option<Vec<BlindedMessage>>,
+    /// Input proof Ys in exact swap-request order, so v3 transcript replay
+    /// preserves the signed input order across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_ys: Vec<ProofId>,
 }
 
 impl fmt::Debug for ReceiveOperationData {
@@ -67,6 +71,7 @@ impl fmt::Debug for ReceiveOperationData {
                 "blinded_message_count",
                 &self.blinded_messages.as_ref().map(Vec::len),
             )
+            .field("input_ys_count", &self.input_ys.len())
             .finish()
     }
 }
@@ -93,6 +98,7 @@ mod tests {
             counter_end: Some(5),
             amount: Some(Amount::from(1)),
             blinded_messages: None,
+            input_ys: Vec::new(),
         };
 
         let data_debug = format!("{data:?}");

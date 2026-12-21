@@ -388,7 +388,16 @@ impl<'a> MeltSaga<'a, Initial> {
         // loaded before taking this lock, so no network request holds it.
         let selection_guard = self.wallet.proof_selection_lock.lock().await;
 
-        let (available_proofs, derivation_indices) = self.wallet.selectable_proofs(None).await?;
+        let (mut available_proofs, derivation_indices) =
+            self.wallet.selectable_proofs(None).await?;
+
+        // Exclude v3 proofs whose signing key is unavailable in this wallet so
+        // automatic melt selects spendable proofs instead of failing after
+        // reservation.
+        available_proofs = self
+            .wallet
+            .filter_spendable_v3_proofs(available_proofs, &derivation_indices, &[])
+            .await?;
 
         let exact_input_proofs = Wallet::select_proofs_with_derivation_indices(
             inputs_needed_amount,
@@ -452,6 +461,11 @@ impl<'a> MeltSaga<'a, Initial> {
             )
             .await;
 
+            let wallet_keys = self.wallet.wallet_and_caller_signing_keys(&[]).await?;
+            let v3_signing_keys = self
+                .wallet
+                .resolve_v3_input_keys(&exact_input_proofs, &wallet_keys)
+                .await?;
             return Ok(MeltSaga {
                 wallet: self.wallet,
                 compensations: std::mem::take(&mut self.compensations),
@@ -464,6 +478,7 @@ impl<'a> MeltSaga<'a, Initial> {
                     input_fee,
                     input_fee_without_swap: input_fee,
                     keyset_policy,
+                    v3_signing_keys,
                     saga,
                 },
             });
@@ -569,6 +584,12 @@ impl<'a> MeltSaga<'a, Initial> {
         )
         .await;
 
+        let wallet_keys = self.wallet.wallet_and_caller_signing_keys(&[]).await?;
+        let v3_signing_keys = self
+            .wallet
+            .resolve_v3_input_keys(&proofs_to_swap, &wallet_keys)
+            .await?;
+
         let input_fee_without_swap = swap_fee;
 
         Ok(MeltSaga {
@@ -583,6 +604,7 @@ impl<'a> MeltSaga<'a, Initial> {
                 input_fee,
                 input_fee_without_swap,
                 keyset_policy,
+                v3_signing_keys,
                 saga,
             },
         })
@@ -593,7 +615,7 @@ impl<'a> MeltSaga<'a, Initial> {
     /// Uses the provided proofs directly without automatic proof selection.
     /// The caller must ensure the proofs cover the quote amount plus fee reserve.
     ///
-    /// P2PK/HTLC-locked proofs are signed with `options.p2pk_signing_keys` plus
+    /// P2PK/HTLC-locked proofs are signed with `options.signing_keys` plus
     /// any signing keys known to the wallet, and HTLC preimages from
     /// `options.preimages` are attached, before the proofs are reserved.
     /// SIG_ALL-locked proofs are rejected.
@@ -629,21 +651,31 @@ impl<'a> MeltSaga<'a, Initial> {
 
         crate::wallet::util::add_htlc_preimages(&mut proofs, &options.preimages)?;
 
+        // v3 inputs sign the melt transcript at confirmation. Resolve every v3
+        // input's signing key in memory now (merging wallet-stored keys with
+        // caller-supplied keys) without mutating `proof.spend_info`, so an
+        // E-derived key is never persisted onto a proof (NUT-10).
+        let all_signing_keys = self
+            .wallet
+            .wallet_and_caller_signing_keys(&options.signing_keys)
+            .await?;
+        let v3_signing_keys = self
+            .wallet
+            .resolve_v3_input_keys(&proofs, &all_signing_keys)
+            .await?;
+
         // Sign with the caller's keys plus any wallet-known signing keys,
         // mirroring how the receive path resolves keys. Signing happens at
         // prepare so reserved proofs are persisted with their witnesses and
         // crash recovery can rebuild the melt request.
-        let signing_keys = crate::wallet::util::merge_keyring_keys(
-            self.wallet,
-            &proofs,
-            &options.p2pk_signing_keys,
-        )
-        .await?;
+        let signing_keys =
+            crate::wallet::util::merge_keyring_keys(self.wallet, &proofs, &options.signing_keys)
+                .await?;
         crate::wallet::util::sign_proofs(&mut proofs, &signing_keys)?;
         crate::wallet::util::verify_locked_proofs(&proofs)?;
 
         match self
-            .prepare_with_proofs_inner(quote_id, proofs, options)
+            .prepare_with_proofs_inner(quote_id, proofs, options, v3_signing_keys)
             .await
         {
             Ok(prepared) => Ok(prepared),
@@ -665,6 +697,7 @@ impl<'a> MeltSaga<'a, Initial> {
         quote_id: &str,
         proofs: Proofs,
         options: MeltPrepareOptions,
+        v3_signing_keys: crate::wallet::nutroot::V3Keys,
     ) -> Result<MeltSaga<'a, Prepared>, Error> {
         let quote_info = self.load_quote(quote_id).await?;
 
@@ -785,6 +818,7 @@ impl<'a> MeltSaga<'a, Initial> {
                 input_fee,
                 input_fee_without_swap: input_fee,
                 keyset_policy: self.state_data.keyset_policy,
+                v3_signing_keys,
                 saga,
             },
         })
@@ -822,9 +856,24 @@ impl<'a> MeltSaga<'a, Prepared> {
                 input_fee,
                 input_fee_without_swap,
                 keyset_policy: Default::default(),
+                v3_signing_keys: Default::default(),
                 saga,
             },
         }
+    }
+
+    /// Attach ephemeral in-memory v3 input signing keys resolved during prepare.
+    pub(crate) fn with_v3_signing_keys(
+        mut self,
+        v3_signing_keys: crate::wallet::nutroot::V3Keys,
+    ) -> Self {
+        self.state_data.v3_signing_keys = v3_signing_keys;
+        self
+    }
+
+    /// Ephemeral in-memory v3 input signing keys resolved during prepare.
+    pub(crate) fn v3_signing_keys(&self) -> &crate::wallet::nutroot::V3Keys {
+        &self.state_data.v3_signing_keys
     }
 
     /// Get the operation ID
@@ -958,15 +1007,46 @@ impl<'a> MeltSaga<'a, Prepared> {
                     target_swap_amount
                 );
 
+                let mut resolved_keys = self.state_data.v3_signing_keys.clone();
+                let missing_swap: Proofs = self
+                    .state_data
+                    .proofs_to_swap
+                    .iter()
+                    .filter(|proof| {
+                        proof.keyset_id.get_version()
+                            == cdk_common::nuts::nut02::KeySetVersion::Version02
+                            && proof
+                                .secret
+                                .v3_point()
+                                .map_or(true, |point| !resolved_keys.contains_key(&point))
+                    })
+                    .cloned()
+                    .collect();
+                if !missing_swap.is_empty() {
+                    let wallet_keys = self.wallet.wallet_and_caller_signing_keys(&[]).await?;
+                    resolved_keys.extend(
+                        self.wallet
+                            .resolve_v3_input_keys(&missing_swap, &wallet_keys)
+                            .await?,
+                    );
+                }
+                let v3_spends: crate::wallet::nutroot::V3Spends = resolved_keys
+                    .into_iter()
+                    .map(|(point, key)| (point, crate::wallet::nutroot::V3Spend::KeyPath(key)))
+                    .collect();
+
                 if let Some(swapped) = self
                     .wallet
-                    .swap_no_reserve(
+                    .swap_no_reserve_with_v3_spends(
+                        self.state_data.operation_id,
                         Some(target_swap_amount),
                         SplitTarget::None,
                         self.state_data.proofs_to_swap.clone(),
                         None,
                         false,
                         false,
+                        None,
+                        v3_spends,
                     )
                     .await?
                 {
@@ -1133,6 +1213,7 @@ impl<'a> MeltSaga<'a, Prepared> {
                 operation_id,
                 quote: quote_info,
                 final_proofs,
+                v3_signing_keys: self.state_data.v3_signing_keys,
                 premint_secrets,
             },
         })
@@ -1200,7 +1281,7 @@ impl<'a> MeltSaga<'a, MeltRequested> {
     /// Execute the melt request with async support.
     #[instrument(skip_all)]
     pub async fn execute_async(
-        self,
+        mut self,
         metadata: HashMap<String, String>,
     ) -> Result<MeltSagaResult<'a>, Error> {
         let operation_id = self.state_data.operation_id;
@@ -1223,11 +1304,61 @@ impl<'a> MeltSaga<'a, MeltRequested> {
         )
         .prefer_async(true);
 
-        let request = if quote_info.payment_method == PaymentMethod::Known(KnownMethod::Onchain) {
+        let mut request = if quote_info.payment_method == PaymentMethod::Known(KnownMethod::Onchain)
+        {
             request.fee_index(quote_info.fee_index.ok_or(Error::InvalidPaymentRequest)?)
         } else {
             request
         };
+
+        // v3 inputs sign the melt transcript, whose melt quote output binds
+        // the quote amount plus the selected fee reserve.
+        if request
+            .inputs()
+            .iter()
+            .any(|p| p.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02)
+        {
+            let signed = async {
+                // Start with ephemeral keys resolved at prepare time (never
+                // persisted onto proofs), then derive any remaining inputs
+                // (e.g. own seed-derived or freshly swapped proofs).
+                let mut keys = self.state_data.v3_signing_keys.clone();
+                let missing: Proofs = self
+                    .state_data
+                    .final_proofs
+                    .iter()
+                    .filter(|proof| {
+                        proof.keyset_id.get_version()
+                            == cdk_common::nuts::nut02::KeySetVersion::Version02
+                            && proof
+                                .secret
+                                .v3_point()
+                                .map_or(true, |point| !keys.contains_key(&point))
+                    })
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    let wallet_keys = self.wallet.wallet_and_caller_signing_keys(&[]).await?;
+                    keys.extend(
+                        self.wallet
+                            .resolve_v3_input_keys(&missing, &wallet_keys)
+                            .await?,
+                    );
+                }
+                let quote_amount = quote_info
+                    .amount
+                    .checked_add(quote_info.fee_reserve)
+                    .ok_or(Error::AmountOverflow)?;
+                let transaction = request.transaction(quote_amount)?;
+                Wallet::sign_v3_inputs(&transaction, request.inputs_mut(), &keys)
+            }
+            .await;
+            if let Err(err) = signed {
+                tracing::error!("Failed to sign v3 melt inputs: {}", err);
+                execute_compensations(&mut self.compensations).await?;
+                return Err(err);
+            }
+        }
 
         let melt_result = self
             .wallet
@@ -1756,7 +1887,7 @@ mod tests {
             &quote_id,
             vec![proof],
             MeltPrepareOptions {
-                p2pk_signing_keys: vec![signing_key],
+                signing_keys: vec![signing_key],
                 ..Default::default()
             },
         )
@@ -1833,7 +1964,7 @@ mod tests {
                 &quote_id,
                 vec![proof],
                 MeltPrepareOptions {
-                    p2pk_signing_keys: vec![signing_key],
+                    signing_keys: vec![signing_key],
                     ..Default::default()
                 },
             )

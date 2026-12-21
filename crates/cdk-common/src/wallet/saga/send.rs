@@ -1,6 +1,7 @@
 //! Send saga types
 
 use core::fmt;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +43,7 @@ impl std::str::FromStr for SendSagaState {
 }
 
 /// Operation-specific data for Send operations
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendOperationData {
     /// Target amount to send
     pub amount: Amount,
@@ -56,6 +57,15 @@ pub struct SendOperationData {
     pub token: Option<String>,
     /// Proofs being sent
     pub proofs: Option<Proofs>,
+    /// Whether the memo should be embedded in the outgoing token.
+    #[serde(default)]
+    pub include_memo: bool,
+    /// Total outgoing send fee (`swap_fee + send_fee`) recorded at prepare time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<Amount>,
+    /// Caller-supplied transaction metadata persisted for crash recovery.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub metadata: HashMap<String, String>,
 }
 
 impl fmt::Debug for SendOperationData {
@@ -63,6 +73,9 @@ impl fmt::Debug for SendOperationData {
         f.debug_struct("SendOperationData")
             .field("amount", &self.amount)
             .field("memo", &self.memo)
+            .field("include_memo", &self.include_memo)
+            .field("fee", &self.fee)
+            .field("metadata", &self.metadata)
             .field("counter_start", &self.counter_start)
             .field("counter_end", &self.counter_end)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
@@ -101,6 +114,7 @@ mod tests {
             counter_end: None,
             token: Some(TOKEN_MARKER.to_string()),
             proofs: Some(vec![proof]),
+            ..Default::default()
         };
 
         let debug_output = format!("{data:?}");

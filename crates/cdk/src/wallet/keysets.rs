@@ -276,6 +276,132 @@ impl Wallet {
         self.keyset_snapshot(policy, false).await?.active_keyset
     }
 
+    /// Select the cheapest active keyset compatible with the requested locking
+    /// family.
+    ///
+    /// - `has_nutroot && !has_nut10`: prefers active v3 (`Version02`) keysets
+    ///   before ranking by fee.
+    /// - `has_nut10 && !has_nutroot`: prefers active pre-v3 (non-`Version02`)
+    ///   keysets before ranking by fee.
+    /// - Both or neither: selects the cheapest active keyset of any family.
+    pub(crate) fn select_active_keyset_for_lock<I>(
+        keysets: I,
+        has_nut10: bool,
+        has_nutroot: bool,
+    ) -> Result<KeySet, Error>
+    where
+        I: IntoIterator<Item = KeySet>,
+    {
+        let mut saw_active = false;
+        let active: Vec<KeySet> = keysets
+            .into_iter()
+            .filter(|k| {
+                if k.active.unwrap_or(false) {
+                    saw_active = true;
+                    !k.is_expired()
+                } else {
+                    false
+                }
+            })
+            .collect();
+        if active.is_empty() {
+            return Err(if saw_active {
+                Error::ExpiredKeyset
+            } else {
+                Error::NoActiveKeyset
+            });
+        }
+
+        let family_match = match (has_nut10, has_nutroot) {
+            (false, true) => active
+                .iter()
+                .filter(|k| k.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02)
+                .min_by_key(|k| k.input_fee_ppk)
+                .cloned(),
+            (true, false) => active
+                .iter()
+                .filter(|k| k.id.get_version() != crate::nuts::nut02::KeySetVersion::Version02)
+                .min_by_key(|k| k.input_fee_ppk)
+                .cloned(),
+            _ => None,
+        };
+
+        if let Some(keyset) = family_match {
+            return Ok(keyset);
+        }
+
+        active
+            .into_iter()
+            .min_by_key(|k| k.input_fee_ppk)
+            .ok_or(Error::NoActiveKeyset)
+    }
+
+    /// Select the cheapest active unexpired [`KeySetInfo`] compatible with the
+    /// requested locking family.
+    pub(crate) fn select_active_keyset_info_for_lock<'a, I>(
+        keysets: I,
+        has_nut10: bool,
+        has_nutroot: bool,
+    ) -> Result<&'a KeySetInfo, Error>
+    where
+        I: IntoIterator<Item = &'a KeySetInfo>,
+    {
+        let mut saw_active = false;
+        let active: Vec<&'a KeySetInfo> = keysets
+            .into_iter()
+            .filter(|k| {
+                if k.active {
+                    saw_active = true;
+                    !k.is_expired()
+                } else {
+                    false
+                }
+            })
+            .collect();
+        if active.is_empty() {
+            return Err(if saw_active {
+                Error::ExpiredKeyset
+            } else {
+                Error::NoActiveKeyset
+            });
+        }
+
+        let family_match = match (has_nut10, has_nutroot) {
+            (false, true) => active
+                .iter()
+                .copied()
+                .filter(|k| k.id.get_version() == crate::nuts::nut02::KeySetVersion::Version02)
+                .min_by_key(|k| k.input_fee_ppk),
+            (true, false) => active
+                .iter()
+                .copied()
+                .filter(|k| k.id.get_version() != crate::nuts::nut02::KeySetVersion::Version02)
+                .min_by_key(|k| k.input_fee_ppk),
+            _ => None,
+        };
+
+        if let Some(keyset) = family_match {
+            return Ok(keyset);
+        }
+
+        active
+            .into_iter()
+            .min_by_key(|k| k.input_fee_ppk)
+            .ok_or(Error::NoActiveKeyset)
+    }
+
+    /// Get the cheapest active keyset compatible with the requested locking
+    /// family using a specific [`KeysetLoadPolicy`].
+    pub(crate) async fn active_keyset_for_lock_with_policy(
+        &self,
+        has_nut10: bool,
+        has_nutroot: bool,
+        policy: KeysetLoadPolicy,
+    ) -> Result<KeySet, Error> {
+        let keysets = self.keysets(policy).await?;
+        Self::select_active_keyset_for_lock(keysets, has_nut10, has_nutroot)
+    }
+
     /// Run an operation and retry once if the mint rejects it with
     /// [`Error::InactiveKeyset`] or [`Error::ExpiredKeyset`], refreshing the
     /// keyset cache before the second attempt.

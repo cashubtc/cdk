@@ -88,7 +88,12 @@ pub async fn check_requests(wallet_repository: &WalletRepository) -> Result<()> 
                             let wallet =
                                 get_or_create_wallet(wallet_repository, &mint_url, &unit).await?;
 
-                            match wallet.receive(&token_str, ReceiveOptions::default()).await {
+                            // The stored request's lock stays authoritative.
+                            let options = ReceiveOptions {
+                                payment_request_lock: info.payment_request_lock.clone(),
+                                ..Default::default()
+                            };
+                            match wallet.receive(&token_str, options).await {
                                 Ok(amount) => {
                                     if amount > cdk::Amount::ZERO {
                                         println!("Received {} from request {}", amount, key);

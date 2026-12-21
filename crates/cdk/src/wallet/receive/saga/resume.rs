@@ -87,7 +87,10 @@ impl Wallet {
         saga_id: &uuid::Uuid,
         data: &ReceiveOperationData,
     ) -> Result<RecoveryAction, Error> {
-        let pending_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
+        let pending_proofs = crate::wallet::recovery::order_proofs_by_ys(
+            self.localstore.get_reserved_proofs(saga_id).await?,
+            &data.input_ys,
+        );
 
         if pending_proofs.is_empty() {
             tracing::warn!(
@@ -151,8 +154,8 @@ impl Wallet {
             .await?;
         }
 
-        if let Some(new_proofs) = self
-            .try_replay_swap_request(
+        let replay_ambiguous = match self
+            .try_replay_swap_request_outcome(
                 saga_id,
                 "Receive",
                 data.blinded_messages.as_deref(),
@@ -162,16 +165,20 @@ impl Wallet {
             )
             .await?
         {
-            let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
-            self.localstore.update_proofs(new_proofs, input_ys).await?;
-            self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
-                .await?;
-            self.localstore.delete_saga(saga_id).await?;
-            return Ok(RecoveryAction::Recovered);
-        }
+            crate::wallet::recovery::ReplaySwapOutcome::Replayed(new_proofs) => {
+                let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
+                self.localstore.update_proofs(new_proofs, input_ys).await?;
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
+                    .await?;
+                self.localstore.delete_saga(saga_id).await?;
+                return Ok(RecoveryAction::Recovered);
+            }
+            crate::wallet::recovery::ReplaySwapOutcome::AmbiguousFailure => true,
+            crate::wallet::recovery::ReplaySwapOutcome::NotRecovered => false,
+        };
 
-        match self.are_proofs_spent(&pending_proofs).await {
-            Ok(true) => {
+        match self.check_input_proof_states(&pending_proofs).await {
+            Ok(crate::wallet::recovery::InputProofState::AllSpent) => {
                 tracing::info!(
                     "Receive saga {} - input proofs spent, recovering outputs via /restore",
                     saga_id
@@ -180,7 +187,21 @@ impl Wallet {
                     .await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            Ok(crate::wallet::recovery::InputProofState::AnyPending) => {
+                tracing::info!(
+                    "Receive saga {} - input proofs are PENDING on mint, skipping",
+                    saga_id
+                );
+                Ok(RecoveryAction::Skipped)
+            }
+            Ok(crate::wallet::recovery::InputProofState::Unspent) if replay_ambiguous => {
+                tracing::info!(
+                    "Receive saga {} - replay failed ambiguously and inputs appear UNSPENT, skipping",
+                    saga_id
+                );
+                Ok(RecoveryAction::Skipped)
+            }
+            Ok(crate::wallet::recovery::InputProofState::Unspent) => {
                 tracing::info!(
                     "Receive saga {} - input proofs not spent, compensating",
                     saga_id
@@ -300,6 +321,7 @@ mod tests {
                 counter_end: None,
                 amount: Some(Amount::from(100)),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -342,6 +364,7 @@ mod tests {
                 counter_end: Some(1),
                 amount: Some(Amount::from(100)),
                 blinded_messages: Some(vec![]),
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -406,6 +429,7 @@ mod tests {
                 counter_end: Some(10),
                 amount: Some(Amount::from(100)),
                 blinded_messages: Some(vec![]), // Empty for simplicity
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -472,6 +496,7 @@ mod tests {
                 counter_end: Some(10),
                 amount: Some(Amount::from(100)),
                 blinded_messages: Some(vec![]),
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -514,5 +539,60 @@ mod tests {
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
         assert_eq!(transactions[0].status, TransactionStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_recover_receive_skips_on_ambiguous_replay_failure_even_if_unspent() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let mut pending = test_proof_info(keyset_id, 100, mint_url.clone(), State::Pending);
+        let proof_y = pending.y;
+        pending.used_by_operation = Some(saga_id);
+        db.update_proofs(vec![pending], vec![]).await.unwrap();
+
+        let bm = crate::nuts::BlindedMessage::new(
+            Amount::from(100),
+            keyset_id,
+            crate::nuts::SecretKey::generate().public_key(),
+        );
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some("test_token".to_string()),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                amount: Some(Amount::from(100)),
+                blinded_messages: Some(vec![bm]),
+                input_ys: vec![proof_y],
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_post_swap_response(Err(crate::Error::HttpError(
+            None,
+            "request timed out".to_owned(),
+        )));
+        mock_client.set_check_state_response(Ok(CheckStateResponse {
+            states: vec![ProofState {
+                y: proof_y,
+                state: State::Unspent,
+                witness: None,
+                input_digest: None,
+            }],
+        }));
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.compensated, 0);
+        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
     }
 }

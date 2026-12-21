@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::XOnlyPublicKey;
+use cdk_common::amount::FeeAndAmounts;
 use cdk_common::util::unix_time;
 use cdk_common::wallet::{
     OperationData, ProofInfo, ReceiveOperationData, ReceiveSagaState, Transaction,
@@ -47,9 +48,12 @@ use self::compensation::RemovePendingProofs;
 use self::state::{Finalized, Initial, Prepared};
 use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
+use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut10::Kind;
-use crate::nuts::{Conditions, LegacyDleq, Proofs, PublicKey, SecretKey, SigFlag, State};
+use crate::nuts::{
+    Conditions, LegacyDleq, PreSwap, ProofId, Proofs, PublicKey, SecretKey, SigFlag, State,
+};
 use crate::util::hex;
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -129,10 +133,60 @@ impl<'a> ReceiveSaga<'a, Initial> {
 
         // Verify the mint's signatures: DLEQ proofs where present on legacy
         // proofs, and one batched pairing check for all v3 proofs.
-        let mut proofs = self
+        let proofs = self
             .wallet
             .verify_received_signatures(proofs, keyset_policy, LegacyDleq::Optional)
             .await?;
+
+        // Merge wallet-stored signing keys with caller-supplied keys so
+        // wallet-generated keys (e.g. `generate_public_key`) work seamlessly
+        // for Nutroot and P2BK payment-request lock verification and receiving.
+        let all_signing_keys = self
+            .wallet
+            .wallet_and_caller_signing_keys(&opts.signing_keys)
+            .await?;
+        let nut10_settings = mint_info.nuts.nut10.clone();
+
+        let (mut proofs, opts, v3_keys) = super::proof_work(move || {
+            // A proof paying a locked request follows the option for its
+            // keyset (NUT-18); a request carrying neither option is unlocked.
+            let lock = opts
+                .payment_request_lock
+                .as_ref()
+                .filter(|lock| !lock.is_unlocked());
+            // Reconstruct each v3 secret and select a spend path for the swap.
+            let mut v3_keys = crate::wallet::nutroot::V3Spends::new();
+            for proof in proofs.iter() {
+                let v3 = proof.keyset_id.get_version()
+                    == cdk_common::nuts::nut02::KeySetVersion::Version02;
+                let key = match (v3, lock) {
+                    (false, None) => continue,
+                    (false, Some(lock)) => {
+                        check_requested_legacy_proof(proof, lock, &all_signing_keys)?;
+                        continue;
+                    }
+                    (true, Some(lock)) => crate::wallet::nutroot::check_requested_v3_proof(
+                        proof,
+                        lock.nutroot
+                            .as_ref()
+                            .ok_or(Error::PaymentRequestLockMismatch)?,
+                        &all_signing_keys,
+                        &opts.preimages,
+                        &nut10_settings,
+                    )?,
+                    (true, None) => crate::wallet::nutroot::check_received_v3_proof(
+                        proof,
+                        &all_signing_keys,
+                        opts.v3_min_refund_horizon,
+                        opts.v3_script_path.then_some(opts.preimages.as_slice()),
+                        &nut10_settings,
+                    )?,
+                };
+                v3_keys.insert(proof.secret.v3_point()?, key);
+            }
+            Ok((proofs, opts, v3_keys))
+        })
+        .await?;
 
         // Map hash of preimage to preimage
         let hashed_to_preimage: HashMap<String, &String> = opts
@@ -145,7 +199,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
             .collect::<Result<HashMap<String, &String>, _>>()?;
 
         let mut p2pk_signing_keys: HashMap<XOnlyPublicKey, SecretKey> = opts
-            .p2pk_signing_keys
+            .signing_keys
             .iter()
             .map(|s| (s.x_only_public_key().0, s.clone()))
             .collect();
@@ -255,6 +309,7 @@ impl<'a> ReceiveSaga<'a, Initial> {
                 proofs_amount,
                 active_keyset_id,
                 p2pk_signing_keys,
+                v3_keys,
             },
         })
     }
@@ -291,7 +346,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         let inputs = proofs.clone();
         let mint_url = self.wallet.mint_url.clone();
         let unit = self.wallet.unit.clone();
-        let proofs_info = super::proof_work(move || {
+        let mut proofs_info = super::proof_work(move || {
             inputs
                 .into_iter()
                 .map(|proof| {
@@ -311,7 +366,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         self.wallet
             .localstore
-            .update_proofs(proofs_info, vec![])
+            .update_proofs(proofs_info.clone(), vec![])
             .await?;
 
         let mut saga = WalletSaga::new(
@@ -326,6 +381,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 counter_end: None,
                 amount: Some(self.state_data.proofs_amount),
                 blinded_messages: None,
+                input_ys: proofs_ys.clone(),
             }),
         );
 
@@ -341,44 +397,32 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         )
         .await;
 
-        let plan = self
-            .wallet
-            .plan_swap(
-                self.state_data.active_keyset_id,
-                &fee_and_amounts,
-                None,
-                self.state_data.options.amount_split_target.clone(),
-                &proofs,
-                None,
-                false,
-                false,
-                &fee_breakdown,
-            )
-            .await?;
-
-        let (mut pre_swap, counter_start, counter_end) = self
-            .wallet
-            .create_swap(
-                self.state_data.active_keyset_id,
+        // Nothing has been sent to the mint yet, so a failure here is
+        // definitive: release the pending inputs.
+        let (pre_swap, counter_start, counter_end) = match self
+            .build_swap_request(
                 &fee_and_amounts,
                 proofs,
-                plan,
                 &fee_breakdown,
+                &proofs_ys,
+                &mut proofs_info,
             )
-            .await?;
-
-        // Determine if SigAll signing is needed
-        let sig_flag = self.determine_sig_flag()?;
-        if sig_flag == SigFlag::SigAll {
-            for blinded_message in pre_swap.swap_request.outputs_mut() {
-                for signing_key in self.state_data.p2pk_signing_keys.values() {
-                    // Sign the outputs of the swap using standard P2PK since output
-                    // P2BK requires ephemeral keys which is handled at creation.
-                    blinded_message.sign_p2pk(signing_key.to_owned().clone())?
-                }
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::error!("Failed to build receive swap request: {}", err);
+                execute_compensations(&mut self.compensations).await?;
+                return Err(err);
             }
-        }
+        };
+        let swap_request = pre_swap.swap_request;
 
+        // Record the exact counter range allocated for these outputs so
+        // concurrent counter advances cannot shift the recovery window.
+        let (counter_start, counter_end) =
+            crate::wallet::recovery::counter_range_from_premints(&pre_swap.pre_mint_secrets)
+                .unwrap_or((counter_start, counter_end));
         // Update saga state to SwapRequested BEFORE making the mint call.
         // This is write-ahead logging - if a crash occurs after this, recovery knows
         // the swap may have been attempted.
@@ -386,7 +430,8 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         if let OperationData::Receive(ref mut data) = saga.data {
             data.counter_start = Some(counter_start);
             data.counter_end = Some(counter_end);
-            data.blinded_messages = Some(pre_swap.swap_request.outputs().clone());
+            data.blinded_messages = Some(swap_request.outputs().clone());
+            data.input_ys = swap_request.inputs().ys()?;
         }
 
         // Update saga state - if this fails due to version conflict, another instance
@@ -420,7 +465,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             })
             .await?;
 
-        let swap_response = match self.wallet.client.post_swap(pre_swap.swap_request).await {
+        let swap_response = match self.wallet.client.post_swap(swap_request).await {
             Ok(response) => response,
             Err(err) => {
                 if err.is_definitive_failure() {
@@ -538,6 +583,94 @@ impl<'a> ReceiveSaga<'a, Prepared> {
         })
     }
 
+    /// Build the swap request and sign its inputs
+    ///
+    /// Persists the signed v3 witnesses so restart recovery can replay the
+    /// same request.
+    async fn build_swap_request(
+        &mut self,
+        fee_and_amounts: &FeeAndAmounts,
+        proofs: Proofs,
+        fee_breakdown: &ProofsFeeBreakdown,
+        proofs_ys: &[ProofId],
+        proofs_info: &mut [ProofInfo],
+    ) -> Result<(PreSwap, u32, u32), Error> {
+        let plan = self
+            .wallet
+            .plan_swap(
+                self.state_data.active_keyset_id,
+                fee_and_amounts,
+                None,
+                self.state_data.options.amount_split_target.clone(),
+                &proofs,
+                None,
+                false,
+                false,
+                fee_breakdown,
+                None,
+            )
+            .await?;
+
+        let (mut pre_swap, counter_start, counter_end) = self
+            .wallet
+            .create_swap(
+                self.state_data.active_keyset_id,
+                fee_and_amounts,
+                proofs,
+                plan,
+                fee_breakdown,
+            )
+            .await?;
+
+        // Determine if SigAll signing is needed
+        let sig_flag = self.determine_sig_flag()?;
+        if sig_flag == SigFlag::SigAll {
+            for blinded_message in pre_swap.swap_request.outputs_mut() {
+                for signing_key in self.state_data.p2pk_signing_keys.values() {
+                    // Sign the outputs of the swap using standard P2PK since output
+                    // P2BK requires ephemeral keys which is handled at creation.
+                    blinded_message.sign_p2pk(signing_key.to_owned().clone())?
+                }
+            }
+        }
+
+        let mut swap_request = pre_swap.swap_request;
+        if !self.state_data.v3_keys.is_empty() {
+            let ys = proofs_ys.to_vec();
+            let received = std::mem::take(&mut self.state_data.v3_keys);
+            swap_request = super::proof_work(move || {
+                use cdk_common::nut00::transaction::{
+                    blinded_outputs, proof_inputs_with_ys, Transaction,
+                };
+
+                let tx = Transaction::new(
+                    proof_inputs_with_ys(swap_request.inputs(), &ys)?,
+                    blinded_outputs(swap_request.outputs()),
+                )?;
+                Wallet::sign_v3_swap_inputs(
+                    &tx,
+                    swap_request.inputs_mut(),
+                    Default::default(),
+                    &received,
+                )?;
+                Ok(swap_request)
+            })
+            .await?;
+            // Keep the authorization before dispatch so restart recovery can
+            // replay the same transaction without the receiver's private keys.
+            for (info, signed) in proofs_info.iter_mut().zip(swap_request.inputs()) {
+                info.proof.witness = signed.witness.clone();
+            }
+            self.wallet
+                .localstore
+                .update_proofs(proofs_info.to_vec(), vec![])
+                .await?;
+        }
+
+        pre_swap.swap_request = swap_request;
+        Ok((pre_swap, counter_start, counter_end))
+    }
+
     /// Determine the signature flag based on the proofs
     fn determine_sig_flag(&self) -> Result<SigFlag, Error> {
         for proof in &self.state_data.proofs {
@@ -579,6 +712,100 @@ impl<S: std::fmt::Debug> std::fmt::Debug for ReceiveSaga<'_, S> {
             .field("state_data", &self.state_data)
             .finish_non_exhaustive()
     }
+}
+
+/// The NUT-18 payee check for a pre-v3 proof paying a locked request
+///
+/// The proof must carry the spending conditions of the request's `nut10`
+/// option. A request without that option cannot be paid from a pre-v3 keyset.
+///
+/// A proof carrying a NUT-28 ephemeral key locks to blinded keys, so its
+/// keys are unblinded with `signing_keys` before the comparison.
+fn check_requested_legacy_proof(
+    proof: &crate::nuts::Proof,
+    lock: &crate::nuts::nut18::PaymentRequestLock,
+    signing_keys: &[SecretKey],
+) -> Result<(), Error> {
+    let request = lock.nut10.as_ref().ok_or(Error::NutrootRequiresV3Keyset)?;
+    let requested = crate::nuts::SpendingConditions::try_from(crate::nuts::nut10::Secret::from(
+        request.clone(),
+    ))?;
+    let paid = crate::nuts::SpendingConditions::try_from(&proof.secret)
+        .map_err(|_| Error::PaymentRequestLockMismatch)?;
+    let paid = match proof.p2pk_e {
+        Some(ephemeral_key) => {
+            unblind_requested_keys(paid, &requested, &ephemeral_key, signing_keys)
+                .ok_or(Error::PaymentRequestLockMismatch)?
+        }
+        None => paid,
+    };
+    match paid == requested {
+        true => Ok(()),
+        false => Err(Error::PaymentRequestLockMismatch),
+    }
+}
+
+/// Replace the NUT-28 blinded keys of `paid` with the keys `requested` names
+///
+/// Each slot must hold the requested key blinded for `ephemeral_key`. Only
+/// the holder of a key can derive its blinding factor, so a slot whose key is
+/// not among `signing_keys` cannot be verified and fails the check, as does a
+/// different number of slots.
+fn unblind_requested_keys(
+    mut paid: crate::nuts::SpendingConditions,
+    requested: &crate::nuts::SpendingConditions,
+    ephemeral_key: &PublicKey,
+    signing_keys: &[SecretKey],
+) -> Option<crate::nuts::SpendingConditions> {
+    let kind = paid.kind();
+    if kind != requested.kind() {
+        return None;
+    }
+    let mut requested = requested.clone();
+    let requested_keys = locking_slots(&mut requested);
+    let paid_keys = locking_slots(&mut paid);
+    if paid_keys.len() != requested_keys.len() {
+        return None;
+    }
+    for (index, (paid_key, requested_key)) in paid_keys.into_iter().zip(requested_keys).enumerate()
+    {
+        let slot = p2bk_slot(kind, index).ok()?;
+        let x_only = requested_key.x_only_public_key();
+        let blinded_as_requested = signing_keys
+            .iter()
+            .filter(|key| key.x_only_public_key().0 == x_only)
+            .any(|key| {
+                crate::nuts::nut28::ecdh_kdf(key, ephemeral_key, slot)
+                    .and_then(|r| crate::nuts::nut28::blind_public_key(requested_key, &r))
+                    .is_ok_and(|blinded| blinded == *paid_key)
+            });
+        if !blinded_as_requested {
+            return None;
+        }
+        *paid_key = *requested_key;
+    }
+    Some(paid)
+}
+
+/// The keys of spending conditions in NUT-28 slot order
+///
+/// HTLC conditions have no key in their data, see [`p2bk_slot`].
+fn locking_slots(conditions: &mut crate::nuts::SpendingConditions) -> Vec<&mut PublicKey> {
+    let (data, conditions) = match conditions {
+        crate::nuts::SpendingConditions::P2PKConditions { data, conditions } => {
+            (Some(data), conditions)
+        }
+        crate::nuts::SpendingConditions::HTLCConditions { conditions, .. } => (None, conditions),
+    };
+    data.into_iter()
+        .chain(conditions.iter_mut().flat_map(|conditions| {
+            conditions
+                .pubkeys
+                .iter_mut()
+                .flatten()
+                .chain(conditions.refund_keys.iter_mut().flatten())
+        }))
+        .collect()
 }
 
 #[cfg(test)]
@@ -670,6 +897,284 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(transaction.status, TransactionStatus::Pending);
+    }
+
+    /// A pre-v3 proof paying a locked request carries the spending
+    /// conditions of the request's `nut10` option; a request without that
+    /// option cannot be paid from a pre-v3 keyset (NUT-18).
+    #[tokio::test]
+    async fn test_requested_payment_checks_pre_v3_proofs_against_the_lock() {
+        use crate::nuts::nut18::{Nut10SecretRequest, NutrootOption, PaymentRequestLock};
+        use crate::nuts::SpendingConditions;
+
+        let (wallet, mock, bearer, signature) = receive_fixture().await;
+        let mint_key =
+            mock.mint_signing_keys.lock().unwrap().as_ref().unwrap()[&Amount::from(2)].clone();
+        let locked_to = |key: &SecretKey| {
+            let conditions = SpendingConditions::new_p2pk(key.public_key(), None);
+            let mut proof = bearer.clone();
+            proof.secret = conditions.clone().try_into().unwrap();
+            let message_point = hash_to_curve(proof.secret.as_bytes()).unwrap().into();
+            proof.c = sign_message(&mint_key, &message_point).unwrap();
+            (proof, Nut10SecretRequest::try_from(conditions).unwrap())
+        };
+        let receiver = SecretKey::generate();
+        let (paid, nut10) = locked_to(&receiver);
+        let (paid_to_another, _) = locked_to(&SecretKey::generate());
+        let nutroot = NutrootOption {
+            k: receiver.public_key(),
+            l: None,
+            b: None,
+        };
+        let options = |lock: PaymentRequestLock| ReceiveOptions {
+            amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+            signing_keys: vec![receiver.clone()],
+            payment_request_lock: Some(lock),
+            ..Default::default()
+        };
+        let both = PaymentRequestLock {
+            nut10: Some(nut10.clone()),
+            nutroot: Some(nutroot.clone()),
+        };
+
+        let refused = [
+            (bearer.clone(), nutroot.clone().into()),
+            (paid.clone(), nutroot.into()),
+            (bearer.clone(), nut10.clone().into()),
+            (paid_to_another.clone(), nut10.clone().into()),
+            (bearer.clone(), both.clone()),
+            (paid_to_another, both.clone()),
+        ];
+        for (index, (proof, lock)) in refused.into_iter().enumerate() {
+            let expects_v3 = lock.nut10.is_none();
+            let result = wallet
+                .receive_proofs(vec![proof], options(lock), None, None)
+                .await;
+            match expects_v3 {
+                true => assert!(
+                    matches!(result, Err(Error::NutrootRequiresV3Keyset)),
+                    "{index}: {result:?}"
+                ),
+                false => assert!(
+                    matches!(result, Err(Error::PaymentRequestLockMismatch)),
+                    "{index}: {result:?}"
+                ),
+            }
+        }
+        assert!(mock.captured_swap_requests().is_empty());
+        assert!(wallet
+            .localstore
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The requested lock is accepted, and an unlocked request checks
+        // nothing.
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature.clone()],
+        }));
+        let amount = wallet
+            .receive_proofs(vec![paid], options(both), None, None)
+            .await
+            .unwrap();
+        assert_eq!(amount, Amount::from(2));
+        assert_eq!(mock.captured_swap_requests().len(), 1);
+    }
+
+    /// The spending conditions with every key blinded for `ephemeral_key`,
+    /// as a NUT-28 sender locks them.
+    fn p2bk_blinded(
+        conditions: &crate::nuts::SpendingConditions,
+        ephemeral_key: &SecretKey,
+    ) -> crate::nuts::SpendingConditions {
+        use crate::nuts::nut28::{blind_public_key, ecdh_kdf};
+
+        let kind = conditions.kind();
+        let mut blinded = conditions.clone();
+        for (index, key) in super::locking_slots(&mut blinded).into_iter().enumerate() {
+            let slot = crate::wallet::util::p2bk_slot(kind, index).unwrap();
+            let r = ecdh_kdf(ephemeral_key, key, slot).unwrap();
+            *key = blind_public_key(key, &r).unwrap();
+        }
+        blinded
+    }
+
+    #[tokio::test]
+    async fn test_requested_payment_accepts_p2bk_blinded_lock() {
+        use crate::nuts::nut18::{Nut10SecretRequest, PaymentRequestLock};
+        use crate::nuts::SpendingConditions;
+
+        let (wallet, mock, bearer, signature) = receive_fixture().await;
+        let mint_key =
+            mock.mint_signing_keys.lock().unwrap().as_ref().unwrap()[&Amount::from(2)].clone();
+        let receiver = SecretKey::generate();
+        let requested = SpendingConditions::new_p2pk(receiver.public_key(), None);
+        let lock: PaymentRequestLock = Nut10SecretRequest::try_from(requested.clone())
+            .unwrap()
+            .into();
+        let paid_to = |key: &SecretKey| {
+            let ephemeral_key = SecretKey::generate();
+            let conditions = SpendingConditions::new_p2pk(key.public_key(), None);
+            let mut proof = bearer.clone();
+            proof.secret = p2bk_blinded(&conditions, &ephemeral_key)
+                .try_into()
+                .unwrap();
+            proof.p2pk_e = Some(ephemeral_key.public_key());
+            let message_point = hash_to_curve(proof.secret.as_bytes()).unwrap().into();
+            proof.c = sign_message(&mint_key, &message_point).unwrap();
+            proof
+        };
+        let options = |signing_keys: Vec<SecretKey>| ReceiveOptions {
+            amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+            signing_keys,
+            payment_request_lock: Some(lock.clone()),
+            ..Default::default()
+        };
+        let paid = paid_to(&receiver);
+
+        // Blinded to another key, stripped of its ephemeral key, or without
+        // the key that unblinds it, the proof does not show the requested lock.
+        let other = SecretKey::generate();
+        let mut stripped = paid.clone();
+        stripped.p2pk_e = None;
+        let refused = [
+            (paid_to(&other), vec![receiver.clone(), other.clone()]),
+            (stripped, vec![receiver.clone()]),
+            (paid.clone(), vec![other]),
+        ];
+        for (index, (proof, signing_keys)) in refused.into_iter().enumerate() {
+            let result = wallet
+                .receive_proofs(vec![proof], options(signing_keys), None, None)
+                .await;
+            assert!(
+                matches!(result, Err(Error::PaymentRequestLockMismatch)),
+                "{index}: {result:?}"
+            );
+        }
+        assert!(mock.captured_swap_requests().is_empty());
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+        let amount = wallet
+            .receive_proofs(vec![paid], options(vec![receiver]), None, None)
+            .await
+            .unwrap();
+        assert_eq!(amount, Amount::from(2));
+        assert_eq!(mock.captured_swap_requests().len(), 1);
+    }
+
+    #[test]
+    fn test_requested_p2bk_lock_is_checked_slot_by_slot() {
+        use crate::nuts::nut18::{Nut10SecretRequest, PaymentRequestLock};
+        use crate::nuts::{Conditions, SpendingConditions};
+
+        let keys: Vec<SecretKey> = (0..3).map(|_| SecretKey::generate()).collect();
+        let locktime = cdk_common::util::unix_time() + 3600;
+        let conditions = |locktime: u64, pubkey: &SecretKey, refund: &SecretKey| {
+            Conditions::new(
+                Some(locktime),
+                Some(vec![pubkey.public_key()]),
+                Some(vec![refund.public_key()]),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let preimage = "00".repeat(32);
+        let p2pk = |locktime: u64, pubkey: &SecretKey, refund: &SecretKey| {
+            SpendingConditions::new_p2pk(
+                keys[0].public_key(),
+                Some(conditions(locktime, pubkey, refund)),
+            )
+        };
+        let htlc = |locktime: u64, pubkey: &SecretKey, refund: &SecretKey| {
+            SpendingConditions::new_htlc(
+                preimage.clone(),
+                Some(conditions(locktime, pubkey, refund)),
+            )
+            .unwrap()
+        };
+        let ephemeral_key = SecretKey::generate();
+        let check = |paid: &SpendingConditions,
+                     requested: &SpendingConditions,
+                     signing_keys: &[SecretKey]| {
+            let mut proof = test_proof(test_keyset_id(), 2);
+            proof.secret = p2bk_blinded(paid, &ephemeral_key).try_into().unwrap();
+            proof.p2pk_e = Some(ephemeral_key.public_key());
+            let lock: PaymentRequestLock = Nut10SecretRequest::try_from(requested.clone())
+                .unwrap()
+                .into();
+            super::check_requested_legacy_proof(&proof, &lock, signing_keys)
+        };
+
+        for build in [&p2pk as &dyn Fn(u64, &SecretKey, &SecretKey) -> _, &htlc] {
+            let requested = build(locktime, &keys[1], &keys[2]);
+            assert!(check(&requested, &requested, &keys).is_ok());
+
+            let refused = [
+                // A slot the receiver cannot unblind.
+                (requested.clone(), &keys[..2]),
+                // The requested keys in other slots.
+                (build(locktime, &keys[2], &keys[1]), &keys[..]),
+                // Requested keys, other conditions.
+                (build(locktime + 1, &keys[1], &keys[2]), &keys[..]),
+            ];
+            for (index, (paid, signing_keys)) in refused.into_iter().enumerate() {
+                let result = check(&paid, &requested, signing_keys);
+                assert!(
+                    matches!(result, Err(Error::PaymentRequestLockMismatch)),
+                    "{index}: {result:?}"
+                );
+            }
+        }
+        // The lock kind is part of the request.
+        let result = check(
+            &htlc(locktime, &keys[1], &keys[2]),
+            &p2pk(locktime, &keys[1], &keys[2]),
+            &keys,
+        );
+        assert!(matches!(result, Err(Error::PaymentRequestLockMismatch)));
+    }
+
+    #[tokio::test]
+    async fn test_receive_compensates_failure_before_dispatch() {
+        let (wallet, mock, input, signature) = receive_fixture().await;
+        // The split target exceeds the input, so building the swap request
+        // fails after the inputs were stored as pending.
+        let result = wallet
+            .receive_proofs(
+                vec![input.clone()],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(4)]),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(mock.captured_swap_requests().is_empty());
+        assert!(wallet
+            .localstore
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(wallet
+            .localstore
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The proof stays receivable.
+        let amount = receive_response(&wallet, &mock, &input, vec![signature])
+            .await
+            .unwrap();
+        assert_eq!(amount, Amount::from(2));
     }
 
     #[tokio::test]
@@ -888,7 +1393,7 @@ mod tests {
                 vec![input],
                 ReceiveOptions {
                     amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
-                    p2pk_signing_keys: vec![receiver_sk],
+                    signing_keys: vec![receiver_sk],
                     ..Default::default()
                 },
                 None,

@@ -498,12 +498,14 @@ async fn swap_create_swap_failure_compensates_reservation_and_saga() {
 
     let err = wallet
         .swap_no_reserve(
+            parent_op_id,
             None,
             crate::amount::SplitTarget::default(),
             vec![proof_b.proof],
             None,
             false,
             false,
+            None,
         )
         .await
         .unwrap_err();

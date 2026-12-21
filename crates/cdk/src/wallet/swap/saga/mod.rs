@@ -33,9 +33,11 @@
 
 use std::collections::HashMap;
 
+use cdk_common::nut00::SpendInfo;
+use cdk_common::nuts::nut13::derive_v3_secret_key;
 use cdk_common::wallet::{
-    KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
-    WalletSagaState,
+    KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapOutput, SwapSagaState,
+    WalletSaga, WalletSagaState,
 };
 use tracing::instrument;
 
@@ -43,6 +45,7 @@ use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
+use crate::nuts::nut02::KeySetVersion;
 use crate::nuts::{nut10, Proofs, SpendingConditions, State};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -78,8 +81,27 @@ impl<'a> SwapSaga<'a, Initial> {
             state_data: Initial {
                 operation_id,
                 keyset_policy: Default::default(),
+                parent_operation_id: None,
+                v3_spends: Default::default(),
             },
         }
+    }
+
+    /// Supply pre-resolved v3 spend keys for non-seed-derived swap inputs
+    /// (for example, sweeping a receiver-keyed proof with caller/keyring keys).
+    pub(crate) fn with_v3_spends(mut self, v3_spends: crate::wallet::nutroot::V3Spends) -> Self {
+        self.state_data.v3_spends = v3_spends;
+        self
+    }
+
+    /// Record the parent operation that holds the input reservation
+    ///
+    /// Recovery replays the swap only with inputs held by this saga or by
+    /// this parent, so a reservation another operation took later is not
+    /// spent by the replay.
+    pub(crate) fn with_parent_operation(mut self, parent_operation_id: uuid::Uuid) -> Self {
+        self.state_data.parent_operation_id = Some(parent_operation_id);
+        self
     }
 
     /// Prepare the swap operation.
@@ -96,9 +118,36 @@ impl<'a> SwapSaga<'a, Initial> {
     /// When `proof_reservation` is [`ProofReservation::Skip`], the swap does
     /// not own the proof reservation and skips both the reservation call and
     /// the corresponding compensation registration.
+    #[cfg(test)]
     #[instrument(skip_all)]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare(
+        self,
+        amount: Option<Amount>,
+        amount_split_target: SplitTarget,
+        input_proofs: Proofs,
+        spending_conditions: Option<SpendingConditions>,
+        use_p2bk: bool,
+        include_fees: bool,
+        proof_reservation: ProofReservation,
+    ) -> Result<SwapSaga<'a, Prepared>, Error> {
+        self.prepare_with_nutroot(
+            amount,
+            amount_split_target,
+            input_proofs,
+            spending_conditions,
+            use_p2bk,
+            include_fees,
+            proof_reservation,
+            None,
+        )
+        .await
+    }
+
+    /// Prepare a swap operation, optionally locking the send outputs to a
+    /// NUT-18 `nutroot` option instead of NUT-10 spending conditions.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_with_nutroot(
         mut self,
         amount: Option<Amount>,
         amount_split_target: SplitTarget,
@@ -107,6 +156,7 @@ impl<'a> SwapSaga<'a, Initial> {
         use_p2bk: bool,
         include_fees: bool,
         proof_reservation: ProofReservation,
+        nutroot: Option<crate::nuts::nut18::NutrootOption>,
     ) -> Result<SwapSaga<'a, Prepared>, Error> {
         tracing::info!(
             "Preparing swap with operation {}",
@@ -116,7 +166,11 @@ impl<'a> SwapSaga<'a, Initial> {
         let keyset_policy = self.state_data.keyset_policy;
         let active_keyset_id = self
             .wallet
-            .active_keyset_with_policy(keyset_policy)
+            .active_keyset_for_lock_with_policy(
+                spending_conditions.is_some(),
+                nutroot.is_some(),
+                keyset_policy,
+            )
             .await?
             .id;
         let fee_and_amounts = self
@@ -143,6 +197,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 include_fees,
                 use_p2bk,
                 &fee_breakdown,
+                nutroot.as_ref(),
             )
             .await?;
         let send_amount = plan.send_amount;
@@ -159,6 +214,9 @@ impl<'a> SwapSaga<'a, Initial> {
                 counter_start: None,
                 counter_end: None,
                 blinded_messages: None,
+                input_ys: input_ys.clone(),
+                parent_operation_id: self.state_data.parent_operation_id,
+                pending_outputs: None,
             }),
         );
 
@@ -236,8 +294,29 @@ impl<'a> SwapSaga<'a, Initial> {
         };
 
         if let OperationData::Swap(ref mut data) = saga.data {
+            let (counter_start, counter_end) =
+                crate::wallet::recovery::counter_range_from_premints(&pre_swap.pre_mint_secrets)
+                    .unwrap_or((counter_start, counter_end));
             data.counter_start = Some(counter_start);
             data.counter_end = Some(counter_end);
+            data.pending_outputs = (!pre_swap.nutroot_spend_info.is_empty()).then(|| {
+                pre_swap
+                    .pre_mint_secrets
+                    .secrets
+                    .iter()
+                    .map(|premint| SwapOutput {
+                        blinded_message: premint.blinded_message.clone(),
+                        secret: premint.secret.clone(),
+                        r: premint.r.clone(),
+                        derivation_index: premint.derivation_index,
+                        spend_info: pre_swap
+                            .nutroot_spend_info
+                            .iter()
+                            .find(|(secret, _)| *secret == premint.secret)
+                            .map(|(_, info)| info.clone()),
+                    })
+                    .collect()
+            });
         }
 
         Ok(SwapSaga {
@@ -249,6 +328,8 @@ impl<'a> SwapSaga<'a, Initial> {
                 input_ys,
                 spending_conditions,
                 pre_swap,
+                proof_reservation,
+                v3_spends: self.state_data.v3_spends,
                 saga,
             },
         })
@@ -271,6 +352,47 @@ impl<'a> SwapSaga<'a, Prepared> {
         let unit = &self.wallet.unit;
         let operation_id = self.state_data.operation_id;
 
+        let mut swap_request = self.state_data.pre_swap.swap_request.clone();
+        if let Err(err) = self
+            .wallet
+            .sign_v3_swap(&mut swap_request, &self.state_data.v3_spends)
+            .await
+        {
+            tracing::error!("Failed to sign v3 swap inputs: {}", err);
+            execute_compensations(&mut self.compensations).await?;
+            return Err(err);
+        }
+
+        // Persist signed v3 witnesses before dispatch so crash recovery replays
+        // the exact signed request and hits the mint's NUT-19 cache instead of
+        // re-signing with fresh Schnorr randomness.
+        if swap_request
+            .inputs()
+            .iter()
+            .any(|p| p.keyset_id.get_version() == cdk_common::nuts::nut02::KeySetVersion::Version02)
+        {
+            let mut stored_inputs = self
+                .wallet
+                .localstore
+                .get_proofs_by_ys(self.state_data.input_ys.clone())
+                .await?;
+            for info in &mut stored_inputs {
+                if let Some(signed) = swap_request
+                    .inputs()
+                    .iter()
+                    .find(|p| p.secret == info.proof.secret)
+                {
+                    info.proof.witness = signed.witness.clone();
+                }
+            }
+            if !stored_inputs.is_empty() {
+                self.wallet
+                    .localstore
+                    .update_proofs(stored_inputs, vec![])
+                    .await?;
+            }
+        }
+
         let mut saga = self.state_data.saga.clone();
         saga.update_state(WalletSagaState::Swap(SwapSagaState::SwapRequested));
         if let OperationData::Swap(ref mut data) = saga.data {
@@ -281,12 +403,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             return Err(Error::ConcurrentUpdate);
         }
 
-        let swap_response = match self
-            .wallet
-            .client
-            .post_swap(self.state_data.pre_swap.swap_request.clone())
-            .await
-        {
+        let swap_response = match self.wallet.client.post_swap(swap_request).await {
             Ok(response) => response,
             Err(err) => {
                 if err.is_definitive_failure() {
@@ -331,14 +448,32 @@ impl<'a> SwapSaga<'a, Prepared> {
 
         match self.state_data.send_amount {
             Some(amount) => {
+                let nutroot_spend_info = &self.state_data.pre_swap.nutroot_spend_info;
+                let is_nutroot = |p: &crate::nuts::Proof| {
+                    nutroot_spend_info
+                        .iter()
+                        .any(|(secret, _)| *secret == p.secret)
+                };
                 let (proofs_with_condition, proofs_without_condition): (Proofs, Proofs) =
                     post_swap_proofs
                         .into_iter()
-                        .partition(|p| nut10::Secret::try_from(&p.secret).is_ok());
+                        .partition(|p| nut10::Secret::try_from(&p.secret).is_ok() || is_nutroot(p));
 
                 let (mut proofs_to_send, proofs_to_keep) =
                     match &self.state_data.spending_conditions {
                         Some(_) => (proofs_with_condition, proofs_without_condition),
+                        None if !nutroot_spend_info.is_empty() => {
+                            // Nutroot-locked outputs carry the spend info the
+                            // payee needs (NUT-18).
+                            let mut locked = proofs_with_condition;
+                            for proof in &mut locked {
+                                proof.spend_info = nutroot_spend_info
+                                    .iter()
+                                    .find(|(secret, _)| *secret == proof.secret)
+                                    .map(|(_, info)| info.clone());
+                            }
+                            (locked, proofs_without_condition)
+                        }
                         None => {
                             let mut all_proofs = proofs_without_condition;
                             all_proofs.reverse();
@@ -376,14 +511,54 @@ impl<'a> SwapSaga<'a, Prepared> {
                     }
                 }
 
+                let parent_op = match &self.state_data.saga.data {
+                    OperationData::Swap(data) => data.parent_operation_id,
+                    _ => None,
+                };
                 let send_proofs_info = proofs_to_send
                     .clone()
                     .into_iter()
                     .map(|proof| {
-                        ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        if let Some(parent_id) = parent_op.filter(|_| proof.spend_info.is_some()) {
+                            ProofInfo::new_with_operations(
+                                proof,
+                                mint_url.clone(),
+                                State::Reserved,
+                                unit.clone(),
+                                Some(parent_id),
+                                Some(parent_id),
+                            )
+                        } else {
+                            ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
+                        }
                     })
                     .collect::<Result<Vec<ProofInfo>, _>>()?;
                 added_proofs = send_proofs_info;
+
+                // Standalone swaps hand `send_proofs` directly to the caller, so
+                // unlocked v3 outputs need their bearer `k` attached (NUT-00),
+                // while `localstore` and nested sagas keep `spend_info: None`.
+                if self.state_data.proof_reservation == ProofReservation::Reserve
+                    && active_keyset_id.get_version() == KeySetVersion::Version02
+                {
+                    for proof in &mut proofs_to_send {
+                        if proof.spend_info.is_none() {
+                            let index = self
+                                .state_data
+                                .pre_swap
+                                .pre_mint_secrets
+                                .secrets
+                                .iter()
+                                .find(|premint| premint.secret == proof.secret)
+                                .and_then(|premint| premint.derivation_index)
+                                .ok_or(Error::V3ProofNotSpendable)?;
+                            let key =
+                                derive_v3_secret_key(&self.wallet.seed, proof.keyset_id, index)?;
+                            proof.spend_info = Some(SpendInfo::bearer(key));
+                        }
+                        proof.witness = None;
+                    }
+                }
 
                 change_proofs = proofs_to_keep;
                 send_proofs = Some(proofs_to_send);
@@ -842,6 +1017,137 @@ mod tests {
                     .unwrap(),
                 None
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v3_standalone_swap_attaches_bearer_spend_info_without_persisting_keys() {
+        use std::collections::BTreeMap;
+
+        use cdk_common::wallet::KeysetLoadPolicy;
+        use cdk_common::CurrencyUnit;
+
+        use crate::nuts::{Id, KeySet, Keys, MintSecretKey};
+        use crate::wallet::test_utils::test_keyset;
+
+        let mut signing_keys = BTreeMap::new();
+        let mut public_keys = BTreeMap::new();
+        for power in 0..8u8 {
+            let amount = Amount::from(1u64 << power);
+            let key = MintSecretKey::generate_bls().expect("OS randomness");
+            public_keys.insert(amount, key.public_key());
+            signing_keys.insert(amount, key);
+        }
+        let keys = Keys::new(public_keys);
+        let v3_keyset = KeySet {
+            id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let mut legacy_keyset = test_keyset();
+        legacy_keyset.active = Some(false);
+
+        for reservation in [ProofReservation::Reserve, ProofReservation::Skip] {
+            let db = create_test_db().await;
+            let mint_url = test_mint_url();
+            db.add_mint(mint_url.clone(), None).await.unwrap();
+
+            let mock_client = Arc::new(MockMintConnector::new());
+            mock_client.set_mint_keys_response(Ok(vec![legacy_keyset.clone(), v3_keyset.clone()]));
+            let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+            wallet.keysets(KeysetLoadPolicy::Refresh).await.unwrap();
+
+            let input_info = test_proof_info(test_keyset_id(), 16, mint_url);
+            let input_y = input_info.y;
+            let input_proof = input_info.proof.clone();
+            db.update_proofs(vec![input_info], vec![]).await.unwrap();
+            if reservation == ProofReservation::Skip {
+                let parent_op = uuid::Uuid::new_v4();
+                db.reserve_proofs(vec![input_y], &parent_op).await.unwrap();
+            }
+
+            let prepared = SwapSaga::new(&wallet)
+                .prepare(
+                    Some(Amount::from(10)),
+                    SplitTarget::default(),
+                    vec![input_proof],
+                    None,
+                    false,
+                    false,
+                    reservation,
+                )
+                .await
+                .expect("prepare v3 swap");
+
+            let signatures = prepared
+                .state_data
+                .pre_swap
+                .swap_request
+                .outputs()
+                .iter()
+                .map(|output| BlindSignature {
+                    amount: output.amount,
+                    keyset_id: output.keyset_id,
+                    c: crate::dhke::sign_message(
+                        &signing_keys[&output.amount],
+                        &output.blinded_secret,
+                    )
+                    .unwrap(),
+                    dleq: None,
+                })
+                .collect();
+            mock_client.set_post_swap_response(Ok(SwapResponse { signatures }));
+
+            let send_proofs = prepared
+                .execute()
+                .await
+                .expect("execute v3 swap")
+                .into_send_proofs()
+                .expect("send proofs");
+
+            assert_eq!(send_proofs.total_amount().unwrap(), Amount::from(10));
+            match reservation {
+                ProofReservation::Reserve => {
+                    for proof in &send_proofs {
+                        let secret_point = proof.secret.v3_point().expect("v3 secret point");
+                        let spend_info = proof
+                            .spend_info
+                            .as_ref()
+                            .expect("standalone swap returns bearer spend_info");
+                        let reconstructed = spend_info
+                            .reconstruct(&secret_point, None)
+                            .expect("valid bearer spend_info");
+                        assert_eq!(
+                            reconstructed.key_path_key.expect("bearer key").public_key(),
+                            secret_point
+                        );
+                        assert!(proof.witness.is_none());
+                    }
+                }
+                ProofReservation::Skip => {
+                    assert!(
+                        send_proofs.iter().all(|proof| proof.spend_info.is_none()),
+                        "nested sagas handle their own spend_info lifecycle"
+                    );
+                }
+            }
+
+            // `localstore` never persists raw bearer private keys on seed-derived proofs.
+            let stored = db
+                .get_proofs(
+                    None,
+                    None,
+                    Some(vec![State::Reserved, State::Unspent]),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!stored.is_empty());
+            assert!(stored.iter().all(|info| info.proof.spend_info.is_none()));
+            assert!(stored.iter().all(|info| info.derivation_index.is_some()));
         }
     }
 }

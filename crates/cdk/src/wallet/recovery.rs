@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, WalletSagaState};
+use cdk_common::wallet::{OperationData, ProofInfo, SwapOutput, WalletSagaState};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
@@ -87,6 +87,18 @@ pub enum RecoveryAction {
     Skipped,
 }
 
+/// Aggregate mint-side state of a saga's input proofs during recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputProofState {
+    /// Every input proof is definitively `Spent` on the mint.
+    AllSpent,
+    /// At least one input proof is currently `Pending` on the mint; the
+    /// operation may still commit, so the saga must be retained and retried.
+    AnyPending,
+    /// No input proof is `Pending` and at least one is `Unspent`; safe to compensate.
+    Unspent,
+}
+
 /// Detailed result of a restore attempt against the mint.
 #[derive(Debug, Clone)]
 pub(crate) enum OutputRecoveryResult {
@@ -96,6 +108,21 @@ pub(crate) enum OutputRecoveryResult {
     EmptyResponse,
     /// The restore attempt could not be made definitively.
     Unavailable,
+}
+
+/// Detailed result of attempting to replay a swap request against the mint.
+#[derive(Debug)]
+pub(crate) enum ReplaySwapOutcome {
+    /// Replay succeeded and reconstructed the swap outputs.
+    Replayed(Vec<ProofInfo>),
+    /// Replay failed with a non-definitive error (for example a transport
+    /// timeout or server error). The mint may still be verifying the original
+    /// request before committing `PENDING`, so `UNSPENT` alone is not safe to
+    /// compensate.
+    AmbiguousFailure,
+    /// Replay could not be attempted, could not be signed, or was definitively
+    /// rejected by the mint.
+    NotRecovered,
 }
 
 /// Shared recovery helpers for saga resume operations.
@@ -143,10 +170,13 @@ pub trait RecoveryHelpers {
     /// Works for both Swap and Receive sagas since both use `post_swap`.
     ///
     /// Returns:
-    /// - `Ok(Some(proofs))` if replay succeeded and we got signatures
-    /// - `Ok(None)` if replay failed (fall back to other recovery methods)
+    /// - `Ok(ReplaySwapOutcome::Replayed(proofs))` if replay succeeded
+    /// - `Ok(ReplaySwapOutcome::AmbiguousFailure)` if replay failed with a
+    ///   non-definitive transport/server error
+    /// - `Ok(ReplaySwapOutcome::NotRecovered)` if replay could not be attempted,
+    ///   could not be signed, or was definitively rejected
     /// - `Err` only for unrecoverable errors
-    async fn try_replay_swap_request(
+    async fn try_replay_swap_request_outcome(
         &self,
         saga_id: &uuid::Uuid,
         saga_type: &str,
@@ -154,7 +184,7 @@ pub trait RecoveryHelpers {
         counter_start: Option<u32>,
         counter_end: Option<u32>,
         input_proofs: &[ProofInfo],
-    ) -> Result<Option<Vec<ProofInfo>>, Error>;
+    ) -> Result<ReplaySwapOutcome, Error>;
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -200,8 +230,9 @@ impl RecoveryHelpers for Wallet {
         }
     }
 
-    /// Attempt to replay a swap request using stored data.
-    async fn try_replay_swap_request(
+    /// Attempt to replay a swap request while distinguishing non-definitive
+    /// transport/server failures from definitive mint rejections.
+    async fn try_replay_swap_request_outcome(
         &self,
         saga_id: &uuid::Uuid,
         saga_type: &str,
@@ -209,7 +240,7 @@ impl RecoveryHelpers for Wallet {
         counter_start: Option<u32>,
         counter_end: Option<u32>,
         input_proofs: &[ProofInfo],
-    ) -> Result<Option<Vec<ProofInfo>>, Error> {
+    ) -> Result<ReplaySwapOutcome, Error> {
         // We need blinded messages to reconstruct the request
         let blinded_messages = match blinded_messages {
             Some(bm) if !bm.is_empty() => bm,
@@ -219,7 +250,7 @@ impl RecoveryHelpers for Wallet {
                     saga_type,
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplaySwapOutcome::NotRecovered);
             }
         };
 
@@ -232,7 +263,7 @@ impl RecoveryHelpers for Wallet {
                     saga_type,
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplaySwapOutcome::NotRecovered);
             }
         };
 
@@ -245,11 +276,26 @@ impl RecoveryHelpers for Wallet {
                 saga_type,
                 saga_id
             );
-            return Ok(None);
+            return Ok(ReplaySwapOutcome::NotRecovered);
         }
 
-        // Reconstruct the swap request
-        let swap_request = SwapRequest::new(inputs, blinded_messages.to_vec());
+        // Reconstruct the swap request; v3 inputs sign it again. If signing
+        // fails (for example, an older saga without persisted input order or a
+        // missing witness), return `NotRecovered` so recovery can still reach
+        // `are_proofs_spent` and `/restore`.
+        let mut swap_request = SwapRequest::new(inputs, blinded_messages.to_vec());
+        if let Err(err) = self
+            .sign_v3_swap(&mut swap_request, &Default::default())
+            .await
+        {
+            tracing::info!(
+                "{} saga {} - could not sign v3 swap replay ({}), falling back to other recovery",
+                saga_type,
+                saga_id,
+                escape_log_value(&err)
+            );
+            return Ok(ReplaySwapOutcome::NotRecovered);
+        }
 
         tracing::info!(
             "{} saga {} - attempting replay of post_swap request",
@@ -261,13 +307,22 @@ impl RecoveryHelpers for Wallet {
         let swap_response = match self.client.post_swap(swap_request).await {
             Ok(response) => response,
             Err(e) => {
+                // Only protocol-level mint swap rejections (NOT transport,
+                // server, auth/401/403, or local client errors) prove the
+                // original swap cannot have been accepted by the mint.
+                let outcome = if is_definitive_swap_rejection(&e) {
+                    ReplaySwapOutcome::NotRecovered
+                } else {
+                    ReplaySwapOutcome::AmbiguousFailure
+                };
                 tracing::info!(
-                    "{} saga {} - replay failed ({}), falling back to other recovery",
+                    "{} saga {} - replay failed ({}), falling back to other recovery (ambiguous={})",
                     saga_type,
                     saga_id,
-                    escape_log_value(&e)
+                    escape_log_value(&e),
+                    matches!(outcome, ReplaySwapOutcome::AmbiguousFailure)
                 );
-                return Ok(None);
+                return Ok(outcome);
             }
         };
 
@@ -279,27 +334,168 @@ impl RecoveryHelpers for Wallet {
             swap_response.signatures.len()
         );
 
-        self.construct_replayed_proofs(
-            saga_id,
-            saga_type,
-            swap_response.signatures,
-            blinded_messages,
-            counter_start,
-            counter_end,
-        )
-        .await
+        match self
+            .construct_replayed_proofs(
+                saga_id,
+                saga_type,
+                swap_response.signatures,
+                blinded_messages,
+                counter_start,
+                counter_end,
+            )
+            .await?
+        {
+            Some(proofs) => Ok(ReplaySwapOutcome::Replayed(proofs)),
+            None => Ok(ReplaySwapOutcome::NotRecovered),
+        }
     }
 }
 
+/// Whether an error from replaying `post_swap` is a definitive protocol-level
+/// mint rejection of the swap itself (as opposed to a transport, timeout,
+/// server, auth, or local client error that leaves the original attempt's fate
+/// uncertain).
+fn is_definitive_swap_rejection(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::AmountKey
+            | Error::KeysetUnknown(_)
+            | Error::UnknownKeySet
+            | Error::InactiveKeyset
+            | Error::ExpiredKeyset
+            | Error::UnsupportedUnit
+            | Error::MultipleUnits
+            | Error::UnitMismatch
+            | Error::AmountOverflow
+            | Error::OverIssue
+            | Error::SignatureMissingOrInvalid
+            | Error::V3ProofNotSpendable
+            | Error::V3LeafPolicy
+            | Error::MixedOutputVersions
+            | Error::TransactionUnbalanced(_, _, _)
+            | Error::DuplicateInputs
+            | Error::DuplicateOutputs
+            | Error::BlankOutputAmount
+            | Error::MaxInputsExceeded { .. }
+            | Error::MaxOutputsExceeded { .. }
+            | Error::P2PKConditionsNotMet(_)
+            | Error::DuplicateSignatureError
+            | Error::LocktimeNotProvided
+            | Error::InvalidSpendConditions(_)
+            | Error::PreimageNotProvided
+    )
+}
+
+/// Derive the inclusive-exclusive `[start, end)` keyset counter range directly
+/// from the allocated [`PreMintSecrets`] derivation indices.
+///
+/// Computing the range from the outputs allocated for this operation avoids a
+/// race with concurrent operations that advance the same keyset counter
+/// between output derivation and saga persistence.
+pub(crate) fn counter_range_from_premints(premints: &PreMintSecrets) -> Option<(u32, u32)> {
+    let mut min_idx: Option<u32> = None;
+    let mut max_idx: Option<u32> = None;
+    for secret in &premints.secrets {
+        if let Some(idx) = secret.derivation_index {
+            min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+            max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+        }
+    }
+    match (min_idx, max_idx) {
+        (Some(start), Some(end)) => Some((start, end.saturating_add(1))),
+        _ => None,
+    }
+}
+
+/// Reorder `proofs` to match `input_ys` when non-empty.
+///
+/// v3 transaction transcripts commit to input order, while SQL queries such as
+/// `get_reserved_proofs` and `get_proofs_by_ys` do not guarantee row order.
+/// Any proofs not listed in `input_ys` are appended in their original order.
+pub(crate) fn order_proofs_by_ys(
+    proofs: Vec<ProofInfo>,
+    input_ys: &[crate::nuts::ProofId],
+) -> Vec<ProofInfo> {
+    if input_ys.is_empty() {
+        return proofs;
+    }
+    let mut slots: Vec<Option<ProofInfo>> = proofs.into_iter().map(Some).collect();
+    let mut index_by_y: HashMap<crate::nuts::ProofId, usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.as_ref().map(|p| (p.y, i)))
+        .collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    for y in input_ys {
+        if let Some(idx) = index_by_y.remove(y) {
+            if let Some(proof) = slots[idx].take() {
+                ordered.push(proof);
+            }
+        }
+    }
+    ordered.extend(slots.into_iter().flatten());
+    ordered
+}
+
 impl Wallet {
+    /// Query the mint for the aggregate state of a saga's input proofs,
+    /// distinguishing `PENDING` (must retain saga) from `UNSPENT` (safe to
+    /// compensate) and `SPENT` (must recover outputs).
+    pub(crate) async fn check_input_proof_states(
+        &self,
+        proofs: &[ProofInfo],
+    ) -> Result<InputProofState, Error> {
+        if proofs.is_empty() {
+            return Ok(InputProofState::Unspent);
+        }
+        let ys: Vec<_> = proofs.iter().map(|p| p.y).collect();
+        let response = self
+            .client
+            .post_check_state(CheckStateRequest { ys })
+            .await?;
+        if response.states.iter().all(|s| s.state == State::Spent) {
+            Ok(InputProofState::AllSpent)
+        } else if response.states.iter().any(|s| s.state == State::Pending) {
+            Ok(InputProofState::AnyPending)
+        } else {
+            Ok(InputProofState::Unspent)
+        }
+    }
+
+    /// Load pending swap outputs, or derive outputs from an older saga's counters.
+    pub(crate) async fn recovery_outputs(
+        &self,
+        saga_id: &uuid::Uuid,
+        keyset_id: crate::nuts::Id,
+        counter_start: u32,
+        counter_end: u32,
+    ) -> Result<Vec<SwapOutput>, Error> {
+        if let Some(saga) = self.localstore.get_saga(saga_id).await? {
+            if let OperationData::Swap(data) = saga.data {
+                if let Some(outputs) = data.pending_outputs {
+                    return Ok(outputs);
+                }
+            }
+        }
+        Ok(
+            PreMintSecrets::restore_batch(keyset_id, &self.seed, counter_start, counter_end)?
+                .secrets
+                .into_iter()
+                .map(|premint| SwapOutput {
+                    blinded_message: premint.blinded_message,
+                    secret: premint.secret,
+                    r: premint.r,
+                    derivation_index: premint.derivation_index,
+                    spend_info: None,
+                })
+                .collect(),
+        )
+    }
+
     /// Construct the proofs for the signatures of a replayed request.
     ///
-    /// The secrets are re-derived from the stored counter range, which yields
-    /// them in counter order. The outputs don't have to be in that order (a
-    /// swap sorts its outputs by amount), and outputs with spending conditions
-    /// use random secrets that no counter derives. Each output is therefore
-    /// matched to its secret by `B_`, so a signature is only unblinded with the
-    /// secret and blinding factor of its own output.
+    /// Loads pending output material, falling back to counter derivation for
+    /// older records. Outputs are matched by `B_`, independently of their order.
     ///
     /// Returns `Ok(None)` if an output has no secret in the range, so the caller
     /// can fall back to `/restore`, which matches outputs the same way.
@@ -314,11 +510,11 @@ impl Wallet {
     ) -> Result<Option<Vec<ProofInfo>>, Error> {
         let keyset_id = blinded_messages[0].keyset_id;
 
-        let premint_secrets =
-            PreMintSecrets::restore_batch(keyset_id, &self.seed, counter_start, counter_end)?;
+        let premint_secrets = self
+            .recovery_outputs(saga_id, keyset_id, counter_start, counter_end)
+            .await?;
 
         let premints_by_blinded_secret = premint_secrets
-            .secrets
             .iter()
             .map(|premint| (premint.blinded_message.blinded_secret, premint))
             .collect::<HashMap<_, _>>();
@@ -366,13 +562,15 @@ impl Wallet {
         proofs
             .into_iter()
             .zip(premints)
-            .map(|(proof, premint)| {
-                let proof_info = ProofInfo::new(
-                    proof,
-                    self.mint_url.clone(),
-                    State::Unspent,
-                    self.unit.clone(),
-                )?;
+            .map(|(mut proof, premint)| {
+                proof.spend_info = premint.spend_info.clone();
+                let state = if proof.spend_info.is_some() {
+                    State::Reserved
+                } else {
+                    State::Unspent
+                };
+                let proof_info =
+                    ProofInfo::new(proof, self.mint_url.clone(), state, self.unit.clone())?;
                 Ok(match premint.derivation_index {
                     Some(index) => proof_info.with_derivation_index(index),
                     None => proof_info,
@@ -451,11 +649,19 @@ impl Wallet {
 
         let sagas = self.localstore.get_incomplete_sagas().await?;
 
-        // Filter to only include sagas for this wallet (mint and unit)
-        let sagas: Vec<_> = sagas
+        // Filter to only include sagas for this wallet (mint and unit).
+        // Process Swap sagas before Send sagas so a child swap (e.g. a Nutroot
+        // send swap) can finalize or roll back before its parent Send saga is
+        // evaluated.
+        let mut sagas: Vec<_> = sagas
             .into_iter()
             .filter(|s| s.mint_url == self.mint_url && s.unit == self.unit)
             .collect();
+        sagas.sort_by_key(|s| match s.state {
+            WalletSagaState::Swap(_) => 0u8,
+            WalletSagaState::Send(_) => 2u8,
+            _ => 1u8,
+        });
 
         if sagas.is_empty() {
             tracing::debug!("No incomplete sagas to recover");
@@ -467,6 +673,12 @@ impl Wallet {
         let mut report = RecoveryReport::default();
 
         for saga in sagas {
+            // Re-read the saga from storage in case an earlier child saga
+            // (such as a swap completing a Nutroot send) already updated or
+            // removed it during this recovery pass.
+            let Some(saga) = self.localstore.get_saga(&saga.id).await? else {
+                continue;
+            };
             tracing::info!(
                 "Recovering saga {} (kind: {:?}, state: {})",
                 saga.id,
@@ -637,15 +849,11 @@ impl Wallet {
         // Get keyset ID from the first blinded message
         let keyset_id = params.blinded_messages[0].keyset_id;
 
-        let premint_secrets = PreMintSecrets::restore_batch(
-            keyset_id,
-            &self.seed,
-            params.counter_start,
-            params.counter_end,
-        )?;
+        let premint_secrets = self
+            .recovery_outputs(saga_id, keyset_id, params.counter_start, params.counter_end)
+            .await?;
 
         let premints_by_blinded_secret = premint_secrets
-            .secrets
             .iter()
             .map(|premint| (premint.blinded_message.blinded_secret, premint))
             .collect::<HashMap<_, _>>();
@@ -710,9 +918,15 @@ impl Wallet {
         let proof_infos: Vec<ProofInfo> = proofs
             .into_iter()
             .zip(matched)
-            .map(|(p, (premint, _))| {
+            .map(|(mut p, (premint, _))| {
+                p.spend_info = premint.spend_info.clone();
+                let state = if p.spend_info.is_some() {
+                    State::Reserved
+                } else {
+                    State::Unspent
+                };
                 let proof_info =
-                    ProofInfo::new(p, self.mint_url.clone(), State::Unspent, self.unit.clone())?;
+                    ProofInfo::new(p, self.mint_url.clone(), state, self.unit.clone())?;
                 Ok::<_, Error>(match premint.derivation_index {
                     Some(index) => proof_info.with_derivation_index(index),
                     None => proof_info,
@@ -1092,16 +1306,20 @@ mod tests {
                         counter_end: Some(output_count as u32),
                         amount: Some(amount),
                         blinded_messages: Some(outputs.clone()),
+                        input_ys: Vec::new(),
                     }),
                 ),
                 _ => (
                     WalletSagaState::Swap(SwapSagaState::SwapRequested),
                     OperationData::Swap(SwapOperationData {
+                        parent_operation_id: None,
                         input_amount: amount,
                         output_amount: amount,
                         counter_start: Some(0),
                         counter_end: Some(output_count as u32),
                         blinded_messages: Some(outputs.clone()),
+                        pending_outputs: None,
+                        input_ys: vec![],
                     }),
                 ),
             };
@@ -1231,6 +1449,7 @@ mod tests {
                 counter_end: None,
                 amount: Some(Amount::from(100)),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -1816,6 +2035,7 @@ mod tests {
                 counter_end: None,
                 amount: Some(Amount::from(100)),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga_1).await.unwrap();
@@ -1833,6 +2053,7 @@ mod tests {
                 counter_end: None,
                 amount: Some(Amount::from(100)),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga_2).await.unwrap();
@@ -1850,6 +2071,7 @@ mod tests {
                 counter_end: None,
                 amount: Some(Amount::from(100)),
                 blinded_messages: None,
+                input_ys: Vec::new(),
             }),
         );
         db.add_saga(saga_3).await.unwrap();
@@ -1958,5 +2180,117 @@ mod tests {
             .unwrap()
             .used_by_operation
             .is_some());
+    }
+
+    #[test]
+    fn test_counter_range_from_premints_ignores_concurrent_advances() {
+        use crate::nuts::{Id, PreMintSecrets};
+
+        let keyset_id = Id::from_str("00deadbeef123456").unwrap();
+        let seed = [7u8; 64];
+        let fee_and_amounts = (0, vec![1, 2, 4, 8, 16, 32]).into();
+        // Allocated at counter 10..13 (3 secrets: 16, 4, 1).
+        let premints = PreMintSecrets::from_seed(
+            keyset_id,
+            10,
+            &seed,
+            Amount::from(21),
+            &crate::amount::SplitTarget::None,
+            &fee_and_amounts,
+        )
+        .unwrap();
+        assert_eq!(
+            super::counter_range_from_premints(&premints),
+            Some((10, 13))
+        );
+        // Non-seed secrets have no derivation index.
+        let random_premints = PreMintSecrets::from_secrets(
+            keyset_id,
+            vec![Amount::from(8)],
+            vec![crate::secret::Secret::generate()],
+        )
+        .unwrap();
+        assert_eq!(super::counter_range_from_premints(&random_premints), None);
+    }
+
+    #[test]
+    fn test_order_proofs_by_ys_restores_input_order() {
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let p1 = test_proof_info(keyset_id, 1, mint_url.clone());
+        let p2 = test_proof_info(keyset_id, 2, mint_url.clone());
+        let p3 = test_proof_info(keyset_id, 4, mint_url.clone());
+        let p4 = test_proof_info(keyset_id, 8, mint_url);
+
+        // Empty input_ys leaves original order untouched.
+        let unchanged = super::order_proofs_by_ys(vec![p1.clone(), p2.clone()], &[]);
+        assert_eq!(
+            unchanged.iter().map(|p| p.y).collect::<Vec<_>>(),
+            vec![p1.y, p2.y]
+        );
+
+        // Listed Ys appear first in `input_ys` order; unlisted proofs keep original relative order.
+        let ordered = super::order_proofs_by_ys(
+            vec![p1.clone(), p2.clone(), p3.clone(), p4.clone()],
+            &[p3.y, p1.y],
+        );
+        assert_eq!(
+            ordered.iter().map(|p| p.y).collect::<Vec<_>>(),
+            vec![p3.y, p1.y, p2.y, p4.y]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_replay_swap_request_v3_sign_failure_falls_back_to_none() {
+        use super::RecoveryHelpers;
+        use crate::nuts::{Id, PreMintSecrets, Proof};
+        use crate::secret::Secret;
+
+        let db = create_test_db().await;
+        let client = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db, client).await;
+
+        let v3_id: Id = "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701"
+            .parse()
+            .unwrap();
+        let (secret, _) = Secret::generate_v3();
+        let proof = Proof::new(
+            Amount::from(8),
+            v3_id,
+            secret,
+            cdk_common::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"v3-proof"),
+        );
+        let proof_info = cdk_common::wallet::ProofInfo::new(
+            proof,
+            test_mint_url(),
+            State::Pending,
+            cdk_common::nuts::CurrencyUnit::Sat,
+        )
+        .unwrap();
+        let outputs = PreMintSecrets::from_secrets(
+            v3_id,
+            vec![Amount::from(8)],
+            vec![Secret::generate_v3().0],
+        )
+        .unwrap()
+        .blinded_messages();
+
+        // Unknown v3 key and no stored witness causes `sign_v3_swap` to fail;
+        // replay must return `NotRecovered` so recovery proceeds to check_state / restore.
+        let replayed = wallet
+            .try_replay_swap_request_outcome(
+                &uuid::Uuid::new_v4(),
+                "Receive",
+                Some(&outputs),
+                Some(0),
+                Some(1),
+                &[proof_info],
+            )
+            .await
+            .expect("v3 signing failure during replay must fall back, not abort recovery");
+        assert!(matches!(
+            replayed,
+            crate::wallet::recovery::ReplaySwapOutcome::NotRecovered
+        ));
     }
 }

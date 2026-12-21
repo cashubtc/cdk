@@ -99,10 +99,6 @@ pub struct Info {
     pub use_keyset_v2: Option<bool>,
     /// Keyset version for new keysets: "v1", "v2" or "v3".
     /// Takes precedence over `use_keyset_v2`. V3 (BLS) is opt-in.
-    ///
-    /// V3 is experimental and for testing only: it implements only the BLS12-381
-    /// half of the V3 keyset specification (NUT-00/NUT-02). Nutroot secrets and
-    /// the witness required on every V3 input are not implemented.
     pub keyset_version: Option<KeysetVersion>,
     /// How often, in milliseconds, the embedded signatory reloads keysets from
     /// the database. Unset or `0` disables it; set an interval only when several

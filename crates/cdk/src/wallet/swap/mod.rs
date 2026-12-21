@@ -37,9 +37,10 @@ pub(crate) struct SwapPlan {
     send_amount: Option<Amount>,
     change_amount: Amount,
     amount_split_target: SplitTarget,
-    /// Send outputs with spending conditions (random secrets, no counter).
-    /// `Some` when spending conditions were provided.
+    /// Send outputs with spending conditions or nutroot locks (non-seed secrets, no counter).
+    /// `Some` when spending conditions or a nutroot option were provided.
     conditional_send: Option<(PreMintSecrets, Option<Vec<SecretKey>>)>,
+    nutroot_spend_info: Vec<(crate::secret::Secret, crate::nuts::nut00::SpendInfo)>,
 }
 
 impl Wallet {
@@ -64,7 +65,9 @@ impl Wallet {
             spending_conditions,
             include_fees,
             use_p2bk,
-            ProofReservation::Reserve,
+            None,
+            None,
+            Default::default(),
         )
         .await
     }
@@ -74,16 +77,21 @@ impl Wallet {
     /// This is intended for internal use by parent sagas (send, melt, receive)
     /// that have already reserved the proofs. Calling this on unreserved proofs
     /// bypasses the reservation safety check.
+    ///
+    /// `parent_operation_id` is the operation holding the reservation. Swap
+    /// recovery replays only inputs held by the swap or by that parent.
     #[instrument(skip(self, input_proofs))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn swap_no_reserve(
         &self,
+        parent_operation_id: uuid::Uuid,
         amount: Option<Amount>,
         amount_split_target: SplitTarget,
         input_proofs: Proofs,
         spending_conditions: Option<SpendingConditions>,
         include_fees: bool,
         use_p2bk: bool,
+        nutroot: Option<crate::nuts::nut18::NutrootOption>,
     ) -> Result<Option<Proofs>, Error> {
         self.swap_internal(
             amount,
@@ -92,12 +100,44 @@ impl Wallet {
             spending_conditions,
             include_fees,
             use_p2bk,
-            ProofReservation::Skip,
+            nutroot,
+            Some(parent_operation_id),
+            Default::default(),
         )
         .await
     }
 
-    /// Internal swap implementation with explicit proof reservation control.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn swap_no_reserve_with_v3_spends(
+        &self,
+        parent_operation_id: uuid::Uuid,
+        amount: Option<Amount>,
+        amount_split_target: SplitTarget,
+        input_proofs: Proofs,
+        spending_conditions: Option<SpendingConditions>,
+        include_fees: bool,
+        use_p2bk: bool,
+        nutroot: Option<crate::nuts::nut18::NutrootOption>,
+        v3_spends: crate::wallet::nutroot::V3Spends,
+    ) -> Result<Option<Proofs>, Error> {
+        self.swap_internal(
+            amount,
+            amount_split_target,
+            input_proofs,
+            spending_conditions,
+            include_fees,
+            use_p2bk,
+            nutroot,
+            Some(parent_operation_id),
+            v3_spends,
+        )
+        .await
+    }
+
+    /// Internal swap implementation
+    ///
+    /// Without a parent the swap reserves its inputs; with one, the parent
+    /// already holds the reservation.
     #[allow(clippy::too_many_arguments)]
     async fn swap_internal(
         &self,
@@ -107,14 +147,24 @@ impl Wallet {
         spending_conditions: Option<SpendingConditions>,
         include_fees: bool,
         use_p2bk: bool,
-        proof_reservation: ProofReservation,
+        nutroot: Option<crate::nuts::nut18::NutrootOption>,
+        parent_operation_id: Option<uuid::Uuid>,
+        v3_spends: crate::wallet::nutroot::V3Spends,
     ) -> Result<Option<Proofs>, Error> {
         tracing::info!("Swapping");
 
+        let proof_reservation = match parent_operation_id {
+            Some(_) => ProofReservation::Skip,
+            None => ProofReservation::Reserve,
+        };
         self.retry_on_inactive_keyset(|| async {
-            let saga = SwapSaga::new(self);
+            let saga = match parent_operation_id {
+                Some(parent) => SwapSaga::new(self).with_parent_operation(parent),
+                None => SwapSaga::new(self),
+            }
+            .with_v3_spends(v3_spends.clone());
             let saga = saga
-                .prepare(
+                .prepare_with_nutroot(
                     amount,
                     amount_split_target.clone(),
                     input_proofs.clone(),
@@ -122,6 +172,7 @@ impl Wallet {
                     use_p2bk,
                     include_fees,
                     proof_reservation,
+                    nutroot.clone(),
                 )
                 .await?;
             let saga = saga.execute().await?;
@@ -179,7 +230,12 @@ impl Wallet {
         include_fees: bool,
         use_p2bk: bool,
         proofs_fee_breakdown: &ProofsFeeBreakdown,
+        nutroot: Option<&crate::nuts::nut18::NutrootOption>,
     ) -> Result<SwapPlan, Error> {
+        if let Some(nutroot) = nutroot {
+            self.validate_nutroot_lock(active_keyset_id, nutroot)
+                .await?;
+        }
         let proofs_total = proofs.total_amount()?;
 
         // A v3 secret is a curve point, so it cannot encode spending
@@ -220,8 +276,39 @@ impl Wallet {
             change_amount.split_targeted(&amount_split_target, fee_and_amounts)?;
         }
 
-        let conditional_send = match spending_conditions {
-            Some(conditions) => {
+        let mut nutroot_spend_info = Vec::new();
+        let spending_conditions = match nutroot {
+            Some(_) if spending_conditions.is_some() => {
+                return Err(Error::Custom(
+                    "A send locks to NUT-10 conditions or a nutroot option, not both".to_string(),
+                ))
+            }
+            _ => spending_conditions,
+        };
+        let conditional_send = match (spending_conditions, nutroot) {
+            (None, Some(nutroot)) => {
+                // Each send output's secret is built from the payment
+                // request's nutroot option, with a fresh ephemeral and NUMS
+                // offset per output (NUT-18).
+                let amounts = send_amount
+                    .unwrap_or(Amount::ZERO)
+                    .split_targeted(&SplitTarget::default(), fee_and_amounts)?;
+                let mut secrets = Vec::with_capacity(amounts.len());
+                for _ in &amounts {
+                    let payment = nutroot.pay(
+                        &crate::nuts::SecretKey::generate(),
+                        &crate::nuts::SecretKey::generate(),
+                    )?;
+                    let secret = crate::secret::Secret::from_point(&payment.secret);
+                    nutroot_spend_info.push((secret.clone(), payment.spend_info));
+                    secrets.push(secret);
+                }
+                Some((
+                    PreMintSecrets::from_secrets(active_keyset_id, amounts, secrets)?,
+                    None,
+                ))
+            }
+            (Some(conditions), None) => {
                 let (send_secrets, ephemeral_key) = if use_p2bk {
                     if let SpendingConditions::P2PKConditions { data, conditions } = conditions {
                         let is_sig_all = conditions
@@ -263,12 +350,13 @@ impl Wallet {
 
                 Some((send_secrets, ephemeral_key))
             }
-            None => {
+            (None, None) => {
                 send_amount
                     .unwrap_or(Amount::ZERO)
                     .split_targeted(&SplitTarget::default(), fee_and_amounts)?;
                 None
             }
+            (Some(_), Some(_)) => unreachable!("checked above"),
         };
 
         Ok(SwapPlan {
@@ -276,6 +364,7 @@ impl Wallet {
             change_amount,
             amount_split_target,
             conditional_send,
+            nutroot_spend_info,
         })
     }
 
@@ -402,6 +491,7 @@ impl Wallet {
                 derived_secret_count: derived_secret_count as u32,
                 fee: proofs_fee_breakdown.total,
                 p2bk_secret_keys: p2bk_ephemeral_key,
+                nutroot_spend_info: plan.nutroot_spend_info,
             },
             starting_counter,
             counter_end,

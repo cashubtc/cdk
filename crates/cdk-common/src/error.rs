@@ -44,12 +44,14 @@ pub enum Error {
     InvalidPaymentRequest,
     /// A payment-request token was created but transport delivery failed.
     ///
-    /// The token remains a pending send. Callers can pass `operation_id` to
-    /// `Wallet::revoke_send` to reclaim it if the receiver has not claimed it.
+    /// The token remains a pending send. Callers can retrieve it with
+    /// `Wallet::get_pending_send_token` to redeliver it, or pass
+    /// `operation_id` to `Wallet::revoke_send` to reclaim it if it is
+    /// reclaimable and the receiver has not claimed it.
     #[cfg(feature = "wallet")]
     #[error("Payment token created but delivery failed for operation {operation_id}: {source}")]
     PaymentRequestDeliveryFailed {
-        /// Pending send operation that can be passed to `Wallet::revoke_send`.
+        /// Pending send operation that can be passed to `Wallet::get_pending_send_token` or `Wallet::revoke_send`.
         operation_id: uuid::Uuid,
         /// Transport error returned while delivering the created token.
         #[source]
@@ -113,6 +115,27 @@ pub enum Error {
     /// Witness missing or invalid
     #[error("Signature missing or invalid")]
     SignatureMissingOrInvalid,
+    /// The wallet holds no key to spend a v3 proof
+    #[error("No key to spend this v3 proof")]
+    V3ProofNotSpendable,
+    /// Nutroot outputs require a v3 keyset
+    #[error("Nutroot payments require a v3 keyset")]
+    NutrootRequiresV3Keyset,
+    /// A received proof does not carry the lock of the payment request it pays
+    #[error("Proof does not carry the lock its payment request requires")]
+    PaymentRequestLockMismatch,
+    /// The mint does not advertise a leaf type a nutroot lock uses
+    #[error("Mint does not advertise nutroot leaf {leaf}")]
+    UnsupportedNutrootLeaf {
+        /// Leaf version and type as lowercase hex
+        leaf: String,
+    },
+    /// A received v3 proof discloses a leaf the acceptance policy refuses
+    #[error("A disclosed condition leaf is not acceptable")]
+    V3LeafPolicy,
+    /// Spend info error
+    #[error(transparent)]
+    SpendInfo(#[from] crate::nuts::nut00::spend_info::Error),
     /// A mint request mixes v3 and pre-v3 outputs
     #[error("A mint request's outputs must all be v3 or all pre-v3")]
     MixedOutputVersions,
@@ -799,6 +822,9 @@ impl Error {
         match self {
             // Logic/Validation Errors (Safe to revert)
             Self::AmountKey
+            | Self::NutrootRequiresV3Keyset
+            | Self::PaymentRequestLockMismatch
+            | Self::UnsupportedNutrootLeaf { .. }
             | Self::KeysetUnknown(_)
             | Self::UnsupportedUnit
             | Self::InvoiceAmountUndefined
@@ -806,6 +832,9 @@ impl Error {
             | Self::AmountOverflow
             | Self::OverIssue
             | Self::SignatureMissingOrInvalid
+            | Self::V3ProofNotSpendable
+            | Self::V3LeafPolicy
+            | Self::MixedOutputVersions
             | Self::AmountLessNotAllowed
             | Self::InternalMultiPartMeltQuote
             | Self::MppUnitMethodNotSupported(_, _)
@@ -830,7 +859,6 @@ impl Error {
             | Self::DuplicateInputs
             | Self::DuplicateOutputs
             | Self::BlankOutputAmount
-            | Self::MixedOutputVersions
             | Self::MaxInputsExceeded { .. }
             | Self::MaxOutputsExceeded { .. }
             | Self::DuplicateQuoteIds
@@ -939,6 +967,7 @@ impl Error {
             Self::DHKE(_) => true, // Crypto errors
             Self::NUT00(_) => true,
             Self::Transaction(_) => true,
+            Self::SpendInfo(_) => true,
             Self::Nutroot(_) => true,
             Self::NUT01(_) => true,
             Self::NUT02(_) => true,

@@ -34,7 +34,7 @@ def send_options(memo):
         use_p2bk=False,
         max_proofs=None,
         metadata={},
-        p2pk_signing_keys=[],
+        signing_keys=[],
         p2pk_locked_proof_send_mode=cdk.P2pkLockedProofSendMode.SWAP,
     )
 
@@ -42,7 +42,7 @@ def send_options(memo):
 def receive_options():
     return cdk.ReceiveOptions(
         amount_split_target=cdk.SplitTarget.NONE(),
-        p2pk_signing_keys=[],
+        signing_keys=[],
         preimages=[],
         metadata={},
     )

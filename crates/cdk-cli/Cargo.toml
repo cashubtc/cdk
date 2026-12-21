@@ -42,6 +42,7 @@ home.workspace = true
 nostr-sdk = { workspace = true }
 nostr = { workspace = true }
 url.workspace = true
+uuid.workspace = true
 lightning.workspace = true
 
 [lints]
