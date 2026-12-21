@@ -403,6 +403,7 @@ max_delay_time = 3
 
 # mint = "blind"
 # get_mint_quote = "none"  
+# Batch checks use get_mint_quote when check_mint_quote is "none".
 # check_mint_quote = "none"
 
 # melt = "none"
