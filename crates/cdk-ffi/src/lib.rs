@@ -498,6 +498,7 @@ mod tests {
             estimated_blocks: None,
             payment_method: PaymentMethod::Bolt11,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             used_by_operation: None,
             version: 0,
         };

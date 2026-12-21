@@ -535,6 +535,8 @@ pub struct MockMintConnector {
     pub get_mint_keyset_requests: Mutex<Vec<Id>>,
     /// Mock mint info state
     pub mint_info: Mutex<MintInfo>,
+    /// Optional error returned by `get_mint_info` instead of `mint_info`.
+    pub mint_info_error: Mutex<Option<String>>,
     /// Response for post_check_state calls
     pub check_state_response: Mutex<Option<Result<CheckStateResponse, Error>>>,
     /// Per-proof states answered by post_check_state when no response is configured.
@@ -667,6 +669,7 @@ impl MockMintConnector {
             keyset_list_requests: AtomicUsize::new(0),
             get_mint_keyset_requests: Mutex::new(Vec::new()),
             mint_info: Mutex::new(mint_info),
+            mint_info_error: Mutex::new(None),
             check_state_response: Mutex::new(None),
             proof_states: Mutex::new(HashMap::new()),
             standing_check_state_response: Mutex::new(None),
@@ -783,8 +786,13 @@ impl MockMintConnector {
 
     pub fn set_mint_info_response(&self, response: Result<MintInfo, Error>) {
         match response {
-            Ok(mint_info) => *self.mint_info.lock().unwrap() = mint_info,
-            Err(_) => unimplemented!("error responses for mint info state are not supported"),
+            Ok(mint_info) => {
+                *self.mint_info.lock().unwrap() = mint_info;
+                *self.mint_info_error.lock().unwrap() = None;
+            }
+            Err(err) => {
+                *self.mint_info_error.lock().unwrap() = Some(err.to_string());
+            }
         }
     }
 
@@ -1245,6 +1253,9 @@ impl MintConnector for MockMintConnector {
 
     async fn get_mint_info(&self) -> Result<crate::nuts::MintInfo, Error> {
         self.mint_info_requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(msg) = self.mint_info_error.lock().unwrap().clone() {
+            return Err(Error::Custom(msg));
+        }
         Ok(self.mint_info.lock().unwrap().clone())
     }
 

@@ -31,7 +31,7 @@ pub enum PreparedMintRequest {
         /// Quote ID being minted
         quote_id: String,
         /// Quote information
-        quote_info: MintQuote,
+        quote_info: Box<MintQuote>,
         /// Mint request ready to send
         request: MintRequestString,
     },
@@ -222,7 +222,7 @@ mod tests {
         let quote_signing_key_hex = quote_signing_key.to_secret_hex();
         let mint_request = PreparedMintRequest::Single {
             quote_id: QUOTE_ID.to_string(),
-            quote_info: MintQuote {
+            quote_info: Box::new(MintQuote {
                 id: QUOTE_ID.to_string(),
                 mint_url: test_mint_url(),
                 payment_method: PaymentMethod::BOLT11,
@@ -232,13 +232,14 @@ mod tests {
                 state: MintQuoteState::Paid,
                 expiry: 0,
                 secret_key: Some(quote_signing_key),
+                lock_key_mint_pubkey: None,
                 amount_issued: Amount::ZERO,
                 amount_paid: Amount::from(1),
                 updated_at: 0,
                 estimated_blocks: None,
                 used_by_operation: None,
                 version: 0,
-            },
+            }),
             request: MintRequest {
                 quote: QUOTE_ID.to_string(),
                 outputs,

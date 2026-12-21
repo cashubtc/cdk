@@ -575,7 +575,7 @@ impl<'a> MintSaga<'a, Initial> {
             premint_secrets,
             mint_request: PreparedMintRequest::Single {
                 quote_id: quote_id.to_string(),
-                quote_info: quote_info.clone(),
+                quote_info: Box::new(quote_info.clone()),
                 request,
             },
             payment_method: quote_info.payment_method.clone(),
@@ -1114,7 +1114,7 @@ impl<'a> MintSaga<'a, Prepared> {
                 ..
             } => (
                 vec![quote_id.clone()],
-                vec![quote_info.clone()],
+                vec![quote_info.as_ref().clone()],
                 None,
                 vec![premint_secrets.len()],
             ),
@@ -1485,7 +1485,7 @@ mod tests {
             .expect("prepare mint saga");
 
         let mut prepared_quote = match prepared.state_data.mint_request {
-            PreparedMintRequest::Single { quote_info, .. } => quote_info,
+            PreparedMintRequest::Single { quote_info, .. } => *quote_info,
             PreparedMintRequest::Batch { .. } => panic!("expected single mint request"),
         };
         let persisted = db

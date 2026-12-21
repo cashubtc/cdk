@@ -522,6 +522,7 @@ mod tests {
                 state: MintQuoteState::Unpaid,
                 expiry: 1000000000,
                 secret_key: Some(quote_signing_key.clone()),
+                lock_key_mint_pubkey: Some(quote_signing_key.public_key()),
                 payment_method: payment_method.clone(),
                 amount_issued: Amount::from(0),
                 amount_paid: Amount::from(0),
@@ -538,6 +539,10 @@ mod tests {
             let retrieved = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
             assert_eq!(retrieved.payment_method, *payment_method);
             assert_eq!(retrieved.secret_key, Some(quote_signing_key.clone()));
+            assert_eq!(
+                retrieved.lock_key_mint_pubkey,
+                Some(quote_signing_key.public_key())
+            );
             assert_eq!(retrieved.amount_issued, Amount::from(0));
             assert_eq!(retrieved.amount_paid, Amount::from(0));
         }
@@ -663,6 +668,7 @@ mod tests {
             state: MintQuoteState::Paid,
             expiry: 1000000000,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             payment_method: PaymentMethod::Known(KnownMethod::Bolt11),
             amount_issued: Amount::from(100),
             amount_paid: Amount::from(100),
@@ -682,6 +688,7 @@ mod tests {
             state: MintQuoteState::Paid,
             expiry: 1000000000,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             payment_method: PaymentMethod::Known(KnownMethod::Bolt11),
             amount_issued: Amount::from(0),
             amount_paid: Amount::from(100),
@@ -701,6 +708,7 @@ mod tests {
             state: MintQuoteState::Unpaid,
             expiry: 1000000000,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             payment_method: PaymentMethod::Known(KnownMethod::Bolt12),
             amount_issued: Amount::from(0),
             amount_paid: Amount::from(0),
@@ -720,6 +728,7 @@ mod tests {
             state: MintQuoteState::Unpaid,
             expiry: 1000000000,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             payment_method: PaymentMethod::Known(KnownMethod::Bolt11),
             amount_issued: Amount::from(0),
             amount_paid: Amount::from(0),

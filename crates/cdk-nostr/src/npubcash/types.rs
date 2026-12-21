@@ -214,6 +214,7 @@ impl From<Quote> for MintQuote {
             state,
             expiry,
             secret_key: None,
+            lock_key_mint_pubkey: None,
             amount_issued: Amount::ZERO,
             amount_paid: if quote.paid_at.is_some() {
                 Amount::from(quote.amount)
