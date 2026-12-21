@@ -22,7 +22,12 @@ impl Wallet {
             .await
     }
 
-    /// Get unspent auth proofs
+    /// Get unspent auth proofs for inspection or legacy pre-v3 use.
+    ///
+    /// For v3 blind-auth keysets (NUT-22), each BAT must be signed over its
+    /// specific HTTP request using the wallet's stored signing key; rely on
+    /// wallet-managed requests or `AuthWallet::get_blind_auth_token` rather
+    /// than sending raw inspected `AuthProof`s.
     #[instrument(skip_all)]
     pub async fn get_unspent_auth_proofs(&self) -> Result<Vec<AuthProof>, Error> {
         self.auth_wallet

@@ -127,7 +127,7 @@ impl HttpClient {
 fn map_reqwest_error(err: reqwest::Error) -> HttpError {
     if err.is_timeout() {
         HttpError::Timeout
-    } else if err.is_connect() {
+    } else if err.is_connect() || err.is_body() {
         HttpError::Connection(err.to_string())
     } else {
         HttpError::Other(err.to_string())
@@ -183,6 +183,9 @@ impl ReqwestRequestBuilder {
     }
 
     /// Set the request body as JSON.
+    ///
+    /// The body is exactly `serde_json::to_vec(body)`: a v3 blind auth token
+    /// signs those bytes (NUT-22), so they are not re-encoded on the way out.
     pub fn json<T>(mut self, body: &T) -> Self
     where
         T: Serialize + ?Sized,
@@ -262,7 +265,17 @@ impl ReqwestRequestBuilder {
             return Err(HttpError::ResponseTooLarge { limit });
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                HttpError::Timeout
+            } else {
+                // Any non-timeout error while streaming response chunks after
+                // headers were received (including reqwest's decode-wrapped
+                // chunk/EOF errors) is a transport interruption eligible for
+                // NUT-19 replay.
+                HttpError::Connection(err.to_string())
+            }
+        })? {
             if chunk.len() > limit - body.len() {
                 return Err(HttpError::ResponseTooLarge { limit });
             }
@@ -371,6 +384,51 @@ mod tests {
 
         assert!(debug.contains("https://mint.example.com/api"));
         assert!(!debug.contains(secret));
+    }
+
+    #[test]
+    fn json_body_is_the_serialized_payload() {
+        #[derive(serde::Serialize)]
+        struct Payload {
+            zebra: u8,
+            #[serde(rename = "B_")]
+            blinded: &'static str,
+            amount: u8,
+        }
+        let payload = Payload {
+            zebra: 1,
+            blinded: "02ab",
+            amount: 2,
+        };
+
+        let request = HttpClient::new()
+            .post("https://mint.example.com/v1/swap")
+            .json(&payload)
+            .inner
+            .expect("request builder")
+            .build()
+            .expect("valid request");
+
+        // Field order is the payload's, not a re-sorted one.
+        assert_eq!(
+            request.body().and_then(|body| body.as_bytes()),
+            Some(
+                serde_json::to_vec(&payload)
+                    .expect("serializable")
+                    .as_slice()
+            )
+        );
+        assert_eq!(
+            request.body().and_then(|body| body.as_bytes()),
+            Some(br#"{"zebra":1,"B_":"02ab","amount":2}"#.as_slice())
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
     }
 
     #[test]

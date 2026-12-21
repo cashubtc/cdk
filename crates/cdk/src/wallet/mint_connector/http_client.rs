@@ -220,6 +220,7 @@ where
     where
         R: DeserializeOwned,
     {
+        let auth = authorize_request(&self.mint_url, auth, "GET", &url, &[])?;
         self.transport
             .http_get(url, auth)
             .await
@@ -237,6 +238,7 @@ where
         P: Serialize + Send + Sync,
         R: DeserializeOwned,
     {
+        let auth = authorize_post(&self.mint_url, auth, &url, payload)?;
         self.transport
             .http_post(url, auth, payload)
             .await
@@ -360,8 +362,8 @@ where
 
         let transport = self.transport.clone();
         let mut retry_delay = HTTP_RETRY_INITIAL_BACKOFF;
-        loop {
-            let url = match &path {
+        let request_url = |path: &nut19::Path| -> Result<Url, Error> {
+            Ok(match path {
                 nut19::Path::Swap => self.mint_url.join_paths(&["v1", "swap"])?,
                 nut19::Path::Custom(custom_path) => {
                     // Custom paths should be in the format "/v1/mint/{method}" or "/v1/melt/{method}"
@@ -370,16 +372,31 @@ where
                     let parts: Vec<&str> = path_str.split('/').collect();
                     self.mint_url.join_paths(&parts)?
                 }
-            };
+            })
+        };
+        // A v3 BAT signs the request once; a replay sends the same bytes.
+        let mut auth_token = {
+            let url = request_url(&path)?;
+            match method {
+                nut19::Method::Get => {
+                    authorize_request(&self.mint_url, auth_token, "GET", &url, &[])?
+                }
+                nut19::Method::Post => authorize_post(&self.mint_url, auth_token, &url, payload)?,
+            }
+        };
+        let mut had_replay_safe_failure = false;
+        let mut refreshed_bat_once = false;
+        loop {
+            let url = request_url(&path)?;
 
             let request = async {
                 match method {
                     nut19::Method::Get => transport
-                        .http_get(url, auth_token.clone())
+                        .http_get(url.clone(), auth_token.clone())
                         .await
                         .and_then(RawResponse::json_or_status_error),
                     nut19::Method::Post => transport
-                        .http_post(url, auth_token.clone(), payload)
+                        .http_post(url.clone(), auth_token.clone(), payload)
                         .await
                         .and_then(RawResponse::json_or_status_error),
                 }
@@ -405,10 +422,58 @@ where
                     let error = Self::map_http_error(http_error);
                     let elapsed = started.elapsed();
 
+                    // If a prior attempt lost its response after the mint
+                    // consumed a v3 BAT and cached the NUT-19 response,
+                    // replaying with that spent v3 BAT returns
+                    // `BlindAuthFailed` (31002), distinct from a spent swap
+                    // input (`TokenAlreadySpent`, 11001). Acquire and sign one
+                    // fresh BAT for the exact same request bytes so the cached
+                    // response can be retrieved without wasting BATs on spent
+                    // swap inputs.
+                    if !replay_safe
+                        && had_replay_safe_failure
+                        && !refreshed_bat_once
+                        && elapsed < retriable_window
+                        && matches!(
+                            &auth_token,
+                            Some(AuthToken::BlindAuth(bat))
+                                if bat.auth_proof.keyset_id.get_version()
+                                    == cdk_common::nut02::KeySetVersion::Version02
+                        )
+                        && matches!(error, Error::BlindAuthFailed)
+                    {
+                        if let Some((auth_method, auth_route)) =
+                            protected_endpoint_for_retriable(method, &path)
+                        {
+                            if let Ok(Some(fresh)) =
+                                self.get_auth_token(auth_method, auth_route).await
+                            {
+                                auth_token = match method {
+                                    nut19::Method::Get => authorize_request(
+                                        &self.mint_url,
+                                        Some(fresh),
+                                        "GET",
+                                        &url,
+                                        &[],
+                                    )?,
+                                    nut19::Method::Post => {
+                                        authorize_post(&self.mint_url, Some(fresh), &url, payload)?
+                                    }
+                                };
+                                refreshed_bat_once = true;
+                                tracing::info!(
+                                    "Retrying NUT-19 cached endpoint with a fresh blind auth token after lost response"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
                     if !replay_safe || elapsed >= retriable_window {
                         return Err(error);
                     }
 
+                    had_replay_safe_failure = true;
                     tracing::warn!(error = %error, "Replay-safe HTTP request failed");
 
                     // Back off before replaying so a struggling mint is not hammered,
@@ -422,6 +487,98 @@ where
                 }
             }
         }
+    }
+}
+
+/// Map a NUT-19 retriable `(method, path)` back to its NUT-21/22 protected
+/// endpoint so a lost-response retry can request a fresh blind auth token.
+fn protected_endpoint_for_retriable(
+    method: nut19::Method,
+    path: &nut19::Path,
+) -> Option<(Method, RoutePath)> {
+    let auth_method = match method {
+        nut19::Method::Get => Method::Get,
+        nut19::Method::Post => Method::Post,
+    };
+    let route = match path {
+        nut19::Path::Swap => RoutePath::Swap,
+        nut19::Path::Custom(custom) => {
+            let trimmed = custom.trim_start_matches('/');
+            let rest = trimmed.strip_prefix("v1/")?;
+            if let Some(after_mint) = rest.strip_prefix("mint/") {
+                let payment_method = after_mint.strip_suffix("/batch").unwrap_or(after_mint);
+                RoutePath::Mint(payment_method.to_string())
+            } else {
+                let after_melt = rest.strip_prefix("melt/")?;
+                RoutePath::Melt(after_melt.to_string())
+            }
+        }
+    };
+    Some((auth_method, route))
+}
+
+/// The target a v3 BAT signs: the path relative to the mint URL plus any
+/// query, as sent (NUT-22)
+fn request_target(mint_url: &MintUrl, url: &Url) -> Result<String, Error> {
+    let base = mint_url.join_paths(&[])?;
+    let base_path = base.path().trim_end_matches('/');
+    let path = url.path();
+    let relative = path.strip_prefix(base_path).unwrap_or(path);
+    let mut target = match relative.starts_with('/') {
+        true => relative.to_string(),
+        false => format!("/{relative}"),
+    };
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    Ok(target)
+}
+
+/// Sign a v3 BAT over the request it is sent with
+///
+/// `body` must be the exact bytes the transport sends. Other tokens pass
+/// through unchanged.
+pub(crate) fn authorize_request(
+    mint_url: &MintUrl,
+    auth: Option<AuthToken>,
+    method: &str,
+    url: &Url,
+    body: &[u8],
+) -> Result<Option<AuthToken>, Error> {
+    match auth {
+        Some(AuthToken::BlindAuth(mut token)) if token.signing_key.is_some() => {
+            let request = cdk_common::nuts::nut22::AuthorizedRequest::new(
+                method,
+                &request_target(mint_url, url)?,
+                body,
+            );
+            token
+                .authorize(&request)
+                .map_err(|e| Error::Custom(format!("Could not sign blind auth: {e}")))?;
+            Ok(Some(AuthToken::BlindAuth(token)))
+        }
+        other => Ok(other),
+    }
+}
+
+/// [`authorize_request`] for a JSON POST. Transports send exactly
+/// `serde_json::to_vec(payload)`, which is what the BAT signs.
+fn authorize_post<P>(
+    mint_url: &MintUrl,
+    auth: Option<AuthToken>,
+    url: &Url,
+    payload: &P,
+) -> Result<Option<AuthToken>, Error>
+where
+    P: Serialize,
+{
+    match &auth {
+        Some(AuthToken::BlindAuth(token)) if token.signing_key.is_some() => {
+            let body = serde_json::to_vec(payload)?;
+            authorize_request(mint_url, auth, "POST", url, &body)
+        }
+        _ => Ok(auth),
     }
 }
 
@@ -1252,6 +1409,42 @@ where
         let url = self.mint_url.join_paths(&["v1", "auth", "blind", "mint"])?;
         self.transport_http_post(url, Some(self.cat.read().await.clone()), &request)
             .await
+    }
+}
+
+#[cfg(test)]
+mod request_target_tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    /// tests/22-tests.md: a mint served under a path signs the target
+    /// relative to its mint URL
+    #[test]
+    fn target_is_relative_to_the_mint_url() {
+        for (mint, url, target) in [
+            (
+                "https://mint.example",
+                "https://mint.example/v1/swap",
+                "/v1/swap",
+            ),
+            (
+                "https://mint.example/Bitcoin",
+                "https://mint.example/Bitcoin/v1/swap",
+                "/v1/swap",
+            ),
+            (
+                "https://mint.example",
+                "https://mint.example/v1/mint/quote/bolt11/quote123?b=2&a=1&q=a%20b",
+                "/v1/mint/quote/bolt11/quote123?b=2&a=1&q=a%20b",
+            ),
+        ] {
+            let mint_url = MintUrl::from_str(mint).unwrap();
+            assert_eq!(
+                request_target(&mint_url, &Url::parse(url).unwrap()).unwrap(),
+                target
+            );
+        }
     }
 }
 
@@ -2429,6 +2622,300 @@ mod tests {
         assert!(
             get_urls.lock().expect("lock").is_empty(),
             "invalid LNURL callback must be rejected before transport"
+        );
+    }
+
+    /// On a blind-auth-protected NUT-19 endpoint, if the first request's
+    /// response is lost after the mint consumes BAT #1 and caches the response,
+    /// the replay with BAT #1 gets `BlindAuthFailed` (31002).
+    /// `retriable_http_request` must acquire and sign one fresh v3 BAT over the
+    /// exact same payload and recover the cached response.
+    #[tokio::test]
+    async fn retriable_request_refreshes_v3_bat_after_lost_response_blind_auth_failed() {
+        use std::collections::HashMap;
+
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::error::ErrorResponse;
+        use cdk_common::nuts::nut01::BlsG1PublicKey;
+        use cdk_common::nuts::nut22::AuthorizedRequest;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, State};
+        use cdk_common::secret::Secret;
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::{Amount, AuthRequired, Method, ProtectedEndpoint, RoutePath};
+
+        #[derive(Clone, Debug, Default)]
+        struct AuthCaptureTransport {
+            responses: Arc<Mutex<VecDeque<Result<RawResponse, HttpError>>>>,
+            captured_auths: Arc<Mutex<Vec<Option<AuthToken>>>>,
+        }
+
+        #[async_trait]
+        impl Transport for AuthCaptureTransport {
+            fn with_proxy(
+                &mut self,
+                _proxy: Url,
+                _host_matcher: Option<&str>,
+                _accept_invalid_certs: bool,
+            ) -> Result<(), HttpError> {
+                Ok(())
+            }
+
+            async fn http_get(
+                &self,
+                _url: Url,
+                _auth: Option<AuthToken>,
+            ) -> Result<RawResponse, HttpError> {
+                unreachable!()
+            }
+
+            async fn http_post<P>(
+                &self,
+                _url: Url,
+                auth: Option<AuthToken>,
+                _payload: &P,
+            ) -> Result<RawResponse, HttpError>
+            where
+                P: Serialize + ?Sized + Send + Sync,
+            {
+                self.captured_auths.lock().expect("lock").push(auth);
+                self.responses
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .expect("queued response")
+            }
+        }
+
+        let mint_url = MintUrl::from_str("https://mint.example.com").expect("mint url");
+        let localstore = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let make_v3_bat = |label: &[u8]| {
+            let (secret, spend_key) = Secret::generate_v3();
+            let mut proof = Proof::new(
+                Amount::from(1),
+                Id::from_str("020000000000000000000000000000000000000000000000000000000000000001")
+                    .unwrap(),
+                secret,
+                BlsG1PublicKey::hash_to_curve(label),
+            );
+            proof.spend_info = Some(cdk_common::nut00::SpendInfo::bearer(spend_key));
+            ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Auth).unwrap()
+        };
+        localstore
+            .update_proofs(vec![make_v3_bat(b"bat-1"), make_v3_bat(b"bat-2")], vec![])
+            .await
+            .unwrap();
+
+        let mut protected = HashMap::new();
+        protected.insert(
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+            AuthRequired::Blind,
+        );
+        let auth_wallet = AuthWallet::new(
+            mint_url.clone(),
+            None,
+            localstore,
+            Arc::new(crate::wallet::MintMetadataCache::new(mint_url.clone())),
+            protected,
+            None,
+        );
+
+        let spent_bat_body = serde_json::to_vec(&ErrorResponse::from(Error::BlindAuthFailed))
+            .expect("serialize error");
+        let transport = AuthCaptureTransport {
+            responses: Arc::new(Mutex::new(VecDeque::from([
+                // 1. Original attempt: mint consumes v3 BAT #1 & caches response, network drops reply.
+                Err(HttpError::Connection("connection reset".to_string())),
+                // 2. Retry with v3 BAT #1: mint rejects already-spent v3 BAT with BlindAuthFailed (31002).
+                Ok(RawResponse::new(400, spent_bat_body)),
+                // 3. Retry with fresh v3 BAT #2: mint returns cached swap response.
+                Ok(RawResponse::new(200, br#"{"ok":true}"#.to_vec())),
+            ]))),
+            captured_auths: Arc::new(Mutex::new(Vec::new())),
+        };
+        let captured_auths = transport.captured_auths.clone();
+
+        let client = HttpClient::with_transport(mint_url.clone(), transport, Some(auth_wallet));
+        *client.cache_support.write().expect("cache lock") = (
+            10,
+            HashSet::from([(nut19::Method::Post, nut19::Path::Swap)]),
+        );
+
+        let initial_auth = client
+            .get_auth_token(Method::Post, RoutePath::Swap)
+            .await
+            .expect("first BAT");
+        let payload = serde_json::json!({"inputs": [], "outputs": []});
+        let response: serde_json::Value = client
+            .retriable_http_request(
+                nut19::Method::Post,
+                nut19::Path::Swap,
+                initial_auth,
+                &payload,
+            )
+            .await
+            .expect("lost-response replay with fresh BAT must recover cached response");
+        assert_eq!(response, serde_json::json!({"ok": true}));
+
+        {
+            let sent = captured_auths.lock().expect("lock");
+            assert_eq!(sent.len(), 3);
+            let expected_req = AuthorizedRequest::new(
+                "POST",
+                "/v1/swap",
+                &serde_json::to_vec(&payload).expect("payload bytes"),
+            );
+            // Attempt 1 and 2 carried BAT #1; attempt 3 carried a distinct, validly signed v3 BAT #2.
+            let bat1 = match &sent[0] {
+                Some(AuthToken::BlindAuth(b)) => b,
+                other => panic!("expected blind auth #1, got {other:?}"),
+            };
+            let bat1_retry = match &sent[1] {
+                Some(AuthToken::BlindAuth(b)) => b,
+                other => panic!("expected blind auth #1 retry, got {other:?}"),
+            };
+            let bat2 = match &sent[2] {
+                Some(AuthToken::BlindAuth(b)) => b,
+                other => panic!("expected blind auth #2, got {other:?}"),
+            };
+            assert_eq!(bat1.auth_proof.secret, bat1_retry.auth_proof.secret);
+            assert_ne!(bat1.auth_proof.secret, bat2.auth_proof.secret);
+            bat1.auth_proof
+                .verify_request(&expected_req)
+                .expect("BAT #1 witness verifies");
+            bat2.auth_proof
+                .verify_request(&expected_req)
+                .expect("fresh BAT #2 witness verifies over exact same request");
+        }
+
+        // Contrast (R2-4): if the retry reaches the mint and the SWAP INPUT is
+        // already spent (`TokenAlreadySpent`, 11001), do NOT consume a spare BAT.
+        let localstore2 = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        localstore2
+            .update_proofs(vec![make_v3_bat(b"bat-3"), make_v3_bat(b"bat-4")], vec![])
+            .await
+            .unwrap();
+        let mut protected2 = HashMap::new();
+        protected2.insert(
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+            AuthRequired::Blind,
+        );
+        let auth_wallet2 = AuthWallet::new(
+            MintUrl::from_str("https://mint.example.com").expect("mint url"),
+            None,
+            localstore2,
+            Arc::new(crate::wallet::MintMetadataCache::new(
+                MintUrl::from_str("https://mint.example.com").expect("mint url"),
+            )),
+            protected2,
+            None,
+        );
+        let spent_input_body = serde_json::to_vec(&ErrorResponse::from(Error::TokenAlreadySpent))
+            .expect("serialize error");
+        let transport2 = AuthCaptureTransport {
+            responses: Arc::new(Mutex::new(VecDeque::from([
+                Err(HttpError::Connection("connect refused".to_string())),
+                Ok(RawResponse::new(400, spent_input_body)),
+            ]))),
+            captured_auths: Arc::new(Mutex::new(Vec::new())),
+        };
+        let captured2 = transport2.captured_auths.clone();
+        let client2 = HttpClient::with_transport(
+            MintUrl::from_str("https://mint.example.com").expect("mint url"),
+            transport2,
+            Some(auth_wallet2.clone()),
+        );
+        *client2.cache_support.write().expect("cache lock") = (
+            10,
+            HashSet::from([(nut19::Method::Post, nut19::Path::Swap)]),
+        );
+        let initial_auth2 = client2
+            .get_auth_token(Method::Post, RoutePath::Swap)
+            .await
+            .expect("first BAT");
+        let err = client2
+            .retriable_http_request::<_, serde_json::Value>(
+                nut19::Method::Post,
+                nut19::Path::Swap,
+                initial_auth2,
+                &payload,
+            )
+            .await
+            .expect_err("spent swap input must fail immediately");
+        assert!(matches!(err, Error::TokenAlreadySpent), "{err:?}");
+        assert_eq!(captured2.lock().expect("lock").len(), 2);
+        assert_eq!(
+            auth_wallet2.total_blind_auth_balance().await.unwrap(),
+            Amount::from(1),
+            "spare BAT must remain unspent when swap input is already spent"
+        );
+
+        // Contrast (R3-3): for legacy pre-v3 BATs, `BlindAuthFailed` (31002)
+        // is a general auth failure and must NOT consume a spare BAT on retry.
+        let localstore3 = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let make_v1_bat = |secret_str: &str| {
+            let proof = Proof::new(
+                Amount::from(1),
+                Id::from_str("009a1f293253e41e").unwrap(),
+                Secret::new(secret_str),
+                crate::nuts::SecretKey::generate().public_key(),
+            );
+            ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Auth).unwrap()
+        };
+        localstore3
+            .update_proofs(
+                vec![make_v1_bat("v1-bat-1"), make_v1_bat("v1-bat-2")],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let mut protected3 = HashMap::new();
+        protected3.insert(
+            ProtectedEndpoint::new(Method::Post, RoutePath::Swap),
+            AuthRequired::Blind,
+        );
+        let auth_wallet3 = AuthWallet::new(
+            mint_url.clone(),
+            None,
+            localstore3,
+            Arc::new(crate::wallet::MintMetadataCache::new(mint_url.clone())),
+            protected3,
+            None,
+        );
+        let blind_auth_failed_body =
+            serde_json::to_vec(&ErrorResponse::from(Error::BlindAuthFailed))
+                .expect("serialize error");
+        let transport3 = AuthCaptureTransport {
+            responses: Arc::new(Mutex::new(VecDeque::from([
+                Err(HttpError::Connection("connect refused".to_string())),
+                Ok(RawResponse::new(400, blind_auth_failed_body)),
+            ]))),
+            captured_auths: Arc::new(Mutex::new(Vec::new())),
+        };
+        let captured3 = transport3.captured_auths.clone();
+        let client3 = HttpClient::with_transport(mint_url, transport3, Some(auth_wallet3.clone()));
+        *client3.cache_support.write().expect("cache lock") = (
+            10,
+            HashSet::from([(nut19::Method::Post, nut19::Path::Swap)]),
+        );
+        let initial_auth3 = client3
+            .get_auth_token(Method::Post, RoutePath::Swap)
+            .await
+            .expect("first v1 BAT");
+        let err3 = client3
+            .retriable_http_request::<_, serde_json::Value>(
+                nut19::Method::Post,
+                nut19::Path::Swap,
+                initial_auth3,
+                &payload,
+            )
+            .await
+            .expect_err("legacy pre-v3 BlindAuthFailed must not spend spare BAT");
+        assert!(matches!(err3, Error::BlindAuthFailed), "{err3:?}");
+        assert_eq!(captured3.lock().expect("lock").len(), 2);
+        assert_eq!(
+            auth_wallet3.total_blind_auth_balance().await.unwrap(),
+            Amount::from(1),
+            "spare pre-v3 BAT must remain unspent on BlindAuthFailed"
         );
     }
 }

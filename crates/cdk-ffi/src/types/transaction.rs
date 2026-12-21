@@ -304,6 +304,10 @@ pub struct AuthProof {
     pub c: String,
     /// Y value (hash_to_curve of secret)
     pub y: String,
+    /// Optional request-binding witness (v3 blind auth, NUT-22)
+    #[uniffi(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<String>,
 }
 
 impl fmt::Debug for AuthProof {
@@ -313,6 +317,7 @@ impl fmt::Debug for AuthProof {
             .field("secret", &"[REDACTED]")
             .field("c", &self.c)
             .field("y", &self.y)
+            .field("witness", &self.witness.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -327,6 +332,7 @@ impl From<cdk::nuts::AuthProof> for AuthProof {
                 .y()
                 .map(|y| y.to_string())
                 .unwrap_or_else(|_| "".to_string()),
+            witness: auth_proof.witness.map(|w| w.as_str().to_owned()),
         }
     }
 }
@@ -338,6 +344,11 @@ impl TryFrom<AuthProof> for cdk::nuts::AuthProof {
         use std::str::FromStr;
         let keyset_id = cdk::nuts::Id::from_str(&auth_proof.keyset_id)
             .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
+        let witness = auth_proof
+            .witness
+            .map(cdk::nuts::nut10::nutroot::RawNutrootWitness::new)
+            .transpose()
+            .map_err(|e| FfiError::internal(format!("Invalid auth proof witness: {}", e)))?;
         Ok(Self {
             keyset_id,
             secret: {
@@ -348,6 +359,7 @@ impl TryFrom<AuthProof> for cdk::nuts::AuthProof {
             c: cdk::nuts::DhkePoint::from_hex_for_version(&auth_proof.c, keyset_id.get_version())
                 .map_err(|e| FfiError::internal(format!("Invalid DHKE point: {}", e)))?,
             dleq: None, // FFI doesn't expose DLEQ proofs for simplicity
+            witness,
         })
     }
 }
@@ -406,6 +418,7 @@ mod tests {
             secret: auth_secret.to_string(),
             c: "public-signature".to_string(),
             y: "public-y".to_string(),
+            witness: Some("secret-witness-sig".to_string()),
         };
 
         let transaction_debug = format!("{transaction:?}");
@@ -415,5 +428,46 @@ mod tests {
         assert!(auth_debug.contains("public-keyset-id"));
         assert!(!transaction_debug.contains(payment_proof));
         assert!(!auth_debug.contains(auth_secret));
+        assert!(!auth_debug.contains("secret-witness-sig"));
+    }
+
+    #[test]
+    fn v3_auth_proof_round_trips_witness_and_verifies_request() {
+        use std::str::FromStr;
+
+        use cdk::nuts::nut01::BlsG1PublicKey;
+        use cdk::nuts::nut22::AuthorizedRequest;
+        use cdk::nuts::Id;
+        use cdk::secret::Secret;
+
+        let (secret, spend_key) = Secret::generate_v3();
+        let mut rust_proof = cdk::nuts::AuthProof {
+            keyset_id: Id::from_str(
+                "020000000000000000000000000000000000000000000000000000000000000001",
+            )
+            .expect("v3 keyset id"),
+            secret,
+            c: BlsG1PublicKey::hash_to_curve(b"auth-c").into(),
+            dleq: None,
+            witness: None,
+        };
+        let request = AuthorizedRequest::new("POST", "/v1/swap", br#"{"inputs":[],"outputs":[]}"#);
+        rust_proof
+            .sign_request(&request, &spend_key)
+            .expect("sign v3 auth proof");
+        assert!(rust_proof.witness.is_some());
+
+        let ffi_proof: AuthProof = rust_proof.clone().into();
+        assert_eq!(
+            ffi_proof.witness.as_deref(),
+            rust_proof.witness.as_ref().map(|w| w.as_str())
+        );
+
+        let round_tripped: cdk::nuts::AuthProof =
+            ffi_proof.try_into().expect("convert FFI AuthProof back");
+        assert_eq!(round_tripped.witness, rust_proof.witness);
+        round_tripped
+            .verify_request(&request)
+            .expect("round-tripped v3 AuthProof must still verify request");
     }
 }
