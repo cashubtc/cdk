@@ -1213,7 +1213,7 @@
         # Helper to build a statically-linked binary package (Linux only)
         # bin: the cargo binary name (e.g. "cdk-mintd")
         # name: the output binary name prefix (e.g. "cdk-mintd-ldk")
-        # cargoExtraArgs: additional cargo args (e.g. "--bin cdk-mintd --features ldk-node")
+        # cargoExtraArgs: additional cargo args (e.g. "-p cdk-mintd --bin cdk-mintd --features ldk-node")
         staticVersion = if commonCraneArgsStatic != null then commonCraneArgsStatic.version else version;
         mkStaticPackage =
           if muslTarget != null then
@@ -1253,7 +1253,7 @@
         # A postFixup safety net rewrites any remaining Nix store refs to system paths.
         # bin: the cargo binary name (e.g. "cdk-mintd")
         # name: the output binary name prefix (e.g. "cdk-mintd-ldk")
-        # cargoExtraArgs: additional cargo args (e.g. "--bin cdk-mintd --features ldk-node")
+        # cargoExtraArgs: additional cargo args (e.g. "-p cdk-mintd --bin cdk-mintd --features ldk-node")
         mkDarwinPackage =
           { bin
           , name
@@ -1412,13 +1412,13 @@
               {
                 bin = "cdk-mintd";
                 name = "cdk-mintd";
-                cargoExtraArgs = "--bin cdk-mintd --features postgres,prometheus,redis";
+                cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features postgres,prometheus,redis";
               }
           else
             mkDarwinPackage {
               bin = "cdk-mintd";
               name = "cdk-mintd";
-              cargoExtraArgs = "--bin cdk-mintd --features postgres,prometheus,redis";
+              cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features postgres,prometheus,redis";
             };
       in
       {
@@ -1444,13 +1444,13 @@
           cdk-mintd-ldk-static = mkStaticPackage {
             bin = "cdk-mintd";
             name = "cdk-mintd-ldk";
-            cargoExtraArgs = "--bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
+            cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
           };
 
           cdk-cli-static = mkStaticPackage {
             bin = "cdk-cli";
             name = "cdk-cli";
-            cargoExtraArgs = "--bin cdk-cli";
+            cargoExtraArgs = "-p cdk-cli --bin cdk-cli";
           };
         }
         # macOS release binary packages (dynamically linked, Apple Silicon only)
@@ -1460,13 +1460,13 @@
           cdk-mintd-ldk-darwin = mkDarwinPackage {
             bin = "cdk-mintd";
             name = "cdk-mintd-ldk";
-            cargoExtraArgs = "--bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
+            cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
           };
 
           cdk-cli-darwin = mkDarwinPackage {
             bin = "cdk-cli";
             name = "cdk-cli";
-            cargoExtraArgs = "--bin cdk-cli";
+            cargoExtraArgs = "-p cdk-cli --bin cdk-cli";
           };
         }
         # Integration test harness binaries (pre-built for CI)
