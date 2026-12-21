@@ -8,7 +8,7 @@ use cashu::secret::Secret;
 use cashu::{Amount, Id, SecretKey, State};
 use tokio::sync::Barrier;
 
-use crate::database::mint::test::setup_keyset;
+use crate::database::mint::test::{setup_keyset, ABOVE_I32_MAX};
 use crate::database::mint::{Database, DynMintDatabase, Error, KeysDatabase, Proof, QuoteId};
 use crate::mint::Operation;
 use crate::state::check_state_transition;
@@ -888,6 +888,52 @@ where
     let proofs = db.get_proofs_by_ys(&[y]).await.unwrap();
     assert_eq!(proofs.len(), 1);
     assert!(proofs[0].is_none());
+}
+
+/// Test storing and redeeming proof amounts above the signed 32-bit range
+pub async fn redeem_proofs_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let keyset_id = setup_keyset(&db).await;
+    let proofs = (0..2)
+        .map(|_| Proof {
+            amount: Amount::from(ABOVE_I32_MAX),
+            keyset_id,
+            secret: Secret::generate(),
+            c: SecretKey::generate().public_key(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        })
+        .collect();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut proofs = tx
+        .add_proofs(
+            proofs,
+            None,
+            &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+        )
+        .await
+        .unwrap();
+    tx.update_proofs_state(&mut proofs, State::Pending)
+        .await
+        .unwrap();
+    tx.update_proofs_state(&mut proofs, State::Spent)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let (stored, _) = db.get_proofs_by_keyset_id(&keyset_id).await.unwrap();
+    assert_eq!(
+        stored.iter().map(|proof| proof.amount).collect::<Vec<_>>(),
+        vec![Amount::from(ABOVE_I32_MAX); 2]
+    );
+    assert_eq!(
+        db.get_total_redeemed().await.unwrap().get(&keyset_id),
+        Some(&Amount::from(2 * ABOVE_I32_MAX))
+    );
 }
 
 /// Test multiple proofs with same keyset

@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use cashu::{Amount, BlindSignature, Id, SecretKey};
 
+use crate::database::mint::test::ABOVE_I32_MAX;
 use crate::database::mint::{Database, Error, KeysDatabase, QuoteId};
 use crate::database::MintSignaturesDatabase;
 
@@ -282,6 +283,36 @@ where
         .await;
     assert!(result.is_err());
     tx.rollback().await.unwrap();
+}
+
+/// Test a blind signature amount above the signed 32-bit range round-trips
+pub async fn blind_signature_above_i32_max<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error> + MintSignaturesDatabase<Err = Error>,
+{
+    let keyset_id = Id::from_str("001711afb1de20cb").unwrap();
+    let blinded_message = SecretKey::generate().public_key();
+    let signature = BlindSignature {
+        amount: Amount::from(ABOVE_I32_MAX),
+        keyset_id,
+        c: SecretKey::generate().public_key(),
+        dleq: None,
+    };
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_blind_signatures(&[blinded_message], std::slice::from_ref(&signature), None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        db.get_blind_signatures(&[blinded_message]).await.unwrap(),
+        vec![Some(signature)]
+    );
+    assert_eq!(
+        db.get_total_issued().await.unwrap().get(&keyset_id),
+        Some(&Amount::from(ABOVE_I32_MAX))
+    );
 }
 
 /// Test that an amount too large for the signed column is refused, not stored
