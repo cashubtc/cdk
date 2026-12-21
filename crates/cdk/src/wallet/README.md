@@ -3,6 +3,19 @@
 The CDK [`Wallet`] is a high level Cashu wallet. The [`Wallet`] is for a single mint and single unit. Multiple [`Wallet`]s can be created to support multi mints and multi units.
 
 
+## Keyset loading
+
+Loading fresh mint information prefetches public keys for active, unexpired
+keysets in the wallet's currency unit. Wallets sharing a mint cache reuse the
+listing and verified keys. A lookup by ID fetches missing keys on demand,
+including keys for historical proofs. An explicit `keysets(KeysetLoadPolicy::Refresh)`
+call fetches every listed keyset for the wallet's unit.
+
+Use `KeysetLoadPolicy::CacheOnly` for offline operations. To prepare for
+offline use, request any historical keys you need while connected. Prefetch
+is best effort, so a successful mint info request alone does not guarantee
+that all keys are available.
+
 ## Example
 
 ### Create and Initialize [`Wallet`]

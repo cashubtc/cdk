@@ -18,7 +18,8 @@
 //!
 //! // Load metadata (returns cached if available, fetches if not)
 //! let metadata = manager.load(&storage, &client).await?;
-//! let keys = metadata.keys.get(&keyset_id).ok_or(Error::UnknownKeySet)?;
+//! let info = metadata.keysets.get(&keyset_id).ok_or(Error::UnknownKeySet)?;
+//! // Public keys are loaded on demand through `Wallet` keyset lookup methods.
 //!
 //! // Force refresh from mint
 //! let fresh = manager.load_from_mint(&storage, &client).await?;
@@ -75,6 +76,11 @@ impl FreshnessStatus {
     pub(crate) fn fetched_from_mint(&self) -> bool {
         self.version > 0
     }
+
+    /// Monotonic version of the regular mint listing.
+    pub(super) fn version(&self) -> usize {
+        self.version
+    }
 }
 
 impl Default for FreshnessStatus {
@@ -103,7 +109,7 @@ pub struct MintMetadata {
     /// All keysets indexed by their ID (includes both active and inactive)
     pub keysets: HashMap<Id, Arc<KeySetInfo>>,
 
-    /// Cryptographic keys for each keyset, indexed by keyset ID
+    /// Verified keys for the subset of listed keysets requested so far.
     pub keys: HashMap<Id, Arc<Keys>>,
 
     /// Freshness tracking for regular (non-auth) mint data
@@ -112,10 +118,9 @@ pub struct MintMetadata {
     /// Freshness tracking for blind auth keysets
     auth_status: FreshnessStatus,
 
-    /// How many database reads have merged data this snapshot did not already
-    /// hold, which is what tells a second database the snapshot is newer than
-    /// what it holds even though no fetch happened.
-    local_reads: usize,
+    /// Changes from database reads and individual key fetches. These require
+    /// persistence without counting as a refresh of the mint listing.
+    local_changes: usize,
 
     /// True when a fetch supplied `mint_info`, which a database read must not
     /// replace. A read replaces info another read supplied, because no
@@ -129,8 +134,7 @@ pub struct MintMetadata {
 /// counter cannot say what a database holds. No component ever decreases, so
 /// the derived lexicographic order agrees with "at least as new as".
 ///
-/// `local` counts database reads that added something, so a snapshot assembled
-/// out of one database still counts as newer than what another database holds.
+/// `local` advances when a database read or key lookup extends the snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct SnapshotVersions {
     status: usize,
@@ -386,7 +390,7 @@ impl MintMetadata {
         SnapshotVersions {
             status: self.status.version,
             auth: self.auth_status.version,
-            local: self.local_reads,
+            local: self.local_changes,
         }
     }
 
@@ -404,6 +408,14 @@ impl MintMetadata {
             .filter(|keyset| keyset.active && keyset.unit != CurrencyUnit::Auth)
             .cloned()
             .collect()
+    }
+
+    /// Keyset listings in this snapshot belonging to `unit`.
+    pub(super) fn keysets_for_unit<'a>(
+        &'a self,
+        unit: &'a CurrencyUnit,
+    ) -> impl Iterator<Item = &'a Arc<KeySetInfo>> {
+        self.keysets.values().filter(move |ks| ks.unit == *unit)
     }
 }
 
@@ -425,6 +437,16 @@ fn verify_keyset_info(keyset_info: &KeySetInfo, keys: &Keys) -> Result<(), Error
     }
 
     Ok(())
+}
+
+/// Verify a fetched keyset matches its listed metadata and return shared keys.
+fn verify_fetched_keyset(listed: &KeySetInfo, keyset: KeySet) -> Result<Arc<Keys>, Error> {
+    if keyset.id != listed.id || keyset.unit != listed.unit {
+        return Err(nut02::Error::IncorrectKeysetId.into());
+    }
+    keyset.verify_id()?;
+    verify_keyset_info(listed, &keyset.keys)?;
+    Ok(Arc::new(keyset.keys))
 }
 
 /// Store a zero final expiry as no expiry.
@@ -475,6 +497,10 @@ pub struct MintMetadataCache {
     /// Mutex to ensure only one fetch operation runs at a time
     /// Other callers wait for the lock, then re-read the updated cache
     fetch_lock: Arc<Mutex<()>>,
+
+    /// Listing version last prefetched for each currency unit, so a failed
+    /// best-effort prefetch is not retried on every cached `load_mint_info`.
+    prefetched_unit_versions: Arc<RwLock<HashMap<CurrencyUnit, usize>>>,
 }
 
 impl std::fmt::Debug for MintMetadataCache {
@@ -545,7 +571,27 @@ impl MintMetadataCache {
             ttl: Arc::new(RwLock::new(Some(DEFAULT_METADATA_CACHE_TTL))),
             db_sync_versions: Arc::new(Default::default()),
             fetch_lock: Arc::new(Mutex::new(())),
+            prefetched_unit_versions: Arc::new(Default::default()),
         }
+    }
+
+    /// Returns whether active-key prefetch has already been attempted for
+    /// `unit` at or above `version`.
+    fn is_unit_prefetched(&self, unit: &CurrencyUnit, version: usize) -> bool {
+        self.prefetched_unit_versions
+            .read()
+            .get(unit)
+            .is_some_and(|prefetched| *prefetched >= version)
+    }
+
+    /// Record that active-key prefetch completed (or failed) for `unit` at
+    /// `version`.
+    fn mark_unit_prefetched(&self, unit: &CurrencyUnit, version: usize) {
+        let mut versions = self.prefetched_unit_versions.write();
+        versions
+            .entry(unit.clone())
+            .and_modify(|prefetched| *prefetched = (*prefetched).max(version))
+            .or_insert(version);
     }
 
     /// Set the TTL for cached metadata.
@@ -618,9 +664,8 @@ impl MintMetadataCache {
     ///
     /// Use this when you need guaranteed fresh data from the mint.
     ///
-    /// A database read is attempted first only to seed keys the fetch can then
-    /// skip, so its failure is logged and ignored: the mint is about to supply
-    /// everything anyway.
+    /// A database read seeds any keys available locally. Failure is logged
+    /// and ignored because keys can still be fetched individually.
     ///
     /// # Arguments
     ///
@@ -671,9 +716,7 @@ impl MintMetadataCache {
                 .ok();
         }
 
-        // Perform the fetch
-        // Note: keys already in cache (e.g. from load_from_db at boot) are
-        // skipped by fetch_from_http's Vacant entry check.
+        // Refresh listings independently of regular key material.
         let metadata = self.fetch_from_http(Some(client), None).await?;
 
         // Persist to database
@@ -799,22 +842,29 @@ impl MintMetadataCache {
                 supplied = true;
             }
 
-            for keyset_info in &stored {
-                if let Entry::Vacant(entry) = next.keysets.entry(keyset_info.id) {
-                    entry.insert(Arc::new(keyset_info.clone()));
+            for info in &stored {
+                if let Entry::Vacant(entry) = next.keysets.entry(info.id) {
+                    entry.insert(Arc::new(info.clone()));
                     supplied = true;
                 }
-            }
-
-            for (id, keys) in &stored_keys {
-                if let Entry::Vacant(entry) = next.keys.entry(*id) {
+                let Some(keys) = stored_keys.get(&info.id) else {
+                    continue;
+                };
+                if let Entry::Vacant(entry) = next.keys.entry(info.id) {
+                    // A concurrent listing may have arrived since this read
+                    // began. Its metadata must agree with the stored keys too.
+                    if current.keysets.get(&info.id).is_some_and(|listed| {
+                        listed.unit != info.unit || verify_keyset_info(listed, keys).is_err()
+                    }) {
+                        continue;
+                    }
                     entry.insert(keys.clone());
                     supplied = true;
                 }
             }
 
             if supplied {
-                next.local_reads += 1;
+                next.local_changes += 1;
             }
 
             next.status.is_populated = next
@@ -840,7 +890,7 @@ impl MintMetadataCache {
                 .entry(storage_id)
                 .or_insert_with(|| SyncRecord::new(storage));
 
-            let local = metadata.local_reads;
+            let local = metadata.local_changes;
 
             record.versions = Some(match record.versions {
                 Some(held) => SnapshotVersions {
@@ -1251,13 +1301,103 @@ impl MintMetadataCache {
         }
     }
 
+    /// Warm missing public keys for active, unexpired keysets in `unit` at
+    /// most once per listing version, coordinated under `fetch_lock`.
+    pub(super) async fn prefetch_unit_active_keys(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+        unit: &CurrencyUnit,
+        version: usize,
+    ) {
+        if self.is_unit_prefetched(unit, version) {
+            return;
+        }
+
+        let _guard = self.fetch_lock.lock().await;
+        if self.is_unit_prefetched(unit, version) {
+            return;
+        }
+
+        let current = self.metadata.load_full();
+        let target_version = current.status.version().max(version);
+
+        let mut missing: Vec<_> = current
+            .keysets_for_unit(unit)
+            .filter(|ks| ks.active && !ks.is_expired() && !current.keys.contains_key(&ks.id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            // A bulk lookup preserves verified keys up to the first failure.
+            // Request the preferred output keyset first.
+            missing.sort_unstable_by_key(|ks| ks.input_fee_ppk);
+            if let Err(err) = self.load_keys_locked(storage, client, &missing).await {
+                tracing::warn!("Could not prefetch active wallet keys: {}", err);
+            }
+        }
+        self.mark_unit_prefetched(unit, target_version);
+    }
+
+    /// Resolve the requested regular keysets without advancing metadata freshness.
+    /// Recheck under the fetch lock so concurrent misses share the verified keys.
+    pub(super) async fn load_keys(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+        requested: &[Arc<KeySetInfo>],
+    ) -> Result<Arc<MintMetadata>, Error> {
+        let _guard = self.fetch_lock.lock().await;
+        self.load_keys_locked(storage, client, requested).await
+    }
+
+    async fn load_keys_locked(
+        &self,
+        storage: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+        requested: &[Arc<KeySetInfo>],
+    ) -> Result<Arc<MintMetadata>, Error> {
+        let current = self.metadata.load_full();
+        let mut fetched = HashMap::new();
+        let result = async {
+            for info in requested {
+                let id = info.id;
+                let listed = current.keysets.get(&id).ok_or(Error::UnknownKeySet)?;
+                if listed.unit != info.unit || listed.unit == CurrencyUnit::Auth {
+                    return Err(Error::UnknownKeySet);
+                }
+                if current.keys.contains_key(&id) || fetched.contains_key(&id) {
+                    continue;
+                }
+
+                let keyset = client.get_mint_keyset(id).await?;
+                fetched.insert(id, verify_fetched_keyset(listed, keyset)?);
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+
+        // Preserve successful lookups even if a later ID in a bulk request failed.
+        if !fetched.is_empty() {
+            self.metadata.rcu(|current| {
+                let mut next = (**current).clone();
+                next.keys.extend(fetched.clone());
+                next.local_changes += 1;
+                Arc::new(next)
+            });
+        }
+        let metadata = self.metadata.load_full();
+        self.database_sync(storage.clone(), metadata.clone()).await;
+        result?;
+        Ok(metadata)
+    }
+
     /// Fetch fresh metadata from mint HTTP API and update cache
     ///
     /// Performs the following steps:
     /// 1. Fetches mint info from server
     /// 2. Fetches list of all keysets
-    /// 3. Fetches cryptographic keys for each keyset
-    /// 4. Verifies keyset IDs match their keys
+    /// 3. Fetches blind auth keys. Regular keys are loaded on demand.
+    /// 4. Verifies listings against any keys already available
     /// 5. Atomically updates in-memory cache
     ///
     /// # Arguments
@@ -1337,68 +1477,37 @@ impl MintMetadataCache {
         );
 
         let cached = self.metadata.load().clone();
-        let mut verified = HashMap::with_capacity(fetched_keysets.len());
-        for keyset_info in &mut fetched_keysets {
-            normalize_final_expiry(keyset_info);
-
-            // A mint can list one ID more than once, so the keys fetched for
-            // an earlier entry stand for this one and spare a second request
-            let fetched_earlier = verified.get(&keyset_info.id);
-            let held_keys = fetched_earlier
-                .map(|(_, keys)| keys)
-                .or_else(|| cached.keys.get(&keyset_info.id));
-
-            // A keyset whose keys are in hand never changes unit. Its keys
-            // are not fetched again, and v1 IDs do not commit to the unit, so
-            // this is the only check that holds for them. Without those keys
-            // the unit is checked against the fetched keyset below instead
-            let held_unit = match fetched_earlier {
-                Some((unit, _)) => Some(unit),
-                None if cached.keys.contains_key(&keyset_info.id) => {
-                    cached.keysets.get(&keyset_info.id).map(|known| &known.unit)
-                }
-                None => None,
-            };
-            if let Some(held_unit) = held_unit {
-                if *held_unit != keyset_info.unit {
+        let mut listed = HashMap::new();
+        let mut auth_keys = HashMap::new();
+        for info in &mut fetched_keysets {
+            normalize_final_expiry(info);
+            // Even before keys are available an ID cannot denote two units.
+            if let Some(previous) = listed.insert(info.id, info.unit.clone()) {
+                if previous != info.unit {
                     return Err(nut02::Error::IncorrectKeysetId.into());
                 }
             }
-
-            // Only fetch keys that are not in hand already
-            let keys = match held_keys {
-                Some(keys) => keys.clone(),
-                None => {
-                    let keyset = if keyset_info.unit == CurrencyUnit::Auth {
-                        auth_client
-                            .as_ref()
-                            .ok_or(Error::Internal)?
-                            .get_mint_blind_auth_keyset(keyset_info.id)
-                            .await?
-                    } else {
-                        client
-                            .as_ref()
-                            .ok_or(Error::Internal)?
-                            .get_mint_keyset(keyset_info.id)
-                            .await?
-                    };
-
-                    // The returned keyset must be the one that was requested,
-                    // and its ID must match its keys
-                    if keyset.id != keyset_info.id || keyset.unit != keyset_info.unit {
-                        return Err(nut02::Error::IncorrectKeysetId.into());
-                    }
-                    keyset.verify_id()?;
-
-                    Arc::new(keyset.keys)
-                }
-            };
-
-            // Verify the listed keyset ID and metadata match the keys before
-            // caching them under that ID
-            verify_keyset_info(keyset_info, &keys)?;
-
-            verified.insert(keyset_info.id, (keyset_info.unit.clone(), keys));
+            if cached.keysets.get(&info.id).is_some_and(|known| {
+                known.unit != info.unit
+                    && (cached.keys.contains_key(&info.id)
+                        || known.unit == CurrencyUnit::Auth
+                        || info.unit == CurrencyUnit::Auth)
+            }) {
+                return Err(nut02::Error::IncorrectKeysetId.into());
+            }
+            if let Some(keys) = cached
+                .keys
+                .get(&info.id)
+                .or_else(|| auth_keys.get(&info.id))
+            {
+                verify_keyset_info(info, keys)?;
+            } else if info.unit == CurrencyUnit::Auth {
+                let keyset = auth_client
+                    .ok_or(Error::Internal)?
+                    .get_mint_blind_auth_keyset(info.id)
+                    .await?;
+                auth_keys.insert(info.id, verify_fetched_keyset(info, keyset)?);
+            }
         }
 
         self.metadata.rcu(|current| {
@@ -1409,12 +1518,21 @@ impl MintMetadataCache {
                 next.mint_info_from_mint = true;
             }
 
+            // On first refresh, discard torn database rows the mint no longer
+            // lists. Preserve previously advertised metadata for historical proofs.
+            if client.is_some() && !next.status.fetched_from_mint() {
+                next.keysets.retain(|id, info| {
+                    info.unit == CurrencyUnit::Auth
+                        || next.keys.contains_key(id)
+                        || listed.contains_key(id)
+                });
+            }
             for keyset_info in &fetched_keysets {
                 next.keysets
                     .insert(keyset_info.id, Arc::new(keyset_info.clone()));
             }
 
-            for (id, (_, keys)) in &verified {
+            for (id, keys) in &auth_keys {
                 next.keys.entry(*id).or_insert_with(|| keys.clone());
             }
 
@@ -1547,6 +1665,21 @@ mod tests {
         Arc::new(MockAuthMintConnector::new())
     }
 
+    async fn fetch_with_keys(
+        cache: &MintMetadataCache,
+        storage: &Storage,
+        client: &Arc<dyn MintConnector + Send + Sync>,
+    ) -> Result<Arc<MintMetadata>, Error> {
+        let metadata = cache.load_from_mint(storage, client).await?;
+        let requested: Vec<_> = metadata
+            .keysets
+            .values()
+            .filter(|ks| ks.unit != CurrencyUnit::Auth)
+            .cloned()
+            .collect();
+        cache.load_keys(storage, client, &requested).await
+    }
+
     fn mock_client(final_expiry: Option<u64>) -> Arc<dyn MintConnector + Send + Sync> {
         let client = MockMintConnector::new();
         let mut keyset = test_keyset();
@@ -1667,7 +1800,7 @@ mod tests {
         let cache = MintMetadataCache::new(test_mint_url());
 
         cache.load_from_db(&storage).await.unwrap();
-        cache.load_from_mint(&storage, &client).await.unwrap();
+        fetch_with_keys(&cache, &storage, &client).await.unwrap();
 
         let stored = storage
             .get_mint_keysets(test_mint_url())
@@ -1796,7 +1929,7 @@ mod tests {
         let second = cache.load_from_db(&storage).await.unwrap();
 
         assert_eq!(
-            (first.local_reads, second.local_reads),
+            (first.local_changes, second.local_changes),
             (1, 1),
             "the second read supplied the same mint info, so it must not make every database \
              look behind and earn a write"
@@ -1941,6 +2074,9 @@ mod tests {
 
         // Stand in for a fetch already in flight, so the load below samples the
         // version and then waits for the lock.
+        cache
+            .metadata
+            .store(unpersisted_snapshot(&test_keyset(), 0));
         let in_flight = cache.fetch_lock.lock().await;
 
         let waiter = cache.load_from_mint(&storage, &client);
@@ -1975,6 +2111,9 @@ mod tests {
         let cache = MintMetadataCache::new(test_mint_url());
         let client = mock_client(OLD_EXPIRY);
 
+        cache
+            .metadata
+            .store(unpersisted_snapshot(&test_keyset(), 0));
         let in_flight = cache.fetch_lock.lock().await;
 
         let waiter = cache.load_from_mint(&waiting_on, &client);
@@ -2091,7 +2230,7 @@ mod tests {
         let load = cache.load(&storage, &client);
         let fetch_inside_the_read = async {
             read_reached.notified().await;
-            cache.load_from_mint(&fetched_to, &client).await.unwrap();
+            fetch_with_keys(&cache, &fetched_to, &client).await.unwrap();
             release_read.notify_one();
         };
 
@@ -2194,8 +2333,7 @@ mod tests {
         let auth_fetch = cache.fetch_from_http(None, Some(&auth_client));
         let regular_fetch = async {
             gate.entered.notified().await;
-            cache
-                .load_from_mint(&storage, &mock_client(NEW_EXPIRY))
+            fetch_with_keys(&cache, &storage, &mock_client(NEW_EXPIRY))
                 .await
                 .unwrap();
             gate.release.notify_one();
@@ -2292,8 +2430,7 @@ mod tests {
              its keysets need and the write has to wait"
         );
 
-        cache
-            .load_from_mint(&storage, &mock_client(OLD_EXPIRY))
+        fetch_with_keys(&cache, &storage, &mock_client(OLD_EXPIRY))
             .await
             .unwrap();
 
@@ -3001,6 +3138,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_bulk_lookup_preserves_verified_keys_and_listing_freshness() {
+        let storage = create_test_db().await;
+        let active = test_keyset();
+        let inactive = make_inactive_keyset();
+        let (cache, mock) = cache_and_mock(active.clone());
+        mock.set_mint_keyset_response(Ok(inactive.clone()));
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+        let listing = cache.load_from_mint(&storage, &client).await.unwrap();
+        let requested = [
+            listing.keysets[&active.id].clone(),
+            listing.keysets[&inactive.id].clone(),
+        ];
+        mock.set_mint_keyset_override(Some(active.clone()));
+
+        assert_incorrect_keyset_id(cache.load_keys(&storage, &client, &requested).await);
+
+        let after = cache.get_cached().unwrap();
+        assert_eq!(after.status.version, listing.status.version);
+        assert_eq!(after.status.updated_at, listing.status.updated_at);
+        assert_eq!(after.keys.len(), 1);
+        assert_eq!(
+            storage.get_keys(&active.id).await.unwrap(),
+            Some(active.keys)
+        );
+        assert!(storage.get_keys(&inactive.id).await.unwrap().is_none());
+        assert_eq!(stored_keysets(&storage).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_keys_succeeds_after_concurrent_keyset_rotation() {
+        let storage = create_test_db().await;
+        let active = test_keyset();
+        let (cache, mock) = cache_and_mock(active.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+
+        let initial = cache.load_from_mint(&storage, &client).await.unwrap();
+        let stale_info = initial.keysets[&active.id].clone();
+        assert!(stale_info.active);
+
+        // Mint rotates the keyset to inactive before `load_keys` runs.
+        let mut rotated = active.clone();
+        rotated.active = Some(false);
+        mock.set_mint_keys_response(Ok(vec![rotated]));
+        cache.load_from_mint(&storage, &client).await.unwrap();
+
+        let resolved = cache
+            .load_keys(&storage, &client, std::slice::from_ref(&stale_info))
+            .await
+            .expect("rotation must not reject key lookup for the same unit");
+        assert!(!resolved.keysets[&active.id].active);
+        assert_eq!(
+            resolved.keys.get(&active.id).map(|k| (**k).clone()),
+            Some(active.keys)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_prefetches_do_not_repeat_network_requests() {
+        let storage = create_test_db().await;
+        let active = test_keyset();
+        let (cache, mock) = cache_and_mock(active.clone());
+        let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
+        let listing = cache.load_from_mint(&storage, &client).await.unwrap();
+        mock.set_keysets_unavailable(true);
+
+        // Hold `fetch_lock` so both callers pass the lock-free fast path
+        // before either runs `load_keys_locked` or marks the version prefetched.
+        let gate = cache.fetch_lock.lock().await;
+        let mut first = Box::pin(cache.prefetch_unit_active_keys(
+            &storage,
+            &client,
+            &CurrencyUnit::Sat,
+            listing.status.version(),
+        ));
+        let mut second = Box::pin(cache.prefetch_unit_active_keys(
+            &storage,
+            &client,
+            &CurrencyUnit::Sat,
+            listing.status.version(),
+        ));
+
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(gate);
+
+        tokio::join!(first, second);
+        assert_eq!(mock.get_mint_keyset_requests(), vec![active.id]);
+    }
+
+    #[tokio::test]
     async fn fetch_rejects_other_keyset_under_requested_id() {
         let storage = create_test_db().await;
         let (cache, mock) = cache_and_mock(test_keyset());
@@ -3008,9 +3235,9 @@ mod tests {
         mock.set_mint_keyset_override(Some(active_v2_keyset()));
         let client: Arc<dyn MintConnector + Send + Sync> = mock;
 
-        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+        assert_incorrect_keyset_id(fetch_with_keys(&cache, &storage, &client).await);
 
-        assert!(cache.get_cached().is_none());
+        assert!(cache.get_cached().unwrap().keys.is_empty());
         assert!(storage
             .get_keys(&test_keyset().id)
             .await
@@ -3037,8 +3264,8 @@ mod tests {
             mock.set_mint_keyset_override(Some(keyset.clone()));
             let client: Arc<dyn MintConnector + Send + Sync> = mock;
 
-            assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
-            assert!(cache.get_cached().is_none());
+            assert_incorrect_keyset_id(fetch_with_keys(&cache, &storage, &client).await);
+            assert!(cache.get_cached().unwrap().keys.is_empty());
         }
     }
 
@@ -3055,7 +3282,7 @@ mod tests {
         mock.set_mint_keyset_override(Some(keyset));
         let client: Arc<dyn MintConnector + Send + Sync> = mock;
 
-        assert_incorrect_keyset_id(cache.load_from_mint(&storage, &client).await);
+        assert_incorrect_keyset_id(fetch_with_keys(&cache, &storage, &client).await);
     }
 
     #[tokio::test]
@@ -3066,8 +3293,7 @@ mod tests {
         mock.keysets.lock().unwrap().push(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
 
-        cache
-            .load_from_mint(&storage, &client)
+        fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("a repeated keyset loads");
 
@@ -3100,8 +3326,7 @@ mod tests {
         let (cache, mock) = cache_and_mock(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
 
-        cache
-            .load_from_mint(&storage, &client)
+        fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("honest keyset loads");
 
@@ -3126,8 +3351,7 @@ mod tests {
         let (cache, mock) = cache_and_mock(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
 
-        cache
-            .load_from_mint(&storage, &client)
+        fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("honest keyset loads");
 
@@ -3203,8 +3427,7 @@ mod tests {
         let (cache, mock) = cache_and_mock(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock;
 
-        cache
-            .load_from_mint(&storage, &client)
+        fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("honest keyset loads");
 
@@ -3321,8 +3544,7 @@ mod tests {
         let (cache, mock) = cache_and_mock(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock;
 
-        let metadata = cache
-            .load_from_mint(&storage, &client)
+        let metadata = fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("refresh recovers");
 
@@ -3392,8 +3614,7 @@ mod tests {
 
         let (cache, mock) = cache_and_mock(keyset.clone());
         let client: Arc<dyn MintConnector + Send + Sync> = mock;
-        cache
-            .load_from_mint(&storage, &client)
+        fetch_with_keys(&cache, &storage, &client)
             .await
             .expect("refresh recovers");
 
@@ -3423,7 +3644,7 @@ mod tests {
         let client: Arc<dyn MintConnector + Send + Sync> = mock.clone();
         let cache = MintMetadataCache::new(test_mint_url());
 
-        cache.load_from_mint(&storage, &client).await.unwrap();
+        fetch_with_keys(&cache, &storage, &client).await.unwrap();
 
         // When any key write fails, keyset metadata is not committed yet so a
         // partial snapshot cannot be persisted.
@@ -3435,7 +3656,9 @@ mod tests {
         // must detect the uncommitted state and fetch the complete snapshot.
         let reopened_cache = MintMetadataCache::new(test_mint_url());
         reopened_cache.set_ttl(None);
-        let reopened_metadata = reopened_cache.load(&raw_db, &client).await.unwrap();
+        let reopened_metadata = fetch_with_keys(&reopened_cache, &raw_db, &client)
+            .await
+            .unwrap();
         assert_eq!(reopened_metadata.keysets.len(), 2);
         assert_eq!(reopened_metadata.keys.len(), 2);
         assert_eq!(stored_keysets(&raw_db).await.len(), 2);
@@ -3451,8 +3674,7 @@ mod tests {
         let retry_client: Arc<dyn MintConnector + Send + Sync> = retry_mock.clone();
         let retry_cache = MintMetadataCache::new(test_mint_url());
 
-        retry_cache
-            .load_from_mint(&retry_storage, &retry_client)
+        fetch_with_keys(&retry_cache, &retry_storage, &retry_client)
             .await
             .unwrap();
         assert!(stored_keysets(&retry_raw_db).await.is_empty());
