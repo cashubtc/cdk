@@ -569,6 +569,36 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         Ok(())
     }
 
+    #[instrument(skip(self, proofs))]
+    async fn insert_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), database::Error> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = write_txn.open_table(PROOFS_TABLE).map_err(Error::from)?;
+
+            for proof_info in proofs {
+                let key = proof_info.y.to_bytes();
+                if table.get(key.as_slice()).map_err(Error::from)?.is_some() {
+                    continue;
+                }
+
+                table
+                    .insert(
+                        key.as_slice(),
+                        serde_json::to_string(&proof_info)
+                            .map_err(Error::from)?
+                            .as_str(),
+                    )
+                    .map_err(Error::from)?;
+            }
+        }
+        write_txn.commit().map_err(Error::from)?;
+        Ok(())
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<PublicKey>,

@@ -1,6 +1,6 @@
 //! CDK Database
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 
 use async_trait::async_trait;
@@ -172,6 +172,34 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), Err>;
+
+    /// Insert proofs only when their `y` is not already present in storage.
+    ///
+    /// Existing proofs (including their current state, reservation, and
+    /// metadata) are preserved. Backends should override this with an atomic
+    /// insert-if-absent operation.
+    async fn insert_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<(), Err> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let ys = proofs.iter().map(|proof| proof.y).collect();
+        let existing_ys: HashSet<PublicKey> = self
+            .get_proofs_by_ys(ys)
+            .await?
+            .into_iter()
+            .map(|proof| proof.y)
+            .collect();
+        let mut seen_ys = HashSet::with_capacity(proofs.len());
+        let new_proofs: Vec<ProofInfo> = proofs
+            .into_iter()
+            .filter(|proof| !existing_ys.contains(&proof.y) && seen_ys.insert(proof.y))
+            .collect();
+        if !new_proofs.is_empty() {
+            self.update_proofs(new_proofs, vec![]).await?;
+        }
+        Ok(())
+    }
 
     /// Update proofs state in storage
     async fn update_proofs_state(&self, ys: Vec<PublicKey>, state: State) -> Result<(), Err>;
