@@ -183,8 +183,8 @@ required-features = ["wallet"]
 [dev-dependencies]
 sqlite-thin.workspace = true
 rand.workspace = true
-cdk-sqlite.workspace = true
-cdk-sql-common.workspace = true
+cdk-sqlite = { workspace = true, features = ["mint", "wallet"] }
+cdk-sql-common = { workspace = true, features = ["mint", "wallet"] }
 cdk-fake-wallet.workspace = true
 bip39.workspace = true
 tracing-subscriber.workspace = true
@@ -193,7 +193,7 @@ anyhow.workspace = true
 nwc = { version = "0.45.0", default-features = false }
 serde_urlencoded = { version = "0.7", default-features = false }
 ureq = { version = "3.1.0", features = ["json"] }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio-tungstenite = { workspace = true }

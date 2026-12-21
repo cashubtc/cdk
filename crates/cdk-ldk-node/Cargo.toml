@@ -32,7 +32,7 @@ bip39.workspace = true
 web-time.workspace = true
 
 [dev-dependencies]
-cdk-sqlite.workspace = true
+cdk-sqlite = { workspace = true, features = ["mint", "wallet"] }
 tempfile = { version = "3", default-features = false }
 
 [lints]
