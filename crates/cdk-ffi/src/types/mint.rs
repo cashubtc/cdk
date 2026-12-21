@@ -501,6 +501,9 @@ pub struct Nuts {
     pub nut09_supported: bool,
     /// NUT10 Settings - Spending conditions
     pub nut10_supported: bool,
+    /// NUT10 nutroot leaf types the mint understands (v3 keysets)
+    #[serde(default)]
+    pub nut10_leaves: Vec<String>,
     /// NUT11 Settings - Pay to Public Key Hash
     pub nut11_supported: bool,
     /// NUT12 Settings - DLEQ proofs
@@ -541,6 +544,7 @@ impl From<cdk::nuts::Nuts> for Nuts {
             nut08_supported: nuts.nut08.supported,
             nut09_supported: nuts.nut09.supported,
             nut10_supported: nuts.nut10.supported,
+            nut10_leaves: nuts.nut10.leaves.clone(),
             nut11_supported: nuts.nut11.supported,
             nut12_supported: nuts.nut12.supported,
             nut14_supported: nuts.nut14.supported,
@@ -570,8 +574,9 @@ impl TryFrom<Nuts> for cdk::nuts::Nuts {
             nut09: cdk::nuts::nut06::SupportedSettings {
                 supported: n.nut09_supported,
             },
-            nut10: cdk::nuts::nut06::SupportedSettings {
+            nut10: cdk::nuts::nut06::Nut10Settings {
                 supported: n.nut10_supported,
+                leaves: n.nut10_leaves,
             },
             nut11: cdk::nuts::nut06::SupportedSettings {
                 supported: n.nut11_supported,
@@ -749,7 +754,10 @@ mod tests {
             nut07: cdk::nuts::nut06::SupportedSettings { supported: true },
             nut08: cdk::nuts::nut06::SupportedSettings { supported: true },
             nut09: cdk::nuts::nut06::SupportedSettings { supported: false },
-            nut10: cdk::nuts::nut06::SupportedSettings { supported: true },
+            nut10: cdk::nuts::nut06::Nut10Settings {
+                supported: true,
+                leaves: vec![],
+            },
             nut11: cdk::nuts::nut06::SupportedSettings { supported: true },
             nut12: cdk::nuts::nut06::SupportedSettings { supported: true },
             nut14: cdk::nuts::nut06::SupportedSettings { supported: false },
@@ -905,7 +913,10 @@ mod tests {
             nut07: cdk::nuts::nut06::SupportedSettings { supported: true },
             nut08: cdk::nuts::nut06::SupportedSettings { supported: false },
             nut09: cdk::nuts::nut06::SupportedSettings { supported: false },
-            nut10: cdk::nuts::nut06::SupportedSettings { supported: false },
+            nut10: cdk::nuts::nut06::Nut10Settings {
+                supported: false,
+                leaves: vec![],
+            },
             nut11: cdk::nuts::nut06::SupportedSettings { supported: false },
             nut12: cdk::nuts::nut06::SupportedSettings { supported: false },
             nut14: cdk::nuts::nut06::SupportedSettings { supported: false },
@@ -950,6 +961,7 @@ mod tests {
             nut29: Default::default(),
             mint_units: vec![],
             melt_units: vec![],
+            nut10_leaves: vec![],
         };
 
         let cdk_nuts: Result<cdk::nuts::Nuts, _> = ffi_nuts.try_into();
@@ -1113,6 +1125,7 @@ mod tests {
                 nut29: Nut29Settings::default(),
                 mint_units: vec![],
                 melt_units: vec![],
+                nut10_leaves: vec![],
             },
             icon_url: None,
             urls: None,
@@ -1125,5 +1138,29 @@ mod tests {
 
         let result = cdk::nuts::MintInfo::try_from(ffi_mint_info);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn decode_nuts_accepts_legacy_json_without_nut10_leaves() {
+        let legacy_json = r#"{
+            "nut04": {"methods": [], "disabled": false},
+            "nut05": {"methods": [], "disabled": false},
+            "nut07_supported": true,
+            "nut08_supported": false,
+            "nut09_supported": false,
+            "nut10_supported": true,
+            "nut11_supported": true,
+            "nut12_supported": true,
+            "nut14_supported": false,
+            "nut20_supported": false,
+            "nut21": null,
+            "nut22": null,
+            "nut29": {"max_batch_size": null, "methods": null},
+            "mint_units": [],
+            "melt_units": []
+        }"#;
+        let decoded = decode_nuts(legacy_json.to_string()).expect("legacy nuts json should decode");
+        assert!(decoded.nut10_supported);
+        assert!(decoded.nut10_leaves.is_empty());
     }
 }

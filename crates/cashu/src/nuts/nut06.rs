@@ -316,7 +316,7 @@ pub struct Nuts {
     /// NUT10 Settings
     #[serde(rename = "10")]
     #[serde(default)]
-    pub nut10: SupportedSettings,
+    pub nut10: Nut10Settings,
     /// NUT11 Settings
     #[serde(rename = "11")]
     #[serde(default)]
@@ -410,7 +410,10 @@ impl Nuts {
     /// Nut10 settings
     pub fn nut10(self, supported: bool) -> Self {
         Self {
-            nut10: SupportedSettings { supported },
+            nut10: Nut10Settings {
+                supported,
+                ..self.nut10
+            },
             ..self
         }
     }
@@ -512,6 +515,31 @@ impl Nuts {
 pub struct SupportedSettings {
     /// Setting supported
     pub supported: bool,
+}
+
+/// NUT-10 settings
+///
+/// `leaves` lists the nutroot leaf types the mint understands, as
+/// `leaf_version || leaf_type` hex, the core leaves always included (v3
+/// keysets). It is omitted when empty, so a mint without v3 keysets
+/// advertises exactly what it did before.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Nut10Settings {
+    /// Setting supported
+    #[serde(default)]
+    pub supported: bool,
+    /// Nutroot leaf types understood
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaves: Vec<String>,
+}
+
+impl Nut10Settings {
+    /// Whether the mint lists a leaf type
+    pub fn supports_leaf(&self, signal: &str) -> bool {
+        self.leaves
+            .iter()
+            .any(|leaf| leaf.eq_ignore_ascii_case(signal))
+    }
 }
 
 /// Contact Info
@@ -918,7 +946,6 @@ mod tests {
         assert!(supported_units.contains(&&CurrencyUnit::Eur));
         assert!(supported_units.contains(&&CurrencyUnit::Usd));
     }
-
     #[test]
     fn test_mint_info_ignores_unknown_top_level_and_method_options() {
         let mint_info_str = r#"{
@@ -963,5 +990,14 @@ mod tests {
         assert_eq!(info.nuts.nut04.methods[0].options, None);
         assert_eq!(info.nuts.nut05.methods[0].options, None);
         assert_eq!(info.nuts.nut05.methods[1].options, None);
+    }
+
+    #[test]
+    fn nut10_settings_deserializes_leaves_without_supported_flag() {
+        let settings: Nut10Settings =
+            serde_json::from_str(r#"{"leaves":["0001","0002","0003","0004"]}"#).unwrap();
+        assert!(!settings.supported);
+        assert!(settings.supports_leaf("0001"));
+        assert!(settings.supports_leaf("0004"));
     }
 }

@@ -5,10 +5,11 @@ use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::nut17::MAX_CUSTOM_KIND_LEN;
 use cdk_common::{
     database, Amount, BlindedMessage, CurrencyUnit, DhkePoint, Id, PaymentMethod, ProofId, Proofs,
-    ProofsMethods,
+    ProofsMethods, Witness,
 };
 use tracing::instrument;
 
+use super::nutroot::MAX_V3_WITNESS_LEN;
 use super::{Error, Mint};
 
 /// Maximum allowed length in bytes for proof secret or witness content
@@ -21,6 +22,32 @@ pub(crate) const MAX_REQUEST_FIELD_LEN: usize = 1024;
 const CUSTOM_QUOTE_KIND_SUFFIX_LEN: usize = "_mint_quote".len();
 pub(crate) const MAX_CUSTOM_PAYMENT_METHOD_LEN: usize =
     MAX_CUSTOM_KIND_LEN - CUSTOM_QUOTE_KIND_SUFFIX_LEN;
+
+/// Check a proof witness against the bound for its keyset version
+///
+/// A v3 witness is measured as received, against [`MAX_V3_WITNESS_LEN`];
+/// any other witness is measured serialized, against
+/// [`MAX_PROOF_CONTENT_LEN`].
+fn check_witness_len(keyset_id: Id, witness: &Witness) -> Result<(), Error> {
+    let (witness_len, max) = match witness.as_nutroot() {
+        Some(raw) if keyset_id.get_version() == KeySetVersion::Version02 => {
+            (raw.as_str().len(), MAX_V3_WITNESS_LEN)
+        }
+        _ => (serde_json::to_string(witness)?.len(), MAX_PROOF_CONTENT_LEN),
+    };
+    if witness_len > max {
+        tracing::warn!(
+            "Proof witness exceeds max content length: {} > {}",
+            witness_len,
+            max
+        );
+        return Err(Error::ProofContentTooLarge {
+            actual: witness_len,
+            max,
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_custom_payment_method(method: &PaymentMethod) -> Result<(), Error> {
     match method {
@@ -124,12 +151,34 @@ impl Mint {
         }
     }
 
+    /// Whether every active, non-expired keyset for `unit` is v3 (`Version02`).
+    pub(crate) fn unit_only_active_v3(&self, unit: &CurrencyUnit) -> bool {
+        let keysets = self.keysets.load();
+        let mut active_versions = keysets
+            .iter()
+            .filter(|keyset| keyset.active && !keyset.is_expired() && &keyset.unit == unit)
+            .map(|keyset| keyset.id.get_version());
+        active_versions.next() == Some(KeySetVersion::Version02)
+            && active_versions.all(|version| version == KeySetVersion::Version02)
+    }
+
     /// Verify output keyset
     ///
     /// Checks that the outputs are all of the same unit, the keyset is active,
     /// and each blinded message is on the curve its keyset version signs over.
     #[instrument(skip_all)]
     pub fn verify_outputs_keyset(&self, outputs: &[BlindedMessage]) -> Result<CurrencyUnit, Error> {
+        self.verify_outputs_keyset_with_policy(outputs, false)
+    }
+
+    /// Verify output keysets, optionally allowing non-expired pre-v3 keysets
+    /// when a unit has rotated to v3 so pre-rotation unlocked mint quotes keep
+    /// a redemption path.
+    pub(crate) fn verify_outputs_keyset_with_policy(
+        &self,
+        outputs: &[BlindedMessage],
+        allow_inactive_pre_v3_when_v3_only: bool,
+    ) -> Result<CurrencyUnit, Error> {
         let mut keyset_units = HashSet::new();
 
         let output_keyset_ids: HashSet<Id> = outputs.iter().map(|p| p.keyset_id).collect();
@@ -138,11 +187,16 @@ impl Mint {
             match self.get_keyset_info(id) {
                 Some(keyset) => {
                     if !keyset.active {
-                        tracing::debug!(
-                            "Transaction attempted with inactive keyset in outputs: {}.",
-                            id
-                        );
-                        return Err(Error::InactiveKeyset);
+                        let legacy_redemption = allow_inactive_pre_v3_when_v3_only
+                            && keyset.id.get_version() != KeySetVersion::Version02
+                            && self.unit_only_active_v3(&keyset.unit);
+                        if !legacy_redemption {
+                            tracing::debug!(
+                                "Transaction attempted with inactive keyset in outputs: {}.",
+                                id
+                            );
+                            return Err(Error::InactiveKeyset);
+                        }
                     }
                     if keyset.is_expired() {
                         tracing::debug!(
@@ -245,6 +299,14 @@ impl Mint {
     /// empty outputs before calling this function.
     #[instrument(skip_all)]
     pub fn verify_outputs(&self, outputs: &[BlindedMessage]) -> Result<Verification, Error> {
+        self.verify_outputs_with_policy(outputs, false)
+    }
+
+    pub(crate) fn verify_outputs_with_policy(
+        &self,
+        outputs: &[BlindedMessage],
+        allow_inactive_pre_v3_when_v3_only: bool,
+    ) -> Result<Verification, Error> {
         if outputs.is_empty() {
             tracing::debug!("verify_outputs called with empty outputs");
             return Err(Error::TransactionUnbalanced(0, 0, 0));
@@ -266,7 +328,8 @@ impl Mint {
 
         Mint::check_outputs_unique(outputs)?;
 
-        let unit = self.verify_outputs_keyset(outputs)?;
+        let unit =
+            self.verify_outputs_keyset_with_policy(outputs, allow_inactive_pre_v3_when_v3_only)?;
 
         let amount = Amount::try_sum(outputs.iter().map(|o| o.amount))?.with_unit(unit);
 
@@ -313,19 +376,7 @@ impl Mint {
             }
 
             if let Some(witness) = &proof.witness {
-                let witness_str = serde_json::to_string(witness)?;
-                let witness_len = witness_str.len();
-                if witness_len > MAX_PROOF_CONTENT_LEN {
-                    tracing::warn!(
-                        "Proof witness exceeds max content length: {} > {}",
-                        witness_len,
-                        MAX_PROOF_CONTENT_LEN
-                    );
-                    return Err(Error::ProofContentTooLarge {
-                        actual: witness_len,
-                        max: MAX_PROOF_CONTENT_LEN,
-                    });
-                }
+                check_witness_len(proof.keyset_id, witness)?;
             }
         }
 

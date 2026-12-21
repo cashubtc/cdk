@@ -823,7 +823,9 @@ pub(crate) async fn finalize_melt_core(
     tx.commit().await?;
 
     // Publish proof state changes
-    pubsub.proof_states(input_ys.iter().map(|pk| (*pk, State::Spent)));
+    pubsub
+        .proof_states_with_witnesses(input_ys, State::Spent)
+        .await;
 
     // Clone the proofs out of the Acquired wrapper so that no database
     // row locks are held after this function returns.
@@ -988,7 +990,11 @@ pub async fn finalize_melt_quote(
         let proofs = proofs_with_state.to_vec();
         tx.commit().await?;
         if spend_pending {
-            pubsub.proof_states(input_ys.iter().map(|pk| (*pk, State::Spent)));
+            // As in `finalize_melt_core`: a spent v3 proof's notification
+            // carries its witness and input digest (NUT-07, NUT-17).
+            pubsub
+                .proof_states_with_witnesses(&input_ys, State::Spent)
+                .await;
         }
         (proofs, locked_quote)
     } else {

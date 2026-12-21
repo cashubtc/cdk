@@ -362,16 +362,19 @@ async fn pending_expired_proofs_are_still_reconciled_with_the_mint() {
                     y: spent_expired_y,
                     state: State::Spent,
                     witness: None,
+                    input_digest: None,
                 },
                 ProofState {
                     y: still_pending_expired_y,
                     state: State::Pending,
                     witness: None,
+                    input_digest: None,
                 },
                 ProofState {
                     y: active_y,
                     state: State::Pending,
                     witness: None,
+                    input_digest: None,
                 },
             ],
         }));
@@ -428,6 +431,7 @@ async fn reverting_a_legacy_transaction_reconciles_expired_proofs() {
                 y: expired.y,
                 state: State::Spent,
                 witness: None,
+                input_digest: None,
             }],
         }));
 
