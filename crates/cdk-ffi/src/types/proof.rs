@@ -99,14 +99,15 @@ impl TryFrom<Proof> for cdk::nuts::Proof {
 
         use cdk::nuts::Id;
 
-        Ok(Self {
+        let keyset_id = Id::from_str(&proof.keyset_id)
+            .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
+        let cdk_proof = Self {
             amount: proof.amount.into(),
             secret: cdk::secret::Secret::from_str(&proof.secret)
                 .map_err(|e| FfiError::internal(format!("Invalid secret: {}", e)))?,
-            c: cdk::nuts::PublicKey::from_str(&proof.c)
-                .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))?,
-            keyset_id: Id::from_str(&proof.keyset_id)
-                .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?,
+            c: cdk::nuts::DhkePoint::from_hex_for_version(&proof.c, keyset_id.get_version())
+                .map_err(|e| FfiError::internal(format!("Invalid DHKE point: {}", e)))?,
+            keyset_id,
             witness: proof.witness.map(|w| w.into()),
             dleq: proof.dleq.map(TryInto::try_into).transpose()?,
             p2pk_e: proof
@@ -114,7 +115,11 @@ impl TryFrom<Proof> for cdk::nuts::Proof {
                 .map(|p| cdk::nuts::PublicKey::from_str(&p))
                 .transpose()
                 .map_err(|e| FfiError::internal(format!("Invalid p2pk_e: {}", e)))?,
-        })
+        };
+        cdk_proof
+            .ensure_dleq_allowed()
+            .map_err(FfiError::internal)?;
+        Ok(cdk_proof)
     }
 }
 
@@ -156,17 +161,32 @@ pub fn proof_verify_htlc(proof: &Proof) -> Result<(), FfiError> {
     cdk_proof.verify_htlc().map_err(FfiError::internal)
 }
 
+/// Verify the mint's signature on a proof using only the mint's public key
+///
+/// A proof from a secp256k1 keyset must carry a valid DLEQ proof. A proof from
+/// a v3 (BLS12-381) keyset is verified with a pairing check and never carries
+/// a DLEQ proof.
+#[uniffi::export]
+pub fn proof_verify_signature(
+    proof: &Proof,
+    mint_pubkey: super::keys::PublicKey,
+) -> Result<(), FfiError> {
+    let cdk_proof: cdk::nuts::Proof = proof.clone().try_into()?;
+    let cdk_pubkey: cdk::nuts::MintPublicKey = mint_pubkey.try_into()?;
+    cdk_proof
+        .verify_signature(cdk_pubkey, cdk::nuts::LegacyDleq::Required)
+        .map_err(FfiError::internal)
+}
+
 /// Verify DLEQ proof on a proof
+///
+/// Deprecated: use `proof_verify_signature` instead.
 #[uniffi::export]
 pub fn proof_verify_dleq(
     proof: &Proof,
     mint_pubkey: super::keys::PublicKey,
 ) -> Result<(), FfiError> {
-    let cdk_proof: cdk::nuts::Proof = proof.clone().try_into()?;
-    let cdk_pubkey: cdk::nuts::PublicKey = mint_pubkey.try_into()?;
-    cdk_proof
-        .verify_dleq(cdk_pubkey)
-        .map_err(FfiError::internal)
+    proof_verify_signature(proof, mint_pubkey)
 }
 
 /// Sign a P2PK proof with a secret key, returning a new signed proof
@@ -253,7 +273,7 @@ impl TryFrom<ProofDleq> for cdk::nuts::ProofDleq {
                 .map_err(|e| FfiError::internal(format!("Invalid dleq e: {}", e)))?,
             s: cdk::nuts::SecretKey::from_hex(&dleq.s)
                 .map_err(|e| FfiError::internal(format!("Invalid dleq s: {}", e)))?,
-            r: cdk::nuts::SecretKey::from_hex(&dleq.r)
+            r: cdk::nuts::BlindingFactor::from_hex(&dleq.r)
                 .map_err(|e| FfiError::internal(format!("Invalid dleq r: {}", e)))?,
         })
     }
@@ -683,7 +703,7 @@ mod tests {
     fn proof_state_update_debug_redacts_htlc_preimage() {
         let secret = "htlc-preimage-that-authorizes-spending";
         let proof_state = cdk::nuts::nut07::ProofState {
-            y: cdk::nuts::SecretKey::generate().public_key(),
+            y: cdk::nuts::SecretKey::generate().public_key().into(),
             state: CdkState::Spent,
             witness: Some(cdk::nuts::Witness::HTLCWitness(
                 cdk::nuts::nut14::HTLCWitness {
@@ -736,5 +756,34 @@ mod tests {
         assert!(!debug.contains("dleq-e-scalar"));
         assert!(!debug.contains("dleq-s-scalar"));
         assert!(!debug.contains("secret-blinding-factor"));
+    }
+
+    #[test]
+    fn v3_proof_try_from_rejects_dleq() {
+        let bls_point = cdk::nuts::nut01::BlsG1PublicKey::hash_to_curve(b"ffi-v3-proof");
+        let v3_id = format!("02{}", "11".repeat(32));
+        let (v3_secret, _) = cdk::secret::Secret::generate_v3();
+
+        let proof_without_dleq = Proof {
+            amount: Amount::new(1),
+            secret: v3_secret.to_string(),
+            c: cdk::nuts::DhkePoint::from(bls_point).to_hex(),
+            keyset_id: v3_id.clone(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+        assert!(cdk::nuts::Proof::try_from(proof_without_dleq.clone()).is_ok());
+
+        let scalar = cdk::nuts::SecretKey::generate().to_secret_hex();
+        let proof_with_dleq = Proof {
+            dleq: Some(ProofDleq {
+                e: scalar.clone(),
+                s: scalar.clone(),
+                r: scalar,
+            }),
+            ..proof_without_dleq
+        };
+        assert!(cdk::nuts::Proof::try_from(proof_with_dleq).is_err());
     }
 }

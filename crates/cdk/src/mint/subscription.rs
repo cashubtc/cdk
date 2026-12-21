@@ -17,7 +17,7 @@ use cdk_common::{
     Amount, BlindSignature, CurrencyUnit, MeltQuoteBolt11Response, MeltQuoteBolt12Response,
     MeltQuoteOnchainResponse, MeltQuoteResponse, MeltQuoteState, MintQuoteBolt11Response,
     MintQuoteBolt12Response, MintQuoteCustomResponse, MintQuoteOnchainResponse, MintQuoteState,
-    NotificationPayload, ProofState, PublicKey, QuoteId, State,
+    NotificationPayload, ProofId, ProofState, QuoteId, State,
 };
 use cdk_signatory::signatory::Signatory;
 
@@ -98,7 +98,7 @@ impl MintPubSubSpec {
         request: &[NotificationId<QuoteId>],
     ) -> Result<Vec<MintEvent<QuoteId>>, String> {
         let mut to_return = vec![];
-        let mut public_keys: Vec<PublicKey> = Vec::new();
+        let mut public_keys: Vec<ProofId> = Vec::new();
         let mint_quote_ids = request
             .iter()
             .filter_map(|idx| match idx {
@@ -666,12 +666,12 @@ mod tests {
             let signature = BlindSignature {
                 amount: 2.into(),
                 keyset_id: "009a1f293253e41e".parse().expect("keyset id"),
-                c: cdk_common::SecretKey::generate().public_key(),
+                c: cdk_common::SecretKey::generate().public_key().into(),
                 dleq: None,
             };
             let signatures = vec![signature];
             tx.add_blind_signatures(
-                &[cdk_common::SecretKey::generate().public_key()],
+                &[cdk_common::SecretKey::generate().public_key().into()],
                 &signatures,
                 Some(quote.id),
             )
@@ -805,8 +805,8 @@ mod tests {
         let signatory = MockSignatory::new(snaps[0].clone());
         let spec =
             MintPubSubSpec::new_instance((db, Arc::new(HashMap::new()), Arc::new(signatory)));
-        let first = cdk_common::nuts::SecretKey::generate().public_key();
-        let second = cdk_common::nuts::SecretKey::generate().public_key();
+        let first: ProofId = cdk_common::nuts::SecretKey::generate().public_key().into();
+        let second: ProofId = cdk_common::nuts::SecretKey::generate().public_key().into();
         let events = spec
             .get_events_from_db(&[
                 NotificationId::ProofState(first),
@@ -1300,8 +1300,8 @@ mod tests {
         let signatory = MockSignatory::new(snaps[0].clone());
         let manager = PubSubManager::new((db, Arc::new(HashMap::new()), Arc::new(signatory)));
 
-        let y1 = SecretKey::generate().public_key();
-        let y2 = SecretKey::generate().public_key();
+        let y1: ProofId = SecretKey::generate().public_key().into();
+        let y2: ProofId = SecretKey::generate().public_key().into();
         let mut sub = manager
             .subscribe(Params {
                 kind: Kind::ProofState,
@@ -1347,8 +1347,8 @@ mod tests {
             connections.clone(),
         );
 
-        let spent = SecretKey::generate().public_key();
-        let untouched = SecretKey::generate().public_key();
+        let spent: ProofId = SecretKey::generate().public_key().into();
+        let untouched: ProofId = SecretKey::generate().public_key().into();
         let mut sub = manager
             .subscribe(Params {
                 kind: Kind::ProofState,

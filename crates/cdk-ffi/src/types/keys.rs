@@ -39,10 +39,16 @@ impl TryFrom<KeySetInfo> for cdk::nuts::KeySetInfo {
     fn try_from(keyset: KeySetInfo) -> Result<Self, Self::Error> {
         use std::str::FromStr;
 
+        let id = cdk::nuts::Id::from_str(&keyset.id)
+            .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
+        let unit: cdk::nuts::CurrencyUnit = keyset.unit.into();
+        id.get_version()
+            .validate_unit(&unit)
+            .map_err(|e| FfiError::internal(format!("Invalid keyset unit: {}", e)))?;
+
         Ok(Self {
-            id: cdk::nuts::Id::from_str(&keyset.id)
-                .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?,
-            unit: keyset.unit.into(),
+            id,
+            unit,
             active: keyset.active,
             final_expiry: keyset.final_expiry,
             input_fee_ppk: keyset.input_fee_ppk,
@@ -104,6 +110,50 @@ impl TryFrom<PublicKey> for cdk::nuts::PublicKey {
     }
 }
 
+impl From<cdk::nuts::DhkePoint> for PublicKey {
+    fn from(point: cdk::nuts::DhkePoint) -> Self {
+        Self {
+            hex: point.to_string(),
+        }
+    }
+}
+
+impl From<cdk::nuts::ProofId> for PublicKey {
+    fn from(id: cdk::nuts::ProofId) -> Self {
+        Self {
+            hex: id.to_string(),
+        }
+    }
+}
+
+impl TryFrom<PublicKey> for cdk::nuts::ProofId {
+    type Error = FfiError;
+
+    fn try_from(key: PublicKey) -> Result<Self, Self::Error> {
+        key.hex
+            .parse()
+            .map_err(|e| FfiError::internal(format!("Invalid proof identifier: {}", e)))
+    }
+}
+
+impl From<cdk::nuts::MintPublicKey> for PublicKey {
+    fn from(key: cdk::nuts::MintPublicKey) -> Self {
+        Self {
+            hex: key.to_string(),
+        }
+    }
+}
+
+impl TryFrom<PublicKey> for cdk::nuts::MintPublicKey {
+    type Error = FfiError;
+
+    fn try_from(key: PublicKey) -> Result<Self, Self::Error> {
+        key.hex
+            .parse()
+            .map_err(|e| FfiError::internal(format!("Invalid mint public key: {}", e)))
+    }
+}
+
 /// FFI-compatible Keys
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct Keys {
@@ -134,8 +184,8 @@ impl TryFrom<Keys> for cdk::nuts::Keys {
         let mut keys_map = BTreeMap::new();
         for (amount_u64, pubkey_hex) in keys.keys {
             let amount = cdk::Amount::from(amount_u64);
-            let pubkey = cdk::nuts::PublicKey::from_str(&pubkey_hex)
-                .map_err(|e| FfiError::internal(format!("Invalid public key: {}", e)))?;
+            let pubkey = cdk::nuts::MintPublicKey::from_str(&pubkey_hex)
+                .map_err(|e| FfiError::internal(format!("Invalid mint public key: {}", e)))?;
             keys_map.insert(amount, pubkey);
         }
 
@@ -200,8 +250,17 @@ impl TryFrom<KeySet> for cdk::nuts::KeySet {
 
         let id = cdk::nuts::Id::from_str(&keyset.id)
             .map_err(|e| FfiError::internal(format!("Invalid keyset ID: {}", e)))?;
+        let version = id.get_version();
         let unit: cdk::nuts::CurrencyUnit = keyset.unit.into();
-        let keys = Keys { keys: keyset.keys }.try_into()?;
+        version
+            .validate_unit(&unit)
+            .map_err(|e| FfiError::internal(format!("Invalid keyset unit: {}", e)))?;
+        let keys: cdk::nuts::Keys = Keys { keys: keyset.keys }.try_into()?;
+        for key in keys.values() {
+            version
+                .validate_public_key(key)
+                .map_err(|e| FfiError::internal(format!("Invalid keyset public key: {}", e)))?;
+        }
 
         Ok(Self {
             id,
@@ -343,7 +402,7 @@ mod tests {
             id: KEYSET_ID.parse().unwrap(),
             unit: CdkCurrencyUnit::Sat,
             active: Some(true),
-            keys: CdkKeys::new(once((Amount::from(1), key)).collect()),
+            keys: CdkKeys::new(once((Amount::from(1), key.into())).collect()),
             input_fee_ppk: 100,
             final_expiry,
         }
@@ -465,5 +524,70 @@ mod tests {
                 .final_expiry,
             keyset.final_expiry
         );
+    }
+
+    #[test]
+    fn key_set_and_info_try_from_validate_version_unit_and_curve() {
+        let v3_id = format!("02{}", "11".repeat(32));
+        let bls_pubkey = cdk::nuts::MintSecretKey::generate_bls()
+            .unwrap()
+            .public_key()
+            .to_hex();
+
+        let bad_unit_info = KeySetInfo {
+            id: v3_id.clone(),
+            unit: CurrencyUnit::Custom {
+                unit: "bad unit".to_string(),
+            },
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(CdkKeySetInfo::try_from(bad_unit_info).is_err());
+
+        let bad_unit_keyset = KeySet {
+            id: v3_id.clone(),
+            unit: CurrencyUnit::Custom {
+                unit: "bad unit".to_string(),
+            },
+            active: Some(true),
+            input_fee_ppk: 0,
+            keys: once((1, bls_pubkey.clone())).collect(),
+            final_expiry: None,
+        };
+        assert!(CdkKeySet::try_from(bad_unit_keyset).is_err());
+
+        // v3 keyset with secp256k1 key
+        let v3_with_secp = KeySet {
+            id: v3_id.clone(),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            input_fee_ppk: 0,
+            keys: once((1, PUBKEY.to_string())).collect(),
+            final_expiry: None,
+        };
+        assert!(CdkKeySet::try_from(v3_with_secp).is_err());
+
+        // legacy keyset with BLS key
+        let legacy_with_bls = KeySet {
+            id: KEYSET_ID.to_string(),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            input_fee_ppk: 0,
+            keys: once((1, bls_pubkey.clone())).collect(),
+            final_expiry: None,
+        };
+        assert!(CdkKeySet::try_from(legacy_with_bls).is_err());
+
+        // matching v3 keyset with BLS key succeeds
+        let valid_v3 = KeySet {
+            id: v3_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            input_fee_ppk: 0,
+            keys: once((1, bls_pubkey)).collect(),
+            final_expiry: None,
+        };
+        assert!(CdkKeySet::try_from(valid_v3).is_ok());
     }
 }

@@ -83,7 +83,7 @@ impl DbSignatory {
             args.input_fee_ppk,
             args.final_expiry,
             args.keyset_id_type,
-        );
+        )?;
 
         let keysets = self.keysets_snapshot();
         check_unit_string_collision(keysets.keysets, &info)?;
@@ -647,7 +647,8 @@ mod test {
             input_fee_ppk,
             final_expiry,
             version,
-        );
+        )
+        .expect("create keyset");
         // Move `valid_from` into the past, so the keyset reads as old with no
         // wait.
         info.valid_from = unix_time() - age;
@@ -1250,7 +1251,8 @@ mod test {
             0,
             None,
             cdk_common::nut02::KeySetVersion::Version00,
-        );
+        )
+        .expect("create keyset");
         // This new `valid_from` is the whole mechanism for the skip.
         external_info.valid_from = unix_time();
         let external_id = external_keyset.id;

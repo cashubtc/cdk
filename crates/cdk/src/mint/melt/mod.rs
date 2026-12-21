@@ -186,7 +186,7 @@ impl Mint {
             })
             .collect();
 
-        let blind_signatures = match signatory.reconstruct_dleq(args).await {
+        let blind_signatures = match Self::reconstruct_legacy_dleq(signatory, args).await {
             Ok(with_dleq) => with_dleq,
             Err(Error::SignatureMissingOrInvalid) => {
                 tracing::error!(

@@ -3,8 +3,7 @@
 use std::str::FromStr;
 
 use cdk::mint::MintKeySetInfo;
-use cdk::nuts::nut02::KeySetVersion;
-use cdk::nuts::CurrencyUnit;
+use cdk::nuts::{CurrencyUnit, KeySetVersion};
 use tonic::{Request, Response, Status};
 
 use super::MintRPCServer;
@@ -44,21 +43,23 @@ impl KeysetService for MintRPCServer {
     ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
         let request = request.into_inner();
 
-        let unit = CurrencyUnit::from_str(&request.unit)
-            .map_err(|_| Status::invalid_argument("Invalid unit".to_string()))?;
-
         let requested = request
             .keyset_version
             .map(|raw| match KeysetVersion::try_from(raw) {
                 Ok(KeysetVersion::V1) => Ok(KeySetVersion::Version00),
                 Ok(KeysetVersion::V2) => Ok(KeySetVersion::Version01),
+                Ok(KeysetVersion::V3) => Ok(KeySetVersion::Version02),
                 Ok(KeysetVersion::Unspecified) | Err(_) => Err(Status::invalid_argument(format!(
                     "Invalid keyset version: {raw}"
                 ))),
             })
             .transpose()?;
         if let (Some(version), Some(use_v2)) = (requested, request.use_keyset_v2) {
-            if (version == KeySetVersion::Version01) != use_v2 {
+            let legacy_version = match use_v2 {
+                true => KeySetVersion::Version01,
+                false => KeySetVersion::Version00,
+            };
+            if version != legacy_version {
                 return Err(Status::invalid_argument(
                     "keyset_version and use_keyset_v2 must select the same version",
                 ));
@@ -66,8 +67,15 @@ impl KeysetService for MintRPCServer {
         }
         let keyset_version = requested.unwrap_or(match request.use_keyset_v2 {
             Some(false) => KeySetVersion::Version00,
+            // V3 (BLS) is opt-in; an unspecified version keeps creating V2.
             Some(true) | None => KeySetVersion::Version01,
         });
+
+        keyset_version
+            .validate_unit_str(&request.unit)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let unit = CurrencyUnit::from_str(&request.unit)
+            .map_err(|_| Status::invalid_argument("Invalid unit".to_string()))?;
 
         let keyset_info = self
             .rotate_keyset(
@@ -85,6 +93,18 @@ impl KeysetService for MintRPCServer {
             amounts: keyset_info.amounts,
             input_fee_ppk: keyset_info.input_fee_ppk,
         }))
+    }
+
+    /// Rotates to the next keyset requiring an explicit `keyset_version`.
+    async fn rotate_next_keyset_with_version(
+        &self,
+        request: Request<crate::keyset::RotateNextKeysetRequest>,
+    ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+        if request.get_ref().keyset_version.is_none() {
+            return Err(Status::invalid_argument("keyset_version is required"));
+        }
+
+        self.rotate_next_keyset(request).await
     }
 
     /// Retrieves the cumulative issued and redeemed ecash totals of each keyset
@@ -174,6 +194,7 @@ mod tests {
             (None, Some(true), KeySetVersion::Version01),
             (Some(KeysetVersion::V1), None, KeySetVersion::Version00),
             (Some(KeysetVersion::V2), None, KeySetVersion::Version01),
+            (Some(KeysetVersion::V3), None, KeySetVersion::Version02),
             (
                 Some(KeysetVersion::V1),
                 Some(false),
@@ -209,7 +230,12 @@ mod tests {
     async fn test_conflicting_keyset_versions_do_not_rotate() {
         let server = create_test_rpc_server().await;
         let before = server.mint.pubkeys();
-        for (version, legacy) in [(KeysetVersion::V1, true), (KeysetVersion::V2, false)] {
+        for (version, legacy) in [
+            (KeysetVersion::V1, true),
+            (KeysetVersion::V2, false),
+            (KeysetVersion::V3, true),
+            (KeysetVersion::V3, false),
+        ] {
             let error = KeysetService::rotate_next_keyset(
                 &server,
                 Request::new(crate::keyset::RotateNextKeysetRequest {
@@ -233,10 +259,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v3_rotation_checks_the_original_unit() {
+        let server = create_test_rpc_server().await;
+        let before = server.mint.pubkeys();
+        let error = KeysetService::rotate_next_keyset(
+            &server,
+            Request::new(crate::keyset::RotateNextKeysetRequest {
+                unit: "SAT".to_string(),
+                amounts: vec![1, 2, 4],
+                keyset_version: Some(KeysetVersion::V3 as i32),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(server.mint.pubkeys(), before);
+    }
+
+    #[tokio::test]
     async fn test_invalid_keyset_version_does_not_rotate() {
         let server = create_test_rpc_server().await;
         let before = server.mint.pubkeys();
-        for version in [KeysetVersion::Unspecified as i32, -1, 3, i32::MAX] {
+        for version in [KeysetVersion::Unspecified as i32, -1, 4, i32::MAX] {
             let error = KeysetService::rotate_next_keyset(
                 &server,
                 Request::new(crate::keyset::RotateNextKeysetRequest {
@@ -277,14 +322,14 @@ mod tests {
         let signature = BlindSignature {
             amount: Amount::from(issued),
             keyset_id,
-            c: SecretKey::generate().public_key(),
+            c: SecretKey::generate().public_key().into(),
             dleq: None,
         };
         let proof = Proof {
             amount: Amount::from(redeemed),
             keyset_id,
             secret: Secret::generate(),
-            c: SecretKey::generate().public_key(),
+            c: SecretKey::generate().public_key().into(),
             witness: None,
             dleq: None,
             p2pk_e: None,
@@ -293,10 +338,18 @@ mod tests {
             Operation::new_swap(Amount::from(issued), Amount::from(redeemed), Amount::ZERO);
 
         let mut tx = server.mint.localstore().begin_transaction().await.unwrap();
-        tx.add_blind_signatures(&[SecretKey::generate().public_key()], &[signature], None)
+        tx.add_blind_signatures(
+            &[SecretKey::generate().public_key().into()],
+            &[signature],
+            None,
+        )
+        .await
+        .unwrap();
+        let proof_ys = [proof.y().unwrap()];
+        let mut proofs = tx
+            .add_proofs(vec![proof], &proof_ys, None, &operation)
             .await
             .unwrap();
-        let mut proofs = tx.add_proofs(vec![proof], None, &operation).await.unwrap();
         tx.update_proofs_state(&mut proofs, State::Spent)
             .await
             .unwrap();
@@ -377,5 +430,130 @@ mod tests {
         let auth = auth.to_string();
         assert!(!keyset_totals.is_empty());
         assert!(keyset_totals.iter().all(|k| k.keyset_id != auth));
+    }
+
+    #[tokio::test]
+    async fn test_rotate_next_keyset_with_version_requires_keyset_version() {
+        let server = create_test_rpc_server().await;
+        let before = server.mint.pubkeys();
+
+        let err = KeysetService::rotate_next_keyset_with_version(
+            &server,
+            Request::new(crate::keyset::RotateNextKeysetRequest {
+                unit: "sat".to_owned(),
+                amounts: vec![1, 2, 4, 8],
+                input_fee_ppk: None,
+                use_keyset_v2: Some(true),
+                keyset_version: None,
+                final_expiry: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(server.mint.pubkeys(), before);
+    }
+
+    #[tokio::test]
+    async fn test_cli_v3_rotation_fails_without_rotating_legacy_server() {
+        use clap::Parser;
+        use tokio::net::TcpListener;
+        use tonic::transport::{Endpoint, Server};
+
+        use crate::keyset::keyset_service_client::KeysetServiceClient;
+        use crate::keyset::keyset_service_server::KeysetServiceServer;
+        use crate::mint_rpc_cli::subcommands::{rotate_next_keyset, RotateNextKeysetCommand};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            rotation: RotateNextKeysetCommand,
+        }
+
+        /// Simulates a pre-v3 server (e.g. v0.18.7) that ignores unknown field
+        /// `keyset_version`, defaults missing `use_keyset_v2` to v2, and does
+        /// not implement `RotateNextKeysetWithVersion`.
+        struct LegacyServer(MintRPCServer);
+
+        #[tonic::async_trait]
+        impl KeysetService for LegacyServer {
+            async fn rotate_next_keyset(
+                &self,
+                request: Request<crate::keyset::RotateNextKeysetRequest>,
+            ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+                let mut req = request.into_inner();
+                req.keyset_version = None;
+                KeysetService::rotate_next_keyset(&self.0, Request::new(req)).await
+            }
+
+            async fn rotate_next_keyset_with_version(
+                &self,
+                _request: Request<crate::keyset::RotateNextKeysetRequest>,
+            ) -> Result<Response<crate::keyset::RotateNextKeysetResponse>, Status> {
+                Err(Status::unimplemented("Method not found"))
+            }
+
+            async fn get_keyset_totals(
+                &self,
+                request: Request<crate::keyset::GetKeysetTotalsRequest>,
+            ) -> Result<Response<crate::keyset::GetKeysetTotalsResponse>, Status> {
+                KeysetService::get_keyset_totals(&self.0, request).await
+            }
+        }
+
+        // Mixed-version: v3 CLI against a legacy server must fail and leave active keysets intact.
+        let legacy_rpc = create_test_rpc_server().await;
+        let legacy_before = legacy_rpc.mint.pubkeys();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let legacy_handle = tokio::spawn(
+            Server::builder()
+                .add_service(KeysetServiceServer::new(LegacyServer(legacy_rpc.clone())))
+                .serve_with_incoming(incoming),
+        );
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = KeysetServiceClient::new(channel);
+        let cmd = Cli::parse_from(["test", "--keyset-version", "v3"]).rotation;
+        let err = rotate_next_keyset(&mut client, &cmd).await.unwrap_err();
+        assert!(
+            err.to_string().contains("v3"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(legacy_rpc.mint.pubkeys(), legacy_before);
+        legacy_handle.abort();
+
+        // Current server: v3 CLI succeeds and activates a v3 keyset.
+        let current_rpc = create_test_rpc_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let current_handle = tokio::spawn(
+            Server::builder()
+                .add_service(KeysetServiceServer::new(current_rpc.clone()))
+                .serve_with_incoming(incoming),
+        );
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = KeysetServiceClient::new(channel);
+        rotate_next_keyset(&mut client, &cmd).await.unwrap();
+        assert!(current_rpc
+            .mint
+            .pubkeys()
+            .keysets
+            .iter()
+            .any(|ks| ks.unit == CurrencyUnit::Sat
+                && ks.id.get_version() == KeySetVersion::Version02));
+        current_handle.abort();
     }
 }

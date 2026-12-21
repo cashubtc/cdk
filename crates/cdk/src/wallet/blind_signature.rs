@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::nuts::{nut12, BlindSignature, BlindedMessage, Id, Keys};
+use crate::nuts::{verify_blind_signatures, BlindSignature, BlindedMessage, Id, Keys, LegacyDleq};
 use crate::wallet::Wallet;
 use crate::{Amount, Error};
 
@@ -23,9 +23,10 @@ pub(crate) enum SignatureAmountValidation {
 /// wallet requested a specific denomination. Use
 /// [`SignatureAmountValidation::AllowZeroAmountPlaceholder`] for NUT-08/NUT-09
 /// style outputs where the wallet sends amount `0` and the mint fills in the
-/// actual change or restored amount. DLEQ proofs are optional for compatibility,
-/// but when present they are verified after the signature metadata has been
-/// cross-checked.
+/// actual change or restored amount. DLEQ proofs are optional for v0/v1
+/// compatibility, but when present they are verified after the signature
+/// metadata has been cross-checked. V3/BLS signatures must not include DLEQ
+/// proof data and are verified together with one batched BLS pairing check.
 pub(crate) async fn validate_mint_response_signatures<'a>(
     wallet: &Wallet,
     signatures: &[BlindSignature],
@@ -44,6 +45,7 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
 
     let mut cached_keys: Option<(Id, Arc<Keys>)> = None;
 
+    let mut checks = Vec::with_capacity(signatures.len());
     for (sig, blinded_message) in signatures.iter().zip(blinded_messages) {
         let amount_matches = match amount_validation {
             SignatureAmountValidation::Exact => sig.amount == blinded_message.amount,
@@ -76,11 +78,18 @@ pub(crate) async fn validate_mint_response_signatures<'a>(
             }
         };
         let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
-        match sig.verify_dleq(key, blinded_message.blinded_secret) {
-            Ok(_) | Err(nut12::Error::MissingDleqProof) => (),
-            Err(_) => return Err(Error::CouldNotVerifyDleq),
-        }
+
+        checks.push((sig.clone(), key, blinded_message.blinded_secret));
     }
 
-    Ok(())
+    super::receive::proof_work(move || {
+        verify_blind_signatures(
+            checks
+                .iter()
+                .map(|(sig, key, blinded_message)| (sig, *key, *blinded_message)),
+            LegacyDleq::Optional,
+        )
+        .map_err(|_| Error::CouldNotVerifyDleq)
+    })
+    .await
 }

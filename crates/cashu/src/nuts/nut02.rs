@@ -19,9 +19,9 @@ use bitcoin::secp256k1;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use super::nut01::Keys;
+use super::nut01::{Keys, MintPublicKey};
 #[cfg(feature = "mint")]
-use super::nut01::{MintKeyPair, MintKeys};
+use super::nut01::{MintKeyPair, MintKeys, MintSecretKey};
 use crate::nuts::nut00::CurrencyUnit;
 use crate::util::serde_helpers::deserialize_vec_skip_invalid;
 use crate::util::{hex, unix_time};
@@ -34,7 +34,7 @@ pub enum Error {
     #[error(transparent)]
     HexError(#[from] hex::Error),
     /// Keyset length error
-    #[error("NUT02: ID length invalid, expected 8 bytes (short/v1) or 33 bytes (v2)")]
+    #[error("NUT02: ID length invalid, expected 8 bytes (short/v1) or 33 bytes (v2/v3)")]
     Length,
     /// Unknown version
     #[error("NUT02: Unknown Version")]
@@ -51,6 +51,24 @@ pub enum Error {
     /// Short keyset id is ill-formed
     #[error("Short keyset id is ill-formed")]
     MalformedShortKeysetId,
+    /// Unit is not valid for a V3 keyset
+    #[error("Keyset unit must match [a-z0-9_-]+: {unit}")]
+    InvalidUnit {
+        /// Invalid unit string
+        unit: String,
+    },
+    /// A custom unit used a name reserved for a built-in unit
+    #[error("Custom keyset unit duplicates the built-in unit {unit}")]
+    BuiltInUnitAlias {
+        /// Reserved unit name
+        unit: String,
+    },
+    /// Public key curve does not match the keyset version
+    #[error("Public key curve does not match keyset version {version}")]
+    InvalidPublicKeyVersion {
+        /// Keyset version requiring a different public key curve
+        version: KeySetVersion,
+    },
     /// Slice Error
     #[error(transparent)]
     Slice(#[from] TryFromSliceError),
@@ -63,14 +81,66 @@ pub enum KeySetVersion {
     Version00,
     /// Version 01
     Version01,
+    /// Version 02
+    Version02,
 }
 
 impl KeySetVersion {
+    /// Validate the unit string required by this keyset version.
+    ///
+    /// V3 units must match `[a-z0-9_-]+`. V1 and V2 units retain their
+    /// historical behavior so existing keysets remain loadable.
+    pub fn validate_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
+        if let (Self::Version02, CurrencyUnit::Custom(name)) = (self, unit) {
+            self.validate_unit_str(name)?;
+            if !matches!(name.parse(), Ok(CurrencyUnit::Custom(_))) {
+                return Err(Error::BuiltInUnitAlias {
+                    unit: name.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the original wire spelling before parsing normalizes the unit.
+    pub fn validate_unit_str(&self, unit: &str) -> Result<(), Error> {
+        if matches!(self, Self::Version00 | Self::Version01) {
+            return Ok(());
+        }
+        if unit.is_empty()
+            || !unit.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            })
+        {
+            return Err(Error::InvalidUnit {
+                unit: unit.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Parse the unit at a keyset boundary, where its version is known.
+    fn parse_unit(self, unit: String) -> Result<CurrencyUnit, Error> {
+        self.validate_unit_str(&unit)?;
+        unit.parse().map_err(|_| Error::InvalidUnit { unit })
+    }
+
+    /// Validate that a mint public key uses the curve required by this keyset version.
+    pub fn validate_public_key(self, key: &MintPublicKey) -> Result<(), Error> {
+        let valid = match self {
+            Self::Version00 | Self::Version01 => matches!(key, MintPublicKey::Secp256k1(_)),
+            Self::Version02 => matches!(key, MintPublicKey::Bls(_)),
+        };
+        ensure_cdk!(valid, Error::InvalidPublicKeyVersion { version: self });
+        Ok(())
+    }
+
     /// [`KeySetVersion`] to byte
     pub fn to_byte(&self) -> u8 {
         match self {
             Self::Version00 => 0,
             Self::Version01 => 1,
+            Self::Version02 => 2,
         }
     }
 
@@ -79,6 +149,7 @@ impl KeySetVersion {
         match byte {
             0 => Ok(Self::Version00),
             1 => Ok(Self::Version01),
+            2 => Ok(Self::Version02),
             _ => Err(Error::UnknownVersion),
         }
     }
@@ -88,6 +159,7 @@ impl KeySetVersion {
         match value {
             1 => Ok(Self::Version00),
             2 => Ok(Self::Version01),
+            3 => Ok(Self::Version02),
             _ => Err(Error::UnknownVersion),
         }
     }
@@ -97,6 +169,7 @@ impl KeySetVersion {
         match self {
             Self::Version00 => 1,
             Self::Version01 => 2,
+            Self::Version02 => 3,
         }
     }
 }
@@ -106,6 +179,7 @@ impl fmt::Display for KeySetVersion {
         match self {
             KeySetVersion::Version00 => f.write_str("00"),
             KeySetVersion::Version01 => f.write_str("01"),
+            KeySetVersion::Version02 => f.write_str("02"),
         }
     }
 }
@@ -170,7 +244,9 @@ impl Id {
         let version = KeySetVersion::from_byte(&bytes[0])?;
         let id = match version {
             KeySetVersion::Version00 => IdBytes::V1(bytes[1..].try_into()?),
-            KeySetVersion::Version01 => IdBytes::V2(bytes[1..].try_into()?),
+            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+                IdBytes::V2(bytes[1..].try_into()?)
+            }
         };
         Ok(Self { version, id })
     }
@@ -209,7 +285,7 @@ impl Id {
         expiry: Option<u64>,
         include_zero_expiry: bool,
     ) -> Self {
-        let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
+        let mut keys: Vec<(&Amount, &MintPublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
         let keys_string = keys
@@ -245,6 +321,57 @@ impl Id {
         }
     }
 
+    /// Create a v3 keyset ID from length-prefixed binary public data.
+    ///
+    /// Amounts and fees use minimal big-endian encoding; public keys are
+    /// compressed G2 bytes. Unlike v2, v3 IDs do not commit the final expiry,
+    /// so it is not an input. This computes the hash of the supplied metadata.
+    /// Use [`KeySet::verify_id`] to validate a received keyset.
+    pub fn v3_from_data(map: &Keys, unit: &CurrencyUnit, input_fee_ppk: u64) -> Self {
+        fn append_frame(target: &mut Vec<u8>, bytes: &[u8]) {
+            target.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            target.extend_from_slice(bytes);
+        }
+
+        fn minimal_be(value: u64) -> Vec<u8> {
+            let bytes = value.to_be_bytes();
+            bytes[(value.leading_zeros() / 8) as usize..].to_vec()
+        }
+
+        let mut keys = Vec::new();
+        // Keys is a BTreeMap ordered by amount.
+        for (amount, key) in map.iter() {
+            append_frame(&mut keys, &minimal_be(amount.to_u64()));
+            append_frame(&mut keys, &key.to_bytes());
+        }
+        let mut preimage = Vec::new();
+        append_frame(&mut preimage, &keys);
+        append_frame(&mut preimage, unit.to_string().as_bytes());
+        append_frame(&mut preimage, &minimal_be(input_fee_ppk));
+
+        Self {
+            version: KeySetVersion::Version02,
+            id: IdBytes::V2(Sha256::hash(&preimage).to_byte_array()),
+        }
+    }
+
+    /// Compute the keyset ID that `version` derives from a keyset's public
+    /// data.
+    fn from_data(
+        version: KeySetVersion,
+        keys: &Keys,
+        unit: &CurrencyUnit,
+        input_fee_ppk: u64,
+        final_expiry: Option<u64>,
+    ) -> Self {
+        match version {
+            KeySetVersion::Version00 => Self::v1_from_keys(keys),
+            KeySetVersion::Version01 => Self::v2_from_data(keys, unit, input_fee_ppk, final_expiry),
+            // v3 IDs do not commit the final expiry.
+            KeySetVersion::Version02 => Self::v3_from_data(keys, unit, input_fee_ppk),
+        }
+    }
+
     /// *** V1 VERSION ***
     /// As per NUT-02:
     ///   1. sort public keys by their amount in ascending order
@@ -258,13 +385,13 @@ impl Id {
     /// This function will not panic under normal circumstances as the hash output
     /// is always valid hex and the correct length.
     pub fn v1_from_keys(map: &Keys) -> Self {
-        let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
+        let mut keys: Vec<(&Amount, &MintPublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
         let pubkeys_concat: Vec<u8> = keys
             .iter()
             .map(|(_, pubkey)| pubkey.to_bytes())
-            .collect::<Vec<[u8; 33]>>()
+            .collect::<Vec<Vec<u8>>>()
             .concat();
 
         let hash = Sha256::hash(&pubkeys_concat);
@@ -301,7 +428,7 @@ impl Id {
                     id: IdBytes::V1(idbytes),
                 })
             }
-            KeySetVersion::Version01 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 => {
                 let mut resolved = None;
                 for keyset_info in keysets_info {
                     if keyset_info.id.version == short_id.version
@@ -392,7 +519,7 @@ impl FromStr for Id {
                 hex::decode_to_slice(&s[2..], &mut bytes)?;
                 IdBytes::V1(bytes)
             }
-            KeySetVersion::Version01 => {
+            KeySetVersion::Version01 | KeySetVersion::Version02 => {
                 ensure_cdk!(s.len() == Self::STRLEN_V2 + 2, Error::Length);
                 let mut bytes = [0u8; Self::BYTELEN_V2];
                 hex::decode_to_slice(&s[2..], &mut bytes)?;
@@ -422,6 +549,11 @@ pub struct ShortKeysetId {
 }
 
 impl ShortKeysetId {
+    /// Get the version of the keyset.
+    pub fn get_version(&self) -> KeySetVersion {
+        self.version
+    }
+
     /// [`ShortKeysetId`] to bytes
     pub fn to_bytes(&self) -> Vec<u8> {
         [vec![self.version.to_byte()], self.prefix.clone()].concat()
@@ -447,7 +579,7 @@ impl From<Id> for ShortKeysetId {
                 IdBytes::V1(idbytes) => Vec::from(&idbytes),
                 _ => panic!("Unexpected IdBytes length"),
             },
-            KeySetVersion::Version01 => match id.id {
+            KeySetVersion::Version01 | KeySetVersion::Version02 => match id.id {
                 IdBytes::V2(idbytes) => Vec::from(&idbytes[..7]),
                 _ => panic!("Unexpected IdBytes length"),
             },
@@ -515,7 +647,7 @@ pub struct KeysetResponse {
 }
 
 /// Keyset
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeySet {
     /// Keyset [`Id`]
     pub id: Id,
@@ -548,6 +680,45 @@ pub fn expiry_has_passed(final_expiry: Option<u64>, now: u64) -> bool {
     matches!(final_expiry, Some(expiry) if expiry != 0 && expiry < now)
 }
 
+impl<'de> Deserialize<'de> for KeySet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "KeySet")]
+        struct EncodedKeySet {
+            id: Id,
+            unit: String,
+            active: Option<bool>,
+            keys: Keys,
+            #[serde(
+                deserialize_with = "deserialize_input_fee_ppk",
+                default = "default_input_fee_ppk"
+            )]
+            input_fee_ppk: u64,
+            final_expiry: Option<u64>,
+        }
+
+        let encoded = EncodedKeySet::deserialize(deserializer)?;
+        let version = encoded.id.get_version();
+        for key in encoded.keys.values() {
+            version
+                .validate_public_key(key)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(Self {
+            id: encoded.id,
+            unit: version
+                .parse_unit(encoded.unit)
+                .map_err(serde::de::Error::custom)?,
+            active: encoded.active,
+            keys: encoded.keys,
+            input_fee_ppk: encoded.input_fee_ppk,
+            final_expiry: encoded.final_expiry,
+        })
+    }
+}
 impl KeySet {
     /// Returns true if `final_expiry` is set, non-zero and strictly in the past.
     ///
@@ -557,20 +728,32 @@ impl KeySet {
         expiry_has_passed(self.final_expiry, unix_time())
     }
 
+    /// Verify that a keyset's ID, unit, keys, and metadata are canonically consistent.
+    pub fn verify_parts(
+        id: Id,
+        unit: &CurrencyUnit,
+        keys: &Keys,
+        input_fee_ppk: u64,
+        final_expiry: Option<u64>,
+    ) -> Result<(), Error> {
+        id.version.validate_unit(unit)?;
+        for key in keys.values() {
+            id.version.validate_public_key(key)?;
+        }
+        let keys_id = Id::from_data(id.version, keys, unit, input_fee_ppk, final_expiry);
+
+        ensure_cdk!(keys_id == id, Error::IncorrectKeysetId);
+        Ok(())
+    }
     /// Verify the keyset ID canonically matches its keys and metadata.
     pub fn verify_id(&self) -> Result<(), Error> {
-        let keys_id = match self.id.version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&self.keys),
-            KeySetVersion::Version01 => Id::v2_from_data(
-                &self.keys,
-                &self.unit,
-                self.input_fee_ppk,
-                self.final_expiry,
-            ),
-        };
-
-        ensure_cdk!(keys_id == self.id, Error::IncorrectKeysetId);
-        Ok(())
+        Self::verify_parts(
+            self.id,
+            &self.unit,
+            &self.keys,
+            self.input_fee_ppk,
+            self.final_expiry,
+        )
     }
 
     /// Verify a historical keyset during migration from Nutshell.
@@ -602,7 +785,7 @@ impl KeySet {
 }
 
 /// KeySetInfo
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize)]
 pub struct KeySetInfo {
     /// Keyset [`Id`]
     pub id: Id,
@@ -612,10 +795,6 @@ pub struct KeySetInfo {
     /// Mint will only sign from an active keyset
     pub active: bool,
     /// Input Fee PPK
-    #[serde(
-        deserialize_with = "deserialize_input_fee_ppk",
-        default = "default_input_fee_ppk"
-    )]
     pub input_fee_ppk: u64,
     /// Expiry of the keyset
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -632,6 +811,39 @@ impl KeySetInfo {
     }
 }
 
+impl<'de> Deserialize<'de> for KeySetInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "KeySetInfo")]
+        struct EncodedKeySetInfo {
+            id: Id,
+            unit: String,
+            active: bool,
+            #[serde(
+                deserialize_with = "deserialize_input_fee_ppk",
+                default = "default_input_fee_ppk"
+            )]
+            input_fee_ppk: u64,
+            final_expiry: Option<u64>,
+        }
+
+        let encoded = EncodedKeySetInfo::deserialize(deserializer)?;
+        Ok(Self {
+            id: encoded.id,
+            unit: encoded
+                .id
+                .get_version()
+                .parse_unit(encoded.unit)
+                .map_err(serde::de::Error::custom)?,
+            active: encoded.active,
+            input_fee_ppk: encoded.input_fee_ppk,
+            final_expiry: encoded.final_expiry,
+        })
+    }
+}
 /// List of [KeySetInfo]
 pub type KeySetInfos = Vec<KeySetInfo>;
 
@@ -677,7 +889,7 @@ fn default_input_fee_ppk() -> u64 {
 /// fn assert_serialize<T: serde::Serialize>() {}
 /// assert_serialize::<cashu::nuts::nut02::MintKeySet>();
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintKeySet {
     /// Keyset [`Id`]
     pub id: Id,
@@ -686,10 +898,45 @@ pub struct MintKeySet {
     /// Keyset [`MintKeys`]
     pub keys: MintKeys,
     /// Input Fee PPK
-    #[serde(default)]
     pub input_fee_ppk: u64,
     /// Expiry [`Option<u64>`]
     pub final_expiry: Option<u64>,
+}
+
+#[cfg(feature = "mint")]
+impl<'de> Deserialize<'de> for MintKeySet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "MintKeySet")]
+        struct EncodedMintKeySet {
+            id: Id,
+            unit: String,
+            keys: MintKeys,
+            #[serde(default)]
+            input_fee_ppk: u64,
+            final_expiry: Option<u64>,
+        }
+
+        let encoded = EncodedMintKeySet::deserialize(deserializer)?;
+        let version = encoded.id.get_version();
+        for pair in encoded.keys.values() {
+            version
+                .validate_public_key(&pair.public_key)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(Self {
+            id: encoded.id,
+            unit: version
+                .parse_unit(encoded.unit)
+                .map_err(serde::de::Error::custom)?,
+            keys: encoded.keys,
+            input_fee_ppk: encoded.input_fee_ppk,
+            final_expiry: encoded.final_expiry,
+        })
+    }
 }
 
 #[cfg(feature = "mint")]
@@ -708,40 +955,74 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        version.validate_unit(&unit)?;
         let mut map = BTreeMap::new();
         for (i, amount) in amounts.iter().enumerate() {
-            let secret_key = xpriv
-                .derive_priv(
-                    secp,
-                    &[ChildNumber::from_hardened_idx(i as u32).expect("order is valid index")],
-                )
-                .expect("RNG busted")
-                .private_key;
-            let public_key = secret_key.public_key(secp);
-            map.insert(
-                amount.into(),
-                MintKeyPair {
-                    secret_key: secret_key.into(),
-                    public_key: public_key.into(),
-                },
-            );
+            let mint_key_pair = match version {
+                KeySetVersion::Version00 | KeySetVersion::Version01 => {
+                    let secret_key = xpriv
+                        .derive_priv(
+                            secp,
+                            &[ChildNumber::from_hardened_idx(i as u32)
+                                .expect("order is valid index")],
+                        )
+                        .expect("RNG busted")
+                        .private_key;
+                    let public_key = secret_key.public_key(secp);
+                    MintKeyPair {
+                        secret_key: secret_key.into(),
+                        public_key: public_key.into(),
+                    }
+                }
+                KeySetVersion::Version02 => {
+                    let mut attempt = 0;
+                    loop {
+                        let mut secret_bytes = xpriv
+                            .derive_priv(
+                                secp,
+                                &[
+                                    ChildNumber::from_hardened_idx(i as u32)
+                                        .expect("order is valid index"),
+                                    ChildNumber::from_hardened_idx(attempt)
+                                        .expect("attempt is valid index"),
+                                ],
+                            )
+                            .expect("RNG busted")
+                            .private_key
+                            .secret_bytes();
+
+                        // Rejects zero and anything at or above the scalar field order.
+                        let secret_key = MintSecretKey::bls_from_slice(&secret_bytes);
+                        zeroize::Zeroize::zeroize(&mut secret_bytes);
+
+                        match secret_key {
+                            Ok(secret_key) => break MintKeyPair::from_secret_key(secret_key),
+                            Err(_) => {
+                                attempt = attempt.checked_add(1).expect("attempt space exhausted");
+                            }
+                        }
+                    }
+                }
+            };
+            map.insert(amount.into(), mint_key_pair);
         }
 
         let keys = MintKeys::new(map);
-        let id = match version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&keys.clone().into()),
-            KeySetVersion::Version01 => {
-                Id::v2_from_data(&keys.clone().into(), &unit, input_fee_ppk, final_expiry)
-            }
-        };
-        Self {
+        let id = Id::from_data(
+            version,
+            &keys.clone().into(),
+            &unit,
+            input_fee_ppk,
+            final_expiry,
+        );
+        Ok(Self {
             id,
             unit,
             keys,
             input_fee_ppk,
             final_expiry,
-        }
+        })
     }
 
     /// Generate new [`MintKeySet`] from seed
@@ -760,7 +1041,7 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let xpriv = Xpriv::new_master(bitcoin::Network::Bitcoin, seed).expect("RNG busted");
         Self::generate(
             secp,
@@ -791,7 +1072,7 @@ impl MintKeySet {
         input_fee_ppk: u64,
         final_expiry: Option<u64>,
         version: KeySetVersion,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         Self::generate(
             secp,
             xpriv
@@ -810,15 +1091,13 @@ impl MintKeySet {
 impl From<MintKeySet> for Id {
     fn from(keyset: MintKeySet) -> Id {
         let keys: Keys = keyset.keys.into();
-        match keyset.id.version {
-            KeySetVersion::Version00 => Id::v1_from_keys(&keys),
-            KeySetVersion::Version01 => Id::v2_from_data(
-                &keys,
-                &keyset.unit,
-                keyset.input_fee_ppk,
-                keyset.final_expiry,
-            ),
-        }
+        Id::from_data(
+            keyset.id.version,
+            &keys,
+            &keyset.unit,
+            keyset.input_fee_ppk,
+            keyset.final_expiry,
+        )
     }
 }
 
@@ -926,6 +1205,32 @@ mod test {
         }
     "#;
 
+    const BLS_V3_KEYSET_VECTOR_1_KEYS: &str = BLS_V3_KEYSET_VECTOR_2_KEYS;
+    const BLS_V3_KEYSET_VECTOR_1_ID: &str =
+        "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701";
+    const BLS_V3_KEYSET_VECTOR_4_KEYS: &str = r#"{
+  "1": "8d0273f6bf31ed37c3b8d68083ec3d8e20b5f2cc170fa24b9b5be35b34ed013f9a921f1cad1644d4bdb14674247234c8049cd1dbb2d2c3581e54c088135fef36505a6823d61b859437bfc79b617030dc8b40e32bad1fa85b9c0f368af6d38d3c"
+}"#;
+    const BLS_V3_KEYSET_VECTOR_4_ID: &str =
+        "0245806e75095be59688cdbedb9493988f011dd767ed52f4add9bc845bdebb6574";
+    const BLS_V3_KEYSET_VECTOR_2_KEYS: &str = r#"{
+  "1": "8d0273f6bf31ed37c3b8d68083ec3d8e20b5f2cc170fa24b9b5be35b34ed013f9a921f1cad1644d4bdb14674247234c8049cd1dbb2d2c3581e54c088135fef36505a6823d61b859437bfc79b617030dc8b40e32bad1fa85b9c0f368af6d38d3c",
+  "2": "8bf78a97086750eb166986ed8e428ca1d23ae3bbf8b2ee67451d7dd84445311e8bc8ab558b0bc008199f577195fc39b7152110e866f1a6e8c5348f6e005dbd93de671b7d0fbfa04d6614bcdd27a3cb2a70f0deacb3608ba95226268481a0be7c",
+  "4": "8c60dae92451206390e30b5daa7151d63624dee496753c87dd54eadc92dc9602081fae02a1a53bac97e984a571923a5d0a29e38da2d42fd4712052800c7c8dd6e94fd9f506e946068aaac799d60b94c2d7515769ffdd32ea95d3910330ec47de",
+  "8": "a55dafcdf339360f74e3fd32296d062d5e36db3c2570e13a889b38502c0ff71864b19e324bc9c661c29b07c9cc378b5919c1656979648d7c3ef4bd6501fcc96490a34e47fe25afc8b14d60f1c3772138acaf8a0a5e4f940f57206eba74fdc973"
+}"#;
+    const BLS_V3_KEYSET_VECTOR_2_ID: &str =
+        "027f0dcd008156363a8418b88f38ddd5155a38c46a3f27c15c7eb40ec5f04cb4b3";
+    const BLS_V3_KEYSET_VECTOR_3_KEYS: &str = r#"{
+  "1": "8d0273f6bf31ed37c3b8d68083ec3d8e20b5f2cc170fa24b9b5be35b34ed013f9a921f1cad1644d4bdb14674247234c8049cd1dbb2d2c3581e54c088135fef36505a6823d61b859437bfc79b617030dc8b40e32bad1fa85b9c0f368af6d38d3c",
+  "2": "8bf78a97086750eb166986ed8e428ca1d23ae3bbf8b2ee67451d7dd84445311e8bc8ab558b0bc008199f577195fc39b7152110e866f1a6e8c5348f6e005dbd93de671b7d0fbfa04d6614bcdd27a3cb2a70f0deacb3608ba95226268481a0be7c",
+  "4": "8c60dae92451206390e30b5daa7151d63624dee496753c87dd54eadc92dc9602081fae02a1a53bac97e984a571923a5d0a29e38da2d42fd4712052800c7c8dd6e94fd9f506e946068aaac799d60b94c2d7515769ffdd32ea95d3910330ec47de",
+  "8": "a55dafcdf339360f74e3fd32296d062d5e36db3c2570e13a889b38502c0ff71864b19e324bc9c661c29b07c9cc378b5919c1656979648d7c3ef4bd6501fcc96490a34e47fe25afc8b14d60f1c3772138acaf8a0a5e4f940f57206eba74fdc973",
+  "16": "85d1b90a8e1324cc9ee410bf8aaebbb3a498ecd60231f5bedd4475c6d554adbd1e0a6d8e0a4a67d800d4c0051d9c3aa40ac6a7418e671b2c59446f739db6debd10ecb6ab7683dd580c18f5d1237bf6c6421795b7d1ce7f5377f14bd3880dcf94"
+}"#;
+    const BLS_V3_KEYSET_VECTOR_3_ID: &str =
+        "02702cd6e26896f475e65f8445ed5c461f3749810a3540908db2d0dd44c6122cf7";
+
     #[test]
     fn test_deserialization_and_id_generation() {
         let _id = Id::from_str("009a1f293253e41e").unwrap();
@@ -968,6 +1273,301 @@ mod test {
             Id::from_str("012fbb01a4e200c76df911eeba3b8fe1831202914b24664f4bccbd25852a6708f8")
                 .unwrap();
         assert_eq!(id, id_from_str);
+    }
+
+    // https://github.com/cashubtc/nuts/blob/cb1190af47ea42d7e28e0b3575d4e0da5bb1808d/tests/02-tests.md#version-3
+    #[test]
+    fn test_v3_deserialization_and_id_generation() {
+        for (json, expected, unit, fee) in [
+            (
+                BLS_V3_KEYSET_VECTOR_1_KEYS,
+                BLS_V3_KEYSET_VECTOR_1_ID,
+                CurrencyUnit::Sat,
+                0,
+            ),
+            (
+                BLS_V3_KEYSET_VECTOR_2_KEYS,
+                BLS_V3_KEYSET_VECTOR_2_ID,
+                CurrencyUnit::Sat,
+                100,
+            ),
+            (
+                BLS_V3_KEYSET_VECTOR_3_KEYS,
+                BLS_V3_KEYSET_VECTOR_3_ID,
+                CurrencyUnit::Sat,
+                0,
+            ),
+            (
+                BLS_V3_KEYSET_VECTOR_4_KEYS,
+                BLS_V3_KEYSET_VECTOR_4_ID,
+                CurrencyUnit::Auth,
+                0,
+            ),
+        ] {
+            let keys: Keys = serde_json::from_str(json).unwrap();
+            let expected = Id::from_str(expected).unwrap();
+            let id = Id::v3_from_data(&keys, &unit, fee);
+            assert_eq!(id, expected);
+            // The final expiry is not committed, so any expiry verifies.
+            for expiry in [None, Some(0), Some(2_000_000_000)] {
+                super::KeySet {
+                    id,
+                    unit: unit.clone(),
+                    active: Some(true),
+                    keys: keys.clone(),
+                    input_fee_ppk: fee,
+                    final_expiry: expiry,
+                }
+                .verify_id()
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_keyset_unit_rules_are_version_specific() {
+        for unit in [
+            "",
+            "usd cents",
+            "usd:cent",
+            "éuro",
+            "usd/cent",
+            "USD",
+            " x ",
+        ] {
+            let unit = CurrencyUnit::Custom(unit.into());
+            assert!(matches!(
+                KeySetVersion::Version02.validate_unit(&unit),
+                Err(Error::InvalidUnit { .. })
+            ));
+            // Legacy versions keep accepting units existing keysets may use.
+            KeySetVersion::Version00.validate_unit(&unit).unwrap();
+            KeySetVersion::Version01.validate_unit(&unit).unwrap();
+        }
+        assert!(matches!(
+            KeySetVersion::Version02.validate_unit(&CurrencyUnit::custom("sat")),
+            Err(Error::BuiltInUnitAlias { .. })
+        ));
+        for unit in [CurrencyUnit::Sat, CurrencyUnit::custom("usd-cent_2")] {
+            KeySetVersion::Version02.validate_unit(&unit).unwrap();
+        }
+    }
+
+    #[test]
+    fn keyset_wire_unit_is_checked_before_normalization() {
+        let bls_keys: serde_json::Value =
+            serde_json::from_str(BLS_V3_KEYSET_VECTOR_1_KEYS).unwrap();
+        let legacy_keys: serde_json::Value = serde_json::from_str(SHORT_KEYSET).unwrap();
+        for raw in ["SAT", " sat ", "usd/cent", ""] {
+            let mut object = serde_json::json!({
+                "unit": raw,
+                "id": BLS_V3_KEYSET_VECTOR_1_ID,
+                "active": true,
+                "keys": bls_keys
+            });
+            assert!(serde_json::from_value::<super::KeySetInfo>(object.clone()).is_err());
+            assert!(serde_json::from_value::<super::KeySet>(object.clone()).is_err());
+            #[cfg(feature = "mint")]
+            {
+                let private = serde_json::json!({
+                    "unit": raw, "id": BLS_V3_KEYSET_VECTOR_1_ID, "keys": {}
+                });
+                assert!(serde_json::from_value::<super::MintKeySet>(private).is_err());
+            }
+
+            object["id"] = serde_json::json!("0000000000000000");
+            object["keys"] = legacy_keys.clone();
+            let info: super::KeySetInfo = serde_json::from_value(object.clone()).unwrap();
+            let keyset: super::KeySet = serde_json::from_value(object).unwrap();
+            assert_eq!(info.unit, raw.parse::<CurrencyUnit>().unwrap());
+            assert_eq!(info.unit, keyset.unit);
+        }
+        let valid: super::KeySetInfo = serde_json::from_value(serde_json::json!({
+            "unit": "usd-cent_2", "id": BLS_V3_KEYSET_VECTOR_1_ID, "active": true,
+            "input_fee_ppk": null
+        }))
+        .unwrap();
+        assert_eq!(valid.unit, CurrencyUnit::custom("usd-cent_2"));
+        assert_eq!(valid.input_fee_ppk, 0);
+    }
+
+    #[cfg(feature = "mint")]
+    #[test]
+    fn mint_keyset_import_requires_keys_on_the_advertised_curve() {
+        use crate::nuts::nut01::MintSecretKey;
+        let legacy = MintSecretKey::generate();
+        let bls = MintSecretKey::generate_bls().unwrap();
+        for (id, valid, invalid) in [
+            ("009a1f293253e41e", &legacy, &bls),
+            (BLS_V3_KEYSET_VECTOR_1_ID, &bls, &legacy),
+        ] {
+            let encoded = |key: &MintSecretKey| {
+                serde_json::json!({
+                    "id": id, "unit": "sat",
+                    "keys": { "1": { "public_key": key.public_key(), "secret_key": key } }
+                })
+            };
+            assert!(serde_json::from_value::<super::MintKeySet>(encoded(valid)).is_ok());
+            let error = serde_json::from_value::<super::MintKeySet>(encoded(invalid)).unwrap_err();
+            assert!(error.to_string().contains("Public key curve"));
+        }
+    }
+
+    #[test]
+    fn keyset_deserialize_requires_keys_on_the_advertised_curve() {
+        let legacy: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let bls: Keys = serde_json::from_str(BLS_V3_KEYSET_VECTOR_1_KEYS).unwrap();
+
+        for (id, valid, invalid) in [
+            ("009a1f293253e41e", &legacy, &bls),
+            (BLS_V3_KEYSET_VECTOR_1_ID, &bls, &legacy),
+        ] {
+            let encoded = |keys: &Keys| {
+                serde_json::json!({
+                    "id": id,
+                    "unit": "sat",
+                    "keys": keys,
+                })
+            };
+            assert!(serde_json::from_value::<super::KeySet>(encoded(valid)).is_ok());
+            let error = serde_json::from_value::<super::KeySet>(encoded(invalid)).unwrap_err();
+            assert!(error.to_string().contains("Public key curve"));
+        }
+    }
+
+    #[cfg(feature = "mint")]
+    #[test]
+    fn mint_keyset_generation_validates_v3_units() {
+        use bitcoin::bip32::DerivationPath;
+
+        use crate::SECP256K1;
+
+        let generate = |version| {
+            super::MintKeySet::generate_from_seed(
+                &SECP256K1,
+                &[1; 32],
+                &[1],
+                CurrencyUnit::custom("usd/cent"),
+                DerivationPath::master(),
+                0,
+                None,
+                version,
+            )
+        };
+        assert!(matches!(
+            generate(KeySetVersion::Version02),
+            Err(Error::InvalidUnit { .. })
+        ));
+        assert!(generate(KeySetVersion::Version01).is_ok());
+    }
+
+    #[test]
+    fn test_keyset_verification_rejects_invalid_unit_and_curve() {
+        let unit = CurrencyUnit::custom("usd cents");
+        for version in [KeySetVersion::Version01, KeySetVersion::Version02] {
+            let keys: Keys = serde_json::from_str(match version {
+                KeySetVersion::Version01 => SHORT_KEYSET,
+                _ => BLS_V3_KEYSET_VECTOR_1_KEYS,
+            })
+            .unwrap();
+            let id = match version {
+                KeySetVersion::Version01 => Id::v2_from_data(&keys, &unit, 0, None),
+                _ => Id::v3_from_data(&keys, &unit, 0),
+            };
+            let keyset = super::KeySet {
+                id,
+                unit: unit.clone(),
+                active: Some(true),
+                keys,
+                input_fee_ppk: 0,
+                final_expiry: None,
+            };
+            match version {
+                // Existing V2 keysets with legacy units stay verifiable.
+                KeySetVersion::Version01 => keyset.verify_id().unwrap(),
+                _ => assert!(matches!(keyset.verify_id(), Err(Error::InvalidUnit { .. }))),
+            }
+        }
+        let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let keyset = super::KeySet {
+            id: Id::v3_from_data(&keys, &CurrencyUnit::Sat, 0),
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            keyset.verify_id(),
+            Err(Error::InvalidPublicKeyVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn test_v3_id_encodes_multibyte_amount_and_fee() {
+        let keys: Keys = serde_json::from_str(BLS_V3_KEYSET_VECTOR_1_KEYS).unwrap();
+        let key = keys.amount_key(crate::Amount::from(1)).unwrap();
+        let keys = Keys::new([(crate::Amount::from(256), key)].into_iter().collect());
+        assert_eq!(
+            Id::v3_from_data(&keys, &CurrencyUnit::Sat, 256).to_string(),
+            "02943fd6ddb5c3c07916b545c4bc4ceb6d3dba67b356e9fa12204581ee8c26205b",
+        );
+    }
+
+    #[cfg(feature = "mint")]
+    #[test]
+    fn test_v3_mint_key_derivation_uses_rejection_sampled_bip32_child_bytes() {
+        use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
+
+        use crate::nuts::nut01::MintSecretKey;
+        use crate::SECP256K1;
+
+        let seed = [1u8; 64];
+        let derivation_path = DerivationPath::from_str("m/0'/0'/0'").unwrap();
+        let keyset = super::MintKeySet::generate_from_seed(
+            &SECP256K1,
+            &seed,
+            &[1],
+            CurrencyUnit::Sat,
+            derivation_path.clone(),
+            0,
+            None,
+            KeySetVersion::Version02,
+        )
+        .unwrap();
+
+        let xpriv = Xpriv::new_master(bitcoin::Network::Bitcoin, &seed)
+            .unwrap()
+            .derive_priv(&SECP256K1, &derivation_path)
+            .unwrap();
+
+        let mut attempt = 0;
+        let expected_secret_key = loop {
+            let child = xpriv
+                .derive_priv(
+                    &SECP256K1,
+                    &[
+                        ChildNumber::from_hardened_idx(0).unwrap(),
+                        ChildNumber::from_hardened_idx(attempt).unwrap(),
+                    ],
+                )
+                .unwrap()
+                .private_key;
+            let secret_bytes = child.secret_bytes();
+
+            if secret_bytes.iter().all(|byte| *byte == 0) {
+                attempt += 1;
+                continue;
+            }
+
+            match MintSecretKey::bls_from_slice(&secret_bytes) {
+                Ok(secret_key) => break secret_key,
+                Err(_) => attempt += 1,
+            }
+        };
+
+        let key_pair = keyset.keys.get(&1.into()).unwrap();
+        assert_eq!(key_pair.secret_key, expected_secret_key);
     }
 
     #[test]
@@ -1117,8 +1717,8 @@ mod test {
                     panic!("Failed to create Id from {}: {e}", hex::encode(rand_bytes))
                 })
             }
-            KeySetVersion::Version01 => {
-                let mut rand_bytes = vec![1u8; 33];
+            KeySetVersion::Version01 | KeySetVersion::Version02 => {
+                let mut rand_bytes = vec![version.to_byte(); 33];
                 rand::thread_rng().fill_bytes(&mut rand_bytes[1..]);
                 Id::from_bytes(&rand_bytes).unwrap_or_else(|e| {
                     panic!("Failed to create Id from {}: {e}", hex::encode(rand_bytes))
@@ -1160,6 +1760,22 @@ mod test {
 
         let id_from_uppercase = Id::from_str(&SHORT_KEYSET_ID.to_uppercase());
         assert!(id_from_uppercase.is_ok());
+
+        // NUT-02: a v3 keyset has version byte 02 exactly; later bytes are
+        // not v3 and MUST NOT be used.
+        let v3 = "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701";
+        assert_eq!(
+            Id::from_str(v3).unwrap().get_version(),
+            KeySetVersion::Version02
+        );
+        for version in ["03", "04", "ff"] {
+            let id = format!("{version}{}", &v3[2..]);
+            assert!(matches!(Id::from_str(&id), Err(Error::UnknownVersion)));
+            assert!(matches!(
+                ShortKeysetId::from_str(&id[..16]),
+                Err(Error::UnknownVersion)
+            ));
+        }
     }
 
     #[test]
@@ -1216,33 +1832,35 @@ mod test {
 
     #[test]
     fn test_short_keyset_resolution_requires_a_unique_full_id() {
-        let mut bytes = [0x11; 33];
-        bytes[0] = 1;
-        let first = Id::from_bytes(&bytes).unwrap();
-        bytes[32] = 0x22;
-        let second = Id::from_bytes(&bytes).unwrap();
-        let keyset = |id| KeySetInfo {
-            id,
-            unit: CurrencyUnit::Sat,
-            active: true,
-            input_fee_ppk: 0,
-            final_expiry: None,
-        };
-        let short = ShortKeysetId::from(first);
-        for ids in [[first, second], [second, first]] {
-            let keysets = ids.map(keyset);
-            assert!(matches!(
-                Id::from_short_keyset_id(&short, &keysets),
-                Err(Error::AmbiguousShortKeysetId),
-            ));
-            let full = ShortKeysetId::from_bytes(&first.to_bytes()).unwrap();
-            assert_eq!(Id::from_short_keyset_id(&full, &keysets).unwrap(), first);
+        for version in [1, 2] {
+            let mut bytes = [0x11; 33];
+            bytes[0] = version;
+            let first = Id::from_bytes(&bytes).unwrap();
+            bytes[32] = 0x22;
+            let second = Id::from_bytes(&bytes).unwrap();
+            let keyset = |id| KeySetInfo {
+                id,
+                unit: CurrencyUnit::Sat,
+                active: true,
+                input_fee_ppk: 0,
+                final_expiry: None,
+            };
+            let short = ShortKeysetId::from(first);
+            for ids in [[first, second], [second, first]] {
+                let keysets = ids.map(keyset);
+                assert!(matches!(
+                    Id::from_short_keyset_id(&short, &keysets),
+                    Err(Error::AmbiguousShortKeysetId),
+                ));
+                let full = ShortKeysetId::from_bytes(&first.to_bytes()).unwrap();
+                assert_eq!(Id::from_short_keyset_id(&full, &keysets).unwrap(), first);
+            }
+            // Repeated metadata for one full ID does not create ambiguity.
+            assert_eq!(
+                Id::from_short_keyset_id(&short, &[keyset(first), keyset(first)],).unwrap(),
+                first
+            );
         }
-        // Repeated metadata for one full ID does not create ambiguity.
-        assert_eq!(
-            Id::from_short_keyset_id(&short, &[keyset(first), keyset(first)],).unwrap(),
-            first
-        );
     }
 
     #[test]

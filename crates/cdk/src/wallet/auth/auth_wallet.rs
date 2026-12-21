@@ -15,8 +15,8 @@ use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut22::MintAuthRequest;
 use crate::nuts::{
-    nut12, AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit, KeySetInfo, PreMintSecrets,
-    Proofs, ProtectedEndpoint, State,
+    nut12, verify_blind_signatures, AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit,
+    KeySetInfo, LegacyDleq, PreMintSecrets, Proofs, ProtectedEndpoint, State,
 };
 use crate::wallet::mint_connector::AuthHttpClient;
 use crate::wallet::mint_metadata_cache::MintMetadataCache;
@@ -409,7 +409,7 @@ impl AuthWallet {
                         Error::InsufficientBlindAuthTokens
                     })?;
 
-                    let auth_token = AuthToken::BlindAuth(proof.without_dleq());
+                    let auth_token = AuthToken::BlindAuth(Box::new(proof.without_dleq()));
 
                     Ok(Some(auth_token))
                 }
@@ -493,62 +493,73 @@ impl AuthWallet {
 
         let keys = self.load_keyset_keys(active_keyset_id).await?;
 
-        // Verify the signature DLEQ is valid
-        {
-            if mint_res.signatures.len() != premint_secrets.secrets.len() {
-                return Err(Error::InvalidMintResponse(format!(
-                    "mint auth signatures ({}) does not match secrets sent ({})",
-                    mint_res.signatures.len(),
-                    premint_secrets.secrets.len()
-                )));
-            }
-            for (sig, premint) in mint_res.signatures.iter().zip(&premint_secrets.secrets) {
-                if sig.amount != premint.blinded_message.amount {
-                    return Err(Error::InvalidMintResponse(format!(
-                        "mint auth signature amount ({}) does not match requested amount ({})",
-                        sig.amount, premint.blinded_message.amount
-                    )));
-                }
-
-                if sig.keyset_id != premint.blinded_message.keyset_id {
-                    return Err(Error::InvalidMintResponse(format!(
-                        "mint auth signature keyset ({}) does not match requested keyset ({})",
-                        sig.keyset_id, premint.blinded_message.keyset_id
-                    )));
-                }
-
-                let keys = self.load_keyset_keys(sig.keyset_id).await?;
-                let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
-                match sig.verify_dleq(key, premint.blinded_message.blinded_secret) {
-                    Ok(_) => (),
-                    Err(nut12::Error::MissingDleqProof) => {
-                        tracing::warn!("Signature for bat returned without dleq proof.");
-                        return Err(Error::DleqProofNotProvided);
-                    }
-                    Err(_) => return Err(Error::CouldNotVerifyDleq),
-                }
-            }
+        if mint_res.signatures.len() != premint_secrets.secrets.len() {
+            return Err(Error::InvalidMintResponse(format!(
+                "mint auth signatures ({}) does not match secrets sent ({})",
+                mint_res.signatures.len(),
+                premint_secrets.secrets.len()
+            )));
         }
 
-        let proofs = construct_proofs(
-            mint_res.signatures,
-            premint_secrets.rs(),
-            premint_secrets.secrets(),
-            &keys,
-        )?;
+        let mut check_keys = Vec::with_capacity(mint_res.signatures.len());
+        for (sig, premint) in mint_res.signatures.iter().zip(&premint_secrets.secrets) {
+            if sig.amount != premint.blinded_message.amount {
+                return Err(Error::InvalidMintResponse(format!(
+                    "mint auth signature amount ({}) does not match requested amount ({})",
+                    sig.amount, premint.blinded_message.amount
+                )));
+            }
 
-        let proof_infos = proofs
-            .clone()
-            .into_iter()
-            .map(|proof| {
-                ProofInfo::new(
-                    proof,
-                    self.mint_url.clone(),
-                    State::Unspent,
-                    crate::nuts::CurrencyUnit::Auth,
-                )
-            })
-            .collect::<Result<Vec<ProofInfo>, _>>()?;
+            if sig.keyset_id != premint.blinded_message.keyset_id {
+                return Err(Error::InvalidMintResponse(format!(
+                    "mint auth signature keyset ({}) does not match requested keyset ({})",
+                    sig.keyset_id, premint.blinded_message.keyset_id
+                )));
+            }
+
+            let key = keys.amount_key(sig.amount).ok_or(Error::AmountKey)?;
+            check_keys.push((key, premint.blinded_message.blinded_secret));
+        }
+
+        let signatures = mint_res.signatures;
+        let rs = premint_secrets.rs();
+        let secrets = premint_secrets.secrets();
+        let mint_url = self.mint_url.clone();
+
+        let (proofs, proof_infos) = crate::wallet::receive::proof_work(move || {
+            match verify_blind_signatures(
+                signatures
+                    .iter()
+                    .zip(&check_keys)
+                    .map(|(sig, (key, blinded_secret))| (sig, *key, *blinded_secret)),
+                LegacyDleq::Required,
+            ) {
+                Ok(()) => (),
+                Err(nut12::Error::MissingDleqProof) => {
+                    tracing::warn!("Signature for bat returned without dleq proof.");
+                    return Err(Error::DleqProofNotProvided);
+                }
+                Err(_) => return Err(Error::CouldNotVerifyDleq),
+            }
+
+            let proofs = construct_proofs(signatures, rs, secrets, &keys)?;
+
+            let proof_infos = proofs
+                .iter()
+                .cloned()
+                .map(|proof| {
+                    ProofInfo::new(
+                        proof,
+                        mint_url.clone(),
+                        State::Unspent,
+                        crate::nuts::CurrencyUnit::Auth,
+                    )
+                })
+                .collect::<Result<Vec<ProofInfo>, _>>()?;
+
+            Ok((proofs, proof_infos))
+        })
+        .await?;
 
         // Add new proofs to store
         self.localstore.update_proofs(proof_infos, vec![]).await?;
@@ -626,7 +637,8 @@ mod tests {
             0,
             None,
             KeySetVersion::Version00,
-        );
+        )
+        .unwrap();
 
         KeySet {
             id: mint_keyset.id,
@@ -976,6 +988,112 @@ mod tests {
         assert_eq!(
             wallet.is_protected(&request).await,
             Some(AuthRequired::Clear)
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_blind_auth_verifies_constructs_and_stores_proofs() {
+        use cdk_common::dhke::sign_message;
+
+        #[derive(Debug)]
+        struct SigningAuthConnector {
+            mint_keyset: MintKeySet,
+        }
+
+        #[async_trait]
+        impl AuthMintConnector for SigningAuthConnector {
+            async fn get_auth_token(&self) -> Result<AuthToken, Error> {
+                Ok(AuthToken::ClearAuth("dummy".to_string()))
+            }
+
+            async fn set_auth_token(&self, _: AuthToken) -> Result<(), Error> {
+                Ok(())
+            }
+
+            async fn get_mint_info(&self) -> Result<MintInfo, Error> {
+                Ok(MintInfo::default())
+            }
+
+            async fn get_mint_blind_auth_keyset(&self, keyset_id: Id) -> Result<KeySet, Error> {
+                if keyset_id != self.mint_keyset.id {
+                    return Err(Error::UnknownKeySet);
+                }
+                Ok(KeySet {
+                    id: self.mint_keyset.id,
+                    unit: self.mint_keyset.unit.clone(),
+                    active: Some(true),
+                    keys: self.mint_keyset.keys.clone().into(),
+                    input_fee_ppk: self.mint_keyset.input_fee_ppk,
+                    final_expiry: self.mint_keyset.final_expiry,
+                })
+            }
+
+            async fn get_mint_blind_auth_keysets(&self) -> Result<KeysetResponse, Error> {
+                Ok(KeysetResponse {
+                    keysets: vec![KeySetInfo {
+                        id: self.mint_keyset.id,
+                        unit: CurrencyUnit::Auth,
+                        active: true,
+                        input_fee_ppk: self.mint_keyset.input_fee_ppk,
+                        final_expiry: self.mint_keyset.final_expiry,
+                    }],
+                })
+            }
+
+            async fn post_mint_blind_auth(
+                &self,
+                request: MintAuthRequest,
+            ) -> Result<MintResponse, Error> {
+                let signatures = request
+                    .outputs
+                    .into_iter()
+                    .map(|output| {
+                        let key_pair = self
+                            .mint_keyset
+                            .keys
+                            .get(&output.amount)
+                            .expect("amount key");
+                        let c = sign_message(&key_pair.secret_key, &output.blinded_secret).unwrap();
+                        BlindSignature::new(
+                            output.amount,
+                            c,
+                            output.keyset_id,
+                            &output.blinded_secret,
+                            &key_pair.secret_key,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+
+                Ok(MintResponse { signatures })
+            }
+        }
+
+        let secp = Secp256k1::new();
+        let path = DerivationPath::from_str("m/0'").expect("valid derivation path");
+        let mint_keyset = MintKeySet::generate_from_seed(
+            &secp,
+            &[7u8; 32],
+            &[1],
+            CurrencyUnit::Auth,
+            path,
+            0,
+            None,
+            KeySetVersion::Version01,
+        )
+        .unwrap();
+
+        let wallet =
+            auth_wallet_with_connector(Arc::new(SigningAuthConnector { mint_keyset })).await;
+
+        let proofs = wallet
+            .mint_blind_auth(Amount::from(3))
+            .await
+            .expect("mint_blind_auth should verify, construct, and store proofs");
+        assert_eq!(proofs.len(), 3);
+        assert_eq!(
+            wallet.total_blind_auth_balance().await.unwrap(),
+            Amount::from(3)
         );
     }
 }
