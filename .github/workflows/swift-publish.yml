@@ -214,6 +214,32 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build
+        env:
+          LIBSQLITE3_FLAGS: >-
+            -USQLITE_ENABLE_FTS3
+            -USQLITE_ENABLE_FTS3_PARENTHESIS
+            -USQLITE_ENABLE_FTS5
+            -USQLITE_ENABLE_RTREE
+            -USQLITE_ENABLE_DBSTAT_VTAB
+            -USQLITE_ENABLE_STAT2
+            -USQLITE_ENABLE_STAT4
+            -USQLITE_SOUNDEX
+            -USQLITE_ENABLE_LOAD_EXTENSION
+            -USQLITE_ENABLE_JSON1
+            -USQLITE_ENABLE_COLUMN_METADATA
+            -USQLITE_ENABLE_MEMORY_MANAGEMENT
+            -DSQLITE_OMIT_LOAD_EXTENSION
+            -DSQLITE_OMIT_DEPRECATED
+            -DSQLITE_OMIT_UTF16
+            -DSQLITE_OMIT_PROGRESS_CALLBACK
+            -DSQLITE_OMIT_DECLTYPE
+            -DSQLITE_OMIT_TRACE
+            -DSQLITE_OMIT_JSON
+            -DSQLITE_OMIT_SHARED_CACHE
+          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never -C link-arg=-Wl,-dead_strip"
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
         run: |
           DEVELOPER_DIR="$(/usr/bin/xcrun xcode-select -p)"
           export DEVELOPER_DIR
@@ -375,8 +401,10 @@ jobs:
           sed -i '' 's/canImport(cdk_ffiFFI)/canImport(CashuDevKitFFI)/g' "$SOURCES_DIR"/*.swift
           sed -i '' 's/import cdk_ffiFFI/import CashuDevKitFFI/g' "$SOURCES_DIR"/*.swift
 
-      - name: Re-sign macOS framework
-        run: codesign --force --sign - build/macos-framework/CashuDevKitFFI.framework
+      - name: Strip non-global symbols and re-sign macOS framework
+        run: |
+          strip -x build/macos-framework/CashuDevKitFFI.framework/Versions/A/CashuDevKitFFI
+          codesign --force --sign - build/macos-framework/CashuDevKitFFI.framework
 
       - name: Create XCFramework
         run: |
@@ -389,7 +417,7 @@ jobs:
       - name: Create distribution archive
         working-directory: build/xcframework
         run: |
-          zip -r CashuDevKitFFI.xcframework.zip CashuDevKitFFI.xcframework
+          zip -r -9 CashuDevKitFFI.xcframework.zip CashuDevKitFFI.xcframework
           # Logged for verifying a downloaded asset by hand. SPM no longer needs
           # it: the archive is committed and resolved as a local binary target.
           echo "XCFramework sha256: $(shasum -a 256 CashuDevKitFFI.xcframework.zip | cut -d' ' -f1)"
