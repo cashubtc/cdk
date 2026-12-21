@@ -199,7 +199,7 @@ jobs:
           sed -i '/^\[lints\]/,/^$/s/^workspace = true//' cdk-swift/rust/Cargo.toml
 
           # Add release profile
-          printf '\n[profile.release]\nlto = true\nstrip = true\ncodegen-units = 1\n' >> cdk-swift/rust/Cargo.toml
+          printf '\n[profile.release]\nopt-level = "z"\nlto = true\nstrip = "debuginfo"\ncodegen-units = 1\n' >> cdk-swift/rust/Cargo.toml
 
           # Stamp framework Info.plist bundle versions for App Store validation.
           sed -i \

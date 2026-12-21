@@ -1483,6 +1483,7 @@ dependencies = [
  "cdk-sqlite",
  "cdk-supabase",
  "log",
+ "secp256k1-sys",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1525,6 +1526,7 @@ name = "cdk-ffi-swift"
 version = "0.18.8"
 dependencies = [
  "cdk-ffi",
+ "secp256k1-sys",
  "uniffi",
 ]
 
@@ -4420,11 +4422,9 @@ checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
- "pem 3.0.6",
  "ring 0.17.14",
  "serde",
  "serde_json",
- "simple_asn1",
 ]
 
 [[package]]
@@ -5516,16 +5516,6 @@ dependencies = [
  "base64 0.13.1",
  "once_cell",
  "regex",
-]
-
-[[package]]
-name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
 ]
 
 [[package]]
@@ -7737,7 +7727,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "345f92b7cac59507cdaba298c5493f7c40e2063d31f6fc621105183344d5d50a"
 dependencies = [
  "once_cell",
- "pem 0.8.3",
+ "pem",
  "tempfile",
 ]
 
@@ -7882,7 +7872,7 @@ checksum = "66d1b3dfb0a60da3e8a130c9f2432063d9979928a05c2b2cdcfc9fd05e4f53a3"
 dependencies = [
  "anyhow",
  "log",
- "pem 0.8.3",
+ "pem",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -7913,7 +7903,7 @@ dependencies = [
  "anyhow",
  "env_logger",
  "log",
- "pem 0.8.3",
+ "pem",
  "test-cert-gen",
  "tls-api",
  "tokio",

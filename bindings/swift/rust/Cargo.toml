@@ -19,6 +19,7 @@ path = "uniffi-bindgen-swift.rs"
 
 [dependencies]
 cdk-ffi = { workspace = true, default-features = false, features = ["npubcash", "nwc", "bip353"] }
+secp256k1-sys = { version = "0.10", default-features = false, features = ["lowmemory"] }
 uniffi = { workspace = true, features = ["cli"] }
 
 
