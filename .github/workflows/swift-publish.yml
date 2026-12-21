@@ -233,9 +233,11 @@ jobs:
             env -u MACOSX_DEPLOYMENT_TARGET -u SDKROOT \
               IPHONEOS_DEPLOYMENT_TARGET=15.0 \
               cargo build --locked --profile release-ffi -p cdk-ffi-swift \
+                --features lowmemory \
                 --target ${{ matrix.target }}
           else
             cargo build --locked --profile release-ffi -p cdk-ffi-swift \
+              --features lowmemory \
               --target ${{ matrix.target }}
           fi
 
