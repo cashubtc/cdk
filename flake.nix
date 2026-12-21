@@ -1710,7 +1710,39 @@
                 androidSdk = androidComposition.androidsdk;
                 ndkHome = "${androidSdk}/libexec/android-sdk/ndk/27.0.12077973";
                 toolchainBin = "${ndkHome}/toolchains/llvm/prebuilt/linux-x86_64/bin";
-                androidRustFlags = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384";
+                androidRustFlags = builtins.concatStringsSep " " [
+                  "-C link-arg=-Wl,-z,max-page-size=16384"
+                  "-C link-arg=-Wl,-z,common-page-size=16384"
+                  "-C link-arg=-Wl,--gc-sections"
+                  "-C link-arg=-Wl,--icf=safe"
+                  "-C link-arg=-Wl,--as-needed"
+                  "-C link-arg=-Wl,-O2"
+                  "-C link-arg=-Wl,--exclude-libs,ALL"
+                  "-C link-arg=-Wl,--pack-dyn-relocs=android"
+                  "-C llvm-args=-enable-machine-outliner=never"
+                ];
+                sqliteFlags = builtins.concatStringsSep " " [
+                  "-USQLITE_ENABLE_FTS3"
+                  "-USQLITE_ENABLE_FTS3_PARENTHESIS"
+                  "-USQLITE_ENABLE_FTS5"
+                  "-USQLITE_ENABLE_RTREE"
+                  "-USQLITE_ENABLE_DBSTAT_VTAB"
+                  "-USQLITE_ENABLE_STAT2"
+                  "-USQLITE_ENABLE_STAT4"
+                  "-USQLITE_SOUNDEX"
+                  "-USQLITE_ENABLE_LOAD_EXTENSION"
+                  "-USQLITE_ENABLE_JSON1"
+                  "-USQLITE_ENABLE_COLUMN_METADATA"
+                  "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
+                  "-DSQLITE_OMIT_LOAD_EXTENSION"
+                  "-DSQLITE_OMIT_DEPRECATED"
+                  "-DSQLITE_OMIT_UTF16"
+                  "-DSQLITE_OMIT_PROGRESS_CALLBACK"
+                  "-DSQLITE_OMIT_DECLTYPE"
+                  "-DSQLITE_OMIT_TRACE"
+                  "-DSQLITE_OMIT_JSON"
+                  "-DSQLITE_OMIT_SHARED_CACHE"
+                ];
                 buildToolchain = pkgs.rust-bin.stable."1.97.1".default.override {
                   targets = [
                     "aarch64-linux-android"
@@ -1728,6 +1760,7 @@
                 ];
                 ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
                 ANDROID_NDK_HOME = ndkHome;
+                LIBSQLITE3_FLAGS = sqliteFlags;
                 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${toolchainBin}/aarch64-linux-android24-clang";
                 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER = "${toolchainBin}/armv7a-linux-androideabi24-clang";
                 CARGO_TARGET_I686_LINUX_ANDROID_LINKER = "${toolchainBin}/i686-linux-android24-clang";
