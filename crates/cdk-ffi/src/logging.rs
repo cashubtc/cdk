@@ -12,7 +12,8 @@ static INIT: Once = std::sync::Once::new();
 /// making them visible when using the FFI from other languages.
 ///
 /// Call this function once at application startup, before creating
-/// any wallets. Subsequent calls are safe but have no effect.
+/// any wallets. Existing host subscribers and loggers are preserved.
+/// Subsequent calls are safe but have no effect.
 ///
 /// # Arguments
 ///
@@ -55,14 +56,15 @@ pub fn init_logging(level: String) {
             let filter = Targets::from_str(&level)
                 .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::INFO));
 
-            tracing_subscriber::registry()
+            // The host may already have installed a global subscriber or logger.
+            let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(
                     tracing_subscriber::fmt::layer()
                         .with_target(true)
                         .with_ansi(false),
                 )
-                .init();
+                .try_init();
         }
     });
 }
