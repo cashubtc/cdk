@@ -7,7 +7,7 @@ use cdk::wallet::bip321::Bip321UriBuilder;
 use tracing::instrument;
 
 use crate::error::FfiError;
-use crate::types::bip321::{BitcoinNetwork, ParsedPaymentInstruction};
+use crate::types::bip321::{Bip321UriParams, BitcoinNetwork, ParsedPaymentInstruction};
 
 /// Apply optional BOLT11 and BOLT12 parameters to a [`Bip321UriBuilder`].
 pub(crate) fn apply_optional_lightning_methods(
@@ -50,6 +50,54 @@ pub fn create_bip321_uri(
     }
     builder = apply_optional_lightning_methods(builder, bolt11, bolt12);
     builder.to_string()
+}
+
+/// Create a BIP 321 `bitcoin:` URI with an amount, description, Ark address or
+/// custom query parameters.
+///
+/// Custom keys are case-insensitive and may repeat; their values are
+/// percent-encoded with their case preserved. Returns an error if a custom key
+/// is empty or is one that BIP 321 parsing already interprets, such as `amount`
+/// or `creq`.
+///
+/// ```text
+/// val uri = createBip321UriWithParams(
+///     Bip321UriParams(
+///         creq = "CREQB1...",
+///         bolt11 = "lnbcrt...",
+///         arkAddress = "tark1...",
+///         amountSats = 330u
+///     )
+/// )
+/// // => "BITCOIN:?AMOUNT=0.0000033&LIGHTNING=LNBCRT...&CREQ=CREQB1...&ARK=TARK1..."
+/// ```
+#[uniffi::export]
+pub fn create_bip321_uri_with_params(params: Bip321UriParams) -> Result<String, FfiError> {
+    let mut builder =
+        apply_optional_lightning_methods(Bip321UriBuilder::new(), params.bolt11, params.bolt12);
+    if let Some(creq) = params.creq {
+        builder = builder.with_cashu_request_str(creq);
+    }
+    if let Some(address) = params.onchain_address {
+        builder = builder.with_onchain_address(address);
+    }
+    if let Some(address) = params.ark_address {
+        builder = builder.with_ark_address(&address);
+    }
+    if let Some(amount_sats) = params.amount_sats {
+        builder = builder.with_amount_sats(amount_sats);
+    }
+    if let Some(label) = params.label {
+        builder = builder.with_label(label);
+    }
+    if let Some(message) = params.message {
+        builder = builder.with_message(message);
+    }
+    for param in params.query_params {
+        builder = builder.with_query_param(&param.key, param.value)?;
+    }
+
+    Ok(builder.to_string())
 }
 
 /// Parse a BIP 321 `bitcoin:` URI or standalone payment instruction string,
@@ -103,6 +151,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::types::bip321::Bip321QueryParam;
 
     const TEST_CREQ: &str = "CREQB1QYQQWER9D4HNZV3NQGQQSQQQQQQQQQQRAQPSQQGQQSQQZQG9QQVXSAR5WPEN5TE0D45KUAPWV4UXZMTSD3JJUCM0D5RQQRJRDANXVET9YPCXZ7TDV4H8GXHR3TQ";
     const TEST_BOLT11: &str = "lnbc100n1ptest";
@@ -175,5 +224,60 @@ mod tests {
         let uri = create_bip321_uri(Some(creq.clone()), None, None);
 
         assert!(uri.contains(creq.trim_end_matches('=')));
+    }
+
+    #[tokio::test]
+    async fn test_create_bip321_uri_with_params_roundtrip() {
+        let addr = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        let custom = Bip321QueryParam {
+            key: "x-note".to_string(),
+            value: "Aa b".to_string(),
+        };
+        let uri = create_bip321_uri_with_params(Bip321UriParams {
+            creq: Some(TEST_CREQ.to_string()),
+            bolt11: None,
+            bolt12: None,
+            onchain_address: Some(addr.to_string()),
+            ark_address: Some("tark1test".to_string()),
+            amount_sats: Some(1000),
+            label: Some("Shop".to_string()),
+            message: Some("Coffee".to_string()),
+            query_params: vec![custom.clone()],
+        })
+        .expect("valid params");
+
+        assert_eq!(
+            uri,
+            format!(
+                "BITCOIN:{}?AMOUNT=0.00001&LABEL=SHOP&MESSAGE=COFFEE&CREQ={TEST_CREQ}&ARK=TARK1TEST&X-NOTE=Aa%20b",
+                addr.to_ascii_uppercase()
+            )
+        );
+
+        let parsed = parse_bip321_payment_instruction(uri, BitcoinNetwork::Bitcoin)
+            .await
+            .expect("should parse created URI");
+        assert_eq!(
+            parsed.query_params,
+            vec![
+                Bip321QueryParam {
+                    key: "ark".to_string(),
+                    value: "TARK1TEST".to_string(),
+                },
+                custom,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_create_bip321_uri_with_params_rejects_reserved_key() {
+        let result = create_bip321_uri_with_params(Bip321UriParams {
+            query_params: vec![Bip321QueryParam {
+                key: "Amount".to_string(),
+                value: "1".to_string(),
+            }],
+            ..Default::default()
+        });
+        assert!(result.is_err());
     }
 }

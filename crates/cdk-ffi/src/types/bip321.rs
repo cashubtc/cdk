@@ -56,6 +56,57 @@ impl From<bitcoin::Network> for BitcoinNetwork {
     }
 }
 
+/// A custom BIP 321 query parameter, such as an Ark address under `ark`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Bip321QueryParam {
+    /// Parameter key. Keys are case-insensitive; parsed keys are lowercase.
+    pub key: String,
+    /// Decoded parameter value, with its case preserved.
+    pub value: String,
+}
+
+impl From<cdk::wallet::bip321::Bip321QueryParam> for Bip321QueryParam {
+    fn from(param: cdk::wallet::bip321::Bip321QueryParam) -> Self {
+        Self {
+            key: param.key,
+            value: param.value,
+        }
+    }
+}
+
+/// Components of a BIP 321 `bitcoin:` URI for
+/// [`create_bip321_uri_with_params`](crate::bip321::create_bip321_uri_with_params).
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct Bip321UriParams {
+    /// Cashu payment request as a `creqA` or `creqB` string.
+    #[uniffi(default = None)]
+    pub creq: Option<String>,
+    /// BOLT11 invoice.
+    #[uniffi(default = None)]
+    pub bolt11: Option<String>,
+    /// BOLT12 offer.
+    #[uniffi(default = None)]
+    pub bolt12: Option<String>,
+    /// On-chain bitcoin address.
+    #[uniffi(default = None)]
+    pub onchain_address: Option<String>,
+    /// Ark address, uppercased for QR encoding.
+    #[uniffi(default = None)]
+    pub ark_address: Option<String>,
+    /// Amount in satoshis.
+    #[uniffi(default = None)]
+    pub amount_sats: Option<u64>,
+    /// Label for the recipient.
+    #[uniffi(default = None)]
+    pub label: Option<String>,
+    /// Message describing the payment.
+    #[uniffi(default = None)]
+    pub message: Option<String>,
+    /// Custom query parameters, appended in order. Keys may repeat.
+    #[uniffi(default = [])]
+    pub query_params: Vec<Bip321QueryParam>,
+}
+
 /// A parsed BIP 321 payment instruction containing all payment methods found.
 ///
 /// After parsing, inspect the lists to determine which payment methods are
@@ -116,6 +167,12 @@ pub struct ParsedPaymentInstruction {
     pub amount_msats: Option<u64>,
     /// Whether the amount is configurable (vs fixed).
     pub is_configurable_amount: bool,
+    /// Query parameters CDK does not interpret, in URI order.
+    ///
+    /// Repeated keys are kept as separate entries. A parameter without a value
+    /// has an empty value.
+    #[uniffi(default = [])]
+    pub query_params: Vec<Bip321QueryParam>,
 }
 
 impl From<cdk::wallet::bip321::ParsedPaymentInstruction> for ParsedPaymentInstruction {
@@ -134,6 +191,7 @@ impl From<cdk::wallet::bip321::ParsedPaymentInstruction> for ParsedPaymentInstru
             description: parsed.description,
             amount_msats: parsed.amount_msats,
             is_configurable_amount: parsed.is_configurable_amount,
+            query_params: parsed.query_params.into_iter().map(Into::into).collect(),
         }
     }
 }
