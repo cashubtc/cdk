@@ -175,7 +175,7 @@ impl Lnd {
             .map_err(Error::GetInfo)?
             .into_inner();
         let (node_pubkey, invoice_currency, network) = lnd_node_identity(&info)?;
-        let backend_info = lnd_backend_info(&info, network);
+        let backend_info = lnd_backend_info(&info, &node_pubkey, network);
 
         let unit = CurrencyUnit::Msat;
         Ok(Self {
@@ -296,14 +296,18 @@ fn lnd_node_identity(
     Ok((node_pubkey, invoice_currency, network))
 }
 
-/// Describe the node from the `GetInfo` response already validated by [`lnd_node_identity`].
-fn lnd_backend_info(info: &lnrpc::GetInfoResponse, network: Option<BackendNetwork>) -> BackendInfo {
+/// Describe the node from its `GetInfo` response and validated identity.
+fn lnd_backend_info(
+    info: &lnrpc::GetInfoResponse,
+    node_pubkey: &PublicKey,
+    network: Option<BackendNetwork>,
+) -> BackendInfo {
     BackendInfo {
         kind: Some(BackendKind::LightningNode),
         implementation: Some("lnd".to_owned()),
         // LND reports e.g. "0.19.1-beta commit=v0.19.1-beta"
         version: info.version.split_whitespace().next().map(str::to_owned),
-        id: Some(info.identity_pubkey.clone()),
+        id: Some(node_pubkey.to_string()),
         label: Some(info.alias.clone()).filter(|alias| !alias.is_empty()),
         network,
     }
@@ -1456,20 +1460,21 @@ mod tests {
 
     #[test]
     fn backend_info_reports_node_identity() {
+        let invoice = invoice_with_timestamp(Duration::from_secs(unix_time()));
+        let node_pubkey = invoice.get_payee_pub_key();
         let info = lnrpc::GetInfoResponse {
-            identity_pubkey: "02aa".to_owned(),
             alias: "alice".to_owned(),
             version: "0.19.1-beta commit=v0.19.1-beta".to_owned(),
             ..Default::default()
         };
 
         assert_eq!(
-            lnd_backend_info(&info, Some(BackendNetwork::Regtest)),
+            lnd_backend_info(&info, &node_pubkey, Some(BackendNetwork::Regtest)),
             BackendInfo {
                 kind: Some(BackendKind::LightningNode),
                 implementation: Some("lnd".to_owned()),
                 version: Some("0.19.1-beta".to_owned()),
-                id: Some("02aa".to_owned()),
+                id: Some(node_pubkey.to_string()),
                 label: Some("alice".to_owned()),
                 network: Some(BackendNetwork::Regtest),
             }

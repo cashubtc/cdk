@@ -1,13 +1,15 @@
 use anyhow::Result;
 use cdk_common::terminal::escape_control;
 use clap::Args;
+use prost::UnknownEnumValue;
 use tonic::transport::Channel;
 use tonic::Request;
 
 use crate::payment_method::payment_method_service_client::PaymentMethodServiceClient;
 use crate::payment_method::{
-    Bolt11MeltMethodOptions, Bolt11MintMethodOptions, ListPaymentBackendsRequest,
-    UpdateDisabledRequest, UpdateMeltMethodRequest, UpdateMintMethodRequest,
+    BackendKind, BackendNetwork, Bolt11MeltMethodOptions, Bolt11MintMethodOptions,
+    ListPaymentBackendsRequest, UpdateDisabledRequest, UpdateMeltMethodRequest,
+    UpdateMintMethodRequest,
 };
 
 /// Command to update the settings of a mint (NUT-04) payment method
@@ -227,15 +229,16 @@ pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Chann
 
     for (index, backend) in response.backends.into_iter().enumerate() {
         println!("backend {}", index + 1);
-        let kind = describe_enum(backend.kind().as_str_name(), "BACKEND_KIND_");
-        let network = describe_enum(backend.network().as_str_name(), "BACKEND_NETWORK_");
+        let kind = BackendKind::try_from(backend.kind).map(|kind| kind.as_str_name());
+        let network =
+            BackendNetwork::try_from(backend.network).map(|network| network.as_str_name());
         let details = [
-            ("kind", kind),
+            ("kind", describe_enum(kind, "BACKEND_KIND_")),
             ("implementation", backend.implementation),
             ("version", backend.version),
             ("id", backend.id),
             ("label", backend.label),
-            ("network", network),
+            ("network", describe_enum(network, "BACKEND_NETWORK_")),
         ];
         for (name, value) in details {
             if let Some(value) = value {
@@ -253,9 +256,12 @@ pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Chann
     Ok(())
 }
 
-/// Describes a proto enum name such as `BACKEND_KIND_LIGHTNING_NODE` as `lightning node`, or
-/// returns `None` for the unspecified value
-fn describe_enum(name: &str, prefix: &str) -> Option<String> {
+/// Describes a proto enum name in words: `None` if unspecified, its number if unknown
+fn describe_enum(name: Result<&str, UnknownEnumValue>, prefix: &str) -> Option<String> {
+    let name = match name {
+        Ok(name) => name,
+        Err(err) => return Some(format!("unknown ({})", err.0)),
+    };
     let words = name
         .trim_start_matches(prefix)
         .to_lowercase()
