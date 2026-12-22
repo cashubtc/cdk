@@ -135,7 +135,8 @@ impl PaymentBackendSetup for config::Lnd {
             kv_store.expect("Lnd needs kv store"),
         )
         .await?
-        .with_allow_self_payment(self.allow_self_payment);
+        .with_allow_self_payment(self.allow_self_payment)
+        .with_expose_private_channels(self.expose_private_channels);
 
         Ok(lnd)
     }

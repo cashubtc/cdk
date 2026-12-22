@@ -704,6 +704,8 @@ pub struct Lnd {
     pub reserve_fee_min: Amount,
     /// Allow circular payments back to the configured LND node (enabled by default).
     pub allow_self_payment: bool,
+    /// Include private channel route hints in BOLT11 invoices (disabled by default).
+    pub expose_private_channels: bool,
 }
 
 #[cfg(feature = "lnd")]
@@ -716,6 +718,7 @@ impl Default for Lnd {
             fee_percent: 0.02,
             reserve_fee_min: 2.into(),
             allow_self_payment: true,
+            expose_private_channels: false,
         }
     }
 }
@@ -2644,6 +2647,7 @@ port = 9090
         use std::{env, fs};
 
         assert!(Lnd::default().allow_self_payment);
+        assert!(!Lnd::default().expose_private_channels);
 
         // Create a temporary directory for config file
         let temp_dir = crate::test_utils::TestTempDir::new("cdk_test_env_vars");
@@ -2671,6 +2675,7 @@ max_melt = 500000
         env::set_var(crate::env_vars::ENV_LND_FEE_PERCENT, "0.01");
         env::set_var(crate::env_vars::ENV_LND_RESERVE_FEE_MIN, "4");
         env::set_var(crate::env_vars::ENV_LND_ALLOW_SELF_PAYMENT, "false");
+        env::set_var(crate::env_vars::ENV_LND_EXPOSE_PRIVATE_CHANNELS, "true");
 
         // Load settings and apply environment variables (same as production code)
         let mut settings = Settings::try_new(Some(&config_path)).expect("Failed to load config");
@@ -2689,6 +2694,7 @@ max_melt = 500000
         let reserve_fee_u64: u64 = lnd_config.reserve_fee_min.into();
         assert_eq!(reserve_fee_u64, 4);
         assert!(!lnd_config.allow_self_payment);
+        assert!(lnd_config.expose_private_channels);
 
         // Cleanup env vars
         env::remove_var(crate::env_vars::ENV_PAYMENT_BACKEND);
@@ -2698,6 +2704,7 @@ max_melt = 500000
         env::remove_var(crate::env_vars::ENV_LND_FEE_PERCENT);
         env::remove_var(crate::env_vars::ENV_LND_RESERVE_FEE_MIN);
         env::remove_var(crate::env_vars::ENV_LND_ALLOW_SELF_PAYMENT);
+        env::remove_var(crate::env_vars::ENV_LND_EXPOSE_PRIVATE_CHANNELS);
     }
 
     #[cfg(feature = "cln")]

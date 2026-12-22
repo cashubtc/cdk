@@ -193,6 +193,30 @@ impl LndClient {
         self.wait_channel_active_with_peer_attempts(peer_id, 100)
             .await
     }
+
+    pub async fn open_private_channel(
+        &self,
+        amount_sat: u64,
+        peer_id: &str,
+        push_amount: Option<u64>,
+    ) -> Result<()> {
+        self.client
+            .lock()
+            .await
+            .lightning()
+            .open_channel_sync(OpenChannelRequest {
+                node_pubkey: hex::decode(peer_id)?,
+                push_sat: push_amount.unwrap_or_default() as i64,
+                local_funding_amount: amount_sat as i64,
+                private: true,
+                ..Default::default()
+            })
+            .await?;
+
+        tracing::info!("LND opened private channel");
+
+        Ok(())
+    }
 }
 
 #[async_trait]

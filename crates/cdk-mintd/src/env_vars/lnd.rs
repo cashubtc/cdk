@@ -14,6 +14,7 @@ pub const ENV_LND_MACAROON_FILE: &str = "CDK_MINTD_LND_MACAROON_FILE";
 pub const ENV_LND_FEE_PERCENT: &str = "CDK_MINTD_LND_FEE_PERCENT";
 pub const ENV_LND_RESERVE_FEE_MIN: &str = "CDK_MINTD_LND_RESERVE_FEE_MIN";
 pub const ENV_LND_ALLOW_SELF_PAYMENT: &str = "CDK_MINTD_LND_ALLOW_SELF_PAYMENT";
+pub const ENV_LND_EXPOSE_PRIVATE_CHANNELS: &str = "CDK_MINTD_LND_EXPOSE_PRIVATE_CHANNELS";
 
 impl Lnd {
     pub fn from_env(mut self) -> Result<Self> {
@@ -49,6 +50,10 @@ impl Lnd {
 
         if let Some(allow_self_payment) = super::bool_override(ENV_LND_ALLOW_SELF_PAYMENT) {
             self.allow_self_payment = allow_self_payment;
+        }
+
+        if let Some(expose) = super::bool_override(ENV_LND_EXPOSE_PRIVATE_CHANNELS) {
+            self.expose_private_channels = expose;
         }
 
         Ok(self)
