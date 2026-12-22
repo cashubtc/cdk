@@ -241,7 +241,7 @@ mod tests {
             ark_address: Some("tark1test".to_string()),
             amount_sats: Some(1000),
             label: Some("Shop".to_string()),
-            message: Some("Coffee".to_string()),
+            message: Some("Coffee to go".to_string()),
             query_params: vec![custom.clone()],
         })
         .expect("valid params");
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(
             uri,
             format!(
-                "BITCOIN:{}?AMOUNT=0.00001&LABEL=SHOP&MESSAGE=COFFEE&CREQ={TEST_CREQ}&ARK=TARK1TEST&X-NOTE=Aa%20b",
+                "BITCOIN:{}?AMOUNT=0.00001&LABEL=SHOP&MESSAGE=COFFEE%20TO%20GO&CREQ={TEST_CREQ}&ARK=TARK1TEST&X-NOTE=Aa%20b",
                 addr.to_ascii_uppercase()
             )
         );

@@ -89,6 +89,8 @@ pub struct Bip321QueryParam {
     /// Parameter key. Keys are case-insensitive; parsed keys are lowercase.
     pub key: String,
     /// Decoded parameter value, with its case preserved.
+    ///
+    /// When parsing, bytes that are not valid UTF-8 become U+FFFD.
     pub value: String,
 }
 
@@ -463,20 +465,13 @@ impl fmt::Display for Bip321UriBuilder {
             query_params.append_pair("CREQ", &qr_friendly_cashu_request(creq));
         }
 
-        let mut query_string = query_params.finish();
-
-        if !self.query_params.is_empty() {
-            let mut custom_params = form_urlencoded::Serializer::new(String::new());
-            for param in &self.query_params {
-                custom_params.append_pair(&param.key.to_ascii_uppercase(), &param.value);
-            }
-            if !query_string.is_empty() {
-                query_string.push('&');
-            }
-            // Form encoding writes a space as `+` and a plus as `%2B`, so every
-            // `+` here is a space. BIP 321 requires percent-encoding instead.
-            query_string.push_str(&custom_params.finish().replace('+', "%20"));
+        for param in &self.query_params {
+            query_params.append_pair(&param.key.to_ascii_uppercase(), &param.value);
         }
+
+        // Form encoding writes a space as `+` and a plus as `%2B`, so every `+`
+        // here is a space. BIP 321 requires percent-encoding instead.
+        let query_string = query_params.finish().replace('+', "%20");
 
         if !query_string.is_empty() {
             uri.push('?');
@@ -593,7 +588,7 @@ mod tests {
         assert!(uri.starts_with(&format!("BITCOIN:{}?", addr.to_ascii_uppercase())));
         assert!(uri.contains("CREQ="));
         assert!(uri.contains("AMOUNT=0.001"));
-        assert!(uri.contains("MESSAGE=COFFEE+PAYMENT"));
+        assert!(uri.contains("MESSAGE=COFFEE%20PAYMENT"));
     }
 
     #[test]
@@ -613,10 +608,13 @@ mod tests {
     #[test]
     fn test_query_params_are_encoded() {
         let uri = Bip321UriBuilder::new()
-            .with_label("a=b&c=d".to_string())
+            .with_label("a=b&c=d+e".to_string())
             .with_message("hello world".to_string())
             .to_string();
-        assert_eq!(uri, "BITCOIN:?LABEL=A%3DB%26C%3DD&MESSAGE=HELLO+WORLD");
+        assert_eq!(
+            uri,
+            "BITCOIN:?LABEL=A%3DB%26C%3DD%2BE&MESSAGE=HELLO%20WORLD"
+        );
     }
 
     #[tokio::test]

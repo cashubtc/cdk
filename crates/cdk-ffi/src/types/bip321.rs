@@ -62,6 +62,8 @@ pub struct Bip321QueryParam {
     /// Parameter key. Keys are case-insensitive; parsed keys are lowercase.
     pub key: String,
     /// Decoded parameter value, with its case preserved.
+    ///
+    /// When parsing, bytes that are not valid UTF-8 become U+FFFD.
     pub value: String,
 }
 
@@ -96,10 +98,10 @@ pub struct Bip321UriParams {
     /// Amount in satoshis.
     #[uniffi(default = None)]
     pub amount_sats: Option<u64>,
-    /// Label for the recipient.
+    /// Label for the recipient, uppercased for QR encoding.
     #[uniffi(default = None)]
     pub label: Option<String>,
-    /// Message describing the payment.
+    /// Message describing the payment, uppercased for QR encoding.
     #[uniffi(default = None)]
     pub message: Option<String>,
     /// Custom query parameters, appended in order. Keys may repeat.
