@@ -10,7 +10,7 @@
 //!                         │                  │
 //!                         │                  ├─ replay succeeds ──────────────► [completed]
 //!                         │                  ├─ proofs spent + restored ──────► [completed] (via /restore)
-//!                         │                  ├─ proofs spent + empty restore ─► [compensated]
+//!                         │                  ├─ proofs spent + empty restore ─► [spent elsewhere]
 //!                         │                  ├─ proofs not spent ─────────────► [compensated]
 //!                         │                  └─ mint or restore unavailable ──► [skipped]
 //!                         │
@@ -30,6 +30,7 @@
 //! |---------|-------------|
 //! | `[completed]` | Receive succeeded, new proofs saved to wallet |
 //! | `[compensated]` | Receive failed, pending input proofs removed |
+//! | `[spent elsewhere]` | Inputs were spent without signing this receive's outputs, pending input proofs removed |
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
 use std::collections::HashMap;

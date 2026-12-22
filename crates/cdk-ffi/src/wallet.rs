@@ -959,6 +959,9 @@ impl Wallet {
     /// store. Mobile hosts should run it only when background network and storage
     /// activity is acceptable, or wrap it in platform background-task support
     /// such as iOS `beginBackgroundTask`.
+    ///
+    /// `RecoveryReport::operations` has the outcome of each operation. A settled
+    /// outcome is usually reported only once, so persist what you need from it.
     pub async fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, FfiError> {
         let report = self.inner.recover_incomplete_sagas().await?;
         Ok(report.into())

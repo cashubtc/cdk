@@ -125,7 +125,15 @@ impl Wallet {
                         transaction.status
                     );
                     self.localstore.delete_saga(saga_id).await?;
-                    return Ok(RecoveryAction::Recovered);
+                    // A failed transaction means an earlier recovery settled the
+                    // receive without crediting it and stopped before deleting
+                    // the saga.
+                    return Ok(match transaction.status {
+                        TransactionStatus::Failed => RecoveryAction::Compensated,
+                        TransactionStatus::Pending | TransactionStatus::Completed => {
+                            RecoveryAction::Recovered
+                        }
+                    });
                 }
             }
 
@@ -372,17 +380,40 @@ impl Wallet {
                 Ok(RecoveryAction::Recovered)
             }
             OutputRecoveryResult::EmptyResponse => {
+                // Callers only pass pending proofs that the mint reports spent.
+                // Without them, ask the mint about the recorded inputs.
+                let inputs_spent = if pending_proofs.is_empty() {
+                    let recorded_ys = self.receive_input_ys(saga_id).await?;
+                    match self.are_ys_spent(recorded_ys).await {
+                        Ok(spent) => spent,
+                        Err(e) => {
+                            tracing::warn!(
+                                "Receive saga {} - can't check proof states ({}), skipping",
+                                saga_id,
+                                escape_log_value(&e)
+                            );
+                            return Ok(RecoveryAction::Skipped);
+                        }
+                    }
+                } else {
+                    true
+                };
                 tracing::warn!(
-                    "Receive saga {} - mint returned no signatures for outputs; \
-                     input proofs were spent elsewhere, compensating",
-                    saga_id
+                    "Receive saga {} - mint returned no signatures for outputs \
+                     (inputs spent: {}), compensating",
+                    saga_id,
+                    inputs_spent
                 );
                 self.mark_transaction_failed(*saga_id).await?;
                 if !input_ys.is_empty() {
                     self.localstore.update_proofs(vec![], input_ys).await?;
                 }
                 self.localstore.delete_saga(saga_id).await?;
-                Ok(RecoveryAction::Compensated)
+                Ok(if inputs_spent {
+                    RecoveryAction::SpentElsewhere
+                } else {
+                    RecoveryAction::Compensated
+                })
             }
             OutputRecoveryResult::Unavailable => {
                 tracing::warn!(
@@ -419,14 +450,15 @@ mod tests {
         BlindSignature, CheckStateResponse, CurrencyUnit, ProofState, RestoreResponse, State,
     };
     use cdk_common::wallet::{
-        OperationData, ProofInfo, ReceiveOperationData, ReceiveSagaState, Transaction,
-        TransactionDirection, TransactionId, TransactionStatus, WalletSaga, WalletSagaState,
+        OperationData, OperationKind, ProofInfo, ReceiveOperationData, ReceiveSagaState,
+        Transaction, TransactionDirection, TransactionId, TransactionStatus, WalletSaga,
+        WalletSagaState,
     };
     use cdk_common::Amount;
 
     use crate::dhke::{construct_proofs, sign_message};
     use crate::nuts::PreMintSecrets;
-    use crate::wallet::recovery::RecoveryAction;
+    use crate::wallet::recovery::{RecoveredOperation, RecoveryAction, RecoveryOutcome};
     use crate::wallet::saga::test_utils::{
         create_test_db, test_keyset_id, test_mint_url, test_proof_info,
     };
@@ -550,7 +582,7 @@ mod tests {
             .await
             .expect("orphaned saga should be cleaned up");
 
-        assert_eq!(action, RecoveryAction::Recovered);
+        assert_eq!(action, RecoveryAction::Compensated);
         assert!(db.get_saga(&saga_id).await.unwrap().is_none());
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
@@ -786,6 +818,16 @@ mod tests {
         assert_eq!(report.recovered, 0);
         assert_eq!(report.skipped, 0);
         assert_eq!(report.failed, 0);
+        assert_eq!(
+            report.operations,
+            vec![RecoveredOperation {
+                operation_id: saga_id,
+                kind: OperationKind::Receive,
+                token: Some("test_token".to_string()),
+                input_ys: vec![proof_y],
+                outcome: RecoveryOutcome::SpentElsewhere,
+            }]
+        );
 
         assert!(db.get_saga(&saga_id).await.unwrap().is_none());
         assert!(db
@@ -1183,5 +1225,104 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tx.status, TransactionStatus::Failed);
+    }
+
+    /// A receive saga that lost its input proofs is reported from what the mint
+    /// says about the inputs recorded on its transaction.
+    #[tokio::test]
+    async fn test_recover_receive_orphaned_saga_outcome_follows_recorded_inputs() {
+        use TransactionStatus::{Completed, Failed, Pending};
+
+        let spent = Some(State::Spent);
+        let unspent = Some(State::Unspent);
+        for (status, input_state, outcome, final_status) in [
+            (Pending, spent, RecoveryOutcome::SpentElsewhere, Failed),
+            (Pending, unspent, RecoveryOutcome::Compensated, Failed),
+            (Pending, None, RecoveryOutcome::Skipped, Pending),
+            (Failed, spent, RecoveryOutcome::Compensated, Failed),
+            (Completed, spent, RecoveryOutcome::Completed, Completed),
+        ] {
+            let db = create_test_db().await;
+            let mint_url = test_mint_url();
+            let saga_id = uuid::Uuid::new_v4();
+            let mock_client = Arc::new(MockMintConnector::new());
+            mock_client.enable_mint_signing();
+            let keyset_id = mock_client.keysets.lock().unwrap()[0].id;
+            let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+            let outputs = PreMintSecrets::restore_batch(keyset_id, &wallet.seed, 0, 1)
+                .unwrap()
+                .blinded_messages();
+            let input_y = test_proof_info(keyset_id, 1, mint_url.clone(), State::Pending).y;
+
+            db.add_saga(WalletSaga::new(
+                saga_id,
+                WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+                Amount::ONE,
+                mint_url.clone(),
+                CurrencyUnit::Sat,
+                OperationData::Receive(ReceiveOperationData {
+                    token: None,
+                    counter_start: Some(0),
+                    counter_end: Some(1),
+                    amount: Some(Amount::ONE),
+                    blinded_messages: Some(outputs),
+                }),
+            ))
+            .await
+            .unwrap();
+            db.add_transaction(Transaction {
+                mint_url,
+                direction: TransactionDirection::Incoming,
+                amount: Amount::ONE,
+                fee: Amount::ZERO,
+                unit: CurrencyUnit::Sat,
+                ys: vec![input_y],
+                timestamp: 1,
+                memo: None,
+                metadata: HashMap::new(),
+                quote_id: None,
+                payment_request: None,
+                payment_proof: None,
+                payment_method: None,
+                saga_id: Some(saga_id),
+                status,
+            })
+            .await
+            .unwrap();
+            mock_client._set_restore_response(Ok(RestoreResponse {
+                outputs: vec![],
+                signatures: vec![],
+            }));
+            mock_client.set_check_state_response(
+                input_state
+                    .map(|state| CheckStateResponse {
+                        states: vec![(input_y, state).into()],
+                    })
+                    .ok_or(Error::Timeout),
+            );
+
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+            assert_eq!(
+                report.operations,
+                vec![RecoveredOperation {
+                    operation_id: saga_id,
+                    kind: OperationKind::Receive,
+                    token: None,
+                    input_ys: vec![input_y],
+                    outcome,
+                }]
+            );
+            assert_eq!(
+                db.get_saga(&saga_id).await.unwrap().is_some(),
+                outcome == RecoveryOutcome::Skipped
+            );
+            let transaction = db
+                .get_transaction(TransactionId::from_saga_id(saga_id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(transaction.status, final_status);
+        }
     }
 }

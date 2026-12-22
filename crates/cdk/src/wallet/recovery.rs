@@ -14,17 +14,20 @@
 //!   - If successful: The wallet completes the local state update (e.g. marking proofs spent).
 //!   - If failed/unknown: The wallet may rollback or retry depending on the specific state.
 
+use core::fmt;
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, WalletSagaState};
+use cdk_common::wallet::{
+    OperationData, OperationKind, ProofInfo, TransactionId, WalletSaga, WalletSagaState,
+};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
 use crate::dhke::construct_proofs;
 use crate::nuts::{
-    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, RestoreRequest, RestoreResponse,
-    State, SwapRequest,
+    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, PublicKey, RestoreRequest,
+    RestoreResponse, State, SwapRequest,
 };
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -61,22 +64,112 @@ pub(crate) enum OutputRecoveryMode {
 }
 
 /// Report of recovery operations performed by [`Wallet::recover_incomplete_sagas`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// The counts summarize `operations`, which holds one entry per incomplete
+/// operation the call processed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecoveryReport {
     /// Operations successfully completed after crash
     pub recovered: usize,
-    /// Operations rolled back (resources released)
+    /// Operations rolled back (resources released), including receives whose
+    /// token was spent elsewhere
     pub compensated: usize,
     /// Operations still pending (will retry on next call)
     pub skipped: usize,
     /// Operations that could not be recovered
     pub failed: usize,
+    /// Outcome of each operation, in the order they were processed
+    pub operations: Vec<RecoveredOperation>,
 }
 
 impl RecoveryReport {
     /// Returns true if no operations were recovered, compensated, skipped, or failed.
     pub fn is_empty(&self) -> bool {
         self.recovered == 0 && self.compensated == 0 && self.skipped == 0 && self.failed == 0
+    }
+
+    /// Add an operation and count its outcome.
+    fn push(&mut self, operation: RecoveredOperation) {
+        match operation.outcome {
+            RecoveryOutcome::Completed => self.recovered += 1,
+            RecoveryOutcome::Compensated | RecoveryOutcome::SpentElsewhere => self.compensated += 1,
+            RecoveryOutcome::Skipped => self.skipped += 1,
+            RecoveryOutcome::Failed => self.failed += 1,
+        }
+        self.operations.push(operation);
+    }
+}
+
+/// What [`Wallet::recover_incomplete_sagas`] did with one incomplete operation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveredOperation {
+    /// Operation (saga) ID, also stored as `saga_id` on the operation's transactions
+    pub operation_id: uuid::Uuid,
+    /// Kind of operation
+    pub kind: OperationKind,
+    /// For receives, the token as submitted. `None` for other operations and
+    /// for receives started from proofs without a token.
+    ///
+    /// The token may still be spendable, so treat it as a secret.
+    pub token: Option<String>,
+    /// For receives, the Ys of the input proofs. Empty for other operations
+    /// and when the wallet no longer has a record of the inputs.
+    pub input_ys: Vec<PublicKey>,
+    /// Outcome of the recovery
+    pub outcome: RecoveryOutcome,
+}
+
+impl fmt::Debug for RecoveredOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredOperation")
+            .field("operation_id", &self.operation_id)
+            .field("kind", &self.kind)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("input_ys", &self.input_ys)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
+/// Outcome of recovering one incomplete operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryOutcome {
+    /// The operation took effect.
+    ///
+    /// For a receive, the mint signed this operation's outputs and the wallet
+    /// stored them.
+    ///
+    /// For a swap, the inputs are spent. If the mint refused to restore the
+    /// outputs, they are not in the wallet yet and [`Wallet::restore`] is
+    /// needed to find them.
+    ///
+    /// For a send, the token exists. An unclaimed send stays incomplete and is
+    /// reported again by later calls. If the send was being revoked, read its
+    /// transaction status to learn how it ended.
+    Completed,
+    /// The operation did not take effect and was rolled back.
+    Compensated,
+    /// The inputs of a receive were spent, but the mint signed none of this
+    /// operation's outputs, so this operation received nothing.
+    ///
+    /// The spender can be another wallet, or another receive of the same token
+    /// by this wallet.
+    SpentElsewhere,
+    /// The result is not known yet, for example because the mint is unreachable
+    /// or a payment is pending. A later call tries again.
+    Skipped,
+    /// Recovery returned an error, which is logged.
+    Failed,
+}
+
+impl From<RecoveryAction> for RecoveryOutcome {
+    fn from(action: RecoveryAction) -> Self {
+        match action {
+            RecoveryAction::Recovered => Self::Completed,
+            RecoveryAction::Compensated => Self::Compensated,
+            RecoveryAction::SpentElsewhere => Self::SpentElsewhere,
+            RecoveryAction::Skipped => Self::Skipped,
+        }
     }
 }
 
@@ -89,6 +182,8 @@ pub enum RecoveryAction {
     Recovered,
     /// The saga was compensated (rolled back)
     Compensated,
+    /// The saga was cleaned up: its inputs were spent without signing its outputs
+    SpentElsewhere,
     /// The saga was skipped (e.g., mint unreachable, payment pending)
     Skipped,
 }
@@ -172,13 +267,8 @@ impl RecoveryHelpers for Wallet {
             return Ok(false);
         }
 
-        let ys: Vec<_> = proofs.iter().map(|p| p.y).collect();
-        let response = self
-            .client
-            .post_check_state(CheckStateRequest { ys })
-            .await?;
-
-        Ok(response.states.iter().all(|s| s.state == State::Spent))
+        self.are_ys_spent(proofs.iter().map(|p| p.y).collect())
+            .await
     }
 
     /// Restore outputs using stored blinded messages.
@@ -298,6 +388,67 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
+    /// Check if all proofs with the given Ys are spent by querying the mint.
+    ///
+    /// Returns `Ok(false)` without a request if there are no Ys.
+    pub(crate) async fn are_ys_spent(&self, ys: Vec<PublicKey>) -> Result<bool, Error> {
+        if ys.is_empty() {
+            return Ok(false);
+        }
+
+        let response = self
+            .client
+            .post_check_state(CheckStateRequest { ys })
+            .await?;
+
+        Ok(response.states.iter().all(|s| s.state == State::Spent))
+    }
+
+    /// Ys of the input proofs of a receive saga.
+    ///
+    /// A second receive of the same token takes over the stored proofs, so fall
+    /// back to the Ys recorded on the transaction of this saga.
+    pub(crate) async fn receive_input_ys(
+        &self,
+        saga_id: &uuid::Uuid,
+    ) -> Result<Vec<PublicKey>, Error> {
+        let pending_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
+        if !pending_proofs.is_empty() {
+            return Ok(pending_proofs.into_iter().map(|proof| proof.y).collect());
+        }
+
+        Ok(self
+            .localstore
+            .get_transaction(TransactionId::from_saga_id(*saga_id))
+            .await?
+            .map(|transaction| transaction.ys)
+            .unwrap_or_default())
+    }
+
+    /// Token and input Ys that identify a saga in the recovery report.
+    async fn recovery_identity(&self, saga: &WalletSaga) -> (Option<String>, Vec<PublicKey>) {
+        let data = match &saga.data {
+            OperationData::Receive(data) => data,
+            _ => return (None, Vec::new()),
+        };
+
+        // The Ys only label the report, so failing to read them must not stop
+        // the recovery.
+        let input_ys = match self.receive_input_ys(&saga.id).await {
+            Ok(ys) => ys,
+            Err(e) => {
+                tracing::warn!(
+                    "Receive saga {} - can't read input Ys for the recovery report: {}",
+                    saga.id,
+                    escape_log_value(&e)
+                );
+                Vec::new()
+            }
+        };
+
+        (data.token.clone(), input_ys)
+    }
+
     /// Construct the proofs for the signatures of a replayed request.
     ///
     /// The secrets are re-derived from the stored counter range, which yields
@@ -451,6 +602,11 @@ impl Wallet {
     /// proofs from being stuck in reserved states. Requires network connection.
     /// Run before starting other wallet operations, with no other wallet instance
     /// actively using the same store; recovery may release their reservations.
+    ///
+    /// The returned [`RecoveryReport`] has the outcome of each operation. An
+    /// outcome other than [`RecoveryOutcome::Skipped`] or
+    /// [`RecoveryOutcome::Failed`] is usually reported only once, because the
+    /// operation is then no longer incomplete.
     #[instrument(skip(self))]
     pub async fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, Error> {
         self.cleanup_orphaned_quote_reservations().await?;
@@ -480,6 +636,9 @@ impl Wallet {
                 saga.state.state_str()
             );
 
+            // Read before resuming, which removes the inputs of a settled receive.
+            let (token, input_ys) = self.recovery_identity(&saga).await;
+
             let result: Result<RecoveryAction, Error> = match &saga.state {
                 WalletSagaState::Swap(_) => self.resume_swap_saga(&saga).await,
                 WalletSagaState::Send(_) => self.resume_send_saga(&saga).await,
@@ -501,18 +660,21 @@ impl Wallet {
                 }
             };
 
-            match result {
-                Ok(RecoveryAction::Recovered) => {
-                    tracing::info!("Saga {} recovered successfully", saga.id);
-                    report.recovered += 1;
-                }
-                Ok(RecoveryAction::Compensated) => {
-                    tracing::info!("Saga {} compensated (rolled back)", saga.id);
-                    report.compensated += 1;
-                }
-                Ok(RecoveryAction::Skipped) => {
-                    tracing::info!("Saga {} skipped", saga.id);
-                    report.skipped += 1;
+            let outcome = match result {
+                Ok(action) => {
+                    match action {
+                        RecoveryAction::Recovered => {
+                            tracing::info!("Saga {} recovered successfully", saga.id)
+                        }
+                        RecoveryAction::Compensated => {
+                            tracing::info!("Saga {} compensated (rolled back)", saga.id)
+                        }
+                        RecoveryAction::SpentElsewhere => {
+                            tracing::info!("Saga {} cleaned up, inputs spent elsewhere", saga.id)
+                        }
+                        RecoveryAction::Skipped => tracing::info!("Saga {} skipped", saga.id),
+                    }
+                    RecoveryOutcome::from(action)
                 }
                 Err(e) => {
                     tracing::error!(
@@ -520,9 +682,17 @@ impl Wallet {
                         saga.id,
                         escape_log_value(&e)
                     );
-                    report.failed += 1;
+                    RecoveryOutcome::Failed
                 }
-            }
+            };
+
+            report.push(RecoveredOperation {
+                operation_id: saga.id,
+                kind: saga.kind,
+                token,
+                input_ys,
+                outcome,
+            });
         }
 
         tracing::info!(

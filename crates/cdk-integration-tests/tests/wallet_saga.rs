@@ -683,7 +683,7 @@ async fn test_send_with_swap_then_receive() -> Result<()> {
 /// transaction `Failed` and compensate rather than completing it.
 #[tokio::test]
 async fn test_receive_externally_spent_token_recovery_marks_failed() -> Result<()> {
-    use cdk::wallet::ReceiveOptions;
+    use cdk::wallet::{ReceiveOptions, RecoveryOutcome};
     use cdk_common::wallet::{TransactionDirection, TransactionStatus};
 
     setup_tracing();
@@ -727,6 +727,12 @@ async fn test_receive_externally_spent_token_recovery_marks_failed() -> Result<(
     assert_eq!(report.recovered, 0);
     assert_eq!(report.skipped, 0);
     assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 1);
+    let operation = &report.operations[0];
+    assert_eq!(operation.outcome, RecoveryOutcome::SpentElsewhere);
+    assert_eq!(operation.token.as_deref(), Some(token_str.as_str()));
+    assert_eq!(operation.input_ys, pending_txs[0].ys);
+    assert_eq!(Some(operation.operation_id), pending_txs[0].saga_id);
 
     assert_eq!(victim.total_balance().await?, Amount::ZERO);
     assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
@@ -749,7 +755,7 @@ async fn test_receive_externally_spent_token_recovery_marks_failed() -> Result<(
 /// must mark every resulting incoming transaction `Failed` and never `Completed`.
 #[tokio::test]
 async fn test_receive_duplicate_externally_spent_attempts_mark_all_failed() -> Result<()> {
-    use cdk::wallet::ReceiveOptions;
+    use cdk::wallet::{ReceiveOptions, RecoveryOutcome};
     use cdk_common::wallet::{TransactionDirection, TransactionStatus};
 
     setup_tracing();
@@ -781,6 +787,11 @@ async fn test_receive_duplicate_externally_spent_attempts_mark_all_failed() -> R
     assert_eq!(report.recovered, 0);
     assert_eq!(report.skipped, 0);
     assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 2);
+    for operation in &report.operations {
+        assert_eq!(operation.outcome, RecoveryOutcome::SpentElsewhere);
+        assert_eq!(operation.token.as_deref(), Some(token_str.as_str()));
+    }
 
     assert_eq!(victim.total_balance().await?, Amount::ZERO);
     assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
@@ -812,6 +823,7 @@ async fn test_receive_lost_response_recovers_via_mint_restore() -> Result<()> {
     use bip39::Mnemonic;
     use cdk::amount::SplitTarget;
     use cdk::nuts::{CurrencyUnit, PreMintSecrets, State, SwapRequest, Token};
+    use cdk::wallet::RecoveryOutcome;
     use cdk_common::wallet::{
         OperationData, ProofInfo, ReceiveOperationData, ReceiveSagaState, Transaction,
         TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
@@ -921,6 +933,9 @@ async fn test_receive_lost_response_recovers_via_mint_restore() -> Result<()> {
     assert_eq!(report.compensated, 0);
     assert_eq!(report.skipped, 0);
     assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 1);
+    assert_eq!(report.operations[0].operation_id, saga_id);
+    assert_eq!(report.operations[0].outcome, RecoveryOutcome::Completed);
 
     assert_eq!(victim.total_balance().await?, send_amount);
     assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());

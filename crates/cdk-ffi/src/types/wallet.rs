@@ -1042,16 +1042,21 @@ impl From<cdk_common::wallet::Restored> for Restored {
 }
 
 /// Report of wallet saga recovery operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
+///
+/// The counts summarize `operations`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct RecoveryReport {
     /// Operations successfully completed after crash.
     pub recovered: u64,
-    /// Operations rolled back and resources released.
+    /// Operations rolled back and resources released, including receives whose
+    /// token was spent elsewhere.
     pub compensated: u64,
     /// Operations still pending and left for a later retry.
     pub skipped: u64,
     /// Operations that could not be recovered.
     pub failed: u64,
+    /// Outcome of each operation, in the order they were processed.
+    pub operations: Vec<RecoveredOperation>,
 }
 
 impl From<cdk::wallet::RecoveryReport> for RecoveryReport {
@@ -1061,6 +1066,120 @@ impl From<cdk::wallet::RecoveryReport> for RecoveryReport {
             compensated: report.compensated as u64,
             skipped: report.skipped as u64,
             failed: report.failed as u64,
+            operations: report.operations.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// What a recovery did with one incomplete wallet operation.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RecoveredOperation {
+    /// Operation (saga) ID, also stored as `saga_id` on the operation's transactions.
+    pub operation_id: String,
+    /// Kind of operation.
+    pub kind: OperationKind,
+    /// For receives, the token as submitted. `None` for other operations and
+    /// for receives started from proofs without a token.
+    ///
+    /// The token may still be spendable, so treat it as a secret.
+    pub token: Option<String>,
+    /// For receives, the Ys of the input proofs. Empty for other operations
+    /// and when the wallet no longer has a record of the inputs.
+    pub input_ys: Vec<PublicKey>,
+    /// Outcome of the recovery.
+    pub outcome: RecoveryOutcome,
+}
+
+impl fmt::Debug for RecoveredOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredOperation")
+            .field("operation_id", &self.operation_id)
+            .field("kind", &self.kind)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("input_ys", &self.input_ys)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
+impl From<cdk::wallet::RecoveredOperation> for RecoveredOperation {
+    fn from(operation: cdk::wallet::RecoveredOperation) -> Self {
+        Self {
+            operation_id: operation.operation_id.to_string(),
+            kind: operation.kind.into(),
+            token: operation.token,
+            input_ys: operation.input_ys.into_iter().map(Into::into).collect(),
+            outcome: operation.outcome.into(),
+        }
+    }
+}
+
+/// Kind of wallet operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OperationKind {
+    /// Send operation.
+    Send,
+    /// Receive operation.
+    Receive,
+    /// Swap operation.
+    Swap,
+    /// Mint operation.
+    Mint,
+    /// Melt operation.
+    Melt,
+}
+
+impl From<cdk_common::wallet::OperationKind> for OperationKind {
+    fn from(kind: cdk_common::wallet::OperationKind) -> Self {
+        match kind {
+            cdk_common::wallet::OperationKind::Send => Self::Send,
+            cdk_common::wallet::OperationKind::Receive => Self::Receive,
+            cdk_common::wallet::OperationKind::Swap => Self::Swap,
+            cdk_common::wallet::OperationKind::Mint => Self::Mint,
+            cdk_common::wallet::OperationKind::Melt => Self::Melt,
+        }
+    }
+}
+
+/// Outcome of recovering one incomplete operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum RecoveryOutcome {
+    /// The operation took effect.
+    ///
+    /// For a receive, the mint signed this operation's outputs and the wallet
+    /// stored them.
+    ///
+    /// For a swap, the inputs are spent. If the mint refused to restore the
+    /// outputs, they are not in the wallet yet and `Wallet::restore` is needed
+    /// to find them.
+    ///
+    /// For a send, the token exists. An unclaimed send stays incomplete and is
+    /// reported again by later calls. If the send was being revoked, read its
+    /// transaction status to learn how it ended.
+    Completed,
+    /// The operation did not take effect and was rolled back.
+    Compensated,
+    /// The inputs of a receive were spent, but the mint signed none of this
+    /// operation's outputs, so this operation received nothing.
+    ///
+    /// The spender can be another wallet, or another receive of the same token
+    /// by this wallet.
+    SpentElsewhere,
+    /// The result is not known yet, for example because the mint is unreachable
+    /// or a payment is pending. A later call tries again.
+    Skipped,
+    /// Recovery returned an error, which is logged.
+    Failed,
+}
+
+impl From<cdk::wallet::RecoveryOutcome> for RecoveryOutcome {
+    fn from(outcome: cdk::wallet::RecoveryOutcome) -> Self {
+        match outcome {
+            cdk::wallet::RecoveryOutcome::Completed => Self::Completed,
+            cdk::wallet::RecoveryOutcome::Compensated => Self::Compensated,
+            cdk::wallet::RecoveryOutcome::SpentElsewhere => Self::SpentElsewhere,
+            cdk::wallet::RecoveryOutcome::Skipped => Self::Skipped,
+            cdk::wallet::RecoveryOutcome::Failed => Self::Failed,
         }
     }
 }
@@ -1135,6 +1254,36 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(preimage));
+    }
+
+    #[test]
+    fn recovered_operation_keeps_token_but_redacts_it_in_debug() {
+        let token = "ffi-recovered-token-secret";
+        let operation_id = uuid::Uuid::from_u128(7);
+        let report = RecoveryReport::from(cdk::wallet::RecoveryReport {
+            compensated: 1,
+            operations: vec![cdk::wallet::RecoveredOperation {
+                operation_id,
+                kind: cdk_common::wallet::OperationKind::Receive,
+                token: Some(token.to_string()),
+                input_ys: vec![],
+                outcome: cdk::wallet::RecoveryOutcome::SpentElsewhere,
+            }],
+            ..Default::default()
+        });
+
+        assert_eq!(report.compensated, 1);
+        assert_eq!(
+            report.operations,
+            vec![RecoveredOperation {
+                operation_id: operation_id.to_string(),
+                kind: OperationKind::Receive,
+                token: Some(token.to_string()),
+                input_ys: vec![],
+                outcome: RecoveryOutcome::SpentElsewhere,
+            }]
+        );
+        assert!(!format!("{report:?}").contains(token));
     }
 
     #[test]
