@@ -153,10 +153,18 @@ impl Wallet {
     /// NUT-07 Check the state of a [`Proof`] with the mint
     #[instrument(skip(self, proofs))]
     pub async fn check_proofs_spent(&self, proofs: Proofs) -> Result<Vec<ProofState>, Error> {
+        let ys = proofs.ys()?;
         let spendable = self
             .client
-            .post_check_state(CheckStateRequest { ys: proofs.ys()? })
+            .post_check_state(CheckStateRequest { ys: ys.clone() })
             .await?;
+
+        // NUT-07 requires one state per requested Y, in request order.
+        if spendable.states.iter().map(|state| state.y).ne(ys) {
+            return Err(Error::InvalidMintResponse(
+                "Proof states do not match the requested Ys in order".to_string(),
+            ));
+        }
 
         let spent_ys: Vec<_> = spendable
             .states
