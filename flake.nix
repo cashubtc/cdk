@@ -222,15 +222,11 @@
           ./bindings/swift/rust
           ./bindings/go/rust
           ./bindings/go/uniffi.toml
+          ./bindings/python/rust
         ];
 
         cratesWithoutItestFiles = lib.fileset.unions [
-          (lib.fileset.difference ./crates (
-            lib.fileset.unions [
-              ./crates/cdk-integration-tests/tests
-              ./crates/cdk-ffi/tests
-            ]
-          ))
+          (lib.fileset.difference ./crates ./crates/cdk-integration-tests/tests)
           # crates/cdk-integration-tests/Cargo.toml declares signatory_rotation
           # explicitly via [[test]], so Cargo checks that path during manifest
           # loading; postgres-tests also compiles this target.
@@ -333,75 +329,6 @@
           cargoVendorDir = cargoVendorDirMsrv;
         };
 
-        # Independent downstream resolution avoids LDK Node 0.7's rusqlite pin.
-        # Keep these endpoints in sync with crates/cdk-sqlite/Cargo.toml.
-        # Scoped to only the crates reachable from tests/rusqlite-compat so
-        # unrelated workspace changes do not invalidate these MSRV checks.
-        rusqliteCompatFileset = lib.fileset.intersection cleanRootFileset (
-          lib.fileset.unions [
-            ./Cargo.toml
-            ./README.md
-            ./crates/cashu
-            ./crates/cdk-common
-            ./crates/cdk-sql-common
-            ./crates/cdk-sqlite
-            ./crates/cdk-prometheus
-            ./crates/cdk-http-client
-            ./tests/rusqlite-compat/Cargo.toml
-            ./tests/rusqlite-compat/src
-            ./tests/rusqlite-compat/tests
-          ]
-        );
-
-        rusqliteCompatSuites = lib.mapAttrs
-          (endpoint: config:
-            let
-              lock = builtins.fromTOML (builtins.readFile config.cargoLock);
-              sqlitePackages = builtins.filter (p: p.name == "rusqlite") lock.package;
-              args = commonCraneArgs // {
-                pname = "cdk-rusqlite-compat-${endpoint}";
-                version = "0.0.0";
-                src = lib.fileset.toSource {
-                  root = ./.;
-                  fileset = rusqliteCompatFileset;
-                };
-                cargoVendorDir = craneLibMsrv.vendorMultipleCargoDeps {
-                  cargoLockList = [ config.cargoLock ];
-                };
-                cargoExtraArgs = "--locked --manifest-path tests/rusqlite-compat/Cargo.toml";
-                # The nested workspace must use the target directory Crane caches.
-                CARGO_TARGET_DIR = "target";
-                postPatch = ''
-                  sed -i -E \
-                    -e '/^[[:space:]]*"bindings\/[^"]+",?[[:space:]]*$/d' \
-                    -e 's/,[[:space:]]*"bindings\/[^"]+"//g' \
-                    Cargo.toml
-                  cp ${config.cargoLock} tests/rusqlite-compat/Cargo.lock
-                '';
-              };
-              deps = craneLibMsrv.buildDepsOnly (args // {
-                pname = "cdk-deps-rusqlite-compat-${endpoint}";
-              });
-            in
-            assert map (p: p.version) sqlitePackages == [ config.version ];
-            {
-              inherit deps;
-              check = craneLibMsrv.cargoTest (args // {
-                cargoArtifacts = deps;
-                doInstallCargoArtifacts = false;
-              });
-            })
-          {
-            min = {
-              version = "0.31.0";
-              cargoLock = ./tests/rusqlite-compat/Cargo.lock.min;
-            };
-            max = {
-              version = "0.39.0";
-              cargoLock = ./tests/rusqlite-compat/Cargo.lock;
-            };
-          };
-
         # Musl-targeting C compiler for crates that compile bundled C code
         # (libsqlite3-sys, secp256k1-sys, aws-lc-sys, etc.)
         muslCC = if muslTarget != null then pkgs.pkgsStatic.stdenv.cc else null;
@@ -501,7 +428,7 @@
           commonCraneArgsMsrv
           // {
             pname = "cdk-deps-msrv";
-            cargoExtraArgs = "--workspace --exclude cdk-redb --exclude cdk-integration-tests --exclude cdk-ffi-dart --exclude cdk-ffi-swift --exclude cdk-ffi-kotlin --exclude cdk-cli";
+            cargoExtraArgs = "--workspace --exclude cdk-redb --exclude cdk-integration-tests --exclude cdk-ffi-dart --exclude cdk-ffi-swift --exclude cdk-ffi-kotlin --exclude cdk-ffi-python --exclude cdk-cli";
           }
         );
 
@@ -552,7 +479,7 @@
               ${lib.concatMapStringsSep "\n" (
                 args: "cargo build --profile ci ${args} --target wasm32-unknown-unknown"
               ) (builtins.attrValues wasmChecks)}
-              cargo test --profile ci -p cdk-common --lib --target wasm32-unknown-unknown --no-run
+              cargo test --profile ci -p cdk-common -p cdk-http-client --lib --target wasm32-unknown-unknown --no-run
             '';
             doCheck = false;
             doInstallCargoArtifacts = true;
@@ -590,22 +517,35 @@
         # check and its dependency layer so both resolve the same features.
         clippyAndTestCommands = cargoArgs: {
           clippy = "cargo clippy --profile ci ${cargoArgs}";
-          test = "cargo test --profile ci ${if builtins.match ".*cdk-cli.*" cargoArgs != null then "--bins" else "--lib"} ${cargoArgs}";
+          test = "cargo test --profile ci ${
+            if builtins.match ".*cdk-cli.*" cargoArgs != null then
+              "--bins"
+            else if
+              builtins.match ".*cdk-http-client.*" cargoArgs != null
+              || builtins.match ".*cdk-mint-rpc.*" cargoArgs != null
+            then
+              "--lib --tests"
+            else
+              "--lib"
+          } ${cargoArgs}";
         };
 
         prUnitTestCommands = [
           "cargo test --profile ci --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests"
+          "cargo test --profile ci --tests -p cdk-http-client"
           "cargo test --profile ci --bins -p cdk-cli"
+          "cargo test --profile ci --tests -p cdk-mint-rpc"
           "cargo test --profile ci --lib -p cdk-nostr --all-features"
         ];
 
         prFeatureTestCommands = [
           "cargo test --profile ci --lib -p cdk-sqlite --features sqlcipher"
-          "cargo test --profile ci --bins -p cdk-cli --features redb"
+          "cargo test --profile ci --bins -p cdk-cli --features sqlcipher,redb"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features mint"
           "cargo test --profile ci --lib -p cdk-sql-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-sql-common --no-default-features --features mint"
+          "cargo test --profile ci --lib -p cdk-sql-common --features prometheus"
         ];
         prFeatureCheckCommand = "cargo check --profile ci -p cdk-mintd --features redis";
 
@@ -642,7 +582,8 @@
             '';
             postgres-tests = mkDepsCiLayer "postgres-tests" ''
               cargo clippy --profile ci -p cdk-postgres
-              cargo test --profile ci -p cdk-postgres --no-run
+              cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus
+              cargo test --profile ci -p cdk-postgres --features prometheus --no-run
               cargo test --profile ci -p cdk-integration-tests --test signatory_rotation --no-run
             '';
             doc-tests = mkDepsCiLayer "doc-tests" ''
@@ -652,7 +593,7 @@
               cargo build --profile ci ${examplesCargoArgs}
             '';
             ffi = mkDepsCiLayer "ffi" ''
-              cargo build --profile ci -p cdk-ffi --bins --lib
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
               cargo build --profile ci -p cdk-ffi-dart --bins --lib
               cargo build --profile ci -p cdk-ffi-kotlin --bins --lib
               cargo build --profile ci -p cdk-ffi-go --lib
@@ -796,19 +737,26 @@
               cargo doc --profile ci --no-deps \
                 -p cashu \
                 -p cdk-common \
+                -p cdk-http-client \
                 -p cdk-sql-common \
                 -p cdk \
                 -p cdk-redb \
                 -p cdk-sqlite \
+                -p cdk-postgres \
+                -p cdk-supabase \
                 -p cdk-axum \
+                -p cdk-bdk \
                 -p cdk-cln \
                 -p cdk-lnd \
+                -p cdk-ldk-node \
                 -p cdk-fake-wallet \
                 -p cdk-mint-rpc \
                 -p cdk-payment-processor \
+                -p cdk-prometheus \
                 -p cdk-signatory \
                 -p cdk-cli \
                 -p cdk-mintd
+              cargo doc --profile ci --no-deps -p cdk-nostr --all-features
             '';
             doCheck = false;
             installPhaseCommand = "mkdir -p $out";
@@ -820,55 +768,48 @@
         # Language binding derivations
         # ========================================
 
-        # Python FFI bindings: builds cdk-ffi cdylib + generates Python module
-        pythonBindings = craneLib.mkCargoDerivation (
+        # Python package bindings: builds cdk-ffi-python cdylib + generates Python module
+        cdkFfiPython = craneLib.mkCargoDerivation (
           commonCraneArgs
           // {
-            pname = "cdk-python-bindings";
+            pname = "cdk-ffi-python";
             CARGO_PROFILE = "ci";
             cargoArtifacts = ciDepsLayers.ffi;
             buildPhaseCargoCommand = ''
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
 
-              # Build both libcdk_ffi and uniffi-bindgen in one ci-profile pass
-              cargo build --profile ci -p cdk-ffi --bins --lib
+              # Build both libcdk_ffi_python and uniffi-bindgen-python in one ci-profile pass
+              cargo build --profile ci -p cdk-ffi-python --bins --lib
+
+              CDK_FFI_LIB="target/ci/libcdk_ffi_python.$LIB_EXT"
+              if [ ! -f "$CDK_FFI_LIB" ]; then
+                echo "ERROR: Could not find $CDK_FFI_LIB"
+                ls -la target/ci/libcdk_ffi* || true
+                exit 1
+              fi
 
               # Generate Python bindings without recompiling in debug mode
-              ./target/ci/uniffi-bindgen generate \
-                --library "target/ci/libcdk_ffi.$LIB_EXT" \
+              ./target/ci/uniffi-bindgen-python generate \
+                --library "$CDK_FFI_LIB" \
                 --language python \
-                --out-dir target/bindings/python \
+                --out-dir target/python-package-bindings \
                 --no-format
+
+              if ! grep -q "class Wallet" target/python-package-bindings/cdk_ffi.py; then
+                echo "ERROR: uniffi-bindgen-python produced no usable bindings"
+                exit 1
+              fi
             '';
             doCheck = false;
             installPhaseCommand = ''
               LIB_EXT="${if isDarwin then "dylib" else "so"}"
               mkdir -p $out
-              cp target/bindings/python/*.py $out/
-              cp "target/ci/libcdk_ffi.$LIB_EXT" $out/
+              cp target/python-package-bindings/cdk_ffi.py $out/
+              cp "target/ci/libcdk_ffi_python.$LIB_EXT" $out/
             '';
             doInstallCargoArtifacts = false;
           }
         );
-
-        # Offline FFI Python tests (reuses cached pythonBindings without rebuilding Rust)
-        ffiTests =
-          pkgs.runCommand "cdk-ffi-tests"
-            {
-              nativeBuildInputs = [ pkgs.python3 ];
-            }
-            ''
-              mkdir -p work/target/bindings/python work/crates/cdk-ffi
-              cp -r ${pythonBindings}/* work/target/bindings/python/
-              chmod -R u+w work/target/bindings/python
-              cp -r ${./crates/cdk-ffi/tests} work/crates/cdk-ffi/tests
-              cd work
-              python3 crates/cdk-ffi/tests/test_transactions.py
-              python3 crates/cdk-ffi/tests/test_kvstore.py
-              python3 crates/cdk-ffi/tests/test_rate_limit.py
-              python3 crates/cdk-ffi/tests/test_payment_request.py
-              mkdir -p $out
-            '';
 
         # Dart FFI bindings: builds cdk-ffi-dart cdylib + generates Dart source
         dartBindings = craneLib.mkCargoDerivation (
@@ -1082,12 +1023,14 @@
             "-p cdk-sql-common"
             "-p cdk-sql-common --no-default-features --features wallet"
             "-p cdk-sql-common --no-default-features --features mint"
+            "-p cdk-sql-common --features prometheus"
             "-p cdk-redb"
             "-p cdk-sqlite"
             "-p cdk-sqlite --features sqlcipher"
             "-p cdk-cli"
             "-p cdk-cli --features sqlcipher"
             "-p cdk-cli --features redb"
+            "-p cdk-cli --features sqlcipher,redb"
           ];
 
           "lightning-and-api" = [
@@ -1100,6 +1043,7 @@
             "-p cdk-fake-wallet -p cdk-http-client --no-default-features --features cdk-http-client/bitreq"
             "-p cdk-payment-processor"
             "-p cdk-ldk-node"
+            "-p cdk-nostr --all-features"
             "-p cdk-nostr -p cdk-http-client --no-default-features --features cdk-nostr/npubcash,cdk-http-client/bitreq"
           ];
 
@@ -1107,6 +1051,8 @@
             "-p cdk-mintd"
             "-p cdk-mintd --features redis"
             "-p cdk-mintd --features sqlcipher"
+            "-p cdk-mintd --features prometheus"
+            "-p cdk-mintd --features ldk-node"
             "-p cdk-signatory"
             "-p cdk-mint-rpc"
             "-p cdk-prometheus"
@@ -1152,6 +1098,8 @@
           "cdk" = "-p cdk";
           "cdk-no-default" = "-p cdk --no-default-features";
           "cdk-wallet" = "-p cdk --no-default-features --features wallet";
+          "cdk-mint" = "-p cdk --no-default-features --features mint";
+          "cdk-common" = "-p cdk-common";
         };
 
         # wasm-bindgen refuses a CLI built for a different schema version, and
@@ -1197,7 +1145,7 @@
             pname = "cdk-wasm-tests";
             CARGO_PROFILE = "ci";
             cargoArtifacts = workspaceDepsWasm;
-            cargoExtraArgs = "-p cdk-common --target wasm32-unknown-unknown";
+            cargoExtraArgs = "-p cdk-common -p cdk-http-client --target wasm32-unknown-unknown";
             cargoTestExtraArgs = "--lib";
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -1231,9 +1179,11 @@
             buf
             nixpkgs-fmt
             typos
+            actionlint
             tokei
 
             cargo-outdated
+            cargo-deny
             cargo-mutants
             cargo-fuzz
             cargo-nextest
@@ -1574,7 +1524,7 @@
         # Helper to build a statically-linked binary package (Linux only)
         # bin: the cargo binary name (e.g. "cdk-mintd")
         # name: the output binary name prefix (e.g. "cdk-mintd-ldk")
-        # cargoExtraArgs: additional cargo args (e.g. "--bin cdk-mintd --features ldk-node")
+        # cargoExtraArgs: additional cargo args (e.g. "-p cdk-mintd --bin cdk-mintd --features ldk-node")
         staticVersion = if commonCraneArgsStatic != null then commonCraneArgsStatic.version else version;
         mkStaticPackage =
           if muslTarget != null then
@@ -1614,7 +1564,7 @@
         # A postFixup safety net rewrites any remaining Nix store refs to system paths.
         # bin: the cargo binary name (e.g. "cdk-mintd")
         # name: the output binary name prefix (e.g. "cdk-mintd-ldk")
-        # cargoExtraArgs: additional cargo args (e.g. "--bin cdk-mintd --features ldk-node")
+        # cargoExtraArgs: additional cargo args (e.g. "-p cdk-mintd --bin cdk-mintd --features ldk-node")
         mkDarwinPackage =
           { bin
           , name
@@ -1802,13 +1752,13 @@
               {
                 bin = "cdk-mintd";
                 name = "cdk-mintd";
-                cargoExtraArgs = "--bin cdk-mintd --features postgres,prometheus,redis";
+                cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features postgres,prometheus,redis";
               }
           else
             mkDarwinPackage {
               bin = "cdk-mintd";
               name = "cdk-mintd";
-              cargoExtraArgs = "--bin cdk-mintd --features postgres,prometheus,redis";
+              cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features postgres,prometheus,redis";
             };
       in
       {
@@ -1823,7 +1773,7 @@
           deps-wasm = workspaceDepsWasm;
           examples = examplesPackage;
           # Language bindings (cached cdylib + uniffi codegen)
-          python-bindings = pythonBindings;
+          cdk-ffi-python = cdkFfiPython;
           dart-bindings = dartBindings;
           kotlin-bindings = kotlinBindings;
           go-bindings = goBindings;
@@ -1843,13 +1793,13 @@
           cdk-mintd-ldk-static = mkStaticPackage {
             bin = "cdk-mintd";
             name = "cdk-mintd-ldk";
-            cargoExtraArgs = "--bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
+            cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
           };
 
           cdk-cli-static = mkStaticPackage {
             bin = "cdk-cli";
             name = "cdk-cli";
-            cargoExtraArgs = "--bin cdk-cli";
+            cargoExtraArgs = "-p cdk-cli --bin cdk-cli";
           };
         }
         # macOS release binary packages (dynamically linked, Apple Silicon only)
@@ -1859,13 +1809,13 @@
           cdk-mintd-ldk-darwin = mkDarwinPackage {
             bin = "cdk-mintd";
             name = "cdk-mintd-ldk";
-            cargoExtraArgs = "--bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
+            cargoExtraArgs = "-p cdk-mintd --bin cdk-mintd --features ldk-node,postgres,prometheus,redis";
           };
 
           cdk-cli-darwin = mkDarwinPackage {
             bin = "cdk-cli";
             name = "cdk-cli";
-            cargoExtraArgs = "--bin cdk-cli";
+            cargoExtraArgs = "-p cdk-cli --bin cdk-cli";
           };
         }
         # Integration test harness binaries (pre-built for CI)
@@ -1883,12 +1833,9 @@
             })
             exampleChecks
         ))
-        # Per-check dependency layers (`deps-ci-<check>`) and rusqlite-compat deps for cache pushes
-        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers
-        // lib.mapAttrs' (endpoint: suite: lib.nameValuePair "deps-rusqlite-compat-${endpoint}" suite.deps) rusqliteCompatSuites;
+        # Per-check dependency layers (`deps-ci-<check>`) for cache pushes
+        // lib.mapAttrs' (name: layer: lib.nameValuePair "deps-ci-${name}" layer) ciDepsLayers;
         checks =
-          lib.mapAttrs' (endpoint: suite: lib.nameValuePair "rusqlite-compat-${endpoint}" suite.check) rusqliteCompatSuites
-          //
           # Generate clippy + test checks from clippyAndTestChecks attrset
           (builtins.mapAttrs (name: args: mkClippyAndTest name args) clippyAndTestChecks)
           # Generate MSRV build checks (prefixed with msrv-)
@@ -1959,9 +1906,6 @@
 
             # Strict docs check
             strict-docs = strictDocs;
-
-            # FFI Python tests
-            ffi-tests = ffiTests;
           }
           # Tests that need a live PostgreSQL server. The server runs inside the
           # build sandbox, whose private network namespace keeps its fixed port
@@ -1979,8 +1923,9 @@
                 CDK_MINTD_DATABASE_URL = "postgresql://${postgresConf.pgUser}:${postgresConf.pgPassword}@localhost:${postgresConf.pgPort}/${postgresConf.pgDatabase}";
                 buildPhaseCargoCommand = ''
                   cargo clippy --profile ci -p cdk-postgres -- -D warnings
+                  cargo clippy --profile ci -p cdk-postgres --all-targets --features prometheus -- -D warnings
                   start-postgres
-                  cargo test --profile ci -p cdk-postgres -- --test-threads 8
+                  cargo test --profile ci -p cdk-postgres --features prometheus -- --test-threads 8
                   cargo test --profile ci -p cdk-integration-tests --test signatory_rotation
                   stop-postgres
                 '';
@@ -2101,12 +2046,20 @@
                   + pgShellHook
                   + ''
                     echo "FFI development shell"
-                    echo "  just ffi-test        - Run Python FFI tests"
+                    echo "  just binding-python  - Build the Python wheel"
+                    echo "  just test-python     - Test the Python wheel (alias: just ffi-test)"
                     echo "  just ffi-dev-python  - Launch Python REPL with CDK FFI"
                   '';
                 buildInputs = baseBuildInputs ++ [
                   stable_toolchain
-                  pkgs.python3
+                  (pkgs.python3.withPackages (ps: [
+                    ps.build
+                    ps.pip
+                    ps.pytest
+                    ps.pytest-asyncio
+                    ps.setuptools
+                    ps.wheel
+                  ]))
                 ];
                 inherit nativeBuildInputs;
               }
@@ -2156,7 +2109,39 @@
                 androidSdk = androidComposition.androidsdk;
                 ndkHome = "${androidSdk}/libexec/android-sdk/ndk/27.0.12077973";
                 toolchainBin = "${ndkHome}/toolchains/llvm/prebuilt/linux-x86_64/bin";
-                androidRustFlags = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384";
+                androidRustFlags = builtins.concatStringsSep " " [
+                  "-C link-arg=-Wl,-z,max-page-size=16384"
+                  "-C link-arg=-Wl,-z,common-page-size=16384"
+                  "-C link-arg=-Wl,--gc-sections"
+                  "-C link-arg=-Wl,--icf=safe"
+                  "-C link-arg=-Wl,--as-needed"
+                  "-C link-arg=-Wl,-O2"
+                  "-C link-arg=-Wl,--exclude-libs,ALL"
+                  "-C link-arg=-Wl,--pack-dyn-relocs=android"
+                  "-C llvm-args=-enable-machine-outliner=never"
+                ];
+                sqliteFlags = builtins.concatStringsSep " " [
+                  "-USQLITE_ENABLE_FTS3"
+                  "-USQLITE_ENABLE_FTS3_PARENTHESIS"
+                  "-USQLITE_ENABLE_FTS5"
+                  "-USQLITE_ENABLE_RTREE"
+                  "-USQLITE_ENABLE_DBSTAT_VTAB"
+                  "-USQLITE_ENABLE_STAT2"
+                  "-USQLITE_ENABLE_STAT4"
+                  "-USQLITE_SOUNDEX"
+                  "-USQLITE_ENABLE_LOAD_EXTENSION"
+                  "-USQLITE_ENABLE_JSON1"
+                  "-USQLITE_ENABLE_COLUMN_METADATA"
+                  "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
+                  "-DSQLITE_OMIT_LOAD_EXTENSION"
+                  "-DSQLITE_OMIT_DEPRECATED"
+                  "-DSQLITE_OMIT_UTF16"
+                  "-DSQLITE_OMIT_PROGRESS_CALLBACK"
+                  "-DSQLITE_OMIT_DECLTYPE"
+                  "-DSQLITE_OMIT_TRACE"
+                  "-DSQLITE_OMIT_JSON"
+                  "-DSQLITE_OMIT_SHARED_CACHE"
+                ];
                 buildToolchain = pkgs.rust-bin.stable."1.100.1".default.override {
                   targets = [
                     "aarch64-linux-android"
@@ -2174,6 +2159,7 @@
                 ];
                 ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
                 ANDROID_NDK_HOME = ndkHome;
+                LIBSQLITE3_FLAGS = sqliteFlags;
                 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${toolchainBin}/aarch64-linux-android24-clang";
                 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER = "${toolchainBin}/armv7a-linux-androideabi24-clang";
                 CARGO_TARGET_I686_LINUX_ANDROID_LINKER = "${toolchainBin}/i686-linux-android24-clang";

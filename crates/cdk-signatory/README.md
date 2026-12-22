@@ -83,6 +83,7 @@ Common options:
 | `--enable-logging` | Enable tracing output | `false` |
 | `--log-level` | Log level when logging is enabled | `debug` |
 | `--keyset-refresh-interval-ms` | How often to reload keysets from the shared database; `0` disables it | `0` |
+| `--rotation-interval-secs` | Age at which an active keyset rotates automatically; `0` disables it | `0` |
 
 `--units` can be repeated to support multiple units. `max_order` controls the generated powers-of-two
 amounts, from `2^0` through `2^(max_order - 1)`.

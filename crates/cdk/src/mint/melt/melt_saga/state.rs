@@ -35,6 +35,9 @@ pub struct SetupComplete {
 pub struct PaymentConfirmed {
     pub quote: MeltQuote,
     pub payment_result: MakePaymentResponse,
+    /// True when `persist_paid_payment` persisted `MeltSagaState::Finalizing`
+    /// with the payment result's finalization data.
+    pub finalization_persisted: bool,
 }
 
 /// Result of attempting internal settlement for a melt operation.

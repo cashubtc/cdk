@@ -110,6 +110,9 @@ pub struct MintInfo {
     /// max length the mint accepts for any array in a request
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_array_length: Option<u64>,
+    /// `true` if the mint's ecash is not backed by real funds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demo: Option<bool>,
 }
 
 impl MintInfo {
@@ -228,6 +231,14 @@ impl MintInfo {
     pub fn max_array_length(self, max_array_length: u64) -> Self {
         Self {
             max_array_length: Some(max_array_length),
+            ..self
+        }
+    }
+
+    /// Set demo
+    pub fn demo(self, demo: bool) -> Self {
+        Self {
+            demo: Some(demo),
             ..self
         }
     }
@@ -788,6 +799,18 @@ mod tests {
     }
 
     #[test]
+    fn mint_info_demo_is_omitted_unless_set() {
+        let info = MintInfo::new();
+        assert_eq!(info.demo, None);
+        assert!(!serde_json::to_string(&info).unwrap().contains("demo"));
+
+        let json = serde_json::to_string(&info.demo(true)).unwrap();
+        assert!(json.contains(r#""demo":true"#));
+        let parsed: MintInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.demo, Some(true));
+    }
+
+    #[test]
     fn mint_info_auth_helpers_return_configured_values() {
         let clear_endpoint = ProtectedEndpoint::new(Method::Get, RoutePath::Swap);
         let blind_endpoint = ProtectedEndpoint::new(
@@ -894,5 +917,51 @@ mod tests {
         let supported_units = info.supported_units();
         assert!(supported_units.contains(&&CurrencyUnit::Eur));
         assert!(supported_units.contains(&&CurrencyUnit::Usd));
+    }
+
+    #[test]
+    fn test_mint_info_ignores_unknown_top_level_and_method_options() {
+        let mint_info_str = r#"{
+            "name": "Future Mint",
+            "demo": true,
+            "nuts": {
+                "4": {
+                    "methods": [
+                        {
+                            "method": "bolt11",
+                            "unit": "sat",
+                            "network": "signet",
+                            "options": { "network": "signet" }
+                        }
+                    ],
+                    "disabled": false
+                },
+                "5": {
+                    "methods": [
+                        {
+                            "method": "bolt11",
+                            "unit": "sat",
+                            "network": "signet",
+                            "options": { "network": "signet" }
+                        },
+                        {
+                            "method": "onchain",
+                            "unit": "sat",
+                            "options": {}
+                        }
+                    ],
+                    "disabled": false
+                },
+                "99": { "supported": true }
+            }
+        }"#;
+
+        let info: MintInfo = serde_json::from_str(mint_info_str).unwrap();
+        assert_eq!(info.name.as_deref(), Some("Future Mint"));
+        assert_eq!(info.nuts.nut04.methods.len(), 1);
+        assert_eq!(info.nuts.nut05.methods.len(), 2);
+        assert_eq!(info.nuts.nut04.methods[0].options, None);
+        assert_eq!(info.nuts.nut05.methods[0].options, None);
+        assert_eq!(info.nuts.nut05.methods[1].options, None);
     }
 }

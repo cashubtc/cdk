@@ -6,6 +6,48 @@ use prometheus::{HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 /// Global metrics instance
 pub static METRICS: std::sync::LazyLock<CdkMetrics> = std::sync::LazyLock::new(CdkMetrics::default);
 
+/// Bounded database backend label for connection cleanup metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbBackend {
+    /// PostgreSQL backend.
+    Postgres,
+    /// SQLite backend.
+    Sqlite,
+}
+
+impl DbBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+/// Bounded reasons for discarding a dirty database connection from the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbDiscardReason {
+    /// The cleanup deadline elapsed.
+    Timeout,
+    /// The database rejected rollback or its connection was lost.
+    RollbackError,
+    /// No runtime was available to schedule cleanup.
+    RuntimeUnavailable,
+    /// The runtime cancelled the cleanup task before completion.
+    TaskCancelled,
+}
+
+impl DbDiscardReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::RollbackError => "rollback_error",
+            Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::TaskCancelled => "task_cancelled",
+        }
+    }
+}
+
 /// RAII guard for recording mint operation metrics.
 ///
 /// The guard increments the in-flight gauge when it is created, records the
@@ -72,6 +114,8 @@ pub struct CdkMetrics {
     db_operations_total: IntCounter,
     db_operation_duration: HistogramVec,
     db_connections_active: IntGauge,
+    db_connection_cleanup_total: IntCounterVec,
+    db_connections_discarded_total: IntCounterVec,
 
     // Error metrics
     errors_total: IntCounter,
@@ -104,6 +148,23 @@ impl CdkMetrics {
         let (db_operations_total, db_operation_duration, db_connections_active) =
             Self::create_db_metrics(&registry)?;
 
+        let db_connection_cleanup_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "cdk_db_connection_cleanup_total",
+                "Connection cleanup outcomes",
+            ),
+            &["backend", "outcome"],
+        )?;
+        registry.register(Box::new(db_connection_cleanup_total.clone()))?;
+        let db_connections_discarded_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "cdk_db_connections_discarded_total",
+                "Connections discarded after unsuccessful cleanup",
+            ),
+            &["backend", "reason"],
+        )?;
+        registry.register(Box::new(db_connections_discarded_total.clone()))?;
+
         // Create and register error metrics
         let errors_total = Self::create_error_metrics(&registry)?;
 
@@ -123,11 +184,33 @@ impl CdkMetrics {
             db_operations_total,
             db_operation_duration,
             db_connections_active,
+            db_connection_cleanup_total,
+            db_connections_discarded_total,
             errors_total,
             mint_operations_total,
             mint_in_flight_requests,
             mint_operation_duration,
         })
+    }
+
+    /// Record a cleanup whose rollback returned the connection to the pool.
+    pub fn record_db_connection_rolled_back(&self, backend: DbBackend) {
+        self.db_connection_cleanup_total
+            .with_label_values(&[backend.as_str(), "rolled_back"])
+            .inc();
+    }
+
+    /// Record a cleanup that discarded its connection, as both a cleanup
+    /// outcome and a disposal.
+    pub fn record_db_connection_discarded(&self, backend: DbBackend, reason: DbDiscardReason) {
+        let backend = backend.as_str();
+        let reason = reason.as_str();
+        self.db_connection_cleanup_total
+            .with_label_values(&[backend, reason])
+            .inc();
+        self.db_connections_discarded_total
+            .with_label_values(&[backend, reason])
+            .inc();
     }
 
     /// Create and register HTTP metrics
@@ -445,7 +528,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
 
-    use super::{MintMetricGuard, METRICS};
+    use super::{DbBackend, DbDiscardReason, MintMetricGuard, METRICS};
 
     static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -578,5 +661,30 @@ mod tests {
         assert_eq!(payments.get(), payments_before + 1);
         assert_eq!(amount.get_sample_count(), amount_count_before + 1);
         assert_eq!(fee.get_sample_count(), fee_count_before + 1);
+    }
+
+    #[test]
+    fn db_connection_cleanup_metrics_record_typed_labels() {
+        let _lock = metrics_lock();
+        let rolled_back = METRICS
+            .db_connection_cleanup_total
+            .with_label_values(&["postgres", "rolled_back"]);
+        let timeout_cleanup = METRICS
+            .db_connection_cleanup_total
+            .with_label_values(&["sqlite", "timeout"]);
+        let timeout_discarded = METRICS
+            .db_connections_discarded_total
+            .with_label_values(&["sqlite", "timeout"]);
+
+        let rolled_back_before = rolled_back.get();
+        let timeout_cleanup_before = timeout_cleanup.get();
+        let timeout_discarded_before = timeout_discarded.get();
+
+        METRICS.record_db_connection_rolled_back(DbBackend::Postgres);
+        METRICS.record_db_connection_discarded(DbBackend::Sqlite, DbDiscardReason::Timeout);
+
+        assert_eq!(rolled_back.get(), rolled_back_before + 1);
+        assert_eq!(timeout_cleanup.get(), timeout_cleanup_before + 1);
+        assert_eq!(timeout_discarded.get(), timeout_discarded_before + 1);
     }
 }

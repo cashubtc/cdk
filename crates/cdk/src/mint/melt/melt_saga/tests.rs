@@ -5359,3 +5359,420 @@ async fn test_different_lookup_ids_allow_concurrent_pending() {
 
     // SUCCESS: Different lookup_ids allow concurrent pending!
 }
+
+/// Payment backend that returns `Pending` from `make_payment` and `Paid` with
+/// an msat `total_spent` from `check_outgoing_payment`, exercising unit
+/// conversion in `MeltSaga<PaymentConfirmed>::finalize`.
+struct MsatVerifiedPaidBackend {
+    inner: cdk_fake_wallet::FakeWallet,
+    spent_msat: u64,
+    payment_proof: String,
+}
+
+impl MsatVerifiedPaidBackend {
+    fn new(spent_msat: u64, payment_proof: &str) -> Self {
+        let fee_reserve = crate::types::FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 1.0,
+        };
+        Self {
+            inner: cdk_fake_wallet::FakeWallet::new(
+                fee_reserve,
+                std::collections::HashMap::default(),
+                std::collections::HashSet::default(),
+                2,
+                CurrencyUnit::Sat,
+            ),
+            spent_msat,
+            payment_proof: payment_proof.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl cdk_common::payment::MintPayment for MsatVerifiedPaidBackend {
+    type Err = cdk_common::payment::Error;
+
+    async fn get_settings(&self) -> Result<cdk_common::payment::SettingsResponse, Self::Err> {
+        self.inner.get_settings().await
+    }
+
+    async fn create_incoming_payment_request(
+        &self,
+        options: cdk_common::payment::IncomingPaymentOptions,
+    ) -> Result<cdk_common::payment::CreateIncomingPaymentResponse, Self::Err> {
+        self.inner.create_incoming_payment_request(options).await
+    }
+
+    async fn get_payment_quote(
+        &self,
+        unit: &CurrencyUnit,
+        options: cdk_common::payment::OutgoingPaymentOptions,
+    ) -> Result<cdk_common::payment::PaymentQuoteResponse, Self::Err> {
+        self.inner.get_payment_quote(unit, options).await
+    }
+
+    async fn make_payment(
+        &self,
+        unit: &CurrencyUnit,
+        options: cdk_common::payment::OutgoingPaymentOptions,
+    ) -> Result<cdk_common::payment::MakePaymentResponse, Self::Err> {
+        let mut response = self.inner.make_payment(unit, options).await?;
+        response.status = MeltQuoteState::Pending;
+        response.payment_proof = None;
+        response.total_spent = Amount::new(0, CurrencyUnit::Sat);
+        Ok(response)
+    }
+
+    async fn wait_payment_event(
+        &self,
+    ) -> Result<
+        std::pin::Pin<Box<dyn futures::Stream<Item = cdk_common::payment::Event> + Send>>,
+        Self::Err,
+    > {
+        Ok(Box::pin(futures::stream::pending()))
+    }
+
+    fn is_payment_event_stream_active(&self) -> bool {
+        false
+    }
+
+    fn cancel_payment_event_stream(&self) {}
+
+    async fn check_incoming_payment_status(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+    ) -> Result<Vec<cdk_common::payment::WaitPaymentResponse>, Self::Err> {
+        self.inner
+            .check_incoming_payment_status(payment_identifier)
+            .await
+    }
+
+    async fn check_outgoing_payment(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+    ) -> Result<cdk_common::payment::MakePaymentResponse, Self::Err> {
+        let mut response = self
+            .inner
+            .check_outgoing_payment(payment_identifier)
+            .await?;
+        response.status = MeltQuoteState::Paid;
+        response.total_spent = Amount::new(self.spent_msat, CurrencyUnit::Msat);
+        response.payment_proof = Some(self.payment_proof.clone());
+        Ok(response)
+    }
+}
+
+async fn create_test_mint_with_backend(
+    backend: std::sync::Arc<
+        dyn cdk_common::payment::MintPayment<Err = cdk_common::payment::Error> + Send + Sync,
+    >,
+) -> std::sync::Arc<crate::mint::Mint> {
+    let db = std::sync::Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mut mint_builder = crate::mint::MintBuilder::new(db.clone());
+    mint_builder
+        .add_payment_processor(
+            CurrencyUnit::Sat,
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            crate::mint::MintMeltLimits::new(1, 10_000),
+            backend,
+        )
+        .await
+        .unwrap();
+
+    let mnemonic = bip39::Mnemonic::generate(12).unwrap();
+    let mint = mint_builder
+        .with_name("test mint".to_string())
+        .with_description("test mint".to_string())
+        .with_urls(vec!["https://test-mint".to_string()])
+        .build_with_seed(db, &mnemonic.to_seed_normalized(""))
+        .await
+        .unwrap();
+
+    mint.set_quote_ttl(crate::types::QuoteTTL::new(10_000, 10_000))
+        .await
+        .unwrap();
+    mint.start().await.unwrap();
+    mint
+}
+
+#[tokio::test]
+async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() {
+    let mint = create_test_mint().await.unwrap();
+
+    // Case 1: Normal external paid melt stores exact finalization data during
+    // make_payment and completes cleanly through finalize.
+    let proofs = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(9_000)).await;
+    let melt_request = create_test_melt_request(&proofs, &quote);
+
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let setup_saga = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .unwrap();
+    let operation_id = setup_saga.operation_id;
+
+    let (payment_saga, decision) = setup_saga
+        .attempt_internal_settlement(&melt_request)
+        .await
+        .unwrap();
+    let PaymentOutcome::Confirmed(confirmed_saga) =
+        payment_saga.make_payment(decision).await.unwrap()
+    else {
+        panic!("Expected Confirmed outcome");
+    };
+
+    assert!(confirmed_saga.state_data.finalization_persisted);
+    let expected_handoff = MeltFinalizationData {
+        total_spent: confirmed_saga.state_data.payment_result.total_spent.clone(),
+        payment_lookup_id: confirmed_saga
+            .state_data
+            .payment_result
+            .payment_lookup_id
+            .clone(),
+        payment_proof: confirmed_saga
+            .state_data
+            .payment_result
+            .payment_proof
+            .clone(),
+    };
+    let stored_saga = assert_saga_exists(&mint, &operation_id).await;
+    assert_eq!(
+        stored_saga.state,
+        SagaStateEnum::Melt(MeltSagaState::Finalizing)
+    );
+    assert_eq!(stored_saga.finalization_data, Some(expected_handoff));
+
+    let response = confirmed_saga.finalize().await.unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_saga_not_exists(&mint, &operation_id).await;
+    assert_proofs_state(&mint, &input_ys, Some(State::Spent)).await;
+
+    // Case 2: When total_spent is already in the quote unit, finalize skips
+    // rewriting the persisted finalization handoff before finalize_melt_quote.
+    let proofs2 = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
+    let quote2 = create_test_melt_quote(&mint, Amount::from(9_000)).await;
+    let melt_request2 = create_test_melt_request(&proofs2, &quote2);
+
+    let verification2 = mint.verify_inputs(melt_request2.inputs()).await.unwrap();
+    let setup_saga2 = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt(
+        &melt_request2,
+        verification2,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .unwrap();
+    let operation_id2 = setup_saga2.operation_id;
+
+    let (payment_saga2, decision2) = setup_saga2
+        .attempt_internal_settlement(&melt_request2)
+        .await
+        .unwrap();
+    let PaymentOutcome::Confirmed(confirmed_saga2) =
+        payment_saga2.make_payment(decision2).await.unwrap()
+    else {
+        panic!("Expected Confirmed outcome");
+    };
+    assert!(confirmed_saga2.state_data.finalization_persisted);
+
+    // Replace the stored handoff with a sentinel and mark the quote Paid with a
+    // conflicting proof (keeping melt_lock intact) so finalize_melt_quote stops
+    // with PaidQuote without deleting the saga.
+    let sentinel = MeltFinalizationData {
+        total_spent: confirmed_saga2
+            .state_data
+            .payment_result
+            .total_spent
+            .clone(),
+        payment_lookup_id: confirmed_saga2
+            .state_data
+            .payment_result
+            .payment_lookup_id
+            .clone(),
+        payment_proof: Some("sentinel-handoff".to_string()),
+    };
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    let mut stored_saga2 = tx
+        .get_saga_for_update(&operation_id2)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.update_acquired_saga_with_finalization_data(
+        &mut stored_saga2,
+        SagaStateEnum::Melt(MeltSagaState::Finalizing),
+        Some(&sentinel),
+    )
+    .await
+    .unwrap();
+    let mut stored_quote2 = tx.get_melt_quote(&quote2.id).await.unwrap().unwrap();
+    tx.update_melt_quote_state(
+        &mut stored_quote2,
+        MeltQuoteState::Paid,
+        Some("conflicting-proof".to_string()),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        confirmed_saga2.finalize().await,
+        Err(crate::Error::PaidQuote)
+    ));
+    let saga_after = assert_saga_exists(&mint, &operation_id2).await;
+    assert_eq!(saga_after.finalization_data, Some(sentinel));
+}
+
+#[tokio::test]
+async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_converted() {
+    let backend = std::sync::Arc::new(MsatVerifiedPaidBackend::new(
+        1_000_001,
+        "converted-preimage",
+    ));
+    let mint = create_test_mint_with_backend(backend).await;
+
+    // Case 1: Backend returns Paid via status verification with total_spent in
+    // msat on a sat quote. persist_paid_payment stores the raw msat value, and
+    // finalize rewrites the handoff with the converted sat amount.
+    let proofs = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(1_000_000)).await;
+    let melt_request = create_test_melt_request(&proofs, &quote);
+
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let setup_saga = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .unwrap();
+    let operation_id = setup_saga.operation_id;
+
+    let (payment_saga, decision) = setup_saga
+        .attempt_internal_settlement(&melt_request)
+        .await
+        .unwrap();
+    let PaymentOutcome::Confirmed(confirmed_saga) =
+        payment_saga.make_payment(decision).await.unwrap()
+    else {
+        panic!("Expected Confirmed outcome");
+    };
+    assert!(confirmed_saga.state_data.finalization_persisted);
+
+    let payment_lookup_id = confirmed_saga
+        .state_data
+        .payment_result
+        .payment_lookup_id
+        .clone();
+    let saga_before_finalize = assert_saga_exists(&mint, &operation_id).await;
+    assert_eq!(
+        saga_before_finalize.state,
+        SagaStateEnum::Melt(MeltSagaState::Finalizing)
+    );
+    assert_eq!(
+        saga_before_finalize.finalization_data,
+        Some(MeltFinalizationData {
+            total_spent: Amount::new(1_000_001, CurrencyUnit::Msat),
+            payment_lookup_id: payment_lookup_id.clone(),
+            payment_proof: Some("converted-preimage".to_string()),
+        })
+    );
+
+    // Halt inside finalize_melt_quote (without deleting the saga) so we can
+    // inspect the rewritten finalization_data persisted by finalize().
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    let mut stored_quote = tx.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    tx.update_melt_quote_state(
+        &mut stored_quote,
+        MeltQuoteState::Paid,
+        Some("conflicting-proof".to_string()),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        confirmed_saga.finalize().await,
+        Err(crate::Error::PaidQuote)
+    ));
+    let saga_after_finalize = assert_saga_exists(&mint, &operation_id).await;
+    assert_eq!(
+        saga_after_finalize.finalization_data,
+        Some(MeltFinalizationData {
+            total_spent: Amount::new(1_001, CurrencyUnit::Sat),
+            payment_lookup_id,
+            payment_proof: Some("converted-preimage".to_string()),
+        })
+    );
+
+    // Case 2: End-to-end finalize succeeds with converted total_spent and
+    // returns change calculated from 1_001 sat (10_000 - 1_001 = 8_999 sat).
+    let proofs2 = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
+    let input_ys2 = proofs2.ys().unwrap();
+    let quote2 = create_test_melt_quote(&mint, Amount::from(1_000_000)).await;
+    let (change_outputs, _) =
+        crate::test_helpers::mint::create_test_blinded_messages(&mint, Amount::from(16_383))
+            .await
+            .unwrap();
+    let melt_request2 = MeltRequest::new(quote2.id.clone(), proofs2, Some(change_outputs));
+
+    let verification2 = mint.verify_inputs(melt_request2.inputs()).await.unwrap();
+    let setup_saga2 = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt(
+        &melt_request2,
+        verification2,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+    )
+    .await
+    .unwrap();
+    let operation_id2 = setup_saga2.operation_id;
+
+    let (payment_saga2, decision2) = setup_saga2
+        .attempt_internal_settlement(&melt_request2)
+        .await
+        .unwrap();
+    let PaymentOutcome::Confirmed(confirmed_saga2) =
+        payment_saga2.make_payment(decision2).await.unwrap()
+    else {
+        panic!("Expected Confirmed outcome");
+    };
+
+    let response = confirmed_saga2.finalize().await.unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_saga_not_exists(&mint, &operation_id2).await;
+    assert_proofs_state(&mint, &input_ys2, Some(State::Spent)).await;
+    let change_total = Amount::try_sum(
+        response
+            .change()
+            .expect("change signatures should be returned")
+            .iter()
+            .map(|sig| sig.amount),
+    )
+    .unwrap();
+    assert_eq!(change_total, Amount::from(8_999));
+
+    mint.stop().await.unwrap();
+}

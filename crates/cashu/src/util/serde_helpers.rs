@@ -4,7 +4,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use ciborium::Value;
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::de::value::MapDeserializer;
+use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 /// Keeps the valid entries in a sequence, in order.
@@ -126,6 +127,60 @@ where
         serde_json::Value::Object(map) if map.is_empty() => serde_json::Value::Null,
         other => other,
     })
+}
+
+/// Method-neutral JSON object buffer that preserves duplicate keys so derived
+/// method-specific deserializers can reject duplicate recognized fields while
+/// ignoring unknown ones.
+pub(crate) struct RawOptionsMap {
+    entries: Vec<(String, serde_json::Value)>,
+}
+
+impl RawOptionsMap {
+    /// Deserializes the buffered entries into `T`, letting `T`'s deserializer
+    /// enforce field types and reject duplicate recognized keys.
+    pub(crate) fn into_typed<T, E>(self) -> Result<T, E>
+    where
+        T: DeserializeOwned,
+        E: de::Error,
+    {
+        T::deserialize(MapDeserializer::<_, serde_json::Error>::new(
+            self.entries.into_iter(),
+        ))
+        .map_err(E::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawOptionsMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawOptionsMapVisitor;
+
+        impl<'de> Visitor<'de> for RawOptionsMapVisitor {
+            type Value = RawOptionsMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an options map")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+
+                while let Some(entry) = map.next_entry::<String, serde_json::Value>()? {
+                    entries.push(entry);
+                }
+
+                Ok(RawOptionsMap { entries })
+            }
+        }
+
+        deserializer.deserialize_map(RawOptionsMapVisitor)
+    }
 }
 
 #[cfg(test)]

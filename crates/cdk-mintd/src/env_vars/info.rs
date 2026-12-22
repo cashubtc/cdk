@@ -96,6 +96,15 @@ impl Info {
             }
         }
 
+        if let Ok(interval_str) = env::var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS) {
+            self.keyset_rotation_interval_seconds = interval_str.parse().map_err(|err| {
+                ConfigError::Message(format!(
+                    "{ENV_KEYSET_ROTATION_INTERVAL_SECONDS} must be a whole number of seconds, \
+                     and 0 disables keyset auto-rotation: {err}"
+                ))
+            })?;
+        }
+
         // Logging configuration
         if let Ok(output_str) = env::var(ENV_LOGGING_OUTPUT) {
             if let Ok(output) = LoggingOutput::from_str(&output_str) {
@@ -140,5 +149,49 @@ impl Info {
         }
 
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clear_env_vars() {
+        env::remove_var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS);
+    }
+
+    #[test]
+    fn info_from_env_reads_the_keyset_rotation_interval() {
+        let _guard = crate::test_utils::env_lock();
+        clear_env_vars();
+
+        env::set_var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS, "3600");
+
+        let info = Info::default().from_env().expect("valid env");
+        assert_eq!(info.keyset_rotation_interval_seconds, 3600);
+
+        clear_env_vars();
+    }
+
+    /// An operator who writes `off` wants no rotation. Every neighbour override
+    /// keeps the value from the configuration file, and here that behaviour
+    /// rotates the keys without a message. This one parse fails instead.
+    #[test]
+    fn info_from_env_rejects_an_unparsable_keyset_rotation_interval() {
+        let _guard = crate::test_utils::env_lock();
+        clear_env_vars();
+
+        env::set_var(ENV_KEYSET_ROTATION_INTERVAL_SECONDS, "off");
+
+        let err = Info::default()
+            .from_env()
+            .expect_err("an unparsable rotation interval must fail configuration");
+        assert!(
+            err.to_string()
+                .contains(ENV_KEYSET_ROTATION_INTERVAL_SECONDS),
+            "the error must name the offending variable, got: {err}"
+        );
+
+        clear_env_vars();
     }
 }

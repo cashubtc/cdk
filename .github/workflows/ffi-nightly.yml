@@ -24,6 +24,8 @@ jobs:
       go: ${{ steps.prepare.outputs.go }}
       kotlin: ${{ steps.prepare.outputs.kotlin }}
       swift: ${{ steps.prepare.outputs.swift }}
+      python: ${{ steps.prepare.outputs.python }}
+      missing_vars: ${{ steps.prepare.outputs.missing_vars }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v5
@@ -41,6 +43,7 @@ jobs:
           GO_REPO: ${{ vars.CDK_GO_REPO }}
           KOTLIN_REPO: ${{ vars.CDK_KOTLIN_REPO }}
           SWIFT_REPO: ${{ vars.CDK_SWIFT_REPO }}
+          PYTHON_REPO: ${{ vars.CDK_PYTHON_REPO }}
         run: |
           set -euo pipefail
 
@@ -68,14 +71,22 @@ jobs:
           echo "Nightly source: ${SOURCE_SHA}"
           echo "Nightly tag: ${RELEASE_TAG}"
 
+          MISSING_VARS=""
+
           check_binding() {
             local binding=$1
             local repo=$2
+            local repo_var=$3
             local nightly_notes
 
+            # Every nightly leg depends on this job, so one unconfigured
+            # language must not take the other four down with it. The report
+            # job turns the run red once the configured ones have published.
             if [[ -z "${repo}" ]]; then
-              echo "::error::Repository variable for ${binding} is not configured"
-              exit 1
+              echo "::warning::${repo_var} is not configured, skipping the ${binding} nightly"
+              echo "${binding}=false" >> "$GITHUB_OUTPUT"
+              MISSING_VARS="${MISSING_VARS:+${MISSING_VARS} }${repo_var}"
+              return 0
             fi
 
             # gh release list has no "body" field; fetch release notes via the API.
@@ -92,10 +103,13 @@ jobs:
             fi
           }
 
-          check_binding dart "${DART_REPO}"
-          check_binding go "${GO_REPO}"
-          check_binding kotlin "${KOTLIN_REPO}"
-          check_binding swift "${SWIFT_REPO}"
+          check_binding dart "${DART_REPO}" CDK_DART_REPO
+          check_binding go "${GO_REPO}" CDK_GO_REPO
+          check_binding kotlin "${KOTLIN_REPO}" CDK_KOTLIN_REPO
+          check_binding swift "${SWIFT_REPO}" CDK_SWIFT_REPO
+          check_binding python "${PYTHON_REPO}" CDK_PYTHON_REPO
+
+          echo "missing_vars=${MISSING_VARS}" >> "$GITHUB_OUTPUT"
 
   dart:
     name: "Publish Dart nightly"
@@ -144,3 +158,41 @@ jobs:
       prerelease: true
       nightly: true
     secrets: inherit
+
+  python:
+    name: "Publish Python nightly"
+    needs: prepare
+    if: needs.prepare.outputs.python == 'true'
+    uses: ./.github/workflows/python-publish.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.release_tag }}
+      cdk_ref: ${{ needs.prepare.outputs.cdk_ref }}
+      prerelease: true
+      nightly: true
+    secrets: inherit
+
+  report:
+    name: "Report unconfigured nightlies"
+    needs: [prepare, dart, go, kotlin, swift, python]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      # Nothing depends on this job, so a missing variable is reported without
+      # withholding the nightlies that are configured.
+      - name: Fail when a repository variable is missing
+        shell: bash
+        env:
+          MISSING_VARS: ${{ needs.prepare.outputs.missing_vars }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${MISSING_VARS}" ]]; then
+            echo "Every binding repository variable is configured"
+            exit 0
+          fi
+
+          read -ra missing <<< "${MISSING_VARS}"
+          for repo_var in "${missing[@]}"; do
+            echo "::error::${repo_var} is not configured, so its nightly was not published"
+          done
+          exit 1

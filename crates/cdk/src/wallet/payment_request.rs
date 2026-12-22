@@ -14,7 +14,7 @@ use cdk_common::{Amount, PaymentRequest, PaymentRequestPayload, SupportedMethod,
 #[cfg(feature = "nostr")]
 use futures::StreamExt;
 #[cfg(feature = "nostr")]
-use nostr::prelude::nip19::Nip19Profile;
+use nostr::prelude::nip19::{Nip19, Nip19Profile};
 #[cfg(all(feature = "nostr", test))]
 use nostr::prelude::EventId;
 #[cfg(all(feature = "nostr", target_arch = "wasm32"))]
@@ -204,6 +204,19 @@ fn payment_request_delivery_result(
         operation_id,
         source: Box::new(source),
     })
+}
+
+#[cfg(feature = "nostr")]
+fn parse_nostr_payment_target(target: &str) -> Result<(PublicKey, Vec<RelayUrl>), Error> {
+    match Nip19::from_bech32(target)
+        .map_err(|e| Error::Custom(format!("Invalid Nostr target: {e}")))?
+    {
+        Nip19::Pubkey(public_key) => Ok((public_key, Vec::new())),
+        Nip19::Profile(profile) => Ok((profile.public_key, profile.relays)),
+        _ => Err(Error::Custom(
+            "Nostr target must be an npub or nprofile".to_string(),
+        )),
+    }
 }
 
 #[cfg(feature = "nostr")]
@@ -401,17 +414,15 @@ impl Wallet {
                     let client = NostrClient::builder()
                         .authenticator(SignerAuthenticator::new(keys.clone()))
                         .build();
-                    let nprofile = Nip19Profile::from_bech32(&transport.target)
-                        .map_err(|e| Error::Custom(format!("Invalid nprofile: {e}")))?;
+                    let (receiver, relays) = parse_nostr_payment_target(&transport.target)?;
 
                     let gift_wrap_event = PrivateDirectMessageBuilder::new(
-                        nprofile.public_key,
+                        receiver,
                         serde_json::to_string(&payload)
                             .map_err(|e| Error::Custom(format!("Serialize payload: {e}")))?,
                     )
                     .finalize(&keys)
                     .map_err(|e| Error::Custom(format!("Build Nostr gift wrap: {e}")))?;
-                    let relays = nprofile.relays;
 
                     for relay in relays.iter() {
                         client
@@ -479,6 +490,26 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[cfg(feature = "nostr")]
+    #[test]
+    fn parse_nostr_payment_target_accepts_npub_and_nprofile() {
+        let public_key = Keys::generate().public_key();
+        let relay = RelayUrl::parse("wss://relay.example.com").expect("valid relay URL");
+        let npub = public_key.to_bech32().expect("npub");
+        let nprofile = Nip19Profile::new(public_key, [relay.clone()])
+            .to_bech32()
+            .expect("nprofile");
+
+        assert_eq!(
+            parse_nostr_payment_target(&npub).expect("parse npub"),
+            (public_key, vec![])
+        );
+        assert_eq!(
+            parse_nostr_payment_target(&nprofile).expect("parse nprofile"),
+            (public_key, vec![relay])
+        );
+    }
 
     #[cfg(feature = "nostr")]
     #[tokio::test]

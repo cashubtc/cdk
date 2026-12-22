@@ -7,7 +7,7 @@ use crate::common::SqliteConnectionManager;
 
 pub mod memory;
 
-/// Mint SQLite implementation with rusqlite
+/// Wallet SQLite implementation
 pub type WalletSqliteDatabase = SQLWalletDatabase<PoolBackend<SqliteConnectionManager>>;
 
 #[cfg(test)]
@@ -28,6 +28,7 @@ mod tests {
     use cdk_common::nuts::{ProofDleq, State};
     use cdk_common::secret::Secret;
 
+    use crate::test_utils::TestTempDir;
     use crate::WalletSqliteDatabase;
 
     /// Upgrade a populated database built from every earlier migration through
@@ -42,11 +43,9 @@ mod tests {
 
         const NEW_MIGRATION: &str = "20260924000000_normalize_transaction_ys.sql";
 
-        let dir =
-            std::env::temp_dir().join(format!("cdk-transaction-upgrade-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).expect("temp dir");
-        let path = dir.join("wallet.sqlite");
-        let conn = rusqlite::Connection::open(&path).expect("open sqlite");
+        let dir = TestTempDir::new("cdk-transaction-upgrade");
+        let path = dir.path().join("wallet.sqlite");
+        let conn = sqlite_thin::Connection::open(&path).expect("open sqlite");
 
         // Build the pre-upgrade schema the way the runner would have: apply each
         // earlier migration in order and record it under the runner's name.
@@ -135,7 +134,7 @@ mod tests {
                  (id, mint_url, direction, unit, amount, fee, ys, timestamp, memo, metadata,
                   quote_id, payment_request, payment_proof, payment_method, saga_id, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                rusqlite::params![
+                sqlite_thin::params![
                     transaction.id().as_slice().to_vec(),
                     transaction.mint_url.to_string(),
                     transaction.direction.to_string(),
@@ -178,7 +177,7 @@ mod tests {
         }
         drop(db);
 
-        let conn = rusqlite::Connection::open(&path).expect("reopen sqlite");
+        let conn = sqlite_thin::Connection::open(&path).expect("reopen sqlite");
         let recorded: i64 = conn
             .query_row(
                 "SELECT count(*) FROM migrations WHERE name = ?1",
@@ -189,7 +188,6 @@ mod tests {
         assert_eq!(recorded, 1);
         assert!(conn.prepare("SELECT ys FROM transactions").is_err());
         drop(conn);
-        std::fs::remove_dir_all(dir).expect("remove temp dir");
     }
 
     #[tokio::test]
@@ -197,12 +195,10 @@ mod tests {
         use cdk_common::wallet::{Transaction, TransactionDirection, TransactionStatus};
         use cdk_common::{Amount, CurrencyUnit, SecretKey};
 
-        let path = std::env::temp_dir().join(format!(
-            "cdk-transaction-rollback-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-transaction-rollback");
+        let path = dir.path().join("wallet.sqlite");
         let db = WalletSqliteDatabase::new(&path).await.unwrap();
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = sqlite_thin::Connection::open(&path).unwrap();
         let original = Transaction {
             mint_url: "https://mint.example".parse().unwrap(),
             direction: TransactionDirection::Incoming,
@@ -236,7 +232,6 @@ mod tests {
         assert_eq!(stored.memo, original.memo);
         drop(conn);
         drop(db);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -244,12 +239,10 @@ mod tests {
         use cdk_common::wallet::{Transaction, TransactionDirection, TransactionStatus};
         use cdk_common::{Amount, CurrencyUnit, SecretKey};
 
-        let path = std::env::temp_dir().join(format!(
-            "cdk-transaction-corruption-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-transaction-corruption");
+        let path = dir.path().join("wallet.sqlite");
         let db = WalletSqliteDatabase::new(&path).await.unwrap();
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = sqlite_thin::Connection::open(&path).unwrap();
         let valid = Transaction {
             mint_url: "https://mint.example".parse().unwrap(),
             direction: TransactionDirection::Incoming,
@@ -286,7 +279,7 @@ mod tests {
         // A bad middle point must discard both earlier and later joined rows.
         conn.execute(
             "UPDATE transaction_ys SET y = ?1 WHERE transaction_id = ?2 AND position = 1",
-            rusqlite::params![vec![0u8; 33], bad_point.id().as_slice()],
+            sqlite_thin::params![vec![0u8; 33], bad_point.id().as_slice()],
         )
         .unwrap();
         assert_eq!(
@@ -297,18 +290,17 @@ mod tests {
         assert!(db.get_transaction(bad_point.id()).await.is_err());
         drop(conn);
         drop(db);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn transaction_ys_migration_preserves_legacy_points() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = sqlite_thin::Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../../../cdk-sql-common/src/wallet/migrations/sqlite/20250401120000_add_transactions_table.sql")).unwrap();
         let first = cdk_common::SecretKey::generate().public_key().to_bytes();
         let second = cdk_common::SecretKey::generate().public_key().to_bytes();
         let points = [first, second, first];
         for (id, ys) in [(vec![1u8], points.concat()), (vec![2u8], Vec::new())] {
-            conn.execute("INSERT INTO transactions (id, mint_url, direction, amount, fee, unit, ys, timestamp, memo) VALUES (?1, 'https://mint.example', 'Incoming', 1, 0, 'sat', ?2, 123, 'retained')", rusqlite::params![id, ys]).unwrap();
+            conn.execute("INSERT INTO transactions (id, mint_url, direction, amount, fee, unit, ys, timestamp, memo) VALUES (?1, 'https://mint.example', 'Incoming', 1, 0, 'sat', ?2, 123, 'retained')", sqlite_thin::params![id, ys]).unwrap();
         }
         conn.execute_batch(include_str!("../../../cdk-sql-common/src/wallet/migrations/sqlite/20260924000000_normalize_transaction_ys.sql")).unwrap();
         let mut stmt = conn
@@ -341,9 +333,9 @@ mod tests {
 
     #[test]
     fn transaction_ys_migration_rejects_truncated_points_atomically() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = sqlite_thin::Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../../../cdk-sql-common/src/wallet/migrations/sqlite/20250401120000_add_transactions_table.sql")).unwrap();
-        conn.execute("INSERT INTO transactions (id, mint_url, direction, amount, fee, unit, ys, timestamp) VALUES (?1, 'https://mint.example', 'Incoming', 1, 0, 'sat', ?2, 123)", rusqlite::params![vec![1u8], vec![2u8; 34]]).unwrap();
+        conn.execute("INSERT INTO transactions (id, mint_url, direction, amount, fee, unit, ys, timestamp) VALUES (?1, 'https://mint.example', 'Incoming', 1, 0, 'sat', ?2, 123)", sqlite_thin::params![vec![1u8], vec![2u8; 34]]).unwrap();
         let tx = conn.transaction().unwrap();
         assert!(tx.execute_batch(include_str!("../../../cdk-sql-common/src/wallet/migrations/sqlite/20260924000000_normalize_transaction_ys.sql")).is_err());
         tx.rollback().unwrap();
@@ -361,9 +353,8 @@ mod tests {
         use cdk_common::MintInfo;
 
         use super::*;
-        let path = std::env::temp_dir()
-            .to_path_buf()
-            .join(format!("cdk-test-{}.sqlite", uuid::Uuid::new_v4()));
+        let dir = TestTempDir::new("cdk-test-sqlcipher");
+        let path = dir.path().join("wallet.sqlite");
         let db =
             WalletSqliteDatabase::new((path.clone(), "password".parse().expect("non-empty key")))
                 .await
@@ -388,7 +379,6 @@ mod tests {
             b"SQLite format 3\0",
             "database file is not encrypted"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -399,9 +389,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir()
-            .to_path_buf()
-            .join(format!("cdk-test-dleq-{}.sqlite", uuid::Uuid::new_v4()));
+        let dir = TestTempDir::new("cdk-test-dleq");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -479,10 +468,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-migration-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-migration");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -536,10 +523,8 @@ mod tests {
     async fn test_get_proofs_by_ys_empty_errors() {
         use cdk_common::database::Error;
 
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-proofs-by-ys-empty-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-proofs-by-ys-empty");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -560,10 +545,8 @@ mod tests {
         use cdk_common::wallet::ProofInfo;
         use cdk_common::Amount;
 
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-proofs-by-ys-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-proofs-by-ys");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -633,10 +616,8 @@ mod tests {
         use cdk_common::Amount;
 
         // Create a temporary database
-        let path = std::env::temp_dir().to_path_buf().join(format!(
-            "cdk-test-unpaid-quotes-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestTempDir::new("cdk-test-unpaid-quotes");
+        let path = dir.path().join("wallet.sqlite");
 
         #[cfg(feature = "sqlcipher")]
         let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
@@ -747,5 +728,70 @@ mod tests {
 
         // Verify that fully paid and issued quote is not returned
         assert!(!quote_ids.contains(&"quote_fully_paid"));
+    }
+
+    #[tokio::test]
+    async fn get_proofs_empty_spending_conditions_includes_unparsable_column() {
+        use cdk_common::mint_url::MintUrl;
+        use cdk_common::nuts::{CurrencyUnit, Id, Proof, SecretKey, SpendingConditions};
+        use cdk_common::wallet::ProofInfo;
+        use cdk_common::Amount;
+
+        let dir = TestTempDir::new("cdk-unparsable-spending-condition");
+        let path = dir.path().join("wallet.sqlite");
+        let db = WalletSqliteDatabase::new(&path).await.expect("open db");
+        let conn = sqlite_thin::Connection::open(&path).expect("open raw sqlite");
+
+        let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");
+        let keyset_id = Id::from_str("00deadbeef123456").expect("keyset id");
+        let proof = Proof::new(
+            Amount::from(64),
+            keyset_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let proof_info = ProofInfo::new(proof, mint_url.clone(), State::Unspent, CurrencyUnit::Sat)
+            .expect("proof info");
+
+        db.update_proofs(vec![proof_info.clone()], vec![])
+            .await
+            .expect("insert proof");
+
+        // Corrupt spending_condition to non-NULL unparsable JSON so row decoding yields `None`.
+        conn.execute(
+            "UPDATE proof SET spending_condition = 'not-valid-json' WHERE y = ?1",
+            [proof_info.y.to_bytes().to_vec()],
+        )
+        .expect("corrupt spending_condition");
+
+        // Empty `Some(vec![])` filter matches rows that decode to `spending_condition: None`.
+        let matched = db
+            .get_proofs(
+                Some(mint_url.clone()),
+                Some(CurrencyUnit::Sat),
+                Some(vec![State::Unspent]),
+                Some(vec![]),
+            )
+            .await
+            .expect("query empty spending conditions");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].y, proof_info.y);
+        assert!(matched[0].spending_condition.is_none());
+
+        // Non-empty spending conditions filter excludes the unparsable row.
+        let cond = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let unmatched = db
+            .get_proofs(
+                Some(mint_url),
+                Some(CurrencyUnit::Sat),
+                Some(vec![State::Unspent]),
+                Some(vec![cond]),
+            )
+            .await
+            .expect("query specific spending condition");
+        assert!(unmatched.is_empty());
+
+        drop(conn);
+        drop(db);
     }
 }

@@ -70,3 +70,55 @@ impl WalletSqliteDatabase {
 
 // Use macro to implement WalletDatabase trait - delegates all methods to inner
 crate::impl_ffi_wallet_database!(WalletSqliteDatabase);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_database_is_idempotent_and_persists_before_backup() {
+        let dir = std::env::temp_dir().join(format!("cdk-ffi-sqlite-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir should be created");
+        let path = dir.join("wallet.sqlite");
+        let backup = dir.join("backup.sqlite");
+
+        let db = WalletSqliteDatabase::new(path.to_string_lossy().into_owned())
+            .expect("sqlite db should open");
+        db.kv_write(
+            "backup".to_string(),
+            "test".to_string(),
+            "key".to_string(),
+            b"committed".to_vec(),
+        )
+        .await
+        .expect("kv write should succeed");
+
+        let (first, second) = tokio::join!(db.close_database(), db.close_database());
+        first.expect("first close should succeed");
+        second.expect("second close should succeed");
+
+        let err = db
+            .kv_read("backup".to_string(), "test".to_string(), "key".to_string())
+            .await
+            .expect_err("closed database must reject queries");
+        assert!(
+            err.to_string().to_lowercase().contains("closed"),
+            "unexpected error after close: {err}"
+        );
+
+        std::fs::copy(&path, &backup).expect("backup copy should succeed");
+        let reopened = WalletSqliteDatabase::new(backup.to_string_lossy().into_owned())
+            .expect("backup db should open");
+        let value = reopened
+            .kv_read("backup".to_string(), "test".to_string(), "key".to_string())
+            .await
+            .expect("kv read on backup should succeed");
+        assert_eq!(value, Some(b"committed".to_vec()));
+        reopened
+            .close_database()
+            .await
+            .expect("reopened db should close");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

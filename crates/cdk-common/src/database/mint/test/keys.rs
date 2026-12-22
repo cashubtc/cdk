@@ -55,7 +55,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
-        final_expiry: None,
+        // Past 2038 (> i32::MAX) to verify 64-bit storage on all backends.
+        final_expiry: Some(4_000_000_000),
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
         input_fee_ppk: 0,
@@ -75,6 +76,7 @@ where
     assert_eq!(retrieved.id, keyset_info.id);
     assert_eq!(retrieved.unit, keyset_info.unit);
     assert_eq!(retrieved.active, keyset_info.active);
+    assert_eq!(retrieved.final_expiry, keyset_info.final_expiry);
     assert_eq!(retrieved.amounts, keyset_info.amounts);
     assert_eq!(retrieved.issuer_version, keyset_info.issuer_version);
 }

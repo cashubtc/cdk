@@ -167,11 +167,11 @@ cleanup() {
 
     echo "Mint binary terminated"
 
-    # # Remove the temporary directory
-    # if [ ! -z "$CDK_ITESTS_DIR" ] && [ -d "$CDK_ITESTS_DIR" ]; then
-    #     rm -rf "$CDK_ITESTS_DIR"
-    #     echo "Temp directory removed: $CDK_ITESTS_DIR"
-    # fi
+    # Remove the temporary directory
+    if [ -n "${CDK_ITESTS_DIR:-}" ] && [ -d "$CDK_ITESTS_DIR" ]; then
+        rm -rf "$CDK_ITESTS_DIR"
+        echo "Temp directory removed: $CDK_ITESTS_DIR"
+    fi
 
     # Stop PostgreSQL if it was started
     if [ -d "$PWD/.pg_data" ]; then
@@ -301,74 +301,10 @@ fi
 export CDK_TEST_MINT_URL
 export CDK_TEST_MINT_URL_2
 
-URL="$CDK_TEST_MINT_URL/v1/info"
-
-
-TIMEOUT=500
-START_TIME=$(date +%s)
-# Loop until the endpoint returns a 200 OK status or timeout is reached
-while true; do
-    ensure_regtest_running
-
-    # Get the current time
-    CURRENT_TIME=$(date +%s)
-    
-    # Calculate the elapsed time
-    ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
-
-    # Check if the elapsed time exceeds the timeout
-    if [ $ELAPSED_TIME -ge $TIMEOUT ]; then
-        echo "Timeout of $TIMEOUT seconds reached. Exiting..."
-        exit 1
-    fi
-
-    # Make a request to the endpoint and capture the HTTP status code
-    HTTP_STATUS=$(curl -o /dev/null -s -w "%{http_code}" $URL)
-
-    # Check if the HTTP status is 200 OK
-    if [ "$HTTP_STATUS" -eq 200 ]; then
-        echo "Received 200 OK from $URL"
-        break
-    else
-        echo "Waiting for 200 OK response, current status: $HTTP_STATUS"
-        sleep 2  # Wait for 2 seconds before retrying
-    fi
-done
+wait_for_http_ready "$CDK_TEST_MINT_URL/v1/info" 500 ensure_regtest_running || exit 1
 
 if [[ "$SUITE" != "onchain" ]]; then
-    URL="$CDK_TEST_MINT_URL_2/v1/info"
-
-
-    TIMEOUT=100
-    START_TIME=$(date +%s)
-    # Loop until the endpoint returns a 200 OK status or timeout is reached
-    while true; do
-        ensure_regtest_running
-
-        # Get the current time
-        CURRENT_TIME=$(date +%s)
-        
-        # Calculate the elapsed time
-        ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
-
-        # Check if the elapsed time exceeds the timeout
-        if [ $ELAPSED_TIME -ge $TIMEOUT ]; then
-            echo "Timeout of $TIMEOUT seconds reached. Exiting..."
-            exit 1
-        fi
-
-        # Make a request to the endpoint and capture the HTTP status code
-        HTTP_STATUS=$(curl -o /dev/null -s -w "%{http_code}" $URL)
-
-        # Check if the HTTP status is 200 OK
-        if [ "$HTTP_STATUS" -eq 200 ]; then
-            echo "Received 200 OK from $URL"
-            break
-        else
-            echo "Waiting for 200 OK response, current status: $HTTP_STATUS"
-            sleep 2  # Wait for 2 seconds before retrying
-        fi
-    done
+    wait_for_http_ready "$CDK_TEST_MINT_URL_2/v1/info" 100 ensure_regtest_running || exit 1
 fi
 
 READY_FILE_PATH="$CDK_ITESTS_DIR/.ready"
@@ -391,7 +327,7 @@ fi
 
 # Run cargo test
 if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
-    echo "Running regtest test with CLN mint and CLN client"
+    echo "Running regtest test with CLN mint and LND client"
     export CDK_TEST_LIGHTNING_CLIENT="lnd"
     run_test regtest
     if [ $? -ne 0 ]; then
@@ -399,7 +335,7 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
         exit 1
     fi
 
-    echo "Running happy_path_mint_wallet test with CLN mint and CLN client"
+    echo "Running happy_path_mint_wallet test with CLN mint and LND client"
     run_test happy_path_mint_wallet -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "happy_path_mint_wallet with cln mint test failed, exiting"
@@ -429,7 +365,7 @@ fi
 
 if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with CLN mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest with cln mint test failed, exiting"
         exit 1
@@ -460,9 +396,9 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
     fi
 fi
 
-if [[ "$SUITE" == "all" || "$SUITE" == "onchain" ]]; then
+if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with LND mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest test with LND mint failed, exiting"
         exit 1
@@ -471,38 +407,8 @@ fi
 
 
 
-if [[ "$SUITE" != "onchain" ]]; then
-    export CDK_TEST_MINT_URL="http://127.0.0.1:8089"
-    
-    TIMEOUT=100
-    START_TIME=$(date +%s)
-    # Loop until the endpoint returns a 200 OK status or timeout is reached
-    while true; do
-        # Get the current time
-        CURRENT_TIME=$(date +%s)
-        
-        # Calculate the elapsed time
-        ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
-
-        # Check if the elapsed time exceeds the timeout
-        if [ $ELAPSED_TIME -ge $TIMEOUT ]; then
-            echo "Timeout of $TIMEOUT seconds reached. Exiting..."
-            exit 1
-        fi
-
-        # Make a request to the endpoint and capture the HTTP status code
-        HTTP_STATUS=$(curl -o /dev/null -s -w "%{http_code}" $CDK_TEST_MINT_URL/v1/info)
-
-        # Check if the HTTP status is 200 OK
-        if [ "$HTTP_STATUS" -eq 200 ]; then
-            echo "Received 200 OK from $CDK_TEST_MINT_URL"
-            break
-        else
-            echo "Waiting for 200 OK response, current status: $HTTP_STATUS"
-            sleep 2  # Wait for 2 seconds before retrying
-        fi
-    done
-fi
+export CDK_TEST_MINT_URL="http://127.0.0.1:8089"
+wait_for_http_ready "$CDK_TEST_MINT_URL/v1/info" 100 ensure_regtest_running || exit 1
 
 
 if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
@@ -531,9 +437,9 @@ if [[ "$SUITE" == "all" || "$SUITE" == "ln" ]]; then
     fi
 fi
 
-if [[ "$SUITE" == "all" || "$SUITE" == "onchain" ]]; then
+if [[ "$SUITE" == "all" ]]; then
     echo "Running onchain_regtest test with LDK mint"
-    run_test onchain_regtest
+    run_test onchain_regtest -- --test-threads 1
     if [ $? -ne 0 ]; then
         echo "onchain_regtest test with LDK mint failed, exiting"
         exit 1

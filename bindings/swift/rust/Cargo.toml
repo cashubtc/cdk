@@ -19,7 +19,14 @@ path = "uniffi-bindgen-swift.rs"
 
 [dependencies]
 cdk-ffi = { workspace = true, default-features = false, features = ["npubcash", "nwc", "bip353"] }
+secp256k1-sys = { version = "0.10", default-features = false, features = ["lowmemory"], optional = true }
 uniffi = { workspace = true, features = ["cli"] }
+
+[features]
+# Trade the ~1 MiB precomputed secp256k1 ecmult table for a 32 KiB table across
+# all XCFramework slices (including macOS). Kept opt-in so workspace builds do
+# not unify `lowmemory` into server/CLI binaries such as `cdk-mintd`.
+lowmemory = ["dep:secp256k1-sys"]
 
 [lints]
 workspace = true

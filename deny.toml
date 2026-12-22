@@ -1,0 +1,45 @@
+# cargo-deny configuration. Run the check locally with `just deny`.
+#
+# .github/workflows/rustsec-advisories.yml runs `cargo deny check advisories`
+# nightly on main, and on pull requests that change Cargo.lock or this file.
+#
+# Only the advisories check is configured. The licenses, bans, and sources
+# checks are not run.
+
+[graph]
+# Check every optional dependency, not only the default feature set.
+all-features = true
+
+[advisories]
+# A yanked release often has no replacement older than the seven-day minimum
+# publish age that `just update-msrv-lock` enforces, so report yanked crates
+# without failing the check.
+yanked = "warn"
+
+# Every entry needs a reason, and should be removed once the dependency that
+# pulls in the affected crate has moved off it. cargo-deny warns about entries
+# that no longer match anything in Cargo.lock.
+ignore = [
+    # Unmaintained crates with no fixed release, pulled in by upstream
+    # dependencies.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: required by ldk-node and cbor-diag" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml: required by askama, via uniffi_bindgen 0.31" },
+    { id = "RUSTSEC-2024-0436", reason = "paste: required by uniffi-dart, see https://github.com/Uniffi-Dart/uniffi-dart/issues/201" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: required by fedimint-tonic-lnd, used only by cdk-integration-tests" },
+
+    # The optional `tor` feature of cdk-http-client depends on arti-hyper 0.19,
+    # the last release of that crate, which pins the arti 0.19 dependency tree.
+    # Remove these entries when the Tor transport moves off arti-hyper.
+    { id = "RUSTSEC-2026-0258", reason = "h2 0.3: required by hyper 0.14, via arti-hyper (tor feature)" },
+    { id = "RUSTSEC-2025-0009", reason = "ring 0.16: required by x509-signature, via tor-rtcompat 0.19 (tor feature)" },
+    { id = "RUSTSEC-2025-0010", reason = "ring 0.16 is unmaintained: required by x509-signature, via tor-rtcompat 0.19 (tor feature)" },
+    { id = "RUSTSEC-2024-0375", reason = "atty: required by env_logger 0.5, via arti-hyper (tor feature)" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: required by arti-client 0.19 and env_logger 0.5 (tor feature)" },
+
+    # Vulnerabilities whose fixed releases are not semver-compatible with what
+    # our dependencies accept. Remove each entry when its upgrade lands.
+    { id = "RUSTSEC-2023-0071", reason = "rsa: required by jsonwebtoken, no fixed release in the 0.9 series" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5: required by jsonwebtoken via p256 and p384" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4: required by jsonwebtoken via ed25519-dalek; affects only the nightly-only AVX-512 backend" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys: fixed release needs rusqlite 0.41, which is above the MSRV" },
+]

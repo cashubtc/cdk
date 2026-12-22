@@ -7,13 +7,14 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use cashu::util::hex;
-use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
-use fedimint_tonic_lnd::lnrpc::{
-    ConnectPeerRequest, GetInfoRequest, GetInfoResponse, LightningAddress, ListChannelsRequest,
-    NewAddressRequest, OpenChannelRequest, WalletBalanceRequest,
+use cdk_lnd::client::{self, Client};
+use cdk_lnd::lnrpc::payment::PaymentStatus;
+use cdk_lnd::lnrpc::{
+    ConnectPeerRequest, GetInfoRequest, GetInfoResponse, Invoice, LightningAddress,
+    ListChannelsRequest, ListPaymentsRequest, NewAddressRequest, OpenChannelRequest, Payment,
+    PaymentHash, WalletBalanceRequest,
 };
-use fedimint_tonic_lnd::routerrpc::SendPaymentRequest;
-use fedimint_tonic_lnd::Client;
+use cdk_lnd::routerrpc::SendPaymentRequest;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
@@ -40,10 +41,9 @@ impl LndClient {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
 
-        let client =
-            fedimint_tonic_lnd::connect(addr.clone(), cert_file.clone(), macaroon_file.clone())
-                .await
-                .map_err(|_err| anyhow!("Could not connect to lnd rpc"))?;
+        let client = client::connect(&addr, &cert_file, &macaroon_file)
+            .await
+            .map_err(|_err| anyhow!("Could not connect to lnd rpc"))?;
 
         Ok(LndClient {
             address: addr,
@@ -328,6 +328,7 @@ impl LightningClient for LndClient {
                         payment.failure_reason
                     );
                 }
+                #[allow(deprecated)]
                 Ok(PaymentStatus::Unknown) => {
                     bail!("Lnd payment status unknown");
                 }
@@ -341,7 +342,7 @@ impl LightningClient for LndClient {
     async fn create_invoice(&self, amount_sat: Option<u64>) -> Result<String> {
         let value_msat = amount_sat.map(|a| (a * 1_000) as i64).unwrap_or(0);
 
-        let invoice_request = fedimint_tonic_lnd::lnrpc::Invoice {
+        let invoice_request = Invoice {
             value_msat,
             ..Default::default()
         };
@@ -351,7 +352,7 @@ impl LightningClient for LndClient {
             .lock()
             .await
             .lightning()
-            .add_invoice(fedimint_tonic_lnd::tonic::Request::new(invoice_request))
+            .add_invoice(invoice_request)
             .await
             .unwrap()
             .into_inner();
@@ -409,7 +410,7 @@ impl LightningClient for LndClient {
     }
 
     async fn check_incoming_payment_status(&self, payment_hash: &str) -> Result<InvoiceStatus> {
-        let invoice_request = fedimint_tonic_lnd::lnrpc::PaymentHash {
+        let invoice_request = PaymentHash {
             r_hash: hex::decode(payment_hash)?,
             ..Default::default()
         };
@@ -419,7 +420,7 @@ impl LightningClient for LndClient {
             .lock()
             .await
             .lightning()
-            .lookup_invoice(fedimint_tonic_lnd::tonic::Request::new(invoice_request))
+            .lookup_invoice(invoice_request)
             .await
             .unwrap()
             .into_inner();
@@ -438,7 +439,7 @@ impl LightningClient for LndClient {
     }
 
     async fn check_outgoing_payment_status(&self, payment_hash: &str) -> Result<InvoiceStatus> {
-        let invoice_request = fedimint_tonic_lnd::lnrpc::ListPaymentsRequest {
+        let invoice_request = ListPaymentsRequest {
             include_incomplete: true,
             index_offset: 0,
             max_payments: 1000,
@@ -457,7 +458,7 @@ impl LightningClient for LndClient {
             .unwrap()
             .into_inner();
 
-        let invoice: Vec<&fedimint_tonic_lnd::lnrpc::Payment> = invoices
+        let invoice: Vec<&Payment> = invoices
             .payments
             .iter()
             .filter(|p| p.payment_hash == payment_hash)

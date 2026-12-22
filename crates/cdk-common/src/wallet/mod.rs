@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::mint_quote::quote_state_from_amounts;
 use crate::mint_url::MintUrl;
 use crate::nuts::{
-    CurrencyUnit, MeltQuoteState, MintQuoteState, SecretKey, SpendingConditions, State,
+    CurrencyUnit, Id, MeltQuoteState, MintQuoteState, SecretKey, SpendingConditions, State,
 };
 use crate::{Amount, Error};
 
@@ -412,13 +412,16 @@ pub struct Restored {
 /// (<https://github.com/cashubtc/nuts/blob/main/13.md#generate-blindedmessages>):
 /// a batch of 100 blinded messages and three consecutive empty batches to
 /// signal end-of-history. Callers that need more conservative pacing or
-/// different gap tolerance can override either field.
+/// different gap tolerance can override either field. The default starting
+/// position is zero for every keyset.
 #[derive(Debug, Clone)]
 pub struct NUT13Options {
     /// Number of blinded messages to request per batch.
     pub batch_size: u32,
     /// Number of consecutive empty batches that terminate the scan.
     pub max_gap: u32,
+    /// Starting position, applied independently to each keyset.
+    pub start: RestoreStart,
 }
 
 impl Default for NUT13Options {
@@ -426,6 +429,7 @@ impl Default for NUT13Options {
         Self {
             batch_size: Self::DEFAULT_BATCH_SIZE,
             max_gap: Self::DEFAULT_MAX_GAP,
+            start: RestoreStart::default(),
         }
     }
 }
@@ -442,12 +446,20 @@ impl NUT13Options {
         let opts = Self {
             batch_size,
             max_gap,
+            start: RestoreStart::default(),
         };
         opts.validate()?;
         Ok(opts)
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    /// Set the starting position for each keyset's restore scan.
+    pub fn with_start(mut self, start: RestoreStart) -> Self {
+        self.start = start;
+        self
+    }
+
+    /// Validate NUT-13 restore options.
+    pub fn validate(&self) -> Result<(), Error> {
         if self.batch_size == 0 {
             return Err(Error::InvalidNut13Options {
                 field: "batch_size",
@@ -985,7 +997,9 @@ pub enum KeysetLoadPolicy {
     /// empty, tries the database first, then the network. When the cache is
     /// populated but stale (TTL expired), fetches directly from the network,
     /// falling back to the stale cache if the network call fails.
-    /// This is the default.
+    /// Operations requiring public keys may refresh from the mint when listed
+    /// keysets are missing public keys, even when the metadata is fresh. This
+    /// is the default.
     #[default]
     CacheThenNetwork,
     /// Fetch data from the mint over the network and update the cache.
@@ -1266,6 +1280,7 @@ mod tests {
         let opts = NUT13Options::default();
         assert_eq!(opts.batch_size, NUT13Options::DEFAULT_BATCH_SIZE);
         assert_eq!(opts.max_gap, NUT13Options::DEFAULT_MAX_GAP);
+        assert_eq!(opts.start, RestoreStart::FromZero);
     }
 
     #[test]
@@ -1274,6 +1289,7 @@ mod tests {
         let cloned = opts.clone();
         assert_eq!(cloned.batch_size, 25);
         assert_eq!(cloned.max_gap, 2);
+        assert_eq!(cloned.start, RestoreStart::FromZero);
     }
 
     #[test]
@@ -1298,6 +1314,17 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn nut13_options_accept_max_u32_keyset_start_index() {
+        let keyset_id = Id::from_str("009a1f293253e41e").unwrap();
+        for index in [u32::MAX - 1, u32::MAX] {
+            let opts = NUT13Options::default().with_start(RestoreStart::KeysetIndices(
+                HashMap::from([(keyset_id, index)]),
+            ));
+            assert!(opts.validate().is_ok());
+        }
     }
 
     #[test]

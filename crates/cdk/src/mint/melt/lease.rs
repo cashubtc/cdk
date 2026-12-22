@@ -25,12 +25,23 @@ struct MeltLeaseCompletion {
     committed: Arc<Mutex<bool>>,
 }
 
-/// Commit completion while coordinating with this executor's heartbeat.
+/// Unlock the melt quote for `owner` and commit completion while coordinating
+/// with this executor's heartbeat.
 pub(crate) async fn commit_melt_completion(
-    tx: DynMintTransaction,
+    mut tx: DynMintTransaction,
     quote_id: &QuoteId,
     owner: &str,
 ) -> Result<(), Error> {
+    if owner.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    if let Err(err) = tx.unlock_melt_quote(quote_id, owner).await {
+        let _ = tx.rollback().await;
+        return Err(err.into());
+    }
+
     let committed = ACTIVE_MELT_LEASE
         .try_with(|lease| {
             (lease.quote_id == *quote_id && lease.owner == owner).then(|| lease.committed.clone())
@@ -257,14 +268,23 @@ impl MeltLease {
                 let _ = heartbeat.await;
             }
             self.heartbeat = None;
-            let result = async {
-                #[cfg(test)]
-                if crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE") {
-                    return Err(Error::Internal);
-                }
-                release_owner(&self.db, &self.quote_id, &self.owner).await
+
+            #[cfg(test)]
+            let injected_fail = crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE");
+            #[cfg(not(test))]
+            let injected_fail = false;
+
+            if !injected_fail && *self.committed.lock().await {
+                // `commit_melt_completion` unlocks the quote in the completion transaction.
+                self.released = true;
+                return;
             }
-            .await;
+
+            let result = if injected_fail {
+                Err(Error::Internal)
+            } else {
+                release_owner(&self.db, &self.quote_id, &self.owner).await
+            };
             match result {
                 Ok(()) => self.released = true,
                 Err(err) => {

@@ -87,16 +87,16 @@ async fn test_lnd_self_payment() {
     assert_eq!(received[0].payment_amount, amount);
 
     // Compare CDK's accounting with LND's recorded principal and routing fee.
-    let mut client = fedimint_tonic_lnd::connect(
-        ln_client.address,
-        ln_client.cert_file,
-        ln_client.macaroon_file,
+    let mut client = cdk_lnd::client::connect(
+        &ln_client.address,
+        &ln_client.cert_file,
+        &ln_client.macaroon_file,
     )
     .await
     .unwrap();
     let mut updates = client
         .router()
-        .track_payment_v2(fedimint_tonic_lnd::routerrpc::TrackPaymentRequest {
+        .track_payment_v2(cdk_lnd::routerrpc::TrackPaymentRequest {
             payment_hash: cashu::util::hex::decode(invoice.request_lookup_id.to_string()).unwrap(),
             no_inflight_updates: true,
         })

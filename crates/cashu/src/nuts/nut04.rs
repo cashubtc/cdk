@@ -18,7 +18,9 @@ use crate::nut00::KnownMethod;
 use crate::quote_id::QuoteId;
 #[cfg(feature = "mint")]
 use crate::quote_id::QuoteIdError;
-use crate::util::serde_helpers::{deserialize_empty_map_as_null, deserialize_empty_string_as_none};
+use crate::util::serde_helpers::{
+    deserialize_empty_map_as_null, deserialize_empty_string_as_none, RawOptionsMap,
+};
 use crate::{Amount, PublicKey};
 
 /// NUT04 Error
@@ -163,20 +165,22 @@ impl Serialize for MintMethodSettings {
 
         // Serialize onchain options as a nested "options" object
         if let Some(confirmations) = onchain_confirmations {
-            #[derive(Serialize)]
-            struct OnchainOptions {
-                confirmations: u32,
-            }
-            state.serialize_field("options", &OnchainOptions { confirmations })?;
+            state.serialize_field(
+                "options",
+                &OnchainOptions {
+                    confirmations: Some(confirmations),
+                },
+            )?;
         }
 
         // Serialize bolt11/bolt12 description as a nested "options" object
         if let Some(description) = nested_description {
-            #[derive(Serialize)]
-            struct DescriptionOptions {
-                description: bool,
-            }
-            state.serialize_field("options", &DescriptionOptions { description })?;
+            state.serialize_field(
+                "options",
+                &DescriptionOptions {
+                    description: Some(description),
+                },
+            )?;
         }
 
         state.end()
@@ -184,6 +188,38 @@ impl Serialize for MintMethodSettings {
 }
 
 struct MintMethodSettingsVisitor;
+
+#[derive(Serialize, Deserialize)]
+struct DescriptionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OnchainOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmations: Option<u32>,
+}
+
+fn resolve_description_option<E>(
+    top_level: Option<serde_json::Value>,
+    raw_options: Option<RawOptionsMap>,
+) -> Result<Option<bool>, E>
+where
+    E: de::Error,
+{
+    let top_level_desc = match top_level {
+        Some(value) => serde_json::from_value::<Option<bool>>(value).map_err(E::custom)?,
+        None => None,
+    };
+    let options_desc = match raw_options {
+        Some(map) => map.into_typed::<DescriptionOptions, E>()?.description,
+        None => None,
+    };
+    // Canonical nested `options.description` takes precedence over legacy
+    // top-level `description`.
+    Ok(options_desc.or(top_level_desc))
+}
 
 /// Recognized keys checked for duplicates; unknown keys are ignored
 const MINT_METHOD_SETTINGS_FIELDS: &[&str] = &[
@@ -212,8 +248,8 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
         let mut method_name: Option<String> = None;
         let mut min_amount: Option<Amount> = None;
         let mut max_amount: Option<Amount> = None;
-        let mut description: Option<bool> = None;
-        let mut confirmations: Option<u32> = None;
+        let mut top_level_description: Option<serde_json::Value> = None;
+        let mut raw_options: Option<RawOptionsMap> = None;
 
         // Recognized keys seen so far, so repeated keys are rejected even when a
         // value is `null`
@@ -246,32 +282,10 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
                     max_amount = map.next_value()?;
                 }
                 "description" => {
-                    description = Some(map.next_value()?);
-                }
-                "confirmations" => {
-                    return Err(de::Error::unknown_field("confirmations", &["options"]));
+                    top_level_description = Some(map.next_value()?);
                 }
                 "options" => {
-                    // If there are explicit options, they take precedence, except the description
-                    // field which we will handle specially
-                    let options: Option<MintMethodOptions> = map.next_value()?;
-
-                    if let Some(MintMethodOptions::Bolt11 {
-                        description: desc_from_options,
-                    }) = options
-                    {
-                        // If we already found a top-level description, use that instead
-                        if description.is_none() {
-                            description = Some(desc_from_options);
-                        }
-                    }
-
-                    if let Some(MintMethodOptions::Onchain {
-                        confirmations: conf_from_options,
-                    }) = options
-                    {
-                        confirmations = Some(conf_from_options);
-                    }
+                    raw_options = map.next_value()?;
                 }
                 _ => {
                     // Skip unknown fields
@@ -283,20 +297,25 @@ impl<'de> Visitor<'de> for MintMethodSettingsVisitor {
         let method = method.ok_or_else(|| de::Error::missing_field("method"))?;
         let unit = unit.ok_or_else(|| de::Error::missing_field("unit"))?;
 
-        // Create options based on the method and the description flag
-        // Note: the wire format of both bolt11 and bolt12 description options is
-        // {"description": bool}, which untagged deserialization maps to the
-        // Bolt11 variant. It is remapped here based on the method.
-        let options = if method == PaymentMethod::Known(KnownMethod::Bolt11) {
-            description.map(|desc| MintMethodOptions::Bolt11 { description: desc })
-        } else if method == PaymentMethod::Known(KnownMethod::Bolt12) {
-            description.map(|desc| MintMethodOptions::Bolt12 { description: desc })
-        } else if method == PaymentMethod::Known(KnownMethod::Onchain) {
-            confirmations.map(|conf| MintMethodOptions::Onchain {
-                confirmations: conf,
-            })
-        } else {
-            None
+        // Parse method-specific options only after resolving `method`, so unrelated
+        // keys or custom method option schemas are never cross-checked.
+        let options = match &method {
+            PaymentMethod::Known(KnownMethod::Bolt11) => {
+                resolve_description_option(top_level_description, raw_options)?
+                    .map(|description| MintMethodOptions::Bolt11 { description })
+            }
+            PaymentMethod::Known(KnownMethod::Bolt12) => {
+                resolve_description_option(top_level_description, raw_options)?
+                    .map(|description| MintMethodOptions::Bolt12 { description })
+            }
+            PaymentMethod::Known(KnownMethod::Onchain) => match raw_options {
+                Some(map) => map
+                    .into_typed::<OnchainOptions, M::Error>()?
+                    .confirmations
+                    .map(|confirmations| MintMethodOptions::Onchain { confirmations }),
+                None => None,
+            },
+            PaymentMethod::Custom(_) => None,
         };
 
         Ok(MintMethodSettings {
@@ -940,26 +959,34 @@ mod tests {
 
     #[test]
     fn test_both_description_locations() {
-        // Create JSON with description in both places (top level and in options)
-        let json_str = r#"{
-            "method": "bolt11",
-            "unit": "sat",
-            "min_amount": 0,
-            "max_amount": 10000,
-            "description": true,
-            "options": {
-                "description": false
-            }
-        }"#;
+        let cases = [
+            (
+                r#"{"method":"bolt11","unit":"sat","description":false,"options":{"description":true}}"#,
+                true,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","description":true,"options":{"description":false}}"#,
+                false,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","description":true,"options":{"description":null}}"#,
+                true,
+            ),
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"description":true},"description":null}"#,
+                true,
+            ),
+        ];
 
-        // Deserialize it - top level should take precedence
-        let settings: MintMethodSettings = from_str(json_str).unwrap();
-
-        match settings.options {
-            Some(MintMethodOptions::Bolt11 { description }) => {
-                assert!(description, "Top-level description should take precedence");
-            }
-            _ => panic!("Expected Bolt11 options with description = true"),
+        for (json_str, expected) in cases {
+            let settings: MintMethodSettings = from_str(json_str).unwrap();
+            assert_eq!(
+                settings.options,
+                Some(MintMethodOptions::Bolt11 {
+                    description: expected
+                }),
+                "case: {json_str}"
+            );
         }
     }
 
@@ -1174,19 +1201,20 @@ mod tests {
     }
 
     #[test]
-    fn test_onchain_settings_top_level_confirmations_rejected() {
+    fn test_onchain_settings_top_level_confirmations_ignored() {
         let json_str = r#"{
             "method": "onchain",
             "unit": "sat",
             "confirmations": 6
         }"#;
 
-        let err = from_str::<MintMethodSettings>(json_str).unwrap_err();
-        assert!(err.to_string().contains("unknown field"));
+        let settings: MintMethodSettings = from_str(json_str).unwrap();
+        assert_eq!(settings.method, PaymentMethod::Known(KnownMethod::Onchain));
+        assert_eq!(settings.options, None);
     }
 
     #[test]
-    fn test_onchain_settings_top_level_and_nested_rejected() {
+    fn test_onchain_settings_top_level_ignored_when_nested_present() {
         let json_str = r#"{
             "method": "onchain",
             "unit": "sat",
@@ -1196,8 +1224,11 @@ mod tests {
             }
         }"#;
 
-        let err = from_str::<MintMethodSettings>(json_str).unwrap_err();
-        assert!(err.to_string().contains("unknown field"));
+        let settings: MintMethodSettings = from_str(json_str).unwrap();
+        assert_eq!(
+            settings.options,
+            Some(MintMethodOptions::Onchain { confirmations: 3 })
+        );
     }
 
     #[test]
@@ -1267,6 +1298,107 @@ mod tests {
 
         assert_eq!(settings.method, PaymentMethod::Known(KnownMethod::Bolt12));
         assert_eq!(settings.options, None);
+    }
+
+    #[test]
+    fn test_mint_method_settings_method_scoped_options() {
+        let valid_cases = [
+            (r#"{"method":"bolt11","unit":"sat","options":{}}"#, None),
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"network":"signet"}}"#,
+                None,
+            ),
+            (
+                r#"{"options":{"description":"Pay with PayPal","description":"dup","confirmations":"instant"},"description":"Top-level","confirmations":"none","method":"paypal","unit":"usd"}"#,
+                None,
+            ),
+            (
+                r#"{"options":{"description":"BTC deposit","description":"dup","network":"signet","confirmations":3},"method":"onchain","unit":"sat"}"#,
+                Some(MintMethodOptions::Onchain { confirmations: 3 }),
+            ),
+            (
+                r#"{"options":{"description":true,"confirmations":"n/a","extra":1,"extra":2},"method":"bolt11","unit":"sat"}"#,
+                Some(MintMethodOptions::Bolt11 { description: true }),
+            ),
+        ];
+
+        for (json_str, expected) in valid_cases {
+            let settings: MintMethodSettings = from_str(json_str).unwrap();
+            assert_eq!(settings.options, expected, "case: {json_str}");
+        }
+
+        let invalid_cases = [
+            r#"{"method":"bolt11","unit":"sat","options":{"description":"yes"}}"#,
+            r#"{"method":"bolt11","unit":"sat","description":"yes"}"#,
+            r#"{"method":"onchain","unit":"sat","options":{"confirmations":-1}}"#,
+            r#"{"method":"paypal","unit":"usd","options":[]}"#,
+        ];
+
+        for json_str in invalid_cases {
+            assert!(
+                from_str::<MintMethodSettings>(json_str).is_err(),
+                "expected error for: {json_str}"
+            );
+        }
+
+        let duplicate_cases = [
+            (
+                r#"{"method":"bolt11","unit":"sat","options":{"description":null,"description":true}}"#,
+                "duplicate field `description`",
+            ),
+            (
+                r#"{"method":"onchain","unit":"sat","options":{"confirmations":1,"confirmations":3}}"#,
+                "duplicate field `confirmations`",
+            ),
+        ];
+
+        for (json_str, expected_err) in duplicate_cases {
+            let err = from_str::<MintMethodSettings>(json_str).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_err),
+                "case {json_str}: got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mint_method_settings_cbor_roundtrip() {
+        let cases = [
+            MintMethodSettings {
+                method: PaymentMethod::Known(KnownMethod::Bolt11),
+                unit: CurrencyUnit::Sat,
+                method_name: Some("Lightning".to_string()),
+                min_amount: Some(Amount::from(1)),
+                max_amount: Some(Amount::from(1000)),
+                options: Some(MintMethodOptions::Bolt11 { description: true }),
+            },
+            MintMethodSettings {
+                method: PaymentMethod::Known(KnownMethod::Bolt12),
+                unit: CurrencyUnit::Sat,
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: Some(MintMethodOptions::Bolt12 { description: false }),
+            },
+            MintMethodSettings {
+                method: PaymentMethod::Known(KnownMethod::Onchain),
+                unit: CurrencyUnit::Sat,
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: Some(MintMethodOptions::Onchain { confirmations: 3 }),
+            },
+        ];
+
+        for settings in cases {
+            let mut encoded = Vec::new();
+            ciborium::into_writer(&settings, &mut encoded).expect("serialize settings as CBOR");
+
+            let decoded: MintMethodSettings =
+                ciborium::from_reader(&encoded[..]).expect("deserialize settings from CBOR");
+
+            assert_eq!(decoded, settings);
+        }
     }
 
     #[test]

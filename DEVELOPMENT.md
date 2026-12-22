@@ -309,7 +309,7 @@ The workspace defines four profiles beyond `dev` and `release`:
 | `ci` | CI test builds | Inherits `dev`, LTO off, no incremental compilation. |
 | `release-smaller` | Size-sensitive binaries | `opt-level = "z"`, LTO, `panic = "abort"`. |
 | `release-static` | `static-build-publish.yml` | Thin LTO and `codegen-units = 1` for reproducibility, `panic = "abort"`. |
-| `release-ffi` | The four FFI binding releases | LTO and `codegen-units = 1`. Deliberately **not** `panic = "abort"`: UniFFI turns a Rust panic into a foreign exception through `catch_unwind`, and aborting would take the host app down instead. `strip = "debuginfo"` keeps the symbol table that `uniffi-bindgen` reads the component interface from; the release workflows strip fully after generating bindings. |
+| `release-ffi` | The five FFI binding releases | LTO and `codegen-units = 1`. Deliberately **not** `panic = "abort"`: UniFFI turns a Rust panic into a foreign exception through `catch_unwind`, and aborting would take the host app down instead. `strip = "debuginfo"` keeps the symbol table that `uniffi-bindgen` reads the component interface from; the release workflows strip fully after generating bindings. |
 
 `release-ffi` is the only profile the FFI binding releases use. The binding
 repositories contain no Rust crate, so it is also the only profile those
@@ -335,7 +335,7 @@ just regtest  # Starts full environment with mprocs TUI
 This provides:
 - Bitcoin regtest node
 - 4 Lightning Network nodes (2 CLN + 2 LND)
-- 2 CDK mints (one connected to CLN, one to LND)
+- 3 CDK mints (CLN, LND, and LDK Node)
 - Real-time log monitoring via mprocs
 - Helper commands for testing Lightning payments and CDK operations
 
@@ -360,7 +360,7 @@ git remote add upstream https://github.com/cashubtc/cdk.git
 
 Create feature branches from `main` and keep them current by rebasing onto upstream directly — this ensures you're syncing from the source of truth, not your potentially stale fork.
 
-Do not merge `main` into feature branches. Rebase instead so the history stays linear and pull requests remain easier to review.
+Rebase feature branches onto `upstream/main` to keep pull requests easier to review. The **PR merge history** CI job rejects any merge commit introduced by a pull request targeting `main`, including merges between feature branches. The maintainers' `just merge` command runs the same check before creating the signed merge that lands the PR on `main`.
 
 ```bash
 git fetch upstream
@@ -374,9 +374,13 @@ git rebase upstream/main
 just build
 ```
 
-### Running Unit Tests
+### Running Tests
+
+See [TESTING.md](TESTING.md) for the complete 5-tier testing architecture, decision table for placing new tests, and commands across unit, integration, regtest, WASM, FFI, fuzz, and mutation suites.
+
 ```bash
-just test
+just test-units   # Unit tests, crate integration tests, and doc tests
+just test         # Unit tests + in-process mint integration test
 ```
 
 ### Checking Mint RPC Compatibility
@@ -632,6 +636,8 @@ For more details on the infrastructure implementation, deployment, and managemen
 
 ## Additional Resources
 
+- [Testing Guide](TESTING.md)
+- [Regtest Environment Guide](REGTEST_GUIDE.md)
 - [Nix Documentation](https://nixos.org/manual/nix/stable/)
 - [Contributing Guidelines](CODE_STYLE.md)
 

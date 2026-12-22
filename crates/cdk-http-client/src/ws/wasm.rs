@@ -10,12 +10,40 @@ use web_sys::{BinaryType, CloseEvent, ErrorEvent, MessageEvent, WebSocket};
 
 use super::WsError;
 
+/// Both `onopen` and `onerror` finish the handshake, so whichever fires first
+/// takes the sender and the other finds it gone.
+type OpenSignal = Rc<RefCell<Option<oneshot::Sender<Result<(), WsError>>>>>;
+
+/// Keeps the socket and its four closures together, because a closure that the
+/// browser still points at throws an uncaught exception once it is freed. The
+/// handshake holds one of these, so a caller who cancels `connect` mid-connect
+/// clears the handlers instead of leaving the browser with freed closures.
+struct Socket {
+    ws: WebSocket,
+    _onopen: Closure<dyn FnMut(JsValue)>,
+    _onmessage: Closure<dyn FnMut(MessageEvent)>,
+    _onerror: Closure<dyn FnMut(ErrorEvent)>,
+    _onclose: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl Drop for Socket {
+    /// The close is best effort: the handlers are gone by then, so a browser
+    /// that refuses the call can no longer reach a freed closure.
+    fn drop(&mut self) {
+        self.ws.set_onopen(None);
+        self.ws.set_onmessage(None);
+        self.ws.set_onerror(None);
+        self.ws.set_onclose(None);
+
+        if let Err(e) = self.ws.close() {
+            tracing::debug!("closing the WebSocket on drop failed: {:?}", e);
+        }
+    }
+}
+
 /// WebSocket sender half
 pub struct WsSender {
-    ws: WebSocket,
-    // Store closures to prevent leak; dropped when WsSender is dropped
-    _onopen: Closure<dyn FnMut(JsValue)>,
-    _onerror: Closure<dyn FnMut(ErrorEvent)>,
+    socket: Rc<Socket>,
 }
 
 impl std::fmt::Debug for WsSender {
@@ -26,10 +54,8 @@ impl std::fmt::Debug for WsSender {
 
 /// WebSocket receiver half
 pub struct WsReceiver {
-    ws: WebSocket,
     rx: mpsc::UnboundedReceiver<Result<String, WsError>>,
-    _onmessage: Closure<dyn FnMut(MessageEvent)>,
-    _onclose: Closure<dyn FnMut(CloseEvent)>,
+    _socket: Rc<Socket>,
 }
 
 impl std::fmt::Debug for WsReceiver {
@@ -38,31 +64,19 @@ impl std::fmt::Debug for WsReceiver {
     }
 }
 
-impl Drop for WsSender {
-    fn drop(&mut self) {
-        self.ws.set_onopen(None);
-        self.ws.set_onerror(None);
-    }
-}
-
-impl Drop for WsReceiver {
-    fn drop(&mut self) {
-        self.ws.set_onmessage(None);
-        self.ws.set_onclose(None);
-    }
-}
-
 impl WsSender {
     /// Send a text message over the WebSocket
     pub async fn send(&mut self, text: String) -> Result<(), WsError> {
-        self.ws
+        self.socket
+            .ws
             .send_with_str(&text)
             .map_err(|e| WsError::Transient(format!("{:?}", e)))
     }
 
     /// Send a close frame
     pub async fn close(&mut self) -> Result<(), WsError> {
-        self.ws
+        self.socket
+            .ws
             .close()
             .map_err(|e| WsError::Transient(format!("{:?}", e)))
     }
@@ -94,14 +108,17 @@ pub async fn connect(
     let ws = WebSocket::new(url).map_err(|e| WsError::Terminal(format!("{:?}", e)))?;
     ws.set_binary_type(BinaryType::Arraybuffer);
 
+    handshake(ws).await
+}
+
+/// Takes the socket instead of a URL, so a test can keep a second handle to it
+/// and read back what a cancelled or rejected handshake left installed.
+async fn handshake(ws: WebSocket) -> Result<(WsSender, WsReceiver), WsError> {
     let (msg_tx, msg_rx) = mpsc::unbounded::<Result<String, WsError>>();
     let (open_tx, open_rx) = oneshot::channel::<Result<(), WsError>>();
 
-    // Shared oneshot sender for both onopen and onerror (whichever fires first)
-    let open_tx: Rc<RefCell<Option<oneshot::Sender<Result<(), WsError>>>>> =
-        Rc::new(RefCell::new(Some(open_tx)));
+    let open_tx: OpenSignal = Rc::new(RefCell::new(Some(open_tx)));
 
-    // onopen — signal that the connection is ready
     let open_tx_open = Rc::clone(&open_tx);
     let onopen = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
         if let Some(tx) = open_tx_open.borrow_mut().take() {
@@ -110,7 +127,6 @@ pub async fn connect(
     });
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
 
-    // onmessage — push text messages into the channel
     let msg_tx_msg: mpsc::UnboundedSender<Result<String, WsError>> = msg_tx.clone();
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
         if let Some(text) = e.data().as_string() {
@@ -119,7 +135,6 @@ pub async fn connect(
     });
     ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
 
-    // onerror — send error and signal open failure if still pending
     let open_tx_err = Rc::clone(&open_tx);
     let msg_tx_err: mpsc::UnboundedSender<Result<String, WsError>> = msg_tx.clone();
     let onerror = Closure::<dyn FnMut(ErrorEvent)>::new(move |_e: ErrorEvent| {
@@ -139,29 +154,102 @@ pub async fn connect(
     });
     ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
-    // onclose — close the message channel
     let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |_e: CloseEvent| {
         msg_tx.close_channel();
     });
     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+    let socket = Rc::new(Socket {
+        ws,
+        _onopen: onopen,
+        _onmessage: onmessage,
+        _onerror: onerror,
+        _onclose: onclose,
+    });
 
     // Wait for the connection to open (or fail)
     open_rx
         .await
         .map_err(|_| WsError::Terminal("open channel dropped".to_string()))??;
 
-    let ws_clone = ws.clone();
     Ok((
         WsSender {
-            ws,
-            _onopen: onopen,
-            _onerror: onerror,
+            socket: Rc::clone(&socket),
         },
         WsReceiver {
-            ws: ws_clone,
             rx: msg_rx,
-            _onmessage: onmessage,
-            _onclose: onclose,
+            _socket: socket,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{pin_mut, poll};
+    use wasm_bindgen_test::wasm_bindgen_test;
+    use web_sys::Event;
+
+    use super::*;
+
+    /// Nothing listens here, so the handshake stays pending until a test drives
+    /// it with a synthetic event.
+    const UNREACHABLE: &str = "ws://127.0.0.1:65000/";
+
+    #[wasm_bindgen_test]
+    async fn a_cancelled_handshake_clears_the_handlers() {
+        let ws = WebSocket::new(UNREACHABLE).unwrap();
+
+        {
+            let connecting = handshake(ws.clone());
+            pin_mut!(connecting);
+            assert!(poll!(connecting.as_mut()).is_pending());
+            assert!(ws.onopen().is_some());
+        }
+
+        assert!(ws.onopen().is_none());
+        assert!(ws.onmessage().is_none());
+        assert!(ws.onerror().is_none());
+        assert!(ws.onclose().is_none());
+        assert_ne!(ws.ready_state(), WebSocket::CONNECTING);
+    }
+
+    /// Node has no `ErrorEvent` constructor, and the handler ignores its
+    /// argument, so a plain event of the same type drives the same path.
+    #[wasm_bindgen_test]
+    async fn a_rejected_handshake_clears_the_handlers() {
+        let ws = WebSocket::new(UNREACHABLE).unwrap();
+
+        let connecting = handshake(ws.clone());
+        pin_mut!(connecting);
+        assert!(poll!(connecting.as_mut()).is_pending());
+
+        ws.dispatch_event(&Event::new("error").unwrap()).unwrap();
+
+        assert!(matches!(connecting.await, Err(WsError::NotSupported(_))));
+
+        assert!(ws.onopen().is_none());
+        assert!(ws.onmessage().is_none());
+        assert!(ws.onerror().is_none());
+        assert!(ws.onclose().is_none());
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_open_socket_keeps_its_handlers_until_both_halves_drop() {
+        let ws = WebSocket::new(UNREACHABLE).unwrap();
+
+        let connecting = handshake(ws.clone());
+        pin_mut!(connecting);
+        assert!(poll!(connecting.as_mut()).is_pending());
+
+        ws.dispatch_event(&Event::new("open").unwrap()).unwrap();
+
+        let (sender, receiver) = connecting.await.unwrap();
+        assert!(ws.onmessage().is_some());
+
+        drop(sender);
+        assert!(ws.onmessage().is_some());
+
+        drop(receiver);
+        assert!(ws.onmessage().is_none());
+    }
 }

@@ -24,8 +24,6 @@ use cdk::types::{FeeReserve, QuoteTTL};
 use cdk_fake_wallet::FakeWallet;
 use cdk_sqlite::mint::memory;
 
-pub const MINT_URL: &str = "http://127.0.0.1:8088";
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_correct_keyset() {
     let mnemonic = Mnemonic::generate(12).unwrap();

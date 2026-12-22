@@ -13,7 +13,7 @@ use bitcoin::secp256k1::rand::RngCore;
 use cdk_common::auth::oidc::OidcClient;
 use cdk_common::common::ProofInfo;
 use cdk_common::database::wallet::Database;
-use cdk_common::database::{Error as DatabaseError, KVStoreDatabase};
+use cdk_common::database::{BalanceKeysetFilter, Error as DatabaseError, KVStoreDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{
     CurrencyUnit, Id, KeySet, KeySetInfo, Keys, MintInfo, PublicKey, SpendingConditions, State,
@@ -53,6 +53,40 @@ pub(crate) fn get_schema_sql_inner() -> String {
 /// URL-encode a value for use in query parameters
 fn url_encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// Deduplicate proofs by `y` before a PostgreSQL multi-row `ON CONFLICT DO UPDATE`.
+///
+/// Keeps the last entry per `y` and preserves the latest non-`None` `derivation_index`
+/// to match `COALESCE(EXCLUDED.derivation_index, existing.derivation_index)`.
+fn dedupe_proofs_for_upsert(added: Vec<ProofInfo>) -> Vec<ProofInfo> {
+    if added.len() <= 1 {
+        return added;
+    }
+
+    let mut last_idx_by_y: HashMap<PublicKey, usize> = HashMap::with_capacity(added.len());
+    for (idx, p) in added.iter().enumerate() {
+        last_idx_by_y.insert(p.y, idx);
+    }
+
+    if last_idx_by_y.len() == added.len() {
+        return added;
+    }
+
+    let mut latest_derivation_index: HashMap<PublicKey, u32> = HashMap::new();
+    let mut deduped = Vec::with_capacity(last_idx_by_y.len());
+    for (idx, mut p) in added.into_iter().enumerate() {
+        if last_idx_by_y.get(&p.y) == Some(&idx) {
+            if p.derivation_index.is_none() {
+                p.derivation_index = latest_derivation_index.remove(&p.y);
+            }
+            deduped.push(p);
+        } else if let Some(derivation_index) = p.derivation_index {
+            latest_derivation_index.insert(p.y, derivation_index);
+        }
+    }
+
+    deduped
 }
 
 const ENCRYPTION_METADATA_VERSION: i64 = 1;
@@ -243,7 +277,7 @@ impl SupabaseWalletDatabase {
     /// This must match the latest `schema_version` value set in the migration files.
     /// When adding new migrations, update this constant and set the same value
     /// in the new migration's `INSERT INTO schema_info` statement.
-    pub const REQUIRED_SCHEMA_VERSION: u32 = 11;
+    pub const REQUIRED_SCHEMA_VERSION: u32 = 12;
 
     /// Get the full database schema SQL
     ///
@@ -1185,14 +1219,19 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         state: Option<Vec<State>>,
         spending_conditions: Option<Vec<SpendingConditions>>,
     ) -> Result<Vec<ProofInfo>, DatabaseError> {
-        let mut query = String::from("rest/v1/proof?select=*");
-        if let Some(url) = mint_url {
+        // Empty `Some(vec![])` state filter matches no proof (see ProofInfo::matches_conditions).
+        if state.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+
+        let mut query = "rest/v1/proof?select=*".to_owned();
+        if let Some(ref url) = mint_url {
             query.push_str(&format!("&mint_url=eq.{}", url_encode(&url.to_string())));
         }
-        if let Some(u) = unit {
+        if let Some(ref u) = unit {
             query.push_str(&format!("&unit=eq.{}", url_encode(&u.to_string())));
         }
-        if let Some(states) = state {
+        if let Some(ref states) = state {
             let s_str: Vec<String> = states.iter().map(|s| s.to_string()).collect();
             query.push_str(&format!("&state=in.({})", s_str.join(",")));
         }
@@ -1211,19 +1250,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             for mut p in proofs {
                 self.decrypt_proof_table(&mut p).await;
 
-                result.push(p.try_into()?);
-            }
-        }
-
-        // Filter by spending conditions in memory if specified
-        if let Some(conds) = spending_conditions {
-            result.retain(|p: &ProofInfo| {
-                if let Some(sc) = &p.spending_condition {
-                    conds.contains(sc)
-                } else {
-                    false
+                let info: ProofInfo = p.try_into()?;
+                if info.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
+                    result.push(info);
                 }
-            });
+            }
         }
 
         Ok(result)
@@ -1265,11 +1296,16 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, DatabaseError> {
-        // Note: Ideally this would use a server-side SUM aggregation, but PostgREST
-        // doesn't support aggregate functions directly. We fetch all proofs and sum locally.
-        let proofs = self.get_proofs(mint_url, unit, state, None).await?;
-        Ok(proofs.iter().map(|p| p.proof.amount.to_u64()).sum())
+        cdk_common::database::wallet::get_balance_from_proofs(
+            self,
+            mint_url,
+            unit,
+            state,
+            keyset_filter,
+        )
+        .await
     }
 
     async fn get_transaction(
@@ -1343,11 +1379,12 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             return Ok(());
         }
 
-        // Convert proofs to table format for the RPC call
+        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice.
+        let deduped_added = dedupe_proofs_for_upsert(added);
 
-        // Re-do serialization loop properly to allow await
-        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(added.len());
-        for p in added {
+        // Convert proofs to table format for the RPC call
+        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(deduped_added.len());
+        for p in deduped_added {
             let mut table: ProofTable = p.try_into()?;
 
             // Encrypt secret
@@ -1546,7 +1583,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // This calls the increment_keyset_counter PostgreSQL function
         let rpc_body = serde_json::json!({
             "p_keyset_id": keyset_id.to_string(),
-            "p_increment": count as i32
+            "p_increment": count
         });
 
         let url = self.join_url("rest/v1/rpc/increment_keyset_counter")?;
@@ -1573,14 +1610,87 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
         if status.is_success() {
             // RPC returns the new counter value directly
-            let new_counter: i32 = serde_json::from_str(&text).map_err(|e| {
+            let new_counter: i64 = serde_json::from_str(&text).map_err(|e| {
                 DatabaseError::Internal(format!("Failed to parse counter response: {}", e))
             })?;
-            return Ok(new_counter as u32);
+            return u32::try_from(new_counter).map_err(|_| DatabaseError::AmountOverflow);
+        }
+
+        if serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(|code| code.as_str())
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("22003")
+        {
+            return Err(DatabaseError::AmountOverflow);
         }
 
         Err(DatabaseError::Internal(format!(
             "increment_keyset_counter RPC failed: HTTP {}. Ensure migrations have been run.",
+            status
+        )))
+    }
+
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: &Id,
+        minimum_counter: u32,
+    ) -> Result<u32, DatabaseError> {
+        let rpc_body = serde_json::json!({
+            "p_keyset_id": keyset_id.to_string(),
+            "p_minimum_counter": minimum_counter
+        });
+
+        let url = self.join_url("rest/v1/rpc/advance_keyset_counter")?;
+        let auth_bearer = self.get_auth_bearer().await;
+
+        tracing::debug!(method = "POST", url = %url, keyset_id = %keyset_id, minimum_counter = minimum_counter, "Supabase RPC request");
+
+        let res = self
+            .client
+            .post(url.clone())
+            .header("apikey", &self.api_key)
+            .header("Authorization", format!("Bearer {}", auth_bearer))
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=representation")
+            .json(&rpc_body)
+            .send()
+            .await
+            .map_err(Error::Reqwest)?;
+
+        let status = res.status();
+        let text = res.text().await.map_err(Error::Reqwest)?;
+
+        tracing::debug!(method = "POST", url = %url, status = %status, response_len = text.len(), "Supabase RPC response");
+
+        if status.is_success() {
+            let new_counter: i64 = serde_json::from_str(&text).map_err(|e| {
+                DatabaseError::Internal(format!("Failed to parse counter response: {}", e))
+            })?;
+            return u32::try_from(new_counter).map_err(|_| DatabaseError::AmountOverflow);
+        }
+
+        if serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(|code| code.as_str())
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("22003")
+        {
+            return Err(DatabaseError::AmountOverflow);
+        }
+
+        Err(DatabaseError::Internal(format!(
+            "advance_keyset_counter RPC failed: HTTP {}. Ensure migrations have been run.",
             status
         )))
     }
@@ -2604,6 +2714,8 @@ impl TryInto<MintInfo> for MintTable {
             tos_url: self.tos_url,
             // Not persisted: a runtime hint the mint recomputes, refreshed with /v1/info.
             max_array_length: None,
+            // Not persisted: `None` until the next /v1/info fetch.
+            demo: None,
         })
     }
 }
@@ -3484,6 +3596,29 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn advance_keyset_counter_uses_atomic_rpc() {
+        let mut server = mockito::Server::new_async().await;
+        let db =
+            SupabaseWalletDatabase::new(Url::parse(&server.url()).unwrap(), "anon-key".to_owned())
+                .await
+                .unwrap();
+        let keyset_id: Id = "009a1f293253e41e".parse().unwrap();
+        let success = server
+            .mock("POST", "/rest/v1/rpc/advance_keyset_counter")
+            .match_header("authorization", "Bearer anon-key")
+            .match_body(Matcher::Json(serde_json::json!({
+                "p_keyset_id": keyset_id.to_string(),
+                "p_minimum_counter": 70
+            })))
+            .with_status(200)
+            .with_body("70")
+            .create_async()
+            .await;
+        assert_eq!(db.advance_keyset_counter(&keyset_id, 70).await.unwrap(), 70);
+        success.assert_async().await;
+    }
+
     #[test]
     fn schema_sql_tracks_required_schema_version() {
         let schema_sql = SupabaseWalletDatabase::get_schema_sql();
@@ -3499,6 +3634,7 @@ mod tests {
         assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS derivation_counter"));
         assert!(schema_sql.contains("CREATE OR REPLACE FUNCTION increment_derivation_counter"));
         assert!(schema_sql.contains("CREATE OR REPLACE FUNCTION public.reserve_derivation_index"));
+        assert!(schema_sql.contains("CREATE OR REPLACE FUNCTION public.advance_keyset_counter"));
         assert!(schema_sql
             .contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS derivation_index INTEGER"));
         assert!(schema_sql.contains("ALTER TABLE proof ADD COLUMN IF NOT EXISTS p2pk_e TEXT"));
@@ -3872,6 +4008,186 @@ mod tests {
         assert_eq!(key.as_slice(), expected.as_slice());
 
         get_mock.assert_async().await;
+    }
+
+    fn make_test_proof_info(
+        secret: &str,
+        state: State,
+        spending_condition: Option<SpendingConditions>,
+        derivation_index: Option<u32>,
+    ) -> ProofInfo {
+        let proof = cdk_common::Proof::new(
+            cdk_common::Amount::from(10),
+            Id::from_str("009a1f293253e41e").expect("valid keyset id"),
+            Secret::new(secret),
+            cdk_common::SecretKey::generate().public_key(),
+        );
+        let mint_url = MintUrl::from_str("https://mint.example.com").expect("valid mint url");
+        let mut info = ProofInfo::new(proof, mint_url, state, CurrencyUnit::Sat)
+            .expect("proof info should build");
+        info.spending_condition = spending_condition;
+        info.derivation_index = derivation_index;
+        info
+    }
+
+    #[tokio::test]
+    async fn get_proofs_filters_state_and_spending_conditions() {
+        let mut server = mockito::Server::new_async().await;
+        let cond1 =
+            SpendingConditions::new_p2pk(cdk_common::SecretKey::generate().public_key(), None);
+        let unconditioned =
+            make_test_proof_info("secret-unconditioned", State::Unspent, None, None);
+        let conditioned = make_test_proof_info(
+            "secret-conditioned",
+            State::Unspent,
+            Some(cond1.clone()),
+            None,
+        );
+
+        let body = serde_json::to_string(&vec![
+            ProofTable::try_from(unconditioned.clone()).expect("proof table should serialize"),
+            ProofTable::try_from(conditioned.clone()).expect("proof table should serialize"),
+        ])
+        .expect("proof list should serialize");
+
+        let mock = server
+            .mock("GET", "/rest/v1/proof")
+            .match_query(Matcher::UrlEncoded("select".to_owned(), "*".to_owned()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(3)
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL should parse"),
+            "anon-key".to_owned(),
+        )
+        .await
+        .expect("database should initialize");
+
+        // Empty `state` short-circuits without hitting PostgREST (mock only accepts 3 calls below).
+        assert!(db
+            .get_proofs(None, None, Some(vec![]), None)
+            .await
+            .expect("empty state filter should succeed")
+            .is_empty());
+
+        // `Some(vec![])` selects only unconditioned proofs.
+        let unconditioned_only = db
+            .get_proofs(None, None, None, Some(vec![]))
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(unconditioned_only.len(), 1);
+        assert_eq!(unconditioned_only[0].y, unconditioned.y);
+
+        // `Some(vec![cond1])` selects only matching conditioned proofs.
+        let conditioned_only = db
+            .get_proofs(None, None, None, Some(vec![cond1]))
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(conditioned_only.len(), 1);
+        assert_eq!(conditioned_only[0].y, conditioned.y);
+
+        // `None` selects both unconditioned and conditioned proofs.
+        let all = db
+            .get_proofs(None, None, None, None)
+            .await
+            .expect("get_proofs should succeed");
+        assert_eq!(all.len(), 2);
+
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn update_proofs_dedupes_duplicate_y_before_rpc() {
+        let mut server = mockito::Server::new_async().await;
+        let captured = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let captured_clone = Arc::clone(&captured);
+
+        let rpc_mock = server
+            .mock("POST", "/rest/v1/rpc/update_proofs_atomic")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                let body = req.body().expect("request body should be readable");
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body).expect("RPC body should be valid JSON");
+                *captured_clone.lock().expect("mutex not poisoned") = Some(parsed);
+                br#"{"added":5,"removed":0}"#.to_vec()
+            })
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(
+            Url::parse(&server.url()).expect("mock server URL should parse"),
+            "anon-key".to_owned(),
+        )
+        .await
+        .expect("database should initialize");
+        *db.encryption_key.write().await = Some(Key::<Aes256Gcm>::from([7u8; 32]));
+
+        let clone_with = |base: &ProofInfo, state: State, idx: Option<u32>| {
+            let mut p = base.clone();
+            p.state = state;
+            p.derivation_index = idx;
+            p
+        };
+
+        let dup1 = make_test_proof_info("dup-1", State::Unspent, None, Some(5));
+        let dup2 = make_test_proof_info("dup-2", State::Unspent, None, Some(1));
+        let dup3 = make_test_proof_info("dup-3", State::Pending, None, None);
+        let dup4 = make_test_proof_info("dup-4", State::Unspent, None, Some(3));
+        let unique = make_test_proof_info("unique", State::Unspent, None, Some(12));
+
+        db.update_proofs(
+            vec![
+                dup1.clone(),
+                clone_with(&dup1, State::Pending, None),
+                dup2.clone(),
+                clone_with(&dup2, State::Reserved, Some(9)),
+                clone_with(&dup2, State::Spent, None),
+                dup3.clone(),
+                clone_with(&dup3, State::Spent, None),
+                dup4.clone(),
+                clone_with(&dup4, State::Pending, Some(8)),
+                unique.clone(),
+            ],
+            vec![],
+        )
+        .await
+        .expect("update_proofs should succeed");
+
+        rpc_mock.assert_async().await;
+
+        let payload = captured
+            .lock()
+            .expect("mutex not poisoned")
+            .take()
+            .expect("RPC payload should be captured");
+        let proofs = payload["p_proofs_to_add"]
+            .as_array()
+            .expect("p_proofs_to_add should be an array");
+        assert_eq!(proofs.len(), 5);
+
+        let by_y: HashMap<&str, &serde_json::Value> = proofs
+            .iter()
+            .map(|p| (p["y"].as_str().expect("y string"), p))
+            .collect();
+
+        for (proof, expected_state, expected_idx) in [
+            (&dup1, State::Pending, json!(5)),
+            (&dup2, State::Spent, json!(9)),
+            (&dup3, State::Spent, json!(null)),
+            (&dup4, State::Pending, json!(8)),
+            (&unique, State::Unspent, json!(12)),
+        ] {
+            let y_hex = hex::encode(proof.y.to_bytes());
+            let row = by_y[y_hex.as_str()];
+            assert_eq!(row["state"], json!(expected_state.to_string()));
+            assert_eq!(row["derivation_index"], expected_idx);
+        }
     }
 
     // -------------------------------------------------------------------------

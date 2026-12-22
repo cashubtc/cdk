@@ -3,7 +3,7 @@ use cdk::ws::WsResponseResult;
 use cdk_common::pub_sub::Error as PubSubError;
 use cdk_common::terminal::escape_control;
 
-use super::{WsContext, WsError, MAX_FILTERS_PER_SUBSCRIPTION, MAX_SUBSCRIPTIONS_PER_CONNECTION};
+use super::{WsContext, WsError};
 
 /// The `handle` method is called when a client sends a subscription request
 pub(crate) async fn handle(
@@ -17,16 +17,18 @@ pub(crate) async fn handle(
         return Err(WsError::InvalidParams);
     }
 
-    if context.subscriptions.len() >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+    let limits = *context.state.ws_limits();
+
+    if context.subscriptions.len() >= limits.max_subscriptions_per_connection {
         tracing::warn!(
             "WebSocket subscription request exceeds per-connection limit: {} >= {}",
             context.subscriptions.len(),
-            MAX_SUBSCRIPTIONS_PER_CONNECTION
+            limits.max_subscriptions_per_connection
         );
-        return Err(WsError::InvalidParams);
+        return Err(WsError::ServerBusy);
     }
 
-    let max_filters = MAX_FILTERS_PER_SUBSCRIPTION;
+    let max_filters = limits.max_filters_per_subscription;
     if params.filters.len() > max_filters {
         tracing::warn!(
             "WebSocket subscription request exceeds max filters limit: {} > {}",

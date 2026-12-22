@@ -24,7 +24,7 @@ CDK provides a complete regtest environment with Bitcoin, Lightning nodes, and p
 # Enter the specialized shell with all dependencies
 nix develop .#regtest
 
-# Launch the full environment (Bitcoin + 4 LN nodes + 2 Mints)
+# Launch the full environment (Bitcoin + 4 LN nodes + 3 Mints)
 just regtest
 ```
 *Note: This launches `mprocs`. If running in a non-interactive environment, use `just regtest-status` to check health.*
@@ -32,16 +32,23 @@ just regtest
 ### Interacting with Mints
 - **CLN Mint:** `http://127.0.0.1:8085` (Env: `$CDK_TEST_MINT_URL`)
 - **LND Mint:** `http://127.0.0.1:8087` (Env: `$CDK_TEST_MINT_URL_2`)
+- **LDK Node Mint:** `http://127.0.0.1:8089` (Env: `$CDK_TEST_MINT_URL_3`)
 
 ### Common Helper Commands
 ```bash
-just mint-info       # Show both mints' keysets and info
+just mint-info       # Show all mints' keysets and info
 just restart-mints   # Recompile and restart mints after code changes
 just btc-mine 10     # Mine 10 blocks to confirm payments/open channels
-just mint-test       # Run the full integration test suite against the environment
+just mint-test       # Run the regtest integration test suites against the environment
 ```
 
 ## Build / Check / Test / Lint Commands
+
+If `cargo` is not on `PATH` (e.g., non-interactive shells that skip `.envrc`),
+prefix commands with `nix develop -c ...`. For formatting, prefer nightly
+`rustfmt` (`nix develop .#nightly -c cargo fmt ...`, or `cargo +nightly fmt`
+with rustup) so `rustfmt.toml`'s nightly options are applied cleanly without
+stable `rustfmt` warning spam.
 
 ```bash
 # Build
@@ -49,7 +56,7 @@ cargo build --workspace --all-targets          # or: just build (alias: just b)
 cargo check --workspace --all-targets          # or: just check (alias: just c)
 
 # Lint
-cargo fmt --all -- --check                     # format check
+nix develop .#nightly -c cargo fmt --all -- --check    # format check (or: cargo +nightly fmt --all -- --check)
 cargo clippy --workspace --all-targets -- -D warnings  # or: just clippy
 typos                                          # spell checker
 
@@ -88,17 +95,6 @@ corresponding dependency changes in the same change. Preserve its MSRV-compatibl
 versions. For a full dependency refresh, run `just update-msrv-lock` from the
 repository root. It updates both root lockfiles and reapplies the MSRV pins.
 
-Also check both lockfiles in the independent
-[`tests/rusqlite-compat` workspace](tests/rusqlite-compat/README.md). Refresh
-any affected entries in the same change, preserving the minimum supported
-rusqlite version in `Cargo.lock.min` and the maximum in `Cargo.lock`.
-Follow the fixture README for the MSRV update procedure. Verify both endpoints
-from the repository root with the same locked builds CI runs:
-
-```sh
-nix build -L .#checks.x86_64-linux.rusqlite-compat-{min,max}
-```
-
 ## Workspace Lint Rules (Cargo.toml)
 
 These are enforced workspace-wide:
@@ -116,7 +112,7 @@ These are enforced workspace-wide:
 - 4-space indentation
 - `imports_granularity = "Module"` -- merge imports from same module
 - `group_imports = "StdExternalCrate"` -- blank lines between std/external/local groups
-- Run `cargo fmt --all` before committing
+- Run `nix develop .#nightly -c cargo fmt --all` (or `cargo +nightly fmt --all`) before committing
 
 ### Import Order
 
@@ -269,7 +265,7 @@ impl fmt::Display for MyType { ... }
 - `cdk-integration-tests` -- full-stack integration tests
 
 **Non-workspace**
-- `fuzz/` -- fuzzing targets (20 fuzz harnesses, excluded from workspace)
+- `fuzz/` -- fuzzing targets (42 fuzz harnesses, excluded from workspace)
 - `misc/` -- helper scripts, Docker configs, Keycloak setup, Grafana dashboards
 
 ### FFI Sync Requirement
@@ -325,12 +321,14 @@ as part of the pull request.
 
 | Document | Path |
 |---|---|
+| Testing guide & 5-tier architecture | `TESTING.md` |
 | Developer setup & workflow | `DEVELOPMENT.md` |
 | Code style guide | `CODE_STYLE.md` |
 | Regtest testing guide | `REGTEST_GUIDE.md` |
 | Security policy | `SECURITY.md` |
 | v0.15 migration guide | `docs/migrations/v0.15.md` |
 | Wallet architecture | `crates/cdk/src/wallet/README.md` |
+| Pub/sub architecture | `crates/cdk-common/src/pub_sub/README.md` |
 | Mint daemon example config | `crates/cdk-mintd/example.config.toml` |
 | LDK Node networking | `crates/cdk-ldk-node/NETWORK_GUIDE.md` |
 | TLS/certificate setup | `crates/cdk-mint-rpc/CERTIFICATES.md` |

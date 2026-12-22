@@ -7,15 +7,18 @@ macro_rules! unpack_into {
     (let ($($var:ident),+) = $array:expr) => {
         #[allow(unused_parens)]
         let ($($var),+) = {
-            let mut vec = $array.to_vec();
-            vec.reverse();
+            let vec: Vec<_> = $array;
             let required = 0 $(+ {let _ = stringify!($var); 1})+;
             if vec.len() < required {
                  Err($crate::ConversionError::MissingColumn(required, vec.len()))?;
             }
+            let mut iter = vec.into_iter();
             (
                 $(
-                    vec.pop().expect(&format!("Checked length already for {}", stringify!($var)))
+                    {
+                        let _ = stringify!($var);
+                        iter.next().expect("Checked length already")
+                    }
                 ),+
             )
         };
@@ -187,4 +190,47 @@ macro_rules! column_as_string {
             )),
         })?
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::stmt::Column;
+    use crate::ConversionError;
+
+    fn unpack_three(row: Vec<Column>) -> Result<(Column, Column, Column), ConversionError> {
+        unpack_into!(let (a, b, c) = row);
+        Ok((a, b, c))
+    }
+
+    #[test]
+    fn unpack_into_consumes_columns_in_order_and_checks_length() {
+        let (a, b, c) = unpack_three(vec![
+            Column::Integer(1),
+            Column::Text("two".to_owned()),
+            Column::Blob(vec![3]),
+        ])
+        .unwrap();
+        assert_eq!(a, Column::Integer(1));
+        assert_eq!(b, Column::Text("two".to_owned()));
+        assert_eq!(c, Column::Blob(vec![3]));
+
+        let (a, b, c) = unpack_three(vec![
+            Column::Integer(10),
+            Column::Integer(20),
+            Column::Integer(30),
+            Column::Integer(40),
+        ])
+        .unwrap();
+        assert_eq!(
+            (a, b, c),
+            (
+                Column::Integer(10),
+                Column::Integer(20),
+                Column::Integer(30)
+            )
+        );
+
+        let err = unpack_three(vec![Column::Integer(1), Column::Integer(2)]).unwrap_err();
+        assert!(matches!(err, ConversionError::MissingColumn(3, 2)));
+    }
 }

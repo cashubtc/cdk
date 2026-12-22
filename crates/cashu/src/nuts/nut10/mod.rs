@@ -287,6 +287,12 @@ pub trait SpendingConditionVerification {
     /// If any proof has this flag, we need to verify signatures on all proofs.
     fn has_at_least_one_sig_all(&self) -> Result<bool, Error> {
         for proof in self.inputs() {
+            if !proof.secret.looks_like_nut10() {
+                if proof.witness.is_some() {
+                    return Err(Error::NUT11(nut11::Error::IncorrectWitnessKind));
+                }
+                continue;
+            }
             // Try to extract spending conditions from the proof's secret
             if let Ok(spending_conditions) = super::SpendingConditions::try_from(&proof.secret) {
                 // Check for SIG_ALL flag in either P2PK or HTLC conditions
@@ -417,6 +423,9 @@ pub trait SpendingConditionVerification {
             "verify_inputs_individually() called on SIG_ALL. This shouldn't happen"
         );
         for proof in self.inputs() {
+            if !proof.secret.looks_like_nut10() {
+                continue;
+            }
             // Check if secret is a nut10 secret with conditions
             if let Ok(secret) = Secret::try_from(&proof.secret) {
                 // Verify this function isn't being called with SIG_ALL proofs (development check)

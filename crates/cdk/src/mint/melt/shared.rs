@@ -1117,9 +1117,7 @@ pub async fn finalize_melt_quote(
         }
     }
 
-    tx.unlock_melt_quote(&quote.id, &owner).await?;
-
-    // Commit TX2 (change signatures + operation record + melt request + saga cleanup)
+    // Unlock quote and commit TX2 (change signatures + operation record + melt request + saga cleanup)
     commit_melt_completion(tx, &quote.id, &owner).await?;
 
     // Publish quote status change

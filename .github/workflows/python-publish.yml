@@ -1,0 +1,1017 @@
+name: "FFI - Python Bindings"
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag to create for release (e.g. v0.17.0)"
+        required: true
+      cdk_ref:
+        description: "CDK git ref to publish from. Must match release_tag unless this is a nightly."
+        required: false
+      prerelease:
+        description: "Force a pre-release mark on the GitHub release. The tag already decides this; only useful to mark a stable tag."
+        type: boolean
+        default: false
+      nightly:
+        description: "Build an immutable nightly prerelease from an exact CDK commit."
+        type: boolean
+        default: false
+      publish_target:
+        description: "Where cdk-python should publish the wheels. auto means PyPI for a stable tag or a versioned pre-release, and nothing for a nightly."
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - auto
+          - test-pypi
+          - pypi
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+      cdk_ref:
+        type: string
+        required: false
+      prerelease:
+        type: boolean
+        required: false
+        default: false
+      nightly:
+        type: boolean
+        required: false
+        default: false
+      publish_target:
+        type: string
+        required: false
+        default: none
+
+# One tag is one release, so two runs for it are serialized end to end rather
+# than only at the publish job: the sync job pushes the release branch and the
+# publish job deletes it, so interleaved runs would otherwise work on a branch
+# the other one owns. The group name differs from the publish job's, because a
+# job that asks for the group its own run holds waits for itself.
+concurrency:
+  group: ffi-python-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: ${{ vars.CARGO_TERM_COLOR }}
+  TAG: ${{ inputs.release_tag }}
+  CDK_REF: ${{ inputs.cdk_ref || inputs.release_tag }}
+  CDK_CHECKOUT_REF: ${{ inputs.nightly && inputs.cdk_ref || format('refs/tags/{0}', inputs.release_tag) }}
+  RELEASE_BRANCH: release/${{ inputs.release_tag }}
+
+jobs:
+  release-ci:
+    uses: ./.github/workflows/release-ci.yml
+    with:
+      ref: ${{ inputs.nightly && inputs.cdk_ref || inputs.release_tag }}
+
+  validate-release-ref:
+    needs: release-ci
+    name: "python: Validate release ref"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release ref
+        shell: bash
+        run: |
+          if [[ "${{ inputs.nightly }}" == "true" ]]; then
+            if [[ "${{ inputs.prerelease }}" != "true" ]]; then
+              echo "::error::Nightly releases must be marked as prereleases"
+              exit 1
+            fi
+
+            if [[ ! "${CDK_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Nightly cdk_ref must be an exact 40-character commit SHA; got ${CDK_REF}"
+              exit 1
+            fi
+
+            if [[ ! "${TAG}" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-nightly[.][0-9]{8}[.]g[0-9a-f]{7}$ ]]; then
+              echo "::error::Nightly release_tag must look like v0.18.0-nightly.20260801.g1a2b3c4; got ${TAG}"
+              exit 1
+            fi
+          elif [[ "${CDK_REF}" != "${TAG}" ]]; then
+            echo "::error::cdk_ref must match release_tag (${TAG}); got ${CDK_REF}"
+            exit 1
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release_tag must be a version tag such as v0.17.0; got ${TAG}"
+            exit 1
+          fi
+
+      - name: Verify release source exists
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CDK_CHECKOUT_REF }}
+          fetch-depth: 1
+          persist-credentials: false
+
+  resolve-version:
+    name: "python: Resolve version"
+    needs: [validate-release-ref]
+    runs-on: ubuntu-latest
+    outputs:
+      pep440_ver: ${{ steps.resolve.outputs.pep440_ver }}
+      publish_target: ${{ steps.resolve.outputs.publish_target }}
+      release_downstream: ${{ steps.resolve.outputs.release_downstream }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      nightly: ${{ steps.resolve.outputs.nightly }}
+    steps:
+      # SemVer tags are not valid PEP 440 versions, and a wheel filename must
+      # carry a PEP 440 version, so the tag is translated here once and the
+      # result is reused by every downstream job.
+      - name: Derive versions
+        id: resolve
+        shell: bash
+        env:
+          PUBLISH_TARGET: ${{ inputs.publish_target }}
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_VER="${TAG#v}"
+
+          CORE="${RELEASE_VER%%-*}"
+          SUFFIX=""
+          if [[ "${RELEASE_VER}" == *-* ]]; then
+            SUFFIX="${RELEASE_VER#*-}"
+          fi
+
+          if [[ -z "${SUFFIX}" ]]; then
+            PEP440="${CORE}"
+            KIND="stable"
+          elif [[ "${SUFFIX}" =~ ^nightly[.]([0-9]{8})[.]g([0-9a-f]{7})$ ]]; then
+            PEP440="${CORE}.dev${BASH_REMATCH[1]}+g${BASH_REMATCH[2]}"
+            KIND="nightly"
+          elif [[ "${SUFFIX}" =~ ^(alpha|beta|rc)[.]?([0-9]+)$ ]]; then
+            case "${BASH_REMATCH[1]}" in
+              alpha) MARK="a" ;;
+              beta)  MARK="b" ;;
+              rc)    MARK="rc" ;;
+            esac
+            PEP440="${CORE}${MARK}${BASH_REMATCH[2]}"
+            KIND="prerelease"
+          else
+            echo "::error::Cannot translate tag ${TAG} into a PEP 440 version; add a rule for the '${SUFFIX}' suffix"
+            exit 1
+          fi
+
+          if [[ "${NIGHTLY}" == "true" ]]; then
+            KIND="nightly"
+          fi
+
+          # The release marking, the merge gate and the registry target all
+          # read this one classification, so a tag behaves the same way no
+          # matter which entry point dispatched the run. A nightly tag reaches
+          # here with the nightly input unset when a person dispatches it by
+          # hand, and the tag is what decides.
+          if [[ "${KIND}" == "stable" ]]; then
+            PRERELEASE="false"
+          else
+            PRERELEASE="true"
+          fi
+
+          if [[ "${KIND}" == "nightly" ]]; then
+            NIGHTLY_RESOLVED="true"
+          else
+            NIGHTLY_RESOLVED="false"
+          fi
+
+          # "auto" keeps one copy of the policy, so every entry point into this
+          # workflow reaches the same registry for the same tag. Only nightlies
+          # stay off the registry, matching kotlin-publish.yml, which gates
+          # Maven Central on "!inputs.nightly". An alpha, beta or rc is a real
+          # version people can install on purpose: the tag translates to a
+          # PEP 440 pre-release, which pip ignores unless asked with --pre.
+          case "${PUBLISH_TARGET}" in
+            auto)
+              if [[ "${KIND}" == "nightly" ]]; then
+                TARGET="none"
+              else
+                TARGET="pypi"
+              fi
+              ;;
+            none|test-pypi|pypi)
+              TARGET="${PUBLISH_TARGET}"
+              ;;
+            *)
+              echo "::error::Unknown publish_target '${PUBLISH_TARGET}'; expected none, auto, test-pypi or pypi"
+              exit 1
+              ;;
+          esac
+
+          # PyPI and TestPyPI both refuse a PEP 440 local label, and a tag can
+          # reach one two ways: SemVer build metadata the tag validator allows
+          # (v1.2.3+build), and the +g<sha> a nightly version carries. Refused
+          # here rather than at the upload, which runs after the release branch
+          # is pushed and every native wheel is built.
+          if [[ "${PEP440}" == *+* && ( "${TARGET}" == "pypi" || "${TARGET}" == "test-pypi" ) ]]; then
+            echo "::error::${TAG} derives the PEP 440 version ${PEP440}, whose local label ${TARGET} rejects; use publish_target none."
+            exit 1
+          fi
+
+          # A test-pypi run is a rehearsal, so it stops at the upload. Cutting
+          # the cdk-python release would spend the tag on a registry nobody
+          # installs from, and the follow-up pypi run would then describe its
+          # own upload with the rehearsal's release assets.
+          if [[ "${TARGET}" == "test-pypi" ]]; then
+            RELEASE_DOWNSTREAM="false"
+          else
+            RELEASE_DOWNSTREAM="true"
+          fi
+
+          {
+            echo "pep440_ver=${PEP440}"
+            echo "publish_target=${TARGET}"
+            echo "release_downstream=${RELEASE_DOWNSTREAM}"
+            echo "prerelease=${PRERELEASE}"
+            echo "nightly=${NIGHTLY_RESOLVED}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release version: ${RELEASE_VER} (${KIND})"
+          echo "PEP 440 version: ${PEP440}"
+          echo "Publish target: ${PUBLISH_TARGET} -> ${TARGET}"
+          echo "Release on cdk-python: ${RELEASE_DOWNSTREAM}"
+          echo "GitHub pre-release: ${PRERELEASE}"
+          echo "Nightly: ${NIGHTLY_RESOLVED}"
+
+      # Checked before anything is pushed or built: finishing a run whose
+      # upload was skipped would tag a cdk-python release, squash-merge it and
+      # delete the retry branch for a version the registry never received.
+      # Read through the environment so the secret is never spliced into a
+      # command.
+      - name: Require a registry token
+        if: ${{ steps.resolve.outputs.publish_target != 'none' }}
+        shell: bash
+        env:
+          PUBLISH_TARGET: ${{ steps.resolve.outputs.publish_target }}
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+          TEST_PYPI_TOKEN: ${{ secrets.TEST_PYPI_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          case "${PUBLISH_TARGET}" in
+            none)
+              echo "Publish target none needs no registry token"
+              exit 0
+              ;;
+            test-pypi)
+              TOKEN_NAME=TEST_PYPI_TOKEN
+              TOKEN_VALUE=${TEST_PYPI_TOKEN}
+              ;;
+            pypi)
+              TOKEN_NAME=PYPI_TOKEN
+              TOKEN_VALUE=${PYPI_TOKEN}
+              ;;
+            *)
+              echo "::error::Unknown publish_target '${PUBLISH_TARGET}'"
+              exit 1
+              ;;
+          esac
+
+          if [ -z "${TOKEN_VALUE}" ]; then
+            echo "::error::${TOKEN_NAME} is not set, and publish_target ${PUBLISH_TARGET} requires it. Use publish_target none for a release without a registry upload."
+            exit 1
+          fi
+
+          echo "${TOKEN_NAME} is set for publish target ${PUBLISH_TARGET}"
+
+  python-sync-sources:
+    name: "python: Sync sources to cdk-python"
+    needs: [resolve-version]
+    runs-on: ubuntu-latest
+    outputs:
+      sync_sha: ${{ steps.push.outputs.sync_sha }}
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CDK_CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Clone cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          git -c "http.extraheader=$(auth_header)" \
+            clone https://github.com/${{ vars.CDK_PYTHON_REPO }}.git cdk-python
+
+      - name: Copy bindings/python to cdk-python
+        run: |
+          rsync -av --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='rust' \
+            --exclude='dist' \
+            --exclude='build' \
+            --exclude='*.egg-info' \
+            --exclude='.build-venv' \
+            --exclude='generated-bindings' \
+            --exclude='wheelhouse' \
+            --exclude='__pycache__' \
+            --exclude='.pytest_cache' \
+            --exclude='*.pyc' \
+            --exclude='target' \
+            bindings/python/ cdk-python/
+
+          # The binding repo carries artifacts only. Nothing there is built, so
+          # the Rust crate and its toolchain pin are removed rather than synced.
+          rm -rf cdk-python/rust cdk-python/rust-toolchain.toml
+
+      - name: Set package version
+        working-directory: cdk-python
+        env:
+          PEP440_VER: ${{ needs.resolve-version.outputs.pep440_ver }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${PEP440_VER}\"/" pyproject.toml
+          if ! grep -qF "version = \"${PEP440_VER}\"" pyproject.toml; then
+            echo "::error::Failed to set the package version in pyproject.toml"
+            exit 1
+          fi
+          echo "--- pyproject.toml ---"
+          cat pyproject.toml
+
+      - name: Push to cdk-python release branch
+        id: push
+        working-directory: cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # A release branch left behind by an earlier, partial run is reused.
+          # The synced sources are already in the working tree, so move HEAD
+          # onto that branch without checking it out: a checkout would take
+          # every rsync-excluded path from that branch, and a principal with
+          # write access to the artifact repository can push a workflow there.
+          git checkout -B "${RELEASE_BRANCH}"
+          if git show-ref --verify --quiet "refs/remotes/origin/${RELEASE_BRANCH}"; then
+            git reset --soft "origin/${RELEASE_BRANCH}"
+          fi
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No source changes to commit"
+          else
+            git commit -m "sync: update sources for ${TAG}"
+          fi
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "sync_sha=${SYNC_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Synced sources are at ${SYNC_SHA}"
+          git -c "http.extraheader=$(auth_header)" \
+            push origin "HEAD:refs/heads/${RELEASE_BRANCH}"
+
+  python-build-native:
+    name: "python: Build ${{ matrix.target }}"
+    needs: [resolve-version]
+    runs-on: ${{ matrix.runner }}
+    # Linux builds run inside the manylinux image so the shared object links
+    # against glibc 2.28 rather than the runner's much newer glibc.
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            artifact: libcdk_ffi_python.so
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+            artifact: libcdk_ffi_python.so
+          # deployment_target must match the wheel's platform tag in
+          # python-package's PLATFORM_MAP. Without it the linker stamps the
+          # dylib with the runner's own macOS version, and pip would hand the
+          # wheel to older macOS where the import fails at ctypes load time.
+          - target: aarch64-apple-darwin
+            runner: macos-26
+            container: ""
+            artifact: libcdk_ffi_python.dylib
+            deployment_target: "11.0"
+          - target: x86_64-apple-darwin
+            runner: macos-26
+            container: ""
+            artifact: libcdk_ffi_python.dylib
+            deployment_target: "10.12"
+
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CDK_CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build cdk-ffi-python
+        env:
+          # Empty on every non-macOS leg, where it is ignored.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        run: |
+          cargo build --locked --profile release-ffi -p cdk-ffi-python \
+            --target ${{ matrix.target }}
+
+      - name: Fix dylib install name
+        if: endsWith(matrix.artifact, '.dylib')
+        run: |
+          install_name_tool -id @rpath/libcdk_ffi.dylib \
+            target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}
+
+      # Built with the same profile and target triple as the library above so
+      # the bindgen binary reuses those artifacts; a plain --release run would
+      # recompile the whole graph for the host in a separate directory.
+      - name: Generate Python bindings
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          OUT="${GITHUB_WORKSPACE}/generated-bindings"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          cargo run --locked --profile release-ffi --target ${{ matrix.target }} \
+            -p cdk-ffi-python --bin uniffi-bindgen-python -- generate \
+            --library "target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}" \
+            --language python \
+            --out-dir "$OUT" \
+            --no-format
+          echo "Generated into $OUT:"
+          ls -la "$OUT"
+          grep -q "class Wallet" "$OUT/cdk_ffi.py"
+
+      - name: Upload generated bindings
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-bindings-generated
+          path: generated-bindings/
+          if-no-files-found: error
+
+      # Must run after generation: release-ffi keeps the symbol table on
+      # purpose, because that is where uniffi reads the component interface
+      # from, and --strip-all would leave the bindings silently empty.
+      - name: Strip debug symbols
+        run: |
+          FILE="target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}"
+          case "${{ matrix.target }}" in
+            *apple*)  strip -S "$FILE" ;;
+            *)        strip --strip-all "$FILE" ;;
+          esac
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p dist-native
+          cp "target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}" \
+             "dist-native/${{ matrix.target }}-${{ matrix.artifact }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-native-${{ matrix.target }}
+          path: dist-native/
+          if-no-files-found: error
+
+  python-package:
+    name: "python: Build wheels"
+    needs: [resolve-version, python-build-native]
+    runs-on: ubuntu-latest
+    steps:
+      # Must stay first: actions/checkout cleans the workspace, which would
+      # delete the artifacts the steps below download.
+      - name: Checkout monorepo
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CDK_CHECKOUT_REF }}
+          persist-credentials: false
+
+      # Set on this throwaway checkout only. cdk-python's own pyproject.toml is
+      # set by python-sync-sources from the same value.
+      - name: Set package version
+        working-directory: bindings/python
+        env:
+          PEP440_VER: ${{ needs.resolve-version.outputs.pep440_ver }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${PEP440_VER}\"/" pyproject.toml
+          if ! grep -qF "version = \"${PEP440_VER}\"" pyproject.toml; then
+            echo "::error::Failed to set the package version in pyproject.toml"
+            exit 1
+          fi
+
+      - name: Install build tooling
+        run: |
+          set -euo pipefail
+          python3 -m venv .build-venv
+          .build-venv/bin/pip install --quiet --upgrade pip build "wheel>=0.42"
+
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ./artifacts
+          pattern: python-native-*
+          merge-multiple: true
+
+      - name: Download generated Python bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: python-bindings-generated
+          path: ./generated-bindings
+
+      # The native library is loaded with ctypes, so a wheel is valid for any
+      # CPython 3: build it once per target and retag it py3-none-<platform>.
+      - name: Build wheels
+        run: |
+          set -euo pipefail
+
+          declare -A ARTIFACT_MAP
+          ARTIFACT_MAP[x86_64-unknown-linux-gnu]="libcdk_ffi_python.so"
+          ARTIFACT_MAP[aarch64-unknown-linux-gnu]="libcdk_ffi_python.so"
+          ARTIFACT_MAP[aarch64-apple-darwin]="libcdk_ffi_python.dylib"
+          ARTIFACT_MAP[x86_64-apple-darwin]="libcdk_ffi_python.dylib"
+
+          # uniffi names the loaded library after the cdk-ffi namespace rather
+          # than the wrapper crate, so each artifact is renamed on the way in.
+          declare -A INSTALLED_MAP
+          INSTALLED_MAP[x86_64-unknown-linux-gnu]="libcdk_ffi.so"
+          INSTALLED_MAP[aarch64-unknown-linux-gnu]="libcdk_ffi.so"
+          INSTALLED_MAP[aarch64-apple-darwin]="libcdk_ffi.dylib"
+          INSTALLED_MAP[x86_64-apple-darwin]="libcdk_ffi.dylib"
+
+          # A tag is a compatibility claim pip acts on, so each one has to be
+          # backed by how the artifact was actually built: the manylinux legs by
+          # their container, the macOS legs by python-build-native's
+          # deployment_target. Changing one without the other serves a wheel to
+          # a machine that cannot load it.
+          declare -A PLATFORM_MAP
+          PLATFORM_MAP[x86_64-unknown-linux-gnu]="manylinux_2_28_x86_64"
+          PLATFORM_MAP[aarch64-unknown-linux-gnu]="manylinux_2_28_aarch64"
+          PLATFORM_MAP[aarch64-apple-darwin]="macosx_11_0_arm64"
+          PLATFORM_MAP[x86_64-apple-darwin]="macosx_10_12_x86_64"
+
+          PKG_DIR="bindings/python/src/cdk"
+          OUT_DIR="${PWD}/wheelhouse"
+          PYBIN="${PWD}/.build-venv/bin/python"
+          mkdir -p "${OUT_DIR}"
+
+          for target in "${!PLATFORM_MAP[@]}"; do
+            artifact="${ARTIFACT_MAP[$target]}"
+            installed="${INSTALLED_MAP[$target]}"
+            platform="${PLATFORM_MAP[$target]}"
+
+            echo "::group::Building wheel for ${target} (${platform})"
+            rm -rf bindings/python/build bindings/python/dist
+            find bindings/python -name '*.egg-info' -type d -prune -exec rm -rf {} +
+            find "${PKG_DIR}" -type f \
+              \( -name '*.so' -o -name '*.dylib' \) -delete
+
+            cp generated-bindings/cdk_ffi.py "${PKG_DIR}/cdk_ffi.py"
+            cp "artifacts/${target}-${artifact}" "${PKG_DIR}/${installed}"
+
+            STAGE=$(mktemp -d)
+            ( cd bindings/python && "${PYBIN}" -m build --wheel --outdir "${STAGE}" )
+
+            "${PYBIN}" -m wheel tags \
+              --python-tag py3 \
+              --abi-tag none \
+              --platform-tag "${platform}" \
+              --remove \
+              "${STAGE}"/*.whl
+
+            mv "${STAGE}"/*.whl "${OUT_DIR}/"
+            rm -rf "${STAGE}"
+            echo "::endgroup::"
+          done
+
+          echo "Wheels built:"
+          ls -1 "${OUT_DIR}"
+
+      - name: Verify wheel contents
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          WHEELS=(wheelhouse/*.whl)
+          if [[ "${#WHEELS[@]}" -ne 4 ]]; then
+            echo "::error::Expected 4 wheels, found ${#WHEELS[@]}"
+            exit 1
+          fi
+          PLACEHOLDERS=(wheelhouse/*0.0.0*)
+          if [[ "${#PLACEHOLDERS[@]}" -gt 0 ]]; then
+            echo "::error::A wheel still carries the placeholder version 0.0.0"
+            exit 1
+          fi
+          for whl in wheelhouse/*.whl; do
+            echo "--- ${whl} ---"
+            NAMES=$(python3 -c \
+              'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' \
+              "${whl}")
+            echo "${NAMES}"
+
+            LIBS=$(grep -cE '^cdk/[^/]+\.(so|dylib)$' <<< "${NAMES}" || true)
+            if [[ "${LIBS}" -ne 1 ]]; then
+              echo "::error::${whl} contains ${LIBS} native libraries, expected exactly 1"
+              exit 1
+            fi
+            grep -qx 'cdk/__init__.py' <<< "${NAMES}"
+            grep -qx 'cdk/cdk_ffi.py' <<< "${NAMES}"
+          done
+
+      - name: Generate checksums
+        working-directory: wheelhouse
+        run: |
+          sha256sum -- *.whl > checksums.sha256
+          cat checksums.sha256
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-wheels
+          path: wheelhouse/
+          if-no-files-found: error
+
+  python-publish:
+    name: "python: Publish to cdk-python"
+    runs-on: ubuntu-latest
+    # Sync no longer precedes the build, so the commit this job builds on is
+    # only reported if sync is named here as well.
+    needs: [resolve-version, python-sync-sources, python-package]
+    concurrency:
+      # The second lock, kept because a workflow_call run may not apply the
+      # workflow-level group above. It is the registry upload and the release
+      # that must never run twice at once for one version.
+      group: ffi-python-publish-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Clone cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          git -c "http.extraheader=$(auth_header)" \
+            clone https://github.com/${{ vars.CDK_PYTHON_REPO }}.git cdk-python
+
+      # Anyone with write access to the artifact repository can move the
+      # release branch, so the artifacts go onto the exact commit the sync job
+      # made rather than onto whatever that name points at now.
+      - name: Check out the synced commit
+        working-directory: cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+          SYNC_SHA: ${{ needs.python-sync-sources.outputs.sync_sha }}
+        run: |
+          set -euo pipefail
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          if [[ ! "${SYNC_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The sync job reported '${SYNC_SHA}' as its commit"
+            exit 1
+          fi
+          # A re-run, or a force push, can leave the commit off every branch.
+          if ! git cat-file -e "${SYNC_SHA}^{commit}" 2>/dev/null; then
+            if ! git -c "http.extraheader=$(auth_header)" fetch origin "${SYNC_SHA}"; then
+              echo "::error::${SYNC_SHA} is not on ${{ vars.CDK_PYTHON_REPO }} any more. Another run for ${TAG} published and dropped it, or someone pruned the release branch."
+              exit 1
+            fi
+          fi
+          git checkout --detach "${SYNC_SHA}"
+
+      - name: Download wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: python-wheels
+          path: ./wheelhouse
+
+      - name: Download generated Python bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: python-bindings-generated
+          path: ./generated-bindings
+
+      # The generated binding is committed because nothing in cdk-python can
+      # generate it. The wheels are not: pip takes them from PyPI or the
+      # release assets, and a git install cannot use them.
+      - name: Add the generated binding to the repository
+        run: |
+          set -euo pipefail
+          cp generated-bindings/cdk_ffi.py cdk-python/src/cdk/cdk_ffi.py
+          echo "Artifacts staged:"
+          find cdk-python/src/cdk/cdk_ffi.py -type f
+
+      - name: Commit to release branch
+        working-directory: cdk-python
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "release: ${TAG} build artifacts"
+          fi
+          echo "RELEASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Push release branch
+        working-directory: cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          # The branch holds one run's lineage and is deleted when the run
+          # ends, so it is forced onto the synced commit. An earlier attempt,
+          # or a downstream writer, can have left something else there, and
+          # the release and the merge below both take this commit instead.
+          git -c "http.extraheader=$(auth_header)" \
+            push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
+
+      - name: Stage distributions for the registry
+        # PyPI rejects anything that is not a distribution, and wheelhouse still
+        # has to carry the checksum file for the GitHub release assets. Staged
+        # before the recovery below, so the only bytes that can reach a registry
+        # are the ones this run built and verified.
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp wheelhouse/*.whl dist/
+
+      # The wheels are rebuilt on every run, and python -m build stamps each zip
+      # entry with its source file's mtime, so a retry yields a new digest from
+      # identical content. The registry keeps the first upload, so the release
+      # assets and the checksum file have to describe those bytes rather than
+      # the rebuild.
+      - name: Describe the already published distributions on a re-run
+        # Skipped for a rehearsal, which leaves no release for the checksum
+        # file and the assets to describe.
+        if: ${{ needs.resolve-version.outputs.release_downstream == 'true' }}
+        env:
+          PUBLISH_TARGET: ${{ needs.resolve-version.outputs.publish_target }}
+          PEP440_VER: ${{ needs.resolve-version.outputs.pep440_ver }}
+          GH_TOKEN: ${{ secrets.FFI_DEPLOY_KEY }}
+          PY_REPO: ${{ vars.CDK_PYTHON_REPO }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          WHEELS=(wheelhouse/*.whl)
+          if [[ "${#WHEELS[@]}" -eq 0 ]]; then
+            echo "::error::wheelhouse holds no wheels"
+            exit 1
+          fi
+
+          # A released asset is never replaced, so where the release already
+          # carries a filename its copy is the only one the checksum file can
+          # describe. Called on every releasing path for that reason, and
+          # last, so it outranks both the registry copy and this run's
+          # rebuild. It cannot choose what a registry receives: dist/ is
+          # staged above from the wheels this run built.
+          adopt_release_assets() {
+            if ! gh release view "${TAG}" --repo "${PY_REPO}" >/dev/null 2>&1; then
+              echo "No release for ${TAG} yet, publishing what this run built"
+              return 0
+            fi
+
+            local PUBLISHED
+            PUBLISHED=$(gh release view "${TAG}" --repo "${PY_REPO}" \
+              --json assets --jq '.assets[].name' | grep -E '\.whl$' || true)
+            if [[ -z "${PUBLISHED}" ]]; then
+              echo "Release ${TAG} carries no wheels yet"
+              return 0
+            fi
+
+            gh release download "${TAG}" --repo "${PY_REPO}" \
+              --pattern '*.whl' --dir published --clobber
+
+            local f NAME
+            for f in published/*.whl; do
+              NAME=$(basename "${f}")
+              if [[ -f "wheelhouse/${NAME}" ]] && ! cmp -s "${f}" "wheelhouse/${NAME}"; then
+                echo "::notice::${NAME} differs from the published asset, keeping the published bytes"
+              fi
+              mv "${f}" "wheelhouse/${NAME}"
+            done
+            rm -rf published
+          }
+
+          case "${PUBLISH_TARGET}" in
+            pypi)      INDEX="https://pypi.org" ;;
+            test-pypi) INDEX="https://test.pypi.org" ;;
+            *)         INDEX="" ;;
+          esac
+
+          if [[ -n "${INDEX}" ]]; then
+            # Preferred over the release for a filename neither publisher has
+            # yet: the registry is the copy clients install, it keeps the first
+            # upload, and it advertises the sha256 to check each download
+            # against, so write access to the artifact repository cannot choose
+            # the bytes a release describes. A run that died after the upload
+            # and before the release existed recovers them here.
+            #
+            # The JSON API is keyed by distribution name, which a wheel filename
+            # carries with an underscore wherever the name has a hyphen.
+            DIST=$(basename "${WHEELS[0]}")
+            DIST="${DIST%%-*}"
+            DIST="${DIST//_/-}"
+
+            META=$(mktemp)
+            CODE=$(curl -sS --retry 3 --retry-delay 2 \
+              -o "${META}" -w '%{http_code}' \
+              "${INDEX}/pypi/${DIST}/${PEP440_VER}/json") || CODE=000
+            case "${CODE}" in
+              200) ;;
+              404)
+                # Falls through to the release assets rather than leaving the
+                # step: a tag can reach a release without reaching a registry,
+                # and the checksum file has to describe what that release holds.
+                echo "${INDEX} has no ${DIST} ${PEP440_VER} yet"
+                META=""
+                ;;
+              *)
+                # Reading a transient failure as "nothing published yet" would
+                # describe the rebuild while the registry serves the first
+                # upload, which is the mismatch this step exists to prevent.
+                echo "::error::${INDEX} answered ${CODE} for ${DIST} ${PEP440_VER}"
+                exit 1
+                ;;
+            esac
+
+            if [[ -n "${META}" ]]; then
+              for f in "${WHEELS[@]}"; do
+                NAME=$(basename "${f}")
+                URL=$(jq -r --arg n "${NAME}" \
+                  '.urls[] | select(.filename == $n) | .url' "${META}")
+                WANT=$(jq -r --arg n "${NAME}" \
+                  '.urls[] | select(.filename == $n) | .digests.sha256' "${META}")
+                if [[ -z "${URL}" ]]; then
+                  echo "::notice::${NAME} is not on ${INDEX} yet, publishing the one this run built"
+                  continue
+                fi
+                curl -fsSL --retry 3 --retry-delay 2 -o "${f}.published" "${URL}"
+                GOT=$(sha256sum "${f}.published" | cut -d ' ' -f 1)
+                if [[ "${GOT}" != "${WANT}" ]]; then
+                  echo "::error::${NAME} from ${URL} hashes to ${GOT}, not the ${WANT} the registry advertises"
+                  exit 1
+                fi
+                mv "${f}.published" "${f}"
+                echo "${NAME}: describing the published distribution"
+              done
+            fi
+          fi
+
+          adopt_release_assets
+
+          # An interrupted first run can leave some of the wheels published and
+          # the rest not, so the final set is a mix and the checksum file has to
+          # be derived from it rather than carried over from either run.
+          ( cd wheelhouse && sha256sum -- *.whl > checksums.sha256 )
+          echo "Release assets:"
+          cat wheelhouse/checksums.sha256
+
+      - name: Publish to TestPyPI
+        if: ${{ needs.resolve-version.outputs.publish_target == 'test-pypi' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.TEST_PYPI_TOKEN }}
+          repository-url: https://test.pypi.org/legacy/
+          # The upload precedes the GitHub release, so a run that fails after
+          # it has to be able to re-run past a file the registry already has.
+          skip-existing: true
+
+      - name: Publish to PyPI
+        if: ${{ needs.resolve-version.outputs.publish_target == 'pypi' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_TOKEN }}
+          # The upload precedes the GitHub release, so a run that fails after
+          # it has to be able to re-run past a file the registry already has.
+          skip-existing: true
+
+      - name: Create release on cdk-python (creates tag and uploads assets atomically)
+        if: ${{ needs.resolve-version.outputs.release_downstream == 'true' }}
+        working-directory: cdk-python
+        env:
+          GH_TOKEN: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          RELEASE_OPTIONS=(--generate-notes)
+          if [[ "${{ needs.resolve-version.outputs.nightly }}" == "true" ]]; then
+            RELEASE_OPTIONS+=(
+              --prerelease
+              --latest=false
+              --notes "Nightly bindings built from CDK ref ${CDK_REF}: https://github.com/${GITHUB_REPOSITORY}/commit/${CDK_REF}"
+            )
+          elif [[ "${{ inputs.prerelease }}" == "true" \
+               || "${{ needs.resolve-version.outputs.prerelease }}" == "true" ]]; then
+            RELEASE_OPTIONS+=(--prerelease)
+          fi
+
+          # A re-run reaches this step with the release already created, and
+          # gh release create fails on an existing tag. A published wheel is
+          # never replaced: someone has already downloaded it and checked it
+          # against the copy PyPI kept. Topping up the missing ones also keeps
+          # the release's own notes and prerelease marking.
+          if gh release view "${TAG}" --repo ${{ vars.CDK_PYTHON_REPO }} >/dev/null 2>&1; then
+            HAVE=$(gh release view "${TAG}" --repo ${{ vars.CDK_PYTHON_REPO }} \
+              --json assets --jq '.assets[].name')
+            MISSING=()
+            for f in ../wheelhouse/*.whl; do
+              grep -qxF "$(basename "${f}")" <<< "${HAVE}" || MISSING+=("${f}")
+            done
+            if [[ "${#MISSING[@]}" -eq 0 ]]; then
+              echo "Release ${TAG} already carries every wheel"
+            else
+              echo "Release ${TAG} already exists, uploading the wheels it lacks"
+              gh release upload "${TAG}" \
+                --repo ${{ vars.CDK_PYTHON_REPO }} \
+                "${MISSING[@]}"
+            fi
+            # The checksum file describes the assets rather than being one of
+            # them, so it is replaced to match whatever the release now holds.
+            gh release upload "${TAG}" \
+              --repo ${{ vars.CDK_PYTHON_REPO }} \
+              --clobber \
+              ../wheelhouse/checksums.sha256
+          else
+            gh release create "${TAG}" \
+              --repo ${{ vars.CDK_PYTHON_REPO }} \
+              --target "${RELEASE_SHA}" \
+              --title "Release ${TAG}" \
+              "${RELEASE_OPTIONS[@]}" \
+              ../wheelhouse/*.whl \
+              ../wheelhouse/checksums.sha256
+          fi
+
+      - name: Merge to default branch
+        if: ${{ needs.resolve-version.outputs.nightly != 'true' && needs.resolve-version.outputs.release_downstream == 'true' }}
+        working-directory: cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')
+          git checkout "${DEFAULT_BRANCH}"
+          git merge "${RELEASE_SHA}" --squash
+          if git diff --cached --quiet; then
+            echo "Default branch already carries ${TAG}"
+          else
+            git commit -m "release: ${TAG}"
+          fi
+          git -c "http.extraheader=$(auth_header)" push origin "${DEFAULT_BRANCH}"
+
+      - name: Clean up release branch
+        # Runs for a rehearsal too, which merges nothing, so the only trace a
+        # test-pypi run leaves on cdk-python is gone when it ends.
+        working-directory: cdk-python
+        env:
+          FFI_DEPLOY_KEY: ${{ secrets.FFI_DEPLOY_KEY }}
+        run: |
+          auth_header() {
+            printf 'AUTHORIZATION: basic '
+            printf 'x-access-token:%s' "${FFI_DEPLOY_KEY}" | base64 | tr -d '\n'
+          }
+
+          if git -c "http.extraheader=$(auth_header)" \
+               ls-remote --exit-code --heads origin "${RELEASE_BRANCH}" >/dev/null; then
+            git -c "http.extraheader=$(auth_header)" push origin --delete "${RELEASE_BRANCH}"
+          else
+            echo "Release branch ${RELEASE_BRANCH} is already gone"
+          fi

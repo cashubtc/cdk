@@ -98,6 +98,8 @@ jobs:
     name: "go: Sync sources to cdk-go"
     needs: [validate-release-ref]
     runs-on: ubuntu-latest
+    outputs:
+      sync_sha: ${{ steps.push.outputs.sync_sha }}
     steps:
       - name: Checkout monorepo
         uses: actions/checkout@v5
@@ -122,22 +124,30 @@ jobs:
           rm -rf cdk-go/rust cdk-go/rust-toolchain.toml
 
       - name: Push to cdk-go release branch
+        id: push
         working-directory: cdk-go
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # A release branch left behind by an earlier, partial run is reused.
           # The synced sources are already in the working tree, so move HEAD
-          # onto that branch without checking it out: a checkout would refuse
-          # to overwrite the synced files.
+          # onto that branch without checking it out: a checkout would take
+          # every rsync-excluded path from that branch, and a principal with
+          # write access to the artifact repository can push a workflow there.
           git checkout -B "${RELEASE_BRANCH}"
           if git show-ref --verify --quiet "refs/remotes/origin/${RELEASE_BRANCH}"; then
             git reset --soft "origin/${RELEASE_BRANCH}"
           fi
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "sync: update sources for ${TAG}"
-          git push origin "${RELEASE_BRANCH}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "sync: update sources for ${TAG}"
+          fi
+          SYNC_SHA=$(git rev-parse HEAD)
+          echo "sync_sha=${SYNC_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Synced sources are at ${SYNC_SHA}"
+          git push origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
   go-build-native:
     name: "go: Build ${{ matrix.target }}"
@@ -248,8 +258,26 @@ jobs:
     steps:
       - name: Clone cdk-go
         run: |
-          git clone --branch "${RELEASE_BRANCH}" \
-            https://x-access-token:${{ secrets.FFI_DEPLOY_KEY }}@github.com/${{ vars.CDK_GO_REPO }}.git cdk-go
+          git clone https://x-access-token:${{ secrets.FFI_DEPLOY_KEY }}@github.com/${{ vars.CDK_GO_REPO }}.git cdk-go
+
+      # Anyone with write access to the artifact repository can move the
+      # release branch, so the artifacts go onto the exact commit the sync job
+      # made rather than onto whatever that name points at now.
+      - name: Check out the synced commit
+        working-directory: cdk-go
+        env:
+          SYNC_SHA: ${{ needs.go-sync-sources.outputs.sync_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${SYNC_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The sync job reported '${SYNC_SHA}' as its commit"
+            exit 1
+          fi
+          # A re-run, or a force push, can leave the commit off every branch.
+          if ! git cat-file -e "${SYNC_SHA}^{commit}" 2>/dev/null; then
+            git fetch origin "${SYNC_SHA}"
+          fi
+          git checkout --detach "${SYNC_SHA}"
 
       # Without this the job builds against whatever Go the runner image ships,
       # so an image refresh can change what the cgo link check below verifies.
@@ -399,12 +427,20 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "release: ${TAG} — add bindings and native libraries"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "release: ${TAG} — add bindings and native libraries"
+          fi
+          echo "RELEASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      # The branch holds one run's lineage and is deleted when the run ends,
+      # so it is forced onto the synced commit. An earlier attempt, or a
+      # downstream writer, can have left something else there, and the release
+      # and the merge below both take this commit instead.
       - name: Push release branch
         working-directory: cdk-go
-        run: git push origin "${RELEASE_BRANCH}"
+        run: git push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
 
       - name: Build release archive
         run: |
@@ -415,7 +451,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.FFI_DEPLOY_KEY }}
         run: |
-          COMMIT_SHA=$(git rev-parse HEAD)
           RELEASE_OPTIONS=(--generate-notes)
           if [[ "${{ inputs.nightly }}" == "true" ]]; then
             RELEASE_OPTIONS+=(
@@ -429,7 +464,7 @@ jobs:
 
           gh release create "${TAG}" \
             --repo ${{ vars.CDK_GO_REPO }} \
-            --target "${COMMIT_SHA}" \
+            --target "${RELEASE_SHA}" \
             --title "Release ${TAG}" \
             "${RELEASE_OPTIONS[@]}" \
             "../cdk-go-bindings-${TAG}.tar.gz"
@@ -441,7 +476,7 @@ jobs:
           DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')
           echo "DEFAULT_BRANCH=${DEFAULT_BRANCH}" >> "$GITHUB_ENV"
           git checkout "${DEFAULT_BRANCH}"
-          git merge "${RELEASE_BRANCH}" --squash
+          git merge "${RELEASE_SHA}" --squash
           git commit -m "release: ${TAG}"
           git push origin "${DEFAULT_BRANCH}"
 

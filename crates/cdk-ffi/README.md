@@ -6,7 +6,8 @@ UniFFI bindings for the CDK (Cashu Development Kit), providing foreign function 
 
 - **🎯 Dart** - Flutter and Dart VM
 - **🐹 Go** - With cgo
-- **🐍 Python** - With REPL integration for development
+- **🐍 Python** - With REPL integration for development; packaged as a wheel
+  by `just binding-python` (see `bindings/python/`)
 - **🍎 Swift** - iOS and macOS development
 - **🎯 Kotlin** - Android and JVM development
 
@@ -43,8 +44,9 @@ just ffi-generate python --debug
 just ffi-dev-python    # Generates bindings and opens Python REPL with cdk_ffi loaded
 
 # Test bindings
-just ffi-test-python   # Test Python bindings import
-just ffi-test-live-python # Run live Python test against testnut.cashudevkit.org
+just test-python       # Build the Python wheel and run offline pytest suite
+just ffi-test-python   # Test raw Python bindings import
+just ffi-test-live-python # Run live Python tests against testnut.cashudevkit.org
 ```
 
 ## Quick Start
@@ -60,10 +62,10 @@ just ffi-dev-python
 
 ## Live Tests
 
-The live Python test in `tests/test_live_async_onchain_melt.py` covers
-`PreparedMelt.confirm_prefer_async()`, immediate and pending melt outcomes,
-`PendingMelt.wait()`, and `Wallet.finalize_pending_melts()` against
-`https://testnut.cashudevkit.org`.
+The live Python test in `bindings/python/tests/test_live_async_onchain_melt.py`
+covers `PreparedMelt.confirm_prefer_async()`, immediate and pending melt
+outcomes, `PendingMelt.wait()`, and `Wallet.finalize_pending_melts()` against
+`https://testnut.cashudevkit.org` (or `CDK_PYTHON_TEST_MINT_URL`).
 
 ## Language Packages
 
@@ -73,6 +75,8 @@ For production use, see language-specific repositories:
 - [cdk-swift](https://github.com/cashubtc/cdk-swift) - iOS/macOS packages
 - [cdk-kotlin](https://github.com/cashubtc/cdk-kotlin) - Android/JVM packages
 - [cdk-go](https://github.com/cashubtc/cdk-go) - Golang packages
+- [cdk-python](https://github.com/cashubtc/cdk-python) - Python wheels,
+  published to PyPI and attached to the cdk-python release
 
 ## Creating receive requests (NUT-18)
 
@@ -95,4 +99,5 @@ and returns `nostrWaitInfo`. The FFI object does not expose a receive loop.
 mint policies, HTTP or no transport, supported methods/fees, and P2PK/multisig
 or HTLC conditions. Core validation errors propagate through FFI. See the
 [migration notes](../../docs/migrations/v0.19.md) for Rust API changes and the
-[test guide](tests/README.md#payment-request-tests) for binding coverage.
+[Python binding tests](../../bindings/python/tests/test_payment_request.py) for
+binding coverage.

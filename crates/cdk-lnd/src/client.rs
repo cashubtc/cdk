@@ -1,5 +1,6 @@
 //! GRPC Client
 
+use core::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -122,6 +123,7 @@ impl ServerCertVerifier for LndCertVerifier {
     }
 }
 
+/// LND router gRPC client type
 pub type RouterClient = routerrpc::router_client::RouterClient<
     InterceptedService<
         HyperClient<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
@@ -129,22 +131,39 @@ pub type RouterClient = routerrpc::router_client::RouterClient<
     >,
 >;
 
-/// The client returned by `connect` function
+/// LND lightning gRPC client type
+pub type LightningClient = lnrpc::lightning_client::LightningClient<
+    InterceptedService<
+        HyperClient<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
+        MacaroonInterceptor,
+    >,
+>;
+
+/// The client returned by [`connect`]
 #[derive(Clone)]
 pub struct Client {
-    lightning: lnrpc::lightning_client::LightningClient<
-        InterceptedService<
-            HyperClient<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
-            MacaroonInterceptor,
-        >,
-    >,
+    lightning: LightningClient,
     router: RouterClient,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
 }
 
 /// Supplies requests with macaroon
 #[derive(Clone)]
 pub struct MacaroonInterceptor {
     macaroon: String,
+}
+
+impl fmt::Debug for MacaroonInterceptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacaroonInterceptor")
+            .field("macaroon", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Interceptor for MacaroonInterceptor {
@@ -163,11 +182,11 @@ async fn load_macaroon(path: impl AsRef<Path>) -> Result<String, Error> {
     Ok(hex::encode(macaroon))
 }
 
-pub async fn connect<P: AsRef<Path>>(
-    address: &str,
-    cert_path: P,
-    macaroon_path: P,
-) -> Result<Client, Error> {
+/// Connect to an LND gRPC server using the given TLS certificate and macaroon paths.
+pub async fn connect<P>(address: &str, cert_path: P, macaroon_path: P) -> Result<Client, Error>
+where
+    P: AsRef<Path>,
+{
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
@@ -211,17 +230,12 @@ pub async fn connect<P: AsRef<Path>>(
 }
 
 impl Client {
-    pub fn lightning(
-        &mut self,
-    ) -> &mut lnrpc::lightning_client::LightningClient<
-        InterceptedService<
-            HyperClient<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
-            MacaroonInterceptor,
-        >,
-    > {
+    /// Returns a mutable reference to the LND lightning RPC client.
+    pub fn lightning(&mut self) -> &mut LightningClient {
         &mut self.lightning
     }
 
+    /// Returns a mutable reference to the LND router RPC client.
     pub fn router(&mut self) -> &mut RouterClient {
         &mut self.router
     }

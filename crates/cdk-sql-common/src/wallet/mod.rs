@@ -1,12 +1,12 @@
 //! SQLite Wallet Database
 
-use std::collections::HashMap;
-use std::fmt::Debug;
+use std::collections::{HashMap, HashSet};
+use std::fmt::{Debug, Write as _};
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use bitcoin::bip32::DerivationPath;
-use cdk_common::database::{ConversionError, Error, WalletDatabase};
+use cdk_common::database::{BalanceKeysetFilter, ConversionError, Error, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::nuts::{MeltQuoteState, MintQuoteState};
 use cdk_common::secret::Secret;
@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use crate::common::migrate;
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
-use crate::stmt::{query, Column};
+use crate::stmt::{query, Column, Statement};
+use crate::value::Value;
 use crate::{
     column_as_binary, column_as_nullable_binary, column_as_nullable_number,
     column_as_nullable_string, column_as_number, column_as_string, unpack_into,
@@ -137,6 +138,47 @@ where
         }
 
         Ok(())
+    }
+
+    fn balance_query(
+        mint_url: Option<MintUrl>,
+        unit: Option<CurrencyUnit>,
+        states: Vec<String>,
+        keyset_clause: Option<&str>,
+    ) -> Result<Statement, database::Error> {
+        let mut query_str =
+            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
+        let mut where_clauses = Vec::new();
+
+        if mint_url.is_some() {
+            where_clauses.push("mint_url = :mint_url");
+        }
+        if unit.is_some() {
+            where_clauses.push("unit = :unit");
+        }
+        if !states.is_empty() {
+            where_clauses.push("state IN (:states)");
+        }
+        if let Some(clause) = keyset_clause {
+            where_clauses.push(clause);
+        }
+
+        if !where_clauses.is_empty() {
+            query_str.push_str(" WHERE ");
+            query_str.push_str(&where_clauses.join(" AND "));
+        }
+
+        let mut q = query(&query_str)?;
+        if let Some(mint_url) = mint_url {
+            q = q.bind("mint_url", mint_url.to_string());
+        }
+        if let Some(unit) = unit {
+            q = q.bind("unit", unit.to_string());
+        }
+        if !states.is_empty() {
+            q = q.bind_vec("states", states)?;
+        }
+        Ok(q)
     }
 }
 
@@ -476,43 +518,83 @@ where
         state: Option<Vec<State>>,
         spending_conditions: Option<Vec<SpendingConditions>>,
     ) -> Result<Vec<ProofInfo>, database::Error> {
-        let conn = self.pool.acquire().await?;
-        Ok(query(
-            r#"
-            SELECT
-                amount,
-                unit,
-                keyset_id,
-                secret,
-                c,
-                witness,
-                dleq_e,
-                dleq_s,
-                dleq_r,
-                y,
-                mint_url,
-                state,
-                spending_condition,
-                used_by_operation,
-                created_by_operation,
-                derivation_index,
-                p2pk_e
-            FROM proof
-            "#,
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .filter_map(|row| {
-            let row = sql_row_to_proof_info(row).ok()?;
+        // Empty `Some(vec![])` state filter matches no proof (see ProofInfo::matches_conditions).
+        if state.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
 
-            if row.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
-                Some(row)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>())
+        let conn = self.pool.acquire().await?;
+
+        let mut query_str = "SELECT \
+                amount, \
+                unit, \
+                keyset_id, \
+                secret, \
+                c, \
+                witness, \
+                dleq_e, \
+                dleq_s, \
+                dleq_r, \
+                y, \
+                mint_url, \
+                state, \
+                spending_condition, \
+                used_by_operation, \
+                created_by_operation, \
+                derivation_index, \
+                p2pk_e \
+             FROM proof"
+            .to_owned();
+
+        let mut where_clauses: Vec<&'static str> = Vec::with_capacity(4);
+        if mint_url.is_some() {
+            where_clauses.push("mint_url = :mint_url");
+        }
+        if unit.is_some() {
+            where_clauses.push("unit = :unit");
+        }
+        if state.is_some() {
+            where_clauses.push("state IN (:states)");
+        }
+        // Only push down non-empty spending_conditions (`IS NOT NULL`).
+        // Leave `Some(vec![])` to `matches_conditions` so rows whose stored
+        // `spending_condition` fails to deserialize (decoding to `None`) still match.
+        if spending_conditions
+            .as_ref()
+            .is_some_and(|sc| !sc.is_empty())
+        {
+            where_clauses.push("spending_condition IS NOT NULL");
+        }
+
+        if !where_clauses.is_empty() {
+            query_str.push_str(" WHERE ");
+            query_str.push_str(&where_clauses.join(" AND "));
+        }
+
+        let mut q = query(&query_str)?;
+        if let Some(ref url) = mint_url {
+            q = q.bind("mint_url", url.to_string());
+        }
+        if let Some(ref u) = unit {
+            q = q.bind("unit", u.to_string());
+        }
+        if let Some(ref states) = state {
+            q = q.bind_vec("states", states.iter().map(|s| s.to_string()).collect())?;
+        }
+
+        Ok(q.fetch_all(&conn)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let row = sql_row_to_proof_info(row).ok()?;
+
+                if row.matches_conditions(&mint_url, &unit, &state, &spending_conditions) {
+                    Some(row)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>())
     }
 
     #[instrument(skip(self, ys))]
@@ -558,63 +640,75 @@ where
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         states: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, database::Error> {
-        let conn = self.pool.acquire().await?;
+        // Stay comfortably below SQLite's legacy 999 bind-parameter limit.
+        const MAX_KEYSET_BINDS: usize = 500;
 
-        let mut query_str =
-            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) as total FROM proof".to_string();
-        let mut where_clauses = Vec::new();
         let states = states
             .unwrap_or_default()
             .into_iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>();
+            .map(|state| state.to_string())
+            .collect();
 
-        if mint_url.is_some() {
-            where_clauses.push("mint_url = :mint_url");
-        }
-        if unit.is_some() {
-            where_clauses.push("unit = :unit");
-        }
-        if !states.is_empty() {
-            where_clauses.push("state IN (:states)");
-        }
+        let q = match keyset_filter {
+            Some(BalanceKeysetFilter::Include(ids)) if ids.is_empty() => return Ok(0),
+            Some(BalanceKeysetFilter::Exclude(ids)) if ids.is_empty() => {
+                Self::balance_query(mint_url, unit, states, None)?
+            }
+            Some(filter) => {
+                let (include, ids) = match filter {
+                    BalanceKeysetFilter::Include(ids) => (true, ids),
+                    BalanceKeysetFilter::Exclude(ids) => (false, ids),
+                };
+                let keyset_ids: Vec<String> = ids
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect();
 
-        if !where_clauses.is_empty() {
-            query_str.push_str(" WHERE ");
-            query_str.push_str(&where_clauses.join(" AND "));
-        }
-
-        let mut q = query(&query_str)?;
-
-        if let Some(ref mint_url) = mint_url {
-            q = q.bind("mint_url", mint_url.to_string());
-        }
-        if let Some(ref unit) = unit {
-            q = q.bind("unit", unit.to_string());
-        }
-
-        if !states.is_empty() {
-            q = q.bind_vec("states", states)?;
-        }
-
-        let balance = q
-            .pluck(&conn)
-            .await?
-            .map(|n| {
-                // SQLite SUM returns INTEGER which we need to convert to u64
-                match n {
-                    crate::stmt::Column::Integer(i) => Ok(u64::try_from(i)?),
-                    _ => Err(Error::Database(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid balance type",
-                    )))),
+                if keyset_ids.len() <= MAX_KEYSET_BINDS {
+                    let clause = if include {
+                        "keyset_id IN (:keyset_ids)"
+                    } else {
+                        "keyset_id NOT IN (:keyset_ids)"
+                    };
+                    Self::balance_query(mint_url, unit, states, Some(clause))?
+                        .bind_vec("keyset_ids", keyset_ids)?
+                } else {
+                    // Each backend can match a delimited list in one statement.
+                    // Keyset IDs are hex strings, so commas delimit complete IDs.
+                    let (clause, list) = match (RM::Connection::name(), include) {
+                        ("postgres", true) => (
+                            "keyset_id = ANY(string_to_array(:keyset_ids, ','))",
+                            keyset_ids.join(","),
+                        ),
+                        ("postgres", false) => (
+                            "keyset_id <> ALL(string_to_array(:keyset_ids, ','))",
+                            keyset_ids.join(","),
+                        ),
+                        (_, true) => (
+                            "instr(:keyset_ids, ',' || keyset_id || ',') > 0",
+                            format!(",{},", keyset_ids.join(",")),
+                        ),
+                        (_, false) => (
+                            "instr(:keyset_ids, ',' || keyset_id || ',') = 0",
+                            format!(",{},", keyset_ids.join(",")),
+                        ),
+                    };
+                    Self::balance_query(mint_url, unit, states, Some(clause))?
+                        .bind("keyset_ids", list)
                 }
-            })
-            .transpose()?
-            .unwrap_or(0);
+            }
+            None => Self::balance_query(mint_url, unit, states, None)?,
+        };
 
-        Ok(balance)
+        let conn = self.pool.acquire().await?;
+        match q.pluck(&conn).await? {
+            Some(total) => Ok(column_as_number!(total)),
+            None => Ok(0),
+        }
     }
 
     #[instrument(skip(self))]
@@ -665,33 +759,55 @@ where
     ) -> Result<Vec<Transaction>, database::Error> {
         let conn = self.pool.acquire().await?;
 
-        let rows = query(
-            r#"
-            SELECT
-                mint_url,
-                direction,
-                unit,
-                amount,
-                fee,
-                timestamp,
-                memo,
-                metadata,
-                quote_id,
-                payment_request,
-                payment_proof,
-                payment_method,
-                saga_id,
-                status,
-                transactions.id,
-                transaction_ys.y
-            FROM
-                transactions
-            LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id
-            ORDER BY transactions.id, transaction_ys.position
-            "#,
-        )?
-        .fetch_all(&conn)
-        .await?;
+        let mut query_str = "SELECT \
+                mint_url, \
+                direction, \
+                unit, \
+                amount, \
+                fee, \
+                timestamp, \
+                memo, \
+                metadata, \
+                quote_id, \
+                payment_request, \
+                payment_proof, \
+                payment_method, \
+                saga_id, \
+                status, \
+                transactions.id, \
+                transaction_ys.y \
+             FROM transactions \
+             LEFT JOIN transaction_ys ON transaction_ys.transaction_id = transactions.id"
+            .to_owned();
+
+        let mut where_clauses: Vec<&'static str> = Vec::with_capacity(3);
+        if mint_url.is_some() {
+            where_clauses.push("transactions.mint_url = :mint_url");
+        }
+        if direction.is_some() {
+            where_clauses.push("transactions.direction = :direction");
+        }
+        if unit.is_some() {
+            where_clauses.push("transactions.unit = :unit");
+        }
+        if !where_clauses.is_empty() {
+            query_str.push_str(" WHERE ");
+            query_str.push_str(&where_clauses.join(" AND "));
+        }
+        query_str.push_str(" ORDER BY transactions.id, transaction_ys.position");
+
+        let mut q = query(&query_str)?;
+        if let Some(ref url) = mint_url {
+            q = q.bind("mint_url", url.to_string());
+        }
+        if let Some(ref dir) = direction {
+            q = q.bind("direction", dir.to_string());
+        }
+        if let Some(ref u) = unit {
+            q = q.bind("unit", u.to_string());
+        }
+
+        let rows = q.fetch_all(&conn).await?;
         Ok(sql_rows_to_transactions(rows, true)?
             .into_iter()
             .filter(|transaction| transaction.matches_conditions(&mint_url, &direction, &unit))
@@ -703,81 +819,153 @@ where
         added: Vec<ProofInfo>,
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), database::Error> {
+        // 17 parameters per row keep each batch below SQLite's legacy
+        // 999-parameter limit (58 * 17 = 986) while reducing round trips.
+        const INSERT_BATCH_SIZE: usize = 58;
+
         let tx = self.pool.begin_transaction().await?;
 
-        for proof in added {
-            query(
-                r#"
-    INSERT INTO proof
-    (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e)
-    VALUES
-    (:y, :mint_url, :state, :spending_condition, :unit, :amount, :keyset_id, :secret, :c, :witness, :dleq_e, :dleq_s, :dleq_r, :used_by_operation, :created_by_operation, :derivation_index, :p2pk_e)
-    ON CONFLICT(y) DO UPDATE SET
-        mint_url = excluded.mint_url,
-        state = excluded.state,
-        spending_condition = excluded.spending_condition,
-        unit = excluded.unit,
-        amount = excluded.amount,
-        keyset_id = excluded.keyset_id,
-        secret = excluded.secret,
-        c = excluded.c,
-        witness = excluded.witness,
-        dleq_e = excluded.dleq_e,
-        dleq_s = excluded.dleq_s,
-        dleq_r = excluded.dleq_r,
-        used_by_operation = excluded.used_by_operation,
-        created_by_operation = excluded.created_by_operation,
-        derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index),
-        p2pk_e = excluded.p2pk_e
-    ;
-            "#,
-            )?
-            .bind("y", proof.y.to_bytes().to_vec())
-            .bind("mint_url", proof.mint_url.to_string())
-            .bind("state", proof.state.to_string())
-            .bind(
-                "spending_condition",
-                proof
-                    .spending_condition
-                    .map(|s| serde_json::to_string(&s).ok()),
-            )
-            .bind("unit", proof.unit.to_string())
-            .bind("amount", i64::try_from(u64::from(proof.proof.amount))?)
-            .bind("keyset_id", proof.proof.keyset_id.to_string())
-            .bind("secret", proof.proof.secret.to_string())
-            .bind("c", proof.proof.c.to_bytes().to_vec())
-            .bind(
-                "witness",
-                proof
-                    .proof
-                    .witness
-                    .and_then(|w| serde_json::to_string(&w).ok()),
-            )
-            .bind(
-                "dleq_e",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.e.to_secret_bytes().to_vec()),
-            )
-            .bind(
-                "dleq_s",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.s.to_secret_bytes().to_vec()),
-            )
-            .bind(
-                "dleq_r",
-                proof.proof.dleq.as_ref().map(|dleq| dleq.r.to_secret_bytes().to_vec()),
-            )
-            .bind("used_by_operation", proof.used_by_operation.map(|id| id.to_string()))
-            .bind("created_by_operation", proof.created_by_operation.map(|id| id.to_string()))
-            .bind("derivation_index", proof.derivation_index.map(i64::from))
-            .bind(
-                "p2pk_e",
-                proof
-                    .proof
-                    .p2pk_e
-                    .as_ref()
-                    .map(|pk| pk.to_bytes().to_vec()),
-            )
-            .execute(&tx)
-            .await?;
+        // PostgreSQL rejects a multi-row upsert that hits the same `y` twice; keep
+        // the last entry per `y` and preserve the latest non-`None` `derivation_index`
+        // to match `COALESCE(excluded.derivation_index, proof.derivation_index)`.
+        let deduped_added: Vec<ProofInfo> = if added.len() <= 1 {
+            added
+        } else {
+            let mut last_idx_by_y: HashMap<PublicKey, usize> = HashMap::with_capacity(added.len());
+            for (idx, p) in added.iter().enumerate() {
+                last_idx_by_y.insert(p.y, idx);
+            }
+            if last_idx_by_y.len() == added.len() {
+                added
+            } else {
+                let mut latest_derivation_index: HashMap<PublicKey, u32> = HashMap::new();
+                let mut deduped = Vec::with_capacity(last_idx_by_y.len());
+                for (idx, mut p) in added.into_iter().enumerate() {
+                    if last_idx_by_y.get(&p.y) == Some(&idx) {
+                        if p.derivation_index.is_none() {
+                            p.derivation_index = latest_derivation_index.remove(&p.y);
+                        }
+                        deduped.push(p);
+                    } else if let Some(derivation_index) = p.derivation_index {
+                        latest_derivation_index.insert(p.y, derivation_index);
+                    }
+                }
+                deduped
+            }
+        };
+
+        for chunk in deduped_added.chunks(INSERT_BATCH_SIZE) {
+            let mut sql = String::with_capacity(640 + chunk.len() * 72);
+            sql.push_str(
+                "INSERT INTO proof \
+                 (y, mint_url, state, spending_condition, unit, amount, keyset_id, secret, c, witness, dleq_e, dleq_s, dleq_r, used_by_operation, created_by_operation, derivation_index, p2pk_e) \
+                 VALUES ",
+            );
+            let mut values: Vec<Value> = Vec::with_capacity(chunk.len() * 17);
+            let mut p = 1usize;
+
+            for (idx, proof) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(
+                    sql,
+                    "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                    p,
+                    p + 1,
+                    p + 2,
+                    p + 3,
+                    p + 4,
+                    p + 5,
+                    p + 6,
+                    p + 7,
+                    p + 8,
+                    p + 9,
+                    p + 10,
+                    p + 11,
+                    p + 12,
+                    p + 13,
+                    p + 14,
+                    p + 15,
+                    p + 16
+                );
+                p += 17;
+
+                values.push(Value::from(proof.y.to_bytes().to_vec()));
+                values.push(Value::from(proof.mint_url.to_string()));
+                values.push(Value::from(proof.state.to_string()));
+                values.push(Value::from(
+                    proof
+                        .spending_condition
+                        .as_ref()
+                        .and_then(|s| serde_json::to_string(s).ok()),
+                ));
+                values.push(Value::from(proof.unit.to_string()));
+                values.push(Value::from(i64::try_from(u64::from(proof.proof.amount))?));
+                values.push(Value::from(proof.proof.keyset_id.to_string()));
+                values.push(Value::from(proof.proof.secret.to_string()));
+                values.push(Value::from(proof.proof.c.to_bytes().to_vec()));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .witness
+                        .as_ref()
+                        .and_then(|w| serde_json::to_string(w).ok()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.e.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.s.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof
+                        .proof
+                        .dleq
+                        .as_ref()
+                        .map(|dleq| dleq.r.to_secret_bytes().to_vec()),
+                ));
+                values.push(Value::from(
+                    proof.used_by_operation.map(|id| id.to_string()),
+                ));
+                values.push(Value::from(
+                    proof.created_by_operation.map(|id| id.to_string()),
+                ));
+                values.push(Value::from(proof.derivation_index.map(i64::from)));
+                values.push(Value::from(
+                    proof.proof.p2pk_e.as_ref().map(|pk| pk.to_bytes().to_vec()),
+                ));
+            }
+
+            sql.push_str(
+                " ON CONFLICT(y) DO UPDATE SET \
+                    mint_url = excluded.mint_url, \
+                    state = excluded.state, \
+                    spending_condition = excluded.spending_condition, \
+                    unit = excluded.unit, \
+                    amount = excluded.amount, \
+                    keyset_id = excluded.keyset_id, \
+                    secret = excluded.secret, \
+                    c = excluded.c, \
+                    witness = excluded.witness, \
+                    dleq_e = excluded.dleq_e, \
+                    dleq_s = excluded.dleq_s, \
+                    dleq_r = excluded.dleq_r, \
+                    used_by_operation = excluded.used_by_operation, \
+                    created_by_operation = excluded.created_by_operation, \
+                    derivation_index = COALESCE(excluded.derivation_index, proof.derivation_index), \
+                    p2pk_e = excluded.p2pk_e",
+            );
+
+            Statement::from_positional(sql, values).execute(&tx).await?;
         }
 
         if !removed_ys.is_empty() {
@@ -941,6 +1129,23 @@ where
     ) -> Result<u32, database::Error> {
         let conn = self.pool.acquire().await?;
 
+        if count == 0 {
+            let existing = query(
+                r#"
+                SELECT counter
+                FROM keyset_counter
+                WHERE keyset_id = :keyset_id
+                "#,
+            )?
+            .bind("keyset_id", keyset_id.to_string())
+            .pluck(&conn)
+            .await?
+            .map(|n| Ok::<_, Error>(column_as_number!(n)))
+            .transpose()?;
+
+            return Ok(existing.unwrap_or(0));
+        }
+
         let new_counter = query(
             r#"
             INSERT INTO keyset_counter (keyset_id, counter)
@@ -952,6 +1157,35 @@ where
         )?
         .bind("keyset_id", keyset_id.to_string())
         .bind("count", count)
+        .pluck(&conn)
+        .await?
+        .map(|n| Ok::<_, Error>(column_as_number!(n)))
+        .transpose()?
+        .ok_or_else(|| Error::Internal("Counter update returned no value".to_owned()))?;
+
+        Ok(new_counter)
+    }
+
+    #[instrument(skip(self), fields(keyset_id = %keyset_id))]
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: &Id,
+        minimum_counter: u32,
+    ) -> Result<u32, database::Error> {
+        let conn = self.pool.acquire().await?;
+
+        let new_counter = query(
+            r#"
+            INSERT INTO keyset_counter (keyset_id, counter)
+            VALUES (:keyset_id, :minimum_counter)
+            ON CONFLICT(keyset_id) DO UPDATE SET counter = CASE
+                WHEN keyset_counter.counter < :minimum_counter THEN :minimum_counter
+                ELSE keyset_counter.counter END
+            RETURNING counter
+            "#,
+        )?
+        .bind("keyset_id", keyset_id.to_string())
+        .bind("minimum_counter", minimum_counter)
         .pluck(&conn)
         .await?
         .map(|n| Ok::<_, Error>(column_as_number!(n)))
@@ -1061,6 +1295,8 @@ where
                     tos_url,
                     // Not persisted: a runtime hint the mint recomputes, refreshed with /v1/info.
                     max_array_length: _,
+                    // Not persisted: `None` until the next /v1/info fetch.
+                    demo: _,
                 } = mint_info;
 
                 (
@@ -1901,6 +2137,8 @@ fn sql_row_to_mint_info(row: Vec<Column>) -> Result<MintInfo, Error> {
         time: column_as_nullable_number!(mint_time).map(|t| t),
         tos_url: column_as_nullable_string!(tos_url),
         max_array_length: None,
+        // Not persisted: `None` until the next /v1/info fetch.
+        demo: None,
     })
 }
 

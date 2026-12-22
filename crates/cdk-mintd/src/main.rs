@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cdk_mintd::cli::{CLIArgs, Commands, ConfigCommands};
 use cdk_mintd::{get_work_directory, BdkWalletPolicy, MintInitializationMode};
 use clap::Parser;
@@ -40,6 +40,7 @@ fn main() -> Result<()> {
         match args.command {
             Some(Commands::Config(config)) => match config.command {
                 ConfigCommands::Migrate(migrate) => {
+                    init_configuration_logging()?;
                     let outcome = cdk_mintd::migrate_legacy_configuration(
                         &migrate.file,
                         &migrate.output,
@@ -65,11 +66,7 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 ConfigCommands::Init(init) => {
-                    tracing_subscriber::fmt()
-                        .with_max_level(tracing::Level::WARN)
-                        .with_writer(std::io::stderr)
-                        .try_init()
-                        .map_err(|err| anyhow::anyhow!("Could not initialize configuration logging: {err}"))?;
+                    init_configuration_logging()?;
                     let work_dir = work_dir
                         .as_deref()
                         .expect("database commands have a work directory");
@@ -95,12 +92,14 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 ConfigCommands::Validate(file) => {
+                    init_configuration_logging()?;
                     let document = read_document(&file.file)?;
                     cdk_mintd::validate_configuration_document(&document).await?;
                     println!("Configuration is valid.");
                     Ok(())
                 }
                 ConfigCommands::Apply(apply) => {
+                    init_configuration_logging()?;
                     let work_dir = work_dir
                         .as_deref()
                         .expect("database commands have a work directory");
@@ -169,6 +168,18 @@ fn main() -> Result<()> {
             }
         }
     })
+}
+
+/// Validation reports a configuration that cannot work through `tracing`, so a
+/// command that validates a document needs a subscriber to show the operator
+/// anything. Warnings go to stderr, so the success line on stdout stays
+/// machine readable.
+fn init_configuration_logging() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .try_init()
+        .map_err(|err| anyhow!("Could not initialize configuration logging: {err}"))
 }
 
 fn read_document(path: &std::path::Path) -> Result<String> {

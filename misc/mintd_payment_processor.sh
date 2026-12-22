@@ -37,7 +37,6 @@ cleanup() {
     unset CDK_ITESTS_MINT_PORT_0
     unset CDK_REGTEST_PID
     unset PAYMENT_BACKEND
-    unset MINT_DATABASE
     unset CDK_TEST_REGTEST
     unset CDK_TEST_MINT_URL
     unset CDK_PAYMENT_PROCESSOR_CLN_RPC_PATH
@@ -110,7 +109,6 @@ if [[ ! -d "$CDK_ITESTS_DIR" ]]; then
 fi
 
 echo "Temp directory created: $CDK_ITESTS_DIR"
-export MINT_DATABASE="$1";
 
 # Build integration test binaries only if not available as pre-built
 if ! command -v start_regtest &>/dev/null; then
@@ -252,34 +250,7 @@ CDK_MINTD_PID=$!
 
 echo $CDK_ITESTS_DIR
 
-TIMEOUT=300
-START_TIME=$(date +%s)
-# Loop until the endpoint returns a 200 OK status or timeout is reached
-while true; do
-    # Get the current time
-    CURRENT_TIME=$(date +%s)
-    
-    # Calculate the elapsed time
-    ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
-
-    # Check if the elapsed time exceeds the timeout
-    if [ $ELAPSED_TIME -ge $TIMEOUT ]; then
-        echo "Timeout of $TIMEOUT seconds reached. Exiting..."
-        exit 1
-    fi
-
-    # Make a request to the endpoint and capture the HTTP status code
-    HTTP_STATUS=$(curl -o /dev/null -s -w "%{http_code}" $URL)
-
-    # Check if the HTTP status is 200 OK
-    if [ "$HTTP_STATUS" -eq 200 ]; then
-        echo "Received 200 OK from $URL"
-        break
-    else
-        echo "Waiting for 200 OK response, current status: $HTTP_STATUS"
-        sleep 2  # Wait for 2 seconds before retrying
-    fi
-done
+wait_for_http_ready "$URL" 300 "$CDK_MINTD_PID" || exit 1
 
 
 run_test happy_path_mint_wallet -- --test-threads 1

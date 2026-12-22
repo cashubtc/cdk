@@ -1592,6 +1592,81 @@ async fn test_p2pk_send_force_swap_with_fees_include_fee() {
     );
 }
 
+/// Tests that an `include_fee` send quotes the fee its token actually costs the
+/// receiver rather than the initial over-estimate from `split_with_fee`.
+///
+/// At 1000 ppk, `15.split_with_fee` returns `[1, 2, 16]` (3 proofs -> fee 3).
+/// An 18-sat token splits into `[2, 16]` and only costs 2 to redeem, which would
+/// overpay by 1 sat. A 16-sat token is a single proof whose redemption fee is 1,
+/// so the receiver nets exactly 15 for the lowest fee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_send_include_fee_quotes_the_fee_the_token_costs() {
+    setup_tracing();
+
+    let mint = create_mint_with_fee(1000)
+        .await
+        .expect("Failed to create test mint with fees");
+    let wallet_sender = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create sender wallet");
+    let wallet_receiver = create_test_wallet_for_mint(mint.clone())
+        .await
+        .expect("Failed to create receiver wallet");
+
+    fund_wallet(&wallet_sender, 64, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let send_amount = Amount::from(15);
+    let prepared = wallet_sender
+        .prepare_send(
+            send_amount,
+            SendOptions {
+                include_fee: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare_send should succeed with include_fee");
+
+    let swap_fee = prepared.swap_fee();
+    let send_fee = prepared.send_fee();
+    assert_eq!(
+        Amount::from(1),
+        send_fee,
+        "A 16-sat token holds one proof, which costs the receiver 1 to redeem"
+    );
+
+    let token = prepared
+        .confirm(None)
+        .await
+        .expect("confirm should succeed");
+
+    let keysets_info = to_keyset_infos(&wallet_sender.keysets(Default::default()).await.unwrap());
+    let token_proofs = token.proofs(&keysets_info).unwrap();
+    assert_eq!(
+        send_amount + send_fee,
+        token_proofs.total_amount().unwrap(),
+        "Token should contain send amount + redemption fee"
+    );
+
+    let received_amount = wallet_receiver
+        .receive(&token.to_string(), ReceiveOptions::default())
+        .await
+        .expect("Receiver should be able to redeem the token");
+    assert_eq!(
+        send_amount, received_amount,
+        "Receiver should get exactly the requested amount after fees"
+    );
+
+    let expected_sender_balance = Amount::from(64) - send_amount - swap_fee - send_fee;
+    assert_eq!(
+        expected_sender_balance,
+        wallet_sender.total_balance().await.unwrap(),
+        "Sender balance should be reduced by amount + swap_fee + send_fee"
+    );
+}
+
 #[tokio::test]
 async fn test_batch_mint_two_quotes() {
     setup_tracing();
@@ -2395,6 +2470,8 @@ async fn test_p2bk_multi_key_receive() {
 /// 3. Mints more tokens under the new active keyset
 /// 4. Creates a new wallet with the same seed but empty storage
 /// 5. Restores and verifies that proofs from BOTH keysets are recovered
+/// 6. Resumes recovery of newly minted proofs
+/// 7. Rescans without duplicating balance
 #[tokio::test]
 async fn test_restore_after_keyset_rotation() {
     setup_tracing();
@@ -2450,6 +2527,58 @@ async fn test_restore_after_keyset_rotation() {
         restored.unspent,
         Amount::from(total),
         "Restore should recover proofs from both active and inactive keysets"
+    );
+    assert_eq!(restored.next_keyset_indices.len(), 2);
+    assert!(restored
+        .next_keyset_indices
+        .values()
+        .all(|&next_index| next_index > 0));
+
+    // Starting at the reported per-keyset positions finds only subsequently minted proofs.
+    fund_wallet(&wallet, 4, None)
+        .await
+        .expect("Failed to fund wallet after restore");
+    let continued = wallet_restored
+        .restore_with_opts(cdk::wallet::NUT13Options::default().with_start(
+            cdk::wallet::RestoreStart::KeysetIndices(restored.next_keyset_indices),
+        ))
+        .await
+        .expect("Restore from reported keyset indices failed");
+    assert_eq!(continued.unspent, Amount::from(4));
+    assert_eq!(
+        wallet_restored.total_balance().await.unwrap(),
+        Amount::from(total + 4)
+    );
+
+    // Starting at the stored counters finds only subsequently minted proofs.
+    fund_wallet(&wallet, 8, None)
+        .await
+        .expect("Failed to fund wallet after restore");
+    let resumed = wallet_restored
+        .restore_with_opts(
+            cdk::wallet::NUT13Options::default().with_start(cdk::wallet::RestoreStart::Lookback(0)),
+        )
+        .await
+        .expect("Restore from stored counters failed");
+    assert_eq!(resumed.unspent, Amount::from(8));
+    assert_eq!(
+        wallet_restored.total_balance().await.unwrap(),
+        Amount::from(total + 12)
+    );
+
+    // Looking back across both keysets recovers the same proofs idempotently.
+    let rescanned = wallet_restored
+        .restore_with_opts(
+            cdk::wallet::NUT13Options::new(10, 1)
+                .unwrap()
+                .with_start(cdk::wallet::RestoreStart::Lookback(100)),
+        )
+        .await
+        .expect("Restore with lookback failed");
+    assert_eq!(rescanned.unspent, Amount::from(total + 12));
+    assert_eq!(
+        wallet_restored.total_balance().await.unwrap(),
+        Amount::from(total + 12)
     );
 }
 

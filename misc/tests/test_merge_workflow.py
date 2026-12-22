@@ -85,6 +85,37 @@ class MergeWorkflowTests(unittest.TestCase):
         self.hook.unlink()
         self.jj("git", "push", "--remote", "upstream", "--bookmark", "main")
         self.assertEqual(self.revision("main@upstream"), signed)
+        parents = self.jj("log", "--no-graph", "-r", signed, "-T",
+                          'parents.map(|p| p.commit_id()).join(" ")')
+        self.assertEqual(parents.split(), [self.base, self.head])
+
+    def test_rejects_merge_commits_in_reviewed_tip_history(self):
+        self.hook.unlink()
+        self.jj("new", "main", "-m", "Related feature")
+        (self.repo / "related").write_text("related feature\n")
+        related = self.revision("@")
+        self.jj("new", self.head, related, "-m", "Merge related feature")
+        feature_merge = self.revision("@")
+
+        self.jj("new", "main", "-m", "Advance upstream")
+        (self.repo / "upstream").write_text("upstream\n")
+        self.jj("bookmark", "set", "main", "-r", "@")
+        self.jj("git", "push", "--remote", "upstream", "--bookmark", "main")
+        upstream = self.revision("main")
+
+        self.jj("new", feature_merge, upstream, "-m", "Sync feature branch")
+        main_merge = self.revision("@")
+        self.jj("new", "-m", "Continue feature work")
+        (self.repo / "feature").write_text("more feature work\n")
+        self.head = self.revision("@")
+
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PR history must be linear.", result.stderr)
+        self.assertIn(feature_merge, result.stderr.splitlines())
+        self.assertIn(main_merge, result.stderr.splitlines())
+        self.assertEqual(self.revision("main"), upstream)
+        self.assertFalse(list(self.scratch.glob("cdk-merge.*/workspace")))
 
     def test_pr_message_starting_with_dash(self):
         remote_url = "https://github.com/example/repo.git"
@@ -137,10 +168,9 @@ class MergeWorkflowTests(unittest.TestCase):
     def test_conflicted_ancestor_blocks_clean_merge(self):
         (self.repo / "file").write_text("left\n")
         left = self.revision("@")
-        self.jj("new", self.base, "-m", "Right")
+        self.jj("new", self.base, "-m", "Conflicted intermediate")
         (self.repo / "file").write_text("right\n")
-        right = self.revision("@")
-        self.jj("new", left, right, "-m", "Conflicted intermediate")
+        self.jj("rebase", "-r", "@", "-d", left)
         self.assertTrue(self.revision("@ & conflicts()"))
         self.jj("new", "-m", "Resolve conflict")
         (self.repo / "file").write_text("resolved\n")

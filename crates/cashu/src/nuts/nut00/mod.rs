@@ -765,14 +765,18 @@ fn normalize_custom_unit(value: &str) -> String {
 impl FromStr for CurrencyUnit {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let upper_value = value.to_uppercase();
-        match upper_value.as_str() {
-            "SAT" => Ok(Self::Sat),
-            "MSAT" => Ok(Self::Msat),
-            "USD" => Ok(Self::Usd),
-            "EUR" => Ok(Self::Eur),
-            "AUTH" => Ok(Self::Auth),
-            _ => Ok(Self::custom(value)),
+        if value.eq_ignore_ascii_case("sat") {
+            Ok(Self::Sat)
+        } else if value.eq_ignore_ascii_case("msat") {
+            Ok(Self::Msat)
+        } else if value.eq_ignore_ascii_case("usd") {
+            Ok(Self::Usd)
+        } else if value.eq_ignore_ascii_case("eur") {
+            Ok(Self::Eur)
+        } else if value.eq_ignore_ascii_case("auth") {
+            Ok(Self::Auth)
+        } else {
+            Ok(Self::custom(value))
         }
     }
 }
@@ -780,18 +784,23 @@ impl FromStr for CurrencyUnit {
 impl fmt::Display for CurrencyUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
-            CurrencyUnit::Sat => "SAT",
-            CurrencyUnit::Msat => "MSAT",
-            CurrencyUnit::Usd => "USD",
-            CurrencyUnit::Eur => "EUR",
-            CurrencyUnit::Auth => "AUTH",
-            CurrencyUnit::Custom(unit) => unit.as_ref(),
+            Self::Sat => "sat",
+            Self::Msat => "msat",
+            Self::Usd => "usd",
+            Self::Eur => "eur",
+            Self::Auth => "auth",
+            Self::Custom(unit) => {
+                let normalized = normalize_custom_unit(unit);
+                return match f.width() {
+                    Some(width) => write!(f, "{normalized:width$}"),
+                    None => f.write_str(&normalized),
+                };
+            }
         };
 
-        if let Some(width) = f.width() {
-            write!(f, "{:width$}", normalize_custom_unit(s), width = width)
-        } else {
-            write!(f, "{}", normalize_custom_unit(s))
+        match f.width() {
+            Some(width) => write!(f, "{s:width$}"),
+            None => f.write_str(s),
         }
     }
 }
@@ -801,7 +810,14 @@ impl Serialize for CurrencyUnit {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        match self {
+            Self::Sat => serializer.serialize_str("sat"),
+            Self::Msat => serializer.serialize_str("msat"),
+            Self::Usd => serializer.serialize_str("usd"),
+            Self::Eur => serializer.serialize_str("eur"),
+            Self::Auth => serializer.serialize_str("auth"),
+            Self::Custom(unit) => serializer.serialize_str(&normalize_custom_unit(unit)),
+        }
     }
 }
 
@@ -1401,6 +1417,7 @@ pub(super) mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::nuts::nut01::SecretKey;
 
     /// Shared test fixture carrying a P2PK witness signature plus wallet-only
     /// metadata (`dleq` and `p2pk_e`).
@@ -1968,7 +1985,19 @@ pub(super) mod tests {
         )
         .unwrap();
 
-        let proof_set: HashSet<Proof> = proofs.into_iter().collect();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        let proof_set: HashSet<Proof> = proofs
+            .into_iter()
+            .map(|mut proof| {
+                proof.dleq = Some(dleq.clone());
+                proof
+            })
+            .collect();
+        assert!(proof_set.iter().all(|proof| proof.dleq.is_some()));
 
         // Test without_dleqs() directly on HashSet
         let proofs_without_dleqs = proof_set.without_dleqs();
@@ -1976,6 +2005,36 @@ pub(super) mod tests {
         // Verify all dleqs are None
         for proof in &proofs_without_dleqs {
             assert!(proof.dleq.is_none());
+        }
+    }
+
+    #[test]
+    fn test_proofs_without_dleqs_preserves_other_fields() {
+        let mut proofs: Proofs = serde_json::from_str(
+            r#"[
+                {"id":"009a1f293253e41e","amount":2,"secret":"secret1","C":"02bc9097997d81afb2cc7346b5e4345a9346bd2a506eb7958598a72f0cf85163ea"},
+                {"id":"00ad268c4d1f5826","amount":8,"secret":"secret2","C":"029e8e5050b890a7d6c0968db16bc1d5d5fa040ea1de284f6ec69d61299f671059"}
+            ]"#,
+        )
+        .unwrap();
+        let dleq = ProofDleq::new(
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        proofs[0].dleq = Some(dleq.clone());
+        proofs[1].dleq = Some(dleq.clone());
+
+        let stripped = proofs.without_dleqs();
+
+        assert_eq!(stripped.len(), proofs.len());
+        assert!(stripped.iter().all(|proof| proof.dleq.is_none()));
+        for (stripped, original) in stripped.iter().zip(&proofs) {
+            assert_eq!(stripped.amount, original.amount);
+            assert_eq!(stripped.keyset_id, original.keyset_id);
+            assert_eq!(stripped.secret, original.secret);
+            assert_eq!(stripped.c, original.c);
+            assert_eq!(original.dleq, Some(dleq.clone()));
         }
     }
 
@@ -2542,6 +2601,29 @@ pub(super) mod tests {
         let proof_v3_3: ProofV3 = proof3.into();
 
         assert_ne!(compute_hash(&proof_v3_1), compute_hash(&proof_v3_3));
+    }
+
+    #[test]
+    fn test_currency_unit_from_str_and_display() {
+        assert_eq!(CurrencyUnit::from_str("sat").unwrap(), CurrencyUnit::Sat);
+        assert_eq!(CurrencyUnit::from_str("SAT").unwrap(), CurrencyUnit::Sat);
+        assert_eq!(CurrencyUnit::from_str("MsAt").unwrap(), CurrencyUnit::Msat);
+        assert_eq!(CurrencyUnit::from_str("uSd").unwrap(), CurrencyUnit::Usd);
+        assert_eq!(CurrencyUnit::from_str("eUr").unwrap(), CurrencyUnit::Eur);
+        assert_eq!(CurrencyUnit::from_str("aUtH").unwrap(), CurrencyUnit::Auth);
+
+        // Non-ASCII case-folding characters (e.g. U+017F long s) are treated as custom units
+        assert_eq!(
+            CurrencyUnit::from_str("ſat").unwrap(),
+            CurrencyUnit::Custom("ſat".into())
+        );
+
+        assert_eq!(CurrencyUnit::Sat.to_string(), "sat");
+        assert_eq!(format!("{:6}", CurrencyUnit::Sat), "sat   ");
+        assert_eq!(
+            format!("{:6}", CurrencyUnit::Custom("  BTC ".into())),
+            "btc   "
+        );
     }
 
     #[test]

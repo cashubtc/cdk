@@ -1,0 +1,131 @@
+name: RustSec Advisories
+
+# Checks Cargo.lock against the RustSec advisory database with cargo-deny
+# (config: deny.toml).
+#
+# - Nightly, for each branch in the matrix below (currently only main). A
+#   failure opens an issue, because a new advisory is unrelated to whatever is
+#   being merged.
+# - On pull requests that change the lockfile or the cargo-deny config, where
+#   a failure is caused by the pull request itself.
+
+on:
+  schedule:
+    # Run daily at 6:30 AM UTC
+    - cron: '30 6 * * *'
+  # Allow manual trigger. Manual runs report in the job log only.
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/rustsec-advisories.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pull-request:
+    name: "cargo-deny advisories"
+    if: github.event_name == 'pull_request'
+    runs-on: self-hosted
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@v5
+      - name: cargo deny check advisories
+        run: nix develop --fallback -i -L .#stable --command cargo deny check advisories
+
+  branches:
+    name: "cargo-deny advisories (${{ matrix.branch }})"
+    if: github.event_name != 'pull_request'
+    runs-on: self-hosted
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # Branches to check. To cover a release branch, add it here and give
+        # that branch its own deny.toml.
+        branch: [main]
+    steps:
+      # cargo-deny comes from the default branch's dev shell, so a release
+      # branch needs no tooling of its own. The lockfile and deny.toml come
+      # from the branch being checked. The two checkouts are siblings so the
+      # branch cannot pick up the default branch's deny.toml.
+      - name: checkout tooling
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: tooling
+      - name: checkout ${{ matrix.branch }}
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.branch }}
+          path: target
+      - name: cargo deny check advisories
+        run: |
+          set -o pipefail
+          nix develop --fallback -i -L ./tooling#stable --command bash -c '
+            cd target && cargo deny check --hide-inclusion-graph advisories
+          ' 2>&1 | tee "$RUNNER_TEMP/cargo-deny.log"
+      - name: Open issue on failure
+        if: failure() && github.event_name == 'schedule'
+        uses: actions/github-script@v8
+        env:
+          BRANCH: ${{ matrix.branch }}
+          DENY_LOG: ${{ runner.temp }}/cargo-deny.log
+        with:
+          script: |
+            const fs = require('fs');
+            const branch = process.env.BRANCH;
+            const title = `[RustSec] cargo-deny advisories check failed on ${branch}`;
+
+            // One open issue per branch: do not open another while it is open.
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo,
+              state: 'open',
+              labels: 'deps',
+              per_page: 100,
+            });
+            if (open.some((issue) => !issue.pull_request && issue.title === title)) {
+              core.info(`An issue is already open for ${branch}`);
+              return;
+            }
+
+            let log = '';
+            try {
+              log = fs.readFileSync(process.env.DENY_LOG, 'utf8');
+            } catch (error) {
+              core.warning(`Could not read the cargo-deny log: ${error.message}`);
+            }
+            const ids = [...new Set(log.match(/RUSTSEC-\d{4}-\d{4}/g) || [])];
+            const advisories = ids.length
+              ? ids.map((id) => `- [${id}](https://rustsec.org/advisories/${id})`).join('\n')
+              : 'No advisory ID was found in the log; the check may have failed for another reason.';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            await github.rest.issues.create({
+              ...context.repo,
+              title,
+              labels: ['deps', 'ci'],
+              body: [
+                `The nightly \`cargo deny check advisories\` run failed on \`${branch}\`.`,
+                '',
+                '**Advisories reported**',
+                '',
+                advisories,
+                '',
+                `Update the affected dependency, or add an ignore entry with a reason to \`deny.toml\` on \`${branch}\`.`,
+                '',
+                `[View workflow run](${runUrl})`,
+              ].join('\n'),
+            });

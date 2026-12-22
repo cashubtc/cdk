@@ -188,6 +188,16 @@ impl Wallet {
         Ok(balance.into())
     }
 
+    /// Get total balance held on expired keysets
+    ///
+    /// The mint is no longer obliged to redeem these proofs. CDK reports their
+    /// value separately from the unspent, pending and reserved balances.
+    /// This sum covers proofs in those three states.
+    pub async fn total_expired_balance(&self) -> Result<Amount, FfiError> {
+        let balance = self.inner.total_expired_balance().await?;
+        Ok(balance.into())
+    }
+
     /// Get mint info from mint
     pub async fn fetch_mint_info(&self) -> Result<Option<MintInfo>, FfiError> {
         let info = self.inner.fetch_mint_info().await?;
@@ -225,7 +235,15 @@ impl Wallet {
         Ok(restored.into())
     }
 
-    /// Restore wallet from seed with custom NUT-13 options
+    /// Restore wallet from seed with a starting mode and custom NUT-13 options.
+    ///
+    /// On success, `Restored.next_keyset_indices` reports the next index to
+    /// scan for each keyset in this wallet. If an error interrupts the scan
+    /// after completing at least one batch, `FfiError::RestoreInterrupted`
+    /// carries the partial result and per-keyset positions that can be passed
+    /// to `RestoreStart::KeysetIndices`. Stored counters track secret
+    /// allocation, not completed recovery work; lookback does not reliably
+    /// resume an interrupted scan.
     pub async fn restore_with_opts(&self, opts: NUT13Options) -> Result<Restored, FfiError> {
         let restored = self.inner.restore_with_opts(opts.try_into()?).await?;
         Ok(restored.into())
@@ -741,6 +759,20 @@ impl Wallet {
         }
 
         Ok(all_proofs)
+    }
+
+    /// Get proofs by states, including proofs on expired keysets
+    ///
+    /// CDK excludes expired-keyset proofs from `get_proofs_by_states`.
+    /// `total_expired_balance` sums expired proofs in the unspent, pending and
+    /// reserved states.
+    pub async fn get_all_proofs_by_states(
+        &self,
+        states: Vec<ProofState>,
+    ) -> Result<Proofs, FfiError> {
+        let states = states.into_iter().map(Into::into).collect();
+        let proofs = self.inner.get_all_proofs_with(Some(states), None).await?;
+        Ok(proofs.into_iter().map(Into::into).collect())
     }
 
     /// Check if proofs are spent
@@ -1270,6 +1302,28 @@ mod tests {
             .await
             .expect("empty quote store should mint zero");
         assert!(minted.is_zero());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_keyset_proof_listing_is_available_on_wallet() {
+        let wallet = test_wallet();
+
+        let proofs = wallet
+            .get_all_proofs_by_states(vec![ProofState::Unspent, ProofState::Pending])
+            .await
+            .expect("empty proof store should list nothing");
+        assert!(proofs.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn total_expired_balance_is_available_on_wallet() {
+        let wallet = test_wallet();
+
+        let balance = wallet
+            .total_expired_balance()
+            .await
+            .expect("empty proof store should have no expired balance");
+        assert_eq!(balance.value, 0);
     }
 
     #[test]

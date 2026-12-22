@@ -76,12 +76,22 @@ pub trait WalletDatabase: Send + Sync {
     /// Get proofs by Y values
     async fn get_proofs_by_ys(&self, ys: Vec<PublicKey>) -> Result<Vec<ProofInfo>, FfiError>;
 
-    /// Get balance efficiently using SQL aggregation
+    /// Get balance, optionally filtered by keyset IDs
+    ///
+    /// The wallet relies on this filter to keep proofs from expired keysets
+    /// out of the spendable balance, so implementations must apply it:
+    ///
+    /// - `Include` counts only proofs on the listed keysets. An empty list
+    ///   matches nothing and returns zero.
+    /// - `Exclude` counts every proof except those on the listed keysets. An
+    ///   empty list excludes nothing and behaves like no filter.
+    /// - Duplicate IDs in either list must not change the result.
     async fn get_balance(
         &self,
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<ProofState>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, FfiError>;
 
     /// Get transaction from storage
@@ -178,6 +188,18 @@ pub trait WalletDatabase: Send + Sync {
 
     /// Atomically increment Keyset counter and return new value
     async fn increment_keyset_counter(&self, keyset_id: Id, count: u32) -> Result<u32, FfiError>;
+
+    /// Atomically advance Keyset counter to at least `minimum_counter` and return its new value.
+    ///
+    /// In one atomic operation, store `max(counter, minimum_counter)` and return
+    /// the stored value without decreasing an existing counter. A read followed
+    /// by a separate increment does not satisfy this contract, because concurrent
+    /// callers can observe the same counter and over-increment it.
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: Id,
+        minimum_counter: u32,
+    ) -> Result<u32, FfiError>;
 
     /// Atomically increment a namespaced derivation counter and return its new value.
     async fn increment_derivation_counter(
@@ -574,13 +596,15 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         mint_url: Option<cdk::mint_url::MintUrl>,
         unit: Option<cdk::nuts::CurrencyUnit>,
         state: Option<Vec<cdk::nuts::State>>,
+        keyset_filter: Option<cdk::cdk_database::BalanceKeysetFilter>,
     ) -> Result<u64, cdk::cdk_database::Error> {
         let ffi_mint_url = mint_url.map(Into::into);
         let ffi_unit = unit.map(Into::into);
         let ffi_state = state.map(|s| s.into_iter().map(Into::into).collect());
+        let ffi_keyset_filter = keyset_filter.map(Into::into);
 
         self.ffi_db
-            .get_balance(ffi_mint_url, ffi_unit, ffi_state)
+            .get_balance(ffi_mint_url, ffi_unit, ffi_state, ffi_keyset_filter)
             .await
             .map_err(into_database_error)
     }
@@ -747,6 +771,18 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         let ffi_id = (*keyset_id).into();
         self.ffi_db
             .increment_keyset_counter(ffi_id, count)
+            .await
+            .map_err(into_database_error)
+    }
+
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: &cdk::nuts::Id,
+        minimum_counter: u32,
+    ) -> Result<u32, cdk::cdk_database::Error> {
+        let ffi_id = (*keyset_id).into();
+        self.ffi_db
+            .advance_keyset_counter(ffi_id, minimum_counter)
             .await
             .map_err(into_database_error)
     }
@@ -1283,13 +1319,15 @@ where
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<ProofState>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, FfiError> {
         let cdk_mint_url = mint_url.map(|u| u.try_into()).transpose()?;
         let cdk_unit = unit.map(Into::into);
         let cdk_state = state.map(|s| s.into_iter().map(Into::into).collect());
+        let cdk_keyset_filter = keyset_filter.map(TryInto::try_into).transpose()?;
 
         self.inner
-            .get_balance(cdk_mint_url, cdk_unit, cdk_state)
+            .get_balance(cdk_mint_url, cdk_unit, cdk_state, cdk_keyset_filter)
             .compat()
             .await
             .map_err(FfiError::internal)
@@ -1508,6 +1546,19 @@ where
         let cdk_id = keyset_id.try_into()?;
         self.inner
             .increment_keyset_counter(&cdk_id, count)
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+    }
+
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: Id,
+        minimum_counter: u32,
+    ) -> Result<u32, FfiError> {
+        let cdk_id = keyset_id.try_into()?;
+        self.inner
+            .advance_keyset_counter(&cdk_id, minimum_counter)
             .compat()
             .await
             .map_err(FfiError::internal)
@@ -1870,8 +1921,11 @@ macro_rules! impl_ffi_wallet_database {
                 mint_url: Option<MintUrl>,
                 unit: Option<CurrencyUnit>,
                 state: Option<Vec<ProofState>>,
+                keyset_filter: Option<$crate::BalanceKeysetFilter>,
             ) -> Result<u64, FfiError> {
-                self.inner.get_balance(mint_url, unit, state).await
+                self.inner
+                    .get_balance(mint_url, unit, state, keyset_filter)
+                    .await
             }
 
             async fn get_transaction(
@@ -1979,6 +2033,16 @@ macro_rules! impl_ffi_wallet_database {
                 count: u32,
             ) -> Result<u32, FfiError> {
                 self.inner.increment_keyset_counter(keyset_id, count).await
+            }
+
+            async fn advance_keyset_counter(
+                &self,
+                keyset_id: Id,
+                minimum_counter: u32,
+            ) -> Result<u32, FfiError> {
+                self.inner
+                    .advance_keyset_counter(keyset_id, minimum_counter)
+                    .await
             }
 
             async fn increment_derivation_counter(

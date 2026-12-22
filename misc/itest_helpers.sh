@@ -265,6 +265,53 @@ prepare_nextest_archive() {
     fi
 }
 
+# Helper: wait until an HTTP endpoint returns 200 OK or timeout is reached.
+# Usage: wait_for_http_ready <url> <timeout_seconds> [liveness_check_fn_or_pid]
+# If the optional third argument is numeric, checks that the PID is still alive;
+# otherwise invokes it as a shell function/command and aborts if it returns non-zero.
+wait_for_http_ready() {
+    local url="$1"
+    local timeout_seconds="$2"
+    local liveness="${3:-}"
+    local start_time current_time elapsed_time http_status
+
+    start_time=$(date +%s)
+    while true; do
+        if [ -n "$liveness" ]; then
+            case "$liveness" in
+                *[!0-9]*)
+                    if ! "$liveness"; then
+                        echo "ERROR: Liveness check '$liveness' failed while waiting for $url" >&2
+                        return 1
+                    fi
+                    ;;
+                *)
+                    if ! kill -0 "$liveness" 2>/dev/null; then
+                        echo "ERROR: Process $liveness exited before $url became ready" >&2
+                        return 1
+                    fi
+                    ;;
+            esac
+        fi
+
+        current_time=$(date +%s)
+        elapsed_time=$((current_time - start_time))
+        if [ "$elapsed_time" -ge "$timeout_seconds" ]; then
+            echo "ERROR: Timeout of ${timeout_seconds}s reached waiting for $url" >&2
+            return 1
+        fi
+
+        http_status=$(curl -o /dev/null -s -w "%{http_code}" "$url" || true)
+        if [ "$http_status" -eq 200 ] 2>/dev/null; then
+            echo "Received 200 OK from $url"
+            return 0
+        fi
+
+        echo "Waiting for 200 OK response from $url, current status: $http_status"
+        sleep 1
+    done
+}
+
 # ========================================
 # Helper: run a binary from $PATH (Nix pre-built) or fall back to cargo run
 # ========================================

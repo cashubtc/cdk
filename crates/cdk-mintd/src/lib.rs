@@ -93,6 +93,26 @@ pub(crate) mod test_utils {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ))
     }
+
+    pub(crate) struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        pub(crate) fn new(name: &str) -> Self {
+            let path = unique_temp_path(name);
+            std::fs::create_dir_all(&path).expect("Failed to create temp dir");
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 const CARGO_PKG_VERSION: Option<&'static str> = option_env!("CARGO_PKG_VERSION");
@@ -573,8 +593,20 @@ pub(crate) fn validate_settings(settings: &config::Settings) -> Result<()> {
     validate_auth_config(settings)?;
     validate_management_rpc_config(settings)?;
     validate_prometheus_config(settings)?;
+    validate_ws_limits(&settings.limits)?;
 
     Ok(())
+}
+
+/// Rejects websocket ceilings the endpoint could not serve, naming the key to
+/// edit: the library names its fields without the prefix this section uses.
+fn validate_ws_limits(limits: &config::Limits) -> Result<()> {
+    limits.ws_limits().validate().map_err(|err| {
+        anyhow!(
+            "Invalid limits configuration [limits].ws_{}: {err}",
+            err.field()
+        )
+    })
 }
 
 fn validate_payment_backends(settings: &config::Settings) -> Result<()> {
@@ -605,11 +637,14 @@ fn validate_database_config(settings: &config::Settings) -> Result<()> {
         }
 
         #[cfg(feature = "postgres")]
-        cdk_postgres::PgConfig::new(&pg_config.url, pg_config.tls_mode.as_deref(), None, None)
-            .validate()
-            .map_err(|err| {
-                anyhow!("Invalid PostgreSQL configuration [database.postgres]: {err}")
-            })?;
+        cdk_postgres::PgConfig::new(
+            &pg_config.url,
+            pg_config.tls_mode.as_deref(),
+            pg_config.max_connections,
+            pg_config.connection_timeout_seconds,
+        )
+        .validate()
+        .map_err(|err| anyhow!("Invalid PostgreSQL configuration [database.postgres]: {err}"))?;
     }
 
     Ok(())
@@ -630,6 +665,41 @@ fn validate_listen_config(settings: &config::Settings) -> Result<()> {
     })?;
 
     Ok(())
+}
+
+/// A remote signatory keeps its own keyset schedule, so the daemon reports the
+/// settings it ignores. `run_mintd_from_database` calls this after the tracing
+/// guard exists, because validation runs before any subscriber.
+fn warn_ignored_signatory_settings(settings: &config::Settings) {
+    for warning in ignored_signatory_warnings(settings) {
+        tracing::warn!("{warning}");
+    }
+}
+
+fn ignored_signatory_warnings(settings: &config::Settings) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if settings.enabled_signatory().is_none() {
+        return warnings;
+    }
+
+    if settings
+        .info
+        .keyset_refresh_interval_ms
+        .is_some_and(|interval_ms| interval_ms > 0)
+    {
+        warnings.push(
+            "[info].keyset_refresh_interval_ms has no effect with a remote signatory; \
+             set --keyset-refresh-interval-ms on the signatory process instead",
+        );
+    }
+
+    if settings.info.keyset_rotation_interval_seconds > 0 {
+        warnings.push(
+            "[info].keyset_rotation_interval_seconds is ignored with a remote [signatory]; \
+             configure rotation on the signatory host with --rotation-interval-secs",
+        );
+    }
+    warnings
 }
 
 fn validate_signing_config(settings: &config::Settings) -> Result<()> {
@@ -658,16 +728,7 @@ fn validate_signing_config(settings: &config::Settings) -> Result<()> {
             );
         }
 
-        if settings
-            .info
-            .keyset_refresh_interval_ms
-            .is_some_and(|interval_ms| interval_ms > 0)
-        {
-            tracing::warn!(
-                "[info].keyset_refresh_interval_ms has no effect with a remote signatory; \
-                 set --keyset-refresh-interval-ms on the signatory process instead"
-            );
-        }
+        warn_ignored_signatory_settings(settings);
 
         return Ok(());
     }
@@ -834,8 +895,8 @@ fn validate_auth_config(settings: &config::Settings) -> Result<()> {
         cdk_postgres::PgConfig::new(
             &auth_pg_config.url,
             auth_pg_config.tls_mode.as_deref(),
-            None,
-            None,
+            auth_pg_config.max_connections,
+            auth_pg_config.connection_timeout_seconds,
         )
         .validate()
         .map_err(|err| {
@@ -1027,11 +1088,7 @@ async fn configure_mint_builder_with_wallet_info(
 
     // Check that fake wallet is not used on mainnet
     #[cfg(feature = "fakewallet")]
-    if settings
-        .payment_backend
-        .iter()
-        .any(|backend| backend.backend == PaymentBackendType::FakeWallet)
-    {
+    if settings.has_fake_payment_backend() {
         if let Some(_onchain) = &settings.onchain {
             #[cfg(feature = "bdk")]
             if _onchain.onchain_backend == config::OnchainBackend::Bdk {
@@ -1184,7 +1241,16 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
         }
     }
 
+    let demo = settings.mint_info.demo;
+    #[cfg(feature = "fakewallet")]
+    let demo =
+        demo || settings.has_fake_payment_backend()
+            || settings.onchain.as_ref().is_some_and(|onchain| {
+                onchain.onchain_backend == config::OnchainBackend::FakeWallet
+            });
+
     builder = builder
+        .with_demo(demo)
         .with_keyset_v2(settings.info.use_keyset_v2)
         .with_keyset_version(settings.info.keyset_version.map(Into::into));
 
@@ -1195,9 +1261,23 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
             .filter(|interval_ms| *interval_ms > 0)
             .map(Duration::from_millis),
     );
+    builder = builder.with_keyset_rotation_interval(keyset_rotation_interval(settings));
 
     builder
 }
+
+/// Keyset auto-rotation interval of the embedded signatory, or `None` when
+/// rotation is off.
+///
+/// `0` is the documented off value and also the default, so a mint rotates a
+/// keyset only when its operator asks for it.
+fn keyset_rotation_interval(settings: &config::Settings) -> Option<Duration> {
+    match settings.info.keyset_rotation_interval_seconds {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
 /// Configures payment backends based on the specified backend types
 async fn configure_payment_backends(
     settings: &config::Settings,
@@ -1956,6 +2036,8 @@ async fn reconcile_canonical_configuration(
     );
     let mut stored_mint_info = mint.mint_info().await?;
     stored_mint_info.version = Some(mint_version);
+    // Not RPC-managed, so it follows the configuration.
+    stored_mint_info.demo = configured_mint_info.demo;
     mint.set_mint_info(stored_mint_info).await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
@@ -2283,6 +2365,7 @@ impl PreparedMintd {
             cache,
             custom_methods,
             settings.info.enable_info_page.unwrap_or(true),
+            settings.limits.ws_limits(),
         )
         .await?;
 
@@ -2925,6 +3008,8 @@ pub async fn run_mintd_from_database(
         None
     };
 
+    warn_ignored_signatory_settings(&settings);
+
     let result = run_mintd_with_database_and_shutdown(
         work_dir,
         &settings,
@@ -3311,6 +3396,87 @@ engine = "sqlite"
             mint.quote_ttl().await.expect("quote ttl"),
             QuoteTTL::new(50, 60)
         );
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
+    #[tokio::test]
+    async fn basic_info_forces_demo_for_either_fake_backend() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+        let mut settings = config::Settings {
+            payment_backend: vec![config::PaymentBackend {
+                backend: PaymentBackendType::FakeWallet,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        settings.mint_info.demo = false;
+        let builder = configure_basic_info(&settings, MintBuilder::new(database.clone()));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+
+        settings.payment_backend.clear();
+        settings.onchain = Some(config::Onchain {
+            onchain_backend: config::OnchainBackend::FakeWallet,
+            ..Default::default()
+        });
+        let builder = configure_basic_info(&settings, MintBuilder::new(database));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn basic_info_respects_demo_setting_without_fake_backends() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+
+        let mut settings = config::Settings::default();
+        let info =
+            configure_basic_info(&settings, MintBuilder::new(database.clone())).current_mint_info();
+        assert_eq!(info.demo, None);
+
+        settings.mint_info.demo = true;
+        let builder = configure_basic_info(&settings, MintBuilder::new(database));
+        assert_eq!(builder.current_mint_info().demo, Some(true));
+
+        // A builder seeded with an earlier `demo` follows the current setting.
+        settings.mint_info.demo = false;
+        let info = configure_basic_info(&settings, builder).current_mint_info();
+        assert_eq!(info.demo, None);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn preserve_mode_refreshes_demo_from_configuration() {
+        use cdk_sqlite::mint::memory;
+
+        let database = Arc::new(memory::empty().await.expect("in-memory database"));
+        let mut builder = MintBuilder::new(database.clone());
+        builder
+            .configure_unit(CurrencyUnit::Sat, Default::default())
+            .expect("configure unit");
+        let mint = builder
+            .build_with_seed(database.clone(), &[7; 32])
+            .await
+            .expect("build mint");
+        let stored_info = MintBuilder::new(database.clone())
+            .with_name("rpc-managed".to_owned())
+            .current_mint_info();
+        mint.set_mint_info(stored_info)
+            .await
+            .expect("set stored mint info");
+
+        for demo in [Some(true), None] {
+            let mut configured = MintBuilder::new(database.clone()).current_mint_info();
+            configured.demo = demo;
+            reconcile_canonical_configuration(&mint, configured, QuoteTTL::new(1, 2), true)
+                .await
+                .expect("preserve RPC-managed canonical values");
+            let info = mint.mint_info().await.expect("mint info");
+            assert_eq!(info.demo, demo);
+            assert_eq!(info.name.as_deref(), Some("rpc-managed"));
+        }
     }
 
     #[cfg(feature = "sqlite")]
@@ -3788,6 +3954,108 @@ engine = "sqlite"
         assert_eq!(settings.database.engine, DatabaseEngine::Sqlite);
         assert!(settings.database.postgres.is_none());
         clear_mintd_env();
+    }
+
+    /// An upgrade of a mint whose configuration omits the setting must rotate
+    /// no keyset without the operator's request. The default of the setting is
+    /// `0`, which is also the documented off value in the README, in
+    /// `example.config.toml` and in the signatory CLI.
+    #[test]
+    fn keyset_rotation_interval_defaults_to_off() {
+        assert_eq!(keyset_rotation_interval(&config::Settings::default()), None);
+    }
+
+    #[test]
+    fn keyset_rotation_interval_uses_the_configured_value() {
+        let settings = config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            keyset_rotation_interval(&settings),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    fn remote_signatory_settings(keyset_rotation_interval_seconds: u64) -> config::Settings {
+        config::Settings {
+            info: config::Info {
+                keyset_rotation_interval_seconds,
+                ..Default::default()
+            },
+            signatory: Some(config::Signatory {
+                enabled: true,
+                address: "127.0.0.1".to_string(),
+                port: 15060,
+                tls_dir: Some("/tmp/certs".into()),
+                allow_insecure: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// An interval with a remote signatory is a configuration that gets no
+    /// rotation, and validation reports it with a warning instead of an error,
+    /// so a mint with such a document still starts. A `[signatory]` section
+    /// with `enabled = false` runs the embedded signatory, which honours the
+    /// interval.
+    #[test]
+    fn a_rotation_interval_with_a_remote_signatory_stays_valid() {
+        validate_signing_config(&remote_signatory_settings(3600))
+            .expect("a remote signatory with an interval is a warning, not an error");
+
+        let mut disabled = remote_signatory_settings(3600);
+        disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
+            enabled: false,
+            ..signatory
+        });
+        disabled.info.mnemonic = Some(TEST_MNEMONIC.to_string());
+        validate_signing_config(&disabled)
+            .expect("the embedded signatory honours the interval and needs a local secret");
+    }
+
+    #[test]
+    fn a_remote_signatory_warns_for_each_positive_interval() {
+        let rotation = "[info].keyset_rotation_interval_seconds is ignored";
+        let refresh = "[info].keyset_refresh_interval_ms has no effect";
+        for (seconds, millis, expected) in [
+            (3600, None, vec![rotation]),
+            (3600, Some(0), vec![rotation]),
+            (0, Some(500), vec![refresh]),
+            (3600, Some(500), vec![rotation, refresh]),
+        ] {
+            let mut settings = remote_signatory_settings(seconds);
+            settings.info.keyset_refresh_interval_ms = millis;
+
+            let warnings = ignored_signatory_warnings(&settings);
+            assert_eq!(warnings.len(), expected.len());
+            for prefix in expected {
+                assert!(
+                    warnings.iter().any(|warning| warning.starts_with(prefix)),
+                    "missing {prefix} in {warnings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_embedded_signatory_or_an_interval_of_zero_stays_quiet() {
+        assert!(ignored_signatory_warnings(&remote_signatory_settings(0)).is_empty());
+
+        let mut disabled = remote_signatory_settings(3600);
+        disabled.signatory = disabled.signatory.map(|signatory| config::Signatory {
+            enabled: false,
+            ..signatory
+        });
+        assert!(ignored_signatory_warnings(&disabled).is_empty());
+
+        let mut absent = remote_signatory_settings(3600);
+        absent.signatory = None;
+        assert!(ignored_signatory_warnings(&absent).is_empty());
     }
 
     #[test]
@@ -4809,6 +5077,38 @@ backend = "fakewallet"
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn test_validate_postgres_config_rejects_zero_connection_timeout() {
+        let mut settings = config::Settings::default();
+        settings.database.engine = DatabaseEngine::Postgres;
+        settings.database.postgres = Some(config::PostgresConfig {
+            url: "postgresql://user:password@localhost:5432/cdk_mint".to_owned(),
+            connection_timeout_seconds: Some(0),
+            ..Default::default()
+        });
+        let err = validate_database_config(&settings)
+            .expect_err("zero database connection_timeout_seconds must be rejected");
+        assert!(err.to_string().contains("[database.postgres]"));
+
+        settings.auth = Some(config::Auth {
+            auth_enabled: true,
+            openid_discovery: "https://auth.example/.well-known/openid-configuration".to_owned(),
+            openid_client_id: "cdk-mint".to_owned(),
+            ..Default::default()
+        });
+        settings.auth_database = Some(config::AuthDatabase {
+            postgres: Some(config::PostgresAuthConfig {
+                url: "postgresql://user:password@localhost:5432/cdk_auth".to_owned(),
+                connection_timeout_seconds: Some(0),
+                ..Default::default()
+            }),
+        });
+        let err = validate_auth_config(&settings)
+            .expect_err("zero auth database connection_timeout_seconds must be rejected");
+        assert!(err.to_string().contains("[auth_database.postgres]"));
+    }
+
     #[cfg(feature = "fakewallet")]
     #[test]
     fn test_load_settings_accepts_nonempty_seeds_of_any_length() {
@@ -5701,5 +6001,43 @@ backend = "fakewallet"
         .expect("config with env port override should load");
 
         assert_eq!(settings.info.listen_port, 9090);
+    }
+
+    #[test]
+    fn the_shipped_websocket_limits_are_servable() {
+        validate_ws_limits(&config::Limits::default()).expect("defaults are servable");
+    }
+
+    #[test]
+    fn a_websocket_limit_that_refuses_every_client_names_its_key() {
+        for (limits, key) in [
+            (
+                config::Limits {
+                    ws_max_connections: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_connections",
+            ),
+            (
+                config::Limits {
+                    ws_max_subscriptions_per_connection: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_subscriptions_per_connection",
+            ),
+            (
+                config::Limits {
+                    ws_max_filters_per_subscription: 0,
+                    ..config::Limits::default()
+                },
+                "ws_max_filters_per_subscription",
+            ),
+        ] {
+            let err = validate_ws_limits(&limits).expect_err("zero is not servable");
+            assert!(
+                err.to_string().contains(key),
+                "{key} should be named, got {err}"
+            );
+        }
     }
 }

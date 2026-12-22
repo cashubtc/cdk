@@ -20,7 +20,7 @@
 //!
 //! | State | Description |
 //! |-------|-------------|
-//! | `ProofsReserved` | Input proofs reserved, swap request prepared, ready to execute |
+//! | `ProofsReserved` | Saga persisted and input proofs reserved, ready to execute |
 //! | `SwapRequested` | Swap request sent to mint, awaiting signatures for new proofs |
 //!
 //! # Recovery Outcomes
@@ -31,8 +31,11 @@
 //! | `[compensated]` | Swap rolled back, input proofs released back to wallet |
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
+use std::collections::HashMap;
+
 use cdk_common::wallet::{
-    OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
+    KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
+    WalletSagaState,
 };
 use tracing::instrument;
 
@@ -81,13 +84,15 @@ impl<'a> SwapSaga<'a, Initial> {
 
     /// Prepare the swap operation.
     ///
-    /// Gets the active keyset, calculates fees, creates the swap request
-    /// (reserving proofs and incrementing counter), and persists saga state
-    /// for crash recovery.
+    /// Gets the active keyset, calculates fees, validates the swap plan without
+    /// writing to the database, persists saga state for crash recovery, reserves
+    /// the input proofs, and then allocates the counter range and builds the
+    /// swap request.
     ///
     /// # Compensation
     ///
-    /// On failure, reverts proof reservation and deletes the saga.
+    /// On reservation or swap-creation failure, executes compensations to delete
+    /// the persisted saga record and release any proofs owned by this operation.
     /// When `proof_reservation` is [`ProofReservation::Skip`], the swap does
     /// not own the proof reservation and skips both the reservation call and
     /// the corresponding compensation registration.
@@ -120,47 +125,29 @@ impl<'a> SwapSaga<'a, Initial> {
             .await?;
 
         let fee_breakdown = self.wallet.get_proofs_fee(&input_proofs).await?;
-
         let input_ys = input_proofs.ys()?;
+        let input_amount = input_proofs.total_amount()?;
+        let output_amount = input_amount
+            .checked_sub(fee_breakdown.total)
+            .ok_or(Error::InsufficientFunds)?;
 
-        let pre_swap = self
+        let plan = self
             .wallet
-            .create_swap(
-                &self.state_data.operation_id,
+            .plan_swap(
                 active_keyset_id,
                 &fee_and_amounts,
                 amount,
-                amount_split_target.clone(),
-                input_proofs.clone(),
+                amount_split_target,
+                &input_proofs,
                 spending_conditions.clone(),
                 include_fees,
                 use_p2bk,
                 &fee_breakdown,
-                proof_reservation,
             )
             .await?;
+        let send_amount = plan.send_amount;
 
-        // The send outputs created above cover `amount` plus, with
-        // `include_fees`, the receiver's redemption fee.
-        let send_amount = self
-            .wallet
-            .swap_send_amount(&active_keyset_id, &fee_and_amounts, amount, include_fees)
-            .await?;
-
-        let fee = pre_swap.fee;
-        let input_amount = input_proofs.total_amount()?;
-
-        let counter_end = self
-            .wallet
-            .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
-            .await?;
-        let counter_start = counter_end.saturating_sub(pre_swap.derived_secret_count);
-        let output_amount = input_amount
-            .checked_sub(fee)
-            .ok_or(Error::InsufficientFunds)?;
-
-        let saga = WalletSaga::new(
+        let mut saga = WalletSaga::new(
             self.state_data.operation_id,
             WalletSagaState::Swap(SwapSagaState::ProofsReserved),
             input_amount,
@@ -169,19 +156,24 @@ impl<'a> SwapSaga<'a, Initial> {
             OperationData::Swap(SwapOperationData {
                 input_amount,
                 output_amount,
-                counter_start: Some(counter_start),
-                counter_end: Some(counter_end),
+                counter_start: None,
+                counter_end: None,
                 blinded_messages: None,
             }),
         );
 
+        // Persist recovery information before a reservation can commit, even if
+        // preparation is cancelled before the database acknowledges the write.
         self.wallet.localstore.add_saga(saga.clone()).await?;
 
-        // Only register compensation if we own the proof reservation.
-        // When called from a parent saga (send, melt, receive) with
-        // ProofReservation::Skip, the parent is responsible for its own
+        // Only register compensation and reserve proofs if we own the proof
+        // reservation. When called from a parent saga (send, melt, receive)
+        // with ProofReservation::Skip, the parent is responsible for its own
         // proof lifecycle management.
         if proof_reservation == ProofReservation::Reserve {
+            // Registered before reserving so a refused reservation still
+            // deletes the saga row. `release_proofs` only touches proofs owned
+            // by this operation, so it cannot release proofs reserved elsewhere.
             add_compensation(
                 &mut self.compensations,
                 Box::new(RevertSwapProofReservation {
@@ -191,6 +183,61 @@ impl<'a> SwapSaga<'a, Initial> {
                 }),
             )
             .await;
+
+            if let Err(err) = self
+                .wallet
+                .localstore
+                .reserve_proofs(input_ys.clone(), &self.state_data.operation_id)
+                .await
+            {
+                if let Err(e) = execute_compensations(&mut self.compensations).await {
+                    tracing::warn!("Failed to compensate swap prepare: {}", e);
+                }
+                return Err(err.into());
+            }
+        }
+
+        let (pre_swap, counter_start, counter_end) = match self
+            .wallet
+            .create_swap(
+                active_keyset_id,
+                &fee_and_amounts,
+                input_proofs,
+                plan,
+                &fee_breakdown,
+            )
+            .await
+        {
+            Ok(created) => created,
+            Err(err) => {
+                match proof_reservation {
+                    ProofReservation::Reserve => {
+                        if let Err(e) = execute_compensations(&mut self.compensations).await {
+                            tracing::warn!("Failed to compensate swap prepare: {}", e);
+                        }
+                    }
+                    ProofReservation::Skip => {
+                        if let Err(e) = self
+                            .wallet
+                            .localstore
+                            .delete_saga(&self.state_data.operation_id)
+                            .await
+                        {
+                            tracing::warn!(
+                                "Failed to delete swap saga {}: {}",
+                                self.state_data.operation_id,
+                                e
+                            );
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if let OperationData::Swap(ref mut data) = saga.data {
+            data.counter_start = Some(counter_start);
+            data.counter_end = Some(counter_end);
         }
 
         Ok(SwapSaga {
@@ -253,7 +300,10 @@ impl<'a> SwapSaga<'a, Prepared> {
         };
 
         let active_keyset_id = self.state_data.pre_swap.pre_mint_secrets.keyset_id;
-        let active_keys = self.wallet.keyset(active_keyset_id).await?.keys;
+        let active_keys = self
+            .wallet
+            .keyset_keys_with_policy(active_keyset_id, KeysetLoadPolicy::default())
+            .await?;
 
         validate_mint_response_signatures(
             self.wallet,
@@ -282,10 +332,9 @@ impl<'a> SwapSaga<'a, Prepared> {
         match self.state_data.send_amount {
             Some(amount) => {
                 let (proofs_with_condition, proofs_without_condition): (Proofs, Proofs) =
-                    post_swap_proofs.into_iter().partition(|p| {
-                        let nut10_secret: Result<nut10::Secret, _> = p.secret.clone().try_into();
-                        nut10_secret.is_ok()
-                    });
+                    post_swap_proofs
+                        .into_iter()
+                        .partition(|p| nut10::Secret::try_from(&p.secret).is_ok());
 
                 let (mut proofs_to_send, proofs_to_keep) =
                     match &self.state_data.spending_conditions {
@@ -350,15 +399,21 @@ impl<'a> SwapSaga<'a, Prepared> {
             .map(|proof| ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone()))
             .collect::<Result<Vec<ProofInfo>, _>>()?;
         added_proofs.extend(keep_proofs);
+        let derivation_by_secret: HashMap<&crate::secret::Secret, u32> = self
+            .state_data
+            .pre_swap
+            .pre_mint_secrets
+            .secrets
+            .iter()
+            .filter_map(|premint| {
+                premint
+                    .derivation_index
+                    .map(|index| (&premint.secret, index))
+            })
+            .collect();
         for proof_info in &mut added_proofs {
-            proof_info.derivation_index = self
-                .state_data
-                .pre_swap
-                .pre_mint_secrets
-                .secrets
-                .iter()
-                .find(|premint| premint.secret == proof_info.proof.secret)
-                .and_then(|premint| premint.derivation_index);
+            proof_info.derivation_index =
+                derivation_by_secret.get(&proof_info.proof.secret).copied();
         }
 
         // Add new proofs and mark input proofs as Spent (don't delete them)
@@ -518,6 +573,15 @@ mod tests {
             "Expected ProofNotUnspent error, got: {}",
             err
         );
+
+        // No incomplete saga should remain, the counter must not advance, and
+        // the parent's reservation must be untouched.
+        assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+        assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 0);
+        let stored = db.get_proofs_by_ys(vec![proof_y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(parent_op_id));
     }
 
     /// When proofs are already reserved by a parent saga and we call prepare

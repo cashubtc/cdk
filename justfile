@@ -124,10 +124,8 @@ attic-push:
     '.#deps-ci-examples'
     '.#deps-ci-ffi'
     '.#deps-ci-itest-harness'
-    '.#deps-rusqlite-compat-min'
-    '.#deps-rusqlite-compat-max'
     '.#examples'
-    '.#python-bindings'
+    '.#cdk-ffi-python'
     '.#dart-bindings'
     '.#kotlin-bindings'
     '.#go-bindings'
@@ -182,7 +180,7 @@ ci-cache-build:
     '.#deps-wasm' \
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
-    '.#python-bindings' \
+    '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings'
@@ -198,7 +196,7 @@ ci-cache-push:
     '.#deps-wasm' \
     '.#deps-ci-ffi' \
     '.#checks.x86_64-linux.workspace-clippy-all-targets' \
-    '.#python-bindings' \
+    '.#cdk-ffi-python' \
     '.#dart-bindings' \
     '.#kotlin-bindings' \
     '.#go-bindings' \
@@ -231,7 +229,7 @@ format:
   cargo fmt --all
   nixpkgs-fmt $(echo **.nix)
 
-# run doc tests
+# run workspace unit tests and the mint integration test
 test:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -241,6 +239,9 @@ test:
 
   # Unit/lib tests always run from source (not included in the nextest archive)
   cargo test --lib --workspace --exclude cdk-postgres
+  cargo test --tests -p cdk-http-client
+  cargo test --bins -p cdk-cli
+  cargo test --tests -p cdk-mint-rpc
 
   # Run the mint integration test (from the pre-built nextest archive when
   # CDK_ITEST_ARCHIVE is set, otherwise via cargo test)
@@ -254,6 +255,9 @@ test-units:
     cd {{invocation_directory()}}
   fi
   cargo test --lib --workspace --exclude cdk-postgres --exclude cdk-integration-tests
+  cargo test --tests -p cdk-http-client
+  cargo test --bins -p cdk-cli
+  cargo test --tests -p cdk-mint-rpc
 
   # run doc tests
   cargo test --doc
@@ -274,6 +278,9 @@ coverage:
   # Run unit tests with coverage (all workspace crates including cdk-postgres)
   echo "Running unit tests coverage..."
   cargo llvm-cov --no-report --lib --workspace --exclude cdk-integration-tests
+  cargo llvm-cov --no-report --tests -p cdk-http-client
+  cargo llvm-cov --no-report --bins -p cdk-cli
+  cargo llvm-cov --no-report --tests -p cdk-mint-rpc
 
   # Run cdk-nostr tests with all features; its npubcash/nwc modules are
   # feature-gated, so the default-feature workspace run does not execute them.
@@ -283,10 +290,18 @@ coverage:
   # Run pure integration tests with coverage (memory backend)
   echo "Running pure integration tests coverage (memory)..."
   CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test integration_tests_pure
+  CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test test_swap_flow -- --test-threads 1
+  CDK_TEST_DB_TYPE=memory cargo llvm-cov --no-report -p cdk-integration-tests --test wallet_saga -- --test-threads 1
 
   # Run pure integration tests with coverage (sqlite backend)
   echo "Running pure integration tests coverage (sqlite)..."
   CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test integration_tests_pure
+  CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test test_swap_flow -- --test-threads 1
+  CDK_TEST_DB_TYPE=sqlite cargo llvm-cov --no-report -p cdk-integration-tests --test wallet_saga -- --test-threads 1
+
+  # Run mint integration tests with coverage
+  echo "Running mint integration tests coverage..."
+  cargo llvm-cov --no-report -p cdk-integration-tests --test mint
 
   # Run NWC e2e tests with coverage (requires nostr-rs-relay on PATH)
   echo "Running NWC e2e tests coverage (memory)..."
@@ -300,6 +315,7 @@ coverage:
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_connector_direct
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_connector_http
   cargo llvm-cov --no-report -p cdk-integration-tests --test mint_ws_shutdown
+  cargo llvm-cov --no-report -p cdk-integration-tests --test mint_ws_limits
 
   # Generate report
   echo "Generating coverage report..."
@@ -325,6 +341,7 @@ test-pure db="memory":
       run_test mint_connector_direct -j 1
       run_test mint_connector_http -j 1
       run_test mint_ws_shutdown -j 1
+      run_test mint_ws_limits -j 1
     fi
   else
     # Run pure integration tests (cargo test will only build what's needed for the test)
@@ -343,6 +360,7 @@ test-pure db="memory":
       cargo test -p cdk-integration-tests --test mint_connector_direct -- --test-threads 1
       cargo test -p cdk-integration-tests --test mint_connector_http -- --test-threads 1
       cargo test -p cdk-integration-tests --test mint_ws_shutdown -- --test-threads 1
+      cargo test -p cdk-integration-tests --test mint_ws_limits -- --test-threads 1
     fi
   fi
 
@@ -417,11 +435,7 @@ mutants-all:
   cargo mutants -vV
 
 # Quick mutation test for current work (alias for mutants-diff)
-mutants-quick:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  echo "Running mutations on changed files since HEAD..."
-  cargo mutants --in-diff HEAD -vV
+alias mutants-quick := mutants-diff
 
 # Fuzzing Commands
 
@@ -548,26 +562,14 @@ test-nutshell:
 
   # Wait for the Nutshell service to be ready
   echo "Waiting for Nutshell to start..."
-  max_attempts=30
-  attempt=0
-  while ! curl -s http://127.0.0.1:3338/v1/info > /dev/null; do
-    attempt=$((attempt+1))
-    if [ $attempt -ge $max_attempts ]; then
-      echo "Nutshell failed to start after $max_attempts attempts"
-      echo "=== Docker container status ==="
-      docker ps -a --filter name=nutshell
-      echo "=== Docker logs ==="
-      docker logs nutshell 2>&1 || true
-      exit 1
-    fi
-    echo "Waiting for Nutshell to start (attempt $attempt/$max_attempts)..."
-    # Show container status every 10 attempts
-    if [ $((attempt % 10)) -eq 0 ]; then
-      echo "=== Container status check ==="
-      docker ps -a --filter name=nutshell
-    fi
-    sleep 1
-  done
+  if ! wait_for_http_ready "http://127.0.0.1:3338/v1/info" 30; then
+    echo "Nutshell failed to start within 30s"
+    echo "=== Docker container status ==="
+    docker ps -a --filter name=nutshell
+    echo "=== Docker logs ==="
+    docker logs nutshell 2>&1 || true
+    exit 1
+  fi
   echo "Nutshell is ready!"
 
   # Set environment variables and run tests
@@ -621,6 +623,10 @@ typos:
 [no-exit-message]
 typos-fix:
   just typos -w
+
+# check Cargo.lock against the RustSec advisory database (config: deny.toml)
+deny *ARGS="advisories":
+  cargo deny check {{ARGS}}
 
 # run all linting checks (format check, typos, nix format)
 lint:
@@ -710,7 +716,7 @@ fake-auth-mint-itest db openid_discovery:
   set -euo pipefail
   bash ./misc/fake_auth_itests.sh "{{db}}" "{{openid_discovery}}"
 
-# Start interactive regtest environment (Bitcoin + 4 LN nodes + 2 CDK mints)
+# Start interactive regtest environment (Bitcoin + 4 LN nodes + 3 CDK mints)
 regtest db="sqlite" host="127.0.0.1":
   #!/usr/bin/env bash
   set -euo pipefail
@@ -788,7 +794,7 @@ run-examples:
   cargo r --example p2pk
   cargo r --example mint-token
   cargo r --example melt-token
-  cargo r --example proof_selection
+  cargo r --example proof-selection
   cargo r --example wallet
 
 check-wasm *ARGS="--target wasm32-unknown-unknown":
@@ -813,7 +819,7 @@ check-wasm *ARGS="--target wasm32-unknown-unknown":
     echo
   done
 
-# Run the cdk-common wasm unit tests under Node. The flake provides the matching
+# Run the wasm unit tests under Node. The flake provides the matching
 # wasm-bindgen-cli, so run this from `nix develop`.
 test-wasm *ARGS:
   #!/usr/bin/env bash
@@ -836,7 +842,7 @@ test-wasm *ARGS:
   fi
 
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
-  cargo test -p cdk-common --lib --target wasm32-unknown-unknown {{ARGS}}
+  cargo test -p cdk-common -p cdk-http-client --lib --target wasm32-unknown-unknown {{ARGS}}
 
 # Publish release crates; --skip-ci overrides the green-CI requirement.
 release *ARGS:
@@ -917,7 +923,7 @@ release *ARGS:
     echo
   done
 
-  # Trigger all FFI binding releases (Dart, Kotlin, Swift, Go). These build
+  # Trigger all FFI binding releases (Dart, Kotlin, Swift, Go, Python). These build
   # cdk-ffi from the tagged source, not from crates.io, so they do not depend
   # on the publish loop above and can be re-run on their own.
   echo "📦 Triggering all FFI binding releases for version $VERSION..."
@@ -938,9 +944,11 @@ check-docs:
     "-p cdk-signatory"
     "-p cdk-fake-wallet"
     "-p cdk"
+    "-p cdk-supabase"
     "-p cdk-ffi"
     "-p cdk-axum"
     "-p cdk-mint-rpc"
+    "-p cdk-bdk"
     "-p cdk-cln"
     "-p cdk-lnd"
     "-p cdk-ldk-node"
@@ -972,9 +980,11 @@ docs-strict:
     "-p cdk-signatory"
     "-p cdk-fake-wallet"
     "-p cdk"
+    "-p cdk-supabase"
     "-p cdk-ffi"
     "-p cdk-axum"
     "-p cdk-mint-rpc"
+    "-p cdk-bdk"
     "-p cdk-cln"
     "-p cdk-lnd"
     "-p cdk-ldk-node"
@@ -1156,15 +1166,8 @@ ffi-generate-all *ARGS="--release":
   @echo "✅ All bindings generated successfully!"
 
 # Run Python FFI tests
-ffi-test: ffi-generate-python
-  #!/usr/bin/env bash
-  set -euo pipefail
-  echo "🧪 Running Python FFI tests..."
-  python3 crates/cdk-ffi/tests/test_transactions.py
-  python3 crates/cdk-ffi/tests/test_kvstore.py
-  python3 crates/cdk-ffi/tests/test_rate_limit.py
-  python3 crates/cdk-ffi/tests/test_payment_request.py
-  echo "✅ Tests completed!"
+ffi-test *ARGS:
+  just test-python "$@"
 
 # Build debug version and generate Python bindings quickly (for development)
 ffi-dev-python:
@@ -1216,15 +1219,16 @@ ffi-test-live-python:
   #!/usr/bin/env bash
   set -euo pipefail
 
-  if [[ -z "${CDK_FFI_BINDINGS_DIR:-}" ]]; then
-    CDK_FFI_BINDINGS_DIR=$(nix build -L .#python-bindings --no-link --print-out-paths)
-    export CDK_FFI_BINDINGS_DIR
+  if [[ -z "${CDK_PYTHON_BINDINGS_DIR:-}" ]] && command -v nix >/dev/null 2>&1; then
+    CDK_PYTHON_BINDINGS_DIR=$(nix build -L .#cdk-ffi-python --no-link --print-out-paths)
+    export CDK_PYTHON_BINDINGS_DIR
   fi
 
-  echo "🧪 Running live Python FFI tests..."
-  python3 crates/cdk-ffi/tests/test_live_async_onchain_melt.py
+  export CDK_PYTHON_TEST_MINT_URL="${CDK_PYTHON_TEST_MINT_URL:-https://testnut.cashudevkit.org}"
+  echo "🧪 Running live Python FFI tests against ${CDK_PYTHON_TEST_MINT_URL}..."
+  just test-python -m live
 
-# Trigger all FFI binding releases (Dart, Kotlin, Swift, Go)
+# Trigger all FFI binding releases (Dart, Kotlin, Swift, Go, Python)
 ffi-release-all VERSION:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -1408,3 +1412,261 @@ test-swift:
   else
     DYLD_LIBRARY_PATH="$LIB_DIR" swift test
   fi
+
+# Build the Python wheel for the host platform
+binding-python:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd "{{justfile_directory()}}"
+
+  case "$(uname -s)" in
+    Darwin) LIB_EXT=dylib ;;
+    MINGW*|MSYS*|CYGWIN*)
+      echo "error: Windows is not a supported platform for the Python bindings." >&2
+      echo "  Wheels are built for Linux and macOS only; see bindings/python/README.md." >&2
+      exit 1
+      ;;
+    *)      LIB_EXT=so ;;
+  esac
+
+  PKG_DIR="bindings/python/src/cdk"
+  # uniffi names the library it loads after the cdk-ffi namespace rather than
+  # the wrapper crate, so the built cdylib is renamed on the way into the
+  # package.
+  # Absolute: the wheel build below runs from bindings/python, and the wheel
+  # tag is read back off this file from there.
+  INSTALLED="${PWD}/${PKG_DIR}/libcdk_ffi.${LIB_EXT}"
+
+  if [[ -n "${CDK_PYTHON_BINDINGS_DIR:-}" ]]; then
+    echo "📦 Using prebuilt cdk-ffi-python bindings from ${CDK_PYTHON_BINDINGS_DIR}..."
+    BUILT="${CDK_PYTHON_BINDINGS_DIR}/libcdk_ffi_python.${LIB_EXT}"
+    GENERATED="${CDK_PYTHON_BINDINGS_DIR}/cdk_ffi.py"
+    if [[ ! -f "$BUILT" ]]; then
+      echo "error: prebuilt library not found at $BUILT" >&2
+      exit 1
+    fi
+    if [[ ! -f "$GENERATED" ]]; then
+      echo "error: prebuilt bindings not found at $GENERATED" >&2
+      exit 1
+    fi
+  else
+    echo "🔨 Building cdk-ffi-python..."
+    # Plain release, unlike the release workflow's release-ffi: the LTO that
+    # profile turns on costs minutes and changes nothing a local wheel is for.
+    #
+    # The cdylib path comes out of cargo's own JSON: a configured target triple
+    # (CARGO_BUILD_TARGET, or build.target in any config.toml) moves the artifact
+    # under target/<triple>/, which an assumed path does not survive.
+    BUILT=$(cargo build --locked --release -p cdk-ffi-python --message-format=json-render-diagnostics \
+      | python3 -c 'import json,sys; libs=[f for line in sys.stdin for msg in [json.loads(line)] if msg.get("reason") == "compiler-artifact" and (msg.get("target") or {}).get("name") == "cdk_ffi_python" for f in msg.get("filenames") or [] if f.endswith(sys.argv[1])]; print(libs[-1] if libs else "")' ".${LIB_EXT}")
+
+    if [[ ! -f "$BUILT" ]]; then
+      echo "error: cargo reported no cdk-ffi-python cdylib ending in .${LIB_EXT}" >&2
+      exit 1
+    fi
+
+    # The Linux platform tag below is read off the interpreter rather than off the
+    # library, so a foreign triple would hand pip a wheel tagged for the host with
+    # a library it cannot load. Refuse it here instead.
+    HOST_TRIPLE=$(rustc -vV | awk '/^host:/ { print $2 }')
+    TARGET_DIR=$(cargo metadata --format-version 1 --no-deps \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    case "${BUILT#"${TARGET_DIR}"/}" in
+      release/* | "${HOST_TRIPLE}"/release/*) ;;
+      *)
+        echo "error: $BUILT was not built for the host triple $HOST_TRIPLE." >&2
+        echo "  This recipe builds the wheel for the machine it runs on;" >&2
+        echo "  cross-built wheels come from the release workflow." >&2
+        exit 1
+        ;;
+    esac
+
+    echo "🔨 Generating Python bindings..."
+    rm -rf bindings/python/generated-bindings
+    mkdir -p bindings/python/generated-bindings
+    cargo run --locked --release -p cdk-ffi-python --bin uniffi-bindgen-python -- \
+      generate \
+      --library "$BUILT" \
+      --language python \
+      --out-dir bindings/python/generated-bindings \
+      --no-format
+    GENERATED="bindings/python/generated-bindings/cdk_ffi.py"
+  fi
+
+  if ! grep -q "class Wallet" "$GENERATED"; then
+    echo "error: uniffi-bindgen produced no usable bindings." >&2
+    echo "  It reads the component interface from the library's symbol table," >&2
+    echo "  so a fully stripped build yields nothing. Strip after generating," >&2
+    echo "  never through the cargo profile." >&2
+    exit 1
+  fi
+
+  echo "📦 Assembling the package..."
+  rm -rf bindings/python/build bindings/python/dist
+  find bindings/python -name '*.egg-info' -type d -prune -exec rm -rf {} +
+  rm -f "${PKG_DIR}/cdk_ffi.py"
+  find "$PKG_DIR" -type f \
+    \( -name '*.so' -o -name '*.dylib' \) -delete
+  cp "$GENERATED" "${PKG_DIR}/cdk_ffi.py"
+  cp "$BUILT" "$INSTALLED"
+  # Prebuilt files copied out of the Nix store are read-only, which would block
+  # strip and subsequent runs from overwriting them.
+  chmod u+w "${PKG_DIR}/cdk_ffi.py" "$INSTALLED"
+
+  # Best effort: a missing strip costs size, not correctness.
+  if command -v strip >/dev/null 2>&1; then
+    case "$(uname -s)" in
+      Darwin) strip -S "$INSTALLED" ;;
+      *)      strip --strip-all "$INSTALLED" ;;
+    esac
+  else
+    echo "note: strip not found, shipping an unstripped library"
+  fi
+
+  cd bindings/python
+
+  # The nix ffi shell already provides build, setuptools and wheel. Elsewhere
+  # the system interpreter is often externally managed and refuses installs, so
+  # fall back to a throwaway venv rather than touching it.
+  if python3 -c 'import build, wheel' 2>/dev/null; then
+    PY=python3
+  else
+    BUILD_VENV=".build-venv"
+    # Check that the venv actually works rather than that it merely exists: a
+    # copied or half-installed one has absolute paths pointing somewhere else.
+    if ! "$BUILD_VENV/bin/python" -c 'import build, wheel' 2>/dev/null; then
+      rm -rf "$BUILD_VENV"
+      python3 -m venv "$BUILD_VENV"
+      "$BUILD_VENV/bin/pip" install --quiet --upgrade pip "build" "wheel>=0.42"
+    fi
+    PY="$BUILD_VENV/bin/python"
+  fi
+
+  BUILD_ARGS=(--wheel)
+  # Use pinned build dependencies offline when setuptools>=77 (required by
+  # pyproject.toml) is already present in $PY, avoiding a PyPI venv fetch.
+  if "$PY" -c 'import importlib.metadata, setuptools; raise SystemExit(0 if int(importlib.metadata.version("setuptools").split(".")[0]) >= 77 else 1)' 2>/dev/null; then
+    BUILD_ARGS+=(--no-isolation)
+  fi
+
+  echo "📦 Building wheel..."
+  "$PY" -m build "${BUILD_ARGS[@]}"
+
+  # The library is loaded with ctypes rather than linked as a CPython
+  # extension, so the wheel is valid for any Python 3 and is retagged to say so.
+  #
+  # On macOS the platform tag comes off the library cargo just built, not from
+  # sysconfig, which describes the interpreter: a universal2 Python reports two
+  # architectures for this single-arch dylib, and reports the macOS version
+  # Python itself targets rather than the deployment target Rust stamped. Either
+  # mismatch hands pip a wheel it cannot load, or refuses one it could.
+  case "$(uname -s)" in
+    Darwin)
+      ARCHS=$(lipo -archs "$INSTALLED")
+      if [[ "$ARCHS" == *" "* ]]; then
+        echo "error: $INSTALLED carries architectures '$ARCHS'; expected one" >&2
+        exit 1
+      fi
+
+      # Which load command carries the minimum depends on the deployment
+      # target: arm64 builds get LC_BUILD_VERSION, older x86_64 ones still get
+      # LC_VERSION_MIN_MACOSX.
+      MINOS=$(vtool -show-build "$INSTALLED" | awk '
+        $1 == "cmd" && $2 == "LC_BUILD_VERSION"      { key = "minos";   next }
+        $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { key = "version"; next }
+        key != "" && $1 == key                       { print $2; exit }
+      ')
+      if [[ -z "$MINOS" ]]; then
+        echo "error: no macOS version load command in $INSTALLED" >&2
+        exit 1
+      fi
+
+      IFS=. read -r MAJOR MINOR _ <<< "$MINOS"
+      PLATFORM="macosx_${MAJOR}_${MINOR:-0}_${ARCHS}"
+      ;;
+    *)
+      PLATFORM=$("$PY" -c 'import sysconfig; print(sysconfig.get_platform().replace("-", "_").replace(".", "_"))')
+      ;;
+  esac
+  echo "   Platform tag: $PLATFORM"
+  "$PY" -m wheel tags \
+    --python-tag py3 \
+    --abi-tag none \
+    --platform-tag "$PLATFORM" \
+    --remove \
+    dist/*.whl
+
+  echo "✅ Wheel built:"
+  ls -1 dist/*.whl
+
+# Run Python binding tests against the built wheel
+test-python *ARGS: binding-python
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd "{{justfile_directory()}}/bindings/python"
+
+  # Installed into a plain directory rather than a venv: nixpkgs builds CPython
+  # --without-ensurepip, so a venv there cannot bootstrap pip, and pip's
+  # --target path is also the one that skips the EXTERNALLY-MANAGED marker.
+  SITE=$(mktemp -d)
+  trap 'rm -rf "$SITE"' EXIT
+
+  if ! python3 -m pip --version >/dev/null 2>&1; then
+    echo "error: python3 has no pip." >&2
+    echo "  Install it, or run inside 'nix develop .#ffi'." >&2
+    exit 1
+  fi
+
+  echo "🧪 Installing wheel..."
+  python3 -m pip install --quiet --no-index --target "$SITE" dist/*.whl
+  if ! python3 -c 'import pytest, pytest_asyncio' 2>/dev/null; then
+    python3 -m pip install --quiet --target "$SITE" -r requirements-dev.txt
+  fi
+
+  # Run from outside the package directory so the tests import the installed
+  # package, never the source tree next to them.
+  echo "🧪 Running Python binding tests..."
+  PYTEST_ARGS=("$PWD/tests" "-c" "$PWD/pytest.ini" "--rootdir" "$PWD")
+  (cd "$SITE" && PYTHONPATH="$SITE" python3 -m pytest "${PYTEST_ARGS[@]}" -q "$@")
+
+  PYTHONPATH="$SITE" just examples-python
+  echo "✅ Python binding tests passed!"
+
+# Run the offline Python examples as a smoke check
+examples-python PYTHON="python3":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd "{{justfile_directory()}}/bindings/python"
+
+  if ! "{{PYTHON}}" -c "import cdk" 2>/dev/null; then
+    echo "❌ The cdk package is not installed for {{PYTHON}}."
+    echo "   Run 'just test-python', which builds the wheel and runs these against it,"
+    echo "   or install the wheel yourself: pip install bindings/python/dist/*.whl"
+    exit 1
+  fi
+
+  echo "🧪 Running offline Python examples..."
+  for example in examples/wallet_setup.py examples/token_inspect.py examples/transaction_history.py; do
+    echo "  → $example"
+    "{{PYTHON}}" "$example" > /dev/null
+  done
+  echo "✅ Offline examples ran successfully!"
+
+# Trigger Python Bindings release workflow (PUBLISH_TARGET: auto, none, test-pypi, pypi)
+ffi-release-python VERSION PUBLISH_TARGET="auto":
+  #!/usr/bin/env bash
+  set -euo pipefail
+
+  echo "🚀 Triggering Python bindings workflow..."
+  echo "   Version: {{VERSION}}"
+  echo "   Tag: v{{VERSION}}"
+  echo "   Publish target: {{PUBLISH_TARGET}}"
+
+  gh workflow run "FFI - Python Bindings" \
+    --repo cashubtc/cdk \
+    --ref "v{{VERSION}}" \
+    --field release_tag="v{{VERSION}}" \
+    --field cdk_ref="v{{VERSION}}" \
+    --field publish_target="{{PUBLISH_TARGET}}"
+
+  echo "✅ Python workflow triggered successfully!"

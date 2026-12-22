@@ -26,6 +26,11 @@ mnemonic = "env:CDK_MINTD_MNEMONIC"
 # each picks up another's rotation without a restart. It has no effect with a
 # remote [signatory]; that process takes --keyset-refresh-interval-ms instead.
 # keyset_refresh_interval_ms = 5000
+# Rotate an active keyset automatically at this age, in seconds. The value
+# applies to the embedded signatory. A remote [signatory] keeps its own
+# schedule. The default is 0, and 0 is off. A reasonable interval is 7776000,
+# which is 90 days.
+# keyset_rotation_interval_seconds = 7776000
 
 # How long, in seconds, a shutdown lets in-flight requests, swaps and melts
 # finish before it aborts them. Defaults to 30. Aborted work is recovered on the
@@ -106,6 +111,9 @@ tti = 60
 # Nostr pubkey of mint (Hex)
 # contact_nostr_public_key = ""
 # tos_url = "https://example.com/terms-of-service"
+# Set to true if the mint's ecash is not backed by real funds (e.g. on a test network).
+# FakeWallet always advertises demo = true for both Lightning and on-chain backends.
+# demo = false
 
 
 [database]
@@ -405,9 +413,21 @@ max_delay_time = 3
 # restore = "blind"
 # check_proof_state = "none"
 
-# Transaction limits for DoS protection (optional, defaults shown)
+# Transaction and websocket limits for DoS protection (optional, defaults shown)
 [limits]
 # Maximum number of inputs allowed per transaction (swap/melt)
 max_inputs = 1000
 # Maximum number of outputs allowed per transaction (mint/swap/melt)
 max_outputs = 1000
+# Maximum concurrent websocket connections across the whole mint. A connection
+# past this is refused before the upgrade, with HTTP 503. Each one holds a file
+# descriptor, so the process needs an open-file limit above this value. There is
+# no per-client cap: a reverse proxy sees the real client address and is the
+# right place for that policy.
+ws_max_connections = 4096
+# Maximum concurrent subscriptions on one websocket connection. A wallet opens
+# one per quote or proof it is watching.
+ws_max_subscriptions_per_connection = 100
+# Maximum filters accepted in a single websocket subscription request. A client
+# watching more topics than this splits them across subscriptions.
+ws_max_filters_per_subscription = 1000

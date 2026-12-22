@@ -1,7 +1,7 @@
 //! Diffie-Hellmann key exchange
 
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::{Parity, PublicKey as NormalizedPublicKey, Scalar, XOnlyPublicKey};
 use thiserror::Error;
 
@@ -37,16 +37,18 @@ pub enum Error {
 ///
 /// For definationn in NUT see [NUT-00](https://github.com/cashubtc/nuts/blob/main/00.md)
 pub fn hash_to_curve(message: &[u8]) -> Result<PublicKey, Error> {
-    let msg_to_hash: Vec<u8> = [DOMAIN_SEPARATOR, message].concat();
+    let mut engine = Sha256Hash::engine();
+    engine.input(DOMAIN_SEPARATOR);
+    engine.input(message);
+    let msg_hash: [u8; 32] = Sha256Hash::from_engine(engine).to_byte_array();
 
-    let msg_hash: [u8; 32] = Sha256Hash::hash(&msg_to_hash).to_byte_array();
+    let mut buf = [0u8; 36];
+    buf[..32].copy_from_slice(&msg_hash);
 
     let mut counter: u32 = 0;
     while counter < 2_u32.pow(16) {
-        let mut bytes_to_hash: Vec<u8> = Vec::with_capacity(36);
-        bytes_to_hash.extend_from_slice(&msg_hash);
-        bytes_to_hash.extend_from_slice(&counter.to_le_bytes());
-        let hash: [u8; 32] = Sha256Hash::hash(&bytes_to_hash).to_byte_array();
+        buf[32..36].copy_from_slice(&counter.to_le_bytes());
+        let hash: [u8; 32] = Sha256Hash::hash(&buf).to_byte_array();
 
         // Try to parse public key
         match XOnlyPublicKey::from_slice(&hash) {
@@ -67,14 +69,18 @@ pub fn hash_e<I>(public_keys: I) -> [u8; 32]
 where
     I: IntoIterator<Item = PublicKey>,
 {
-    let mut e: String = String::new();
+    let mut engine = Sha256Hash::engine();
+    let mut hex_buf = [0u8; 130];
 
     for public_key in public_keys.into_iter() {
         let uncompressed: [u8; 65] = public_key.to_uncompressed_bytes();
-        e.push_str(&hex::encode(uncompressed));
+        if hex::encode_to_slice(uncompressed, &mut hex_buf).is_err() {
+            unreachable!("65 bytes always encode to 130 hex bytes");
+        }
+        engine.input(&hex_buf);
     }
 
-    Sha256Hash::hash(e.as_bytes()).to_byte_array()
+    Sha256Hash::from_engine(engine).to_byte_array()
 }
 
 /// Blind Message
@@ -127,7 +133,7 @@ pub fn construct_proofs(
             "Lengths of promises, rs, and secrets must be equal".to_string(),
         ));
     }
-    let mut proofs = vec![];
+    let mut proofs = Vec::with_capacity(promises.len());
     for ((blinded_signature, r), secret) in promises.into_iter().zip(rs).zip(secrets) {
         let blinded_c: PublicKey = blinded_signature.c;
         let a: PublicKey = keys

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cdk_common::bitcoin::bip32::DerivationPath;
-use cdk_common::database::{validate_kvstore_params, WalletDatabase};
+use cdk_common::database::{validate_kvstore_params, BalanceKeysetFilter, WalletDatabase};
 use cdk_common::mint_url::MintUrl;
 use cdk_common::util::unix_time;
 use cdk_common::wallet::{
@@ -65,6 +65,8 @@ const DATABASE_VERSION: u32 = 6;
 #[derive(Debug, Clone)]
 pub struct WalletRedbDatabase {
     db: Arc<Database>,
+    #[cfg(test)]
+    _temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl WalletRedbDatabase {
@@ -201,7 +203,11 @@ impl WalletRedbDatabase {
 
         let db = Database::create(path)?;
 
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            #[cfg(test)]
+            _temp_dir: None,
+        })
     }
 }
 
@@ -458,11 +464,16 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         mint_url: Option<MintUrl>,
         unit: Option<CurrencyUnit>,
         state: Option<Vec<State>>,
+        keyset_filter: Option<BalanceKeysetFilter>,
     ) -> Result<u64, database::Error> {
-        // For redb, we still need to fetch all proofs and sum them
-        // since redb doesn't have SQL aggregation
-        let proofs = self.get_proofs(mint_url, unit, state, None).await?;
-        Ok(proofs.iter().map(|p| u64::from(p.proof.amount)).sum())
+        cdk_common::database::wallet::get_balance_from_proofs(
+            self,
+            mint_url,
+            unit,
+            state,
+            keyset_filter,
+        )
+        .await
     }
 
     #[instrument(skip(self))]
@@ -724,6 +735,33 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
 
             table
                 .insert(keyset_id.to_string().as_str(), new_counter)
+                .map_err(Error::from)?;
+
+            new_counter
+        };
+        write_txn.commit().map_err(Error::from)?;
+        Ok(new_counter)
+    }
+
+    #[instrument(skip(self), fields(keyset_id = %keyset_id))]
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: &Id,
+        minimum_counter: u32,
+    ) -> Result<u32, database::Error> {
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        let new_counter = {
+            let mut table = write_txn.open_table(KEYSET_COUNTER).map_err(Error::from)?;
+            let keyset_id_str = keyset_id.to_string();
+            let current_counter = table
+                .get(keyset_id_str.as_str())
+                .map_err(Error::from)?
+                .map(|x| x.value())
+                .unwrap_or_default();
+
+            let new_counter = current_counter.max(minimum_counter);
+            table
+                .insert(keyset_id_str.as_str(), new_counter)
                 .map_err(Error::from)?;
 
             new_counter
@@ -1669,17 +1707,20 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
 
 #[cfg(test)]
 mod test {
-    use std::path::PathBuf;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use cdk_common::database::{self, WalletDatabase};
     use cdk_common::{wallet_db_test, Id};
 
     use super::WalletRedbDatabase;
 
-    async fn provide_db(test_id: String) -> WalletRedbDatabase {
-        let path = PathBuf::from(format!("/tmp/cdk-test-{}.redb", test_id));
-        WalletRedbDatabase::new(&path).expect("database")
+    async fn provide_db(_test_id: String) -> WalletRedbDatabase {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let path = temp_dir.path().join("wallet.redb");
+        let mut db = WalletRedbDatabase::new(&path).expect("database");
+        db._temp_dir = Some(Arc::new(temp_dir));
+        db
     }
 
     wallet_db_test!(provide_db);
