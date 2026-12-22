@@ -471,6 +471,8 @@ macro_rules! mint_db_test {
             update_proofs_state_refuses_stale_state,
             update_proofs_state_refuses_partially_stale_state,
             get_mint_quotes_by_ids,
+            lookup_mint_quotes,
+            lookup_mint_quotes_many_keys,
             get_melt_quotes_by_request_lookup_id,
             lock_melt_quote_and_related,
         );

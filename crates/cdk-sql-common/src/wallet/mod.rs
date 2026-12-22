@@ -49,6 +49,68 @@ impl<RM> SQLWalletDatabase<RM>
 where
     RM: SqlBackend + 'static,
 {
+    #[instrument(skip_all)]
+    async fn upsert_mint_quote(
+        &self,
+        quote: MintQuote,
+        update: bool,
+    ) -> Result<bool, database::Error> {
+        let conn = self.pool.acquire().await?;
+
+        let expected_version = quote.version;
+        let new_version = expected_version.wrapping_add(1);
+
+        let rows_affected = query(
+                r#"
+    INSERT INTO mint_quote
+    (id, mint_url, amount, unit, request, state, expiry, secret_key, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
+    VALUES
+    (:id, :mint_url, :amount, :unit, :request, :state, :expiry, :secret_key, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
+    ON CONFLICT(id) DO UPDATE SET
+        mint_url = excluded.mint_url,
+        amount = excluded.amount,
+        unit = excluded.unit,
+        request = excluded.request,
+        state = excluded.state,
+        expiry = excluded.expiry,
+        secret_key = excluded.secret_key,
+        payment_method = excluded.payment_method,
+        amount_issued = excluded.amount_issued,
+        amount_paid = excluded.amount_paid,
+        updated_at = excluded.updated_at,
+        estimated_blocks = excluded.estimated_blocks,
+        version = :new_version,
+        used_by_operation = excluded.used_by_operation
+    WHERE :update AND mint_quote.version = :expected_version
+    ;
+            "#,
+            )?
+            .bind("id", quote.id.to_string())
+            .bind("mint_url", quote.mint_url.to_string())
+            .bind("amount", quote.amount.map(|a| i64::try_from(a.to_u64())).transpose()?)
+            .bind("unit", quote.unit.to_string())
+            .bind("request", quote.request)
+            .bind("state", quote.state.to_string())
+            .bind("expiry", i64::try_from(quote.expiry)?)
+            .bind(
+                "secret_key",
+                quote.secret_key.map(|key| key.to_secret_hex()),
+            )
+            .bind("payment_method", quote.payment_method.to_string())
+            .bind("amount_issued", i64::try_from(quote.amount_issued.to_u64())?)
+            .bind("amount_paid", i64::try_from(quote.amount_paid.to_u64())?)
+            .bind("updated_at", i64::try_from(quote.updated_at)?)
+            .bind("estimated_blocks", quote.estimated_blocks.map(i64::from))
+            .bind("version", i64::from(quote.version))
+            .bind("new_version", i64::from(new_version))
+            .bind("expected_version", i64::from(expected_version))
+            .bind("update", update)
+            .bind("used_by_operation", quote.used_by_operation)
+            .execute(&conn).await?;
+
+        Ok(rows_affected != 0)
+    }
+
     /// Creates a new instance
     pub async fn new<X>(db: X) -> Result<Self, Error>
     where
@@ -1398,63 +1460,41 @@ where
 
     #[instrument(skip_all)]
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), database::Error> {
-        let conn = self.pool.acquire().await?;
-
-        let expected_version = quote.version;
-        let new_version = expected_version.wrapping_add(1);
-
-        let rows_affected = query(
-                r#"
-    INSERT INTO mint_quote
-    (id, mint_url, amount, unit, request, state, expiry, secret_key, payment_method, amount_issued, amount_paid, updated_at, estimated_blocks, version, used_by_operation)
-    VALUES
-    (:id, :mint_url, :amount, :unit, :request, :state, :expiry, :secret_key, :payment_method, :amount_issued, :amount_paid, :updated_at, :estimated_blocks, :version, :used_by_operation)
-    ON CONFLICT(id) DO UPDATE SET
-        mint_url = excluded.mint_url,
-        amount = excluded.amount,
-        unit = excluded.unit,
-        request = excluded.request,
-        state = excluded.state,
-        expiry = excluded.expiry,
-        secret_key = excluded.secret_key,
-        payment_method = excluded.payment_method,
-        amount_issued = excluded.amount_issued,
-        amount_paid = excluded.amount_paid,
-        updated_at = excluded.updated_at,
-        estimated_blocks = excluded.estimated_blocks,
-        version = :new_version,
-        used_by_operation = excluded.used_by_operation
-    WHERE mint_quote.version = :expected_version
-    ;
-            "#,
-            )?
-            .bind("id", quote.id.to_string())
-            .bind("mint_url", quote.mint_url.to_string())
-            .bind("amount", quote.amount.map(|a| i64::try_from(a.to_u64())).transpose()?)
-            .bind("unit", quote.unit.to_string())
-            .bind("request", quote.request)
-            .bind("state", quote.state.to_string())
-            .bind("expiry", i64::try_from(quote.expiry)?)
-            .bind(
-                "secret_key",
-                quote.secret_key.map(|key| key.to_secret_hex()),
-            )
-            .bind("payment_method", quote.payment_method.to_string())
-            .bind("amount_issued", i64::try_from(quote.amount_issued.to_u64())?)
-            .bind("amount_paid", i64::try_from(quote.amount_paid.to_u64())?)
-            .bind("updated_at", i64::try_from(quote.updated_at)?)
-            .bind("estimated_blocks", quote.estimated_blocks.map(i64::from))
-            .bind("version", i64::from(quote.version))
-            .bind("new_version", i64::from(new_version))
-            .bind("expected_version", i64::from(expected_version))
-            .bind("used_by_operation", quote.used_by_operation)
-            .execute(&conn).await?;
-
-        if rows_affected == 0 {
+        if !self.upsert_mint_quote(quote, true).await? {
             return Err(database::Error::ConcurrentUpdate);
         }
-
         Ok(())
+    }
+
+    async fn save_recovered_mint_quote(
+        &self,
+        quote: MintQuote,
+        existing: bool,
+    ) -> Result<bool, database::Error> {
+        if !existing {
+            return self.upsert_mint_quote(quote, false).await;
+        }
+        let conn = self.pool.acquire().await?;
+
+        let changed = query(
+            r#"
+            UPDATE mint_quote SET
+                state = :state, amount_paid = :paid, amount_issued = :issued,
+                updated_at = :updated, secret_key = :key, version = :next_version
+            WHERE id = :id AND version = :version AND used_by_operation IS NULL
+            "#,
+        )?
+        .bind("state", quote.state.to_string())
+        .bind("paid", i64::try_from(quote.amount_paid.to_u64())?)
+        .bind("issued", i64::try_from(quote.amount_issued.to_u64())?)
+        .bind("updated", i64::try_from(quote.updated_at)?)
+        .bind("key", quote.secret_key.map(|key| key.to_secret_hex()))
+        .bind("next_version", i64::from(quote.version.wrapping_add(1)))
+        .bind("id", quote.id)
+        .bind("version", i64::from(quote.version))
+        .execute(&conn)
+        .await?;
+        Ok(changed != 0)
     }
 
     #[instrument(skip(self))]

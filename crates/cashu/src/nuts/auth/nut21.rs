@@ -148,6 +148,8 @@ pub enum RoutePath {
     Wildcard(String),
     /// Mint Quote for a specific payment method
     MintQuote(String),
+    /// Mint quote lookup by lock key for a payment method.
+    MintQuoteLookup(String),
     /// Mint for a specific payment method
     Mint(String),
     /// Melt Quote for a specific payment method
@@ -193,7 +195,12 @@ impl std::str::FromStr for RoutePath {
             _ => {
                 // Try to parse as a payment method route
                 if let Some(method) = s.strip_prefix("/v1/mint/quote/") {
-                    Ok(RoutePath::MintQuote(normalize_payment_method(method)))
+                    match method.strip_suffix("/pubkey") {
+                        Some(method) => {
+                            Ok(RoutePath::MintQuoteLookup(normalize_payment_method(method)))
+                        }
+                        None => Ok(RoutePath::MintQuote(normalize_payment_method(method))),
+                    }
                 } else if let Some(method) = s.strip_prefix("/v1/mint/") {
                     Ok(RoutePath::Mint(normalize_payment_method(method)))
                 } else if let Some(method) = s.strip_prefix("/v1/melt/quote/") {
@@ -248,6 +255,14 @@ impl RoutePath {
             }
             Self::MintQuote(method) => match endpoint {
                 Self::MintQuote(endpoint_method)
+                    if payment_methods_match(method, endpoint_method) =>
+                {
+                    Some(usize::MAX)
+                }
+                _ => None,
+            },
+            Self::MintQuoteLookup(method) => match endpoint {
+                Self::MintQuoteLookup(endpoint_method)
                     if payment_methods_match(method, endpoint_method) =>
                 {
                     Some(usize::MAX)
@@ -357,6 +372,7 @@ impl std::fmt::Display for RoutePath {
         match self {
             RoutePath::Wildcard(prefix) => write!(f, "{}*", prefix),
             RoutePath::MintQuote(method) => write!(f, "/v1/mint/quote/{}", method),
+            RoutePath::MintQuoteLookup(method) => write!(f, "/v1/mint/quote/{method}/pubkey"),
             RoutePath::Mint(method) => write!(f, "/v1/mint/{}", method),
             RoutePath::MeltQuote(method) => write!(f, "/v1/melt/quote/{}", method),
             RoutePath::Melt(method) => write!(f, "/v1/melt/{}", method),

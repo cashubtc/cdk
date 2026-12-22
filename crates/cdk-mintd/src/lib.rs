@@ -2218,8 +2218,8 @@ impl PreparedMintd {
 
                 use crate::config::AuthType;
 
-                // First, remove all existing payment-method-related endpoints from the database
-                // to ensure old payment methods don't persist when configuration changes
+                // Replace payment method rules atomically so other listeners sharing the
+                // auth database continue to see a complete policy.
                 let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
                 let payment_method_endpoints_to_remove: Vec<ProtectedEndpoint> = existing_endpoints
                     .keys()
@@ -2227,6 +2227,7 @@ impl PreparedMintd {
                         matches!(
                             endpoint.path,
                             RoutePath::MintQuote(_)
+                                | RoutePath::MintQuoteLookup(_)
                                 | RoutePath::Mint(_)
                                 | RoutePath::MeltQuote(_)
                                 | RoutePath::Melt(_)
@@ -2235,20 +2236,35 @@ impl PreparedMintd {
                     .cloned()
                     .collect();
 
+                let mut tx = auth_db.begin_transaction().await?;
                 if !payment_method_endpoints_to_remove.is_empty() {
                     tracing::debug!(
                         "Removing {} old payment method endpoints from database",
                         payment_method_endpoints_to_remove.len()
                     );
-                    let mut tx = auth_db.begin_transaction().await?;
                     tx.remove_protected_endpoints(payment_method_endpoints_to_remove)
                         .await?;
-                    tx.commit().await?;
                 }
 
                 // Now add endpoints for current payment methods
-                if !custom_methods.is_empty() {
+                if !custom_methods.is_empty() || !nut04_methods.is_empty() {
                     let mut protected_endpoints = HashMap::new();
+                    let check_mint_quote_auth = match auth_settings.check_mint_quote {
+                        AuthType::Clear => Some(AuthRequired::Clear),
+                        AuthType::Blind => Some(AuthRequired::Blind),
+                        AuthType::None => None,
+                    };
+                    if let Some(auth) = check_mint_quote_auth {
+                        for method in nut04_methods {
+                            protected_endpoints.insert(
+                                ProtectedEndpoint::new(
+                                    Method::Post,
+                                    RoutePath::MintQuoteLookup(method.to_string()),
+                                ),
+                                auth,
+                            );
+                        }
+                    }
 
                     for method_name in &custom_methods {
                         tracing::debug!(
@@ -2258,12 +2274,6 @@ impl PreparedMintd {
 
                         // Determine auth type based on settings
                         let mint_quote_auth = match auth_settings.get_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_mint_quote_auth = match auth_settings.check_mint_quote {
                             AuthType::Clear => Some(AuthRequired::Clear),
                             AuthType::Blind => Some(AuthRequired::Blind),
                             AuthType::None => None,
@@ -2350,13 +2360,11 @@ impl PreparedMintd {
                         }
                     }
 
-                    // Add all custom endpoints in one transaction
                     if !protected_endpoints.is_empty() {
-                        let mut tx = auth_db.begin_transaction().await?;
                         tx.add_protected_endpoints(protected_endpoints).await?;
-                        tx.commit().await?;
                     }
                 }
+                tx.commit().await?;
             }
         }
 

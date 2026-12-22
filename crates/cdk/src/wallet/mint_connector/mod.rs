@@ -147,6 +147,15 @@ pub trait MintConnector: Debug {
         request: MintRequest<String>,
     ) -> Result<MintResponse, Error>;
 
+    /// Look up mint quotes locked to the signed request's keys.
+    async fn post_mint_quotes_by_pubkey(
+        &self,
+        _method: &PaymentMethod,
+        _request: &crate::nuts::nutxx::PostMintQuotesByPubkeyRequest,
+    ) -> Result<crate::wallet::quote_recovery::QuoteLookupPage, Error> {
+        Err(Error::MintQuoteLookupUnsupported)
+    }
+
     /// Batch check mint quote status [NUT-29]
     ///
     /// Checks the status of multiple mint quotes in a single request.

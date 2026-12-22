@@ -1,6 +1,7 @@
 //! Payments
 
 use std::cmp::Reverse;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -2397,6 +2398,277 @@ where
     assert_eq!(quotes[0].as_ref().unwrap().id, quote2.id);
     assert_eq!(quotes[1].as_ref().unwrap().id, quote1.id);
     tx.commit().await.unwrap();
+}
+
+/// Test filtered keyset pagination and method-specific quote projections.
+pub async fn lookup_mint_quotes<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error> + Sync,
+{
+    use cashu::PaymentMethod;
+
+    use crate::mint_quote::MintQuoteResponse;
+
+    let key_a = SecretKey::generate().public_key();
+    let key_b = SecretKey::generate().public_key();
+    let unrelated = SecretKey::generate().public_key();
+    let both = [key_b, key_a];
+    let method = PaymentMethod::BOLT11;
+    let custom = PaymentMethod::Custom("gift_card".into());
+    let id_a = "00000000-0000-0000-0000-000000000001";
+    let id_b = "00000000-0000-0000-0000-000000000002";
+    let id_c = "AA==";
+    let id_d = "AQ==";
+    let fixtures = [
+        (id_a, method.clone(), Some(key_a), 10, 10),
+        (id_b, method.clone(), Some(key_b), 10, 4),
+        (id_c, method.clone(), Some(key_a), 10, 0),
+        (id_d, method.clone(), Some(key_b), 0, 0),
+        ("Ag==", PaymentMethod::BOLT12, Some(key_a), 10, 0),
+        ("Aw==", method.clone(), Some(unrelated), 10, 0),
+        ("BA==", method.clone(), None, 10, 0),
+        (
+            "BQ==",
+            PaymentMethod::Custom("Gift_Card".into()),
+            Some(key_b),
+            10,
+            0,
+        ),
+        (
+            "Bg==",
+            PaymentMethod::Known(KnownMethod::Onchain),
+            Some(key_a),
+            10,
+            0,
+        ),
+    ];
+    let extra = serde_json::json!({"reference": "fixture"});
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    for (id, method, pubkey, paid, issued) in fixtures {
+        let unit = if id == "BQ==" {
+            CurrencyUnit::Usd
+        } else {
+            CurrencyUnit::Sat
+        };
+        let mut quote = tx
+            .add_mint_quote(MintQuote::new(
+                Some(id.parse().unwrap()),
+                unique_string(),
+                unit.clone(),
+                None,
+                1,
+                PaymentIdentifier::CustomId(unique_string()),
+                pubkey,
+                Amount::new(0, unit.clone()),
+                Amount::new(0, unit.clone()),
+                method,
+                0,
+                0,
+                vec![],
+                vec![],
+                Some(extra.clone()),
+            ))
+            .await
+            .unwrap();
+        if paid > 0 {
+            quote
+                .add_payment(Amount::new(paid, unit.clone()), unique_string(), None)
+                .unwrap();
+            if issued > 0 {
+                quote.add_issuance(Amount::new(issued, unit)).unwrap();
+            }
+            tx.update_mint_quote(&mut quote).await.unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+
+    let one = NonZeroUsize::MIN;
+    let large = NonZeroUsize::new(10).unwrap();
+    let page = db
+        .lookup_mint_quotes(&method, &both, true, None, one)
+        .await
+        .unwrap();
+    let MintQuoteResponse::Bolt11(partial) = &page.quotes[0] else {
+        panic!("expected a Bolt11 quote");
+    };
+    assert_eq!(partial.quote.to_string(), id_b);
+    assert_eq!(partial.pubkey, Some(key_b));
+    assert_eq!(partial.amount_paid, Amount::from(10));
+    assert_eq!(partial.amount_issued, Amount::from(4));
+    assert_eq!(partial.expiry, Some(1));
+    assert!(partial.updated_at > 0);
+    assert_eq!(page.next_id.as_deref(), Some(id_b));
+
+    let page = db
+        .lookup_mint_quotes(&method, &both, true, page.next_id.as_deref(), one)
+        .await
+        .unwrap();
+    assert_eq!(page.quotes[0].quote().to_string(), id_c);
+    assert!(page.next_id.is_none());
+
+    let all = db
+        .lookup_mint_quotes(&method, &both, false, None, large)
+        .await
+        .unwrap();
+    let expected = [id_a, id_b, id_c, id_d];
+    assert_eq!(
+        all.quotes
+            .iter()
+            .map(|q| q.quote().to_string())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(all.next_id.is_none());
+    let mut anchor = None;
+    let mut traversed = Vec::new();
+    loop {
+        let page = db
+            .lookup_mint_quotes(&method, &both, false, anchor.as_deref(), one)
+            .await
+            .unwrap();
+        assert_eq!(page.quotes.len(), 1);
+        traversed.push(page.quotes[0].quote().to_string());
+        anchor = page.next_id;
+        if anchor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(traversed, expected);
+
+    for keys in [&[][..], &[unrelated][..]] {
+        let page = db
+            .lookup_mint_quotes(&PaymentMethod::BOLT12, keys, false, None, one)
+            .await
+            .unwrap();
+        assert!(page.quotes.is_empty());
+        assert!(page.next_id.is_none());
+    }
+    let bolt12 = db
+        .lookup_mint_quotes(&PaymentMethod::BOLT12, &both, true, None, one)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bolt12.quotes.as_slice(),
+        [MintQuoteResponse::Bolt12(_)]
+    ));
+    let onchain = db
+        .lookup_mint_quotes(
+            &PaymentMethod::Known(KnownMethod::Onchain),
+            &both,
+            true,
+            None,
+            one,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(onchain.quotes.as_slice(), [MintQuoteResponse::Onchain(q)] if q.pubkey == key_a)
+    );
+    let custom = db
+        .lookup_mint_quotes(&custom, &both, true, None, one)
+        .await
+        .unwrap();
+    assert!(
+        matches!(custom.quotes.as_slice(), [MintQuoteResponse::Custom { response, .. }] if response.extra == extra && response.unit == Some(CurrencyUnit::Usd))
+    );
+
+    let id = id_b.parse().unwrap();
+    let before = db.get_mint_quote(&id).await.unwrap().unwrap();
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut quote = tx.get_mint_quote(&id).await.unwrap().unwrap();
+    quote
+        .add_issuance(Amount::new(6, CurrencyUnit::Sat))
+        .unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+    tx.commit().await.unwrap();
+    let page = db
+        .lookup_mint_quotes(&method, &both, true, Some(id_b), one)
+        .await
+        .unwrap();
+    assert_eq!(page.quotes[0].quote().to_string(), id_c);
+    let page = db
+        .lookup_mint_quotes(&method, &both, false, Some(id_a), one)
+        .await
+        .unwrap();
+    assert_eq!(page.quotes[0].quote(), &id);
+    let after = db.get_mint_quote(&id).await.unwrap().unwrap();
+    assert_eq!(after.amount_issued().value(), 10);
+    assert_eq!(before.payments, after.payments);
+    assert_eq!(before.issuance.len() + 1, after.issuance.len());
+    assert!(after.updated_at() > before.updated_at());
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut earlier = tx
+        .get_mint_quote(&id_a.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    earlier
+        .add_payment(Amount::new(3, CurrencyUnit::Sat), unique_string(), None)
+        .unwrap();
+    tx.update_mint_quote(&mut earlier).await.unwrap();
+    tx.commit().await.unwrap();
+    let continuation = db
+        .lookup_mint_quotes(&method, &both, true, Some(id_b), large)
+        .await
+        .unwrap();
+    assert_eq!(continuation.quotes[0].quote().to_string(), id_c);
+    assert_eq!(continuation.quotes.len(), 1);
+    let fresh = db
+        .lookup_mint_quotes(&method, &both, true, None, one)
+        .await
+        .unwrap();
+    assert_eq!(fresh.quotes[0].quote().to_string(), id_a);
+    assert_eq!(fresh.next_id.as_deref(), Some(id_a));
+}
+
+/// Test that lookup batches spanning a compound SELECT group keep global order.
+pub async fn lookup_mint_quotes_many_keys<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error> + Sync,
+{
+    let mut keys = (1..=501)
+        .map(|i| {
+            SecretKey::from_hex(format!("{i:064x}"))
+                .unwrap()
+                .public_key()
+        })
+        .collect::<Vec<_>>();
+    let method = cashu::PaymentMethod::BOLT11;
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut ids = Vec::new();
+    for key in [keys[500], keys[0]] {
+        let quote = MintQuote::new(
+            None,
+            unique_string(),
+            CurrencyUnit::Sat,
+            None,
+            0,
+            PaymentIdentifier::CustomId(unique_string()),
+            Some(key),
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            method.clone(),
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+        ids.push(quote.id.to_string());
+        tx.add_mint_quote(quote).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    ids.sort();
+    for _ in 0..2 {
+        let page = db
+            .lookup_mint_quotes(&method, &keys, false, None, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(page.quotes[0].quote().to_string(), ids[0]);
+        assert_eq!(page.next_id.as_deref(), Some(ids[0].as_str()));
+        keys.reverse();
+    }
 }
 
 /// A mint quote with no payments, already stored in the database.

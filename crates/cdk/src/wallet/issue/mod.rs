@@ -186,7 +186,7 @@ fn local_mint_quote_amount(method: &PaymentMethod, amount: Option<Amount>) -> Op
     }
 }
 
-fn mint_quote_response_amount(response: &MintQuoteResponse<String>) -> Option<Amount> {
+pub(super) fn mint_quote_response_amount(response: &MintQuoteResponse<String>) -> Option<Amount> {
     match response {
         MintQuoteResponse::Bolt11(r) => r.amount,
         MintQuoteResponse::Bolt12(r) => r.amount,

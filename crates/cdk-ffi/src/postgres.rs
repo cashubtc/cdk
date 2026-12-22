@@ -16,6 +16,12 @@ pub struct WalletPostgresDatabase {
     _runtime: crate::runtime::RuntimeGuard,
 }
 
+impl WalletPostgresDatabase {
+    pub(crate) fn recovery_database(&self) -> crate::database::RecoveryWalletDatabase {
+        Arc::new(self.inner.inner().clone())
+    }
+}
+
 #[uniffi::export]
 impl WalletPostgresDatabase {
     /// Create a new Postgres-backed wallet database

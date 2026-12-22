@@ -1,16 +1,18 @@
 //! Quotes database implementation
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use cdk_common::database::mint::{Acquired, LockedMeltQuotes};
+use cdk_common::database::mint::{Acquired, LockedMeltQuotes, MintQuoteLookupPage};
 use cdk_common::database::{
     self, ConversionError, Error, MintQuotesDatabase, MintQuotesTransaction,
 };
 use cdk_common::mint::{
     self, IncomingPayment, Issuance, MeltPaymentRequest, MeltQuote, MintQuote, Operation,
 };
+use cdk_common::mint_quote::MintQuoteResponse;
 use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
 use cdk_common::payment::PaymentIdentifier;
 use cdk_common::quote_id::QuoteId;
@@ -27,7 +29,8 @@ use tracing::instrument;
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::common::column_as_point;
 use crate::database::{DatabaseExecutor, SqlBackend};
-use crate::stmt::{query, Column};
+use crate::stmt::{query, Column, Statement};
+use crate::value::Value;
 use crate::{
     column_as_nullable_number, column_as_nullable_string, column_as_number, column_as_string,
     unpack_into,
@@ -1484,6 +1487,77 @@ where
     }
 }
 
+fn mint_quote_lookup_statement(
+    driver: &str,
+    method: &PaymentMethod,
+    pubkeys: &[PublicKey],
+    only_mintable: bool,
+    after: Option<&str>,
+    limit: i64,
+) -> Statement {
+    let (collation, marker) = if driver == "postgres" {
+        ("C", '$')
+    } else {
+        ("BINARY", '?')
+    };
+    let ordered_id = format!(r#"id COLLATE "{collation}""#);
+    let mut values = vec![
+        Value::from(method.as_str().to_ascii_lowercase()),
+        limit.into(),
+    ];
+    let seek = if let Some(after) = after {
+        values.push(after.to_string().into());
+        format!("AND {ordered_id} > {marker}3")
+    } else {
+        String::new()
+    };
+    let mintable = if only_mintable {
+        "AND amount_paid > amount_issued"
+    } else {
+        ""
+    };
+
+    // Seek in each key's index range before sorting the combined page.
+    // Group the branches to fit SQLite's 500-term compound SELECT limit.
+    let ranges = pubkeys
+        .chunks(500)
+        .map(|keys| {
+            let ranges = keys
+                .iter()
+                .map(|key| {
+                    values.push(key.to_string().into());
+                    let param = values.len();
+                    format!(
+                        r#"SELECT id FROM (
+                            SELECT id FROM mint_quote
+                            WHERE lower(payment_method COLLATE "{collation}") = {marker}1
+                              AND lower(pubkey) = {marker}{param}
+                              AND pubkey IS NOT NULL {seek} {mintable}
+                            ORDER BY {ordered_id} LIMIT {marker}2
+                        ) AS key_range"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
+            format!("SELECT id FROM ({ranges}) AS key_group")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+
+    Statement::from_positional(
+        format!(
+            "WITH candidates AS ({ranges}),
+                  page AS (SELECT id FROM candidates ORDER BY {ordered_id} LIMIT {marker}2)
+             SELECT q.id, q.amount, q.unit, q.request, q.expiry, q.request_lookup_id,
+                    q.pubkey, q.created_time, q.amount_paid, q.amount_issued, q.updated_at,
+                    q.last_checked, q.payment_method, q.request_lookup_id_kind, q.extra_json
+             FROM page JOIN mint_quote q ON q.id = page.id
+             ORDER BY q.{ordered_id}"
+        ),
+        values,
+    )
+}
+
 #[async_trait]
 impl<RM> MintQuotesDatabase for SQLMintDatabase<RM>
 where
@@ -1540,6 +1614,52 @@ where
     ) -> Result<Vec<Option<MintQuote>>, Self::Err> {
         let conn = self.pool.acquire().await?;
         get_mint_quotes_inner(&conn, quote_ids, false).await
+    }
+
+    fn supports_mint_quote_lookup(&self) -> bool {
+        true
+    }
+
+    async fn lookup_mint_quotes(
+        &self,
+        method: &PaymentMethod,
+        pubkeys: &[PublicKey],
+        only_mintable: bool,
+        after: Option<&str>,
+        page_size: NonZeroUsize,
+    ) -> Result<MintQuoteLookupPage, Self::Err> {
+        if pubkeys.is_empty() {
+            return Ok(MintQuoteLookupPage::default());
+        }
+
+        let limit = i64::try_from(page_size.get())?
+            .checked_add(1)
+            .ok_or_else(|| Error::Internal("Mint quote page size is too large".to_string()))?;
+        let statement = mint_quote_lookup_statement(
+            RM::Connection::name(),
+            method,
+            pubkeys,
+            only_mintable,
+            after,
+            limit,
+        );
+        let conn = self.pool.acquire().await?;
+        let mut rows = statement.fetch_all(&conn).await?;
+        let next_id = if rows.len() > page_size.get() {
+            rows.pop();
+            Some(column_as_string!(&rows[page_size.get() - 1][0]))
+        } else {
+            None
+        };
+        let quotes = rows
+            .into_iter()
+            .map(|row| {
+                let quote = sql_row_to_mint_quote(row, vec![], vec![])?;
+                MintQuoteResponse::try_from(quote).map_err(|error| Error::Database(Box::new(error)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(MintQuoteLookupPage { quotes, next_id })
     }
 
     async fn get_mint_quote_by_request(

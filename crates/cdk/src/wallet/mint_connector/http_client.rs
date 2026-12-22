@@ -771,6 +771,56 @@ where
             .await
     }
 
+    #[instrument(skip_all)]
+    async fn post_mint_quotes_by_pubkey(
+        &self,
+        method: &PaymentMethod,
+        request: &crate::nuts::nutxx::PostMintQuotesByPubkeyRequest,
+    ) -> Result<crate::wallet::quote_recovery::QuoteLookupPage, Error> {
+        use crate::wallet::quote_recovery::{decode_lookup_page, MAX_LOOKUP_PAGE_BYTES};
+
+        let method = PaymentMethod::from(payment_method_path_segment(method)?);
+        let name = method.as_str();
+        let url = self
+            .mint_url
+            .join_paths(&["v1", "mint", "quote", name, "pubkey"])?;
+        if serde_json::to_vec(request)?.len() > 16 * 1024 {
+            return Err(crate::nuts::nutxx::Error::InvalidRequest.into());
+        }
+        let auth = self
+            .get_auth_token(Method::Post, RoutePath::MintQuoteLookup(name.to_owned()))
+            .await?;
+        let response = self
+            .transport
+            .http_post(url, auth, request)
+            .await
+            .map_err(Self::map_http_error)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(Self::map_http_error)?;
+        if body.len() > MAX_LOOKUP_PAGE_BYTES {
+            return Err(Error::InvalidMintQuoteLookupPage);
+        }
+        if !(200..300).contains(&status) {
+            let error: ErrorResponse = serde_json::from_slice(&body).map_err(|_| {
+                Error::HttpError(Some(status), "Mint quote lookup failed".to_owned())
+            })?;
+            return match error.detail.as_str() {
+                "Invalid or expired mint quote lookup cursor" => {
+                    Err(Error::InvalidMintQuoteLookupCursor)
+                }
+                "Mint quote lookup timestamp outside the 300-second window" => {
+                    Err(crate::nuts::nutxx::Error::TimestampOutsideWindow.into())
+                }
+                _ => Err(error.into()),
+            };
+        }
+        decode_lookup_page(
+            &method,
+            &body,
+            request.limit.map_or(100, |limit| limit.get().min(100)) as usize,
+        )
+    }
+
     /// Batch check mint quote status [NUT-29]
     #[instrument(skip(self, request), fields(mint_url = %self.mint_url))]
     async fn post_batch_check_mint_quote_status(

@@ -450,6 +450,37 @@ impl From<Nut29Settings> for cdk::nuts::nut29::Settings {
     }
 }
 
+/// FFI-compatible NUT-XX mint quote lookup settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct NutXXSettings {
+    /// Whether the mint serves the lookup endpoint.
+    pub supported: bool,
+    /// Maximum number of lock keys in a request.
+    pub max_pubkeys: u16,
+    /// Maximum number of quotes per page.
+    pub max_page_size: u64,
+}
+
+impl From<cdk::nuts::nutxx::Settings> for NutXXSettings {
+    fn from(settings: cdk::nuts::nutxx::Settings) -> Self {
+        Self {
+            supported: settings.supported,
+            max_pubkeys: settings.max_pubkeys,
+            max_page_size: settings.max_page_size,
+        }
+    }
+}
+
+impl From<NutXXSettings> for cdk::nuts::nutxx::Settings {
+    fn from(settings: NutXXSettings) -> Self {
+        Self {
+            supported: settings.supported,
+            max_pubkeys: settings.max_pubkeys,
+            max_page_size: settings.max_page_size,
+        }
+    }
+}
+
 impl From<cdk::nuts::ProtectedEndpoint> for ProtectedEndpoint {
     fn from(endpoint: cdk::nuts::ProtectedEndpoint) -> Self {
         Self {
@@ -518,6 +549,9 @@ pub struct Nuts {
     pub nut22: Option<BlindAuthSettings>,
     /// NUT29 Settings - Batch minting
     pub nut29: Nut29Settings,
+    /// NUT-XX settings for mint quote lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nutxx: Option<NutXXSettings>,
     /// Supported currency units for minting
     pub mint_units: Vec<CurrencyUnit>,
     /// Supported currency units for melting
@@ -552,6 +586,7 @@ impl From<cdk::nuts::Nuts> for Nuts {
             nut21: nuts.nut21.map(Into::into),
             nut22: nuts.nut22.map(Into::into),
             nut29: nuts.nut29.into(),
+            nutxx: nuts.nutxx.map(Into::into),
             mint_units,
             melt_units,
         }
@@ -596,6 +631,7 @@ impl TryFrom<Nuts> for cdk::nuts::Nuts {
             nut21: n.nut21.map(|s| s.try_into()).transpose()?,
             nut22: n.nut22.map(|s| s.try_into()).transpose()?,
             nut29: n.nut29.into(),
+            nutxx: n.nutxx.map(Into::into),
         })
     }
 }
@@ -784,6 +820,7 @@ mod tests {
                 )],
             }),
             nut29: Default::default(),
+            nutxx: None,
         }
     }
 
@@ -927,6 +964,7 @@ mod tests {
             nut21: None,
             nut22: None,
             nut29: Default::default(),
+            nutxx: None,
         };
 
         let ffi_nuts: Nuts = cdk_nuts.into();
@@ -959,6 +997,7 @@ mod tests {
             nut21: None,
             nut22: None,
             nut29: Default::default(),
+            nutxx: None,
             mint_units: vec![],
             melt_units: vec![],
             nut10_leaves: vec![],
@@ -1123,6 +1162,7 @@ mod tests {
                     }],
                 }),
                 nut29: Nut29Settings::default(),
+                nutxx: None,
                 mint_units: vec![],
                 melt_units: vec![],
                 nut10_leaves: vec![],
@@ -1138,6 +1178,21 @@ mod tests {
 
         let result = cdk::nuts::MintInfo::try_from(ffi_mint_info);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn quote_lookup_settings_round_trip() {
+        let settings = cdk::nuts::nutxx::Settings {
+            supported: true,
+            max_pubkeys: 50,
+            max_page_size: 100,
+        };
+        let mut cdk_nuts = create_sample_cdk_nuts();
+        cdk_nuts.nutxx = Some(settings);
+        let ffi: Nuts = cdk_nuts.into();
+        let decoded = decode_nuts(ffi.to_json().unwrap()).unwrap();
+        let cdk_nuts: cdk::nuts::Nuts = decoded.try_into().unwrap();
+        assert_eq!(cdk_nuts.nutxx, Some(settings));
     }
 
     #[test]
@@ -1162,5 +1217,6 @@ mod tests {
         let decoded = decode_nuts(legacy_json.to_string()).expect("legacy nuts json should decode");
         assert!(decoded.nut10_supported);
         assert!(decoded.nut10_leaves.is_empty());
+        assert!(decoded.nutxx.is_none());
     }
 }

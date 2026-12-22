@@ -21,6 +21,7 @@ pub mod pay_request;
 pub mod pending_mints;
 pub mod pending_send_token;
 pub mod receive;
+pub mod recover_mint_quotes;
 pub mod resolve;
 pub mod restore;
 pub mod send;

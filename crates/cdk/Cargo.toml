@@ -22,7 +22,7 @@ wallet = [
 nostr = ["wallet", "dep:nostr", "dep:nostr-sdk", "cdk-common/nostr"]
 npubcash = ["wallet", "nostr", "dep:cdk-nostr", "cdk-nostr/npubcash"]
 nwc = ["wallet", "nostr", "dep:cdk-nostr", "cdk-nostr/nwc"]
-mint = ["dep:futures", "cdk-common/mint", "cdk-common/http", "cdk-signatory"]
+mint = ["dep:futures", "dep:ring", "cdk-common/mint", "cdk-common/http", "cdk-signatory"]
 bip353 = ["wallet", "cdk-common/bip353", "cdk-http-client?/bip353"]
 bench = []
 http_subscription = []
@@ -66,6 +66,7 @@ tokio = { workspace = true, features = [
     "sync",
 ] }
 getrandom = { version = "0.4" }
+ring = { version = "0.17.14", optional = true }
 cdk-signatory = { workspace = true, features = ["grpc"], optional = true }
 # Tor dependencies (optional; enabled by feature "tor")
 rustls = { workspace = true, optional = true }

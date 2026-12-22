@@ -956,6 +956,43 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
     }
 
     #[instrument(skip_all)]
+    async fn save_recovered_mint_quote(
+        &self,
+        mut quote: MintQuote,
+        existing: bool,
+    ) -> Result<bool, database::Error> {
+        let tx = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = tx.open_table(MINT_QUOTES_TABLE).map_err(Error::from)?;
+            let current = table
+                .get(quote.id.as_str())
+                .map_err(Error::from)?
+                .map(|row| serde_json::from_str::<MintQuote>(row.value()))
+                .transpose()
+                .map_err(Error::from)?;
+            match current {
+                None if !existing => {}
+                Some(current)
+                    if existing
+                        && current.version == quote.version
+                        && current.used_by_operation.is_none() =>
+                {
+                    quote.version = quote.version.wrapping_add(1);
+                }
+                _ => return Ok(false),
+            }
+            table
+                .insert(
+                    quote.id.as_str(),
+                    serde_json::to_string(&quote).map_err(Error::from)?.as_str(),
+                )
+                .map_err(Error::from)?;
+        }
+        tx.commit().map_err(Error::from)?;
+        Ok(true)
+    }
+
+    #[instrument(skip_all)]
     async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), database::Error> {
         let write_txn = self.db.begin_write().map_err(Error::from)?;
         {

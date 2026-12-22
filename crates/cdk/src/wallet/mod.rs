@@ -63,6 +63,8 @@ pub mod nwc;
 mod p2pk;
 pub mod payment_request;
 mod proofs;
+/// Recover locked mint quotes from an explicit seed counter range.
+pub mod quote_recovery;
 mod receive;
 mod reclaim;
 mod recovery;

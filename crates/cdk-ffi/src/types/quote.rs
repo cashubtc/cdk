@@ -946,3 +946,114 @@ mod tests {
         assert!(encode_melt_quote(decoded).unwrap().contains(preimage));
     }
 }
+
+/// Options for inspecting or importing locked mint quotes.
+#[derive(Debug, uniffi::Record)]
+pub struct QuoteRecoveryRequest {
+    /// Payment method to query.
+    pub method: PaymentMethod,
+    /// Inclusive starting counter.
+    pub from_counter: u64,
+    /// Exclusive ending counter.
+    pub to_counter: u64,
+    /// Historical compressed identity for NUT-13 type 0x04. Omit for NUT-20 BIP32.
+    pub historical_mint_identity: Option<String>,
+    /// Maximum number of keys per request.
+    pub batch_size: Option<u64>,
+    /// Maximum number of quotes per response.
+    pub page_size: Option<u64>,
+    /// Filter out quotes with no remaining paid value.
+    pub only_mintable: bool,
+    /// Save verified quotes with their recovered keys.
+    pub import: bool,
+}
+
+impl TryFrom<QuoteRecoveryRequest> for cdk::wallet::quote_recovery::QuoteRecoveryRequest {
+    type Error = FfiError;
+
+    fn try_from(request: QuoteRecoveryRequest) -> Result<Self, Self::Error> {
+        use cdk::wallet::quote_recovery::QuoteKeyDerivation;
+        let nonzero = |value: Option<u64>| {
+            value
+                .map(|value| {
+                    std::num::NonZeroU64::new(value)
+                        .ok_or_else(|| FfiError::internal("Quote recovery limits must be positive"))
+                })
+                .transpose()
+        };
+        let derivation = match request.historical_mint_identity {
+            Some(identity) => QuoteKeyDerivation::Nut13(
+                cdk::nuts::PublicKey::from_hex(&identity).map_err(FfiError::internal)?,
+            ),
+            None => QuoteKeyDerivation::Nut20,
+        };
+        Ok(Self {
+            method: request.method.into(),
+            counters: request.from_counter..request.to_counter,
+            derivation,
+            batch_size: nonzero(request.batch_size)?,
+            page_size: nonzero(request.page_size)?,
+            only_mintable: request.only_mintable,
+            import: request.import,
+            cancellation: None,
+        })
+    }
+}
+
+/// One verified match in a quote recovery scan.
+#[derive(Debug, uniffi::Record)]
+pub struct RecoveredMintQuote {
+    /// Mint quote ID.
+    pub id: String,
+    /// Counter corresponding to the quote lock.
+    pub counter: u64,
+    /// Paid amount.
+    pub amount_paid: Amount,
+    /// Issued amount.
+    pub amount_issued: Amount,
+    /// Timestamp of the reported accounting.
+    pub updated_at: u64,
+    /// Whether the match was imported.
+    pub imported: bool,
+}
+
+/// Progress through the requested range and any verified matches.
+#[derive(Debug, uniffi::Record)]
+pub struct QuoteRecoveryReport {
+    /// Scan's original starting counter.
+    pub from_counter: u64,
+    /// First counter whose full page traversal is incomplete.
+    pub next_counter: u64,
+    /// Scan's requested exclusive end.
+    pub to_counter: u64,
+    /// NUT-13 identity scope examined, if supplied.
+    pub derivation_identity: Option<String>,
+    /// Verified matches in the wallet's unit.
+    pub quotes: Vec<RecoveredMintQuote>,
+    /// Cause of incomplete traversal, if any.
+    pub stopped: Option<String>,
+}
+
+impl From<cdk::wallet::quote_recovery::QuoteRecoveryReport> for QuoteRecoveryReport {
+    fn from(report: cdk::wallet::quote_recovery::QuoteRecoveryReport) -> Self {
+        Self {
+            from_counter: report.from_counter,
+            next_counter: report.next_counter,
+            to_counter: report.to_counter,
+            derivation_identity: report.derivation_identity.map(|key| key.to_string()),
+            quotes: report
+                .quotes
+                .into_iter()
+                .map(|quote| RecoveredMintQuote {
+                    id: quote.id,
+                    counter: quote.counter,
+                    amount_paid: quote.amount_paid.into(),
+                    amount_issued: quote.amount_issued.into(),
+                    updated_at: quote.updated_at,
+                    imported: quote.imported,
+                })
+                .collect(),
+            stopped: report.stopped,
+        }
+    }
+}

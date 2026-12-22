@@ -71,7 +71,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["WebSocket", "Event", "EventTarget", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType", "Request", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Headers"] }
+web-sys = { version = "0.3", features = ["WebSocket", "Event", "EventTarget", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType", "Request", "RequestInit", "RequestRedirect", "Response", "ResponseType", "Headers", "ReadableStream", "ReadableStreamDefaultReader"] }
 js-sys = "0.3"
 futures-channel = "0.3"
 uuid = { workspace = true, features = ["js"] }

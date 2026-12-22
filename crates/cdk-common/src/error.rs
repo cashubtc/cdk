@@ -401,6 +401,18 @@ pub enum Error {
         /// Maximum allowed batch size
         max: usize,
     },
+    /// Mint quote lookup request validation failed.
+    #[error(transparent)]
+    QuoteLookup(cashu::nuts::nutxx::Error),
+    /// The mint quote lookup cursor is invalid or expired.
+    #[error("Invalid or expired mint quote lookup cursor")]
+    InvalidMintQuoteLookupCursor,
+    /// This mint or connector does not support quote lookup.
+    #[error("Mint quote lookup is unsupported")]
+    MintQuoteLookupUnsupported,
+    /// The mint returned an invalid lookup page.
+    #[error("Invalid mint quote lookup page")]
+    InvalidMintQuoteLookupPage,
     /// Proof content too large (secret or witness exceeds max length)
     #[error("Proof content too large: {actual} bytes, max {max}")]
     ProofContentTooLarge {
@@ -787,6 +799,41 @@ mod tests {
     }
 
     #[test]
+    fn quote_lookup_batch_limit_uses_cashu_code_11017() {
+        let error = Error::from(cashu::nuts::nutxx::Error::BatchSizeExceeded { actual: 3, max: 2 });
+        assert!(matches!(
+            error,
+            Error::BatchSizeExceeded { actual: 3, max: 2 }
+        ));
+        let response = serde_json::to_value(ErrorResponse::from(error)).unwrap();
+        assert_eq!(response["code"], 11017);
+    }
+
+    #[test]
+    fn quote_lookup_timestamp_error_details_are_distinct() {
+        use cashu::nuts::nutxx::Error as LookupError;
+
+        for (error, detail) in [
+            (
+                LookupError::MissingTimestamp,
+                "Missing mint quote lookup timestamp",
+            ),
+            (
+                LookupError::InvalidTimestamp,
+                "Invalid mint quote lookup timestamp",
+            ),
+            (
+                LookupError::TimestampOutsideWindow,
+                "Mint quote lookup timestamp outside the 300-second window",
+            ),
+        ] {
+            let error = Error::from(error);
+            assert!(error.is_definitive_failure());
+            assert_eq!(ErrorResponse::from(error).detail, detail);
+        }
+    }
+
+    #[test]
     fn busy_is_a_generic_error_response() {
         // No NUT defines a code for a mint at capacity, so it is reported like
         // any other error (NUT-00: HTTP 400 with a JSON body).
@@ -863,6 +910,10 @@ impl Error {
             | Self::MaxOutputsExceeded { .. }
             | Self::DuplicateQuoteIds
             | Self::BatchSizeExceeded { .. }
+            | Self::QuoteLookup(_)
+            | Self::InvalidMintQuoteLookupCursor
+            | Self::MintQuoteLookupUnsupported
+            | Self::InvalidMintQuoteLookupPage
             | Self::MultipleUnits
             | Self::UnitMismatch
             | Self::SigAllUsedInMelt
@@ -992,6 +1043,17 @@ impl Error {
 
             // Catch-all
             _ => false,
+        }
+    }
+}
+
+impl From<cashu::nuts::nutxx::Error> for Error {
+    fn from(error: cashu::nuts::nutxx::Error) -> Self {
+        match error {
+            cashu::nuts::nutxx::Error::BatchSizeExceeded { actual, max } => {
+                Self::BatchSizeExceeded { actual, max }
+            }
+            error => Self::QuoteLookup(error),
         }
     }
 }
