@@ -731,7 +731,9 @@ async fn test_receive_externally_spent_token_recovery_marks_failed() -> Result<(
     let operation = &report.operations[0];
     assert_eq!(operation.outcome, RecoveryOutcome::SpentElsewhere);
     assert_eq!(operation.token.as_deref(), Some(token_str.as_str()));
-    assert_eq!(operation.input_ys, pending_txs[0].ys);
+    let mut expected_ys = pending_txs[0].ys.clone();
+    expected_ys.sort();
+    assert_eq!(operation.input_ys, expected_ys);
     assert_eq!(Some(operation.operation_id), pending_txs[0].saga_id);
 
     assert_eq!(victim.total_balance().await?, Amount::ZERO);

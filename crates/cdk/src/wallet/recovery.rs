@@ -112,8 +112,8 @@ pub struct RecoveredOperation {
     ///
     /// The token may still be spendable, so treat it as a secret.
     pub token: Option<String>,
-    /// For receives, the Ys of the input proofs. Empty for other operations
-    /// and when the wallet no longer has a record of the inputs.
+    /// For receives, the Ys of the input proofs, sorted. Empty for other
+    /// operations and when the wallet no longer has a record of the inputs.
     pub input_ys: Vec<PublicKey>,
     /// Outcome of the recovery
     pub outcome: RecoveryOutcome,
@@ -447,16 +447,19 @@ impl Wallet {
         saga_id: &uuid::Uuid,
     ) -> Result<Vec<PublicKey>, Error> {
         let pending_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
-        if !pending_proofs.is_empty() {
-            return Ok(pending_proofs.into_iter().map(|proof| proof.y).collect());
-        }
-
-        Ok(self
-            .localstore
-            .get_transaction(TransactionId::from_saga_id(*saga_id))
-            .await?
-            .map(|transaction| transaction.ys)
-            .unwrap_or_default())
+        // Stores return reserved proofs in different orders (redb by Y,
+        // SQLite by insertion), so sort to keep the report independent of it.
+        let mut ys: Vec<PublicKey> = if pending_proofs.is_empty() {
+            self.localstore
+                .get_transaction(TransactionId::from_saga_id(*saga_id))
+                .await?
+                .map(|transaction| transaction.ys)
+                .unwrap_or_default()
+        } else {
+            pending_proofs.into_iter().map(|proof| proof.y).collect()
+        };
+        ys.sort();
+        Ok(ys)
     }
 
     /// Token and input Ys that identify a saga in the recovery report.
