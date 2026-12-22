@@ -1,6 +1,7 @@
 //! CDK Database
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 
 use async_trait::async_trait;
@@ -11,9 +12,10 @@ use super::{DbTransactionFinalizer, Error};
 use crate::mint::{
     self, MeltQuote, MintKeySetInfo, MintQuote as MintMintQuote, Operation, ProofsWithState,
 };
+use crate::mint_quote::MintQuoteResponse;
 use crate::nuts::{
-    BlindSignature, BlindedMessage, CurrencyUnit, DhkePoint, Id, MeltQuoteState, Proof, ProofId,
-    Proofs, State,
+    BlindSignature, BlindedMessage, CurrencyUnit, DhkePoint, Id, MeltQuoteState, PaymentMethod,
+    Proof, ProofId, Proofs, PublicKey, State,
 };
 use crate::payment::PaymentIdentifier;
 
@@ -434,6 +436,15 @@ pub trait QuotesTransaction {
     ) -> Result<Option<Acquired<MintMintQuote>>, Self::Err>;
 }
 
+/// A read-only page of mint quotes matched by lock key.
+#[derive(Debug, Default)]
+pub struct MintQuoteLookupPage {
+    /// Method-specific quotes in ascending stored ID order.
+    pub quotes: Vec<MintQuoteResponse<QuoteId>>,
+    /// Stored ID of the last returned quote when another matching quote exists.
+    pub next_id: Option<String>,
+}
+
 /// Mint Quote Database trait
 #[async_trait]
 pub trait QuotesDatabase {
@@ -461,6 +472,27 @@ pub trait QuotesDatabase {
         &self,
         quote_ids: &[QuoteId],
     ) -> Result<Vec<Option<MintMintQuote>>, Self::Err>;
+
+    /// Whether this store implements mint quote lookup pages.
+    fn supports_mint_quote_lookup(&self) -> bool {
+        false
+    }
+
+    /// Read a page for distinct authenticated quote lock keys of one payment method.
+    ///
+    /// The optional anchor is the previous page's stored ID and is exclusive.
+    /// When `only_mintable` is set, select quotes with a positive paid remainder
+    /// before applying the page size.
+    async fn lookup_mint_quotes(
+        &self,
+        _method: &PaymentMethod,
+        _pubkeys: &[PublicKey],
+        _only_mintable: bool,
+        _after: Option<&str>,
+        _page_size: NonZeroUsize,
+    ) -> Result<MintQuoteLookupPage, Self::Err> {
+        Err(Error::Internal("Mint quote lookup is unsupported".to_string()).into())
+    }
 
     /// Get all [`MintMintQuote`]s
     async fn get_mint_quote_by_request(

@@ -42,6 +42,7 @@ mod melt;
 mod nutroot;
 mod payment_backend;
 mod proofs;
+mod quote_lookup;
 mod saga_recovery;
 mod server;
 mod start_up_check;
@@ -118,6 +119,7 @@ pub struct Mint {
     /// Runs the mint's own CPU-heavy checks (spending-condition witnesses),
     /// which need no signatory keys, off the async workers.
     work_pool: Arc<WorkPool>,
+    quote_lookup: Option<quote_lookup::MintQuoteLookup>,
 }
 
 impl std::fmt::Debug for Mint {
@@ -437,6 +439,7 @@ impl Mint {
             }
         }
 
+        let quote_lookup = quote_lookup::MintQuoteLookup::load(&localstore).await?;
         let payment_processors = Arc::new(payment_processors);
         let connections = tasks::Operations::new();
 
@@ -471,6 +474,7 @@ impl Mint {
             keyset_rotation: None,
             operations: tasks::Operations::new(),
             connections,
+            quote_lookup,
             max_inputs,
             max_outputs,
         })
@@ -1160,6 +1164,10 @@ impl Mint {
         // the endpoints actually enforce. One figure for both, so a wallet respecting it trips
         // neither cap.
         mint_info.max_array_length = Some(self.max_inputs.min(self.max_outputs) as u64);
+        mint_info.nuts.nutxx = self
+            .quote_lookup
+            .as_ref()
+            .and_then(|_| quote_lookup::MintQuoteLookup::settings(&mint_info));
 
         // A mint with v3 keysets implements nutroot secrets with every core
         // leaf and lists them (NUT-10). Without v3 keysets the setting is

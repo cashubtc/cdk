@@ -199,8 +199,8 @@ where
         &mut self,
         protected_endpoints: HashMap<ProtectedEndpoint, AuthRequired>,
     ) -> Result<(), database::Error> {
-        for (endpoint, auth) in protected_endpoints.iter() {
-            if let Err(err) = query(
+        for (endpoint, auth) in protected_endpoints {
+            query(
                 r#"
                  INSERT INTO protected_endpoints
                  (endpoint, auth)
@@ -209,20 +209,15 @@ where
                  auth = EXCLUDED.auth;
                  "#,
             )?
-            .bind("endpoint", serde_json::to_string(endpoint)?)
-            .bind("auth", serde_json::to_string(auth)?)
+            .bind("endpoint", serde_json::to_string(&endpoint)?)
+            .bind("auth", serde_json::to_string(&auth)?)
             .execute(&self.inner)
-            .await
-            {
-                tracing::debug!(
-                    "Attempting to add protected endpoint. Skipping.... {:?}",
-                    err
-                );
-            }
+            .await?;
         }
 
         Ok(())
     }
+
     async fn remove_protected_endpoints(
         &mut self,
         protected_endpoints: Vec<ProtectedEndpoint>,

@@ -404,6 +404,9 @@ pub enum Error {
     /// Mint quote lookup request validation failed.
     #[error(transparent)]
     QuoteLookup(cashu::nuts::nutxx::Error),
+    /// The mint quote lookup cursor is invalid or expired.
+    #[error("Invalid or expired mint quote lookup cursor")]
+    InvalidMintQuoteLookupCursor,
     /// Proof content too large (secret or witness exceeds max length)
     #[error("Proof content too large: {actual} bytes, max {max}")]
     ProofContentTooLarge {
@@ -902,6 +905,7 @@ impl Error {
             | Self::DuplicateQuoteIds
             | Self::BatchSizeExceeded { .. }
             | Self::QuoteLookup(_)
+            | Self::InvalidMintQuoteLookupCursor
             | Self::MultipleUnits
             | Self::UnitMismatch
             | Self::SigAllUsedInMelt

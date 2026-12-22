@@ -26,6 +26,7 @@ pub mod cache;
 mod custom_handlers;
 mod custom_router;
 mod point_request;
+mod quote_lookup;
 mod router_handlers;
 mod ws;
 
@@ -160,7 +161,8 @@ pub(crate) fn create_mint_router_with_state(
         .route("/ws", get(ws_handler))
         .route("/checkstate", post(post_check))
         .route("/info", get(get_mint_info))
-        .route("/restore", post(post_restore));
+        .route("/restore", post(post_restore))
+        .merge(quote_lookup::router());
 
     let mut mint_router = Router::new().nest("/v1", v1_router);
 

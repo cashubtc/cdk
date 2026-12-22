@@ -222,8 +222,9 @@ pub struct Statement {
 impl Statement {
     /// Creates a statement from pre-numbered positional SQL and bound values.
     ///
-    /// The SQL must already use `$1..$n` placeholders in order and `values` must
-    /// match them one-to-one. The statement is neither parsed nor cached, and
+    /// Use the backend’s numbered placeholders (`$1` for PostgreSQL or `?1`
+    /// for SQLite) and supply `values` in parameter-number order. The statement
+    /// is neither parsed nor cached, and
     /// subsequent named [`bind`](Self::bind) or [`bind_vec`](Self::bind_vec)
     /// calls have no effect.
     #[inline]
