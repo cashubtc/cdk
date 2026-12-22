@@ -1,7 +1,6 @@
 use anyhow::Result;
 use cdk_common::terminal::escape_control;
 use clap::Args;
-use prost::UnknownEnumValue;
 use tonic::transport::Channel;
 use tonic::Request;
 
@@ -229,9 +228,10 @@ pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Chann
 
     for (index, backend) in response.backends.into_iter().enumerate() {
         println!("backend {}", index + 1);
-        let kind = BackendKind::try_from(backend.kind).map(|kind| kind.as_str_name());
-        let network =
-            BackendNetwork::try_from(backend.network).map(|network| network.as_str_name());
+        let kind =
+            BackendKind::try_from(backend.kind).map_or("unrecognized", |kind| kind.as_str_name());
+        let network = BackendNetwork::try_from(backend.network)
+            .map_or("unrecognized", |network| network.as_str_name());
         let details = [
             ("kind", describe_enum(kind, "BACKEND_KIND_")),
             ("implementation", backend.implementation),
@@ -256,12 +256,8 @@ pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Chann
     Ok(())
 }
 
-/// Describes a proto enum name in words: `None` if unspecified, its number if unknown
-fn describe_enum(name: Result<&str, UnknownEnumValue>, prefix: &str) -> Option<String> {
-    let name = match name {
-        Ok(name) => name,
-        Err(err) => return Some(format!("unknown ({})", err.0)),
-    };
+/// Describes a proto enum name in words, or returns `None` if unspecified
+fn describe_enum(name: &str, prefix: &str) -> Option<String> {
     let words = name
         .trim_start_matches(prefix)
         .to_lowercase()
