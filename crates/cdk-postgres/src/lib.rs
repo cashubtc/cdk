@@ -642,4 +642,51 @@ mod test {
             .await
             .expect("drop schema");
     }
+
+    #[tokio::test]
+    async fn keyset_counter_overflow_is_rejected_and_preserves_counter() {
+        use cdk_common::database::WalletDatabase;
+        use cdk_common::Id;
+
+        let schema = format!("test_counter_bounds_{}", uuid::Uuid::new_v4().simple());
+        let db = provide_wallet_db(schema.clone()).await;
+        let keyset_id: Id = "009a1f293253e41e".parse().unwrap();
+
+        assert_eq!(
+            db.advance_keyset_counter(&keyset_id, u32::MAX)
+                .await
+                .unwrap(),
+            u32::MAX
+        );
+        assert!(
+            db.increment_keyset_counter(&keyset_id, 1).await.is_err(),
+            "overflowing increment must be rejected by the database CHECK constraint"
+        );
+        assert_eq!(
+            db.increment_keyset_counter(&keyset_id, 0).await.unwrap(),
+            u32::MAX,
+            "rejected overflow must leave the counter readable and unchanged"
+        );
+
+        let client = raw_client().await;
+        let neg_err = client
+            .batch_execute(&format!(
+                "SET search_path TO {schema};
+                 INSERT INTO keyset_counter (keyset_id, counter)
+                 VALUES ('00negative000000', -1);"
+            ))
+            .await
+            .expect_err("negative counter must be rejected by CHECK constraint");
+        assert!(
+            neg_err
+                .as_db_error()
+                .is_some_and(|e| e.code().code() == "23514"),
+            "expected check_violation (23514), got {neg_err}"
+        );
+
+        client
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
 }

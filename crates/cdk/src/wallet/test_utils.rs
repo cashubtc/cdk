@@ -564,6 +564,12 @@ pub struct MockMintConnector {
     pub websocket_connect_gate: Mutex<Option<Arc<Notify>>>,
     /// Response for post_restore calls
     pub restore_response: Mutex<Option<Result<RestoreResponse, Error>>>,
+    /// Queue of responses for successive post_restore calls.
+    pub restore_responses: Mutex<std::collections::VecDeque<Result<RestoreResponse, Error>>>,
+    /// Captured post_restore requests.
+    pub restore_requests: Mutex<Vec<RestoreRequest>>,
+    /// Optional barrier to pause inside `post_restore` so tests can interleave concurrent writes.
+    pub post_restore_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Response for get_melt_quote_status calls
     pub melt_quote_status_response: Mutex<Option<Result<MeltQuoteBolt11Response<String>, Error>>>,
     /// Queue of responses for successive get_melt_quote_status calls.
@@ -675,6 +681,9 @@ impl MockMintConnector {
             websocket_attempts: Mutex::new(0),
             websocket_connect_gate: Mutex::new(None),
             restore_response: Mutex::new(None),
+            restore_responses: Mutex::new(std::collections::VecDeque::new()),
+            restore_requests: Mutex::new(Vec::new()),
+            post_restore_pause: Mutex::new(None),
             melt_quote_status_response: Mutex::new(None),
             melt_quote_status_responses: Mutex::new(std::collections::VecDeque::new()),
             post_mint_response: Mutex::new(None),
@@ -1283,12 +1292,22 @@ impl MintConnector for MockMintConnector {
             .expect("MockMintConnector: post_check_state called without configured response"))
     }
 
-    async fn post_restore(&self, _request: RestoreRequest) -> Result<RestoreResponse, Error> {
-        self.restore_response
-            .lock()
-            .unwrap()
-            .take()
-            .expect("MockMintConnector: post_restore called without configured response")
+    async fn post_restore(&self, request: RestoreRequest) -> Result<RestoreResponse, Error> {
+        self.restore_requests.lock().unwrap().push(request);
+        let pause = self.post_restore_pause.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+        match self.restore_responses.lock().unwrap().pop_front() {
+            Some(response) => response,
+            None => self
+                .restore_response
+                .lock()
+                .unwrap()
+                .take()
+                .expect("MockMintConnector: post_restore called without configured response"),
+        }
     }
 
     async fn get_auth_wallet(&self) -> Option<crate::wallet::AuthWallet> {
@@ -1722,6 +1741,16 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         count: u32,
     ) -> Result<u32, database::Error> {
         self.inner.increment_keyset_counter(keyset_id, count).await
+    }
+
+    async fn advance_keyset_counter(
+        &self,
+        keyset_id: &Id,
+        minimum_counter: u32,
+    ) -> Result<u32, database::Error> {
+        self.inner
+            .advance_keyset_counter(keyset_id, minimum_counter)
+            .await
     }
 
     async fn increment_derivation_counter(
