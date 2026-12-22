@@ -188,6 +188,18 @@ pub enum RecoveryAction {
     Skipped,
 }
 
+/// What the mint reports about a set of proofs that one request spends together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MintProofsState {
+    /// Every proof is spent.
+    Spent,
+    /// A request using some of the proofs is still in progress at the mint.
+    Pending,
+    /// Nothing is in progress and at least one proof is unspent, so no request
+    /// spending all of them took effect.
+    NotSpent,
+}
+
 /// Detailed result of a restore attempt against the mint.
 #[derive(Debug, Clone)]
 pub(crate) enum OutputRecoveryResult {
@@ -267,8 +279,8 @@ impl RecoveryHelpers for Wallet {
             return Ok(false);
         }
 
-        self.are_ys_spent(proofs.iter().map(|p| p.y).collect())
-            .await
+        let ys = proofs.iter().map(|p| p.y).collect();
+        Ok(self.mint_proofs_state(ys).await? == MintProofsState::Spent)
     }
 
     /// Restore outputs using stored blinded messages.
@@ -388,20 +400,42 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
-    /// Check if all proofs with the given Ys are spent by querying the mint.
+    /// Ask the mint for the combined state of the proofs with the given Ys.
     ///
-    /// Returns `Ok(false)` without a request if there are no Ys.
-    pub(crate) async fn are_ys_spent(&self, ys: Vec<PublicKey>) -> Result<bool, Error> {
-        if ys.is_empty() {
-            return Ok(false);
-        }
-
+    /// Returns an error if the response doesn't cover every Y, so an incomplete
+    /// response is never taken as proof that the inputs are spent.
+    pub(crate) async fn mint_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+    ) -> Result<MintProofsState, Error> {
         let response = self
             .client
-            .post_check_state(CheckStateRequest { ys })
+            .post_check_state(CheckStateRequest { ys: ys.clone() })
             .await?;
 
-        Ok(response.states.iter().all(|s| s.state == State::Spent))
+        let states_by_y: HashMap<_, _> = response
+            .states
+            .into_iter()
+            .map(|proof_state| (proof_state.y, proof_state.state))
+            .collect();
+
+        let mut combined = MintProofsState::Spent;
+        for y in &ys {
+            let state = states_by_y.get(y).ok_or_else(|| {
+                Error::InvalidMintResponse(
+                    "check state response does not cover every requested proof".to_owned(),
+                )
+            })?;
+            match state {
+                State::Spent => {}
+                State::Unspent => combined = MintProofsState::NotSpent,
+                State::Pending | State::Reserved | State::PendingSpent => {
+                    return Ok(MintProofsState::Pending)
+                }
+            }
+        }
+
+        Ok(combined)
     }
 
     /// Ys of the input proofs of a receive saga.

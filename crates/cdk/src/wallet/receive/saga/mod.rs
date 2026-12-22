@@ -12,6 +12,7 @@
 //!                         │                  ├─ proofs spent + restored ──────► [completed] (via /restore)
 //!                         │                  ├─ proofs spent + empty restore ─► [spent elsewhere]
 //!                         │                  ├─ proofs not spent ─────────────► [compensated]
+//!                         │                  ├─ proofs pending at the mint ───► [skipped]
 //!                         │                  └─ mint or restore unavailable ──► [skipped]
 //!                         │
 //!                         └─ recovery ────────────────────────────────────────► [compensated]
@@ -31,7 +32,7 @@
 //! | `[completed]` | Receive succeeded, new proofs saved to wallet |
 //! | `[compensated]` | Receive failed, pending input proofs removed |
 //! | `[spent elsewhere]` | Inputs were spent without signing this receive's outputs, pending input proofs removed |
-//! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
+//! | `[skipped]` | Recovery deferred (mint unreachable or inputs pending there), will retry on next recovery |
 
 use std::collections::HashMap;
 use std::sync::Arc;
