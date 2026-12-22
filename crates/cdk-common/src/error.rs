@@ -258,6 +258,9 @@ pub enum Error {
     /// BIP321 payment request encoding error
     #[error("Failed to encode BIP321 payment request: {0}")]
     Bip321Encode(String),
+    /// Custom BIP321 query parameter key is empty or reserved
+    #[error("Invalid BIP321 query parameter key `{0}`: must be non-empty and not reserved")]
+    Bip321InvalidQueryKey(String),
 
     /// Lightning Address parsing error
     #[error("Failed to parse Lightning address: {0}")]
@@ -851,6 +854,7 @@ impl Error {
             | Self::Bip353NoBolt12Offer
             | Self::Bip321Parse(_)
             | Self::Bip321Encode(_)
+            | Self::Bip321InvalidQueryKey(_)
             | Self::LightningAddressParse(_) => true,
 
             #[cfg(feature = "mint")]

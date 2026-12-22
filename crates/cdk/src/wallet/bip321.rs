@@ -61,6 +61,37 @@ use crate::wallet::util::escape_log_value;
 #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
 use crate::wallet::MintConnector;
 
+/// Query parameter keys that the BIP 321 parser interprets itself.
+///
+/// These are never reported as custom parameters and cannot be set through
+/// [`Bip321UriBuilder::with_query_param`].
+const RESERVED_QUERY_KEYS: [&str; 9] = [
+    "amount",
+    "label",
+    "message",
+    "lightning",
+    "lno",
+    "creq",
+    "pop",
+    "bc",
+    "tb",
+];
+
+/// Whether a lowercase key can carry a custom parameter.
+fn is_custom_query_key(key: &str) -> bool {
+    let name = key.strip_prefix("req-").unwrap_or(key);
+    !name.is_empty() && !RESERVED_QUERY_KEYS.contains(&name)
+}
+
+/// A custom BIP 321 query parameter, such as an Ark address under `ark`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Bip321QueryParam {
+    /// Parameter key. Keys are case-insensitive; parsed keys are lowercase.
+    pub key: String,
+    /// Decoded parameter value, with its case preserved.
+    pub value: String,
+}
+
 /// Parsed payment instruction with all available payment methods.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedPaymentInstruction {
@@ -78,6 +109,11 @@ pub struct ParsedPaymentInstruction {
     pub amount_msats: Option<u64>,
     /// Whether the amount is configurable (vs fixed).
     pub is_configurable_amount: bool,
+    /// Query parameters CDK does not interpret, in URI order.
+    ///
+    /// Repeated keys are kept as separate entries. A parameter without a value
+    /// has an empty value.
+    pub query_params: Vec<Bip321QueryParam>,
 }
 
 /// Builder for BIP 321 `bitcoin:` URIs.
@@ -109,6 +145,8 @@ pub struct Bip321UriBuilder {
     label: Option<String>,
     /// Message for the payment (displayed to user as a note).
     message: Option<String>,
+    /// Custom query parameters, in insertion order.
+    query_params: Vec<Bip321QueryParam>,
 }
 
 impl Bip321UriBuilder {
@@ -172,6 +210,49 @@ impl Bip321UriBuilder {
         self.message = Some(message);
         self
     }
+
+    /// Append an Ark address as an `ark` query parameter.
+    ///
+    /// Ark addresses are bech32m, so the address is uppercased for more
+    /// efficient QR encoding. Calling this repeatedly adds several addresses.
+    pub fn with_ark_address(mut self, address: &str) -> Self {
+        self.query_params.push(Bip321QueryParam {
+            key: "ark".to_string(),
+            value: address.to_ascii_uppercase(),
+        });
+        self
+    }
+
+    /// Append a custom query parameter.
+    ///
+    /// The key is case-insensitive and rendered in uppercase. The value is
+    /// percent-encoded with its case preserved; uppercase bech32 values before
+    /// passing them in to get a denser QR code.
+    ///
+    /// BIP 321 allows unknown keys to repeat, so adding a key again appends
+    /// another parameter instead of replacing the first.
+    ///
+    /// A `req-` prefix marks the parameter as required: wallets that do not
+    /// understand it, including [`parse_payment_instruction`], reject the URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Bip321InvalidQueryKey`] if the key, ignoring any `req-`
+    /// prefix, is empty or is one that BIP 321 parsing already interprets
+    /// (`amount`, `label`, `message`, `lightning`, `lno`, `creq`, `pop`, `bc`
+    /// or `tb`).
+    pub fn with_query_param(mut self, key: &str, value: String) -> Result<Self, Error> {
+        let normalized = key.to_ascii_lowercase();
+        if !is_custom_query_key(&normalized) {
+            return Err(Error::Bip321InvalidQueryKey(key.to_string()));
+        }
+
+        self.query_params.push(Bip321QueryParam {
+            key: normalized,
+            value,
+        });
+        Ok(self)
+    }
 }
 
 /// Extension trait for converting [`PaymentRequest`] values to BIP 321 builders.
@@ -191,6 +272,10 @@ impl PaymentRequestBip321Ext for PaymentRequest {
 ///
 /// Supports BIP 321 URIs and standalone Cashu, BOLT11, BOLT12, and on-chain inputs.
 /// Human-readable name resolution (`user@domain.com`, BIP 353, LNURL) is not supported.
+///
+/// Unknown query parameters are returned in
+/// [`ParsedPaymentInstruction::query_params`]. They do not count as a payment
+/// method, so a URI still needs at least one supported method to parse.
 #[instrument(skip_all)]
 pub async fn parse_payment_instruction(
     instruction: &str,
@@ -202,7 +287,31 @@ pub async fn parse_payment_instruction(
         .await
         .map_err(|e| Error::Bip321Parse(format!("{e:?}")))?;
 
-    convert_payment_instructions(parsed)
+    let mut result = convert_payment_instructions(parsed)?;
+    result.query_params = custom_query_params(instruction);
+    Ok(result)
+}
+
+/// Collect the query parameters of a `bitcoin:` URI that CDK does not interpret.
+fn custom_query_params(instruction: &str) -> Vec<Bip321QueryParam> {
+    let query = match instruction.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bitcoin") => {
+            rest.split_once('?').map_or("", |(_, query)| query)
+        }
+        _ => "",
+    };
+
+    // BIP 321 uses RFC 3986 percent-encoding, where `+` is a literal plus. Form
+    // decoding would turn it into a space, so escape it first.
+    let query = query.replace('+', "%2B");
+
+    form_urlencoded::parse(query.as_bytes())
+        .map(|(key, value)| Bip321QueryParam {
+            key: key.to_ascii_lowercase(),
+            value: value.into_owned(),
+        })
+        .filter(|param| is_custom_query_key(&param.key))
+        .collect()
 }
 
 /// Resolve a BIP353 address and parse the resulting concrete payment instruction.
@@ -354,7 +463,21 @@ impl fmt::Display for Bip321UriBuilder {
             query_params.append_pair("CREQ", &qr_friendly_cashu_request(creq));
         }
 
-        let query_string = query_params.finish();
+        let mut query_string = query_params.finish();
+
+        if !self.query_params.is_empty() {
+            let mut custom_params = form_urlencoded::Serializer::new(String::new());
+            for param in &self.query_params {
+                custom_params.append_pair(&param.key.to_ascii_uppercase(), &param.value);
+            }
+            if !query_string.is_empty() {
+                query_string.push('&');
+            }
+            // Form encoding writes a space as `+` and a plus as `%2B`, so every
+            // `+` here is a space. BIP 321 requires percent-encoding instead.
+            query_string.push_str(&custom_params.finish().replace('+', "%20"));
+        }
+
         if !query_string.is_empty() {
             uri.push('?');
             uri.push_str(&query_string);
@@ -654,5 +777,122 @@ mod tests {
 
         assert!(mainnet_result.is_ok());
         assert!(testnet_result.is_ok());
+    }
+
+    const TEST_ARK: &str = "tark1qw508d6qejxtdg4y5r3zarvary0c5xw7k";
+
+    fn query_param(key: &str, value: &str) -> Bip321QueryParam {
+        Bip321QueryParam {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_bip321_uri_with_ark_address() {
+        let uri = Bip321UriBuilder::new()
+            .with_amount_sats(330)
+            .with_bolt11_invoice("lnbcrt1test".to_string())
+            .with_cashu_request_str(TEST_CREQ.to_string())
+            .with_ark_address(TEST_ARK)
+            .to_string();
+
+        assert_eq!(
+            uri,
+            format!(
+                "BITCOIN:?AMOUNT=0.0000033&LIGHTNING=LNBCRT1TEST&CREQ={TEST_CREQ}&ARK={}",
+                TEST_ARK.to_ascii_uppercase()
+            )
+        );
+    }
+
+    #[test]
+    fn test_custom_query_param_encoding_and_case() {
+        let uri = Bip321UriBuilder::new()
+            .with_query_param("Foo", "Aa b+c&d=e%é".to_string())
+            .expect("custom key")
+            .to_string();
+
+        assert_eq!(uri, "BITCOIN:?FOO=Aa%20b%2Bc%26d%3De%25%C3%A9");
+    }
+
+    #[test]
+    fn test_custom_query_param_rejects_reserved_and_empty_keys() {
+        for key in RESERVED_QUERY_KEYS {
+            for key in [
+                key.to_string(),
+                key.to_ascii_uppercase(),
+                format!("REQ-{key}"),
+            ] {
+                let result = Bip321UriBuilder::new().with_query_param(&key, "1".to_string());
+                assert!(
+                    matches!(result, Err(Error::Bip321InvalidQueryKey(ref k)) if *k == key),
+                    "{key} should be rejected"
+                );
+            }
+        }
+
+        for key in ["", "req-"] {
+            assert!(Bip321UriBuilder::new()
+                .with_query_param(key, "1".to_string())
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_custom_query_params_roundtrip() {
+        let uri = Bip321UriBuilder::new()
+            .with_cashu_request_str(TEST_CREQ.to_string())
+            .with_label("Shop".to_string())
+            .with_ark_address(TEST_ARK)
+            .with_query_param("x key&", "Aa b+c&d=e%é".to_string())
+            .expect("custom key")
+            .with_query_param("ARK", "second".to_string())
+            .expect("repeated custom key")
+            .to_string();
+
+        let parsed = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin)
+            .await
+            .expect("should parse created URI");
+
+        assert_demo_cashu(&parsed);
+        assert_eq!(
+            parsed.query_params,
+            vec![
+                query_param("ark", &TEST_ARK.to_ascii_uppercase()),
+                query_param("x key&", "Aa b+c&d=e%é"),
+                query_param("ark", "second"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parse_foreign_custom_query_params() {
+        let uri = format!("bitcoin:?aRk=a+b&flag&&=x&bad=%zz&creq={TEST_CREQ}&Label=x");
+        let parsed = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin)
+            .await
+            .expect("unknown parameters must not make the URI invalid");
+
+        assert_eq!(
+            parsed.query_params,
+            vec![
+                query_param("ark", "a+b"),
+                query_param("flag", ""),
+                query_param("bad", "%zz"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parse_rejects_unknown_required_param() {
+        let uri = Bip321UriBuilder::new()
+            .with_cashu_request_str(TEST_CREQ.to_string())
+            .with_query_param("req-ark", TEST_ARK.to_string())
+            .expect("required custom key")
+            .to_string();
+        assert!(uri.contains("&REQ-ARK="));
+
+        let result = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin).await;
+        assert!(matches!(result, Err(Error::Bip321Parse(_))));
     }
 }
