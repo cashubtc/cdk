@@ -60,10 +60,10 @@ pub struct SendSubCommand {
     /// single frame, one static QR is shown instead.
     #[arg(long)]
     animate: bool,
-    /// Animate as UR fragments instead of binary fountain frames, for
-    /// wallets without fountain support
+    /// Animate as binary fountain frames instead of UR fragments, for
+    /// wallets with fountain support
     #[arg(long, requires = "animate")]
-    ur: bool,
+    fountain: bool,
 }
 
 pub async fn send(
@@ -279,7 +279,7 @@ pub async fn send(
     }
 
     if sub_command_args.animate {
-        display_animated_qr(&token, sub_command_args.ur).await?;
+        display_animated_qr(&token, sub_command_args.fountain).await?;
     }
 
     Ok(())
@@ -287,10 +287,10 @@ pub async fn send(
 
 /// Display a token as an animated QR code (NUT-16)
 ///
-/// Each binary fountain frame (or UR fragment, with `ur`) is rendered as one
+/// Each UR fragment (or binary fountain frame, with `fountain`) is rendered as one
 /// terminal QR frame. Multi-part tokens loop frames every 250 ms until Ctrl+C;
 /// a token that fits a single frame is rendered once as a static QR.
-async fn display_animated_qr(token: &cdk::nuts::Token, ur: bool) -> Result<()> {
+async fn display_animated_qr(token: &cdk::nuts::Token, fountain: bool) -> Result<()> {
     const TERMINAL_MAX_FRAGMENT_LENGTH: usize = 100;
 
     use std::io;
@@ -302,22 +302,23 @@ async fn display_animated_qr(token: &cdk::nuts::Token, ur: bool) -> Result<()> {
 
     // Terminal cells cannot render narrower than one column per QR module.
     // Smaller fragments therefore produce smaller, easier-to-scan frames.
-    let (fragment_count, mut next_frame): (usize, Box<dyn FnMut() -> Result<String>>) = match ur {
-        true => {
-            let mut encoder = token.ur_encoder(TERMINAL_MAX_FRAGMENT_LENGTH)?;
-            (
-                encoder.fragment_count(),
-                Box::new(move || Ok(encoder.next_part()?.to_ascii_uppercase())),
-            )
-        }
-        false => {
-            let mut encoder = token.fountain_encoder(TERMINAL_MAX_FRAGMENT_LENGTH)?;
-            (
-                encoder.fragment_count(),
-                Box::new(move || Ok(encoder.next_frame()?)),
-            )
-        }
-    };
+    let (fragment_count, mut next_frame): (usize, Box<dyn FnMut() -> Result<String>>) =
+        match fountain {
+            false => {
+                let mut encoder = token.ur_encoder(TERMINAL_MAX_FRAGMENT_LENGTH)?;
+                (
+                    encoder.fragment_count(),
+                    Box::new(move || Ok(encoder.next_part()?.to_ascii_uppercase())),
+                )
+            }
+            true => {
+                let mut encoder = token.fountain_encoder(TERMINAL_MAX_FRAGMENT_LENGTH)?;
+                (
+                    encoder.fragment_count(),
+                    Box::new(move || Ok(encoder.next_frame()?)),
+                )
+            }
+        };
 
     // NUT-16 wants one alphanumeric segment; QrCode::new would split out numeric runs.
     let render_frame = |frame: &str| -> Result<String> {
