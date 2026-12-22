@@ -10,7 +10,7 @@ use super::nut01::PublicKey;
 use super::nut17::SupportedMethods;
 use super::nut19::CachedEndpoint;
 use super::{
-    nut04, nut05, nut15, nut19, nut29, AuthRequired, BlindAuthSettings, ClearAuthSettings,
+    nut04, nut05, nut15, nut19, nut29, nutxx, AuthRequired, BlindAuthSettings, ClearAuthSettings,
     MppMethodSettings, ProtectedEndpoint,
 };
 use crate::util::serde_helpers::deserialize_empty_string_as_none;
@@ -359,6 +359,9 @@ pub struct Nuts {
     #[serde(rename = "29")]
     #[serde(skip_serializing_if = "nut29::Settings::is_empty")]
     pub nut29: nut29::Settings,
+    /// NUT-XX Settings - Mint quote lookup by public key
+    #[serde(rename = "xx", skip_serializing_if = "Option::is_none")]
+    pub nutxx: Option<nutxx::Settings>,
 }
 
 impl Nuts {
