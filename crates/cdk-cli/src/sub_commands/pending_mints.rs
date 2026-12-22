@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use cdk::amount::SplitTarget;
 use cdk::nuts::nut00::ProofsMethods;
 use cdk::wallet::types::MintQuote;
@@ -8,21 +8,31 @@ use cdk::{Amount, Error};
 use crate::terminal::escape_control;
 
 pub async fn mint_pending(wallet_repository: &WalletRepository) -> Result<()> {
+    let mut failed = 0;
+
     for wallet in wallet_repository.get_wallets().await {
-        for line in claim_paid_quotes(&wallet).await? {
+        let (lines, wallet_failed) = claim_paid_quotes(&wallet).await?;
+        for line in lines {
             println!("{line}");
         }
+        failed += wallet_failed;
+    }
+
+    if failed > 0 {
+        bail!("Mint quotes that could not be checked or claimed: {failed}");
     }
 
     Ok(())
 }
 
-/// Claims the wallet's paid mint quotes and returns the lines to print.
+/// Claims the wallet's paid mint quotes. Returns the lines to print and how many
+/// quotes failed.
 ///
 /// Quotes are claimed one at a time, so one that fails is reported without
 /// holding back the rest. A NUT-29 batch would be rejected as a whole.
-async fn claim_paid_quotes(wallet: &Wallet) -> Result<Vec<String>> {
+async fn claim_paid_quotes(wallet: &Wallet) -> Result<(Vec<String>, usize)> {
     let mut lines = Vec::new();
+    let mut failed = 0;
     let mut claimed = Amount::ZERO;
 
     for quote in wallet.get_unissued_mint_quotes().await? {
@@ -32,11 +42,17 @@ async fn claim_paid_quotes(wallet: &Wallet) -> Result<Vec<String>> {
                     .checked_add(amount)
                     .ok_or_else(|| anyhow!("total claimed amount overflowed"))?;
             }
-            Err(err) => lines.push(format!(
-                "Quote {}: {}",
-                escape_control(&quote.id),
-                escape_control(&err.to_string())
-            )),
+            Err(err) => {
+                // An issued quote has nothing left to claim
+                if !matches!(err, Error::IssuedQuote) {
+                    failed += 1;
+                }
+                lines.push(format!(
+                    "Quote {}: {}",
+                    escape_control(&quote.id),
+                    escape_control(&err.to_string())
+                ));
+            }
         }
     }
 
@@ -46,7 +62,7 @@ async fn claim_paid_quotes(wallet: &Wallet) -> Result<Vec<String>> {
         escape_control(&wallet.unit.to_string())
     ));
 
-    Ok(lines)
+    Ok((lines, failed))
 }
 
 /// Claims whatever the mint reports as paid and not yet issued for `quote`.
@@ -62,9 +78,19 @@ async fn claim_quote(wallet: &Wallet, quote: &MintQuote) -> Result<Amount, Error
         return Ok(Amount::ZERO);
     }
 
+    mint_paid_quote(wallet, &updated.id).await
+}
+
+/// Mints a quote that was paid when it was last checked.
+async fn mint_paid_quote(wallet: &Wallet, quote_id: &str) -> Result<Amount, Error> {
     let proofs = wallet
-        .mint(&updated.id, SplitTarget::default(), None)
-        .await?;
+        .mint(quote_id, SplitTarget::default(), None)
+        .await
+        .map_err(|err| match err {
+            // Nothing is left to mint, so another run issued it since the check
+            Error::AmountUndefined => Error::IssuedQuote,
+            err => err,
+        })?;
 
     Ok(proofs.total_amount()?)
 }
@@ -250,7 +276,8 @@ mod tests {
         wrong_key.secret_key = Some(SecretKey::generate());
         store(&sat_wallet, &wrong_key).await;
 
-        let lines = claim_paid_quotes(&sat_wallet).await.expect("report");
+        let (lines, failed) = claim_paid_quotes(&sat_wallet).await.expect("report");
+        assert_eq!(failed, 1, "an issued quote is not a failure");
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(
             lines[0],
@@ -267,7 +294,33 @@ mod tests {
 
         assert_eq!(
             claim_paid_quotes(&msat_wallet).await.expect("report"),
-            [format!("{mint_url}: claimed 5000 msat")]
+            (vec![format!("{mint_url}: claimed 5000 msat")], 0)
         );
+        assert!(mint_pending(&repository).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn quote_claimed_by_another_run_is_reported_as_issued() {
+        let (mint, mint_url) = start_mint().await;
+        let repository = repository_for(&mint_url, [2; 64]).await;
+        let wallet = wallet_for(&repository, &mint_url, CurrencyUnit::Sat).await;
+        let quote = new_quote(&wallet, 10).await;
+        pay(&mint, &quote).await;
+
+        // The other run finishes after this one saw the quote as paid
+        let checked = wallet
+            .check_mint_quote_status(&quote.id)
+            .await
+            .expect("status");
+        assert_eq!(checked.amount_mintable(), Amount::from(10));
+        mint_paid_quote(&wallet, &quote.id)
+            .await
+            .expect("other run claims the quote");
+
+        let err = mint_paid_quote(&wallet, &quote.id)
+            .await
+            .expect_err("nothing is left to claim");
+        assert!(matches!(err, Error::IssuedQuote), "{err}");
+        assert_eq!(balance(&wallet).await, Amount::from(10));
     }
 }
