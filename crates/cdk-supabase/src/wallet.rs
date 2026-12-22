@@ -1861,6 +1861,38 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         )))
     }
 
+    async fn save_recovered_mint_quote(
+        &self,
+        quote: MintQuote,
+        existing: bool,
+    ) -> Result<bool, DatabaseError> {
+        let expected = quote.version;
+        let mut item: MintQuoteTable = quote.try_into()?;
+        if !existing {
+            let (status, _) = self.insert_request("rest/v1/mint_quote", &item).await?;
+            return match status {
+                status if status.is_success() => Ok(true),
+                StatusCode::CONFLICT => Ok(false),
+                _ => Err(DatabaseError::Internal(
+                    "Could not insert recovered quote".to_owned(),
+                )),
+            };
+        }
+        item.version = Some(expected.wrapping_add(1) as i32);
+        let path = format!(
+            "rest/v1/mint_quote?id=eq.{}&version=eq.{}&used_by_operation=is.null",
+            url_encode(&item.id),
+            expected
+        );
+        let (status, response) = self.patch_request_returning(&path, &item).await?;
+        if !status.is_success() {
+            return Err(DatabaseError::Internal(
+                "Could not update recovered quote".to_owned(),
+            ));
+        }
+        Ok(!serde_json::from_str::<Vec<serde_json::Value>>(&response)?.is_empty())
+    }
+
     async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), DatabaseError> {
         let path = format!("rest/v1/mint_quote?id=eq.{}", url_encode(quote_id));
         let (status, response_text) = self.delete_request(&path).await?;

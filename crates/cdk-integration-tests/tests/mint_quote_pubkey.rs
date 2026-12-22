@@ -540,3 +540,152 @@ async fn quote_lookup_http_mintd_policy() {
     (&mut server.task).await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn quote_lookup_wallet_recovers_and_imports() {
+    use cdk::wallet::quote_recovery::{QuoteKeyDerivation, QuoteRecoveryRequest};
+    use cdk::wallet::WalletBuilder;
+    use cdk_common::database::WalletDatabase;
+
+    let mint_db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = build_mint(mint_db, false).await;
+    let seed = [13; 64];
+    let keys =
+        [0, 2].map(|counter| cashu::nuts::nut20::derive_quote_locking_key(&seed, counter).unwrap());
+    seed_quotes(&mint, &keys).await;
+    let server = Server::start(mint, &["bolt11", "paypal"]).await;
+    let store = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+    let wallet = WalletBuilder::new()
+        .mint_url(server.url.parse().unwrap())
+        .unit(CurrencyUnit::Sat)
+        .localstore(store.clone())
+        .seed(seed)
+        .build()
+        .unwrap();
+    let mut request = QuoteRecoveryRequest {
+        method: PaymentMethod::BOLT11,
+        counters: 0..4,
+        derivation: QuoteKeyDerivation::Nut20,
+        batch_size: None,
+        page_size: Some(NonZeroU64::MIN),
+        only_mintable: true,
+        import: false,
+        cancellation: None,
+    };
+    let report = wallet.recover_mint_quotes(request.clone()).await.unwrap();
+    assert_eq!(report.next_counter, 4, "{report:?}");
+    assert_eq!(
+        report
+            .quotes
+            .iter()
+            .map(|q| (q.id.as_str(), q.counter))
+            .collect::<Vec<_>>(),
+        [(PARTIAL, 2), (PAID, 0)]
+    );
+    assert!(store.get_mint_quotes().await.unwrap().is_empty());
+
+    request.import = true;
+    let imported = wallet.recover_mint_quotes(request.clone()).await.unwrap();
+    assert!(imported.stopped.is_none(), "{imported:?}");
+    assert!(imported.quotes.iter().all(|q| q.imported));
+    let mut local = store.get_mint_quote(PARTIAL).await.unwrap().unwrap();
+    assert_eq!(local.secret_key.as_ref(), Some(&keys[1]));
+    local.amount_paid = 11.into();
+    local.updated_at += 1;
+    store.add_mint_quote(local).await.unwrap();
+
+    let operation = uuid::Uuid::new_v4();
+    store.reserve_mint_quote(PARTIAL, &operation).await.unwrap();
+    let report = wallet.recover_mint_quotes(request.clone()).await.unwrap();
+    assert!(report.stopped.is_none(), "{report:?}");
+    let stored = store.get_mint_quote(PARTIAL).await.unwrap().unwrap();
+    assert_eq!(stored.amount_paid, 11.into());
+    assert_eq!(
+        stored.used_by_operation.as_deref(),
+        Some(operation.to_string().as_str())
+    );
+    assert_eq!(store.get_mint_quotes().await.unwrap().len(), 2);
+
+    request.method = PaymentMethod::from("paypal");
+    let custom = wallet.recover_mint_quotes(request).await.unwrap();
+    assert!(custom.stopped.is_none(), "{custom:?}");
+    assert_eq!(custom.quotes.len(), 2);
+}
+
+#[tokio::test]
+async fn quote_lookup_wallet_uses_historical_identity_and_wide_counters() {
+    use cdk::wallet::quote_recovery::{QuoteKeyDerivation, QuoteRecoveryRequest};
+    use cdk::wallet::WalletBuilder;
+
+    let mint = build_mint(
+        Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+        false,
+    )
+    .await;
+    let seed = [17; 64];
+    let scope = SecretKey::generate().public_key();
+    let start = u64::from(u32::MAX) + 1;
+    let keys = [start, start + 2].map(|counter| {
+        cashu::nuts::nut13::derive_v3_quote_lock_key(&seed, &scope, counter).unwrap()
+    });
+    seed_quotes(&mint, &keys).await;
+    let server = Server::start(mint, &[]).await;
+    let wallet = WalletBuilder::new()
+        .mint_url(server.url.parse().unwrap())
+        .unit(CurrencyUnit::Sat)
+        .localstore(Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()))
+        .seed(seed)
+        .build()
+        .unwrap();
+    let report = wallet
+        .recover_mint_quotes(QuoteRecoveryRequest {
+            method: PaymentMethod::BOLT11,
+            counters: start..start + 3,
+            derivation: QuoteKeyDerivation::Nut13(scope),
+            batch_size: Some(NonZeroU64::MIN),
+            page_size: None,
+            only_mintable: true,
+            import: false,
+            cancellation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.next_counter, start + 3, "{report:?}");
+    assert_eq!(report.derivation_identity, Some(scope));
+    assert_eq!(
+        report
+            .quotes
+            .iter()
+            .map(|quote| quote.counter)
+            .collect::<Vec<_>>(),
+        [start + 2, start]
+    );
+}
+
+#[tokio::test]
+async fn quote_lookup_wallet_accepts_a_tweaked_lock() {
+    use cashu::nuts::nut10::nutroot::{tweak, tweaked_secret_key};
+
+    let mint = build_mint(
+        Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+        false,
+    )
+    .await;
+    let internal = SecretKey::generate();
+    let signing_key = tweaked_secret_key(&internal, &tweak(&internal.public_key(), None)).unwrap();
+    let keys = [signing_key, SecretKey::generate()];
+    seed_quotes(&mint, &keys).await;
+    let server = Server::start(mint.clone(), &[]).await;
+    let client = cdk::wallet::HttpClient::new(server.url.parse().unwrap(), None);
+    let request = signer(&mint, "bolt11", true, &keys[..1], unix_time()).await;
+    let page = cdk::wallet::MintConnector::post_mint_quotes_by_pubkey(
+        &client,
+        &PaymentMethod::BOLT11,
+        &request,
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.quotes.len(), 1);
+    assert_eq!(page.quotes[0].quote(), PAID);
+    assert!(page.next_cursor.is_none());
+}

@@ -407,6 +407,12 @@ pub enum Error {
     /// The mint quote lookup cursor is invalid or expired.
     #[error("Invalid or expired mint quote lookup cursor")]
     InvalidMintQuoteLookupCursor,
+    /// This mint or connector does not support quote lookup.
+    #[error("Mint quote lookup is unsupported")]
+    MintQuoteLookupUnsupported,
+    /// The mint returned an invalid lookup page.
+    #[error("Invalid mint quote lookup page")]
+    InvalidMintQuoteLookupPage,
     /// Proof content too large (secret or witness exceeds max length)
     #[error("Proof content too large: {actual} bytes, max {max}")]
     ProofContentTooLarge {
@@ -906,6 +912,8 @@ impl Error {
             | Self::BatchSizeExceeded { .. }
             | Self::QuoteLookup(_)
             | Self::InvalidMintQuoteLookupCursor
+            | Self::MintQuoteLookupUnsupported
+            | Self::InvalidMintQuoteLookupPage
             | Self::MultipleUnits
             | Self::UnitMismatch
             | Self::SigAllUsedInMelt

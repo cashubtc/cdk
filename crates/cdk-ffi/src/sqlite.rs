@@ -24,6 +24,12 @@ pub struct WalletSqliteDatabase {
     _runtime: crate::runtime::RuntimeGuard,
 }
 
+impl WalletSqliteDatabase {
+    pub(crate) fn recovery_database(&self) -> crate::database::RecoveryWalletDatabase {
+        Arc::new(self.inner.inner().clone())
+    }
+}
+
 #[uniffi::export]
 impl WalletSqliteDatabase {
     /// Create a new SQLite wallet database at `file_path`.

@@ -623,7 +623,7 @@ where
 /// Test mint quote optimistic locking
 pub async fn add_mint_quote_optimistic_locking<DB>(db: DB)
 where
-    DB: Database<crate::database::Error>,
+    DB: Database<crate::database::Error> + Sync,
 {
     let mint_url = test_mint_url();
     let quote = test_mint_quote(mint_url);
@@ -659,6 +659,49 @@ where
     assert_eq!(retrieved.version, 1);
     assert_eq!(retrieved.state, MintQuoteState::Issued);
     assert_ne!(retrieved.amount, Some(Amount::from(999)));
+
+    // A discovery insert must never take over an existing ID, even at version zero.
+    let found = test_mint_quote(test_mint_url());
+    assert!(db
+        .save_recovered_mint_quote(found.clone(), false)
+        .await
+        .unwrap());
+    assert!(!db
+        .save_recovered_mint_quote(found.clone(), false)
+        .await
+        .unwrap());
+
+    // A reservation may change without changing the quote version.
+    let operation = uuid::Uuid::new_v4();
+    db.reserve_mint_quote(&found.id, &operation).await.unwrap();
+    let mut update = found.clone();
+    update.amount_paid = Amount::from(1000);
+    assert!(!db
+        .save_recovered_mint_quote(update.clone(), true)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.get_mint_quote(&found.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .amount_paid,
+        Amount::ZERO
+    );
+    db.release_mint_quote(&operation).await.unwrap();
+    assert!(db
+        .save_recovered_mint_quote(update.clone(), true)
+        .await
+        .unwrap());
+    assert!(!db.save_recovered_mint_quote(update, true).await.unwrap());
+    assert_eq!(
+        db.get_mint_quote(&found.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .amount_paid,
+        Amount::from(1000)
+    );
 }
 
 /// Test melt quote optimistic locking

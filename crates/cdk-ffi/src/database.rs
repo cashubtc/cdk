@@ -310,13 +310,20 @@ pub trait WalletDatabase: Send + Sync {
 
 /// Internal bridge trait to convert from the FFI trait to the CDK database trait
 /// This allows us to bridge between the UniFFI trait and the CDK's internal database trait
+pub(crate) type RecoveryWalletDatabase =
+    Arc<dyn CdkWalletDatabase<cdk::cdk_database::Error> + Send + Sync>;
+
 struct WalletDatabaseBridge {
     ffi_db: Arc<dyn WalletDatabase>,
+    recovery_db: Option<RecoveryWalletDatabase>,
 }
 
 impl WalletDatabaseBridge {
     fn new(ffi_db: Arc<dyn WalletDatabase>) -> Self {
-        Self { ffi_db }
+        Self {
+            ffi_db,
+            recovery_db: None,
+        }
     }
 }
 
@@ -831,6 +838,19 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
             .add_mint_quote(ffi_quote)
             .await
             .map_err(into_database_error)
+    }
+
+    async fn save_recovered_mint_quote(
+        &self,
+        quote: cdk::wallet::MintQuote,
+        existing: bool,
+    ) -> Result<bool, cdk::cdk_database::Error> {
+        let db = self.recovery_db.as_ref().ok_or_else(|| {
+            cdk::cdk_database::Error::Internal(
+                "Quote recovery import requires a native wallet store".to_owned(),
+            )
+        })?;
+        db.save_recovered_mint_quote(quote, existing).compat().await
     }
 
     async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), cdk::cdk_database::Error> {
@@ -2246,6 +2266,32 @@ pub fn resolve_wallet_store(store: WalletStore) -> Result<Arc<dyn WalletDatabase
         }
         WalletStore::Custom { db } => Ok(db),
     }
+}
+
+pub(crate) fn resolve_cdk_wallet_store(
+    store: WalletStore,
+) -> Result<RecoveryWalletDatabase, FfiError> {
+    let bridge = match store {
+        WalletStore::Custom { db } => WalletDatabaseBridge::new(db),
+        WalletStore::Sqlite { path } => {
+            let db = WalletSqliteDatabase::new(path)?;
+            let recovery_db = Some(db.recovery_database());
+            WalletDatabaseBridge {
+                ffi_db: db,
+                recovery_db,
+            }
+        }
+        #[cfg(feature = "postgres")]
+        WalletStore::Postgres { url } => {
+            let db = WalletPostgresDatabase::new(url)?;
+            let recovery_db = Some(db.recovery_database());
+            WalletDatabaseBridge {
+                ffi_db: db,
+                recovery_db,
+            }
+        }
+    };
+    Ok(Arc::new(bridge))
 }
 
 /// Factory helpers returning a CDK wallet database behind the FFI trait

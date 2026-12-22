@@ -64,6 +64,8 @@ pub enum V3DerivationType {
     NumsOffset = 0x02,
     /// A wallet's own leaf key at an index. Keyset scope, suffix `u32_BE(i)`.
     LeafKey = 0x03,
+    /// Mint quote lock key, scoped to the mint identity.
+    QuoteLockKey = 0x04,
 }
 
 /// Build the V3 KDF message for one attempt
@@ -156,6 +158,22 @@ fn derive_v3_secret_key_with_attempt(
         V3DerivationType::SecretKey,
         &[],
     )
+}
+
+/// Derive a V3 quote lock key in a mint identity's quote counter namespace.
+pub fn derive_v3_quote_lock_key(
+    seed: &[u8],
+    identity: &crate::PublicKey,
+    counter: u64,
+) -> Result<SecretKey, Error> {
+    v3_sample_secp(
+        seed,
+        &identity.to_bytes(),
+        counter,
+        V3DerivationType::QuoteLockKey,
+        &[],
+    )
+    .map(|(key, _)| key)
 }
 
 /// Derive the V3 NUMS offset `u` (type `0x02`) for a proof counter

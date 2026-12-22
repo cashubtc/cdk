@@ -18,6 +18,10 @@ extern "C" {
     fn js_fetch(input: &web_sys::Request) -> js_sys::Promise;
 }
 
+fn body_read_error(error: JsValue) -> HttpError {
+    HttpError::Other(format!("Failed to read body: {error:?}"))
+}
+
 /// HTTP client wrapper
 #[derive(Clone, Debug)]
 pub struct HttpClient {
@@ -205,16 +209,29 @@ impl WasmRequestBuilder {
 
         let status = resp.status();
 
-        let body_promise = resp
-            .array_buffer()
-            .map_err(|e| HttpError::Other(format!("Failed to read body: {:?}", e)))?;
-
-        let body_value = JsFuture::from(body_promise)
-            .await
-            .map_err(|e| HttpError::Other(format!("Failed to read body: {:?}", e)))?;
-
-        let body_array = js_sys::Uint8Array::new(&body_value);
-        let body = body_array.to_vec();
+        let mut body = Vec::new();
+        if let Some(stream) = resp.body() {
+            let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+            loop {
+                let read = JsFuture::from(reader.read())
+                    .await
+                    .map_err(body_read_error)?;
+                let done = js_sys::Reflect::get(&read, &JsValue::from_str("done"))
+                    .map_err(body_read_error)?;
+                if done.as_bool() == Some(true) {
+                    break;
+                }
+                let value = js_sys::Reflect::get(&read, &JsValue::from_str("value"))
+                    .map_err(body_read_error)?;
+                let chunk = js_sys::Uint8Array::new(&value);
+                let limit = crate::MAX_RESPONSE_BYTES;
+                if chunk.length() as usize > limit - body.len() {
+                    let _ = JsFuture::from(reader.cancel()).await;
+                    return Err(HttpError::ResponseTooLarge { limit });
+                }
+                body.extend_from_slice(&chunk.to_vec());
+            }
+        }
 
         Ok(RawResponse::new(status, body))
     }

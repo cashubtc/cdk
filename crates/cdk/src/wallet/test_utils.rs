@@ -593,6 +593,9 @@ pub struct MockMintConnector {
     /// Queue of responses for successive post_batch_check_mint_quote_status calls.
     pub post_batch_check_mint_quote_status_responses:
         Mutex<std::collections::VecDeque<Result<Vec<MintQuoteResponse<String>>, Error>>>,
+    pub lookup_pages:
+        Mutex<std::collections::VecDeque<Result<super::quote_recovery::QuoteLookupPage, Error>>>,
+    pub lookup_requests: Mutex<Vec<crate::nuts::nutxx::PostMintQuotesByPubkeyRequest>>,
     /// Staged `get_mint_quote_status` responses by quote ID.
     pub mint_quote_status_responses: Mutex<HashMap<String, MintQuoteResponse<String>>>,
     /// Secret keys backing the active keyset when mint signing is enabled.
@@ -688,6 +691,8 @@ impl MockMintConnector {
             post_batch_check_mint_quote_status_responses: Mutex::new(
                 std::collections::VecDeque::new(),
             ),
+            lookup_pages: Mutex::new(Default::default()),
+            lookup_requests: Mutex::new(Vec::new()),
             mint_signing_keys: Mutex::new(None),
             mint_quote_status_responses: Mutex::new(HashMap::new()),
             post_swap_response: Mutex::new(None),
@@ -1310,6 +1315,19 @@ impl MintConnector for MockMintConnector {
             .unwrap()
             .take()
             .expect("MockMintConnector: post_melt called without configured response")
+    }
+
+    async fn post_mint_quotes_by_pubkey(
+        &self,
+        _method: &PaymentMethod,
+        request: &crate::nuts::nutxx::PostMintQuotesByPubkeyRequest,
+    ) -> Result<super::quote_recovery::QuoteLookupPage, Error> {
+        self.lookup_requests.lock().unwrap().push(request.clone());
+        self.lookup_pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(Error::MintQuoteLookupUnsupported))
     }
 
     async fn post_batch_check_mint_quote_status(

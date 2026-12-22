@@ -222,6 +222,19 @@ where
     /// Add mint quote to storage
     async fn add_mint_quote(&self, quote: WalletMintQuote) -> Result<(), Err>;
 
+    /// Save a recovered quote only if absent or if its existing version matches and it is unreserved.
+    /// Returns false when the row changed or is reserved.
+    async fn save_recovered_mint_quote(
+        &self,
+        _quote: WalletMintQuote,
+        _existing: bool,
+    ) -> Result<bool, Err> {
+        Err(
+            Error::Internal("Quote recovery import is unsupported by this wallet store".to_owned())
+                .into(),
+        )
+    }
+
     /// Remove mint quote from storage
     async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), Err>;
 

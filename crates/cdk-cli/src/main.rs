@@ -154,6 +154,8 @@ enum Commands {
     MintBatch(sub_commands::mint_batch::MintBatchSubCommand),
     /// Burn Spent tokens
     Burn(sub_commands::burn::BurnSubCommand),
+    /// Find or import mint quotes by checking a seed counter range.
+    RecoverMintQuotes(sub_commands::recover_mint_quotes::RecoverMintQuotes),
     /// Restore proofs from seed
     Restore(sub_commands::restore::RestoreSubCommand),
     /// Update Mint Url
@@ -355,6 +357,9 @@ async fn main() -> Result<()> {
         }
         Commands::Burn(sub_command_args) => {
             sub_commands::burn::burn(&wallet_repository, sub_command_args).await
+        }
+        Commands::RecoverMintQuotes(args) => {
+            sub_commands::recover_mint_quotes::run(&wallet_repository, args, &default_unit).await
         }
         Commands::Restore(sub_command_args) => {
             sub_commands::restore::restore(&wallet_repository, sub_command_args, &default_unit)

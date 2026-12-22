@@ -62,8 +62,7 @@ impl Wallet {
         store: crate::database::WalletStore,
         config: WalletConfig,
     ) -> Result<Self, FfiError> {
-        let db = crate::database::resolve_wallet_store(store)?;
-        let localstore = crate::database::create_cdk_database_from_ffi(db);
+        let localstore = crate::database::resolve_cdk_wallet_store(store)?;
 
         let m = Mnemonic::parse(&mnemonic)
             .map_err(|e| FfiError::internal(format!("Invalid mnemonic: {}", e)))?;
@@ -478,6 +477,18 @@ impl Wallet {
             )
             .await?;
         Ok(quote.into())
+    }
+
+    /// Inspect or import mint quotes locked to seed keys in an explicit counter range.
+    pub async fn recover_mint_quotes(
+        &self,
+        request: crate::types::quote::QuoteRecoveryRequest,
+    ) -> Result<crate::types::quote::QuoteRecoveryReport, FfiError> {
+        Ok(self
+            .inner
+            .recover_mint_quotes(request.try_into()?)
+            .await?
+            .into())
     }
 
     /// Mint tokens.
