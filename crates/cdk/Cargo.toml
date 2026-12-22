@@ -183,7 +183,7 @@ required-features = ["wallet"]
 [dev-dependencies]
 rusqlite = { version = "0.31", default-features = false }
 rand.workspace = true
-cdk-sqlite.workspace = true
+cdk-sqlite = { workspace = true, features = ["mint", "wallet"] }
 cdk-postgres.workspace = true
 cdk-fake-wallet.workspace = true
 bip39.workspace = true
@@ -193,7 +193,7 @@ anyhow.workspace = true
 nwc = { version = "0.45.0", default-features = false }
 serde_urlencoded = { version = "0.7", default-features = false }
 ureq = { version = "3.1.0", features = ["json"] }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 
 [[bench]]

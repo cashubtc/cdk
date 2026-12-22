@@ -244,14 +244,14 @@ jobs:
       - name: Build cdk-ffi
         shell: bash
         run: |
-          cargo build --release --package cdk-ffi \
+          cargo build --locked --profile release-ffi --package cdk-ffi \
             --target ${{ matrix.target }}
 
       - name: Fix dylib install name
         if: endsWith(matrix.artifact, '.dylib')
         run: |
           install_name_tool -id @rpath/libcdk_ffi.dylib \
-            target/${{ matrix.target }}/release/${{ matrix.artifact }}
+            target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}
 
       - name: Install uniffi-bindgen-go
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -266,7 +266,7 @@ jobs:
         run: |
           mkdir -p generated-bindings
           uniffi-bindgen-go \
-            "target/${{ matrix.target }}/release/${{ matrix.artifact }}" \
+            "target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}" \
             --library \
             --config bindings/go/uniffi.toml \
             --out-dir generated-bindings
@@ -281,7 +281,7 @@ jobs:
       - name: Strip debug symbols
         shell: bash
         run: |
-          FILE="target/${{ matrix.target }}/release/${{ matrix.artifact }}"
+          FILE="target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}"
           case "${{ matrix.target }}" in
             *windows*)  strip --strip-all "$FILE" ;;
             *apple*)    strip -S "$FILE" ;;
@@ -292,7 +292,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.artifact }}" \
+          cp "target/${{ matrix.target }}/release-ffi/${{ matrix.artifact }}" \
              "dist/${{ matrix.target }}-${{ matrix.artifact }}"
 
       - name: Upload artifact

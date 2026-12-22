@@ -17,12 +17,12 @@ async-trait = { workspace = true }
 bip39 = { workspace = true }
 cdk = { workspace = true, default-features = false, features = ["wallet", "nostr"] }
 cdk-http-client = { workspace = true, features = ["bitreq"] }
-cdk-sqlite = { workspace = true }
+cdk-sqlite = { workspace = true, features = ["wallet"] }
 cdk-postgres = { workspace = true, optional = true }
 cdk-supabase = { workspace = true, optional = true, features = ["wallet"] }
 cdk-nostr = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-cdk-sql-common = { workspace = true }
+cdk-sql-common = { workspace = true, features = ["wallet"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -30,14 +30,19 @@ tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
 uniffi = { workspace = true, features = ["cli", "tokio"] }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-cdk-common.workspace = true
+cdk-common = { workspace = true, features = ["wallet"] }
 tracing.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 log = "0.4"
 
+# Use smaller precomputed tables on mobile.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+secp256k1-sys = { version = "0.10", default-features = false, features = ["lowmemory"] }
 
 [features]
 default = ["npubcash", "nwc", "bip353"]

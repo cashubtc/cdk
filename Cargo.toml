@@ -50,7 +50,7 @@ async-trait = "0.1"
 axum = { version = "0.8.1", features = ["ws"] }
 bitcoin = { version = "0.32.2", features = ["base64", "serde", "rand", "rand-std"] }
 bip39 = { version = "2.0", features = ["rand"] }
-jsonwebtoken = "9.2.0"
+jsonwebtoken = { version = "9.2.0", default-features = false }
 cashu = { path = "./crates/cashu", default-features = false, version = "=0.18.8" }
 cdk = { path = "./crates/cdk", default-features = false, version = "=0.18.8" }
 cdk-common = { path = "./crates/cdk-common", default-features = false, version = "=0.18.8" }
@@ -64,8 +64,8 @@ cdk-http-client = { path = "./crates/cdk-http-client", default-features = false,
 cdk-payment-processor = { path = "./crates/cdk-payment-processor", default-features = true, version = "=0.18.8" }
 cdk-mint-rpc = { path = "./crates/cdk-mint-rpc", version = "=0.18.8" }
 cdk-redb = { path = "./crates/cdk-redb", default-features = true, version = "=0.18.8" }
-cdk-sql-common = { path = "./crates/cdk-sql-common", default-features = true, version = "=0.18.8" }
-cdk-sqlite = { path = "./crates/cdk-sqlite", default-features = true, version = "=0.18.8" }
+cdk-sql-common = { path = "./crates/cdk-sql-common", default-features = false, version = "=0.18.8" }
+cdk-sqlite = { path = "./crates/cdk-sqlite", default-features = false, version = "=0.18.8" }
 cdk-postgres = { path = "./crates/cdk-postgres", default-features = true, version = "=0.18.8" }
 cdk-signatory = { path = "./crates/cdk-signatory", version = "=0.18.8", default-features = false }
 cdk-mintd = { path = "./crates/cdk-mintd", version = "=0.18.8", default-features = false }
@@ -89,7 +89,7 @@ serde_ignored = { version = "0.1.14", default-features = false }
 serde_json = "1.0.157"
 thiserror = { version = "2" }
 toml = { version = "0.8.23", default-features = false, features = ["display"] }
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "test-util", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
 tokio-util = { version = "0.7.11", default-features = false }
 tower = "0.5.2"
 tower-http = { version = "0.6.1", features = ["compression-full", "decompression-full", "cors", "trace", "fs"] }
@@ -159,6 +159,14 @@ lto = true          # Enable Link Time Optimization
 codegen-units = 1   # Reduce number of codegen units to increase optimizations.
 panic = "abort"     # Abort on panic
 strip = "debuginfo" # Partially strip symbols from binary
+
+# Keep unwinding for UniFFI and retain symbols until binding generation.
+[profile.release-ffi]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
 
 [profile.release-static]
 inherits = "release"
