@@ -34,27 +34,30 @@ where
     let mut builder = MintBuilder::new(db.clone())
         .with_limits(2, 2)
         .with_batch_minting(Some(10), Some(vec!["bolt11".to_owned()]));
-    builder
-        .add_payment_processor(
-            CurrencyUnit::Sat,
-            PaymentMethod::BOLT11,
-            MintMeltLimits::new(1, 10_000),
-            Arc::new(FakeWallet::new(
-                FeeReserve {
-                    min_fee_reserve: 1.into(),
-                    percent_fee_reserve: 0.0,
-                },
-                Default::default(),
-                Default::default(),
-                0,
+    let fake = Arc::new(FakeWallet::new(
+        FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 0.0,
+        },
+        Default::default(),
+        Default::default(),
+        0,
+        CurrencyUnit::Sat,
+    ));
+    for method in [PaymentMethod::BOLT11, PaymentMethod::BOLT12] {
+        builder
+            .add_payment_processor(
                 CurrencyUnit::Sat,
-            )),
-        )
-        .await
-        .unwrap();
+                method,
+                MintMeltLimits::new(1, 10_000),
+                fake.clone(),
+            )
+            .await
+            .unwrap();
+    }
 
     let mut info = builder.current_mint_info();
-    for method in ["bolt12", "onchain", "paypal"] {
+    for method in ["onchain", "paypal"] {
         info.nuts.nut04.methods.push(MintMethodSettings {
             method: PaymentMethod::from(method),
             unit: CurrencyUnit::Sat,
@@ -688,4 +691,182 @@ async fn quote_lookup_wallet_accepts_a_tweaked_lock() {
     assert_eq!(page.quotes.len(), 1);
     assert_eq!(page.quotes[0].quote(), PAID);
     assert!(page.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn quote_lookup_recovered_lock_issues_once_and_restores_outputs() {
+    use cdk::nuts::nut00::transaction::MintQuoteState as QuoteInputState;
+    use cdk::nuts::nut10::nutroot::sign_input_key_path;
+    use cdk::nuts::{KeySetVersion, MintRequest, PreMintSecrets, RestoreRequest};
+    use cdk::wallet::quote_recovery::{QuoteKeyDerivation, QuoteRecoveryRequest};
+    use cdk::wallet::{HttpClient, MintConnector, WalletBuilder};
+    use cdk_common::database::WalletDatabase;
+    use cdk_common::secret::Secret;
+
+    for version in [KeySetVersion::Version01, KeySetVersion::Version02] {
+        let mint = build_mint(
+            Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+            false,
+        )
+        .await;
+        mint.start().await.unwrap();
+        if version == KeySetVersion::Version02 {
+            mint.rotate_keyset_by_version(
+                CurrencyUnit::Sat,
+                cdk_integration_tests::standard_keyset_amounts(32),
+                0,
+                version,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let server = Server::start(mint.clone(), &["bolt12"]).await;
+        let client = HttpClient::new(server.url.parse().unwrap(), None);
+        let seed = [31; 64];
+        let key = cashu::nuts::nut20::derive_quote_locking_key(&seed, 0).unwrap();
+        let created = server
+            .post(
+                "/v1/mint/quote/bolt12",
+                &json!({"amount": 10, "unit": "sat", "pubkey": key.public_key()}),
+                None,
+            )
+            .await;
+        let id = created["quote"].as_str().unwrap();
+        let status_path = format!("/v1/mint/quote/bolt12/{id}");
+        let status = async {
+            loop {
+                let status = server.get(&status_path).await;
+                if status["amount_paid"] == 10 {
+                    break status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let paid = tokio::time::timeout(std::time::Duration::from_secs(5), status)
+            .await
+            .unwrap();
+        assert_eq!(paid["amount_issued"], 0);
+
+        let keyset_id = mint.get_active_keysets()[&CurrencyUnit::Sat];
+        assert_eq!(keyset_id.get_version(), version);
+        let mint_request = |amounts: &[u64], issued, lock: &SecretKey| {
+            let secret = || match version {
+                KeySetVersion::Version02 => Secret::generate_v3().0,
+                _ => Secret::generate(),
+            };
+            let outputs = PreMintSecrets::from_secrets(
+                keyset_id,
+                amounts.iter().copied().map(Amount::from).collect(),
+                amounts.iter().map(|_| secret()).collect(),
+            )
+            .unwrap()
+            .blinded_messages();
+            let mut request = MintRequest {
+                quote: id.to_owned(),
+                outputs,
+                signature: None,
+            };
+            if version == KeySetVersion::Version02 {
+                let transaction = request
+                    .transaction(&QuoteInputState {
+                        lock_key: lock.public_key(),
+                        issued,
+                    })
+                    .unwrap();
+                request.signature = Some(
+                    sign_input_key_path(&transaction, 0, lock)
+                        .unwrap()
+                        .to_string(),
+                );
+            } else {
+                request.sign(lock).unwrap();
+            }
+            request
+        };
+        let method = PaymentMethod::BOLT12;
+        client
+            .post_mint(&method, mint_request(&[4], Amount::ZERO, &key))
+            .await
+            .unwrap();
+        let partial = server.get(&status_path).await;
+        assert_eq!(partial["amount_paid"], 10);
+        assert_eq!(partial["amount_issued"], 4);
+
+        let store = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+        let wallet = WalletBuilder::new()
+            .mint_url(server.url.parse().unwrap())
+            .unit(CurrencyUnit::Sat)
+            .seed(seed)
+            .localstore(store.clone())
+            .build()
+            .unwrap();
+        let mut scan = QuoteRecoveryRequest {
+            method: PaymentMethod::BOLT12,
+            counters: 0..1,
+            derivation: QuoteKeyDerivation::Nut20,
+            batch_size: None,
+            page_size: Some(NonZeroU64::MIN),
+            only_mintable: true,
+            import: true,
+            cancellation: None,
+        };
+        let report = wallet.recover_mint_quotes(scan.clone()).await.unwrap();
+        assert_eq!(report.quotes.len(), 1, "{report:?}");
+        assert_eq!(report.quotes[0].id, id);
+        assert_eq!(report.quotes[0].amount_paid, Amount::from(10));
+        assert_eq!(report.quotes[0].amount_issued, Amount::from(4));
+        assert_eq!(server.get(&status_path).await, partial);
+
+        let lock = store
+            .get_mint_quote(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .secret_key
+            .unwrap();
+        let one = mint_request(&[4, 2], Amount::from(4), &lock);
+        let two = mint_request(&[4, 2], Amount::from(4), &lock);
+        let (first, second) = tokio::join!(
+            client.post_mint(&method, one.clone()),
+            client.post_mint(&method, two.clone()),
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+        let (issued, rejected) = if first.is_ok() {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        // The client can recover the recorded outputs after losing the response.
+        let restored = client
+            .post_restore(RestoreRequest {
+                outputs: issued.outputs.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(restored.outputs, issued.outputs);
+        assert_eq!(restored.signatures.len(), 2);
+        let empty = client
+            .post_restore(RestoreRequest {
+                outputs: rejected.outputs,
+            })
+            .await
+            .unwrap();
+        assert!(empty.signatures.is_empty());
+
+        assert!(wallet
+            .recover_mint_quotes(scan.clone())
+            .await
+            .unwrap()
+            .quotes
+            .is_empty());
+        scan.only_mintable = false;
+        let report = wallet.recover_mint_quotes(scan).await.unwrap();
+        assert_eq!(report.quotes[0].amount_issued, Amount::from(10));
+        let issued_status = server.get(&status_path).await;
+        assert_eq!(issued_status["amount_paid"], 10);
+        assert_eq!(issued_status["amount_issued"], 10);
+        assert_eq!(wallet.total_balance().await.unwrap(), Amount::ZERO);
+        mint.stop().await.unwrap();
+    }
 }
