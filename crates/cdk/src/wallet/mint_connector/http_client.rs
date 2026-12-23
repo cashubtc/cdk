@@ -1562,12 +1562,10 @@ mod tests {
     fn delivery_payload() -> PaymentRequestPayload {
         PaymentRequestPayload {
             id: Some("payment-id".to_string()),
-            token: crate::nuts::TokenV4 {
-                mint_url: MintUrl::from_str("https://mint.example.com").expect("parse url"),
-                unit: CurrencyUnit::Sat,
-                memo: None,
-                token: Vec::new(),
-            },
+            memo: None,
+            mint: MintUrl::from_str("https://mint.example.com").expect("parse url"),
+            unit: CurrencyUnit::Sat,
+            proofs: Vec::new(),
         }
     }
 
@@ -1605,7 +1603,13 @@ mod tests {
         assert_eq!(calls[0].url, receiver_url());
         assert_eq!(
             calls[0].payload,
-            serde_json::to_value(&payload).expect("serialize payload")
+            serde_json::json!({
+                "id": "payment-id",
+                "mint": "https://mint.example.com",
+                "unit": "sat",
+                "memo": null,
+                "proofs": [],
+            })
         );
     }
 

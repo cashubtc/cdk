@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
+#[cfg(feature = "nostr")]
+use cdk_common::ReceivedPaymentRequestPayload;
 use cdk_common::{Amount, PaymentRequest, PaymentRequestPayload, SupportedMethod, TransportType};
 #[cfg(feature = "nostr")]
 use futures::StreamExt;
@@ -181,7 +183,7 @@ impl PreparedPaymentRequest {
 
         let delivery_result = self
             .wallet
-            .deliver_payment_request(&self.payment_request, &self.transport, token)
+            .deliver_payment_request(&self.payment_request, &self.transport, &token)
             .await;
 
         payment_request_delivery_result(operation_id, delivery_result)
@@ -393,15 +395,17 @@ impl Wallet {
         &self,
         payment_request: &PaymentRequest,
         transport: &Transport,
-        token: crate::nuts::Token,
+        token: &crate::nuts::Token,
     ) -> Result<(), Error> {
-        let token = match token {
-            crate::nuts::Token::TokenV4(token) => token,
-            crate::nuts::Token::TokenV3(token) => token.try_into()?,
-        };
+        // Keep both transports on the legacy payload until receivers have upgraded.
+        let proofs = self.token_proofs(token).await?;
+
         let payload = PaymentRequestPayload {
             id: payment_request.payment_id.clone(),
-            token,
+            memo: None,
+            mint: self.mint_url.clone(),
+            unit: self.unit.clone(),
+            proofs,
         };
 
         match transport._type {
@@ -1326,7 +1330,7 @@ mod tests {
             .deliver_payment_request(
                 &payment_request(Some(CurrencyUnit::Sat), Some(Amount::from(1)), vec![]),
                 &transport,
-                token,
+                &token,
             )
             .await
             .expect_err("delivery should fail");
@@ -2373,7 +2377,7 @@ impl WalletRepository {
 
         while let Some(item) = stream.next().await {
             match item {
-                Ok(PaymentRequestPayload { token, .. }) => {
+                Ok(ReceivedPaymentRequestPayload { token, .. }) => {
                     if !payment_request_mint_policy_accepts_mint(
                         &mints,
                         mint_preferred,
@@ -2454,8 +2458,9 @@ impl WalletRepository {
                 match UnwrappedGift::from_gift_wrap(&keys, &event) {
                     Ok(unwrapped) => {
                         let rumor = unwrapped.rumor;
-                        match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
-                            Ok(PaymentRequestPayload { token, .. }) => {
+                        match serde_json::from_str::<ReceivedPaymentRequestPayload>(&rumor.content)
+                        {
+                            Ok(ReceivedPaymentRequestPayload { token, .. }) => {
                                 if !payment_request_mint_policy_accepts_mint(
                                     &mints,
                                     mint_preferred,

@@ -542,7 +542,7 @@ impl CreateRequestResult {
 /// Sent over Nostr or other transports.
 #[derive(uniffi::Object)]
 pub struct PaymentRequestPayload {
-    inner: cdk::nuts::PaymentRequestPayload,
+    inner: cdk::nuts::ReceivedPaymentRequestPayload,
 }
 
 #[uniffi::export]
@@ -550,7 +550,7 @@ impl PaymentRequestPayload {
     /// Decode PaymentRequestPayload from JSON string
     #[uniffi::constructor]
     pub fn from_string(json: String) -> Result<Arc<PaymentRequestPayload>, FfiError> {
-        let inner: cdk::nuts::PaymentRequestPayload = serde_json::from_str(&json)?;
+        let inner: cdk::nuts::ReceivedPaymentRequestPayload = serde_json::from_str(&json)?;
         Ok(Arc::new(PaymentRequestPayload { inner }))
     }
 
@@ -617,7 +617,7 @@ mod tests {
         let mint_url = cdk::mint_url::MintUrl::from_str("https://mint.example.com").unwrap();
         let unit = cdk::nuts::CurrencyUnit::Sat;
 
-        let inner = cdk::nuts::PaymentRequestPayload {
+        let inner = cdk::nuts::ReceivedPaymentRequestPayload {
             id: Some("test-id".to_string()),
             token: cdk::nuts::TokenV4 {
                 mint_url,
@@ -642,7 +642,7 @@ mod tests {
         let mint_url = cdk::mint_url::MintUrl::from_str("https://mint.example.com").unwrap();
         let unit = cdk::nuts::CurrencyUnit::Sat;
 
-        let inner = cdk::nuts::PaymentRequestPayload {
+        let inner = cdk::nuts::ReceivedPaymentRequestPayload {
             id: Some("test-id".to_string()),
             token: cdk::nuts::TokenV4 {
                 mint_url,

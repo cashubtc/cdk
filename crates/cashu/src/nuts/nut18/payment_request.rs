@@ -307,10 +307,26 @@ impl PaymentRequestBuilder {
     }
 }
 
-/// NUT-18 payment payload. Only the serialized token format is emitted.
+/// Legacy NUT-18 wire payload used for delivery until receivers have upgraded.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentRequestPayload {
+    /// Id
+    pub id: Option<String>,
+    /// Memo
+    pub memo: Option<String>,
+    /// Mint
+    pub mint: MintUrl,
+    /// Unit
+    pub unit: CurrencyUnit,
+    /// Proofs
+    pub proofs: Proofs,
+}
+
+/// Incoming NUT-18 payment normalized to a V4 token for redemption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "IncomingPayload")]
-pub struct PaymentRequestPayload {
+pub struct ReceivedPaymentRequestPayload {
     /// Payment request ID
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -330,21 +346,12 @@ fn serialize_token<S: serde::Serializer>(
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum IncomingPayload {
-    Token {
-        id: Option<String>,
-        token: String,
-    },
-    // DEPRECATED: remove this receive-only fallback once legacy NUT-18 senders retire.
-    Legacy {
-        id: Option<String>,
-        mint: MintUrl,
-        unit: CurrencyUnit,
-        memo: Option<String>,
-        proofs: Proofs,
-    },
+    Token { id: Option<String>, token: String },
+    // DEPRECATED: remove this fallback once legacy NUT-18 senders retire.
+    Legacy(PaymentRequestPayload),
 }
 
-impl TryFrom<IncomingPayload> for PaymentRequestPayload {
+impl TryFrom<IncomingPayload> for ReceivedPaymentRequestPayload {
     type Error = crate::nuts::nut00::Error;
 
     fn try_from(payload: IncomingPayload) -> Result<Self, Self::Error> {
@@ -353,13 +360,13 @@ impl TryFrom<IncomingPayload> for PaymentRequestPayload {
                 id,
                 token: token.parse()?,
             }),
-            IncomingPayload::Legacy {
+            IncomingPayload::Legacy(PaymentRequestPayload {
                 id,
                 mint,
                 unit,
                 memo,
                 proofs,
-            } => {
+            }) => {
                 let Token::TokenV4(token) = Token::new(mint, proofs, memo, unit) else {
                     return Err(Self::Error::UnsupportedToken);
                 };
@@ -383,12 +390,13 @@ mod tests {
     const PAYMENT_REQUEST: &str = "creqAp2FpaGI3YTkwMTc2YWEKYXVjc2F0YXP2YW2BeCJodHRwczovL25vZmVlcy50ZXN0bnV0LmNhc2h1LnNwYWNlYWT2YXSBo2F0ZW5vc3RyYWF4qW5wcm9maWxlMXFxc2dtNnFmYTNjOGR0ejJmdnpodmZxZWFjbXdtMGU1MHBlM2s1dGZtdnBqam1uMHZqN20ydGdwejNtaHh1ZTY5dWhoeWV0dnY5dWp1ZXJwZDQ2aHh0bmZkdXEzd2Ftbnd2YXo3dG1qdjRreHo3Znc4cWVueHZld3dkY3h6Y205OXVxczZhbW53dmF6N3Rtd2RhZWp1bXIwZHM0bGpoN25hZ4GCYW5iMTc=";
 
     #[test]
-    fn legacy_payload_reencodes_as_token_only() {
+    fn receives_both_payload_formats_and_rejects_mixed_fields() {
         let legacy = serde_json::json!({
             "id": "abc", "mint": "https://mint.example.com", "unit": "sat",
             "memo": "thanks", "proofs": [crate::nuts::nut00::tests::proof_with_wallet_metadata()]
         });
-        let payload: PaymentRequestPayload = serde_json::from_value(legacy.clone()).unwrap();
+        let payload: ReceivedPaymentRequestPayload =
+            serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(payload.token.memo.as_deref(), Some("thanks"));
         assert_eq!(payload.token.value().unwrap(), Amount::from(2));
         let encoded = serde_json::to_value(&payload).unwrap();
@@ -398,13 +406,13 @@ mod tests {
         );
         assert!(encoded["token"].as_str().unwrap().starts_with("cashuB"));
         assert_eq!(
-            serde_json::from_value::<PaymentRequestPayload>(encoded.clone()).unwrap(),
+            serde_json::from_value::<ReceivedPaymentRequestPayload>(encoded.clone()).unwrap(),
             payload
         );
 
         let mut mixed = legacy;
         mixed["token"] = encoded["token"].clone();
-        assert!(serde_json::from_value::<PaymentRequestPayload>(mixed).is_err());
+        assert!(serde_json::from_value::<ReceivedPaymentRequestPayload>(mixed).is_err());
     }
 
     #[test]
@@ -416,7 +424,7 @@ mod tests {
             CurrencyUnit::Sat,
         );
         let json = serde_json::json!({"id": null, "token": token.to_string()});
-        let payload: PaymentRequestPayload = serde_json::from_value(json).unwrap();
+        let payload: ReceivedPaymentRequestPayload = serde_json::from_value(json).unwrap();
         assert_eq!(
             serde_json::to_value(payload).unwrap(),
             serde_json::json!({"token": token.to_string()})
@@ -426,7 +434,7 @@ mod tests {
             format!("cashu:{token}"),
             "cashuB!".into(),
         ] {
-            assert!(serde_json::from_value::<PaymentRequestPayload>(
+            assert!(serde_json::from_value::<ReceivedPaymentRequestPayload>(
                 serde_json::json!({"token": invalid})
             )
             .is_err());

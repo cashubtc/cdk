@@ -1,11 +1,11 @@
 //! Nostr payment event stream
 //!
-//! This stream exposes incoming Nostr payment messages as a standard `Stream<Item = Result<PaymentRequestPayload, Error>>`
+//! This stream exposes incoming Nostr payment messages as a standard `Stream<Item = Result<ReceivedPaymentRequestPayload, Error>>`
 //! so callers can `select!`/`next().await`, cancel via `CancellationToken`, or combine with other streams.
 
 use std::task::Poll;
 
-use cdk_common::PaymentRequestPayload;
+use cdk_common::ReceivedPaymentRequestPayload;
 use futures::{FutureExt, Stream, StreamExt};
 use nostr::prelude::{Filter, Keys, Kind, PublicKey, UnwrappedGift};
 use nostr_sdk::prelude::{Client, ClientNotification, RelayCapabilities, SignerAuthenticator};
@@ -19,7 +19,7 @@ use crate::wallet::streams::RecvFuture;
 pub struct NostrPaymentEventStream {
     cancel: CancellationToken,
     // Internal channel receiver for parsed payloads
-    rx: Option<mpsc::Receiver<Result<PaymentRequestPayload, Error>>>,
+    rx: Option<mpsc::Receiver<Result<ReceivedPaymentRequestPayload, Error>>>,
     // A future that initializes the client + subscription and spawns the notification pump
     init_fut: Option<RecvFuture<'static, Result<(), Error>>>,
     // Future to detect external cancellation
@@ -29,7 +29,7 @@ pub struct NostrPaymentEventStream {
 impl NostrPaymentEventStream {
     pub fn new(keys: Keys, relays: Vec<String>, pubkey: PublicKey) -> Self {
         let cancel = CancellationToken::new();
-        let (tx, rx) = mpsc::channel::<Result<PaymentRequestPayload, Error>>(32);
+        let (tx, rx) = mpsc::channel::<Result<ReceivedPaymentRequestPayload, Error>>(32);
 
         let init_cancel = cancel.clone();
         let init_fut = Box::pin(async move {
@@ -90,7 +90,7 @@ async fn pump_notifications<S>(
     client: Client,
     keys: Keys,
     mut notifications: S,
-    tx: mpsc::Sender<Result<PaymentRequestPayload, Error>>,
+    tx: mpsc::Sender<Result<ReceivedPaymentRequestPayload, Error>>,
     cancel: CancellationToken,
 ) where
     S: Stream<Item = ClientNotification> + Unpin,
@@ -105,10 +105,10 @@ async fn pump_notifications<S>(
         let item = match notification {
             Some(ClientNotification::Event { event, .. }) => {
                 match UnwrappedGift::from_gift_wrap(&keys, &event) {
-                    Ok(unwrapped) => {
-                        serde_json::from_str::<PaymentRequestPayload>(&unwrapped.rumor.content)
-                            .map_err(|e| Error::Custom(format!("Invalid payload JSON: {e}")))
-                    }
+                    Ok(unwrapped) => serde_json::from_str::<ReceivedPaymentRequestPayload>(
+                        &unwrapped.rumor.content,
+                    )
+                    .map_err(|e| Error::Custom(format!("Invalid payload JSON: {e}"))),
                     Err(e) => Err(Error::Custom(format!("Unwrap gift wrap failed: {e}"))),
                 }
             }
@@ -132,7 +132,7 @@ async fn pump_notifications<S>(
 }
 
 impl Stream for NostrPaymentEventStream {
-    type Item = Result<PaymentRequestPayload, Error>;
+    type Item = Result<ReceivedPaymentRequestPayload, Error>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
