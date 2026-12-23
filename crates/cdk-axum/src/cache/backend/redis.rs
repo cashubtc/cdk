@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::cache::{HttpCacheKey, HttpCacheStorage};
 
@@ -9,8 +12,44 @@ use crate::cache::{HttpCacheKey, HttpCacheStorage};
 ///
 /// The clients' response timeout covers a single attempt. After a dropped
 /// connection, calls wait on the client's reconnection with backoff, which can
-/// take minutes. A request whose cache call times out runs uncached.
+/// take minutes. A lookup that times out counts as a miss. A write that times
+/// out is retried in the background, because its request has already committed.
 const REDIS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pause between attempts to write a response Redis did not take.
+const WRITE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Responses kept in memory while Redis has not taken them. Past this, a
+/// response gets a single write attempt, so an outage cannot exhaust memory.
+const MAX_PENDING_WRITES: usize = 1_000;
+
+/// Responses of committed requests that Redis has not taken yet.
+#[derive(Clone, Default)]
+struct PendingWrites(Arc<Mutex<HashMap<HttpCacheKey, Vec<u8>>>>);
+
+impl PendingWrites {
+    fn lock(&self) -> MutexGuard<'_, HashMap<HttpCacheKey, Vec<u8>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep a response until [`Self::remove`]. Returns whether there was room.
+    fn insert(&self, key: &HttpCacheKey, value: &[u8]) -> bool {
+        let mut pending = self.lock();
+        if pending.len() >= MAX_PENDING_WRITES {
+            return false;
+        }
+        pending.insert(key.clone(), value.to_vec());
+        true
+    }
+
+    fn get(&self, key: &HttpCacheKey) -> Option<Vec<u8>> {
+        self.lock().get(key).cloned()
+    }
+
+    fn remove(&self, key: &HttpCacheKey) {
+        self.lock().remove(key);
+    }
+}
 
 /// Redis client enum to handle both single-node and cluster Redis clients.
 ///
@@ -26,6 +65,40 @@ pub enum RedisClient {
     Cluster(redis::cluster_async::ClusterConnection),
 }
 
+impl RedisClient {
+    /// Write a value once, within [`REDIS_CALL_TIMEOUT`].
+    async fn write(&self, key: &[u8], value: &[u8], ttl: u64) -> Result<(), String> {
+        let result: Result<redis::RedisResult<()>, _> = match self {
+            Self::Single(conn) => {
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(key, value, ttl)).await
+            }
+            Self::Cluster(conn) => {
+                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(key, value, ttl)).await
+            }
+        };
+        match result {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(_) => Err("timed out".to_string()),
+        }
+    }
+
+    /// Write a value, retrying until `deadline`.
+    async fn write_until(&self, key: &[u8], value: &[u8], ttl: u64, deadline: Instant) {
+        let mut warned = false;
+        while let Err(err) = self.write(key, value, ttl).await {
+            if Instant::now() + WRITE_RETRY_DELAY >= deadline {
+                tracing::error!("Giving up on setting value in redis: {}", err);
+                return;
+            }
+            if !warned {
+                tracing::warn!("Failed to set value in redis, retrying: {}", err);
+                warned = true;
+            }
+            tokio::time::sleep(WRITE_RETRY_DELAY).await;
+        }
+    }
+}
+
 impl std::fmt::Debug for RedisClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -38,10 +111,16 @@ impl std::fmt::Debug for RedisClient {
 /// Redis cache storage for the HTTP cache.
 ///
 /// This cache storage backend uses Redis to store the cache.
+///
+/// A cached response belongs to a request that has already committed, and a
+/// retry of that request can only be answered from the cache. A response Redis
+/// does not take is therefore kept in memory, where it answers retries that
+/// reach this instance, and written in the background until it would expire.
 pub struct HttpCacheRedis {
     cache_ttl: Duration,
     prefix: Option<Vec<u8>>,
     client: RedisClient,
+    pending: PendingWrites,
 }
 
 impl std::fmt::Debug for HttpCacheRedis {
@@ -79,6 +158,7 @@ impl HttpCacheRedis {
             client,
             prefix: None,
             cache_ttl: Duration::from_secs(60),
+            pending: PendingWrites::default(),
         }
     }
 
@@ -99,6 +179,10 @@ impl HttpCacheStorage for HttpCacheRedis {
     }
 
     async fn get(&self, key: &HttpCacheKey) -> Option<Vec<u8>> {
+        if let Some(value) = self.pending.get(key) {
+            return Some(value);
+        }
+
         let mut db_key = self.prefix.clone().unwrap_or_default();
         db_key.extend(&**key);
 
@@ -128,20 +212,23 @@ impl HttpCacheStorage for HttpCacheRedis {
         db_key.extend(&*key);
 
         let ttl = self.cache_ttl.as_secs();
-        let result: Result<redis::RedisResult<()>, _> = match &self.client {
-            RedisClient::Single(conn) => {
-                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(db_key, value, ttl))
-                    .await
+        let client = self.client.clone();
+        if !self.pending.insert(&key, &value) {
+            if let Err(err) = client.write(&db_key, &value, ttl).await {
+                tracing::error!("Failed to set value in redis: {}", err);
             }
-            RedisClient::Cluster(conn) => {
-                tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().set_ex(db_key, value, ttl))
-                    .await
-            }
-        };
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::error!("Failed to set value in redis: {}", err),
-            Err(_) => tracing::error!("Timed out setting value in redis"),
+            return;
         }
+
+        // Spawned, so the write also outlives a client that disconnects.
+        let deadline = Instant::now() + self.cache_ttl;
+        let pending = self.pending.clone();
+        let write = tokio::spawn(async move {
+            client.write_until(&db_key, &value, ttl, deadline).await;
+            pending.remove(&key);
+        });
+        // Peers read the response from Redis, so give it a chance to arrive
+        // before the client can retry against one of them.
+        let _ = tokio::time::timeout(REDIS_CALL_TIMEOUT, write).await;
     }
 }
