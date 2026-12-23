@@ -697,12 +697,11 @@ mod tests {
         let user = driver.get_user().unwrap_or("postgres");
         let password = driver
             .get_password()
-            .map(|password| String::from_utf8_lossy(password).into_owned())
+            .map(|password| format!("password={} ", String::from_utf8_lossy(password)))
             .unwrap_or_default();
         let dbname = driver.get_dbname().unwrap_or(user);
         let config = PgConfig::from(
-            format!("host=127.0.0.1 port={port} user={user} password={password} dbname={dbname}")
-                .as_str(),
+            format!("host=127.0.0.1 port={port} user={user} {password}dbname={dbname}").as_str(),
         );
         (config, dropping)
     }
