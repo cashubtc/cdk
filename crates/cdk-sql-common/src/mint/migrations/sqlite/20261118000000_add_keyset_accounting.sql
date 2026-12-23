@@ -7,13 +7,36 @@ CREATE TABLE keyset_accounting (
 );
 
 CREATE VIEW keyset_accounting_totals AS
-SELECT keyset_id,
-    CAST(SUM(total_issued) AS BIGINT) AS total_issued,
-    CAST(SUM(total_redeemed) AS BIGINT) AS total_redeemed,
-    CAST(SUM(fee_collected) AS BIGINT) AS fee_collected
+SELECT
+    keyset_id,
+    CASE
+        WHEN issued_hi + (issued_lo / 4294967296) <= 2147483647
+            THEN ((issued_hi + (issued_lo / 4294967296)) * 4294967296) + (issued_lo % 4294967296)
+        ELSE NULL
+    END AS total_issued,
+    CASE
+        WHEN redeemed_hi + (redeemed_lo / 4294967296) <= 2147483647
+            THEN ((redeemed_hi + (redeemed_lo / 4294967296)) * 4294967296) + (redeemed_lo % 4294967296)
+        ELSE NULL
+    END AS total_redeemed,
+    CASE
+        WHEN fee_hi + (fee_lo / 4294967296) <= 2147483647
+            THEN ((fee_hi + (fee_lo / 4294967296)) * 4294967296) + (fee_lo % 4294967296)
+        ELSE NULL
+    END AS fee_collected
 FROM (
-    SELECT keyset_id, total_issued, total_redeemed, fee_collected FROM keyset_amounts
-    UNION ALL
-    SELECT keyset_id, total_issued, total_redeemed, fee_collected FROM keyset_accounting
-) AS amounts
-GROUP BY keyset_id;
+    SELECT
+        keyset_id,
+        SUM(total_issued / 4294967296) AS issued_hi,
+        SUM(total_issued % 4294967296) AS issued_lo,
+        SUM(total_redeemed / 4294967296) AS redeemed_hi,
+        SUM(total_redeemed % 4294967296) AS redeemed_lo,
+        SUM(fee_collected / 4294967296) AS fee_hi,
+        SUM(fee_collected % 4294967296) AS fee_lo
+    FROM (
+        SELECT keyset_id, total_issued, total_redeemed, fee_collected FROM keyset_amounts
+        UNION ALL
+        SELECT keyset_id, total_issued, total_redeemed, fee_collected FROM keyset_accounting
+    ) AS amounts
+    GROUP BY keyset_id
+) AS totals;

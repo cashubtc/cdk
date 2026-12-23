@@ -8,9 +8,21 @@ CREATE TABLE keyset_accounting (
 
 CREATE VIEW keyset_accounting_totals AS
 SELECT keyset_id,
-    CAST(SUM(total_issued) AS BIGINT) AS total_issued,
-    CAST(SUM(total_redeemed) AS BIGINT) AS total_redeemed,
-    CAST(SUM(fee_collected) AS BIGINT) AS fee_collected
+    CASE
+        WHEN SUM(total_issued) <= 9223372036854775807
+            THEN CAST(SUM(total_issued) AS BIGINT)
+        ELSE NULL
+    END AS total_issued,
+    CASE
+        WHEN SUM(total_redeemed) <= 9223372036854775807
+            THEN CAST(SUM(total_redeemed) AS BIGINT)
+        ELSE NULL
+    END AS total_redeemed,
+    CASE
+        WHEN SUM(fee_collected) <= 9223372036854775807
+            THEN CAST(SUM(fee_collected) AS BIGINT)
+        ELSE NULL
+    END AS fee_collected
 FROM (
     SELECT keyset_id, total_issued, total_redeemed, fee_collected FROM keyset_amounts
     UNION ALL

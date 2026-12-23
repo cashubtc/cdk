@@ -13,6 +13,7 @@ use cdk_common::secret::Secret;
 use cdk_common::util::unix_time;
 use cdk_common::{Amount, Id, Proof, Proofs, PublicKey, State};
 
+use super::accounting::AccountingColumn;
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::{DatabaseExecutor, SqlBackend};
 use crate::stmt::{query, Column};
@@ -92,20 +93,6 @@ pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, St
             p2pk_e: None,
         },
         state,
-    ))
-}
-
-pub(super) fn sql_row_to_hashmap_amount(row: Vec<Column>) -> Result<(Id, Amount), Error> {
-    unpack_into!(
-        let (
-            keyset_id, amount
-        ) = row
-    );
-
-    let amount: u64 = column_as_number!(amount);
-    Ok((
-        column_as_string!(keyset_id, Id::from_str, Id::from_bytes),
-        Amount::from(amount),
     ))
 }
 
@@ -534,21 +521,8 @@ where
 
     /// Get total proofs redeemed by keyset id
     async fn get_total_redeemed(&self) -> Result<HashMap<Id, Amount>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        query(
-            r#"
-            SELECT
-                keyset_id,
-                total_redeemed as amount
-            FROM
-                keyset_accounting_totals
-        "#,
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .map(sql_row_to_hashmap_amount)
-        .collect()
+        self.read_keyset_totals(AccountingColumn::TotalRedeemed)
+            .await
     }
 
     async fn get_proof_ys_by_operation_id(
