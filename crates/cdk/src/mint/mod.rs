@@ -931,25 +931,10 @@ impl Mint {
             result = Err(err);
         }
 
-        // Wait for the keyset accounting task to complete
-        if let Some(mut handle) = task_state.accounting_handle.take() {
-            match tokio::time::timeout(STOP_GRACE, &mut handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(join_error)) if join_error.is_cancelled() => {}
-                Ok(Err(join_error)) => {
-                    tracing::error!("Keyset accounting task panicked: {:?}", join_error);
-                    result = Err(Error::Internal);
-                }
-                Err(_) => {
-                    tracing::error!(
-                        "Keyset accounting task did not stop within {:?}; aborting it",
-                        STOP_GRACE
-                    );
-                    handle.abort();
-                    task_state.accounting_handle = Some(handle);
-                    result = Err(Error::Internal);
-                }
-            }
+        if let Err(err) =
+            Self::join_or_abort(&mut task_state.accounting_handle, "Keyset accounting").await
+        {
+            result = Err(err);
         }
 
         // Stopping the supervisor may abort an in-flight payment handler whose
@@ -967,21 +952,14 @@ impl Mint {
             result = Err(Error::Internal);
         }
         // A supervisor can still journal a finalized melt while stopping.
-        if task_state.supervisor_handle.is_none() && task_state.accounting_handle.is_none() {
-            let drain = async {
-                while db.flush_keyset_accounting(accounting_batch_size).await?
-                    == accounting_batch_size
-                {
-                    tokio::task::yield_now().await;
-                }
-                Ok::<_, cdk_common::database::Error>(())
-            };
-            match tokio::time::timeout(STOP_GRACE, drain).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!("Failed to drain keyset accounting on shutdown: {}", err)
-                }
-                Err(_) => tracing::warn!("Keyset accounting drain timed out on shutdown"),
+        if task_state.supervisor_handle.is_none()
+            && task_state.accounting_handle.is_none()
+            && operations.active() == 0
+        {
+            if let Err(err) =
+                accounting::drain_on_shutdown(&db, accounting_batch_size, STOP_GRACE).await
+            {
+                result = Err(err);
             }
         }
         // Stop all payment processors

@@ -9,7 +9,7 @@ use cdk_common::quote_id::QuoteId;
 use cdk_common::util::unix_time;
 use cdk_common::{Amount, BlindSignature, Id, PublicKey};
 
-use super::proofs::sql_row_to_hashmap_amount;
+use super::accounting::AccountingColumn;
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::SqlBackend;
 use crate::stmt::{query, Column};
@@ -380,23 +380,9 @@ where
         .collect::<Result<Vec<(BlindSignature, PublicKey)>, _>>()?)
     }
 
-    /// Get total proofs redeemed by keyset id
+    /// Get total proofs issued by keyset id
     async fn get_total_issued(&self) -> Result<HashMap<Id, Amount>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        query(
-            r#"
-            SELECT
-                keyset_id,
-                total_issued as amount
-            FROM
-                keyset_accounting_totals
-        "#,
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .map(sql_row_to_hashmap_amount)
-        .collect()
+        self.read_keyset_totals(AccountingColumn::TotalIssued).await
     }
 
     async fn get_blinded_secrets_by_operation_id(

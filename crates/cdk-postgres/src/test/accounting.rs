@@ -400,3 +400,63 @@ async fn accounting_batch_exceeds_postgres_parameter_limit() {
     );
     assert_eq!(db.flush_keyset_accounting(EVENTS).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
+    use cdk_common::database::MintProofsDatabase;
+
+    let (db, client, _) = setup().await;
+    let healthy = Id::from_str("00916bbf7ef91a36").unwrap();
+    let over_i64 = Id::from_str("00916bbf7ef91a37").unwrap();
+    let over_u64 = Id::from_str("00916bbf7ef91a38").unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO keyset_amounts (keyset_id, total_issued, total_redeemed, fee_collected) VALUES
+                ('00916bbf7ef91a36', 10, 4, 1),
+                ('00916bbf7ef91a37', 9223372036854775807, 5, 2),
+                ('00916bbf7ef91a38', 9223372036854775807, 6, 3);
+             INSERT INTO keyset_accounting (event_id, keyset_id, total_issued, total_redeemed, fee_collected) VALUES
+                ('e1', '00916bbf7ef91a36', 3, 2, 1),
+                ('e2', '00916bbf7ef91a37', 1, 0, 0),
+                ('e3', '00916bbf7ef91a38', 9223372036854775807, 0, 0),
+                ('e4', '00916bbf7ef91a38', 9223372036854775807, 0, 0);",
+        )
+        .await
+        .unwrap();
+
+    let rows = client
+        .query(
+            "SELECT keyset_id, total_issued, total_redeemed, fee_collected
+             FROM keyset_accounting_totals
+             ORDER BY keyset_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].get::<_, String>(0), healthy.to_string());
+    assert_eq!(rows[0].get::<_, Option<i64>>(1), Some(13));
+    assert_eq!(rows[0].get::<_, Option<i64>>(2), Some(6));
+    assert_eq!(rows[0].get::<_, Option<i64>>(3), Some(2));
+    assert_eq!(rows[1].get::<_, String>(0), over_i64.to_string());
+    assert_eq!(rows[1].get::<_, Option<i64>>(1), None);
+    assert_eq!(rows[1].get::<_, Option<i64>>(2), Some(5));
+    assert_eq!(rows[1].get::<_, Option<i64>>(3), Some(2));
+    assert_eq!(rows[2].get::<_, String>(0), over_u64.to_string());
+    assert_eq!(rows[2].get::<_, Option<i64>>(1), None);
+    assert_eq!(rows[2].get::<_, Option<i64>>(2), Some(6));
+    assert_eq!(rows[2].get::<_, Option<i64>>(3), Some(3));
+
+    let issued = db.get_total_issued().await.unwrap();
+    assert_eq!(issued.get(&healthy), Some(&Amount::from(13)));
+    assert_eq!(
+        issued.get(&over_i64),
+        Some(&Amount::from(i64::MAX as u64 + 1))
+    );
+    assert_eq!(issued.get(&over_u64), None);
+
+    let redeemed = db.get_total_redeemed().await.unwrap();
+    assert_eq!(redeemed.get(&healthy), Some(&Amount::from(6)));
+    assert_eq!(redeemed.get(&over_i64), Some(&Amount::from(5)));
+    assert_eq!(redeemed.get(&over_u64), Some(&Amount::from(6)));
+}

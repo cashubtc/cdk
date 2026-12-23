@@ -1,5 +1,6 @@
 //! Background aggregation of durable keyset accounting.
 
+use std::future::Future;
 use std::time::Duration;
 
 use cdk_common::database::DynMintDatabase;
@@ -56,6 +57,51 @@ pub(super) async fn run(
             biased;
             _ = shutdown.cancelled() => break,
             _ = tokio::time::sleep(config.interval) => {},
+        }
+    }
+}
+
+pub(super) async fn drain_on_shutdown(
+    db: &DynMintDatabase,
+    batch_size: usize,
+    grace: Duration,
+) -> Result<(), Error> {
+    drain_batches_with_deadline(batch_size, grace, || db.flush_keyset_accounting(batch_size)).await
+}
+
+async fn drain_batches_with_deadline<F, Fut>(
+    batch_size: usize,
+    grace: Duration,
+    mut flush_batch: F,
+) -> Result<(), Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<usize, cdk_common::database::Error>>,
+{
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        match tokio::time::timeout(grace, flush_batch()).await {
+            Ok(Ok(count)) if count == batch_size => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "Keyset accounting drain reached shutdown deadline; remaining events will be retried on restart"
+                    );
+                    return Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(err)) => {
+                tracing::warn!("Failed to drain keyset accounting on shutdown: {}", err);
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::error!(
+                    "Keyset accounting flush did not finish within {:?} on shutdown",
+                    grace
+                );
+                return Err(Error::Internal);
+            }
         }
     }
 }
@@ -165,6 +211,127 @@ mod tests {
                 mint.start().await.unwrap();
             }
         }
+        db.close().await.unwrap();
+        drop(conn);
+        pool.close().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_stops_at_batch_boundary_after_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct DropCounter {
+            completed: bool,
+            cancelled: Arc<AtomicUsize>,
+        }
+
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.cancelled.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let result = drain_batches_with_deadline(2, Duration::from_secs(5), || {
+            let completed = Arc::clone(&completed);
+            let cancelled = Arc::clone(&cancelled);
+            async move {
+                let mut guard = DropCounter {
+                    completed: false,
+                    cancelled,
+                };
+                // Each batch takes 3s: batch 2 crosses the 5s deadline but
+                // must finish cleanly instead of being cancelled mid-flight.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                guard.completed = true;
+                completed.fetch_add(1, Ordering::SeqCst);
+                Ok(2)
+            }
+        })
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_errors_when_single_batch_hangs_past_grace() {
+        let result = drain_batches_with_deadline(2, Duration::from_secs(5), || async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(2)
+        })
+        .await;
+
+        assert!(matches!(result, Err(Error::Internal)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_skips_accounting_drain_when_operations_remain_active() {
+        use std::sync::Arc;
+
+        use cdk_common::database::MintDatabase;
+        use cdk_sql_common::pool::Pool;
+        use cdk_sql_common::stmt::{query, Column};
+        use cdk_sqlite::{MintSqliteDatabase, SqliteConnectionManager};
+
+        use crate::mint::MintBuilder;
+
+        let path = std::env::temp_dir().join(format!(
+            "cdk-accounting-stuck-op-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Arc::new(MintSqliteDatabase::new(path.clone()).await.unwrap());
+        let pool = Pool::<SqliteConnectionManager>::new(path.clone().into());
+        let conn = pool.get().await.unwrap();
+        let mint = MintBuilder::new(db.clone())
+            .with_keyset_accounting(KeysetAccountingConfig {
+                interval: Duration::from_secs(60),
+                batch_size: 2,
+            })
+            .build_with_seed(db.clone(), &[42; 64])
+            .await
+            .unwrap();
+        mint.start().await.unwrap();
+        // Wait for the initial empty startup pass before inserting an event.
+        tokio::task::yield_now().await;
+        query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('1', 'keyset', 5)")
+            .unwrap()
+            .execute(&*conn)
+            .await
+            .unwrap();
+
+        let stuck = mint.operations.track();
+        tokio::time::pause();
+        assert!(mint.stop_with_timeout(Duration::ZERO).await.is_err());
+        assert_eq!(
+            query("SELECT COUNT(*) FROM keyset_accounting")
+                .unwrap()
+                .pluck(&*conn)
+                .await
+                .unwrap(),
+            Some(Column::Integer(1)),
+            "drain must be skipped while operations remain active"
+        );
+
+        drop(stuck);
+        mint.stop().await.unwrap();
+        tokio::time::resume();
+        assert_eq!(
+            query("SELECT COUNT(*) FROM keyset_accounting")
+                .unwrap()
+                .pluck(&*conn)
+                .await
+                .unwrap(),
+            Some(Column::Integer(0)),
+            "retry after operations become idle must drain remaining events"
+        );
+
         db.close().await.unwrap();
         drop(conn);
         pool.close().await.unwrap();

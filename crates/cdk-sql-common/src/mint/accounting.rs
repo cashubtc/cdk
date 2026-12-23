@@ -1,8 +1,10 @@
 //! Durable keyset accounting and atomic batch aggregation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
 
 use cdk_common::database::Error;
+use cdk_common::{Amount, Id};
 
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
@@ -10,6 +12,21 @@ use crate::stmt::query;
 use crate::{column_as_number, column_as_string, unpack_into};
 
 const DELETE_BATCH_SIZE: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccountingColumn {
+    TotalIssued,
+    TotalRedeemed,
+}
+
+impl AccountingColumn {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::TotalIssued => "total_issued",
+            Self::TotalRedeemed => "total_redeemed",
+        }
+    }
+}
 
 impl<RM> SQLTransaction<RM>
 where
@@ -45,6 +62,64 @@ impl<RM> SQLMintDatabase<RM>
 where
     RM: SqlBackend + 'static,
 {
+    pub(super) async fn read_keyset_totals(
+        &self,
+        column: AccountingColumn,
+    ) -> Result<HashMap<Id, Amount>, Error> {
+        let column_sql = column.as_sql();
+        let conn = self.pool.acquire().await?;
+        // Split each non-negative BIGINT into upper/lower 32-bit limbs so one
+        // overflowing keyset never causes SQLite's SUM or PostgreSQL's BIGINT
+        // cast to fail reads for healthy keysets.
+        let rows = query(&format!(
+            "SELECT
+                 keyset_id,
+                 CAST(SUM({column_sql} / 4294967296) AS BIGINT) AS total_hi,
+                 CAST(SUM({column_sql} % 4294967296) AS BIGINT) AS total_lo
+             FROM (
+                 SELECT keyset_id, {column_sql} FROM keyset_amounts
+                 UNION ALL
+                 SELECT keyset_id, {column_sql} FROM keyset_accounting
+             ) AS amounts
+             GROUP BY keyset_id"
+        ))?
+        .fetch_all(&conn)
+        .await?;
+
+        let mut totals = HashMap::with_capacity(rows.len());
+        for row in rows {
+            unpack_into!(let (keyset_id, hi, lo) = row);
+            let id = column_as_string!(keyset_id, Id::from_str, Id::from_bytes);
+            let hi: i64 = column_as_number!(hi);
+            let lo: i64 = column_as_number!(lo);
+            let (Ok(hi), Ok(lo)) = (u64::try_from(hi), u64::try_from(lo)) else {
+                tracing::error!(
+                    "Keyset {} {} total is negative (hi={}, lo={}); omitting from totals",
+                    id,
+                    column_sql,
+                    hi,
+                    lo
+                );
+                continue;
+            };
+            let total = (u128::from(hi) << 32) + u128::from(lo);
+            match u64::try_from(total) {
+                Ok(amount) => {
+                    totals.insert(id, Amount::from(amount));
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Keyset {} {} total ({}) exceeds u64::MAX; omitting from totals",
+                        id,
+                        column_sql,
+                        total
+                    );
+                }
+            }
+        }
+        Ok(totals)
+    }
+
     pub(super) async fn flush_accounting(&self, batch_size: usize) -> Result<usize, Error> {
         if batch_size == 0 {
             return Err(Error::Internal(
@@ -52,6 +127,16 @@ where
             ));
         }
         let batch_size = i64::try_from(batch_size)?;
+        if RM::Connection::name() == "sqlite" {
+            let conn = self.pool.acquire().await?;
+            let has_events = query("SELECT 1 FROM keyset_accounting LIMIT 1")?
+                .fetch_one(&conn)
+                .await?
+                .is_some();
+            if !has_events {
+                return Ok(0);
+            }
+        }
         let tx = self.pool.begin_transaction().await?;
         match Self::flush_accounting_tx(&tx, batch_size).await {
             Ok(count) => {

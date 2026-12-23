@@ -274,3 +274,132 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
     pool.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
+    use cdk_common::database::MintProofsDatabase;
+
+    let path = std::env::temp_dir().join(format!(
+        "cdk-accounting-overflow-read-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    #[cfg(not(feature = "sqlcipher"))]
+    let config: Config = (&path).into();
+    #[cfg(feature = "sqlcipher")]
+    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
+    let pool = Pool::<SqliteConnectionManager>::new(config);
+    let conn = pool.get().await.unwrap();
+
+    let healthy = Id::from_str("00916bbf7ef91a36").unwrap();
+    let over_i64 = Id::from_str("00916bbf7ef91a37").unwrap();
+    let over_u64 = Id::from_str("00916bbf7ef91a38").unwrap();
+    query(
+        "INSERT INTO keyset_amounts (keyset_id, total_issued, total_redeemed, fee_collected) VALUES
+            ('00916bbf7ef91a36', 10, 4, 1),
+            ('00916bbf7ef91a37', 9223372036854775807, 5, 2),
+            ('00916bbf7ef91a38', 9223372036854775807, 6, 3);
+         INSERT INTO keyset_accounting (event_id, keyset_id, total_issued, total_redeemed, fee_collected) VALUES
+            ('e1', '00916bbf7ef91a36', 3, 2, 1),
+            ('e2', '00916bbf7ef91a37', 1, 0, 0),
+            ('e3', '00916bbf7ef91a38', 9223372036854775807, 0, 0),
+            ('e4', '00916bbf7ef91a38', 9223372036854775807, 0, 0);",
+    )
+    .unwrap()
+    .batch(&*conn)
+    .await
+    .unwrap();
+
+    // Direct view reads must succeed for healthy keysets and report NULL on overflowing columns.
+    let rows = query(
+        "SELECT keyset_id, total_issued, total_redeemed, fee_collected
+         FROM keyset_accounting_totals
+         ORDER BY keyset_id",
+    )
+    .unwrap()
+    .fetch_all(&*conn)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0],
+        vec![
+            Column::Text(healthy.to_string()),
+            Column::Integer(13),
+            Column::Integer(6),
+            Column::Integer(2),
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        vec![
+            Column::Text(over_i64.to_string()),
+            Column::Null,
+            Column::Integer(5),
+            Column::Integer(2),
+        ]
+    );
+    assert_eq!(
+        rows[2],
+        vec![
+            Column::Text(over_u64.to_string()),
+            Column::Null,
+            Column::Integer(6),
+            Column::Integer(3),
+        ]
+    );
+
+    // Rust APIs stay readable for healthy keysets, report exact u64 totals up
+    // to u64::MAX, and omit only entries whose sum exceeds u64::MAX.
+    let issued = db.get_total_issued().await.unwrap();
+    assert_eq!(issued.get(&healthy), Some(&Amount::from(13)));
+    assert_eq!(
+        issued.get(&over_i64),
+        Some(&Amount::from(i64::MAX as u64 + 1))
+    );
+    assert_eq!(issued.get(&over_u64), None);
+
+    let redeemed = db.get_total_redeemed().await.unwrap();
+    assert_eq!(redeemed.get(&healthy), Some(&Amount::from(6)));
+    assert_eq!(redeemed.get(&over_i64), Some(&Amount::from(5)));
+    assert_eq!(redeemed.get(&over_u64), Some(&Amount::from(6)));
+
+    db.close().await.unwrap();
+    drop(conn);
+    pool.close().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn idle_sqlite_flush_does_not_take_write_lock() {
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "cdk-accounting-idle-lock-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    #[cfg(not(feature = "sqlcipher"))]
+    let config: Config = (&path).into();
+    #[cfg(feature = "sqlcipher")]
+    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
+    let pool = Pool::<SqliteConnectionManager>::new(config);
+    let holder = pool.get().await.unwrap();
+
+    query("BEGIN IMMEDIATE")
+        .unwrap()
+        .execute(&*holder)
+        .await
+        .unwrap();
+    let flushed = tokio::time::timeout(Duration::from_secs(1), db.flush_keyset_accounting(10))
+        .await
+        .expect("idle flush must not wait for SQLite write lock")
+        .unwrap();
+    assert_eq!(flushed, 0);
+    query("ROLLBACK").unwrap().execute(&*holder).await.unwrap();
+
+    db.close().await.unwrap();
+    drop(holder);
+    pool.close().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
