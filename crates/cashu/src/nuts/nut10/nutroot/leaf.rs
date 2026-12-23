@@ -15,14 +15,17 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::shrincs::{ShrincsPublicKey, SHRINCS_PUBKEY_LEN};
 use super::tree::leaf_hash;
 use super::Error;
 use crate::nuts::nut00::tlv::{decode_uint, encode_uint, read_field_stream, write_record};
 use crate::nuts::nut01::PublicKey;
 use crate::util::hex;
 
-/// The only leaf version defined
+/// Leaf version `0x00`: secp256k1 / BIP-340 keys (NUT-10)
 pub const LEAF_VERSION_0: u8 = 0x00;
+/// Leaf version `0x01`: SHRINCS keys (NUT-XX)
+pub const LEAF_VERSION_1: u8 = 0x01;
 /// Largest leaf body (the bytes after `leaf_version`)
 pub const MAX_LEAF_BODY_LEN: usize = 512;
 /// Largest `time` a leaf can carry, `2^53 - 1`
@@ -33,7 +36,17 @@ const FIELD_KEYS: u8 = 0x04;
 const FIELD_TIME: u8 = 0x06;
 const FIELD_HASH: u8 = 0x08;
 
-/// Core leaf types of version `0x00`
+/// Known nutroot condition leaf versions
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LeafVersion {
+    /// Version `0x00`: secp256k1 / BIP-340 leaves (NUT-10)
+    V0 = LEAF_VERSION_0,
+    /// Version `0x01`: SHRINCS leaves (NUT-XX)
+    V1 = LEAF_VERSION_1,
+}
+
+/// Core leaf types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum LeafType {
@@ -48,30 +61,38 @@ pub enum LeafType {
 }
 
 impl LeafType {
-    /// Every core leaf type
+    /// Every core leaf type of version `0x00`
     pub const CORE: [Self; 4] = [Self::Threshold, Self::After, Self::Hashlock, Self::Commit];
+
+    /// Every leaf type of version `0x01` (SHRINCS; every v0 leaf type that carries `keys`)
+    pub const SHRINCS: [Self; 3] = [Self::Threshold, Self::After, Self::Hashlock];
 
     fn from_byte(byte: u8) -> Option<Self> {
         Self::CORE.into_iter().find(|t| *t as u8 == byte)
     }
 
-    /// `leaf_version || leaf_type` as lowercase hex, as NUT-06 lists it
+    /// `0x00 || leaf_type` as lowercase hex, as NUT-06 lists it
     pub fn signal(&self) -> String {
-        hex::encode([LEAF_VERSION_0, *self as u8])
+        self.signal_for(LeafVersion::V0)
+    }
+
+    /// `leaf_version || leaf_type` as lowercase hex, as NUT-06 lists it
+    pub fn signal_for(&self, version: LeafVersion) -> String {
+        hex::encode([version as u8, *self as u8])
     }
 }
 
-/// A parsed version `0x00` core leaf
+/// A parsed known condition leaf (version `0x00` or `0x01`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Leaf {
-    /// `threshold`: `n` of `keys`
+    /// Version `0x00` `threshold`: `n` of secp256k1 `keys`
     Threshold {
         /// Signature threshold
         n: u8,
         /// Listed keys
         keys: Vec<PublicKey>,
     },
-    /// `after`: clock at or past `time`, plus `n` of `keys`
+    /// Version `0x00` `after`: clock at or past `time`, plus `n` of secp256k1 `keys`
     After {
         /// Signature threshold
         n: u8,
@@ -80,7 +101,7 @@ pub enum Leaf {
         /// Unix seconds
         time: u64,
     },
-    /// `hashlock`: preimage of `hash`, plus `n` of `keys`
+    /// Version `0x00` `hashlock`: preimage of `hash`, plus `n` of secp256k1 `keys`
     Hashlock {
         /// Signature threshold
         n: u8,
@@ -89,9 +110,34 @@ pub enum Leaf {
         /// SHA-256 digest
         hash: [u8; 32],
     },
-    /// `commit`: 32 bytes of outside context
+    /// Version `0x00` `commit`: 32 bytes of outside context
     Commit {
         /// Committed digest
+        hash: [u8; 32],
+    },
+    /// Version `0x01` `threshold`: `n` of SHRINCS `keys` (NUT-XX)
+    ShrincsThreshold {
+        /// Signature threshold
+        n: u8,
+        /// Listed 48-byte SHRINCS public keys
+        keys: Vec<ShrincsPublicKey>,
+    },
+    /// Version `0x01` `after`: clock at or past `time`, plus `n` of SHRINCS `keys` (NUT-XX)
+    ShrincsAfter {
+        /// Signature threshold
+        n: u8,
+        /// Listed 48-byte SHRINCS public keys
+        keys: Vec<ShrincsPublicKey>,
+        /// Unix seconds
+        time: u64,
+    },
+    /// Version `0x01` `hashlock`: preimage of `hash`, plus `n` of SHRINCS `keys` (NUT-XX)
+    ShrincsHashlock {
+        /// Signature threshold
+        n: u8,
+        /// Listed 48-byte SHRINCS public keys
+        keys: Vec<ShrincsPublicKey>,
+        /// SHA-256 digest
         hash: [u8; 32],
     },
 }
@@ -113,32 +159,77 @@ pub enum ParsedLeaf {
 }
 
 impl Leaf {
+    /// The leaf version
+    pub fn version(&self) -> LeafVersion {
+        match self {
+            Self::Threshold { .. }
+            | Self::After { .. }
+            | Self::Hashlock { .. }
+            | Self::Commit { .. } => LeafVersion::V0,
+            Self::ShrincsThreshold { .. }
+            | Self::ShrincsAfter { .. }
+            | Self::ShrincsHashlock { .. } => LeafVersion::V1,
+        }
+    }
+
     /// The leaf type
     pub fn leaf_type(&self) -> LeafType {
         match self {
-            Self::Threshold { .. } => LeafType::Threshold,
-            Self::After { .. } => LeafType::After,
-            Self::Hashlock { .. } => LeafType::Hashlock,
+            Self::Threshold { .. } | Self::ShrincsThreshold { .. } => LeafType::Threshold,
+            Self::After { .. } | Self::ShrincsAfter { .. } => LeafType::After,
+            Self::Hashlock { .. } | Self::ShrincsHashlock { .. } => LeafType::Hashlock,
             Self::Commit { .. } => LeafType::Commit,
         }
     }
 
-    /// Listed keys (none for `commit`)
+    /// `leaf_version || leaf_type` as lowercase hex, as NUT-06 lists it
+    pub fn signal(&self) -> String {
+        self.leaf_type().signal_for(self.version())
+    }
+
+    /// Listed version `0x00` secp256k1 keys (empty for `commit` and version `0x01` leaves)
     pub fn keys(&self) -> &[PublicKey] {
         match self {
             Self::Threshold { keys, .. }
             | Self::After { keys, .. }
             | Self::Hashlock { keys, .. } => keys,
-            Self::Commit { .. } => &[],
+            Self::Commit { .. }
+            | Self::ShrincsThreshold { .. }
+            | Self::ShrincsAfter { .. }
+            | Self::ShrincsHashlock { .. } => &[],
+        }
+    }
+
+    /// Listed version `0x01` SHRINCS keys (empty for version `0x00` leaves)
+    pub fn shrincs_keys(&self) -> &[ShrincsPublicKey] {
+        match self {
+            Self::ShrincsThreshold { keys, .. }
+            | Self::ShrincsAfter { keys, .. }
+            | Self::ShrincsHashlock { keys, .. } => keys,
+            Self::Threshold { .. }
+            | Self::After { .. }
+            | Self::Hashlock { .. }
+            | Self::Commit { .. } => &[],
+        }
+    }
+
+    /// Number of listed keys in this leaf (0 for `commit`)
+    pub fn key_count(&self) -> usize {
+        match self.version() {
+            LeafVersion::V0 => self.keys().len(),
+            LeafVersion::V1 => self.shrincs_keys().len(),
         }
     }
 
     /// Signature threshold (none for `commit`)
     pub fn threshold(&self) -> Option<u8> {
         match self {
-            Self::Threshold { n, .. } | Self::After { n, .. } | Self::Hashlock { n, .. } => {
-                Some(*n)
-            }
+            Self::Threshold { n, .. }
+            | Self::After { n, .. }
+            | Self::Hashlock { n, .. }
+            | Self::ShrincsThreshold { n, .. }
+            | Self::ShrincsAfter { n, .. }
+            | Self::ShrincsHashlock { n, .. } => Some(*n),
             Self::Commit { .. } => None,
         }
     }
@@ -149,17 +240,26 @@ impl Leaf {
         let mut fields = Vec::new();
         if let Some(n) = self.threshold() {
             write_record(&mut fields, FIELD_N, &[n])?;
-            let keys: Vec<u8> = self.keys().iter().flat_map(PublicKey::to_bytes).collect();
+            let keys: Vec<u8> = match self.version() {
+                LeafVersion::V0 => self.keys().iter().flat_map(PublicKey::to_bytes).collect(),
+                LeafVersion::V1 => self
+                    .shrincs_keys()
+                    .iter()
+                    .flat_map(ShrincsPublicKey::to_bytes)
+                    .collect(),
+            };
             write_record(&mut fields, FIELD_KEYS, &keys)?;
         }
         match self {
-            Self::After { time, .. } => write_record(&mut fields, FIELD_TIME, &encode_uint(*time))?,
-            Self::Hashlock { hash, .. } | Self::Commit { hash } => {
-                write_record(&mut fields, FIELD_HASH, hash)?
+            Self::After { time, .. } | Self::ShrincsAfter { time, .. } => {
+                write_record(&mut fields, FIELD_TIME, &encode_uint(*time))?
             }
-            Self::Threshold { .. } => (),
+            Self::Hashlock { hash, .. }
+            | Self::ShrincsHashlock { hash, .. }
+            | Self::Commit { hash } => write_record(&mut fields, FIELD_HASH, hash)?,
+            Self::Threshold { .. } | Self::ShrincsThreshold { .. } => (),
         }
-        let mut bytes = vec![LEAF_VERSION_0, self.leaf_type() as u8];
+        let mut bytes = vec![self.version() as u8, self.leaf_type() as u8];
         bytes.extend_from_slice(&fields);
         let leaf = LeafBytes(bytes);
         leaf.check_len()?;
@@ -168,12 +268,15 @@ impl Leaf {
 
     fn validate(&self) -> Result<(), Error> {
         if let Some(n) = self.threshold() {
-            validate_keys(self.keys())?;
-            if n == 0 || usize::from(n) > self.keys().len() {
+            match self.version() {
+                LeafVersion::V0 => validate_keys(self.keys())?,
+                LeafVersion::V1 => validate_shrincs_keys(self.shrincs_keys())?,
+            }
+            if n == 0 || usize::from(n) > self.key_count() {
                 return Err(Error::MalformedLeaf("n must be in [1, number of keys]"));
             }
         }
-        if let Self::After { time, .. } = self {
+        if let Self::After { time, .. } | Self::ShrincsAfter { time, .. } = self {
             if *time > MAX_LEAF_TIME {
                 return Err(Error::MalformedLeaf("time exceeds 2^53 - 1"));
             }
@@ -190,6 +293,19 @@ fn validate_keys(keys: &[PublicKey]) -> Result<(), Error> {
     for key in keys {
         if !xs.insert(key.x_only_public_key().serialize()) {
             return Err(Error::MalformedLeaf("two keys share an x-coordinate"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shrincs_keys(keys: &[ShrincsPublicKey]) -> Result<(), Error> {
+    if keys.is_empty() {
+        return Err(Error::MalformedLeaf("keys must list at least one key"));
+    }
+    let mut seen = HashSet::new();
+    for key in keys {
+        if !seen.insert(*key) {
+            return Err(Error::MalformedLeaf("duplicate SHRINCS key"));
         }
     }
     Ok(())
@@ -227,6 +343,11 @@ impl LeafBytes {
         &self.0
     }
 
+    /// The leaf version byte (`self.as_bytes()[0]`)
+    pub fn version_byte(&self) -> u8 {
+        self.0[0]
+    }
+
     /// `tagged_hash("Cashu_NutrootLeaf", leaf)`
     pub fn hash(&self) -> [u8; 32] {
         leaf_hash(&self.0)
@@ -239,14 +360,23 @@ impl LeafBytes {
     /// Callers that evaluate or accept a leaf reject it.
     pub fn parse(&self) -> Result<ParsedLeaf, Error> {
         self.check_len()?;
-        let (version, leaf_type, fields) = (self.0[0], self.0[1], &self.0[2..]);
-        let leaf_type = match (version, LeafType::from_byte(leaf_type)) {
-            (LEAF_VERSION_0, Some(leaf_type)) => leaf_type,
-            _ => return Ok(ParsedLeaf::Unknown { version, leaf_type }),
+        let (version_byte, leaf_type_byte, fields) = (self.0[0], self.0[1], &self.0[2..]);
+        let (version, leaf_type) = match (version_byte, LeafType::from_byte(leaf_type_byte)) {
+            (LEAF_VERSION_0, Some(leaf_type)) => (LeafVersion::V0, leaf_type),
+            (LEAF_VERSION_1, Some(leaf_type)) if leaf_type != LeafType::Commit => {
+                (LeafVersion::V1, leaf_type)
+            }
+            _ => {
+                return Ok(ParsedLeaf::Unknown {
+                    version: version_byte,
+                    leaf_type: leaf_type_byte,
+                })
+            }
         };
 
         let mut n = None;
-        let mut keys = None;
+        let mut v0_keys = None;
+        let mut v1_keys = None;
         let mut time = None;
         let mut hash = None;
         for record in read_field_stream(fields)? {
@@ -257,21 +387,35 @@ impl LeafBytes {
                     };
                     n = Some(*value);
                 }
-                FIELD_KEYS => {
-                    if record.value.is_empty() || record.value.len() % 33 != 0 {
-                        return Err(Error::MalformedLeaf("keys must be 33-byte points"));
+                FIELD_KEYS => match version {
+                    LeafVersion::V0 => {
+                        if record.value.is_empty() || record.value.len() % 33 != 0 {
+                            return Err(Error::MalformedLeaf("keys must be 33-byte points"));
+                        }
+                        v0_keys = Some(
+                            record
+                                .value
+                                .chunks(33)
+                                .map(|key| {
+                                    PublicKey::from_slice(key)
+                                        .map_err(|_| Error::MalformedLeaf("invalid key"))
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
                     }
-                    keys = Some(
-                        record
-                            .value
-                            .chunks(33)
-                            .map(|key| {
-                                PublicKey::from_slice(key)
-                                    .map_err(|_| Error::MalformedLeaf("invalid key"))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
-                }
+                    LeafVersion::V1 => {
+                        if record.value.is_empty() || record.value.len() % SHRINCS_PUBKEY_LEN != 0 {
+                            return Err(Error::MalformedLeaf("keys must be 48-byte SHRINCS keys"));
+                        }
+                        v1_keys = Some(
+                            record
+                                .value
+                                .chunks(SHRINCS_PUBKEY_LEN)
+                                .map(ShrincsPublicKey::from_slice)
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                },
                 FIELD_TIME => time = Some(decode_uint(record.value)?),
                 FIELD_HASH => {
                     hash = Some(
@@ -283,15 +427,28 @@ impl LeafBytes {
             }
         }
 
-        let leaf = match (leaf_type, n, keys, time, hash) {
-            (LeafType::Threshold, Some(n), Some(keys), None, None) => Leaf::Threshold { n, keys },
-            (LeafType::After, Some(n), Some(keys), Some(time), None) => {
+        let leaf = match (version, leaf_type, n, v0_keys, v1_keys, time, hash) {
+            (LeafVersion::V0, LeafType::Threshold, Some(n), Some(keys), None, None, None) => {
+                Leaf::Threshold { n, keys }
+            }
+            (LeafVersion::V0, LeafType::After, Some(n), Some(keys), None, Some(time), None) => {
                 Leaf::After { n, keys, time }
             }
-            (LeafType::Hashlock, Some(n), Some(keys), None, Some(hash)) => {
+            (LeafVersion::V0, LeafType::Hashlock, Some(n), Some(keys), None, None, Some(hash)) => {
                 Leaf::Hashlock { n, keys, hash }
             }
-            (LeafType::Commit, None, None, None, Some(hash)) => Leaf::Commit { hash },
+            (LeafVersion::V0, LeafType::Commit, None, None, None, None, Some(hash)) => {
+                Leaf::Commit { hash }
+            }
+            (LeafVersion::V1, LeafType::Threshold, Some(n), None, Some(keys), None, None) => {
+                Leaf::ShrincsThreshold { n, keys }
+            }
+            (LeafVersion::V1, LeafType::After, Some(n), None, Some(keys), Some(time), None) => {
+                Leaf::ShrincsAfter { n, keys, time }
+            }
+            (LeafVersion::V1, LeafType::Hashlock, Some(n), None, Some(keys), None, Some(hash)) => {
+                Leaf::ShrincsHashlock { n, keys, hash }
+            }
             _ => return Err(Error::MalformedLeaf("fields do not match the leaf type")),
         };
         leaf.validate()?;
@@ -579,5 +736,83 @@ mod tests {
     fn signals() {
         let signals: Vec<String> = LeafType::CORE.iter().map(LeafType::signal).collect();
         assert_eq!(signals, vec!["0001", "0002", "0003", "0004"]);
+        let v1_signals: Vec<String> = LeafType::SHRINCS
+            .iter()
+            .map(|t| t.signal_for(LeafVersion::V1))
+            .collect();
+        assert_eq!(v1_signals, vec!["0101", "0102", "0103"]);
+    }
+
+    #[test]
+    fn shrincs_v1_leaves_round_trip_and_validate() {
+        let pk1 = ShrincsPublicKey::from_bytes([0x11; 48]);
+        let pk2 = ShrincsPublicKey::from_bytes([0x22; 48]);
+
+        let threshold = Leaf::ShrincsThreshold {
+            n: 2,
+            keys: vec![pk1, pk2],
+        };
+        assert_eq!(threshold.version(), LeafVersion::V1);
+        assert_eq!(threshold.signal(), "0101");
+        assert!(threshold.keys().is_empty());
+        assert_eq!(threshold.shrincs_keys(), &[pk1, pk2]);
+        let bytes = threshold.to_leaf_bytes().unwrap();
+        assert_eq!(bytes.version_byte(), LEAF_VERSION_1);
+        assert_eq!(bytes.parse().unwrap(), ParsedLeaf::Known(threshold));
+
+        let after = Leaf::ShrincsAfter {
+            n: 1,
+            keys: vec![pk1],
+            time: 1_755_561_600,
+        };
+        assert_eq!(after.signal(), "0102");
+        assert_eq!(
+            after.to_leaf_bytes().unwrap().parse().unwrap(),
+            ParsedLeaf::Known(after)
+        );
+
+        let hashlock = Leaf::ShrincsHashlock {
+            n: 1,
+            keys: vec![pk2],
+            hash: [0xaa; 32],
+        };
+        assert_eq!(hashlock.signal(), "0103");
+        assert_eq!(
+            hashlock.to_leaf_bytes().unwrap().parse().unwrap(),
+            ParsedLeaf::Known(hashlock)
+        );
+
+        // `commit` (0x04) is not defined for leaf version 0x01
+        let v1_commit =
+            LeafBytes::from_bytes([&[0x01, 0x04, 0x08, 0x00, 0x20], [0u8; 32].as_slice()].concat())
+                .unwrap();
+        assert_eq!(
+            v1_commit.parse().unwrap(),
+            ParsedLeaf::Unknown {
+                version: 0x01,
+                leaf_type: 0x04,
+            }
+        );
+
+        // Duplicate SHRINCS key must be rejected
+        assert!(Leaf::ShrincsThreshold {
+            n: 1,
+            keys: vec![pk1, pk1],
+        }
+        .to_leaf_bytes()
+        .is_err());
+
+        // 11 SHRINCS keys: 1 + 3 + 3 + 11 * 48 = 535 bytes > 512 body limit
+        let too_many: Vec<ShrincsPublicKey> = (1u8..=11)
+            .map(|i| ShrincsPublicKey::from_bytes([i; 48]))
+            .collect();
+        assert!(matches!(
+            Leaf::ShrincsThreshold {
+                n: 1,
+                keys: too_many,
+            }
+            .to_leaf_bytes(),
+            Err(Error::LeafTooLong(_))
+        ));
     }
 }

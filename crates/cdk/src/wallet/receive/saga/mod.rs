@@ -171,12 +171,14 @@ impl<'a> ReceiveSaga<'a, Initial> {
                             .as_ref()
                             .ok_or(Error::PaymentRequestLockMismatch)?,
                         &all_signing_keys,
+                        &opts.shrincs_signing_keys,
                         &opts.preimages,
                         &nut10_settings,
                     )?,
                     (true, None) => crate::wallet::nutroot::check_received_v3_proof(
                         proof,
                         &all_signing_keys,
+                        &opts.shrincs_signing_keys,
                         opts.v3_min_refund_horizon,
                         opts.v3_script_path.then_some(opts.preimages.as_slice()),
                         &nut10_settings,

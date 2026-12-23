@@ -9,7 +9,7 @@ use cdk_common::{
 };
 use tracing::instrument;
 
-use super::nutroot::MAX_V3_WITNESS_LEN;
+use super::nutroot::check_v3_witness_len;
 use super::{Error, Mint};
 
 /// Maximum allowed length in bytes for proof secret or witness content
@@ -29,21 +29,21 @@ pub(crate) const MAX_CUSTOM_PAYMENT_METHOD_LEN: usize =
 /// any other witness is measured serialized, against
 /// [`MAX_PROOF_CONTENT_LEN`].
 fn check_witness_len(keyset_id: Id, witness: &Witness) -> Result<(), Error> {
-    let (witness_len, max) = match witness.as_nutroot() {
-        Some(raw) if keyset_id.get_version() == KeySetVersion::Version02 => {
-            (raw.as_str().len(), MAX_V3_WITNESS_LEN)
+    if let Some(raw) = witness.as_nutroot() {
+        if keyset_id.get_version() == KeySetVersion::Version02 {
+            return check_v3_witness_len(raw.as_str());
         }
-        _ => (serde_json::to_string(witness)?.len(), MAX_PROOF_CONTENT_LEN),
-    };
-    if witness_len > max {
+    }
+    let witness_len = serde_json::to_string(witness)?.len();
+    if witness_len > MAX_PROOF_CONTENT_LEN {
         tracing::warn!(
             "Proof witness exceeds max content length: {} > {}",
             witness_len,
-            max
+            MAX_PROOF_CONTENT_LEN
         );
         return Err(Error::ProofContentTooLarge {
             actual: witness_len,
-            max,
+            max: MAX_PROOF_CONTENT_LEN,
         });
     }
     Ok(())

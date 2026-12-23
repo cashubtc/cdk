@@ -11,8 +11,7 @@ use bitcoin::secp256k1::Parity;
 
 use super::Error;
 use crate::nuts::nut01::{PublicKey, SecretKey};
-use crate::nuts::nut10::nutroot::Leaf;
-use crate::nuts::nut10::nutroot::LeafBytes;
+use crate::nuts::nut10::nutroot::{Leaf, LeafBytes};
 use crate::SECP256K1;
 
 /// Most slots one secret may enumerate: the internal key plus 255 leaf keys
@@ -119,7 +118,8 @@ pub fn slot_index(n: usize) -> Result<u8, Error> {
 
 /// The leaf keys of a tree in slot order: slot `1` first
 ///
-/// Leaves that do not parse as core leaves contribute no keys.
+/// Only version `0x00` leaves contribute blinding slots (NUT-28); version
+/// `0x01` (SHRINCS) and unknown leaves contribute no keys.
 pub fn leaf_slot_keys(tree: &[LeafBytes]) -> Result<Vec<PublicKey>, Error> {
     let keys: Vec<PublicKey> = tree
         .iter()
@@ -331,5 +331,41 @@ mod tests {
     fn slot_index_fits_one_byte() {
         assert_eq!(slot_index(255).unwrap(), 255);
         assert!(matches!(slot_index(256), Err(Error::TooManySlots(257))));
+    }
+
+    #[test]
+    fn shrincs_v1_leaves_do_not_consume_blinding_slots() {
+        use crate::nuts::nut10::nutroot::ShrincsPublicKey;
+
+        let receiver = key(7);
+        let ephemeral = key(8);
+        let e_pub = ephemeral.public_key();
+
+        let v1_leaf = Leaf::ShrincsThreshold {
+            n: 1,
+            keys: vec![
+                ShrincsPublicKey::from_bytes([0x11; 48]),
+                ShrincsPublicKey::from_bytes([0x22; 48]),
+            ],
+        }
+        .to_leaf_bytes()
+        .unwrap();
+
+        // Slot 1 must still belong to the first key of the v0 leaf even though
+        // a v1 leaf precedes it in the tree (NUT-28).
+        let blinded_slot_1 = blind_slot(&ephemeral, &receiver.public_key(), 1).unwrap();
+        let v0_leaf = Leaf::Threshold {
+            n: 1,
+            keys: vec![blinded_slot_1],
+        }
+        .to_leaf_bytes()
+        .unwrap();
+
+        let tree = [v1_leaf, v0_leaf];
+        assert_eq!(leaf_slot_keys(&tree).unwrap(), vec![blinded_slot_1]);
+        let matched = match_leaf_slots(&receiver, &e_pub, &tree).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, 1);
+        assert_eq!(matched[0].1.public_key(), blinded_slot_1);
     }
 }

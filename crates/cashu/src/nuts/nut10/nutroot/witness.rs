@@ -23,32 +23,82 @@ use std::str::FromStr;
 use bitcoin::secp256k1::schnorr::Signature;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::leaf::LeafBytes;
+use super::leaf::{LeafBytes, LEAF_VERSION_0, LEAF_VERSION_1};
 use super::tree::NodeHash;
 use super::Error;
 use crate::nuts::nut01::PublicKey;
 use crate::util::hex;
 
+/// Maximum serialized witness length for key-path and version `0x00` leaves (NUT-10)
+pub const MAX_V0_WITNESS_LEN: usize = 4096;
+/// Maximum serialized witness length for version `0x01` SHRINCS leaves (NUT-XX)
+pub const MAX_V1_WITNESS_LEN: usize = 120_000;
+
+/// A signature entry inside a [`NutrootWitness`], serialized as lowercase hex
+///
+/// Key-path and version `0x00` leaf witnesses carry 64-byte BIP-340
+/// signatures; version `0x01` leaf witnesses carry variable-length SHRINCS
+/// signatures.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct WitnessSignature(Vec<u8>);
+
+impl WitnessSignature {
+    /// Wrap raw signature bytes
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Raw signature bytes
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Parse as a 64-byte BIP-340 Schnorr signature
+    pub fn as_schnorr(&self) -> Result<Signature, Error> {
+        if self.0.len() != 64 {
+            return Err(Error::MalformedWitness(
+                "BIP-340 signature must be 64 bytes",
+            ));
+        }
+        Ok(Signature::from_slice(&self.0)?)
+    }
+}
+
+impl From<Signature> for WitnessSignature {
+    fn from(sig: Signature) -> Self {
+        Self(sig.serialize().to_vec())
+    }
+}
+
+impl From<Vec<u8>> for WitnessSignature {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for WitnessSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WitnessSignature({} bytes)", self.0.len())
+    }
+}
+
+impl fmt::Display for WitnessSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(&self.0))
+    }
+}
+
 /// A nutroot witness
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct NutrootWitness {
-    /// BIP-340 signatures over the input digest
+    /// Signatures over the input digest (key path) or script digest (script path)
     #[serde(with = "signatures_hex")]
-    pub signatures: Vec<Signature>,
+    pub signatures: Vec<WitnessSignature>,
     /// The revealed leaf (script path only)
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf: Option<LeafBytes>,
     /// The internal key and merkle path (script path only)
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Control>,
     /// The hashlock preimage (hashlock leaves only)
     #[serde(
@@ -57,6 +107,69 @@ pub struct NutrootWitness {
         with = "optional_bytes_hex"
     )]
     pub preimage: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NutrootWitnessDe {
+    signatures: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    leaf: Option<LeafBytes>,
+    #[serde(default, deserialize_with = "present")]
+    control: Option<Control>,
+    #[serde(default, with = "optional_bytes_hex")]
+    preimage: Option<Vec<u8>>,
+}
+
+impl<'de> Deserialize<'de> for NutrootWitness {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = NutrootWitnessDe::deserialize(deserializer)?;
+        let leaf_version = raw.leaf.as_ref().map(LeafBytes::version_byte);
+        let signatures = raw
+            .signatures
+            .iter()
+            .map(|s| match leaf_version {
+                None | Some(LEAF_VERSION_0) => {
+                    if s.len() != 128 {
+                        return Err(serde::de::Error::custom(
+                            "signature must be 128 hex characters",
+                        ));
+                    }
+                    let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
+                    let sig = Signature::from_slice(&bytes).map_err(serde::de::Error::custom)?;
+                    Ok(WitnessSignature::from(sig))
+                }
+                Some(LEAF_VERSION_1) => {
+                    if s.is_empty()
+                        || s.len() % 2 != 0
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(serde::de::Error::custom(
+                            "SHRINCS signature must be non-empty lowercase hex",
+                        ));
+                    }
+                    let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
+                    Ok(WitnessSignature::from_bytes(bytes))
+                }
+                Some(_) => {
+                    let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
+                    Ok(WitnessSignature::from_bytes(bytes))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Self {
+            signatures,
+            leaf: raw.leaf,
+            control: raw.control,
+            preimage: raw.preimage,
+        })
+    }
 }
 
 impl fmt::Debug for NutrootWitness {
@@ -96,7 +209,7 @@ impl NutrootWitness {
     /// A key-path witness carrying one signature
     pub fn key_path(signature: Signature) -> Self {
         Self {
-            signatures: vec![signature],
+            signatures: vec![WitnessSignature::from(signature)],
             leaf: None,
             control: None,
             preimage: None,
@@ -106,6 +219,14 @@ impl NutrootWitness {
     /// Whether this is a key-path witness (no `leaf`)
     pub fn is_key_path(&self) -> bool {
         self.leaf.is_none()
+    }
+
+    /// Maximum allowed serialized witness length for this witness's path/leaf version
+    pub fn max_witness_len(&self) -> usize {
+        match self.leaf.as_ref().map(LeafBytes::version_byte) {
+            Some(LEAF_VERSION_1) => MAX_V1_WITNESS_LEN,
+            _ => MAX_V0_WITNESS_LEN,
+        }
     }
 
     /// Parse a mint quote's `signature` field
@@ -207,29 +328,14 @@ impl fmt::Display for NutrootWitness {
 mod signatures_hex {
     use super::*;
 
-    pub(super) fn serialize<S>(signatures: &[Signature], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(
+        signatures: &[WitnessSignature],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.collect_seq(signatures.iter().map(|s| hex::encode(s.serialize())))
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Signature>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Vec::<String>::deserialize(deserializer)?
-            .iter()
-            .map(|s| {
-                if s.len() != 128 {
-                    return Err(serde::de::Error::custom(
-                        "signature must be 128 hex characters",
-                    ));
-                }
-                let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
-                Signature::from_slice(&bytes).map_err(serde::de::Error::custom)
-            })
-            .collect()
+        serializer.collect_seq(signatures.iter().map(|s| hex::encode(s.as_bytes())))
     }
 }
 

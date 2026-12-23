@@ -542,6 +542,8 @@ pub struct ReceiveOptions {
     /// Signing keys for locked proofs: P2PK and HTLC conditions on pre-v3
     /// keysets, and nutroot locks on v3 keysets
     pub signing_keys: Vec<SecretKey>,
+    /// SHRINCS secret keys for spending NUT-XX (leaf version `0x01`) script paths
+    pub shrincs_signing_keys: Vec<crate::nuts::nut10::nutroot::ShrincsSecretKey>,
     /// Preimages for HTLC conditions on pre-v3 keysets and hashlock leaves
     /// on v3 keysets
     pub preimages: Vec<String>,
@@ -572,6 +574,7 @@ impl fmt::Debug for ReceiveOptions {
         f.debug_struct("ReceiveOptions")
             .field("amount_split_target", &self.amount_split_target)
             .field("signing_keys", &"[redacted]")
+            .field("shrincs_signing_keys", &"[redacted]")
             .field("preimages", &"[redacted]")
             .field("metadata", &self.metadata)
             .field("v3_min_refund_horizon", &self.v3_min_refund_horizon)

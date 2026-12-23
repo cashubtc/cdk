@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use cdk::nuts::nut10::nutroot::ShrincsSecretKey;
 use cdk::nuts::nut18::{PaymentRequest, PaymentRequestLock};
 use cdk::nuts::{CurrencyUnit, SecretKey};
 use cdk::util::unix_time;
@@ -26,6 +27,9 @@ pub struct ReceiveSubCommand {
     /// Signing Key
     #[arg(short, long, action = clap::ArgAction::Append)]
     signing_key: Vec<String>,
+    /// SHRINCS secret key (82-byte hex) for NUT-XX (leaf version 0x01) script paths
+    #[arg(long, action = clap::ArgAction::Append)]
+    shrincs_signing_key: Vec<String>,
     /// Nostr key
     #[arg(short, long)]
     nostr_key: Option<String>,
@@ -77,16 +81,28 @@ pub async fn receive(
         signing_keys.append(&mut s_keys);
     }
 
+    let shrincs_signing_keys: Vec<ShrincsSecretKey> = sub_command_args
+        .shrincs_signing_key
+        .iter()
+        .map(|s| ShrincsSecretKey::from_str(s))
+        .collect::<Result<Vec<_>, _>>()?;
+
     let amount = match &sub_command_args.token {
         Some(token_str) => {
+            let receive_options = ReceiveOptions {
+                signing_keys: signing_keys.clone(),
+                shrincs_signing_keys: shrincs_signing_keys.clone(),
+                preimages: sub_command_args.preimage.clone(),
+                payment_request_lock: lock.clone(),
+                v3_script_path: !shrincs_signing_keys.is_empty(),
+                ..Default::default()
+            };
             receive_token(
                 wallet_repository,
                 token_str,
-                &signing_keys,
-                &sub_command_args.preimage,
+                receive_options,
                 sub_command_args.allow_untrusted,
                 unit,
-                lock.as_ref(),
             )
             .await?
         }
@@ -122,14 +138,20 @@ pub async fn receive(
 
             let mut total_amount = Amount::ZERO;
             for token_str in &tokens {
+                let receive_options = ReceiveOptions {
+                    signing_keys: signing_keys.clone(),
+                    shrincs_signing_keys: shrincs_signing_keys.clone(),
+                    preimages: sub_command_args.preimage.clone(),
+                    payment_request_lock: lock.clone(),
+                    v3_script_path: !shrincs_signing_keys.is_empty(),
+                    ..Default::default()
+                };
                 match receive_token(
                     wallet_repository,
                     token_str,
-                    &signing_keys,
-                    &sub_command_args.preimage,
+                    receive_options,
                     sub_command_args.allow_untrusted,
                     unit,
-                    lock.as_ref(),
                 )
                 .await
                 {
@@ -156,11 +178,9 @@ pub async fn receive(
 async fn receive_token(
     wallet_repository: &WalletRepository,
     token_str: &str,
-    signing_keys: &[SecretKey],
-    preimage: &[String],
+    receive_options: ReceiveOptions,
     allow_untrusted: bool,
     unit: &CurrencyUnit,
-    lock: Option<&PaymentRequestLock>,
 ) -> Result<Amount> {
     let token = cdk::wallet::decode_received_token(token_str).await?;
 
@@ -181,14 +201,6 @@ async fn receive_token(
 
     // Get or create wallet for the token's mint
     let wallet = get_or_create_wallet(wallet_repository, &mint_url, unit).await?;
-
-    // Create receive options
-    let receive_options = ReceiveOptions {
-        signing_keys: signing_keys.to_vec(),
-        preimages: preimage.to_vec(),
-        payment_request_lock: lock.cloned(),
-        ..Default::default()
-    };
 
     let received = wallet.receive(token_str, receive_options).await?;
     Ok(received)

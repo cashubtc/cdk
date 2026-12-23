@@ -14,10 +14,11 @@ use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::Message;
 
-use super::leaf::Leaf;
+use super::leaf::{Leaf, LeafVersion};
+use super::shrincs::{shrincs_verify, SHRINCS_SCRIPT_CTX};
 use super::tree::root_from_path;
 use super::tweak::{tweak, tweaked_key};
-use super::witness::NutrootWitness;
+use super::witness::{NutrootWitness, WitnessSignature};
 use super::Error;
 use crate::nuts::nut01::{PublicKey, SecretKey};
 use crate::util::tagged_hash::tagged_hash_parts;
@@ -45,6 +46,23 @@ pub fn verify_witness(
     digest: &[u8; 32],
     now: u64,
 ) -> Result<(), Error> {
+    verify_witness_with_supported(secret, witness, digest, now, |_| true)
+}
+
+/// Verify a witness for `secret` over a 32-byte digest, enforcing leaf-type support
+///
+/// `is_supported` receives the revealed leaf's NUT-06 signal (e.g. `"0001"` or `"0101"`).
+/// When it returns `false`, the leaf is treated as unsatisfiable (NUT-10).
+pub fn verify_witness_with_supported<F>(
+    secret: &PublicKey,
+    witness: &NutrootWitness,
+    digest: &[u8; 32],
+    now: u64,
+    is_supported: F,
+) -> Result<(), Error>
+where
+    F: Fn(&str) -> bool,
+{
     let Some(leaf_bytes) = &witness.leaf else {
         if witness.control.is_some() || witness.preimage.is_some() {
             return Err(Error::MalformedWitness(
@@ -56,7 +74,8 @@ pub fn verify_witness(
                 "a key-path witness has exactly one signature",
             ));
         };
-        return verify_signature(secret, signature, &Message::from_digest(*digest))
+        let schnorr = signature.as_schnorr()?;
+        return verify_signature(secret, &schnorr, &Message::from_digest(*digest))
             .then_some(())
             .ok_or(Error::InvalidSignature);
     };
@@ -75,15 +94,23 @@ pub fn verify_witness(
 
     // 3: parse, failing closed on unknown versions, types and fields.
     let leaf = leaf_bytes.parse_known()?;
+    let signal = leaf.signal();
+    if !is_supported(&signal) {
+        return Err(Error::UnsupportedLeaf(signal));
+    }
 
     // 4: evaluate.
-    if witness.preimage.is_some() && !matches!(leaf, Leaf::Hashlock { .. }) {
+    if witness.preimage.is_some()
+        && !matches!(leaf, Leaf::Hashlock { .. } | Leaf::ShrincsHashlock { .. })
+    {
         return Err(Error::MalformedWitness("preimage on a non-hashlock leaf"));
     }
     match &leaf {
         Leaf::Commit { .. } => return Err(Error::CommitLeafRevealed),
-        Leaf::After { time, .. } if now < *time => return Err(Error::LocktimeNotReached),
-        Leaf::Hashlock { hash, .. } => {
+        Leaf::After { time, .. } | Leaf::ShrincsAfter { time, .. } if now < *time => {
+            return Err(Error::LocktimeNotReached)
+        }
+        Leaf::Hashlock { hash, .. } | Leaf::ShrincsHashlock { hash, .. } => {
             let preimage = witness.preimage.as_ref().ok_or(Error::InvalidPreimage)?;
             if preimage.len() != 32 || Sha256Hash::hash(preimage).to_byte_array() != *hash {
                 return Err(Error::InvalidPreimage);
@@ -94,8 +121,7 @@ pub fn verify_witness(
 
     // 5: check the signatures. Every entry must verify against a distinct
     // listed key in leaf key order, with at least `n` entries.
-    let keys = leaf.keys();
-    if witness.signatures.len() > keys.len() {
+    if witness.signatures.len() > leaf.key_count() {
         return Err(Error::MalformedWitness(
             "more signatures than the leaf lists keys",
         ));
@@ -107,10 +133,28 @@ pub fn verify_witness(
             required,
         });
     }
-    let message = Message::from_digest(script_digest(digest, &leaf_hash));
-    if !verify_ordered_signatures(keys, &witness.signatures, |key, signature| {
-        verify_signature(key, signature, &message)
-    }) {
+    let script_msg = script_digest(digest, &leaf_hash);
+    let ok = match leaf.version() {
+        LeafVersion::V0 => {
+            let schnorr_sigs: Vec<Signature> = witness
+                .signatures
+                .iter()
+                .map(WitnessSignature::as_schnorr)
+                .collect::<Result<_, _>>()?;
+            let message = Message::from_digest(script_msg);
+            verify_ordered_signatures(leaf.keys(), &schnorr_sigs, |key, signature| {
+                verify_signature(key, signature, &message)
+            })
+        }
+        LeafVersion::V1 => verify_ordered_signatures(
+            leaf.shrincs_keys(),
+            &witness.signatures,
+            |key, signature| {
+                shrincs_verify(&script_msg, signature.as_bytes(), SHRINCS_SCRIPT_CTX, key)
+            },
+        ),
+    };
+    if !ok {
         return Err(Error::InvalidSignature);
     }
     Ok(())
@@ -121,9 +165,9 @@ pub fn verify_witness(
 /// Advances a single cursor through `keys`, so each key is tried at most once
 /// across the whole witness (`O(keys.len())` verifications). Stops early once
 /// fewer keys remain than signatures left to match.
-fn verify_ordered_signatures<F>(keys: &[PublicKey], signatures: &[Signature], mut verify: F) -> bool
+fn verify_ordered_signatures<K, S, F>(keys: &[K], signatures: &[S], mut verify: F) -> bool
 where
-    F: FnMut(&PublicKey, &Signature) -> bool,
+    F: FnMut(&K, &S) -> bool,
 {
     let mut key_index = 0;
     for (sig_index, signature) in signatures.iter().enumerate() {
@@ -361,7 +405,7 @@ mod tests {
         // Spend the hashlock leaf (index 2) through its path.
         let d = [7u8; 32];
         let mut hashlock_witness = NutrootWitness {
-            signatures: vec![sign_script(&key(3), &d, &leaves[2])],
+            signatures: vec![sign_script(&key(3), &d, &leaves[2]).into()],
             leaf: Some(leaves[2].clone()),
             control: Some(Control {
                 internal_key,
@@ -388,7 +432,7 @@ mod tests {
 
         // The threshold leaf spends with key 3; a 4-hash path is refused.
         let mut threshold_witness = NutrootWitness {
-            signatures: vec![sign_script(&key(3), &d, &leaves[0])],
+            signatures: vec![sign_script(&key(3), &d, &leaves[0]).into()],
             leaf: Some(leaves[0].clone()),
             control: Some(Control {
                 internal_key,
@@ -422,7 +466,7 @@ mod tests {
         let secret = tweaked_key(&internal_key, &tweak(&internal_key, Some(&root))).unwrap();
         let d = [9u8; 32];
         let mut w = NutrootWitness {
-            signatures: vec![sign_script(&key(3), &d, &leaves[0])],
+            signatures: vec![sign_script(&key(3), &d, &leaves[0]).into()],
             leaf: Some(leaves[0].clone()),
             control: Some(Control {
                 internal_key,
@@ -476,7 +520,7 @@ mod tests {
 
         let d = [1u8; 32];
         let spend = |leaf: &LeafBytes, path: Vec<[u8; 32]>| NutrootWitness {
-            signatures: vec![sign_script(&key(3), &d, leaf)],
+            signatures: vec![sign_script(&key(3), &d, leaf).into()],
             leaf: Some(leaf.clone()),
             control: Some(Control { internal_key, path }),
             preimage: None,
@@ -505,7 +549,7 @@ mod tests {
         let secret = tweaked_key(&internal_key, &tweak(&internal_key, Some(&root))).unwrap();
         let d = [2u8; 32];
         let spend = |leaf: &LeafBytes, path| NutrootWitness {
-            signatures: vec![sign_script(&key(3), &d, leaf)],
+            signatures: vec![sign_script(&key(3), &d, leaf).into()],
             leaf: Some(leaf.clone()),
             control: Some(Control { internal_key, path }),
             preimage: None,
@@ -534,7 +578,7 @@ mod tests {
         let with = |signers: &[u8]| NutrootWitness {
             signatures: signers
                 .iter()
-                .map(|n| sign_script(&key(*n), &d, &leaves[0]))
+                .map(|n| sign_script(&key(*n), &d, &leaves[0]).into())
                 .collect(),
             leaf: Some(leaves[0].clone()),
             control: Some(Control {
@@ -583,7 +627,7 @@ mod tests {
         let parse_sig =
             |hex_sig: &str| Signature::from_slice(&hex::decode(hex_sig).unwrap()).unwrap();
         let witness_for = |leaf_bytes: &LeafBytes, sigs: &[&str]| NutrootWitness {
-            signatures: sigs.iter().map(|s| parse_sig(s)).collect(),
+            signatures: sigs.iter().map(|s| parse_sig(s).into()).collect(),
             leaf: Some(leaf_bytes.clone()),
             control: Some(Control {
                 internal_key,
@@ -754,5 +798,101 @@ mod tests {
 
         // A signature by an unlisted key is rejected in 15 checks.
         assert_eq!(check(&[sign(16)]), (false, 15));
+    }
+
+    #[test]
+    fn shrincs_v1_script_path_verification() {
+        use crate::nuts::nut10::nutroot::shrincs::{
+            shrincs_keygen, SHRINCS_NUT13_SF_STRUCTURE, SHRINCS_SCRIPT_CTX,
+        };
+
+        let (sk1, pk1) = shrincs_keygen(&[0x01; 48], SHRINCS_NUT13_SF_STRUCTURE).unwrap();
+        let (_sk2, pk2) = shrincs_keygen(&[0x02; 48], SHRINCS_NUT13_SF_STRUCTURE).unwrap();
+        let (sk3, pk3) = shrincs_keygen(&[0x03; 48], SHRINCS_NUT13_SF_STRUCTURE).unwrap();
+
+        let preimage = [0x55u8; 32];
+        let hash = Sha256Hash::hash(&preimage).to_byte_array();
+        let leaves = [
+            Leaf::ShrincsThreshold {
+                n: 2,
+                keys: vec![pk1, pk2, pk3],
+            }
+            .to_leaf_bytes()
+            .unwrap(),
+            Leaf::ShrincsHashlock {
+                n: 1,
+                keys: vec![pk1],
+                hash,
+            }
+            .to_leaf_bytes()
+            .unwrap(),
+        ];
+
+        let internal_key = key(6).public_key();
+        let root = merkle_root(&leaves).unwrap();
+        let secret = tweaked_key(&internal_key, &tweak(&internal_key, Some(&root))).unwrap();
+        let d = [0x42u8; 32];
+
+        // 2-of-3 threshold: sk1 stateful (ctr=0) + sk3 stateless, in key order
+        let sd0 = script_digest(&d, &leaves[0].hash());
+        let sig1 = sk1
+            .sign_stateful(&sd0, SHRINCS_SCRIPT_CTX, 0, None)
+            .unwrap();
+        let sig3 = sk3.sign_stateless(&sd0, SHRINCS_SCRIPT_CTX, None).unwrap();
+        let w = NutrootWitness {
+            signatures: vec![sig1.clone().into(), sig3.clone().into()],
+            leaf: Some(leaves[0].clone()),
+            control: Some(Control {
+                internal_key,
+                path: merkle_path(&leaves, 0).unwrap(),
+            }),
+            preimage: None,
+        };
+        // Round-trip through JSON
+        let json = w.to_string();
+        assert!(json.len() > 4096);
+        assert!(json.len() <= super::super::MAX_V1_WITNESS_LEN);
+        let parsed = NutrootWitness::from_str(&json).unwrap();
+        assert_eq!(parsed, w);
+        verify_witness(&secret, &parsed, &d, 0).unwrap();
+
+        // Out of leaf key order must fail
+        let out_of_order = NutrootWitness {
+            signatures: vec![sig3.into(), sig1.into()],
+            ..w.clone()
+        };
+        assert!(matches!(
+            verify_witness(&secret, &out_of_order, &d, 0),
+            Err(Error::InvalidSignature)
+        ));
+
+        // Uppercase hex in v1 signatures must be rejected on parse
+        let upper_json = json.replace(
+            &hex::encode(w.signatures[0].as_bytes()),
+            &hex::encode(w.signatures[0].as_bytes()).to_uppercase(),
+        );
+        assert!(NutrootWitness::from_str(&upper_json).is_err());
+
+        // Unsupported leaf signal must fail closed
+        assert!(matches!(
+            verify_witness_with_supported(&secret, &parsed, &d, 0, |s| s != "0101"),
+            Err(Error::UnsupportedLeaf(ref s)) if s == "0101"
+        ));
+
+        // Hashlock v1 leaf with preimage
+        let sd1 = script_digest(&d, &leaves[1].hash());
+        let sig_h = sk1
+            .sign_stateful(&sd1, SHRINCS_SCRIPT_CTX, 1, None)
+            .unwrap();
+        let wh = NutrootWitness {
+            signatures: vec![sig_h.into()],
+            leaf: Some(leaves[1].clone()),
+            control: Some(Control {
+                internal_key,
+                path: merkle_path(&leaves, 1).unwrap(),
+            }),
+            preimage: Some(preimage.to_vec()),
+        };
+        verify_witness(&secret, &wh, &d, 0).unwrap();
     }
 }

@@ -246,6 +246,7 @@ mod tests {
                 amounts: vec![Amount::new(100), Amount::new(200)],
             },
             signing_keys: vec![secret_key],
+            shrincs_signing_keys: Vec::new(),
             preimages: vec!["preimage1".to_string(), "preimage2".to_string()],
             metadata,
             v3_min_refund_horizon: None,
@@ -269,6 +270,7 @@ mod tests {
             signing_keys: vec![SecretKey {
                 hex: "z".repeat(64),
             }],
+            shrincs_signing_keys: Vec::new(),
             preimages: Vec::new(),
             metadata: Default::default(),
             v3_min_refund_horizon: None,

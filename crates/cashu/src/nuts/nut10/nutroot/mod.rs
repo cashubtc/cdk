@@ -20,20 +20,34 @@ use thiserror::Error;
 pub mod inputs;
 pub mod internal_key;
 pub mod leaf;
+pub mod shrincs;
 pub mod tree;
 pub mod tweak;
 pub mod verify;
 pub mod witness;
 
 pub use self::inputs::{
-    sign_input_key_path, sign_proofs_key_path, verify_proof_input, verify_quote_input,
+    sign_input_key_path, sign_proofs_key_path, verify_proof_input,
+    verify_proof_input_with_supported, verify_quote_input, verify_quote_input_with_supported,
 };
 pub use self::internal_key::{nums_internal_key, NUMS_H};
-pub use self::leaf::{Leaf, LeafBytes, LeafType, ParsedLeaf};
+pub use self::leaf::{
+    Leaf, LeafBytes, LeafType, LeafVersion, ParsedLeaf, LEAF_VERSION_0, LEAF_VERSION_1,
+};
+pub use self::shrincs::{
+    shrincs_keygen, shrincs_sign, shrincs_verify, ShrincsPublicKey, ShrincsSecretKey,
+    SHRINCS_KEY_SEED_LEN, SHRINCS_NUT13_SF_STRUCTURE, SHRINCS_PUBKEY_LEN, SHRINCS_SCRIPT_CTX,
+    SHRINCS_SECKEY_LEN, SHRINCS_SL_SIGNATURE_SIZE,
+};
 pub use self::tree::{merkle_path, merkle_root, MAX_LEAVES, MAX_PATH_LEN};
 pub use self::tweak::{tweak, tweaked_key, tweaked_secret_key, Tweak};
-pub use self::verify::{script_digest, sign_digest, verify_witness, SCRIPT_TAG};
-pub use self::witness::{Control, NutrootWitness, RawNutrootWitness};
+pub use self::verify::{
+    script_digest, sign_digest, verify_witness, verify_witness_with_supported, SCRIPT_TAG,
+};
+pub use self::witness::{
+    Control, NutrootWitness, RawNutrootWitness, WitnessSignature, MAX_V0_WITNESS_LEN,
+    MAX_V1_WITNESS_LEN,
+};
 
 /// Nutroot error
 #[derive(Debug, Error)]
@@ -102,6 +116,12 @@ pub enum Error {
     /// The transaction input does not match the proof or quote
     #[error("Transaction input {0} does not match")]
     InputMismatch(usize),
+    /// SHRINCS cryptographic error
+    #[error("SHRINCS error: {0}")]
+    Shrincs(&'static str),
+    /// The leaf type is not supported by the verifier
+    #[error("Unsupported nutroot leaf {0}")]
+    UnsupportedLeaf(String),
     /// Secret error
     #[error(transparent)]
     Secret(#[from] crate::secret::Error),

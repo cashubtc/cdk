@@ -4,7 +4,7 @@
 //! digest: a proof input's key is its secret, a mint quote input's key is
 //! its lock key.
 
-use super::verify::{sign_digest, verify_witness};
+use super::verify::{sign_digest, verify_witness_with_supported};
 use super::witness::NutrootWitness;
 use super::Error;
 use crate::nuts::nut00::transaction::{Transaction, TransactionInput};
@@ -22,6 +22,21 @@ pub fn verify_proof_input(
     proof: &Proof,
     now: u64,
 ) -> Result<(), Error> {
+    verify_proof_input_with_supported(transaction, index, proof, now, |_| true)
+}
+
+/// Verify the witness of v3 proof `proof` at transaction input `index`,
+/// enforcing leaf-type support via `is_supported`.
+pub fn verify_proof_input_with_supported<F>(
+    transaction: &Transaction,
+    index: usize,
+    proof: &Proof,
+    now: u64,
+    is_supported: F,
+) -> Result<(), Error>
+where
+    F: Fn(&str) -> bool,
+{
     if proof.keyset_id.get_version() != KeySetVersion::Version02 {
         return Err(Error::NotV3);
     }
@@ -42,7 +57,13 @@ pub fn verify_proof_input(
         .as_nutroot()
         .ok_or(Error::MissingWitness)?
         .parse()?;
-    verify_witness(&secret, &witness, &transaction.input_digest(index)?, now)
+    verify_witness_with_supported(
+        &secret,
+        &witness,
+        &transaction.input_digest(index)?,
+        now,
+        is_supported,
+    )
 }
 
 /// Verify a mint quote's `signature` at transaction input `index`
@@ -55,11 +76,32 @@ pub fn verify_quote_input(
     signature: Option<&str>,
     now: u64,
 ) -> Result<(), Error> {
+    verify_quote_input_with_supported(transaction, index, signature, now, |_| true)
+}
+
+/// Verify a mint quote's `signature` at transaction input `index`, enforcing
+/// leaf-type support via `is_supported`.
+pub fn verify_quote_input_with_supported<F>(
+    transaction: &Transaction,
+    index: usize,
+    signature: Option<&str>,
+    now: u64,
+    is_supported: F,
+) -> Result<(), Error>
+where
+    F: Fn(&str) -> bool,
+{
     let Some(TransactionInput::MintQuote { lock_key, .. }) = transaction.inputs().get(index) else {
         return Err(Error::InputMismatch(index));
     };
     let witness = NutrootWitness::from_quote_signature(signature.ok_or(Error::MissingWitness)?)?;
-    verify_witness(lock_key, &witness, &transaction.input_digest(index)?, now)
+    verify_witness_with_supported(
+        lock_key,
+        &witness,
+        &transaction.input_digest(index)?,
+        now,
+        is_supported,
+    )
 }
 
 /// Sign transaction input `index` by the key path with `secret_key`

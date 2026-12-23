@@ -390,6 +390,10 @@ pub struct ReceiveOptions {
     /// keysets, and nutroot locks on v3 keysets
     #[serde(default, alias = "p2pk_signing_keys")]
     pub signing_keys: Vec<SecretKey>,
+    /// Hex-encoded 82-byte SHRINCS secret keys for NUT-XX (leaf version `0x01`) script paths
+    #[serde(default)]
+    #[uniffi(default = [])]
+    pub shrincs_signing_keys: Vec<String>,
     /// Preimages for HTLC conditions and requested v3 hashlock leaves
     pub preimages: Vec<String>,
     /// Metadata
@@ -422,6 +426,7 @@ impl fmt::Debug for ReceiveOptions {
         f.debug_struct("ReceiveOptions")
             .field("amount_split_target", &self.amount_split_target)
             .field("signing_keys", &"[REDACTED]")
+            .field("shrincs_signing_keys", &"[REDACTED]")
             .field("preimages", &"[REDACTED]")
             .field("metadata", &self.metadata)
             .field("v3_min_refund_horizon", &self.v3_min_refund_horizon)
@@ -446,10 +451,20 @@ impl TryFrom<ReceiveOptions> for cdk::wallet::ReceiveOptions {
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
+        let shrincs_signing_keys = opts
+            .shrincs_signing_keys
+            .into_iter()
+            .map(|hex_key| {
+                hex_key
+                    .parse::<cdk::nuts::nut10::nutroot::ShrincsSecretKey>()
+                    .map_err(|e| FfiError::internal(format!("Invalid SHRINCS secret key: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(cdk::wallet::ReceiveOptions {
             amount_split_target: opts.amount_split_target.into(),
             signing_keys,
+            shrincs_signing_keys,
             preimages: opts.preimages,
             metadata: opts.metadata,
             v3_min_refund_horizon: opts.v3_min_refund_horizon,
@@ -467,6 +482,11 @@ impl From<cdk::wallet::ReceiveOptions> for ReceiveOptions {
         Self {
             amount_split_target: opts.amount_split_target.into(),
             signing_keys: opts.signing_keys.into_iter().map(Into::into).collect(),
+            shrincs_signing_keys: opts
+                .shrincs_signing_keys
+                .into_iter()
+                .map(|k| cdk::util::hex::encode(k.as_bytes()))
+                .collect(),
             preimages: opts.preimages,
             metadata: opts.metadata,
             v3_min_refund_horizon: opts.v3_min_refund_horizon,

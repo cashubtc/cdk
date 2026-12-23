@@ -414,7 +414,7 @@ async fn v3_minting_needs_a_locked_quote_and_a_valid_transcript_signature() {
         .unwrap();
     let witness = sign_input_key_path(&right, 0, &lock).unwrap();
     request.signature = Some(cdk_common::util::hex::encode(
-        witness.signatures[0].serialize(),
+        witness.signatures[0].as_bytes(),
     ));
     let response = mint
         .process_mint_request(MintInput::Single(request))
@@ -452,6 +452,12 @@ async fn mint_info_lists_core_leaves_with_v3_keysets() {
     for leaf in LeafType::CORE {
         assert!(info.nuts.nut10.supports_leaf(&leaf.signal()));
     }
+    for leaf in LeafType::SHRINCS {
+        assert!(info
+            .nuts
+            .nut10
+            .supports_leaf(&leaf.signal_for(cdk_common::nuts::nut10::nutroot::LeafVersion::V1)));
+    }
     assert!(info.pubkey.is_some());
 }
 
@@ -472,7 +478,9 @@ async fn key_path_witness_is_kept_byte_for_byte() {
         .unwrap()
         .parse()
         .unwrap()
-        .signatures[0];
+        .signatures[0]
+        .as_schnorr()
+        .unwrap();
     let spaced = format!(
         "{{ \"signatures\" : [ \"{}\" ] }}",
         cdk_common::util::hex::encode(signature.serialize())
@@ -1115,7 +1123,7 @@ async fn v3_script_path_swap_threshold_after_and_hashlock() {
     let sig = sign_script(&k1, &digest, &leaf_after_future);
     req.inputs_mut()[0].witness = Some(Witness::Nutroot(
         NutrootWitness {
-            signatures: vec![sig],
+            signatures: vec![sig.into()],
             leaf: Some(leaf_after_future.clone()),
             control: Some(Control {
                 internal_key: internal_after,
@@ -1137,7 +1145,7 @@ async fn v3_script_path_swap_threshold_after_and_hashlock() {
     let sig = sign_script(&k1, &digest, &leaf_after_past);
     req.inputs_mut()[0].witness = Some(Witness::Nutroot(
         NutrootWitness {
-            signatures: vec![sig],
+            signatures: vec![sig.into()],
             leaf: Some(leaf_after_past.clone()),
             control: Some(Control {
                 internal_key: internal_after,
@@ -1161,7 +1169,7 @@ async fn v3_script_path_swap_threshold_after_and_hashlock() {
     let s2 = sign_script(&k2, &digest, &leaf_threshold);
     req.inputs_mut()[0].witness = Some(Witness::Nutroot(
         NutrootWitness {
-            signatures: vec![s1, s2],
+            signatures: vec![s1.into(), s2.into()],
             leaf: Some(leaf_threshold.clone()),
             control: Some(Control {
                 internal_key: internal_thresh,
@@ -1186,7 +1194,7 @@ async fn v3_script_path_swap_threshold_after_and_hashlock() {
     let sig = sign_script(&k1, &digest, &leaf_hashlock);
     req.inputs_mut()[0].witness = Some(Witness::Nutroot(
         NutrootWitness {
-            signatures: vec![sig],
+            signatures: vec![sig.into()],
             leaf: Some(leaf_hashlock.clone()),
             control: Some(Control {
                 internal_key: internal_hl,
@@ -1200,7 +1208,7 @@ async fn v3_script_path_swap_threshold_after_and_hashlock() {
     assert!(matches!(err, Error::SignatureMissingOrInvalid), "{err:?}");
 
     let expected_witness: RawNutrootWitness = NutrootWitness {
-        signatures: vec![sig],
+        signatures: vec![sig.into()],
         leaf: Some(leaf_hashlock),
         control: Some(Control {
             internal_key: internal_hl,
@@ -1291,4 +1299,90 @@ async fn dual_version_unit_allows_unlocked_quote_but_rejects_v3_mint() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::PubkeyRequired), "{err:?}");
+}
+
+#[tokio::test]
+async fn shrincs_v1_script_path_swap_and_witness_size_limit() {
+    use cdk_common::nuts::nut10::nutroot::{
+        merkle_path, merkle_root, script_digest, shrincs_keygen, tweak, tweaked_key, Control, Leaf,
+        SHRINCS_NUT13_SF_STRUCTURE, SHRINCS_SCRIPT_CTX,
+    };
+
+    let mint = v3_mint().await;
+    let (sk, pk) = shrincs_keygen(&[0x77; 48], SHRINCS_NUT13_SF_STRUCTURE).unwrap();
+    let leaf = Leaf::ShrincsThreshold {
+        n: 1,
+        keys: vec![pk],
+    }
+    .to_leaf_bytes()
+    .unwrap();
+    let leaves = [leaf.clone()];
+    let root = merkle_root(&leaves).unwrap();
+    let internal_key = SecretKey::generate().public_key();
+    let secret_point = tweaked_key(&internal_key, &tweak(&internal_key, Some(&root))).unwrap();
+
+    // Mint a proof committed to the v1 SHRINCS leaf.
+    let (inputs, keys) = mint_v3_test_proofs(&mint, Amount::from(8)).await.unwrap();
+    let keyset_id = inputs[0].keyset_id;
+    let premint = PreMintSecrets::from_secrets(
+        keyset_id,
+        vec![Amount::from(8)],
+        vec![Secret::from_point(&secret_point)],
+    )
+    .unwrap();
+    let mut setup_req = SwapRequest::new(inputs, premint.blinded_messages());
+    let setup_tx = setup_req.transaction().unwrap();
+    sign_v3_inputs(&setup_tx, setup_req.inputs_mut(), &keys).unwrap();
+    let setup_resp = mint.process_swap_request(setup_req).await.unwrap();
+    let ks_keys = mint
+        .keyset_pubkeys(&keyset_id)
+        .unwrap()
+        .keysets
+        .first()
+        .unwrap()
+        .keys
+        .clone();
+    let shrincs_proofs = construct_proofs(
+        setup_resp.signatures,
+        premint.rs(),
+        premint.secrets(),
+        &ks_keys,
+    )
+    .unwrap();
+
+    // Spend using a stateless SHRINCS signature (> 4096 chars, <= 120000 chars).
+    let (out, _) = fresh_output(&mint, Amount::from(8));
+    let mut req = SwapRequest::new(shrincs_proofs, vec![out]);
+    let tx = req.transaction().unwrap();
+    let digest = tx.input_digest(0).unwrap();
+    let sd = script_digest(&digest, &leaf.hash());
+    let sig = sk.sign_stateless(&sd, SHRINCS_SCRIPT_CTX, None).unwrap();
+    let witness = NutrootWitness {
+        signatures: vec![sig.into()],
+        leaf: Some(leaf),
+        control: Some(Control {
+            internal_key,
+            path: merkle_path(&leaves, 0).unwrap(),
+        }),
+        preimage: None,
+    };
+    let raw: RawNutrootWitness = witness.into();
+    assert!(raw.as_str().len() > crate::mint::nutroot::MAX_V3_WITNESS_LEN);
+    assert!(raw.as_str().len() <= crate::mint::nutroot::MAX_V3_SHRINCS_WITNESS_LEN);
+
+    // First verify an over-120000-char padded v1 witness is rejected with ProofContentTooLarge.
+    let padded_len = crate::mint::nutroot::MAX_V3_SHRINCS_WITNESS_LEN + 1;
+    let pad = " ".repeat(padded_len - raw.as_str().len());
+    let oversized = RawNutrootWitness::new(format!("{}{pad}", raw.as_str())).unwrap();
+    let mut oversized_req = req.clone();
+    oversized_req.inputs_mut()[0].witness = Some(Witness::Nutroot(oversized));
+    let err = mint.process_swap_request(oversized_req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::ProofContentTooLarge { .. }),
+        "expected ProofContentTooLarge, got {err:?}"
+    );
+
+    // Normal stateless SHRINCS witness succeeds on the mint!
+    req.inputs_mut()[0].witness = Some(Witness::Nutroot(raw));
+    mint.process_swap_request(req).await.unwrap();
 }

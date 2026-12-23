@@ -111,7 +111,7 @@ impl NutrootOption {
     }
 
     fn ensure_spend_path(&self, requested: &[Leaf]) -> Result<(), Error> {
-        match self.is_nums() && requested.iter().all(|leaf| leaf.keys().is_empty()) {
+        match self.is_nums() && requested.iter().all(|leaf| leaf.key_count() == 0) {
             true => Err(Error::NutrootNoSpendableLeaf),
             false => Ok(()),
         }
@@ -249,7 +249,10 @@ fn with_keys(leaf: &Leaf, keys: Vec<PublicKey>) -> Leaf {
         Leaf::Threshold { n, .. } => Leaf::Threshold { n, keys },
         Leaf::After { n, time, .. } => Leaf::After { n, keys, time },
         Leaf::Hashlock { n, hash, .. } => Leaf::Hashlock { n, keys, hash },
-        commit @ Leaf::Commit { .. } => commit,
+        unchanged @ (Leaf::Commit { .. }
+        | Leaf::ShrincsThreshold { .. }
+        | Leaf::ShrincsAfter { .. }
+        | Leaf::ShrincsHashlock { .. }) => unchanged,
     }
 }
 

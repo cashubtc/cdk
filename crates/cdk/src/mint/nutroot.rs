@@ -5,15 +5,46 @@
 
 use cdk_common::nut00::transaction::{Digest, Transaction, TransactionInput};
 use cdk_common::nuts::nut02::KeySetVersion;
-use cdk_common::nuts::nut10::nutroot::verify_proof_input;
+use cdk_common::nuts::nut10::nutroot::{
+    verify_proof_input, NutrootWitness, MAX_V0_WITNESS_LEN, MAX_V1_WITNESS_LEN,
+};
 use cdk_common::nuts::{ProofId, Proofs};
 use cdk_common::util::unix_time;
 use cdk_common::work_pool::Admission;
 
 use crate::{Error, Mint};
 
-/// Most characters a v3 witness may have (NUT-10 lets mints reject longer)
-pub(crate) const MAX_V3_WITNESS_LEN: usize = 4096;
+/// Most characters a key-path or version `0x00` v3 witness may have (NUT-10)
+pub(crate) const MAX_V3_WITNESS_LEN: usize = MAX_V0_WITNESS_LEN;
+
+/// Most characters a version `0x01` (SHRINCS) v3 witness may have (NUT-XX)
+pub(crate) const MAX_V3_SHRINCS_WITNESS_LEN: usize = MAX_V1_WITNESS_LEN;
+
+/// Check a serialized v3 witness against the version-appropriate length ceiling
+///
+/// Rejects anything above [`MAX_V3_SHRINCS_WITNESS_LEN`] before parsing.
+/// Witnesses between [`MAX_V3_WITNESS_LEN`] and [`MAX_V3_SHRINCS_WITNESS_LEN`]
+/// are accepted only when they parse as a version `0x01` (SHRINCS) leaf witness.
+pub(crate) fn check_v3_witness_len(raw: &str) -> Result<(), Error> {
+    if raw.len() > MAX_V3_SHRINCS_WITNESS_LEN {
+        return Err(Error::ProofContentTooLarge {
+            actual: raw.len(),
+            max: MAX_V3_SHRINCS_WITNESS_LEN,
+        });
+    }
+    if raw.len() > MAX_V3_WITNESS_LEN {
+        let max = NutrootWitness::from_quote_signature(raw)
+            .map(|w| w.max_witness_len())
+            .unwrap_or(MAX_V3_WITNESS_LEN);
+        if raw.len() > max {
+            return Err(Error::ProofContentTooLarge {
+                actual: raw.len(),
+                max,
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Whether any input is on a v3 keyset
 pub(crate) fn has_v3_inputs(proofs: &Proofs) -> bool {
@@ -75,12 +106,7 @@ fn verify_v3_proof_inputs(
             ));
         }
         if let Some(witness) = proof.witness.as_ref().and_then(|w| w.as_nutroot()) {
-            if witness.as_str().len() > MAX_V3_WITNESS_LEN {
-                return Err(Error::ProofContentTooLarge {
-                    actual: witness.as_str().len(),
-                    max: MAX_V3_WITNESS_LEN,
-                });
-            }
+            check_v3_witness_len(witness.as_str())?;
         }
         verify_proof_input(transaction, index, proof, now).map_err(|err| {
             tracing::debug!("v3 input {index} failed the signing rule: {err}");

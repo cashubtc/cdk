@@ -162,21 +162,17 @@ where
         .collect()
 }
 
-/// Check every quote witness against [`MAX_V3_WITNESS_LEN`] before parsing.
+/// Check every quote witness against the v3 witness length ceiling before parsing.
 fn check_v3_quote_witness_lens(entries: &[QuoteEntry]) -> Result<(), Error> {
     for entry in entries {
         if let Some(sig) = entry.signature.as_deref() {
-            if sig.len() > crate::mint::nutroot::MAX_V3_WITNESS_LEN {
+            if let Err(err) = crate::mint::nutroot::check_v3_witness_len(sig) {
                 tracing::warn!(
-                    "v3 mint quote {} witness exceeds max length: {} > {}",
+                    "v3 mint quote {} witness exceeds max length: {}",
                     entry.quote_id,
-                    sig.len(),
-                    crate::mint::nutroot::MAX_V3_WITNESS_LEN
+                    err
                 );
-                return Err(Error::ProofContentTooLarge {
-                    actual: sig.len(),
-                    max: crate::mint::nutroot::MAX_V3_WITNESS_LEN,
-                });
+                return Err(err);
             }
         }
     }

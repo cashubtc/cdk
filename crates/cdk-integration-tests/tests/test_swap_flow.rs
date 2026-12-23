@@ -102,7 +102,8 @@ async fn test_v3_script_path_swap_binds_outputs() {
             signatures: vec![sign_digest(
                 &receiver,
                 &script_digest(&transaction.input_digest(index).unwrap(), &tree[0].hash()),
-            )],
+            )
+            .into()],
             leaf: Some(tree[0].clone()),
             control: Some(Control {
                 internal_key: info.internal_key.unwrap(),

@@ -11,6 +11,9 @@ use tracing::instrument;
 use super::nut00::{BlindedMessage, PreMint, PreMintSecrets};
 use super::nut01::{BlindingFactor, SecretKey};
 use super::nut02::{Id, KeySetVersion};
+use super::nut10::nutroot::{
+    shrincs_keygen, ShrincsSecretKey, SHRINCS_KEY_SEED_LEN, SHRINCS_NUT13_SF_STRUCTURE,
+};
 use crate::amount::{FeeAndAmounts, SplitTarget};
 use crate::dhke::blind_secret;
 use crate::secret::Secret;
@@ -32,6 +35,9 @@ pub enum Error {
     /// NUT02 Error
     #[error(transparent)]
     NUT02(#[from] crate::nuts::nut02::Error),
+    /// NUT10 Nutroot Error
+    #[error(transparent)]
+    Nutroot(#[from] crate::nuts::nut10::nutroot::Error),
     /// Bip32 Error
     #[error(transparent)]
     Bip32(#[from] bitcoin::bip32::Error),
@@ -64,6 +70,8 @@ pub enum V3DerivationType {
     NumsOffset = 0x02,
     /// A wallet's own leaf key at an index. Keyset scope, suffix `u32_BE(i)`.
     LeafKey = 0x03,
+    /// A wallet's own SHRINCS leaf key at an index (NUT-XX). Keyset scope, suffix `u32_BE(i)`.
+    ShrincsLeafKey = 0x05,
 }
 
 /// Build the V3 KDF message for one attempt
@@ -188,6 +196,60 @@ pub fn derive_v3_leaf_key(
         &index.to_be_bytes(),
     )
     .map(|(key, _)| key)
+}
+
+/// Derive the 48-byte V3 SHRINCS `key_seed` at `index` (type `0x05`) for a proof counter
+///
+/// ```text
+/// key_seed = HMAC_SHA256(seed, message_v3 at attempt 0)
+///         || HMAC_SHA256(seed, message_v3 at attempt 1)[0..16]
+/// ```
+pub fn derive_v3_shrincs_leaf_key_seed(
+    seed: &[u8],
+    keyset_id: Id,
+    counter: u32,
+    index: u32,
+) -> Result<[u8; SHRINCS_KEY_SEED_LEN], Error> {
+    let scope = v3_keyset_scope(keyset_id)?;
+    let suffix = index.to_be_bytes();
+    let h0 = hmac_sha256(
+        seed,
+        &v3_message(
+            &scope,
+            u64::from(counter),
+            V3DerivationType::ShrincsLeafKey,
+            0,
+            &suffix,
+        ),
+    );
+    let h1 = hmac_sha256(
+        seed,
+        &v3_message(
+            &scope,
+            u64::from(counter),
+            V3DerivationType::ShrincsLeafKey,
+            1,
+            &suffix,
+        ),
+    );
+    let mut key_seed = [0u8; SHRINCS_KEY_SEED_LEN];
+    key_seed[..32].copy_from_slice(&h0);
+    key_seed[32..].copy_from_slice(&h1[..16]);
+    Ok(key_seed)
+}
+
+/// Derive a wallet's own V3 SHRINCS leaf key at `index` (type `0x05`) for a proof counter
+///
+/// Uses `sf_structure = 0x00 0x1f` (unbalanced, depth 31) per NUT-13 / NUT-XX.
+pub fn derive_v3_shrincs_leaf_key(
+    seed: &[u8],
+    keyset_id: Id,
+    counter: u32,
+    index: u32,
+) -> Result<ShrincsSecretKey, Error> {
+    let key_seed = derive_v3_shrincs_leaf_key_seed(seed, keyset_id, counter, index)?;
+    let (seckey, _) = shrincs_keygen(&key_seed, SHRINCS_NUT13_SF_STRUCTURE)?;
+    Ok(seckey)
 }
 
 impl Secret {
@@ -1025,5 +1087,30 @@ mod tests {
             assert_eq!(pre_mint.secret, expected_secret);
             assert_eq!(pre_mint.r, expected_r);
         }
+    }
+
+    #[test]
+    fn test_v3_shrincs_leaf_key_derivation_vector() {
+        let mut seed = [0u8; 64];
+        seed[..18].copy_from_slice(b"nut13 v3 test seed");
+        let keyset_id =
+            Id::from_str("022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701")
+                .unwrap();
+
+        let key_seed = derive_v3_shrincs_leaf_key_seed(&seed, keyset_id, 0, 0).unwrap();
+        assert_eq!(
+            hex::encode(key_seed),
+            "c20998a45d4fe56f4d717d3a9c0c32ae10c54bd7d5e232b0ee7f9c8f129e0e39d6b2372198e1310511c3dd4332cf078b"
+        );
+
+        let seckey = derive_v3_shrincs_leaf_key(&seed, keyset_id, 0, 0).unwrap();
+        assert_eq!(
+            seckey.public_key().to_string(),
+            "d6b2372198e1310511c3dd4332cf078ba3aa1198ad06ee1bec03b0981cc16793448aaf3f2e2c2f794371bc0ff56ae8b1"
+        );
+
+        // Short keyset IDs must be refused
+        let short_id = Id::from_str("009a1f293253e41e").unwrap();
+        assert!(derive_v3_shrincs_leaf_key_seed(&seed, short_id, 0, 0).is_err());
     }
 }

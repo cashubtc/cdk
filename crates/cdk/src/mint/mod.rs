@@ -1177,6 +1177,12 @@ impl Mint {
                     mint_info.nuts.nut10.leaves.push(signal);
                 }
             }
+            for leaf in cdk_common::nuts::nut10::nutroot::LeafType::SHRINCS {
+                let signal = leaf.signal_for(cdk_common::nuts::nut10::nutroot::LeafVersion::V1);
+                if !mint_info.nuts.nut10.supports_leaf(&signal) {
+                    mint_info.nuts.nut10.leaves.push(signal);
+                }
+            }
         }
 
         Ok(mint_info)
