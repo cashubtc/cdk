@@ -648,7 +648,7 @@ update-msrv-lock:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    nix develop --ignore-environment .#nightly --command bash -c '
+    nix develop --ignore-environment .#nightly --command bash -euo pipefail <<'EOF'
         export CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="7 days"
         cargo_update() {
             cargo -Z min-publish-age update "$@"
@@ -657,23 +657,54 @@ update-msrv-lock:
         cargo_update
         echo "Updated Cargo.lock with a seven-day minimum publish age"
 
-        lock_dir=$(mktemp -d /data/rust/tmp/cdk-msrv-lock.XXXXXX)
+        repo_root="$PWD"
+        work_dir=$(mktemp -d "${TMPDIR:-/tmp}/cdk-msrv-lock.XXXXXX")
         cleanup() {
-            rm -f "$lock_dir/Cargo.lock"
-            rmdir "$lock_dir" 2>/dev/null || true
+            rm -rf "$work_dir"
         }
         trap cleanup EXIT
 
-        cp Cargo.lock "$lock_dir/Cargo.lock"
-        export CARGO_RESOLVER_LOCKFILE_PATH="$lock_dir/Cargo.lock"
+        # Stage a symlinked view of the workspace with a stripped copy of
+        # crates/cdk-http-client/Cargo.toml so the tracked checkout is never
+        # mutated. Keep the strip rules in sync with
+        # `commonCraneArgsMsrv.postPatch` in flake.nix.
+        for entry in "$repo_root"/* "$repo_root"/.cargo; do
+            [ -e "$entry" ] || continue
+            base=$(basename "$entry")
+            case "$base" in
+                crates|Cargo.lock|Cargo.lock.msrv|target) continue ;;
+            esac
+            ln -s "$entry" "$work_dir/$base"
+        done
+        mkdir -p "$work_dir/crates"
+        for crate_dir in "$repo_root"/crates/*; do
+            [ -d "$crate_dir" ] || continue
+            crate_name=$(basename "$crate_dir")
+            if [ "$crate_name" = "cdk-http-client" ]; then
+                mkdir -p "$work_dir/crates/cdk-http-client"
+                for item in "$crate_dir"/*; do
+                    [ -e "$item" ] || continue
+                    item_name=$(basename "$item")
+                    [ "$item_name" = "Cargo.toml" ] && continue
+                    ln -s "$item" "$work_dir/crates/cdk-http-client/$item_name"
+                done
+                sed -E \
+                    -e '/"dep:(arti-client|tor-rtcompat)",/d' \
+                    -e '/^(arti-client|tor-rtcompat)[[:space:]]*=/d' \
+                    "$crate_dir/Cargo.toml" > "$work_dir/crates/cdk-http-client/Cargo.toml"
+            else
+                ln -s "$crate_dir" "$work_dir/crates/$crate_name"
+            fi
+        done
+
+        cp "$repo_root/Cargo.lock" "$work_dir/Cargo.lock"
+        export CARGO_RESOLVER_LOCKFILE_PATH="$work_dir/Cargo.lock"
         export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS="fallback"
 
+        cd "$work_dir"
         cargo_update
         cargo_update home --precise 0.5.11
-        cargo_update typed-index-collections --precise 3.3.0
-        cargo_update simple_asn1 --precise 0.6.3
         cargo_update cookie_store --precise 0.22.0
-        cargo_update serde_with --precise 3.17.0
         cargo_update time --precise 0.3.44
         cargo_update unicode-segmentation --precise 1.12.0
         cargo_update idna_adapter --precise 1.2.1
@@ -681,9 +712,9 @@ update-msrv-lock:
         cargo_update icu_provider --precise 2.1.1
         cargo_update icu_locale_core --precise 2.1.1
         cargo_update psm --precise 0.1.27
-        cp "$lock_dir/Cargo.lock" Cargo.lock.msrv
+        cp "$work_dir/Cargo.lock" "$repo_root/Cargo.lock.msrv"
         echo "Updated Cargo.lock.msrv for MSRV 1.85.0"
-    '
+    EOF
 
 itest db suite="all":
   #!/usr/bin/env bash

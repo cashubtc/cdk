@@ -323,10 +323,25 @@
 
         # Common args for MSRV builds - uses srcMsrv with pinned deps
         # Override cargoLock and cargoVendorDir to use Cargo.lock.msrv instead of Cargo.lock
+        # Strip the MSRV-excluded `tor` feature's arti deps so Cargo's workspace
+        # resolver does not pull arti's post-1.85 transitive bounds into the
+        # 1.85.0 MSRV lockfile.
         commonCraneArgsMsrv = commonCraneArgs // {
           src = srcMsrv;
           cargoLock = ./Cargo.lock.msrv;
           cargoVendorDir = cargoVendorDirMsrv;
+          postPatch = ''
+            # Handles both the raw Cargo.toml (inline dependency lines) and
+            # Crane's mkDummySrc output (expanded `[...dependencies.<crate>]` tables).
+            awk '
+              /^\[/ { skip = ($0 ~ /\.dependencies\.(arti-client|tor-rtcompat)\]$/) }
+              skip { next }
+              /"dep:(arti-client|tor-rtcompat)",/ { next }
+              /^(arti-client|tor-rtcompat)[[:space:]]*=/ { next }
+              { print }
+            ' crates/cdk-http-client/Cargo.toml > crates/cdk-http-client/Cargo.toml.tmp
+            mv crates/cdk-http-client/Cargo.toml.tmp crates/cdk-http-client/Cargo.toml
+          '';
         };
 
         # Musl-targeting C compiler for crates that compile bundled C code
