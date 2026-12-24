@@ -1,18 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context as AnyhowContext};
 use cdk_common::grpc::{VersionInterceptor, VERSION_HEADER};
 use cdk_common::payment::{
-    CreateIncomingPaymentResponse, IncomingPaymentOptions as CdkIncomingPaymentOptions,
+    ActivePaymentEventStream, CreateIncomingPaymentResponse,
+    IncomingPaymentOptions as CdkIncomingPaymentOptions,
     MakePaymentResponse as CdkMakePaymentResponse, MintPayment,
     PaymentQuoteResponse as CdkPaymentQuoteResponse, WaitPaymentResponse,
 };
 use futures::{Stream, StreamExt};
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
@@ -32,36 +31,6 @@ pub struct PaymentProcessorClient {
     inner: CdkPaymentProcessorClient<InterceptedService<Channel, VersionInterceptor>>,
     payment_event_stream_is_active: Arc<AtomicBool>,
     cancel_payment_event_stream: Arc<Mutex<CancellationToken>>,
-}
-
-struct ActivePaymentEventStream {
-    inner: Pin<Box<dyn Stream<Item = cdk_common::payment::Event> + Send>>,
-    active_flag: Arc<AtomicBool>,
-}
-
-impl ActivePaymentEventStream {
-    fn new(
-        inner: Pin<Box<dyn Stream<Item = cdk_common::payment::Event> + Send>>,
-        active_flag: Arc<AtomicBool>,
-    ) -> Self {
-        Self { inner, active_flag }
-    }
-}
-
-impl Drop for ActivePaymentEventStream {
-    fn drop(&mut self) {
-        self.active_flag.store(false, Ordering::SeqCst);
-        tracing::info!("Payment event stream inactive");
-    }
-}
-
-impl Stream for ActivePaymentEventStream {
-    type Item = cdk_common::payment::Event;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        this.inner.as_mut().poll_next(cx)
-    }
 }
 
 impl std::fmt::Debug for PaymentProcessorClient {
@@ -428,6 +397,11 @@ impl MintPayment for PaymentProcessorClient {
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = cdk_common::payment::Event> + Send>>, Self::Err> {
         tracing::debug!("Client waiting for payment");
+        let cancel_token = self
+            .cancel_payment_event_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut inner = self.inner.clone();
         let stream = inner
             .wait_payment_event(Request::new(EmptyRequest {}))
@@ -440,10 +414,6 @@ impl MintPayment for PaymentProcessorClient {
             })?
             .into_inner();
 
-        self.payment_event_stream_is_active
-            .store(true, Ordering::SeqCst);
-
-        let cancel_token = self.cancel_payment_event_stream.lock().await.clone();
         let cancel_fut = cancel_token.cancelled_owned();
         let active_flag = self.payment_event_stream_is_active.clone();
 
@@ -463,10 +433,10 @@ impl MintPayment for PaymentProcessorClient {
             }
         });
 
-        Ok(Box::pin(ActivePaymentEventStream::new(
-            Box::pin(transformed_stream),
+        Ok(ActivePaymentEventStream::boxed(
+            transformed_stream,
             active_flag,
-        )))
+        ))
     }
 
     /// Is payment event stream active
@@ -476,13 +446,12 @@ impl MintPayment for PaymentProcessorClient {
 
     /// Cancel payment event stream
     fn cancel_payment_event_stream(&self) {
-        let cancel_payment_event_stream = Arc::clone(&self.cancel_payment_event_stream);
-
-        tokio::spawn(async move {
-            let mut cancel_token = cancel_payment_event_stream.lock().await;
-            cancel_token.cancel();
-            *cancel_token = CancellationToken::new();
-        });
+        let mut cancel_token = self
+            .cancel_payment_event_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancel_token.cancel();
+        *cancel_token = CancellationToken::new();
     }
 
     async fn check_incoming_payment_status(
