@@ -58,7 +58,7 @@ use crate::wallet::blind_signature::{
 use crate::wallet::saga::{
     add_compensation, clear_compensations, execute_compensations, new_compensations, Compensations,
 };
-use crate::wallet::util::{escape_log_value, p2bk_slot};
+use crate::wallet::util::{escape_log_value, p2bk_slot, sign_proof_pubkeys};
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod compensation;
@@ -206,39 +206,19 @@ impl<'a> ReceiveSaga<'a, Initial> {
                         }
                     }
 
-                    for (i, pubkey) in pubkeys.iter().enumerate() {
+                    for pubkey in &pubkeys {
                         let x_only_pubkey = pubkey.x_only_public_key();
 
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             p2pk_signing_keys.entry(x_only_pubkey)
                         {
                             if let Some(secret_key) = self.wallet.get_signing_key(pubkey).await? {
-                                entry.insert(secret_key.clone());
+                                entry.insert(secret_key);
                             }
-                        }
-
-                        if let Some(ephemeral_key) = proof.p2pk_e {
-                            let slot = p2bk_slot(secret.kind(), i)?;
-                            for signing_key in p2pk_signing_keys.values() {
-                                if let Ok(r) =
-                                    crate::nuts::nut28::ecdh_kdf(signing_key, &ephemeral_key, slot)
-                                {
-                                    if let Ok(derived_key) =
-                                        crate::nuts::nut28::derive_signing_key_bip340(
-                                            signing_key,
-                                            &r,
-                                            pubkey,
-                                        )
-                                    {
-                                        proof.sign_p2pk(derived_key)?;
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if let Some(signing) = p2pk_signing_keys.get(&x_only_pubkey) {
-                            proof.sign_p2pk(signing.to_owned().clone())?;
                         }
                     }
+
+                    sign_proof_pubkeys(proof, secret.kind(), &pubkeys, &p2pk_signing_keys)?;
 
                     match secret.kind() {
                         Kind::P2PK => proof.verify_p2pk()?,
@@ -866,6 +846,381 @@ mod tests {
         let sent_inputs = swap_requests[0].inputs();
         assert_eq!(sent_inputs.len(), 1);
         assert!(sent_inputs[0].p2pk_e.is_none());
+        assert!(sent_inputs[0].verify_p2pk().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_p2pk_shared_key_in_primary_and_refund_before_locktime() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let shared_sk = SecretKey::from_slice(&[11; 32]).unwrap();
+        let shared_pk = shared_sk.public_key();
+        let conditions = crate::nuts::Conditions {
+            locktime: Some(crate::util::unix_time() + 3600),
+            refund_keys: Some(vec![shared_pk]),
+            ..Default::default()
+        };
+        let spending_conditions =
+            crate::nuts::SpendingConditions::new_p2pk(shared_pk, Some(conditions));
+        let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![shared_sk.clone(), shared_sk],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        let sigs = sent_inputs[0]
+            .witness
+            .as_ref()
+            .and_then(|w| w.signatures())
+            .unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sent_inputs[0].verify_p2pk().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_p2pk_shared_key_in_primary_and_refund_after_locktime() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let shared_sk = SecretKey::from_slice(&[12; 32]).unwrap();
+        let shared_pk = shared_sk.public_key();
+        let other_pk = SecretKey::from_slice(&[13; 32]).unwrap().public_key();
+
+        // Primary path requires 2-of-2; refund path after locktime requires only shared_pk.
+        let conditions = crate::nuts::Conditions {
+            locktime: Some(1),
+            pubkeys: Some(vec![other_pk]),
+            refund_keys: Some(vec![shared_pk]),
+            num_sigs: Some(2),
+            num_sigs_refund: Some(1),
+            ..Default::default()
+        };
+        let spending_conditions =
+            crate::nuts::SpendingConditions::new_p2pk(shared_pk, Some(conditions));
+        let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![shared_sk],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        let sigs = sent_inputs[0]
+            .witness
+            .as_ref()
+            .and_then(|w| w.signatures())
+            .unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sent_inputs[0].verify_p2pk().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_htlc_shared_key_in_pubkeys_and_refund() {
+        let preimage = crate::util::hex::encode([21u8; 32]);
+        let shared_sk = SecretKey::from_slice(&[14; 32]).unwrap();
+        let shared_pk = shared_sk.public_key();
+
+        // Main pathway (before locktime, with preimage)
+        {
+            let (wallet, mock, mut input, signature) = receive_fixture().await;
+            let conditions = crate::nuts::Conditions {
+                locktime: Some(crate::util::unix_time() + 3600),
+                pubkeys: Some(vec![shared_pk]),
+                refund_keys: Some(vec![shared_pk]),
+                ..Default::default()
+            };
+            let spending_conditions =
+                crate::nuts::SpendingConditions::new_htlc(preimage.clone(), Some(conditions))
+                    .unwrap();
+            let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+            input.secret = nut10_secret.try_into().unwrap();
+
+            mock.set_post_swap_response(Ok(SwapResponse {
+                signatures: vec![signature],
+            }));
+
+            let amount = wallet
+                .receive_proofs(
+                    vec![input],
+                    ReceiveOptions {
+                        amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                        p2pk_signing_keys: vec![shared_sk.clone()],
+                        preimages: vec![preimage.clone()],
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(amount, Amount::from(2));
+            let swap_requests = mock.captured_swap_requests();
+            assert_eq!(swap_requests.len(), 1);
+            let sent_inputs = swap_requests[0].inputs();
+            assert_eq!(sent_inputs.len(), 1);
+            let witness = sent_inputs[0].witness.as_ref().unwrap();
+            assert_eq!(witness.preimage().as_deref(), Some(preimage.as_str()));
+            assert_eq!(witness.signatures().unwrap().len(), 1);
+            assert!(sent_inputs[0].verify_htlc().is_ok());
+        }
+
+        // Refund pathway (after locktime, without preimage)
+        {
+            let (wallet, mock, mut input, signature) = receive_fixture().await;
+            let conditions = crate::nuts::Conditions {
+                locktime: Some(1),
+                pubkeys: Some(vec![shared_pk]),
+                refund_keys: Some(vec![shared_pk]),
+                ..Default::default()
+            };
+            let spending_conditions =
+                crate::nuts::SpendingConditions::new_htlc(preimage, Some(conditions)).unwrap();
+            let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+            input.secret = nut10_secret.try_into().unwrap();
+
+            mock.set_post_swap_response(Ok(SwapResponse {
+                signatures: vec![signature],
+            }));
+
+            let amount = wallet
+                .receive_proofs(
+                    vec![input],
+                    ReceiveOptions {
+                        amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                        p2pk_signing_keys: vec![shared_sk],
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(amount, Amount::from(2));
+            let swap_requests = mock.captured_swap_requests();
+            assert_eq!(swap_requests.len(), 1);
+            let sent_inputs = swap_requests[0].inputs();
+            assert_eq!(sent_inputs.len(), 1);
+            assert_eq!(
+                sent_inputs[0]
+                    .witness
+                    .as_ref()
+                    .and_then(|w| w.signatures())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(sent_inputs[0].verify_htlc().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_receive_partially_signed_p2pk_does_not_duplicate_signature() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let key_a = SecretKey::from_slice(&[15; 32]).unwrap();
+        let key_b = SecretKey::from_slice(&[16; 32]).unwrap();
+        let conditions = crate::nuts::Conditions {
+            pubkeys: Some(vec![key_b.public_key()]),
+            num_sigs: Some(2),
+            ..Default::default()
+        };
+        let spending_conditions =
+            crate::nuts::SpendingConditions::new_p2pk(key_a.public_key(), Some(conditions));
+        let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+
+        // Proof arrives already signed by key_a.
+        input.sign_p2pk(key_a.clone()).unwrap();
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![key_a, key_b],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        assert_eq!(
+            sent_inputs[0]
+                .witness
+                .as_ref()
+                .and_then(|w| w.signatures())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(sent_inputs[0].verify_p2pk().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_partially_signed_htlc_preserves_signature_and_attaches_preimage() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let preimage = crate::util::hex::encode([22u8; 32]);
+        let key_a = SecretKey::from_slice(&[17; 32]).unwrap();
+        let key_b = SecretKey::from_slice(&[18; 32]).unwrap();
+        let conditions = crate::nuts::Conditions {
+            pubkeys: Some(vec![key_a.public_key(), key_b.public_key()]),
+            num_sigs: Some(2),
+            ..Default::default()
+        };
+        let spending_conditions =
+            crate::nuts::SpendingConditions::new_htlc(preimage.clone(), Some(conditions)).unwrap();
+        let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+
+        // Proof arrives already signed by key_a without the preimage.
+        input.sign_p2pk(key_a.clone()).unwrap();
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![key_a, key_b],
+                    preimages: vec![preimage.clone()],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        let witness = sent_inputs[0].witness.as_ref().unwrap();
+        assert_eq!(witness.preimage().as_deref(), Some(preimage.as_str()));
+        assert_eq!(witness.signatures().unwrap().len(), 2);
+        assert!(sent_inputs[0].verify_htlc().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_p2bk_shared_key_in_primary_and_refund_preserves_slots() {
+        let (wallet, mock, mut input, signature) = receive_fixture().await;
+
+        let shared_sk = SecretKey::from_slice(&[19; 32]).unwrap();
+        let shared_pk = shared_sk.public_key();
+        let other_pk = SecretKey::from_slice(&[20; 32]).unwrap().public_key();
+        let ephemeral_sk = SecretKey::from_slice(&[21; 32]).unwrap();
+        let ephemeral_pk = ephemeral_sk.public_key();
+
+        let r0 = crate::nuts::nut28::ecdh_kdf(&ephemeral_sk, &shared_pk, 0).unwrap();
+        let blinded_data = crate::nuts::nut28::blind_public_key(&shared_pk, &r0).unwrap();
+        let r1 = crate::nuts::nut28::ecdh_kdf(&ephemeral_sk, &other_pk, 1).unwrap();
+        let blinded_other = crate::nuts::nut28::blind_public_key(&other_pk, &r1).unwrap();
+        let r2 = crate::nuts::nut28::ecdh_kdf(&ephemeral_sk, &shared_pk, 2).unwrap();
+        let blinded_refund = crate::nuts::nut28::blind_public_key(&shared_pk, &r2).unwrap();
+
+        let conditions = crate::nuts::Conditions {
+            locktime: Some(1),
+            pubkeys: Some(vec![blinded_other]),
+            refund_keys: Some(vec![blinded_refund]),
+            num_sigs: Some(2),
+            num_sigs_refund: Some(1),
+            ..Default::default()
+        };
+        let spending_conditions =
+            crate::nuts::SpendingConditions::new_p2pk(blinded_data, Some(conditions));
+        let nut10_secret: crate::nuts::nut10::Secret = spending_conditions.try_into().unwrap();
+        input.secret = nut10_secret.try_into().unwrap();
+        input.p2pk_e = Some(ephemeral_pk);
+
+        mock.set_post_swap_response(Ok(SwapResponse {
+            signatures: vec![signature],
+        }));
+
+        let amount = wallet
+            .receive_proofs(
+                vec![input],
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(vec![Amount::from(2)]),
+                    p2pk_signing_keys: vec![shared_sk],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(amount, Amount::from(2));
+        let swap_requests = mock.captured_swap_requests();
+        assert_eq!(swap_requests.len(), 1);
+        let sent_inputs = swap_requests[0].inputs();
+        assert_eq!(sent_inputs.len(), 1);
+        assert!(sent_inputs[0].p2pk_e.is_none());
+        // Distinct blinded pubkeys at slot 0 and slot 2 each receive a valid signature.
+        assert_eq!(
+            sent_inputs[0]
+                .witness
+                .as_ref()
+                .and_then(|w| w.signatures())
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(sent_inputs[0].verify_p2pk().is_ok());
     }
 }
