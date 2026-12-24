@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::metadata::MetadataMap;
-use tonic::transport::server::Connected;
+use tonic::transport::server::{Connected, TcpIncoming};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -264,16 +264,32 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-/// Runs the signatory server
-pub async fn start_grpc_server<S, T, I: AsRef<Path>>(
-    signatory_loader: T,
+/// A gRPC signatory server whose TLS configuration has been validated and
+/// whose TCP listener is already bound.
+#[derive(Debug)]
+pub struct BoundGrpcServer {
+    server: Server,
+    listener: tokio::net::TcpListener,
+}
+
+impl BoundGrpcServer {
+    /// Serve the signatory RPC service on the already-bound listener.
+    pub async fn serve<S, T>(self, signatory_loader: T) -> Result<(), Error>
+    where
+        S: Signatory + Send + Sync + 'static,
+        T: SignatoryLoader<S> + 'static,
+    {
+        let incoming = TcpIncoming::from(self.listener).with_nodelay(Some(true));
+        serve_with_server(self.server, signatory_loader, incoming).await
+    }
+}
+
+/// Validate TLS configuration and bind the gRPC listener before starting
+/// background tasks such as automatic keyset rotation.
+pub async fn bind_grpc_server<I: AsRef<Path>>(
     addr: SocketAddr,
     tls_dir: Option<I>,
-) -> Result<(), Error>
-where
-    S: Signatory + Send + Sync + 'static,
-    T: SignatoryLoader<S> + 'static,
-{
+) -> Result<BoundGrpcServer, Error> {
     tracing::info!("Starting RPC server {}", addr);
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -281,7 +297,7 @@ where
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
-    let mut server = match tls_dir {
+    let server = match tls_dir {
         Some(tls_dir) => {
             tracing::info!("TLS configuration found, starting secure server");
             let tls_dir = tls_dir.as_ref();
@@ -342,6 +358,39 @@ where
         }
     };
 
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    Ok(BoundGrpcServer { server, listener })
+}
+
+/// Runs the signatory server
+pub async fn start_grpc_server<S, T, I: AsRef<Path>>(
+    signatory_loader: T,
+    addr: SocketAddr,
+    tls_dir: Option<I>,
+) -> Result<(), Error>
+where
+    S: Signatory + Send + Sync + 'static,
+    T: SignatoryLoader<S> + 'static,
+{
+    bind_grpc_server(addr, tls_dir)
+        .await?
+        .serve(signatory_loader)
+        .await
+}
+
+async fn serve_with_server<S, T, I, IO, IE>(
+    mut server: Server,
+    signatory_loader: T,
+    incoming: I,
+) -> Result<(), Error>
+where
+    S: Signatory + Send + Sync + 'static,
+    T: SignatoryLoader<S> + 'static,
+    I: Stream<Item = Result<IO, IE>>,
+    IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    IE: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let version_str = (proto::Constants::SchemaVersion as u8).to_string();
     let version: &'static str = Box::leak(version_str.into_boxed_str());
     server
@@ -349,7 +398,7 @@ where
             CdkSignatoryServer::new(signatory_loader),
             create_version_check_interceptor(cdk_common::grpc::VERSION_SIGNATORY_HEADER, version),
         ))
-        .serve(addr)
+        .serve_with_incoming(incoming)
         .await?;
     Ok(())
 }
@@ -366,14 +415,29 @@ where
     IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
     IE: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let version_str = (proto::Constants::SchemaVersion as u8).to_string();
-    let version: &'static str = Box::leak(version_str.into_boxed_str());
-    Server::builder()
-        .add_service(signatory_server::SignatoryServer::with_interceptor(
-            CdkSignatoryServer::new(signatory_loader),
-            create_version_check_interceptor(cdk_common::grpc::VERSION_SIGNATORY_HEADER, version),
-        ))
-        .serve_with_incoming(incoming)
-        .await?;
-    Ok(())
+    serve_with_server(Server::builder(), signatory_loader, incoming).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_grpc_server_rejects_occupied_port_and_missing_tls() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+
+        assert!(matches!(
+            bind_grpc_server::<&Path>(addr, None).await,
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            bind_grpc_server(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Some(Path::new("/nonexistent/signatory-tls-dir")),
+            )
+            .await,
+            Err(Error::Io(_))
+        ));
+    }
 }

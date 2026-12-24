@@ -1990,6 +1990,7 @@ url = "file:{}"
 [info]
 seed = "env:{SEED_ENV}"
 keyset_rotation_interval_seconds = 3600
+keyset_final_expiry_seconds = 7200
 
 [mint_info]
 name = "pruned"
@@ -2031,6 +2032,10 @@ allow_insecure = true
         assert!(resolved.settings.signatory.is_none());
         assert_eq!(
             resolved.settings.info.keyset_rotation_interval_seconds, 3600,
+            "pruning the disabled [signatory] section must not touch [info]"
+        );
+        assert_eq!(
+            resolved.settings.info.keyset_final_expiry_seconds, 7200,
             "pruning the disabled [signatory] section must not touch [info]"
         );
         assert!(format!("{resolved:?}").contains("redacted"));

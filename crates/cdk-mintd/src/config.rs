@@ -116,6 +116,21 @@ pub struct Info {
     /// its own rotation schedule, and it ignores this value.
     pub keyset_rotation_interval_seconds: u64,
 
+    /// Rolling lifetime, in seconds, for keyset NUT-02 `final_expiry`
+    /// (`now + keyset_final_expiry_seconds`).
+    ///
+    /// The default is `0`, and `0` disables rolling expiry: initial keysets
+    /// receive no `final_expiry` and auto-rotated keysets inherit the active
+    /// keyset's `final_expiry` verbatim.
+    ///
+    /// When non-zero, initial keysets, startup mismatch rotations, and
+    /// automatic rotations on the embedded signatory set
+    /// `final_expiry = now + ttl`. A remote `[signatory]` ignores this value
+    /// and uses `--keyset-final-expiry-secs` on the signatory host. When both
+    /// `keyset_rotation_interval_seconds` and this value are non-zero, this
+    /// value must be strictly greater than `keyset_rotation_interval_seconds`.
+    pub keyset_final_expiry_seconds: u64,
+
     pub http_cache: cache::Config,
 
     /// Logging configuration
@@ -149,6 +164,7 @@ impl Default for Info {
             keyset_refresh_interval_ms: None,
             shutdown_timeout_seconds: None,
             keyset_rotation_interval_seconds: 0,
+            keyset_final_expiry_seconds: 0,
             http_cache: cache::Config::default(),
             enable_info_page: Some(true),
             logging: LoggingConfig::default(),
@@ -185,6 +201,10 @@ impl std::fmt::Debug for Info {
             .field(
                 "keyset_rotation_interval_seconds",
                 &self.keyset_rotation_interval_seconds,
+            )
+            .field(
+                "keyset_final_expiry_seconds",
+                &self.keyset_final_expiry_seconds,
             )
             .field("http_cache", &self.http_cache)
             .field("logging", &self.logging)

@@ -587,6 +587,7 @@ pub(crate) fn validate_settings(settings: &config::Settings) -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     validate_listen_config(settings)?;
     validate_signing_config(settings)?;
+    validate_keyset_rotation_config(settings)?;
     validate_payment_backend_config(settings)?;
     validate_onchain_config(settings)?;
     validate_database_config(settings)?;
@@ -699,7 +700,27 @@ fn ignored_signatory_warnings(settings: &config::Settings) -> Vec<&'static str> 
              configure rotation on the signatory host with --rotation-interval-secs",
         );
     }
+    if settings.info.keyset_final_expiry_seconds > 0 {
+        warnings.push(
+            "[info].keyset_final_expiry_seconds is ignored with a remote [signatory]; \
+             configure keyset expiry on the signatory host with --keyset-final-expiry-secs",
+        );
+    }
+
     warnings
+}
+
+fn validate_keyset_rotation_config(settings: &config::Settings) -> Result<()> {
+    cdk_signatory::db_signatory::validate_auto_rotation_config(
+        keyset_rotation_interval(settings),
+        keyset_final_expiry_ttl(settings),
+    )
+    .map_err(|err| {
+        anyhow!(
+            "Invalid [info].keyset_final_expiry_seconds / \
+             [info].keyset_rotation_interval_seconds: {err}"
+        )
+    })
 }
 
 fn validate_signing_config(settings: &config::Settings) -> Result<()> {
@@ -1262,6 +1283,7 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
             .map(Duration::from_millis),
     );
     builder = builder.with_keyset_rotation_interval(keyset_rotation_interval(settings));
+    builder = builder.with_keyset_final_expiry_ttl(keyset_final_expiry_ttl(settings));
 
     builder
 }
@@ -1273,6 +1295,16 @@ fn configure_basic_info(settings: &config::Settings, mint_builder: MintBuilder) 
 /// keyset only when its operator asks for it.
 fn keyset_rotation_interval(settings: &config::Settings) -> Option<Duration> {
     match settings.info.keyset_rotation_interval_seconds {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
+/// Rolling keyset `final_expiry` TTL, or `None` when rolling expiry is off.
+///
+/// `0` is the documented off value and also the default.
+fn keyset_final_expiry_ttl(settings: &config::Settings) -> Option<Duration> {
+    match settings.info.keyset_final_expiry_seconds {
         0 => None,
         seconds => Some(Duration::from_secs(seconds)),
     }
@@ -2456,12 +2488,12 @@ impl PreparedMintd {
             }
         };
 
-        self.mint.start().await?;
-
         let socket_addr =
             SocketAddr::from_str(&format!("{}:{}", self.listen_addr, self.listen_port))?;
 
         let listener = tokio::net::TcpListener::bind(socket_addr).await?;
+
+        self.mint.start().await?;
 
         tracing::info!("listening on {}", listener.local_addr()?);
 
@@ -2750,6 +2782,9 @@ pub async fn run_mintd_with_shutdown(
     runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     routers: Vec<Router>,
 ) -> Result<()> {
+    validate_keyset_rotation_config(settings)?;
+    warn_ignored_signatory_settings(settings);
+
     let database = PrimaryDatabase::select(&settings.database, db_password)?;
     let (localstore, keystore, kv, _configuration_store) =
         initial_setup(work_dir, &database).await?;
@@ -3981,6 +4016,32 @@ engine = "sqlite"
         );
     }
 
+    #[tokio::test]
+    async fn keyset_final_expiry_ttl_and_validation() {
+        assert_eq!(keyset_final_expiry_ttl(&config::Settings::default()), None);
+
+        let mut settings = remote_signatory_settings(3600);
+        settings.info.keyset_final_expiry_seconds = 3600;
+        assert_eq!(
+            keyset_final_expiry_ttl(&settings),
+            Some(Duration::from_secs(3600))
+        );
+
+        let err = run_mintd_with_shutdown(
+            Path::new("/nonexistent/work_dir"),
+            &settings,
+            std::future::ready(()),
+            None,
+            None,
+            vec![],
+        )
+        .await
+        .expect_err("ttl <= interval must fail startup");
+        assert!(err
+            .to_string()
+            .contains("[info].keyset_final_expiry_seconds"));
+    }
+
     fn remote_signatory_settings(keyset_rotation_interval_seconds: u64) -> config::Settings {
         config::Settings {
             info: config::Info {
@@ -4022,14 +4083,18 @@ engine = "sqlite"
     fn a_remote_signatory_warns_for_each_positive_interval() {
         let rotation = "[info].keyset_rotation_interval_seconds is ignored";
         let refresh = "[info].keyset_refresh_interval_ms has no effect";
-        for (seconds, millis, expected) in [
-            (3600, None, vec![rotation]),
-            (3600, Some(0), vec![rotation]),
-            (0, Some(500), vec![refresh]),
-            (3600, Some(500), vec![rotation, refresh]),
+        let expiry = "[info].keyset_final_expiry_seconds is ignored";
+        for (seconds, millis, expiry_seconds, expected) in [
+            (3600, None, 0, vec![rotation]),
+            (3600, Some(0), 0, vec![rotation]),
+            (0, Some(500), 0, vec![refresh]),
+            (0, None, 7200, vec![expiry]),
+            (3600, Some(500), 0, vec![rotation, refresh]),
+            (3600, Some(500), 7200, vec![rotation, refresh, expiry]),
         ] {
             let mut settings = remote_signatory_settings(seconds);
             settings.info.keyset_refresh_interval_ms = millis;
+            settings.info.keyset_final_expiry_seconds = expiry_seconds;
 
             let warnings = ignored_signatory_warnings(&settings);
             assert_eq!(warnings.len(), expected.len());
