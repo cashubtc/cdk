@@ -130,16 +130,8 @@ impl StreamState {
                 failed_at,
                 failures,
             } => failed_at.elapsed() >= Self::backoff(*failures),
-            Self::Unsupported { .. } | Self::Disabled => false,
-        }
-    }
-
-    /// Start over with a mint whose refusal is old enough to ask again.
-    fn reprobe_if_due(&mut self) {
-        if let Self::Unsupported { refused_at } = self {
-            if refused_at.elapsed() >= STREAM_UNSUPPORTED_REPROBE {
-                *self = Self::Ready;
-            }
+            Self::Unsupported { refused_at } => refused_at.elapsed() >= STREAM_UNSUPPORTED_REPROBE,
+            Self::Disabled => false,
         }
     }
 
@@ -197,8 +189,6 @@ async fn supervise(
     tokio::pin!(stop);
 
     loop {
-        stream_state.reprobe_if_due();
-
         if matches!(stream_state, StreamState::Disabled) && !poll_supported {
             tracing::warn!("The mint serves notifications neither way; giving up");
             return;
@@ -598,6 +588,44 @@ mod tests {
             3,
             "the new subscriber was polled over HTTP for a gap that had elapsed"
         );
+    }
+
+    /// A refusal ages while the wallet holds no subscription too, so the next
+    /// subscriber reaches the mint over the socket at once rather than after a
+    /// round of polling.
+    #[tokio::test(start_paused = true)]
+    async fn the_reprobe_elapses_while_the_wallet_is_idle() {
+        let harness = Harness::new();
+        let subscription = harness.subscribe();
+
+        settle().await;
+        assert_eq!(harness.streams(), 1, "the first attempt is immediate");
+
+        drop(subscription);
+        tokio::time::advance(POLL_INTERVAL).await;
+        settle().await;
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE).await;
+        settle().await;
+        assert_eq!(harness.streams(), 1, "an idle wallet dialled the mint");
+
+        let _resubscribed = harness.subscribe();
+        settle().await;
+
+        assert_eq!(
+            harness.streams(),
+            2,
+            "the new subscriber was polled over HTTP for a refusal that had expired"
+        );
+    }
+
+    /// The wait doubles from the second failure on and stops at the cap,
+    /// however long the mint stays unreachable.
+    #[test]
+    fn the_backoff_doubles_up_to_the_cap() {
+        let waits =
+            [0, 1, 2, 3, 4, 5, u32::MAX].map(|failures| StreamState::backoff(failures).as_secs());
+
+        assert_eq!(waits, [2, 2, 4, 8, 16, 30, 30]);
     }
 
     /// A socket dropped before the mint answers anything is retried like a
