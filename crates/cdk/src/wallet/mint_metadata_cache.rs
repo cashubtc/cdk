@@ -1174,6 +1174,8 @@ impl MintMetadataCache {
                 unit: keyset_info.unit.clone(),
                 active: Some(keyset_info.active),
                 input_fee_ppk: keyset_info.input_fee_ppk,
+                active_from: keyset_info.active_from,
+                active_until: keyset_info.active_until,
                 final_expiry: keyset_info.final_expiry,
                 keys: (**keys).clone(),
             };
@@ -1492,6 +1494,8 @@ mod tests {
             unit: keyset.unit.clone(),
             active: keyset.active.unwrap_or(true),
             input_fee_ppk: keyset.input_fee_ppk,
+            active_from: None,
+            active_until: None,
             final_expiry,
         }
     }
@@ -2933,6 +2937,8 @@ mod tests {
             unit: keyset.unit.clone(),
             active: keyset.active.unwrap_or(true),
             input_fee_ppk: keyset.input_fee_ppk,
+            active_from: None,
+            active_until: None,
             final_expiry: keyset.final_expiry,
         }
     }

@@ -57,6 +57,10 @@ pub struct KeysetRotation {
     pub input_fee_ppk: u64,
     /// Keyset version to create.
     pub keyset_id_type: KeySetVersion,
+    /// Unix time from which the mint intends to sign with this keyset
+    pub active_from: Option<u64>,
+    /// Unix time until which the mint intends to keep this keyset active
+    pub active_until: Option<u64>,
     /// Optional expiry timestamp (unix seconds)
     pub final_expiry: Option<u64>,
 }
@@ -736,6 +740,8 @@ impl MintBuilder {
                         amounts: amounts.clone(),
                         input_fee_ppk: *fee,
                         keyset_id_type: self.preferred_keyset_version(),
+                        active_from: None,
+                        active_until: None,
                         final_expiry: None,
                     })
                     .await?;
@@ -750,6 +756,8 @@ impl MintBuilder {
                     amounts: rotation.amounts.clone(),
                     input_fee_ppk: rotation.input_fee_ppk,
                     keyset_id_type: rotation.keyset_id_type,
+                    active_from: rotation.active_from,
+                    active_until: rotation.active_until,
                     final_expiry: rotation.final_expiry,
                 })
                 .await?;

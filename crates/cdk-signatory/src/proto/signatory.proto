@@ -79,6 +79,8 @@ message KeySet {
   uint32 version = 7;
   optional string issuer_version = 8;
   optional uint64 valid_from = 9;
+  optional uint64 active_until = 10;
+  optional uint64 active_from = 11;
 }
 
 message Keys {
@@ -96,6 +98,8 @@ message RotationRequest {
   repeated uint64 amounts = 3;
   optional uint64 final_expiry = 4;
   KeysetVersion keyset_id_type = 5;
+  optional uint64 active_from = 6;
+  optional uint64 active_until = 7;
 }
 
 enum CurrencyUnitType {

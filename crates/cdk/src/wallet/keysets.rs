@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -6,8 +7,13 @@ use cdk_common::wallet::KeysetLoadPolicy;
 use tracing::instrument;
 
 use crate::nuts::{Id, KeySet, KeySetInfo, Keys, Proofs, Token};
+use crate::util::unix_time;
 use crate::wallet::mint_metadata_cache::{MintMetadata, RefreshOutcome};
 use crate::{ensure_cdk, Error, Wallet};
+
+/// NUT-02 obliges a mint to keep at least one keyset per unit active for this long, so it is the
+/// default horizon a keyset must survive to be worth minting new outputs onto.
+const ACTIVE_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug)]
 pub(crate) struct KeysetSnapshot {
@@ -194,7 +200,8 @@ impl Wallet {
     ///
     /// Filters the output of [`keysets()`](Self::keysets) for active keysets
     /// that have not expired and returns the one with the minimum
-    /// `input_fee_ppk`. Expired keysets are skipped because the mint rejects
+    /// `input_fee_ppk` among those the mint keeps active longest (NUT-02
+    /// active window). Expired keysets are skipped because the mint rejects
     /// outputs signed by them. When cached metadata has no usable active
     /// keyset, this method may refresh it even if the cache TTL has not expired.
     #[instrument(skip(self))]
@@ -459,6 +466,8 @@ fn keyset_from_parts(ks: &KeySetInfo, keys: &Keys) -> KeySet {
         active: Some(ks.active),
         keys: keys.clone(),
         input_fee_ppk: ks.input_fee_ppk,
+        active_from: ks.active_from,
+        active_until: ks.active_until,
         final_expiry: ks.final_expiry,
     }
 }
@@ -482,19 +491,62 @@ pub(crate) fn active_keyset_ids(keysets: &[Arc<KeySetInfo>]) -> Vec<Id> {
         .collect()
 }
 
-/// Pick the cheapest active keyset the mint would still sign outputs on.
+/// Pick the keyset to mint new outputs on.
+///
+/// Narrows before it ranks. Expired keysets and superseded keyset ID versions are dropped, then
+/// keysets that stop being usable within the next 30 days, then the cheapest of what remains
+/// wins, ties going to the keyset usable longest. A keyset is usable until the earlier of
+/// `active_until` and `final_expiry`; an absent timestamp counts as never. When the mint offers
+/// nothing that long-lived the horizon is dropped, and ties go to the latest `final_expiry`.
 fn select_active_keyset(keysets: &[Arc<KeySetInfo>]) -> Result<&Arc<KeySetInfo>, Error> {
     ensure_cdk!(keysets.iter().any(|k| k.active), Error::NoActiveKeyset);
 
-    keysets
+    let usable: Vec<_> = keysets
         .iter()
         .filter(|k| k.active && !k.is_expired())
-        .min_by_key(|k| k.input_fee_ppk)
-        .ok_or(Error::ExpiredKeyset)
+        .collect();
+    let newest = usable
+        .iter()
+        .map(|k| k.id.get_version())
+        .max()
+        .ok_or(Error::ExpiredKeyset)?;
+
+    let horizon = unix_time().saturating_add(ACTIVE_WINDOW_SECS);
+    let (long_lived, rest): (Vec<_>, Vec<_>) = usable
+        .into_iter()
+        .filter(|k| k.id.get_version() == newest)
+        .partition(|k| usable_until(k) >= horizon);
+
+    let picked = if long_lived.is_empty() {
+        // Proofs stay redeemable past `active_until`, but not past `final_expiry`.
+        rest.into_iter()
+            .min_by_key(|k| (k.input_fee_ppk, Reverse(expires_at(k.final_expiry))))
+    } else {
+        long_lived
+            .into_iter()
+            .min_by_key(|k| (k.input_fee_ppk, Reverse(usable_until(k))))
+    };
+    picked.ok_or(Error::ExpiredKeyset)
+}
+
+/// When a keyset expires. Zero means no expiry, as in the keyset ID.
+fn expires_at(final_expiry: Option<u64>) -> u64 {
+    final_expiry
+        .filter(|expiry| *expiry != 0)
+        .unwrap_or(u64::MAX)
+}
+
+/// When the keyset stops being usable: the earlier of `active_until` and `final_expiry`.
+fn usable_until(keyset: &KeySetInfo) -> u64 {
+    keyset
+        .active_until
+        .unwrap_or(u64::MAX)
+        .min(expires_at(keyset.final_expiry))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -523,6 +575,8 @@ mod tests {
             unit: ks.unit.clone(),
             active: ks.active.unwrap_or(true),
             input_fee_ppk: ks.input_fee_ppk,
+            active_from: ks.active_from,
+            active_until: ks.active_until,
             final_expiry: ks.final_expiry,
         }
     }
@@ -1011,6 +1065,8 @@ mod tests {
                 unit: ks.unit,
                 active: ks.active.unwrap_or(true),
                 input_fee_ppk: ks.input_fee_ppk,
+                active_from: None,
+                active_until: None,
                 final_expiry: ks.final_expiry,
             })
             .collect();
@@ -1284,6 +1340,161 @@ mod tests {
 
         assert_eq!(result.expect("the retry should succeed"), 42);
         assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    }
+
+    fn keyset_v1() -> KeySet {
+        let mut ks = test_keyset();
+        ks.id = Id::from_str("015ba18a8adcd02e715a58358eb618da4a4b3791151a4bee5e968bb88406ccf76a")
+            .expect("valid v1 id");
+        ks
+    }
+
+    /// Runs the selection over `keysets` as the mint would list them.
+    fn pick(keysets: &[KeySet]) -> Result<KeySetInfo, Error> {
+        let infos: Vec<_> = keysets.iter().map(|ks| Arc::new(keyset_info(ks))).collect();
+        select_active_keyset(&infos).map(|info| (**info).clone())
+    }
+
+    /// A superseded keyset version is never chosen, however much cheaper it is.
+    #[test]
+    fn select_active_keyset_never_picks_a_superseded_version() {
+        let mut old_free = test_keyset();
+        old_free.input_fee_ppk = 0;
+        let mut new_dear = keyset_v1();
+        new_dear.input_fee_ppk = 1_000;
+
+        let picked = pick(&[old_free, new_dear.clone()]).expect("a keyset");
+        assert_eq!(picked.id, new_dear.id);
+    }
+
+    /// A cheaper keyset that the mint may inactivate inside the 30 day window loses.
+    #[test]
+    fn select_active_keyset_skips_short_lived_keysets() {
+        let soon = unix_time() + 5 * 24 * 60 * 60;
+        let mut cheap_soon = test_keyset();
+        cheap_soon.input_fee_ppk = 1;
+        cheap_soon.active_until = Some(soon);
+        let mut dear_open_ended = test_keyset();
+        dear_open_ended.input_fee_ppk = 100;
+
+        let picked = pick(&[cheap_soon, dear_open_ended]).expect("a keyset");
+        assert_eq!(picked.input_fee_ppk, 100);
+        assert_eq!(picked.active_until, None);
+    }
+
+    /// A near `final_expiry` disqualifies a keyset just as `active_until` does.
+    #[test]
+    fn select_active_keyset_skips_keysets_expiring_soon() {
+        let soon = unix_time() + 5 * 24 * 60 * 60;
+        let mut cheap_soon = test_keyset();
+        cheap_soon.input_fee_ppk = 1;
+        cheap_soon.final_expiry = Some(soon);
+        let mut dear_open_ended = test_keyset();
+        dear_open_ended.input_fee_ppk = 100;
+
+        let picked = pick(&[cheap_soon, dear_open_ended]).expect("a keyset");
+        assert_eq!(picked.input_fee_ppk, 100);
+    }
+
+    /// When the mint offers nothing long-lived the horizon is dropped, not failed on.
+    #[test]
+    fn select_active_keyset_falls_back_when_nothing_is_long_lived() {
+        let soon = unix_time() + 5 * 24 * 60 * 60;
+        let mut cheap_soon = test_keyset();
+        cheap_soon.input_fee_ppk = 1;
+        cheap_soon.active_until = Some(soon);
+        let mut dear_sooner = test_keyset();
+        dear_sooner.input_fee_ppk = 100;
+        dear_sooner.active_until = Some(soon - 100);
+
+        let picked = pick(&[dear_sooner, cheap_soon]).expect("a keyset");
+        assert_eq!(picked.input_fee_ppk, 1);
+    }
+
+    /// With nothing long-lived, a keyset still in its grace period beats one about to expire.
+    #[test]
+    fn select_active_keyset_falls_back_to_the_latest_final_expiry() {
+        let now = unix_time();
+        let mut expiring = test_keyset();
+        expiring.final_expiry = Some(now + 24 * 60 * 60);
+        let mut overdue = test_keyset();
+        overdue.active_until = Some(now - 2 * 24 * 60 * 60);
+        overdue.final_expiry = Some(now + 3650 * 24 * 60 * 60);
+
+        let picked = pick(&[expiring, overdue.clone()]).expect("a keyset");
+        assert_eq!(picked.final_expiry, overdue.final_expiry);
+    }
+
+    /// A keyset past `final_expiry` loses however cheap or new it is, whatever `active` says.
+    #[test]
+    fn select_active_keyset_skips_expired_keysets() {
+        let mut cheap_expired = keyset_v1();
+        cheap_expired.input_fee_ppk = 1;
+        cheap_expired.final_expiry = Some(unix_time() - 10);
+        let mut dear_older = test_keyset();
+        dear_older.input_fee_ppk = 100;
+
+        let picked = pick(&[cheap_expired.clone(), dear_older.clone()]).expect("a keyset");
+        assert_eq!(picked.id, dear_older.id);
+        assert!(matches!(pick(&[cheap_expired]), Err(Error::ExpiredKeyset)));
+    }
+
+    /// Some mints report a `final_expiry` of zero, which means no expiry.
+    #[test]
+    fn select_active_keyset_treats_zero_final_expiry_as_none() {
+        let mut zero = test_keyset();
+        zero.final_expiry = Some(0);
+
+        let picked = pick(&[zero]).expect("a keyset");
+        assert_eq!(picked.final_expiry, Some(0));
+    }
+
+    /// Equal fees fall through to the latest `active_until`, absent counting as latest.
+    #[test]
+    fn select_active_keyset_breaks_fee_ties_on_active_until() {
+        let far = unix_time() + 365 * 24 * 60 * 60;
+        let mut sooner = test_keyset();
+        sooner.active_until = Some(far);
+        let mut later = test_keyset();
+        later.active_until = Some(far + 1_000);
+        let open_ended = test_keyset();
+
+        let picked = pick(&[sooner.clone(), later.clone(), open_ended]).expect("a keyset");
+        assert_eq!(
+            picked.active_until, None,
+            "absent active_until counts as latest"
+        );
+
+        let picked = pick(&[sooner, later]).expect("a keyset");
+        assert_eq!(picked.active_until, Some(far + 1_000), "the later one wins");
+    }
+
+    /// A keyset is usable until the earlier of `active_until` and `final_expiry`, so an
+    /// unannounced `active_until` does not outrank a nearer `final_expiry`.
+    #[test]
+    fn select_active_keyset_breaks_fee_ties_on_the_earlier_deadline() {
+        let far = unix_time() + 365 * 24 * 60 * 60;
+        let mut expires_first = test_keyset();
+        expires_first.final_expiry = Some(far);
+        let mut expires_later = test_keyset();
+        expires_later.active_until = Some(far + 1_000);
+        expires_later.final_expiry = Some(far + 2_000);
+
+        let picked = pick(&[expires_first, expires_later]).expect("a keyset");
+        assert_eq!(picked.active_until, Some(far + 1_000));
+    }
+
+    /// Fee still outranks longevity among keysets that clear the horizon.
+    #[test]
+    fn select_active_keyset_keeps_fee_primary() {
+        let far = unix_time() + 365 * 24 * 60 * 60;
+        let open_ended = test_keyset();
+        let mut cheaper = test_keyset();
+        cheaper.input_fee_ppk = open_ended.input_fee_ppk - 1;
+        cheaper.active_until = Some(far);
+
+        let picked = pick(&[open_ended, cheaper]).expect("a keyset");
+        assert_eq!(picked.active_until, Some(far));
     }
 
     /// When the in-memory cache's TTL has expired, `CacheThenNetwork` should

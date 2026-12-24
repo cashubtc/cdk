@@ -2485,6 +2485,8 @@ mod tests {
             unit: CdkCurrencyUnit::Sat,
             active: true,
             input_fee_ppk: 100,
+            active_from: None,
+            active_until: None,
             final_expiry: Some(1_900_000_000),
         };
 

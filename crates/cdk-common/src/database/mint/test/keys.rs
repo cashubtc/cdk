@@ -55,6 +55,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: Some(1),
+        active_until: Some(2_000_000_000),
         // Past 2038 (> i32::MAX) to verify 64-bit storage on all backends.
         final_expiry: Some(4_000_000_000),
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
@@ -76,6 +78,8 @@ where
     assert_eq!(retrieved.id, keyset_info.id);
     assert_eq!(retrieved.unit, keyset_info.unit);
     assert_eq!(retrieved.active, keyset_info.active);
+    assert_eq!(retrieved.active_from, keyset_info.active_from);
+    assert_eq!(retrieved.active_until, keyset_info.active_until);
     assert_eq!(retrieved.final_expiry, keyset_info.final_expiry);
     assert_eq!(retrieved.amounts, keyset_info.amounts);
     assert_eq!(retrieved.issuer_version, keyset_info.issuer_version);
@@ -92,6 +96,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
@@ -128,6 +134,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
@@ -142,6 +150,8 @@ where
         unit: CurrencyUnit::Sat,
         active: false,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/1'").unwrap(),
         derivation_path_index: Some(1),
@@ -176,6 +186,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
@@ -209,6 +221,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
@@ -223,6 +237,8 @@ where
         unit: CurrencyUnit::Usd,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/1'").unwrap(),
         derivation_path_index: Some(1),
@@ -263,6 +279,8 @@ where
         unit: CurrencyUnit::Sat,
         active: true,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/0'").unwrap(),
         derivation_path_index: Some(0),
@@ -277,6 +295,8 @@ where
         unit: CurrencyUnit::Sat,
         active: false,
         valid_from: 0,
+        active_from: None,
+        active_until: None,
         final_expiry: None,
         derivation_path: DerivationPath::from_str("m/0'/0'/1'").unwrap(),
         derivation_path_index: Some(1),
