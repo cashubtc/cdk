@@ -83,7 +83,7 @@ criterion = "0.6.0"
 futures = { version = "0.3.28", default-features = false, features = ["async-await"] }
 lightning-invoice = { version = "0.34.9", features = ["serde", "std"] }
 lightning = { version = "0.2.9", default-features = false, features = ["std"]}
-ldk-node = "0.7.1"
+ldk-node = "0.8.0-rc.1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_bytes = "0.11"
 serde_ignored = { version = "0.1.14", default-features = false }

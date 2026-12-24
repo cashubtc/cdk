@@ -51,44 +51,55 @@ async fn main() -> Result<()> {
     let shutdown_clone_two = Arc::clone(&shutdown_regtest);
 
     let ldk_work_dir = temp_dir.join("ldk_mint");
-    let node_builder = CdkLdkNodeBuilder::new(
-        bitcoin::Network::Regtest,
-        cdk_ldk_node::ChainSource::BitcoinRpc(cdk_ldk_node::BitcoinRpcConfig {
-            host: "127.0.0.1".to_string(),
-            port: 18443,
-            user: "testuser".to_string(),
-            password: "testpass".to_string(),
-        }),
-        ldk_work_dir.to_string_lossy().to_string(),
-        cdk_common::common::FeeReserve {
-            min_fee_reserve: Amount::ZERO,
-            percent_fee_reserve: 0.0,
-        },
-        vec![SocketAddress::TcpIpV4 {
-            addr: [127, 0, 0, 1],
-            port: 8092,
-        }],
-        std::sync::Arc::new(cdk_sqlite::mint::memory::empty().await?),
-    );
-    let cdk_ldk = node_builder.build()?;
+    let ldk_kv_store = Arc::new(cdk_sqlite::mint::memory::empty().await?);
+    let build_ldk_node = Box::new(move || {
+        let node_builder = CdkLdkNodeBuilder::new(
+            bitcoin::Network::Regtest,
+            cdk_ldk_node::ChainSource::BitcoinRpc(cdk_ldk_node::BitcoinRpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 18443,
+                user: "testuser".to_string(),
+                password: "testpass".to_string(),
+            }),
+            ldk_work_dir.to_string_lossy().to_string(),
+            cdk_common::common::FeeReserve {
+                min_fee_reserve: Amount::ZERO,
+                percent_fee_reserve: 0.0,
+            },
+            vec![SocketAddress::TcpIpV4 {
+                addr: [127, 0, 0, 1],
+                port: 8092,
+            }],
+            ldk_kv_store,
+        );
+        let cdk_ldk = node_builder.build()?;
 
-    let inner_node = cdk_ldk.node();
-    // The setup node is stopped by `start_regtest_end`. `ldk-node` 0.7 can
-    // panic when dropping a stopped node, so keep this short-lived wrapper
-    // alive for the rest of the regtest process.
-    std::mem::forget(cdk_ldk);
+        let inner_node = cdk_ldk.node();
+        // The setup node is stopped by `start_regtest_end`. `ldk-node` 0.7 can
+        // panic when dropping a stopped node, so keep this short-lived wrapper
+        // alive for the rest of the regtest process.
+        std::mem::forget(cdk_ldk);
+
+        Ok(inner_node)
+    });
 
     let temp_dir_clone = temp_dir.clone();
 
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        start_regtest_end(&temp_dir_clone, tx, shutdown_clone, Some(inner_node), false)
-            .await
-            .expect("Error starting regtest");
+        start_regtest_end(
+            &temp_dir_clone,
+            tx,
+            shutdown_clone,
+            Some(build_ldk_node),
+            false,
+        )
+        .await
+        .expect("Error starting regtest");
     });
 
     match timeout(Duration::from_secs(300), rx).await {
-        Ok(Ok(())) => {
+        Ok(Ok(_)) => {
             tracing::info!("Regtest set up");
             signal_progress(&temp_dir);
         }

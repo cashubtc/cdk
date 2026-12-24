@@ -52,8 +52,7 @@ fn calculate_usage_metrics(payments: &[ldk_node::payment::PaymentDetails]) -> Us
             PaymentKind::Bolt11 { .. }
             | PaymentKind::Bolt12Offer { .. }
             | PaymentKind::Bolt12Refund { .. }
-            | PaymentKind::Spontaneous { .. }
-            | PaymentKind::Bolt11Jit { .. } => match payment.direction {
+            | PaymentKind::Spontaneous { .. } => match payment.direction {
                 PaymentDirection::Inbound => {
                     metrics.lightning_inflow_all_time += amount_sats;
                     if is_recent {
@@ -132,7 +131,10 @@ pub async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, St
     let balances = node.list_balances();
 
     // Calculate payment metrics for dashboard
-    let all_payments = node.list_payments_with_filter(|_| true);
+    let all_payments = crate::filtered_payments(node, |_| true).map_err(|err| {
+        tracing::error!("Failed to load LDK payments for dashboard: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let metrics = calculate_usage_metrics(&all_payments);
 
     let content = html! {

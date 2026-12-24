@@ -354,14 +354,9 @@ impl config::LdkNode {
                 })?;
                 Ok(cdk_ldk_node::ChainSource::Esplora(esplora_url))
             }
-            "electrum" => {
-                let electrum_url = self.electrum_url.clone().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "LDK Node electrum_url must be set when chain_source_type is electrum"
-                    )
-                })?;
-                Ok(cdk_ldk_node::ChainSource::Electrum(electrum_url))
-            }
+            "electrum" => bail!(
+                "LDK Node 0.8 no longer supports Electrum. Set chain_source_type to esplora or bitcoinrpc."
+            ),
             "bitcoinrpc" => {
                 let host = self
                     .bitcoind_rpc_host
@@ -396,18 +391,16 @@ mod ldk_node_tests {
     use super::*;
 
     #[test]
-    fn parses_electrum_chain_source() {
-        let config = config::LdkNode {
-            chain_source_type: Some("ElEcTrUm".to_string()),
-            electrum_url: Some("ssl://electrum.example.com:50002".to_string()),
-            ..Default::default()
-        };
+    fn rejects_legacy_electrum_chain_source() {
+        for electrum_url in [None, Some("ssl://electrum.example.com:50002".to_string())] {
+            let config = config::LdkNode {
+                chain_source_type: Some("ElEcTrUm".to_string()),
+                electrum_url,
+                ..Default::default()
+            };
 
-        match config.chain_source().expect("electrum config should parse") {
-            cdk_ldk_node::ChainSource::Electrum(url) => {
-                assert_eq!(url, "ssl://electrum.example.com:50002");
-            }
-            _ => panic!("expected an Electrum chain source"),
+            let error = config.chain_source().expect_err("unsupported chain source");
+            assert!(error.to_string().contains("esplora or bitcoinrpc"));
         }
     }
 
@@ -423,20 +416,6 @@ mod ldk_node_tests {
             .expect_err("esplora config without a URL should fail");
 
         assert!(error.to_string().contains("esplora_url must be set"));
-    }
-
-    #[test]
-    fn electrum_chain_source_requires_url() {
-        let config = config::LdkNode {
-            chain_source_type: Some("electrum".to_string()),
-            ..Default::default()
-        };
-
-        let error = config
-            .chain_source()
-            .expect_err("electrum config without a URL should fail");
-
-        assert!(error.to_string().contains("electrum_url must be set"));
     }
 
     #[test]

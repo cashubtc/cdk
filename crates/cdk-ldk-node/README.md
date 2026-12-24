@@ -9,7 +9,7 @@ CDK lightning backend for ldk-node, providing Lightning Network functionality fo
 - Payment processing for Cashu mint operations
 - Web management interface
 - Support for multiple Bitcoin networks (Mainnet, Testnet, Signet/Mutinynet, Regtest)
-- Esplora, Electrum, and Bitcoin Core RPC chain sources
+- Esplora and Bitcoin Core RPC chain sources
 - P2P gossip for network graph sync
 
 ## Quick Start
@@ -66,7 +66,7 @@ backend = "ldk-node"
 
 [ldk_node]
 bitcoin_network = "signet"  # mainnet, testnet, signet, regtest
-chain_source_type = "esplora"  # esplora, electrum, or bitcoinrpc
+chain_source_type = "esplora"  # esplora or bitcoinrpc
 esplora_url = "https://mutinynet.com/api"
 webserver_port = 8091
 ```
@@ -77,6 +77,5 @@ All options can be set with `CDK_MINTD_LDK_NODE_` prefix:
 - `CDK_MINTD_LDK_NODE_BITCOIN_NETWORK`
 - `CDK_MINTD_LDK_NODE_CHAIN_SOURCE_TYPE`
 - `CDK_MINTD_LDK_NODE_ESPLORA_URL`
-- `CDK_MINTD_LDK_NODE_ELECTRUM_URL`
 
 **For detailed network configurations, Docker setup, production deployment, and troubleshooting, see [NETWORK_GUIDE.md](./NETWORK_GUIDE.md).**

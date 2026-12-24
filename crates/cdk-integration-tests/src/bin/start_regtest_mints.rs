@@ -734,42 +734,14 @@ fn main() -> Result<()> {
         }
 
         let ldk_work_dir = temp_dir.join("ldk_mint");
-        fs::create_dir_all(ldk_work_dir.join("logs"))?;
         let ldk_node_p2p_port = derive_ldk_node_p2p_port(args.ldk_port)?;
-        let node_builder = CdkLdkNodeBuilder::new(
-            bitcoin::Network::Regtest,
-            cdk_ldk_node::ChainSource::BitcoinRpc(cdk_ldk_node::BitcoinRpcConfig {
-                host: "127.0.0.1".to_string(),
-                port: 18443,
-                user: "testuser".to_string(),
-                password: "testpass".to_string(),
-            }),
-            ldk_work_dir.to_string_lossy().to_string(),
-            cdk_common::common::FeeReserve {
-                min_fee_reserve: Amount::ZERO,
-                percent_fee_reserve: 0.0,
-            },
-            vec![SocketAddress::TcpIpV4 {
-                addr: [127, 0, 0, 1],
-                port: ldk_node_p2p_port,
-            }],
-            std::sync::Arc::new(cdk_sqlite::mint::memory::empty().await?),
-        )
-        .with_seed(mnemonics.ldk_node.clone());
-        let cdk_ldk = match node_builder.build() {
-            Ok(node) => node,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to start LDK node: {}. Attempting to wipe data and restart...",
-                    e
-                );
-                // Clean up the storage directory
-                if ldk_work_dir.exists() {
-                    fs::remove_dir_all(&ldk_work_dir)?;
-                    fs::create_dir_all(ldk_work_dir.join("logs"))?;
-                }
-                // Recreate builder since it was consumed
-                let node_builder = CdkLdkNodeBuilder::new(
+        let ldk_seed = mnemonics.ldk_node.clone();
+        let ldk_kv_store: cdk_common::database::DynKVStore =
+            Arc::new(cdk_sqlite::mint::memory::empty().await?);
+        let build_ldk_node = Box::new(move || {
+            fs::create_dir_all(ldk_work_dir.join("logs"))?;
+            let make_builder = || {
+                CdkLdkNodeBuilder::new(
                     bitcoin::Network::Regtest,
                     cdk_ldk_node::ChainSource::BitcoinRpc(cdk_ldk_node::BitcoinRpcConfig {
                         host: "127.0.0.1".to_string(),
@@ -786,21 +758,36 @@ fn main() -> Result<()> {
                         addr: [127, 0, 0, 1],
                         port: ldk_node_p2p_port,
                     }],
-                    std::sync::Arc::new(cdk_sqlite::mint::memory::empty().await?),
+                    Arc::clone(&ldk_kv_store),
                 )
-                .with_seed(mnemonics.ldk_node.clone());
+                .with_seed(ldk_seed.clone())
+            };
 
-                node_builder.build()?
-            }
-        };
+            let cdk_ldk = match make_builder().build() {
+                Ok(node) => node,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to start LDK node: {}. Attempting to wipe data and restart...",
+                        e
+                    );
+                    // Clean up the storage directory
+                    if ldk_work_dir.exists() {
+                        fs::remove_dir_all(&ldk_work_dir)?;
+                        fs::create_dir_all(ldk_work_dir.join("logs"))?;
+                    }
+                    make_builder().build()?
+                }
+            };
 
-        let inner_node = cdk_ldk.node();
-        let ldk_node_id = inner_node.node_id().to_string();
-        // The setup node is stopped by `start_regtest_end` after channels are
-        // opened. `ldk-node` 0.7 can panic when dropping a stopped node, so keep
-        // this setup wrapper alive for the short-lived regtest process and let
-        // the mint restart from the same storage and seed.
-        std::mem::forget(cdk_ldk);
+            let inner_node = cdk_ldk.node();
+            // The setup node is stopped by `start_regtest_end` after channels are
+            // opened. `ldk-node` 0.7 can panic when dropping a stopped node, so keep
+            // this setup wrapper alive for the short-lived regtest process and let
+            // the mint restart from the same storage and seed.
+            std::mem::forget(cdk_ldk);
+
+            Ok(inner_node)
+        });
 
         let temp_dir_clone = temp_dir.clone();
         let shutdown_clone_two = Arc::clone(&shutdown_clone);
@@ -809,23 +796,25 @@ fn main() -> Result<()> {
                 &temp_dir_clone,
                 tx,
                 shutdown_clone_two,
-                Some(inner_node),
+                Some(build_ldk_node),
                 args.skip_ln,
             )
             .await
             .expect("Error starting regtest");
         });
 
-        match timeout(Duration::from_secs(300), rx).await {
+        let ldk_node_id = match timeout(Duration::from_secs(300), rx).await {
             Ok(k) => {
-                k?;
+                let ldk_node_id =
+                    k?.ok_or_else(|| anyhow::anyhow!("Missing LDK node ID after regtest setup"))?;
                 tracing::info!("Regtest set up");
+                ldk_node_id
             }
             Err(_) => {
                 tracing::error!("regtest setup timed out after 5 minutes");
                 anyhow::bail!("Could not set up regtest");
             }
-        }
+        };
 
         // Start LND mint
         let lnd_handle = start_lnd_mint(

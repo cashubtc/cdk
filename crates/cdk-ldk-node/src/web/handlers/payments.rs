@@ -57,7 +57,11 @@ pub async fn payments_page(
         filter,
         ((page - 1) * per_page) as usize,
         per_page as usize,
-    );
+    )
+    .map_err(|err| {
+        tracing::error!("Failed to load paginated LDK payments: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     // Calculate pagination
     let total_pages = ((total_count as f64) / (per_page as f64)).ceil() as u32;
@@ -136,9 +140,6 @@ pub async fn payments_page(
                         },
                         PaymentKind::Onchain { txid, .. } => {
                             (Some(txid.to_string()), None::<String>, "On-chain", None)
-                        },
-                        PaymentKind::Bolt11Jit { hash, .. } => {
-                            (Some(hash.to_string()), None::<String>, "BOLT11 JIT", None)
                         },
                     };
 
@@ -454,7 +455,13 @@ pub async fn post_pay_bolt11(
     let timeout = std::time::Duration::from_secs(10);
 
     let payment_result = loop {
-        if let Some(details) = state.node.inner.payment(&payment_id) {
+        if let Some(details) = state.node.inner.payment(&payment_id).map_err(|err| {
+            tracing::error!(
+                payment_id = %payment_id,
+                "Failed to read LDK BOLT11 payment status: {err}"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })? {
             match details.status {
                 PaymentStatus::Succeeded => {
                     tracing::info!(
@@ -490,11 +497,7 @@ pub async fn post_pay_bolt11(
     let content = match payment_result {
         Ok(details) => {
             let (preimage, fee_msats) = match details.kind {
-                PaymentKind::Bolt11 {
-                    hash: _,
-                    preimage,
-                    secret: _,
-                } => (
+                PaymentKind::Bolt11 { preimage, .. } => (
                     preimage.map(|p| p.to_string()).unwrap_or_default(),
                     details.fee_paid_msat.unwrap_or(0),
                 ),
@@ -655,7 +658,13 @@ pub async fn post_pay_bolt12(
     let timeout = std::time::Duration::from_secs(10);
 
     let payment_result = loop {
-        if let Some(details) = state.node.inner.payment(&payment_id) {
+        if let Some(details) = state.node.inner.payment(&payment_id).map_err(|err| {
+            tracing::error!(
+                payment_id = %payment_id,
+                "Failed to read LDK BOLT12 payment status: {err}"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })? {
             match details.status {
                 PaymentStatus::Succeeded => {
                     tracing::info!(
@@ -691,14 +700,7 @@ pub async fn post_pay_bolt12(
     let content = match payment_result {
         Ok(details) => {
             let (payment_hash, preimage, fee_msats) = match details.kind {
-                PaymentKind::Bolt12Offer {
-                    hash,
-                    preimage,
-                    secret: _,
-                    offer_id: _,
-                    payer_note: _,
-                    quantity: _,
-                } => (
+                PaymentKind::Bolt12Offer { hash, preimage, .. } => (
                     hash.map(|h| h.to_string()).unwrap_or_default(),
                     preimage.map(|p| p.to_string()).unwrap_or_default(),
                     details.fee_paid_msat.unwrap_or(0),

@@ -135,7 +135,7 @@ pub async fn balance_page(State(state): State<AppState>) -> Result<Html<String>,
 
                     // Channels list
                     @for (index, channel) in channels.iter().enumerate() {
-                @let node_id = channel.counterparty_node_id.to_string();
+                @let node_id = channel.counterparty.node_id.to_string();
                 @let channel_number = index + 1;
 
                 div class="channel-box" {
@@ -186,10 +186,10 @@ pub async fn balance_page(State(state): State<AppState>) -> Result<Html<String>,
                     // Action buttons
                     @if channel.is_usable {
                         div class="channel-actions" {
-                            a href=(format!("/channels/close?channel_id={}&node_id={}", channel.user_channel_id.0, channel.counterparty_node_id)) {
+                            a href=(format!("/channels/close?channel_id={}&node_id={}", channel.user_channel_id.0, channel.counterparty.node_id)) {
                                 button class="button-secondary" { "Close Channel" }
                             }
-                            a href=(format!("/channels/force-close?channel_id={}&node_id={}", channel.user_channel_id.0, channel.counterparty_node_id)) {
+                            a href=(format!("/channels/force-close?channel_id={}&node_id={}", channel.user_channel_id.0, channel.counterparty.node_id)) {
                                 button class="button-destructive" title="Force close should not be used if normal close is preferred. Force close will broadcast the latest commitment transaction immediately." { "Force Close" }
                             }
                         }

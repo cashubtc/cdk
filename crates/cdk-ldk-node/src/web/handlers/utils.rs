@@ -52,40 +52,13 @@ pub fn get_paginated_payments_streaming(
     filter: &str,
     skip: usize,
     take: usize,
-) -> (Vec<ldk_node::payment::PaymentDetails>, usize) {
-    // Create filter predicate - note LDK expects &&PaymentDetails
-    let filter_fn = match filter {
-        "incoming" => {
-            |p: &&ldk_node::payment::PaymentDetails| p.direction == PaymentDirection::Inbound
-        }
-        "outgoing" => {
-            |p: &&ldk_node::payment::PaymentDetails| p.direction == PaymentDirection::Outbound
-        }
-        _ => |_: &&ldk_node::payment::PaymentDetails| true,
-    };
-
-    // Get filtered payments from LDK
-    let filtered_payments = node.list_payments_with_filter(filter_fn);
-
-    // Create sorted index to avoid cloning payments during sort
-    let mut time_indexed: Vec<_> = filtered_payments
-        .iter()
-        .enumerate()
-        .map(|(idx, payment)| (payment.latest_update_timestamp, idx))
-        .collect();
-
-    // Sort by timestamp (newest first)
-    time_indexed.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
-
-    let total_count = time_indexed.len();
-
-    // Extract only the payments we need for this page
-    let page_payments: Vec<_> = time_indexed
-        .into_iter()
-        .skip(skip)
-        .take(take)
-        .map(|(_, idx)| filtered_payments[idx].clone())
-        .collect();
-
-    (page_payments, total_count)
+) -> Result<(Vec<ldk_node::payment::PaymentDetails>, usize), crate::Error> {
+    let mut payments = crate::filtered_payments(node, |p| match filter {
+        "incoming" => p.direction == PaymentDirection::Inbound,
+        "outgoing" => p.direction == PaymentDirection::Outbound,
+        _ => true,
+    })?;
+    payments.sort_unstable_by_key(|p| std::cmp::Reverse(p.latest_update_timestamp));
+    let total = payments.len();
+    Ok((payments.into_iter().skip(skip).take(take).collect(), total))
 }
