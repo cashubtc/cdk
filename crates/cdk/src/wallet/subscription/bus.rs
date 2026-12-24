@@ -88,22 +88,87 @@ fn permanent(err: &PubsubError) -> bool {
     matches!(err, PubsubError::NotSupported | PubsubError::Terminal(_))
 }
 
-/// A stream attempt that failed, and the gap before the next one is worth
-/// taking. A mint that served no stream at all takes one of these too, over
-/// [`STREAM_UNSUPPORTED_REPROBE`].
+/// What the bus knows about reaching the mint over a stream, which decides
+/// whether it dials now, later or never again.
 ///
-/// A deadline rather than a count of poll wake-ups, because the loop parks on
-/// demand: a wallet with nothing subscribed wakes for nothing, and a gap
-/// counted in wake-ups would then survive an idle hour and make the next
-/// subscriber poll over HTTP for a mint that has been reachable all along.
-struct Retry {
-    failed_at: Instant,
-    after: Duration,
+/// The waits are deadlines rather than counts of poll wake-ups, because the
+/// loop parks on demand: a wallet with nothing subscribed wakes for nothing,
+/// and a gap counted in wake-ups would then survive an idle hour and make the
+/// next subscriber poll over HTTP for a mint that has been reachable all along.
+enum StreamState {
+    /// Nothing stands against dialling the mint now.
+    Ready,
+    /// The last attempt failed in a way that can pass, so the next one waits
+    /// out [`Self::backoff`].
+    Backoff {
+        failed_at: Instant,
+        /// Failures in a row since a socket last worked. Zero when the failure
+        /// was the drop of a socket that had worked.
+        failures: u32,
+    },
+    /// The mint served no stream, and is asked again once
+    /// [`STREAM_UNSUPPORTED_REPROBE`] elapses.
+    Unsupported { refused_at: Instant },
+    /// The mint will never serve a stream this wallet can use.
+    Disabled,
 }
 
-impl Retry {
-    fn due(&self) -> bool {
-        self.failed_at.elapsed() >= self.after
+impl StreamState {
+    /// The wait after `failures` in a row: the floor, doubling from the second
+    /// failure on, up to the cap.
+    fn backoff(failures: u32) -> Duration {
+        INITIAL_BACKOFF
+            .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+            .min(MAX_BACKOFF)
+    }
+
+    /// Whether the mint is worth dialling now.
+    fn may_dial(&self) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::Backoff {
+                failed_at,
+                failures,
+            } => failed_at.elapsed() >= Self::backoff(*failures),
+            Self::Unsupported { .. } | Self::Disabled => false,
+        }
+    }
+
+    /// Start over with a mint whose refusal is old enough to ask again.
+    fn reprobe_if_due(&mut self) {
+        if let Self::Unsupported { refused_at } = self {
+            if refused_at.elapsed() >= STREAM_UNSUPPORTED_REPROBE {
+                *self = Self::Ready;
+            }
+        }
+    }
+
+    /// A socket that worked dropped, so the next attempt waits the floor.
+    fn dropped_after_working(&mut self) {
+        *self = Self::Backoff {
+            failed_at: Instant::now(),
+            failures: 0,
+        };
+    }
+
+    /// An attempt failed in a way that can pass.
+    fn failed(&mut self) {
+        let before = match self {
+            Self::Backoff { failures, .. } => *failures,
+            Self::Ready | Self::Unsupported { .. } | Self::Disabled => 0,
+        };
+
+        *self = Self::Backoff {
+            failed_at: Instant::now(),
+            failures: before.saturating_add(1),
+        };
+    }
+
+    /// The mint served no stream, which may change.
+    fn refused(&mut self) {
+        *self = Self::Unsupported {
+            refused_at: Instant::now(),
+        };
     }
 }
 
@@ -125,23 +190,16 @@ async fn supervise(
     mut demand: DemandHandle<MintSubTopics>,
     shutdown: ShutdownSignal,
 ) {
-    let mut stream_supported = true;
+    let mut stream_state = StreamState::Ready;
     let mut poll_supported = true;
-    let mut backoff = INITIAL_BACKOFF;
-    let mut retry: Option<Retry> = None;
-    let mut reprobe: Option<Retry> = None;
 
     let stop = shutdown.clone().wait();
     tokio::pin!(stop);
 
     loop {
-        if reprobe.as_ref().is_some_and(Retry::due) {
-            reprobe = None;
-            retry = None;
-            stream_supported = true;
-        }
+        stream_state.reprobe_if_due();
 
-        if !stream_supported && reprobe.is_none() && !poll_supported {
+        if matches!(stream_state, StreamState::Disabled) && !poll_supported {
             tracing::warn!("The mint serves notifications neither way; giving up");
             return;
         }
@@ -156,41 +214,26 @@ async fn supervise(
             return;
         }
 
-        if stream_supported && !prefer_http && retry.as_ref().is_none_or(Retry::due) {
+        if !prefer_http && stream_state.may_dial() {
             match stream::run(&bus, &mut demand, &delivery, shutdown.clone()).await {
-                Outcome::Done => {
-                    backoff = INITIAL_BACKOFF;
-                    retry = None;
-                }
+                Outcome::Done => stream_state = StreamState::Ready,
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. }
                     if matches!(&err, PubsubError::NotSupported) =>
                 {
                     tracing::debug!("Falling back to polling the mint for now: {err}");
-                    stream_supported = false;
-                    reprobe = Some(Retry {
-                        failed_at: Instant::now(),
-                        after: STREAM_UNSUPPORTED_REPROBE,
-                    });
+                    stream_state.refused();
                 }
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. } if permanent(&err) => {
                     tracing::debug!("Falling back to polling the mint: {err}");
-                    stream_supported = false;
+                    stream_state = StreamState::Disabled;
                 }
                 Outcome::Dropped { err, lasted } if lasted >= HEALTHY_FOR => {
                     tracing::warn!("The notification stream dropped, reconnecting: {err}");
-                    backoff = INITIAL_BACKOFF;
-                    retry = Some(Retry {
-                        failed_at: Instant::now(),
-                        after: backoff,
-                    });
+                    stream_state.dropped_after_working();
                 }
                 Outcome::ConnectFailed(err) | Outcome::Dropped { err, .. } => {
                     tracing::warn!("The notification stream failed, retrying: {err}");
-                    retry = Some(Retry {
-                        failed_at: Instant::now(),
-                        after: backoff,
-                    });
-                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    stream_state.failed();
                 }
             }
         }
@@ -482,6 +525,46 @@ mod tests {
                 "round {round}: a socket that worked waited out a backoff it never earned"
             );
         }
+    }
+
+    /// A backoff that grew before the mint refused the stream says nothing
+    /// about the mint the reprobe reaches, so the first transient failure after
+    /// it waits the floor.
+    #[tokio::test(start_paused = true)]
+    async fn a_reprobe_forgets_the_backoff_grown_before_the_refusal() {
+        let harness =
+            Harness::with_websocket_error(|| WsError::Transient("disconnected".to_string()));
+        let _subscription = harness.subscribe();
+
+        settle().await;
+        assert_eq!(harness.streams(), 1, "the first attempt is immediate");
+
+        wakes_until_the_next_attempt(&harness).await;
+        let grown = wakes_until_the_next_attempt(&harness).await;
+        assert!(grown > 1, "the gap never grew");
+
+        harness
+            .connector
+            .set_websocket_error(|| WsError::NotSupported("no route".to_string()));
+        wakes_until_the_next_attempt(&harness).await;
+        let refused_at = harness.streams();
+
+        harness
+            .connector
+            .set_websocket_error(|| WsError::Transient("disconnected".to_string()));
+        tokio::time::advance(STREAM_UNSUPPORTED_REPROBE).await;
+        settle().await;
+        assert_eq!(
+            harness.streams(),
+            refused_at + 1,
+            "the mint was not asked again once the reprobe elapsed"
+        );
+
+        let wakes = wakes_until_the_next_attempt(&harness).await;
+        assert_eq!(
+            wakes, 1,
+            "the retry after the reprobe waited out a backoff from before the refusal"
+        );
     }
 
     /// A backoff elapses while the wallet holds no subscription, so a mint that
