@@ -57,6 +57,9 @@ encrypted tunnel; prefer mTLS even for internal deployments.
 ```sh
 # Path to CLN RPC socket
 export CDK_PAYMENT_PROCESSOR_CLN_RPC_PATH="/path/to/lightning-rpc"
+# Optional durable SQLite path for CLN pay index and BOLT12 quote bindings
+# (defaults to ./payment-processor-cln.sqlite; :memory: and file: URIs are rejected)
+export CDK_PAYMENT_PROCESSOR_DB_PATH="/var/lib/cdk-payment-processor/cln.sqlite"
 ```
 
 ##### Lightning Network Daemon (LND)
@@ -65,7 +68,23 @@ export CDK_PAYMENT_PROCESSOR_CLN_RPC_PATH="/path/to/lightning-rpc"
 export CDK_PAYMENT_PROCESSOR_LND_ADDRESS="localhost:10009"
 export CDK_PAYMENT_PROCESSOR_LND_CERT_FILE="/path/to/tls.cert"
 export CDK_PAYMENT_PROCESSOR_LND_MACAROON_FILE="/path/to/macaroon"
+# Optional durable SQLite path for LND invoice add/settle cursors
+# (defaults to ./payment-processor-lnd.sqlite; :memory: and file: URIs are rejected)
+export CDK_PAYMENT_PROCESSOR_DB_PATH="/var/lib/cdk-payment-processor/lnd.sqlite"
 ```
+
+Keep `CDK_PAYMENT_PROCESSOR_DB_PATH` on persistent storage across restarts so
+backend KV state (CLN `last_pay_index` and BOLT12 outgoing quote bindings, or
+LND invoice add/settle cursors) survives process restarts, and use a separate
+database file per node/processor instance.
+
+If you migrate to a different or freshly restored Lightning node where invoice
+indices start from lower values, reconcile and finalize all outstanding melt
+quotes before removing or resetting the database. For CLN, deleting the
+database also removes BOLT12 outgoing quote-to-payment-hash bindings; CLN
+payment lookup reports a missing binding as `Unpaid`, which mint recovery
+treats as a terminal failure and could incorrectly roll back an in-flight or
+paid melt.
 
 ### Building and Running
 

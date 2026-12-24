@@ -19,7 +19,7 @@ default = ["cln", "fake", "lnd"]
 bench = []
 cln = ["dep:cdk-cln", "dep:cdk-sqlite"]
 fake = ["dep:cdk-fake-wallet"]
-lnd = ["dep:cdk-lnd"]
+lnd = ["dep:cdk-lnd", "dep:cdk-sqlite"]
 
 [dependencies]
 anyhow.workspace = true
