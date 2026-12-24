@@ -4,40 +4,25 @@
 //! Runs the real `cdk-axum` router over an in-process mint, with a real
 //! WebSocket client.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use cdk::mint::Mint;
-use cdk_integration_tests::mint_connector_test;
+use cdk_integration_tests::harness::{MintDbKind, TestHarness, Transport};
 use futures::StreamExt;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-/// Serve the mint's router on an ephemeral port and return its WebSocket URL.
-async fn serve(mint: Arc<Mint>) -> String {
-    let router = cdk_axum::create_mint_router(mint, vec!["bolt11".to_string()])
-        .await
-        .expect("build mint router");
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
-
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .expect("serve mint router");
-    });
-
-    format!("ws://{addr}/v1/ws")
-}
-
 #[tokio::test]
 async fn stopping_mint_closes_websockets_and_refuses_new_ones() {
-    let mint = mint_connector_test::build_test_mint().await;
-    let url = serve(Arc::clone(&mint)).await;
+    let harness = TestHarness::builder()
+        .transport(Transport::Http)
+        .mint_db(MintDbKind::Memory)
+        .custom_methods::<[&str; 0], &str>([])
+        .build()
+        .await
+        .expect("build HTTP test harness");
+    let mint = harness.mint();
+    let url = harness.ws_url();
 
     let (mut socket, _) = connect_async(&url).await.expect("websocket connects");
 
@@ -78,8 +63,15 @@ async fn stopping_mint_delivers_pending_notifications_before_closing() {
     use cdk::nuts::{SecretKey, State};
     use futures::SinkExt;
 
-    let mint = mint_connector_test::build_test_mint().await;
-    let url = serve(Arc::clone(&mint)).await;
+    let harness = TestHarness::builder()
+        .transport(Transport::Http)
+        .mint_db(MintDbKind::Memory)
+        .custom_methods::<[&str; 0], &str>([])
+        .build()
+        .await
+        .expect("build HTTP test harness");
+    let mint = harness.mint();
+    let url = harness.ws_url();
     let (mut socket, _) = connect_async(&url).await.expect("websocket connects");
 
     let y = SecretKey::generate().public_key();
@@ -156,7 +148,13 @@ async fn stop_interrupts_a_blocked_websocket_write() {
     use futures::SinkExt;
     use tokio::io::AsyncReadExt;
 
-    let mint = mint_connector_test::build_test_mint().await;
+    let harness = TestHarness::builder()
+        .mint_db(MintDbKind::Memory)
+        .custom_methods::<[&str; 0], &str>([])
+        .build()
+        .await
+        .expect("build test harness");
+    let mint = harness.mint();
     let router = cdk_axum::create_mint_router(mint.clone(), vec!["bolt11".to_string()])
         .await
         .unwrap();

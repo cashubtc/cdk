@@ -333,8 +333,10 @@ test-pure db="memory":
     source ./misc/itest_helpers.sh
     export CDK_TEST_DB_TYPE={{db}}
     run_test integration_tests_pure -j 1
-    run_test test_swap_flow -j 1
     run_test wallet_saga -j 1
+    run_test fake_wallet
+    run_test async_melt
+    run_test wallet_repository
     run_test nwc_e2e -j 1
     if [ "{{db}}" = memory ]; then
       run_test nip17_inbox_e2e -j 1
@@ -347,11 +349,13 @@ test-pure db="memory":
     # Run pure integration tests (cargo test will only build what's needed for the test)
     CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test integration_tests_pure -- --test-threads 1
 
-    # Run swap flow tests (detailed testing of swap operation)
-    CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test test_swap_flow -- --test-threads 1
-
     # Run wallet saga tests
     CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test wallet_saga -- --test-threads 1
+
+    # Run in-process HTTP fake wallet, async melt, and wallet repository tests
+    CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test fake_wallet
+    CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test async_melt
+    CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test wallet_repository
 
     # Run NWC (NIP-47) e2e tests (requires nostr-rs-relay on PATH; skipped locally if absent)
     CDK_TEST_DB_TYPE={{db}} cargo test -p cdk-integration-tests --test nwc_e2e -- --test-threads 1

@@ -15,15 +15,15 @@
 //! ## Requirements
 //!
 //! - `nostr-rs-relay` must be on `PATH` (provided by the Nix `regtest` devShell).
-//! - `CDK_TEST_DB_TYPE` must be set (e.g. `memory`, `sqlite`).
 
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cdk::wallet::WalletNwcHandler;
 use cdk_fake_wallet::create_fake_invoice;
-use cdk_integration_tests::init_pure_tests::*;
+use cdk_integration_tests::harness::TestHarness;
+use cdk_integration_tests::init_pure_tests::setup_tracing;
+use cdk_integration_tests::nostr_relay::NostrRelay;
 use cdk_nostr::nwc::{NwcService, NwcServiceConfig};
 use nostr::prelude::{Filter, Keys, Kind, PublicKey, RelayUrl, SecretKey};
 use nostr_sdk::prelude::Client as NostrClient;
@@ -32,81 +32,6 @@ use nwc::prelude::{
     NostrWalletConnectUri, PayInvoiceRequest, TransactionState,
 };
 use tokio_util::sync::CancellationToken;
-
-/// Manage a local `nostr-rs-relay` subprocess on a free port.
-struct NostrRelay {
-    child: Option<Child>,
-    port: u16,
-}
-
-impl NostrRelay {
-    /// Start a local `nostr-rs-relay` on a free TCP port.
-    ///
-    /// Returns `None` if `nostr-rs-relay` is not on `PATH` (e.g. running
-    /// outside the Nix devShell), so the test can be skipped.
-    fn start() -> Option<Self> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        let port = listener.local_addr().ok()?.port();
-        drop(listener);
-
-        let db_dir = std::env::temp_dir().join(format!("nostr-relay-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&db_dir).ok()?;
-
-        let config_path = db_dir.join("config.toml");
-        let config = format!(
-            r#"[network]
-port = {port}
-address = "127.0.0.1"
-"#
-        );
-        std::fs::write(&config_path, config).ok()?;
-
-        let child = Command::new("nostr-rs-relay")
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--db")
-            .arg(&db_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-
-        Some(Self {
-            child: Some(child),
-            port,
-        })
-    }
-
-    fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for NostrRelay {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Poll the relay's TCP port until it accepts connections or the timeout expires.
-async fn wait_for_relay(port: u16, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
 
 /// Wait until the service's kind `13194` info event is visible on the relay.
 ///
@@ -150,39 +75,32 @@ async fn wait_for_info_event(
 /// Full end-to-end NWC flow: client → relay → service → wallet → mint.
 #[tokio::test]
 async fn nwc_e2e_full_flow() {
-    let relay = match NostrRelay::start() {
-        Some(r) => r,
-        None => {
-            // In CI a missing relay means a broken devShell — fail loudly
-            // instead of silently passing.
-            if std::env::var("CI").is_ok() {
-                panic!("nostr-rs-relay not on PATH in CI; the regtest devShell must provide it");
-            }
-            eprintln!("skipping NWC e2e test: nostr-rs-relay not on PATH");
-            return;
-        }
+    let Some(relay) = NostrRelay::start() else {
+        eprintln!("skipping NWC e2e test: nostr-rs-relay not on PATH");
+        return;
     };
 
     assert!(
-        wait_for_relay(relay.port, Duration::from_secs(10)).await,
+        relay.wait_ready(Duration::from_secs(10)).await,
         "nostr-rs-relay did not start"
     );
 
     setup_tracing();
 
-    let mint = create_and_start_test_mint().await.expect("mint");
-    let wallet = create_test_wallet_for_mint(mint.clone())
-        .await
-        .expect("wallet");
+    let harness = TestHarness::start_direct().await.expect("harness");
+    let wallet = harness.create_wallet().await.expect("wallet");
 
-    fund_wallet(&wallet, 1000, None).await.expect("fund wallet");
+    harness
+        .fund_wallet(&wallet, 1000, None)
+        .await
+        .expect("fund wallet");
 
     let wallet = Arc::new(wallet);
 
     let service_secret_key = wallet.derive_nwc_secret_key().expect("nwc key");
     let service_keys = Keys::parse(&service_secret_key.to_secret_hex()).expect("keys");
     let client_secret = SecretKey::generate();
-    let relay_url = RelayUrl::parse(&relay.ws_url()).expect("relay url");
+    let relay_url = relay.relay_url();
 
     let service = NwcService::new(NwcServiceConfig {
         service_keys,

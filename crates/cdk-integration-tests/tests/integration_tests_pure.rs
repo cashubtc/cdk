@@ -4437,3 +4437,426 @@ async fn test_receive_expired_htlc_through_refund_path() {
         balance_after_send + received
     );
 }
+
+/// Tests the complete happy path of a swap operation:
+/// 1. Wallet is funded with tokens
+/// 2. Outputs are signed by mint and saved
+/// 3. Input proofs are marked as spent
+/// 4. Keyset `total_issued` and `total_redeemed` counters reflect the swap
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_swap_happy_path() {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::start_direct()
+        .await
+        .expect("Failed to create test harness");
+    let mint = harness.mint();
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("Failed to create test wallet");
+
+    harness
+        .fund_wallet(&wallet, 100, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .expect("Could not get proofs");
+
+    let keyset_id = get_keyset_id(mint).await;
+
+    let total_issued = mint.total_issued().await.unwrap();
+    let total_redeemed = mint.total_redeemed().await.unwrap();
+    let initial_issued = total_issued
+        .get(&keyset_id)
+        .copied()
+        .unwrap_or(Amount::ZERO);
+    let initial_redeemed = total_redeemed
+        .get(&keyset_id)
+        .copied()
+        .unwrap_or(Amount::ZERO);
+    assert_eq!(
+        initial_issued,
+        Amount::from(100),
+        "Should have issued 100 sats"
+    );
+    assert_eq!(
+        initial_redeemed,
+        Amount::ZERO,
+        "Should have redeemed 0 sats initially"
+    );
+
+    let fee_and_amounts = cdk_integration_tests::harness::standard_fee_and_amounts(0);
+
+    let preswap = PreMintSecrets::random(
+        keyset_id,
+        100.into(),
+        &SplitTarget::default(),
+        &fee_and_amounts,
+    )
+    .expect("Failed to create preswap");
+
+    let swap_request = SwapRequest::new(proofs.clone(), preswap.blinded_messages());
+
+    let swap_response = mint
+        .process_swap_request(swap_request)
+        .await
+        .expect("Swap should succeed");
+
+    assert_eq!(
+        swap_response.signatures.len(),
+        preswap.blinded_messages().len(),
+        "Should receive signature for each blinded message"
+    );
+
+    let states = mint
+        .localstore()
+        .get_proofs_states(&proofs.iter().map(|p| p.y().unwrap()).collect::<Vec<_>>())
+        .await
+        .expect("Failed to get proof states");
+
+    for state in states {
+        assert_eq!(
+            State::Spent,
+            state.expect("State should be known"),
+            "All input proofs should be marked as spent"
+        );
+    }
+
+    let saved_signatures = mint
+        .localstore()
+        .get_blind_signatures(
+            &preswap
+                .blinded_messages()
+                .iter()
+                .map(|bm| bm.blinded_secret)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("Failed to get blind signatures");
+
+    assert_eq!(
+        saved_signatures.len(),
+        swap_response.signatures.len(),
+        "All signatures should be saved"
+    );
+
+    let total_issued = mint.total_issued().await.unwrap();
+    let total_redeemed = mint.total_redeemed().await.unwrap();
+    let after_issued = total_issued
+        .get(&keyset_id)
+        .copied()
+        .unwrap_or(Amount::ZERO);
+    let after_redeemed = total_redeemed
+        .get(&keyset_id)
+        .copied()
+        .unwrap_or(Amount::ZERO);
+    assert_eq!(
+        after_issued,
+        Amount::from(200),
+        "Should have issued 200 sats total (initial 100 + swap 100)"
+    );
+    assert_eq!(
+        after_redeemed,
+        Amount::from(100),
+        "Should have redeemed 100 sats from the swap"
+    );
+}
+
+/// Tests that swap requests with empty inputs or outputs are rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_swap_empty_inputs_or_outputs() {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::start_direct()
+        .await
+        .expect("Failed to create test harness");
+    let mint = harness.mint();
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("Failed to create test wallet");
+
+    harness
+        .fund_wallet(&wallet, 100, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .expect("Could not get proofs");
+
+    // Case 1: Swap request with inputs but empty outputs
+    let swap_request_empty_outputs = SwapRequest::new(proofs.clone(), vec![]);
+    match mint.process_swap_request(swap_request_empty_outputs).await {
+        Err(cdk::Error::TransactionUnbalanced(_, _, _)) => {}
+        Err(err) => panic!("Wrong error type for empty outputs: {:?}", err),
+        Ok(_) => panic!("Swap with empty outputs should not succeed"),
+    }
+
+    // Case 2: Swap request with empty inputs but with outputs
+    let keyset_id = get_keyset_id(mint).await;
+    let fee_and_amounts = cdk_integration_tests::harness::standard_fee_and_amounts(0);
+
+    let preswap = PreMintSecrets::random(
+        keyset_id,
+        100.into(),
+        &SplitTarget::default(),
+        &fee_and_amounts,
+    )
+    .expect("Failed to create preswap");
+
+    let swap_request_empty_inputs = SwapRequest::new(vec![], preswap.blinded_messages());
+    match mint.process_swap_request(swap_request_empty_inputs).await {
+        Err(cdk::Error::TransactionUnbalanced(_, _, _)) => {}
+        Err(err) => panic!("Wrong error type for empty inputs: {:?}", err),
+        Ok(_) => panic!("Swap with empty inputs should not succeed"),
+    }
+}
+
+/// Tests rollback behavior when duplicate blinded messages are reused in a swap:
+/// the second swap must fail and leave the second set of input proofs unspent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_swap_rollback_on_duplicate_blinded_message() {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::start_direct()
+        .await
+        .expect("Failed to create test harness");
+    let mint = harness.mint();
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("Failed to create test wallet");
+
+    harness
+        .fund_wallet(&wallet, 200, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let all_proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .expect("Could not get proofs");
+
+    let mid = all_proofs.len() / 2;
+    let proofs1: Vec<_> = all_proofs.iter().take(mid).cloned().collect();
+    let proofs2: Vec<_> = all_proofs.iter().skip(mid).cloned().collect();
+
+    let keyset_id = get_keyset_id(mint).await;
+    let fee_and_amounts = cdk_integration_tests::harness::standard_fee_and_amounts(0);
+
+    let preswap = PreMintSecrets::random(
+        keyset_id,
+        proofs1.total_amount().unwrap(),
+        &SplitTarget::default(),
+        &fee_and_amounts,
+    )
+    .expect("Failed to create preswap");
+
+    let blinded_messages = preswap.blinded_messages();
+    let proof2_ys: Vec<_> = proofs2.iter().map(|p| p.y().unwrap()).collect();
+
+    let swap1 = SwapRequest::new(proofs1, blinded_messages.clone());
+    mint.process_swap_request(swap1)
+        .await
+        .expect("First swap should succeed");
+
+    let swap2 = SwapRequest::new(proofs2, blinded_messages);
+    let result = mint.process_swap_request(swap2).await;
+    assert!(
+        result.is_err(),
+        "Duplicate blinded messages should cause failure"
+    );
+
+    let states = mint
+        .localstore()
+        .get_proofs_states(&proof2_ys)
+        .await
+        .expect("Failed to get proof states");
+
+    for state in states {
+        assert!(
+            state.is_none(),
+            "Proofs from failed swap should not be marked as spent"
+        );
+    }
+}
+
+/// Tests that swapping proofs from multiple keysets into the active keyset
+/// updates per-keyset `total_issued` and `total_redeemed` counters accurately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_wallet_multi_keyset_counter_updates() {
+    setup_tracing();
+    let harness = cdk_integration_tests::harness::TestHarness::start_direct()
+        .await
+        .expect("Failed to create test harness");
+    let mint = harness.mint();
+    let wallet = harness
+        .create_wallet()
+        .await
+        .expect("Failed to create test wallet");
+
+    harness
+        .fund_wallet(&wallet, 100, None)
+        .await
+        .expect("Failed to fund wallet");
+
+    let first_keyset_id = get_keyset_id(mint).await;
+
+    mint.rotate_keyset(
+        CurrencyUnit::Sat,
+        cdk_integration_tests::standard_keyset_amounts(32),
+        0,
+        true,
+        None,
+    )
+    .await
+    .expect("Failed to rotate keyset");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    wallet
+        .keysets(Default::default())
+        .await
+        .expect("Failed to refresh wallet keysets");
+
+    harness
+        .fund_wallet(&wallet, 100, None)
+        .await
+        .expect("Failed to fund wallet with second keyset");
+
+    let second_keyset_id = mint
+        .pubkeys()
+        .keysets
+        .iter()
+        .find(|k| k.id != first_keyset_id)
+        .expect("Should have second keyset")
+        .id;
+
+    let all_proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .expect("Could not get proofs");
+
+    let keysets_in_use: HashSet<_> = all_proofs.iter().map(|p| p.keyset_id).collect();
+    assert_eq!(
+        keysets_in_use.len(),
+        2,
+        "Should have proofs from 2 different keysets"
+    );
+    assert!(keysets_in_use.contains(&first_keyset_id));
+    assert!(keysets_in_use.contains(&second_keyset_id));
+
+    let total_issued_before = mint.total_issued().await.unwrap();
+    let total_redeemed_before = mint.total_redeemed().await.unwrap();
+
+    assert_eq!(
+        total_issued_before
+            .get(&first_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(100)
+    );
+    assert_eq!(
+        total_issued_before
+            .get(&second_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(100)
+    );
+    assert_eq!(
+        total_redeemed_before
+            .get(&first_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::ZERO
+    );
+    assert_eq!(
+        total_redeemed_before
+            .get(&second_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::ZERO
+    );
+
+    let fee_and_amounts = cdk_integration_tests::harness::standard_fee_and_amounts(0);
+    let total_amount = all_proofs.total_amount().expect("Should get total amount");
+
+    let preswap = PreMintSecrets::random(
+        second_keyset_id,
+        total_amount,
+        &SplitTarget::default(),
+        &fee_and_amounts,
+    )
+    .expect("Failed to create preswap");
+
+    let swap_request = SwapRequest::new(all_proofs, preswap.blinded_messages());
+    let swap_response = mint
+        .process_swap_request(swap_request)
+        .await
+        .expect("Swap should succeed");
+
+    assert_eq!(
+        swap_response.signatures.len(),
+        preswap.blinded_messages().len()
+    );
+
+    let keys = mint
+        .pubkeys()
+        .keysets
+        .iter()
+        .find(|k| k.id == second_keyset_id)
+        .expect("Should find second keyset")
+        .keys
+        .clone();
+
+    let new_proofs = construct_proofs(
+        swap_response.signatures,
+        preswap.rs(),
+        preswap.secrets(),
+        &keys,
+    )
+    .expect("Failed to construct proofs");
+
+    for proof in &new_proofs {
+        assert_eq!(proof.keyset_id, second_keyset_id);
+    }
+
+    let total_issued_after = mint.total_issued().await.unwrap();
+    let total_redeemed_after = mint.total_redeemed().await.unwrap();
+
+    assert_eq!(
+        total_issued_after
+            .get(&first_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(100),
+        "First keyset issued should stay 100 sats"
+    );
+    assert_eq!(
+        total_redeemed_after
+            .get(&first_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(100),
+        "First keyset should have redeemed 100 sats"
+    );
+    assert_eq!(
+        total_issued_after
+            .get(&second_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(300),
+        "Second keyset should have issued 300 sats total"
+    );
+    assert_eq!(
+        total_redeemed_after
+            .get(&second_keyset_id)
+            .copied()
+            .unwrap_or(Amount::ZERO),
+        Amount::from(100),
+        "Second keyset should have redeemed 100 sats"
+    );
+}

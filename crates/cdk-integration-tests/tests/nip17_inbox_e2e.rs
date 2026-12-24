@@ -8,93 +8,18 @@
 //! ## Requirements
 //!
 //! - `nostr-rs-relay` must be on `PATH` (provided by the Nix `regtest`
-//!   devShell); the test skips gracefully otherwise.
+//!   devShell); the test skips gracefully locally and fails in CI if absent.
 
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cdk_integration_tests::nostr_relay::NostrRelay;
 use cdk_nostr::inbox::{Nip17Event, NostrInbox, NostrInboxListener};
 use nostr::prelude::{
     EventId, Filter, FinalizeEvent, Keys, Kind, PrivateDirectMessageBuilder, RelayUrl,
 };
 use nostr_sdk::prelude::{Client as NostrClient, SignerAuthenticator};
 use tokio::sync::mpsc;
-
-/// Manage a local `nostr-rs-relay` subprocess on a free port.
-struct NostrRelay {
-    child: Option<Child>,
-    port: u16,
-}
-
-impl NostrRelay {
-    /// Start a local `nostr-rs-relay` on a free TCP port.
-    ///
-    /// Returns `None` if `nostr-rs-relay` is not on `PATH` (e.g. running
-    /// outside the Nix devShell), so the test can be skipped.
-    fn start() -> Option<Self> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        let port = listener.local_addr().ok()?.port();
-        drop(listener);
-
-        let db_dir = std::env::temp_dir().join(format!("nostr-relay-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&db_dir).ok()?;
-
-        let config_path = db_dir.join("config.toml");
-        let config = format!(
-            r#"[network]
-port = {port}
-address = "127.0.0.1"
-"#
-        );
-        std::fs::write(&config_path, config).ok()?;
-
-        let child = Command::new("nostr-rs-relay")
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--db")
-            .arg(&db_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-
-        Some(Self {
-            child: Some(child),
-            port,
-        })
-    }
-
-    fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for NostrRelay {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Poll the relay's TCP port until it accepts connections or the timeout expires.
-async fn wait_for_relay(port: u16, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
 
 /// Wait until the gift wrap is fetchable from the relay, so the test does not
 /// depend on publish/subscribe timing.
@@ -192,10 +117,10 @@ async fn nip17_inbox_receives_unwrapped_rumor_and_survives_restart() {
         return;
     };
     assert!(
-        wait_for_relay(relay.port, Duration::from_secs(15)).await,
+        relay.wait_ready(Duration::from_secs(15)).await,
         "relay did not start listening"
     );
-    let relay_url = RelayUrl::parse(&relay.ws_url()).expect("valid relay url");
+    let relay_url = relay.relay_url();
 
     let sender = Keys::generate();
     let receiver = Keys::generate();

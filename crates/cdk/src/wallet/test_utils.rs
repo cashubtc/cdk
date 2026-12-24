@@ -390,8 +390,38 @@ pub fn test_proof_info(
     amount: u64,
     mint_url: MintUrl,
 ) -> cdk_common::wallet::ProofInfo {
+    test_proof_info_with_state(keyset_id, amount, mint_url, State::Unspent)
+}
+
+/// Create a test proof info with the given state
+pub fn test_proof_info_with_state(
+    keyset_id: Id,
+    amount: u64,
+    mint_url: MintUrl,
+    state: State,
+) -> ProofInfo {
     let proof = test_proof(keyset_id, amount);
-    cdk_common::wallet::ProofInfo::new(proof, mint_url, State::Unspent, CurrencyUnit::Sat).unwrap()
+    ProofInfo::new(proof, mint_url, state, CurrencyUnit::Sat).unwrap()
+}
+
+/// Create a simple test wallet saga for testing compensations
+pub fn test_simple_saga(mint_url: MintUrl) -> WalletSaga {
+    use cdk_common::wallet::{OperationData, SwapOperationData, SwapSagaState, WalletSagaState};
+
+    WalletSaga::new(
+        Uuid::new_v4(),
+        WalletSagaState::Swap(SwapSagaState::ProofsReserved),
+        Amount::from(1000),
+        mint_url,
+        CurrencyUnit::Sat,
+        OperationData::Swap(SwapOperationData {
+            input_amount: Amount::from(1000),
+            output_amount: Amount::from(990),
+            counter_start: Some(0),
+            counter_end: Some(10),
+            blinded_messages: None,
+        }),
+    )
 }
 
 /// Create an inactive keyset with different keys and a properly computed ID.

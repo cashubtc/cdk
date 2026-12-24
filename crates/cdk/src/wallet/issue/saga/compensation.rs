@@ -99,8 +99,8 @@ mod tests {
     use cdk_common::{Amount, PaymentMethod};
 
     use super::*;
-    use crate::wallet::saga::test_utils::*;
     use crate::wallet::saga::CompensatingAction;
+    use crate::wallet::test_utils::{create_test_db, test_mint_url};
 
     /// Create a test wallet saga for issue operations
     fn test_issue_saga(mint_url: cdk_common::mint_url::MintUrl) -> WalletSaga {

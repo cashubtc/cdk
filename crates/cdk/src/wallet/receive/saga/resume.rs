@@ -268,10 +268,10 @@ mod tests {
     use cdk_common::Amount;
 
     use crate::wallet::recovery::RecoveryAction;
-    use crate::wallet::saga::test_utils::{
-        create_test_db, test_keyset_id, test_mint_url, test_proof_info,
+    use crate::wallet::test_utils::{
+        create_test_db, create_test_wallet_with_mock, test_keyset_id, test_mint_url,
+        test_proof_info_with_state as test_proof_info, MockMintConnector,
     };
-    use crate::wallet::test_utils::{create_test_wallet_with_mock, MockMintConnector};
 
     #[tokio::test]
     async fn test_recover_receive_proofs_pending() {
