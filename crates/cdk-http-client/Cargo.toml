@@ -17,14 +17,18 @@ reqwest = ["dep:reqwest"]
 bip353 = ["dep:dnssec-prover", "dep:tokio"]
 tor = [
     "dep:arti-client",
-    "dep:arti-hyper",
+    "dep:bytes",
     "dep:getrandom",
     "dep:http",
+    "dep:http-body-util",
     "dep:hyper",
-    "dep:tls-api",
-    "dep:tls-api-native-tls",
+    "dep:hyper-util",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
     "dep:tokio",
+    "dep:tokio-rustls",
     "dep:tor-rtcompat",
+    "dep:webpki-roots",
 ]
 
 [dependencies]
@@ -42,17 +46,20 @@ url.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bitreq = { version = "0.3.4", features = ["async", "async-https-rustls", "json-using-serde", "proxy"], default-features = false, optional = true }
 dnssec-prover = { workspace = true, features = ["std", "tokio", "validation"], optional = true }
-arti-client = { version = "0.19.0", optional = true, default-features = false, features = ["tokio", "rustls"] }
-arti-hyper = { version = "0.19.0", optional = true }
+arti-client = { version = "0.22.0", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
+bytes = { version = "1", optional = true }
 getrandom = { version = "0.4", optional = true }
-http = { version = "0.2", optional = true }
-hyper = { version = "0.14", optional = true, features = ["client", "http1", "http2"] }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", optional = true, default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", optional = true, default-features = false, features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls-no-provider", "socks"], optional = true }
 rustls.workspace = true
-tls-api = { version = "0.9", optional = true }
-tls-api-native-tls = { version = "0.9", optional = true }
+rustls-pki-types = { version = "1", optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
-tor-rtcompat = { version = "0.19.0", optional = true, features = ["tokio", "rustls"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "logging", "tls12"] }
+tor-rtcompat = { version = "0.22.0", optional = true, default-features = false, features = ["tokio", "rustls"] }
+webpki-roots = { version = "1", optional = true }
 
 # Mobile targets need bundled roots because their system CAs are unavailable to rustls-native-certs.
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
@@ -61,6 +68,7 @@ rustls-webpki = { version = "0.103.16", default-features = false }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+rustls-native-certs = { version = "0.8", optional = true }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
