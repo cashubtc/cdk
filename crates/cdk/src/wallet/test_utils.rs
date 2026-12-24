@@ -1487,6 +1487,8 @@ pub enum GatedCall {
     KeysetRead,
     /// The first `get_incomplete_sagas`, after it has read the sagas.
     SagaSnapshot,
+    /// The first `get_saga`.
+    SagaRead,
     /// The first `update_saga`.
     SagaUpdate,
     /// The first `reserve_proofs`.
@@ -1893,6 +1895,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     }
 
     async fn get_saga(&self, id: &Uuid) -> Result<Option<WalletSaga>, database::Error> {
+        self.pass_gate(GatedCall::SagaRead).await;
         self.inner.get_saga(id).await
     }
 

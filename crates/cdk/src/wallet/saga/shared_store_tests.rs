@@ -4,6 +4,7 @@
 //! gated database parks one instance at a chosen call, so each test runs the
 //! other instance at an exact point.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use crate::wallet::test_utils::{
     create_test_wallet_with_mock_seed, test_keyset, test_keyset_id, test_mint_url, test_proof_info,
     GatedCall, GatedWalletDatabase, MockMintConnector,
 };
-use crate::wallet::PreparedSend;
+use crate::wallet::{PreparedSend, SendOptions};
 use crate::{Amount, Error, Wallet};
 
 type Db = Arc<dyn WalletDatabase<database::Error> + Send + Sync>;
@@ -834,6 +835,96 @@ async fn recovery_protects_the_proofs_of_a_swapped_send() {
     ));
 }
 
+/// Recovery finds a reserved proof, and the send that reserved it is redeemed
+/// before recovery looks for its saga. The proof must stay spent.
+#[tokio::test]
+async fn reservation_cleanup_keeps_the_proof_of_a_send_that_completes() {
+    let store = Store::new();
+    let db = store.open().await;
+    let y = fund(&db).await;
+    let sender = store.wallet().await;
+    let prepared = prepare(&sender).await.unwrap();
+    let operation_id = prepared.operation_id();
+
+    let (recovering, gate) = store.gated_wallet(GatedCall::SagaRead).await;
+    let recovery = tokio::spawn(async move { recovering.recover_incomplete_sagas().await });
+    gate.reached().await;
+    prepared.confirm(None).await.unwrap();
+    db.update_proofs_state(vec![y], State::Spent).await.unwrap();
+    db.delete_saga(&operation_id).await.unwrap();
+    gate.open();
+
+    recovery.await.unwrap().unwrap();
+    assert_eq!(proof(&db, y).await.0, State::Spent);
+}
+
+/// Recovery of an older version's send that is late leaves nothing behind that
+/// the reservation cleanup would release.
+#[tokio::test]
+async fn reservation_cleanup_after_a_late_recovery_keeps_a_newer_send() {
+    let store = Store::new();
+    let db = store.open().await;
+    let y = interrupted_send_of_an_older_version(&store, &db).await;
+    let (late, gate) = store.gated_wallet(GatedCall::ProofTransition).await;
+    let late = tokio::spawn(async move { late.recover_incomplete_sagas().await });
+    gate.reached().await;
+
+    let sender = store.wallet().await;
+    sender.recover_incomplete_sagas().await.unwrap();
+    let operation_id = send(&sender).await.unwrap();
+    gate.open();
+    late.await.unwrap().unwrap();
+    sender.recover_incomplete_sagas().await.unwrap();
+
+    assert_eq!(
+        proof(&db, y).await,
+        (State::PendingSpent, Some(operation_id))
+    );
+}
+
+/// Proofs that a send held after recovery had removed its saga are released by
+/// the next recovery, if the send stops there.
+#[tokio::test]
+async fn reservation_cleanup_releases_what_an_undone_send_held() {
+    let store = Store::new();
+    let db = store.open().await;
+    let (at_transaction, stopped, _keep_parked) =
+        GatedWalletDatabase::releasable(store.open().await, GatedCall::TransactionWrite);
+    let (gated, reached, release) =
+        GatedWalletDatabase::releasable(at_transaction, GatedCall::ProofLookup);
+    let gate = Gate { reached, release };
+    let sender = signing_wallet_on(gated).await;
+    fund_swap(&db, &sender).await;
+    let sending = tokio::spawn(async move { send_amount(&sender, 5).await });
+    gate.reached().await;
+    let outputs = unowned(&db, State::Reserved).await;
+    db.update_proofs_state(outputs.clone(), State::Unspent)
+        .await
+        .unwrap();
+    let other = signing_wallet_on(store.open().await).await;
+    let report = other.recover_incomplete_sagas().await.unwrap();
+    assert_eq!(report.compensated, 1);
+    gate.open();
+    tokio::time::timeout(PARKED_CALL_TIMEOUT, stopped.notified())
+        .await
+        .expect("the parked call is reached");
+    sending.abort();
+    assert!(sending.await.unwrap_err().is_cancelled());
+    assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+    for y in &outputs {
+        let (state, owner) = proof(&db, *y).await;
+        assert_eq!(state, State::Reserved);
+        assert!(owner.is_some());
+    }
+
+    other.recover_incomplete_sagas().await.unwrap();
+
+    for y in outputs {
+        assert_eq!(proof(&db, y).await, (State::Unspent, None));
+    }
+    send_amount(&other, 5).await.unwrap();
+}
+
 /// A send that held proofs after recovery had removed its saga releases them
 /// itself.
 #[tokio::test]
@@ -855,6 +946,119 @@ async fn undone_send_releases_what_it_held() {
     for y in outputs {
         assert_eq!(proof(&db, y).await, (State::Unspent, None));
     }
+}
+
+/// The proofs of a delivered token stay out of the balance after its send is
+/// closed, even if they are stored as reserved.
+async fn check_cleanup_keeps_a_delivered_token(metadata: HashMap<String, String>) {
+    let store = Store::new();
+    let db = store.open().await;
+    let proofs = [(); 2].map(|_| test_proof_info(test_keyset_id(), 1, test_mint_url()));
+    let [redeemed, outstanding] = proofs.each_ref().map(|proof| proof.y);
+    db.update_proofs(proofs.to_vec(), vec![]).await.unwrap();
+    let sender = store.wallet().await;
+    let options = SendOptions {
+        metadata,
+        ..Default::default()
+    };
+    let prepared = sender.prepare_send(Amount::from(2), options).await.unwrap();
+    let operation_id = prepared.operation_id();
+    prepared.confirm(None).await.unwrap();
+    db.update_proofs_state(vec![redeemed, outstanding], State::Reserved)
+        .await
+        .unwrap();
+
+    // The recipient has redeemed one of the two proofs, so this closes the send.
+    let (wallet, client) = wallet_with_client(store.open().await).await;
+    client.set_proof_state(redeemed, State::Spent);
+    wallet.revoke_send(operation_id).await.unwrap_err();
+    assert!(db.get_saga(&operation_id).await.unwrap().is_none());
+    assert_eq!(
+        proof(&db, outstanding).await,
+        (State::Reserved, Some(operation_id))
+    );
+
+    wallet.recover_incomplete_sagas().await.unwrap();
+
+    assert_eq!(
+        proof(&db, outstanding).await,
+        (State::Reserved, Some(operation_id))
+    );
+    assert_eq!(wallet.total_balance().await.unwrap(), Amount::ZERO);
+    assert!(matches!(send(&wallet).await, Err(Error::InsufficientFunds)));
+}
+
+#[tokio::test]
+async fn reservation_cleanup_keeps_the_proofs_of_a_delivered_token() {
+    check_cleanup_keeps_a_delivered_token(HashMap::new()).await;
+}
+
+/// The metadata of a send can give its transaction an ID of its own.
+#[tokio::test]
+async fn reservation_cleanup_finds_a_transaction_with_another_id() {
+    let metadata = HashMap::from([("batch_quote_id".to_string(), "quote".to_string())]);
+    check_cleanup_keeps_a_delivered_token(metadata).await;
+}
+
+/// One transaction of an operation that did not fail is enough to keep its
+/// proofs, whatever the others say.
+#[tokio::test]
+async fn reservation_cleanup_looks_at_every_transaction() {
+    let store = Store::new();
+    let db = store.open().await;
+    let y = fund(&db).await;
+    let wallet = store.wallet().await;
+    let operation_id = send(&wallet).await.unwrap();
+    let id = TransactionId::from_saga_id(operation_id);
+    let mut transaction = db.get_transaction(id).await.unwrap().unwrap();
+    transaction.status = TransactionStatus::Failed;
+    db.add_transaction(transaction.clone()).await.unwrap();
+    transaction.status = TransactionStatus::Completed;
+    transaction
+        .metadata
+        .insert("batch_quote_id".to_string(), "quote".to_string());
+    db.add_transaction(transaction).await.unwrap();
+    db.delete_saga(&operation_id).await.unwrap();
+    db.update_proofs_state(vec![y], State::Reserved)
+        .await
+        .unwrap();
+
+    wallet.recover_incomplete_sagas().await.unwrap();
+
+    assert_eq!(proof(&db, y).await, (State::Reserved, Some(operation_id)));
+}
+
+/// A send that stops between reserving its proofs and checking its saga, which
+/// recovery has removed, leaves a reservation that the next recovery releases.
+#[tokio::test]
+async fn reservation_cleanup_releases_an_interrupted_prepare() {
+    let store = Store::new();
+    let db = store.open().await;
+    let y = fund(&db).await;
+    let (before_check, at_check, _keep_parked) =
+        GatedWalletDatabase::releasable(store.open().await, GatedCall::SagaRead);
+    let (gated, reached, release) =
+        GatedWalletDatabase::releasable(before_check, GatedCall::ProofReservation);
+    let gate = Gate { reached, release };
+    let sender = wallet_on(gated).await;
+    let preparing = tokio::spawn(async move { send(&sender).await });
+    gate.reached().await;
+    let other = store.wallet().await;
+    other.recover_incomplete_sagas().await.unwrap();
+    gate.open();
+    tokio::time::timeout(PARKED_CALL_TIMEOUT, at_check.notified())
+        .await
+        .expect("the parked call is reached");
+    preparing.abort();
+    assert!(preparing.await.unwrap_err().is_cancelled());
+    let (state, owner) = proof(&db, y).await;
+    assert_eq!(state, State::Reserved);
+    assert!(db.get_saga(&owner.unwrap()).await.unwrap().is_none());
+
+    other.recover_incomplete_sagas().await.unwrap();
+
+    assert_eq!(proof(&db, y).await, (State::Unspent, None));
+    send(&other).await.unwrap();
 }
 
 /// Store the proof again without an owner, as a swap that finishes late does
