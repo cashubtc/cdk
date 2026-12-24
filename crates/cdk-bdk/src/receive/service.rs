@@ -2,7 +2,6 @@ use std::str::FromStr;
 
 use bdk_wallet::bitcoin::Address;
 use bdk_wallet::chain::ChainPosition;
-use bdk_wallet::rusqlite::Connection;
 use bdk_wallet::{KeychainKind, PersistedWallet};
 use cdk_common::payment::{Event, PaymentIdentifier, WaitPaymentResponse};
 use cdk_common::{Amount, CurrencyUnit, QuoteId};
@@ -11,6 +10,7 @@ use crate::error::Error;
 use crate::receive::receive_intent::{
     self, state as receive_state, ReceiveIntent, ReceiveIntentAny,
 };
+use crate::sqlite_persist::SqliteWalletPersister;
 use crate::CdkBdk;
 
 impl CdkBdk {
@@ -49,7 +49,7 @@ impl CdkBdk {
     pub(crate) fn confirmed_receive_intents_from_record(
         &self,
         persisted_intents: &[receive_intent::record::ReceiveIntentRecord],
-        wallet: &PersistedWallet<Connection>,
+        wallet: &PersistedWallet<SqliteWalletPersister>,
     ) -> Vec<ReceiveIntent<receive_state::Detected>> {
         persisted_intents
             .iter()

@@ -18,10 +18,9 @@ use bdk_wallet::bitcoin::{Network, Psbt};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::keys::bip39::Mnemonic;
 use bdk_wallet::keys::{DerivableKey, ExtendedKey};
-use bdk_wallet::rusqlite::{Connection, OpenFlags};
 use bdk_wallet::signer::{SignerError, SignersContainer};
 use bdk_wallet::template::Bip84;
-use bdk_wallet::{ChangeSet, KeychainKind, PersistedWallet, Update, Wallet};
+use bdk_wallet::{KeychainKind, PersistedWallet, Update, Wallet};
 use cdk_common::amount::MSAT_IN_SAT;
 use cdk_common::common::FeeReserve;
 use cdk_common::database::KVStore;
@@ -33,6 +32,7 @@ use cdk_common::payment::{
 };
 use cdk_common::{Amount, CurrencyUnit, MeltQuoteState};
 use futures::Stream;
+use sqlite_thin::OpenFlags;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
@@ -53,6 +53,7 @@ pub(crate) mod fee;
 pub mod receive;
 pub(crate) mod recovery;
 pub mod send;
+pub(crate) mod sqlite_persist;
 pub mod storage;
 pub(crate) mod sync;
 /// Configuration and payment types for the onchain backend.
@@ -60,6 +61,7 @@ pub mod types;
 pub(crate) mod util;
 pub mod wallet_info;
 
+use crate::sqlite_persist::SqliteWalletPersister;
 pub use crate::wallet_info::{
     WalletAddress, WalletBalance, WalletKeychain, WalletPage, WalletTransaction,
     WalletTransactionInput, WalletTransactionOutput,
@@ -84,7 +86,8 @@ pub fn validate_existing_wallet(
         Err(error) => return Err(Error::Io(error)),
     }
 
-    let mut db = Connection::open_with_flags(&wallet_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut db =
+        SqliteWalletPersister::open_with_flags(&wallet_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let has_wallet_table = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bdk_wallet')",
         [],
@@ -94,10 +97,7 @@ pub fn validate_existing_wallet(
         return Err(Error::ExistingWalletNotInitialized { path: wallet_path });
     }
 
-    let changeset = {
-        let transaction = db.transaction()?;
-        ChangeSet::from_sqlite(&transaction)?
-    };
+    let changeset = db.load_changeset()?;
 
     let xkey: ExtendedKey = mnemonic.into_extended_key()?;
     let xprv = xkey.into_xprv(network.into()).ok_or(Error::Path)?;
@@ -118,8 +118,8 @@ pub fn validate_existing_wallet(
 
 /// Wrapper struct that combines wallet and database to prevent deadlocks
 pub(crate) struct WalletWithDb {
-    pub(crate) wallet: PersistedWallet<Connection>,
-    pub(crate) db: Connection,
+    pub(crate) wallet: PersistedWallet<SqliteWalletPersister>,
+    pub(crate) db: SqliteWalletPersister,
 }
 
 pub(crate) struct BackgroundTasks {
@@ -171,11 +171,14 @@ impl Drop for PaymentEventStream {
 }
 
 impl WalletWithDb {
-    pub(crate) fn new(wallet: PersistedWallet<Connection>, db: Connection) -> Self {
+    pub(crate) fn new(
+        wallet: PersistedWallet<SqliteWalletPersister>,
+        db: SqliteWalletPersister,
+    ) -> Self {
         Self { wallet, db }
     }
 
-    pub(crate) fn persist(&mut self) -> Result<bool, bdk_wallet::rusqlite::Error> {
+    pub(crate) fn persist(&mut self) -> Result<bool, sqlite_thin::Error> {
         self.wallet.persist(&mut self.db)
     }
 }
@@ -340,7 +343,7 @@ impl CdkBdk {
     /// satisfies the configured confirmation threshold.
     pub(crate) fn txid_has_required_confirmations(
         &self,
-        wallet: &PersistedWallet<Connection>,
+        wallet: &PersistedWallet<SqliteWalletPersister>,
         txid_str: &str,
         intent_kind: &str,
         intent_id: &str,
@@ -391,7 +394,7 @@ impl CdkBdk {
         let storage_dir_path = storage_dir_path.join("bdk_wallet");
         fs::create_dir_all(&storage_dir_path)?;
 
-        let mut db = Connection::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
+        let mut db = SqliteWalletPersister::open(storage_dir_path.join("bdk_wallet.sqlite"))?;
 
         let xkey: ExtendedKey = mnemonic.into_extended_key()?;
         let xprv = xkey.into_xprv(network.into()).ok_or(Error::Path)?;
@@ -1174,7 +1177,7 @@ mod tests {
 
         fs::create_dir_all(wallet_path.parent().expect("wallet directory"))
             .expect("create wallet directory");
-        drop(Connection::open(&wallet_path).expect("create empty sqlite file"));
+        drop(SqliteWalletPersister::open(&wallet_path).expect("create empty sqlite file"));
         assert!(matches!(
             validate_existing_wallet(mnemonic, Network::Regtest, tempdir.path()),
             Err(Error::ExistingWalletNotInitialized { .. })
