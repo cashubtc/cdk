@@ -296,6 +296,10 @@ where
     async fn get_incomplete_sagas(&self) -> Result<Vec<wallet::WalletSaga>, Err>;
 
     /// Reserve proofs for an operation
+    ///
+    /// Store a saga for `operation_id` first and keep it for as long as the
+    /// proofs are needed. Wallet recovery treats a reservation without a saga as
+    /// abandoned and releases it.
     async fn reserve_proofs(
         &self,
         ys: Vec<PublicKey>,
