@@ -4023,4 +4023,16 @@ mod tests {
             assert_eq!(proof.y().unwrap(), *y);
         }
     }
+
+    #[tokio::test]
+    async fn verify_outputs_returns_no_ys() {
+        let mint = create_test_mint().await.unwrap();
+        let (outputs, _) = create_test_blinded_messages(&mint, Amount::from(3))
+            .await
+            .unwrap();
+
+        let verification = mint.verify_outputs(&outputs).unwrap();
+
+        assert!(verification.ys().is_empty());
+    }
 }
