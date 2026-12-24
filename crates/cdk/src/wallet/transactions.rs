@@ -52,6 +52,25 @@ impl Wallet {
         Ok(())
     }
 
+    /// All transactions of a saga.
+    ///
+    /// Their metadata can give them IDs of their own, so finding one under the ID
+    /// of the saga does not mean that there is no other.
+    pub(crate) async fn transactions_by_saga_id(
+        &self,
+        saga_id: uuid::Uuid,
+    ) -> Result<Vec<Transaction>, Error> {
+        let transactions = self
+            .localstore
+            .list_transactions(Some(self.mint_url.clone()), None, Some(self.unit.clone()))
+            .await?;
+
+        Ok(transactions
+            .into_iter()
+            .filter(|transaction| transaction.saga_id == Some(saga_id))
+            .collect())
+    }
+
     /// Update the status of the transaction associated with a saga.
     ///
     /// Returns `true` when the requested status was applied to at least one
@@ -63,24 +82,7 @@ impl Wallet {
         saga_id: uuid::Uuid,
         status: TransactionStatus,
     ) -> Result<bool, Error> {
-        let transaction_id = TransactionId::from_saga_id(saga_id);
-        let transaction = self
-            .localstore
-            .get_transaction(transaction_id)
-            .await?
-            .filter(|transaction| self.transaction_matches_wallet(transaction));
-
-        let transactions = match transaction {
-            Some(transaction) => vec![transaction],
-            None => self
-                .localstore
-                .list_transactions(Some(self.mint_url.clone()), None, Some(self.unit.clone()))
-                .await?
-                .into_iter()
-                .filter(|transaction| transaction.saga_id == Some(saga_id))
-                .collect(),
-        };
-
+        let transactions = self.transactions_by_saga_id(saga_id).await?;
         if transactions.is_empty() {
             return Ok(false);
         }

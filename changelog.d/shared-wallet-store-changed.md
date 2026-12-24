@@ -7,3 +7,9 @@ Changed
   they store the saga, so recovery could release a reservation in use.
   Applications that call `reserve_proofs` themselves have to store a saga for the
   operation first, and keep it for as long as the proofs are needed.
+- cdk: Receiving a token, `check_proofs_spent` and `check_all_pending_proofs` keep
+  spent proofs that have a stored derivation index, marked as `Spent`, instead of
+  removing them. `get_all_proofs_with(None, None)` returns them.
+- cdk: `recover_incomplete_sagas` marks a pending incoming transaction as failed if
+  it has a saga ID, but neither a quote nor a stored saga. Such a receive stopped
+  before its request.

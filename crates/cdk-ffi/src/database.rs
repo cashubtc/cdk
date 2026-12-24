@@ -166,6 +166,17 @@ pub trait WalletDatabase: Send + Sync {
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), FfiError>;
 
+    /// Add proofs if none of them is stored yet.
+    ///
+    /// Returns `true` if all of them were added. If at least one is stored
+    /// already, none is added, all rows stay exactly as they are, including their
+    /// state and owner, and the result is `false`. A proof that is listed more
+    /// than once is added once.
+    ///
+    /// The whole call must be one atomic write that both checks and adds the
+    /// proofs.
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, FfiError>;
+
     /// Update proofs state in storage
     async fn update_proofs_state(
         &self,
@@ -193,6 +204,13 @@ pub trait WalletDatabase: Send + Sync {
 
     /// Add transaction to storage
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError>;
+
+    /// Add a transaction if none with its ID is stored yet.
+    ///
+    /// Returns `true` if it was added. If one is stored already, it stays exactly
+    /// as it is, including its status, and the result is `false`. The whole call
+    /// must be one atomic write that both checks and adds the transaction.
+    async fn add_transaction_if_absent(&self, transaction: Transaction) -> Result<bool, FfiError>;
 
     /// Remove transaction from storage
     async fn remove_transaction(&self, transaction_id: TransactionId) -> Result<(), FfiError>;
@@ -748,6 +766,17 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
             .map_err(into_database_error)
     }
 
+    async fn add_proofs_if_absent(
+        &self,
+        proofs: Vec<cdk::types::ProofInfo>,
+    ) -> Result<bool, cdk::cdk_database::Error> {
+        let ffi_proofs: Vec<ProofInfo> = proofs.into_iter().map(Into::into).collect();
+        self.ffi_db
+            .add_proofs_if_absent(ffi_proofs)
+            .await
+            .map_err(into_database_error)
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<cdk::nuts::PublicKey>,
@@ -788,6 +817,16 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
         let ffi_transaction = transaction.into();
         self.ffi_db
             .add_transaction(ffi_transaction)
+            .await
+            .map_err(into_database_error)
+    }
+
+    async fn add_transaction_if_absent(
+        &self,
+        transaction: cdk::wallet::types::Transaction,
+    ) -> Result<bool, cdk::cdk_database::Error> {
+        self.ffi_db
+            .add_transaction_if_absent(transaction.into())
             .await
             .map_err(into_database_error)
     }
@@ -1535,6 +1574,16 @@ where
             .map_err(FfiError::internal)
     }
 
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, FfiError> {
+        let cdk_proofs: Result<Vec<cdk::types::ProofInfo>, FfiError> =
+            proofs.into_iter().map(|info| info.try_into()).collect();
+        self.inner
+            .add_proofs_if_absent(cdk_proofs?)
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<PublicKey>,
@@ -1579,6 +1628,15 @@ where
         let cdk_transaction: cdk::wallet::types::Transaction = transaction.try_into()?;
         self.inner
             .add_transaction(cdk_transaction)
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+    }
+
+    async fn add_transaction_if_absent(&self, transaction: Transaction) -> Result<bool, FfiError> {
+        let cdk_transaction: cdk::wallet::types::Transaction = transaction.try_into()?;
+        self.inner
+            .add_transaction_if_absent(cdk_transaction)
             .compat()
             .await
             .map_err(FfiError::internal)
@@ -2065,6 +2123,10 @@ macro_rules! impl_ffi_wallet_database {
                 self.inner.update_proofs(added, removed_ys).await
             }
 
+            async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, FfiError> {
+                self.inner.add_proofs_if_absent(proofs).await
+            }
+
             async fn update_proofs_state(
                 &self,
                 ys: Vec<PublicKey>,
@@ -2087,6 +2149,13 @@ macro_rules! impl_ffi_wallet_database {
 
             async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError> {
                 self.inner.add_transaction(transaction).await
+            }
+
+            async fn add_transaction_if_absent(
+                &self,
+                transaction: Transaction,
+            ) -> Result<bool, FfiError> {
+                self.inner.add_transaction_if_absent(transaction).await
             }
 
             async fn remove_transaction(
@@ -2550,6 +2619,22 @@ mod tests {
         info.used_by_operation = Some(uuid::Uuid::new_v4());
         info.created_by_operation = Some(uuid::Uuid::new_v4());
         info
+    }
+
+    #[tokio::test]
+    async fn add_proofs_if_absent_through_the_bridge() {
+        let native = cdk_sqlite::wallet::memory::empty().await.unwrap();
+        let bridge = WalletDatabaseBridge::new(FfiWalletDatabaseWrapper::new(native));
+
+        cdk_common::database::wallet::test::add_proofs_if_absent(bridge).await;
+    }
+
+    #[tokio::test]
+    async fn add_transaction_if_absent_through_the_bridge() {
+        let native = cdk_sqlite::wallet::memory::empty().await.unwrap();
+        let bridge = WalletDatabaseBridge::new(FfiWalletDatabaseWrapper::new(native));
+
+        cdk_common::database::wallet::test::add_transaction_if_absent(bridge).await;
     }
 
     #[tokio::test]

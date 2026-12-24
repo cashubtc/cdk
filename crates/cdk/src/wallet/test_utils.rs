@@ -611,6 +611,8 @@ pub struct MockMintConnector {
     /// When non-empty, each `post_swap` call pops the front entry.
     /// Takes precedence over `post_swap_response`.
     pub post_swap_responses: Mutex<std::collections::VecDeque<Result<SwapResponse, Error>>>,
+    /// Optional barrier to pause `post_swap` once the mint has answered.
+    pub post_swap_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Captured post_swap requests for test verification.
     pub captured_swap_requests: Mutex<Vec<SwapRequest>>,
     /// Response for post_melt calls
@@ -700,6 +702,7 @@ impl MockMintConnector {
             mint_quote_status_responses: Mutex::new(HashMap::new()),
             post_swap_response: Mutex::new(None),
             post_swap_responses: Mutex::new(std::collections::VecDeque::new()),
+            post_swap_pause: Mutex::new(None),
             captured_swap_requests: Mutex::new(Vec::new()),
             post_melt_response: Mutex::new(None),
             post_melt_quote_responses: Mutex::new(std::collections::VecDeque::new()),
@@ -968,6 +971,30 @@ impl MockMintConnector {
         )
     }
 
+    /// Answer the next `post_restore` with signatures for all of `outputs`.
+    pub fn restore_with(&self, outputs: &[BlindedMessage]) {
+        let signatures = self
+            .sign_outputs(outputs)
+            .expect("mint signing is enabled")
+            .expect("outputs can be signed");
+        *self.restore_response.lock().unwrap() = Some(Ok(RestoreResponse {
+            outputs: outputs.to_vec(),
+            signatures,
+        }));
+    }
+
+    fn swap_response(&self, request: SwapRequest) -> Result<SwapResponse, Error> {
+        let queued = self.post_swap_responses.lock().unwrap().pop_front();
+        let response = queued.or_else(|| self.post_swap_response.lock().unwrap().take());
+        let response = response.unwrap_or_else(|| {
+            self.sign_outputs(request.outputs())
+                .expect("MockMintConnector: post_swap called without configured response")
+                .map(|signatures| SwapResponse { signatures })
+        });
+        self.captured_swap_requests.lock().unwrap().push(request);
+        response
+    }
+
     pub fn set_post_swap_response(&self, response: Result<SwapResponse, Error>) {
         *self.post_swap_response.lock().unwrap() = Some(response);
     }
@@ -1233,22 +1260,13 @@ impl MintConnector for MockMintConnector {
     }
 
     async fn post_swap(&self, request: SwapRequest) -> Result<SwapResponse, Error> {
-        let queued = self.post_swap_responses.lock().unwrap().pop_front();
-        if let Some(response) = queued {
-            self.captured_swap_requests.lock().unwrap().push(request);
-            return response;
+        let response = self.swap_response(request);
+        let pause = self.post_swap_pause.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
         }
-        if let Some(response) = self.post_swap_response.lock().unwrap().take() {
-            self.captured_swap_requests.lock().unwrap().push(request);
-            return response;
-        }
-        self.captured_swap_requests
-            .lock()
-            .unwrap()
-            .push(request.clone());
-        self.sign_outputs(request.outputs())
-            .expect("MockMintConnector: post_swap called without configured response")
-            .map(|signatures| SwapResponse { signatures })
+        response
     }
 
     async fn get_mint_info(&self) -> Result<crate::nuts::MintInfo, Error> {
@@ -1493,6 +1511,8 @@ pub enum GatedCall {
     SagaUpdate,
     /// The first `reserve_proofs`.
     ProofReservation,
+    /// The first `add_proofs_if_absent`.
+    ProofInsert,
     /// The first `get_proofs_by_ys`.
     ProofLookup,
     /// No call is parked, but every `get_proofs_by_ys` fails.
@@ -1505,9 +1525,11 @@ pub enum GatedCall {
     FailingProofTransition,
     /// The first `delete_saga`.
     SagaDelete,
-    /// The first `get_transaction`.
+    /// No call is parked, but every `add_saga` after the first fails.
+    FailingLaterSagaInsert,
+    /// The first `get_transaction`, or `list_transactions` for both directions.
     TransactionRead,
-    /// The first `add_transaction`.
+    /// The first `add_transaction` or `add_transaction_if_absent`.
     TransactionWrite,
     /// The second `update_saga`.
     SecondSagaUpdate,
@@ -1737,6 +1759,9 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         direction: Option<TransactionDirection>,
         unit: Option<CurrencyUnit>,
     ) -> Result<Vec<Transaction>, database::Error> {
+        if direction.is_none() {
+            self.pass_gate(GatedCall::TransactionRead).await;
+        }
         self.inner
             .list_transactions(mint_url, direction, unit)
             .await
@@ -1748,6 +1773,11 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), database::Error> {
         self.inner.update_proofs(added, removed_ys).await
+    }
+
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, database::Error> {
+        self.pass_gate(GatedCall::ProofInsert).await;
+        self.inner.add_proofs_if_absent(proofs).await
     }
 
     async fn update_proofs_state(
@@ -1780,6 +1810,14 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), database::Error> {
         self.pass_gate(GatedCall::TransactionWrite).await;
         self.inner.add_transaction(transaction).await
+    }
+
+    async fn add_transaction_if_absent(
+        &self,
+        transaction: Transaction,
+    ) -> Result<bool, database::Error> {
+        self.pass_gate(GatedCall::TransactionWrite).await;
+        self.inner.add_transaction_if_absent(transaction).await
     }
 
     async fn update_mint_url(
@@ -1891,6 +1929,11 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     }
 
     async fn add_saga(&self, saga: WalletSaga) -> Result<(), database::Error> {
+        if self.gated == Some(GatedCall::FailingLaterSagaInsert)
+            && self.gate_used.swap(true, Ordering::SeqCst)
+        {
+            return Err(database::Error::Internal("injected failure".to_string()));
+        }
         self.inner.add_saga(saga).await
     }
 

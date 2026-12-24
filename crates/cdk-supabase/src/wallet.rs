@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -91,6 +91,14 @@ fn dedupe_proofs_for_upsert(added: Vec<ProofInfo>) -> Vec<ProofInfo> {
 
 const ENCRYPTION_METADATA_VERSION: i64 = 1;
 const ENCRYPTION_KDF: &str = "scrypt";
+/// PostgreSQL error code for a row that is already stored.
+const UNIQUE_VIOLATION: &str = "23505";
+
+/// Whether an insert failed because a row with the same key is stored.
+fn is_unique_violation(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response)
+        .is_ok_and(|error| error["code"].as_str() == Some(UNIQUE_VIOLATION))
+}
 const ENCRYPTION_SALT_BYTES: usize = 16;
 const ENCRYPTION_KEY_BYTES: usize = 32;
 const SCRYPT_LOG_N: u8 = 15;
@@ -883,6 +891,32 @@ impl SupabaseWalletDatabase {
         Ok((status, text))
     }
 
+    /// Convert proofs to table rows, with their secret and signature encrypted.
+    async fn encrypted_proof_rows(
+        &self,
+        proofs: Vec<ProofInfo>,
+    ) -> Result<Vec<serde_json::Value>, DatabaseError> {
+        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(proofs.len());
+        for p in proofs {
+            let mut table: ProofTable = p.try_into()?;
+
+            // Encrypt secret
+            let secret_bytes = table.secret.as_bytes();
+            let encrypted = self.encrypt(secret_bytes).await?;
+            table.secret = hex::encode(encrypted);
+
+            // Encrypt C
+            if let Ok(c_bytes) = hex::decode(&table.c) {
+                let encrypted_c = self.encrypt(&c_bytes).await?;
+                table.c = hex::encode(encrypted_c);
+            }
+
+            proofs_json.push(serde_json::to_value(&table).map_err(DatabaseError::from)?);
+        }
+
+        Ok(proofs_json)
+    }
+
     /// Make a PATCH request and ask PostgREST to return the updated rows as JSON
     /// (`Prefer: return=representation`).  Returns `(status, body)` where body is
     /// an empty JSON array `[]` when the filter matched no rows.
@@ -1299,30 +1333,36 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             return Ok(Vec::new());
         }
 
-        let ys_str: Vec<String> = ys.iter().map(|y| hex::encode(y.to_bytes())).collect();
-        let filter = format!("({})", ys_str.join(","));
-        let path = format!("rest/v1/proof?y=in.{}", filter);
+        // The server caps the rows of a response, so ask again for those that are
+        // missing until it has none of them.
+        let mut missing: HashSet<PublicKey> = ys.into_iter().collect();
+        let mut found = Vec::with_capacity(missing.len());
+        while !missing.is_empty() {
+            let ys: Vec<String> = missing.iter().map(|y| hex::encode(y.to_bytes())).collect();
+            let path = format!("rest/v1/proof?y=in.({})", ys.join(","));
+            let (status, text) = self.get_request(&path).await?;
 
-        let (status, text) = self.get_request(&path).await?;
-
-        if !status.is_success() {
-            return Err(DatabaseError::Internal(format!(
-                "get_proofs_by_ys failed: HTTP {}",
-                status
-            )));
-        }
-
-        if let Some(proofs) = Self::parse_response::<ProofTable>(&text)? {
-            let mut result = Vec::new();
-            for mut p in proofs {
-                self.decrypt_proof_table(&mut p).await;
-
-                result.push(p.try_into()?);
+            if !status.is_success() {
+                return Err(DatabaseError::Internal(format!(
+                    "get_proofs_by_ys failed: HTTP {}",
+                    status
+                )));
             }
-            Ok(result)
-        } else {
-            Ok(Vec::new())
+
+            let rows = Self::parse_response::<ProofTable>(&text)?.unwrap_or_default();
+            let found_before = found.len();
+            for mut row in rows {
+                self.decrypt_proof_table(&mut row).await;
+                let proof: ProofInfo = row.try_into()?;
+                if missing.remove(&proof.y) {
+                    found.push(proof);
+                }
+            }
+            if found.len() == found_before {
+                break;
+            }
         }
+        Ok(found)
     }
 
     async fn get_balance(
@@ -1407,24 +1447,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // PostgreSQL rejects a multi-row upsert that hits the same `y` twice.
         let deduped_added = dedupe_proofs_for_upsert(added);
 
-        // Convert proofs to table format for the RPC call
-        let mut proofs_json: Vec<serde_json::Value> = Vec::with_capacity(deduped_added.len());
-        for p in deduped_added {
-            let mut table: ProofTable = p.try_into()?;
-
-            // Encrypt secret
-            let secret_bytes = table.secret.as_bytes();
-            let encrypted = self.encrypt(secret_bytes).await?;
-            table.secret = hex::encode(encrypted);
-
-            // Encrypt C
-            if let Ok(c_bytes) = hex::decode(&table.c) {
-                let encrypted_c = self.encrypt(&c_bytes).await?;
-                table.c = hex::encode(encrypted_c);
-            }
-
-            proofs_json.push(serde_json::to_value(&table).map_err(DatabaseError::from)?);
-        }
+        let proofs_json = self.encrypted_proof_rows(deduped_added).await?;
 
         // Convert Y values to hex strings
         let ys_json: Vec<String> = removed_ys
@@ -1478,6 +1501,44 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         Err(DatabaseError::Internal(format!(
             "update_proofs_atomic RPC failed: HTTP {}. Ensure migrations have been run.",
             status
+        )))
+    }
+
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, DatabaseError> {
+        if proofs.is_empty() {
+            return Ok(true);
+        }
+
+        // A plain insert, which adds no row at all if one of them is stored.
+        let proofs: HashMap<_, _> = proofs.into_iter().map(|proof| (proof.y, proof)).collect();
+        let rows = self
+            .encrypted_proof_rows(proofs.into_values().collect())
+            .await?;
+        let url = self.join_url("rest/v1/proof")?;
+        let auth_bearer = self.get_auth_bearer().await;
+        let res = self
+            .client
+            .post(url.clone())
+            .header("apikey", &self.api_key)
+            .header("Authorization", format!("Bearer {}", auth_bearer))
+            .header("Prefer", "return=minimal,missing=default")
+            .json(&rows)
+            .send()
+            .await
+            .map_err(Error::Reqwest)?;
+
+        let status = res.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+
+        let text = res.text().await.map_err(Error::Reqwest)?;
+        if is_unique_violation(&text) {
+            return Ok(false);
+        }
+        Err(DatabaseError::Internal(format!(
+            "add_proofs_if_absent failed: HTTP {} - {}",
+            status, text
         )))
     }
 
@@ -1562,6 +1623,25 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             )));
         }
         Ok(())
+    }
+
+    async fn add_transaction_if_absent(
+        &self,
+        transaction: Transaction,
+    ) -> Result<bool, DatabaseError> {
+        let item: TransactionTable = transaction.try_into()?;
+        let (status, response_text) = self.insert_request("rest/v1/transactions", &item).await?;
+
+        if status.is_success() {
+            return Ok(true);
+        }
+        if is_unique_violation(&response_text) {
+            return Ok(false);
+        }
+        Err(DatabaseError::Internal(format!(
+            "add_transaction_if_absent failed: HTTP {} - {}",
+            status, response_text
+        )))
     }
 
     async fn remove_transaction(&self, transaction_id: TransactionId) -> Result<(), DatabaseError> {
@@ -3478,9 +3558,8 @@ mod tests {
         assert!(!debug.contains(refresh_token));
     }
 
-    #[tokio::test]
-    async fn list_transactions_reads_every_page() {
-        let transactions = [1, 2, 3].map(|amount| Transaction {
+    fn test_transaction(amount: u64) -> Transaction {
+        Transaction {
             mint_url: MintUrl::from_str("https://mint.example.com").unwrap(),
             direction: TransactionDirection::Outgoing,
             amount: cdk_common::Amount::from(amount),
@@ -3496,7 +3575,12 @@ mod tests {
             payment_method: None,
             saga_id: Some(uuid::Uuid::from_u128(u128::from(amount))),
             status: cdk_common::wallet::TransactionStatus::Completed,
-        });
+        }
+    }
+
+    #[tokio::test]
+    async fn list_transactions_reads_every_page() {
+        let transactions = [1, 2, 3].map(test_transaction);
         let rows = transactions
             .clone()
             .map(|transaction| TransactionTable::try_from(transaction).unwrap());
@@ -4250,6 +4334,103 @@ mod tests {
         assert_eq!(reserved, proofs);
         for page in pages {
             page.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn get_proofs_by_ys_asks_for_capped_rows_again() {
+        let proofs =
+            ["first", "second"].map(|name| make_test_proof_info(name, State::Unspent, None, None));
+        let rows = proofs
+            .clone()
+            .map(|proof| ProofTable::try_from(proof).unwrap());
+        let unknown = make_test_proof_info("unknown", State::Unspent, None, None).y;
+
+        // The server returns one of the requested rows at a time.
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/rest/v1/proof")
+            .match_query(mockito::Matcher::Any)
+            .with_body_from_request(move |request| {
+                let query = request.path_and_query();
+                let row = rows.iter().find(|row| query.contains(&row.y));
+                serde_json::to_vec(&row.into_iter().collect::<Vec<_>>()).unwrap()
+            })
+            .expect(3)
+            .create_async()
+            .await;
+
+        let db = SupabaseWalletDatabase::new(server.url().parse().unwrap(), "key".to_string())
+            .await
+            .unwrap();
+        let found = db
+            .get_proofs_by_ys(vec![proofs[0].y, unknown, proofs[1].y])
+            .await
+            .unwrap();
+
+        assert_eq!(found, proofs);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn add_proofs_if_absent_tells_a_stored_proof_from_other_errors() {
+        let foreign_key_violation = r#"{"code":"23503","message":"other conflict"}"#;
+        let unique_violation = r#"{"code":"23505","message":"duplicate key"}"#;
+        for (status, body, expected) in [
+            (201, "", Some(true)),
+            (409, unique_violation, Some(false)),
+            (409, foreign_key_violation, None),
+            (500, "", None),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("POST", "/rest/v1/proof")
+                .match_header("Prefer", "return=minimal,missing=default")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let db = SupabaseWalletDatabase::new(server.url().parse().unwrap(), "key".to_string())
+                .await
+                .unwrap();
+            *db.encryption_key.write().await = Some(Key::<Aes256Gcm>::from([7u8; 32]));
+            let proof = make_test_proof_info("absent", State::Unspent, None, None);
+            let added = db.add_proofs_if_absent(vec![proof.clone(), proof]).await;
+
+            assert_eq!(added.ok(), expected);
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_transaction_if_absent_tells_a_stored_one_from_other_errors() {
+        let foreign_key_violation = r#"{"code":"23503","message":"other conflict"}"#;
+        let unique_violation = r#"{"code":"23505","message":"duplicate key"}"#;
+        for (status, body, expected) in [
+            (201, "", Some(true)),
+            (409, unique_violation, Some(false)),
+            (409, foreign_key_violation, None),
+            (500, "", None),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("POST", "/rest/v1/transactions")
+                .match_header("Prefer", "missing=default")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let db = SupabaseWalletDatabase::new(server.url().parse().unwrap(), "key".to_string())
+                .await
+                .unwrap();
+            let added = db.add_transaction_if_absent(test_transaction(1)).await;
+
+            assert_eq!(added.ok(), expected);
+            mock.assert_async().await;
         }
     }
 

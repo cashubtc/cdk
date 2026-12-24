@@ -63,6 +63,9 @@ impl Wallet {
                     "Swap saga {} in ProofsReserved state - compensating",
                     saga.id
                 );
+                if !self.claim_saga(&mut saga.clone()).await? {
+                    return Ok(RecoveryAction::Skipped);
+                }
                 self.compensate_swap(&saga.id).await?;
                 Ok(RecoveryAction::Compensated)
             }
@@ -71,7 +74,7 @@ impl Wallet {
                     "Swap saga {} in SwapRequested state - checking mint for proof states",
                     saga.id
                 );
-                self.recover_or_compensate_swap(&saga.id, data).await
+                self.recover_or_compensate_swap(saga.clone(), data).await
             }
         }
     }
@@ -84,12 +87,21 @@ impl Wallet {
     /// 3. If replay fails or inputs missing, check proof states and /restore
     async fn recover_or_compensate_swap(
         &self,
-        saga_id: &uuid::Uuid,
+        mut saga: WalletSaga,
         data: &SwapOperationData,
     ) -> Result<RecoveryAction, Error> {
+        let id = saga.id;
+        let saga_id = &id;
+
         // 1. Fast Path: Check if new proofs are already in the DB (Local Success)
         if self.check_db_for_swap_success(saga_id, data).await? {
             return Ok(RecoveryAction::Recovered);
+        }
+
+        // Before the request is sent once more: from here on, the swap itself does
+        // not undo anything if the mint refuses its own request.
+        if !self.claim_saga(&mut saga).await? {
+            return Ok(RecoveryAction::Skipped);
         }
 
         let reserved_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
@@ -108,10 +120,9 @@ impl Wallet {
                 )
                 .await?
             {
-                let input_ys: Vec<_> = reserved_proofs.iter().map(|p| p.y).collect();
-                self.localstore.update_proofs(new_proofs, input_ys).await?;
-                self.localstore.delete_saga(saga_id).await?;
-                return Ok(RecoveryAction::Recovered);
+                return self
+                    .finish_recovered_swap(saga, new_proofs, &reserved_proofs)
+                    .await;
             }
         }
 
@@ -153,11 +164,13 @@ impl Wallet {
         };
 
         if should_restore {
-            self.complete_swap_from_restore(saga_id, data, &reserved_proofs)
-                .await?;
-            Ok(RecoveryAction::Recovered)
+            self.complete_swap_from_restore(saga, data, &reserved_proofs)
+                .await
         } else {
             // Inputs exist and are Unspent -> Compensate
+            if !self.claim_saga(&mut saga).await? {
+                return Ok(RecoveryAction::Skipped);
+            }
             self.compensate_swap(saga_id).await?;
             Ok(RecoveryAction::Compensated)
         }
@@ -188,10 +201,12 @@ impl Wallet {
                         .collect();
 
                     if let Ok(ys) = ys_result {
+                        let output_count = ys.len();
                         // Check if these Ys exist in the DB
                         if let Ok(existing_proofs) = self.localstore.get_proofs_by_ys(ys).await {
-                            // If we find any proofs, it means the swap succeeded and we saved them
-                            if !existing_proofs.is_empty() {
+                            // If we find all proofs, it means the swap succeeded and we saved
+                            // them. Only some of them can also come from restoring the wallet.
+                            if output_count > 0 && existing_proofs.len() == output_count {
                                 tracing::info!(
                                     "Swap saga {} - new proofs found in DB, cleaning up",
                                     saga_id
@@ -220,44 +235,134 @@ impl Wallet {
         Ok(false)
     }
 
+    /// Give recovered proofs the state the mint reports for them.
+    ///
+    /// Another wallet instance may have recovered the swap before. Its proofs can
+    /// be spent and no longer stored, so the store alone cannot tell.
+    pub(crate) async fn with_mint_states(
+        &self,
+        mut proofs: Vec<cdk_common::wallet::ProofInfo>,
+    ) -> Result<Vec<cdk_common::wallet::ProofInfo>, Error> {
+        let ys = proofs.iter().map(|proof| proof.y).collect();
+        let states = self.mint_proof_states(ys).await?;
+        for (proof, state) in proofs.iter_mut().zip(states) {
+            proof.state = state.state;
+        }
+
+        Ok(proofs)
+    }
+
+    /// Store the proofs that are not stored yet, in the state the mint reports.
+    ///
+    /// For proofs of which some are stored: the others may have been spent and
+    /// removed since.
+    pub(crate) async fn add_missing_proofs(
+        &self,
+        mut proofs: Vec<cdk_common::wallet::ProofInfo>,
+    ) -> Result<(), Error> {
+        let ys = proofs.iter().map(|proof| proof.y).collect();
+        let stored = self.localstore.get_proofs_by_ys(ys).await?;
+        proofs.retain(|proof| stored.iter().all(|stored| stored.y != proof.y));
+        if proofs.is_empty() {
+            return Ok(());
+        }
+
+        let missing = self.with_mint_states(proofs).await?;
+        if !self.localstore.add_proofs_if_absent(missing).await? {
+            return Err(Error::ConcurrentUpdate);
+        }
+        Ok(())
+    }
+
+    /// Store the outputs of a swap and mark its inputs as Spent.
+    ///
+    /// Outputs that are stored already stay as they are. The inputs keep their
+    /// row: another swap that finishes late could store them again otherwise.
+    async fn store_recovered_swap(
+        &self,
+        new_proofs: Vec<cdk_common::wallet::ProofInfo>,
+        inputs: &[cdk_common::wallet::ProofInfo],
+    ) -> Result<(), Error> {
+        if !self
+            .localstore
+            .add_proofs_if_absent(new_proofs.clone())
+            .await?
+        {
+            self.add_missing_proofs(new_proofs).await?;
+        }
+
+        // A swap that is part of another operation has no inputs of its own.
+        if !inputs.is_empty() {
+            let input_ys = inputs.iter().map(|p| p.y).collect();
+            self.localstore
+                .update_proofs_state(input_ys, State::Spent)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Finish a swap whose outputs recovery got from the mint.
+    ///
+    /// The saga is claimed again, to keep others from releasing the inputs. The
+    /// outputs are stored even if that fails: whoever has the saga now need not
+    /// have them.
+    async fn finish_recovered_swap(
+        &self,
+        mut saga: WalletSaga,
+        new_proofs: Vec<cdk_common::wallet::ProofInfo>,
+        inputs: &[cdk_common::wallet::ProofInfo],
+    ) -> Result<RecoveryAction, Error> {
+        let new_proofs = self.with_mint_states(new_proofs).await?;
+        let claimed = self.claim_saga(&mut saga).await?;
+        self.store_recovered_swap(new_proofs, inputs).await?;
+        if !claimed {
+            return Ok(RecoveryAction::Skipped);
+        }
+
+        self.localstore.delete_saga(&saga.id).await?;
+        Ok(RecoveryAction::Recovered)
+    }
+
     /// Complete a swap by restoring outputs from the mint.
     async fn complete_swap_from_restore(
         &self,
-        saga_id: &uuid::Uuid,
+        mut saga: WalletSaga,
         data: &SwapOperationData,
         reserved_proofs: &[cdk_common::wallet::ProofInfo],
-    ) -> Result<(), Error> {
+    ) -> Result<RecoveryAction, Error> {
         let new_proofs = self
             .restore_outputs(
-                saga_id,
+                &saga.id,
                 "Swap",
                 data.blinded_messages.as_deref(),
                 data.counter_start,
                 data.counter_end,
             )
             .await?;
-
-        let input_ys: Vec<_> = reserved_proofs.iter().map(|p| p.y).collect();
-
-        match new_proofs {
-            Some(proofs) => {
-                self.localstore.update_proofs(proofs, input_ys).await?;
-            }
-            None => {
-                tracing::warn!(
-                    "Swap saga {} - couldn't restore outputs, marking inputs as spent. \
-                     Run wallet.restore() to recover any missing proofs.",
-                    saga_id
-                );
-                self.localstore
-                    .update_proofs_state(input_ys, State::Spent)
-                    .await?;
-            }
+        if let Some(new_proofs) = new_proofs {
+            return self
+                .finish_recovered_swap(saga, new_proofs, reserved_proofs)
+                .await;
         }
 
-        self.localstore.delete_saga(saga_id).await?;
+        if !self.claim_saga(&mut saga).await? {
+            return Ok(RecoveryAction::Skipped);
+        }
+        tracing::warn!(
+            "Swap saga {} - couldn't restore outputs, marking inputs as spent. \
+             Run wallet.restore() to recover any missing proofs.",
+            saga.id
+        );
+        if !reserved_proofs.is_empty() {
+            let input_ys = reserved_proofs.iter().map(|p| p.y).collect();
+            self.localstore
+                .update_proofs_state(input_ys, State::Spent)
+                .await?;
+        }
+        self.localstore.delete_saga(&saga.id).await?;
 
-        Ok(())
+        Ok(RecoveryAction::Recovered)
     }
 
     /// Compensate a swap saga by releasing reserved proofs.
@@ -596,11 +701,12 @@ mod tests {
 
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.enable_mint_signing();
-        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
         let keyset_id = wallet.active_keyset().await.unwrap().id;
 
         let input = test_proof_info(test_keyset_id(), 5, mint_url.clone());
         let input_y = input.y;
+        mock_client.set_proof_state(input_y, State::Spent);
         db.update_proofs(vec![input], vec![]).await.unwrap();
         db.reserve_proofs(vec![input_y], &saga_id).await.unwrap();
 

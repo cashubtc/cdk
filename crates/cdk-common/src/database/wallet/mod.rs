@@ -173,6 +173,20 @@ where
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), Err>;
 
+    /// Add proofs if none of them is stored yet.
+    ///
+    /// Returns `true` if all of them were added. If at least one is stored
+    /// already, none is added, all rows stay exactly as they are, including their
+    /// state and owner, and the result is `false`. A proof that is listed more
+    /// than once is added once.
+    ///
+    /// The whole call must be one atomic write. Looking for the proofs first and
+    /// adding them later is not enough, since another wallet instance can write
+    /// in between. After a transport error the outcome is unknown, since the
+    /// write may have been committed; the call can be repeated, but then returns
+    /// `false` if it was.
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, Err>;
+
     /// Update proofs state in storage
     async fn update_proofs_state(&self, ys: Vec<PublicKey>, state: State) -> Result<(), Err>;
 
@@ -202,6 +216,18 @@ where
 
     /// Add transaction to storage
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), Err>;
+
+    /// Add a transaction if none with its ID is stored yet.
+    ///
+    /// Returns `true` if it was added. If one is stored already, it stays exactly
+    /// as it is, including its status, and the result is `false`.
+    ///
+    /// The whole call must be one atomic write. Looking for the transaction first
+    /// and adding it later is not enough, since another wallet instance can write
+    /// in between. After a transport error the outcome is unknown, since the
+    /// write may have been committed; the call can be repeated, but then returns
+    /// `false` if it was.
+    async fn add_transaction_if_absent(&self, transaction: Transaction) -> Result<bool, Err>;
 
     /// Update mint url
     async fn update_mint_url(

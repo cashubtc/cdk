@@ -569,6 +569,35 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         Ok(())
     }
 
+    #[instrument(skip(self, proofs))]
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, database::Error> {
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = write_txn.open_table(PROOFS_TABLE).map_err(Error::from)?;
+
+            for proof_info in &proofs {
+                let y = proof_info.y.to_bytes();
+                if table.get(y.as_slice()).map_err(Error::from)?.is_some() {
+                    return Ok(false);
+                }
+            }
+
+            for proof_info in proofs {
+                let y = proof_info.y.to_bytes();
+                table
+                    .insert(
+                        y.as_slice(),
+                        serde_json::to_string(&proof_info)
+                            .map_err(Error::from)?
+                            .as_str(),
+                    )
+                    .map_err(Error::from)?;
+            }
+        }
+        write_txn.commit().map_err(Error::from)?;
+        Ok(true)
+    }
+
     async fn update_proofs_state(
         &self,
         ys: Vec<PublicKey>,
@@ -680,6 +709,33 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
         }
         write_txn.commit().map_err(Error::from)?;
         Ok(())
+    }
+
+    #[instrument(skip(self, transaction))]
+    async fn add_transaction_if_absent(
+        &self,
+        transaction: Transaction,
+    ) -> Result<bool, database::Error> {
+        let id = transaction.id();
+        let write_txn = self.db.begin_write().map_err(Error::from)?;
+        {
+            let mut table = write_txn
+                .open_table(TRANSACTIONS_TABLE)
+                .map_err(Error::from)?;
+            if table.get(id.as_slice()).map_err(Error::from)?.is_some() {
+                return Ok(false);
+            }
+            table
+                .insert(
+                    id.as_slice(),
+                    serde_json::to_string(&transaction)
+                        .map_err(Error::from)?
+                        .as_str(),
+                )
+                .map_err(Error::from)?;
+        }
+        write_txn.commit().map_err(Error::from)?;
+        Ok(true)
     }
 
     #[instrument(skip(self))]

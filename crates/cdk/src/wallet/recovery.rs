@@ -17,7 +17,9 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, TransactionStatus, WalletSagaState};
+use cdk_common::wallet::{
+    ProofInfo, TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
@@ -448,6 +450,7 @@ impl Wallet {
     #[instrument(skip(self))]
     pub async fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, Error> {
         self.cleanup_orphaned_quote_reservations().await?;
+        self.cleanup_orphaned_receives().await?;
         self.cleanup_orphaned_proof_reservations().await?;
 
         let sagas = self.localstore.get_incomplete_sagas().await?;
@@ -767,6 +770,96 @@ impl Wallet {
         })
     }
 
+    /// Claim a saga at the version of `saga`, keeping its state.
+    ///
+    /// Returns `false` if the operation itself or another recovery has moved it
+    /// on since, in which case it may not be undone. Otherwise `saga` gets the
+    /// new version, so that it can be claimed again later.
+    pub(crate) async fn claim_saga(&self, saga: &mut WalletSaga) -> Result<bool, Error> {
+        let mut claimed = saga.clone();
+        claimed.update_state(saga.state);
+        if !self.localstore.update_saga(claimed.clone()).await? {
+            return Ok(false);
+        }
+        *saga = claimed;
+        Ok(true)
+    }
+
+    /// Claim the saga of an operation that the mint has completed, whatever
+    /// version it has now, so that no recovery undoes it any more.
+    pub(crate) async fn claim_completed_saga(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+        while let Some(mut saga) = self.localstore.get_saga(saga_id).await? {
+            if self.claim_saga(&mut saga).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take back the request of a saga after the mint has refused it.
+    ///
+    /// `state` is the one from before the request. Returns `false` if recovery
+    /// has claimed the saga. It may have sent the request itself then, with
+    /// another answer, so the operation may not be undone and is left to it.
+    pub(crate) async fn withdraw_request(
+        &self,
+        mut saga: WalletSaga,
+        state: WalletSagaState,
+    ) -> Result<bool, Error> {
+        saga.update_state(state);
+        Ok(self.localstore.update_saga(saga).await?)
+    }
+
+    /// Undo receives that stopped after recovery had already undone them.
+    ///
+    /// A receive records its transaction before its request, and recovery can
+    /// delete the saga just before that. The request is only sent with a saga, and
+    /// a saga is only deleted once its transaction has a final status. So a pending
+    /// transaction without a saga means that nothing was requested. Mints also
+    /// record incoming transactions, but with a quote.
+    ///
+    /// The transactions have to be read first: a receive that completes in between
+    /// is then not pending any more when its status is looked at again.
+    #[instrument(skip(self))]
+    async fn cleanup_orphaned_receives(&self) -> Result<(), Error> {
+        let saga_ids: HashSet<_> = self
+            .localstore
+            .list_transactions(
+                Some(self.mint_url.clone()),
+                Some(TransactionDirection::Incoming),
+                Some(self.unit.clone()),
+            )
+            .await?
+            .into_iter()
+            .filter(|transaction| {
+                transaction.status == TransactionStatus::Pending && transaction.quote_id.is_none()
+            })
+            .filter_map(|transaction| transaction.saga_id)
+            .collect();
+
+        for saga_id in saga_ids {
+            if self.localstore.get_saga(&saga_id).await?.is_some() {
+                continue;
+            }
+
+            // The proofs first, so that a failure is retried by the next recovery.
+            let undone = match self.compensate_receive(&saga_id).await {
+                Ok(()) => self.mark_transaction_failed(saga_id).await,
+                Err(e) => Err(e),
+            };
+            match undone {
+                Ok(()) => tracing::warn!("Undid abandoned receive {}", saga_id),
+                Err(e) => tracing::warn!(
+                    "Failed to undo abandoned receive {}: {}",
+                    saga_id,
+                    escape_log_value(&e)
+                ),
+            }
+        }
+
+        Ok(())
+    }
+
     /// Release proofs reserved by an operation that was abandoned.
     ///
     /// Operations store their saga before they reserve proofs, so the proofs
@@ -1078,9 +1171,7 @@ mod tests {
         use cdk_common::amount::{FeeAndAmounts, SplitTarget};
         use cdk_common::wallet::{SwapOperationData, SwapSagaState, TransactionStatus};
 
-        use crate::nuts::{
-            BlindSignature, CheckStateResponse, CurrencyUnit, PreMintSecrets, RestoreResponse,
-        };
+        use crate::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, RestoreResponse};
         use crate::Error;
 
         for (kind, repeated_amounts) in [
@@ -1191,9 +1282,7 @@ mod tests {
             }
             let stage_spent_inputs = || {
                 client.set_post_swap_response(Err(Error::TokenAlreadySpent));
-                client.set_check_state_response(Ok(CheckStateResponse {
-                    states: vec![(input.y, State::Spent).into()],
-                }));
+                client.set_proof_state(input.y, State::Spent);
             };
             db.add_saga(WalletSaga::new(
                 saga_id,
