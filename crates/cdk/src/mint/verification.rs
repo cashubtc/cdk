@@ -36,9 +36,8 @@ pub(crate) fn validate_custom_payment_method(method: &PaymentMethod) -> Result<(
 /// Verification result with typed amount
 ///
 /// Input verifications also carry the Y (`hash_to_curve(secret)`) of each
-/// input proof. The Ys can only be set from the proofs themselves, via
-/// [`Mint::verify_inputs`] or [`Verification::new`], so they are always in
-/// input order.
+/// input proof. The Ys come only from [`Mint::verify_inputs`], in input order.
+/// They are empty for outputs.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Verification {
     /// Verified amount with unit
@@ -48,7 +47,8 @@ pub struct Verification {
 
 impl Verification {
     /// Create an input verification, computing each input's Y in input order
-    pub fn new(amount: Amount<CurrencyUnit>, inputs: &Proofs) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(crate) fn new(amount: Amount<CurrencyUnit>, inputs: &Proofs) -> Result<Self, Error> {
         Ok(Self {
             amount,
             ys: inputs.ys()?,
@@ -58,11 +58,6 @@ impl Verification {
     /// Y values of the verified inputs, in input order. Empty for outputs.
     pub fn ys(&self) -> &[PublicKey] {
         &self.ys
-    }
-
-    /// Build from Ys the caller has already computed from the inputs, in order
-    pub(crate) fn from_parts(amount: Amount<CurrencyUnit>, ys: Vec<PublicKey>) -> Self {
-        Self { amount, ys }
     }
 
     /// Split into the amount and the input Ys
@@ -248,7 +243,10 @@ impl Mint {
 
         let amount = Amount::try_sum(outputs.iter().map(|o| o.amount))?.with_unit(unit);
 
-        Ok(Verification::from_parts(amount, Vec::new()))
+        Ok(Verification {
+            amount,
+            ys: Vec::new(),
+        })
     }
 
     /// Verifies inputs
@@ -316,7 +314,7 @@ impl Mint {
 
         self.verify_proofs(inputs.clone()).await?;
 
-        Ok(Verification::from_parts(amount, ys))
+        Ok(Verification { amount, ys })
     }
 
     /// Verify that inputs and outputs are valid and balanced
