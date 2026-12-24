@@ -286,6 +286,7 @@ onchain_backend = "fakewallet"
 # reserve_fee_min = 2        # Optional, defaults to 2 sats
 # allow_self_payment = true # Optional, defaults to true. Allow circular payments back to this LND node.
 # expose_private_channels = false  # Optional, defaults to false. Include private channel route hints in bolt11 invoices.
+#                                  # The hints disclose those channels and peers to anyone who sees the invoice.
 
 # [ldk_node]
 # fee_percent = 0.04         # Optional, defaults to 4%
