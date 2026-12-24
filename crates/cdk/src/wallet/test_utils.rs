@@ -1485,6 +1485,30 @@ pub enum GatedCall {
     KeysetWrite,
     /// The first `get_mint_keysets`.
     KeysetRead,
+    /// The first `get_incomplete_sagas`, after it has read the sagas.
+    SagaSnapshot,
+    /// The first `update_saga`.
+    SagaUpdate,
+    /// The first `reserve_proofs`.
+    ProofReservation,
+    /// The first `get_proofs_by_ys`.
+    ProofLookup,
+    /// No call is parked, but every `get_proofs_by_ys` fails.
+    FailingProofLookup,
+    /// The first `transition_proofs_state`.
+    ProofTransition,
+    /// The second `transition_proofs_state`.
+    SecondProofTransition,
+    /// No call is parked, but every `transition_proofs_state` fails.
+    FailingProofTransition,
+    /// The first `delete_saga`.
+    SagaDelete,
+    /// The first `get_transaction`.
+    TransactionRead,
+    /// The first `add_transaction`.
+    TransactionWrite,
+    /// The second `update_saga`.
+    SecondSagaUpdate,
 }
 
 /// Wallet database that parks one call, so a test can act inside its window: a
@@ -1499,6 +1523,8 @@ pub struct GatedWalletDatabase {
     /// caller can use.
     release: Option<Arc<Notify>>,
     gate_used: AtomicBool,
+    saga_updates: AtomicUsize,
+    proof_transitions: AtomicUsize,
     rejecting: AtomicBool,
     ops: Mutex<Vec<String>>,
     fail_add_keys_once: Mutex<Option<Id>>,
@@ -1512,6 +1538,8 @@ impl GatedWalletDatabase {
             suspended: Arc::new(Notify::new()),
             release: None,
             gate_used: AtomicBool::new(false),
+            saga_updates: AtomicUsize::new(0),
+            proof_transitions: AtomicUsize::new(0),
             rejecting: AtomicBool::new(false),
             ops: Mutex::new(Vec::new()),
             fail_add_keys_once: Mutex::new(None),
@@ -1674,6 +1702,10 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         &self,
         ys: Vec<PublicKey>,
     ) -> Result<Vec<ProofInfo>, database::Error> {
+        if self.gated == Some(GatedCall::FailingProofLookup) {
+            return Err(database::Error::Internal("injected failure".to_string()));
+        }
+        self.pass_gate(GatedCall::ProofLookup).await;
         self.inner.get_proofs_by_ys(ys).await
     }
 
@@ -1693,6 +1725,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<Transaction>, database::Error> {
+        self.pass_gate(GatedCall::TransactionRead).await;
         self.inner.get_transaction(transaction_id).await
     }
 
@@ -1723,7 +1756,27 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         self.inner.update_proofs_state(ys, state).await
     }
 
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<&Uuid>,
+        from: State,
+        to: State,
+    ) -> Result<usize, database::Error> {
+        if self.gated == Some(GatedCall::FailingProofTransition) {
+            return Err(database::Error::Internal("injected failure".to_string()));
+        }
+        self.pass_gate(GatedCall::ProofTransition).await;
+        if self.proof_transitions.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.pass_gate(GatedCall::SecondProofTransition).await;
+        }
+        self.inner
+            .transition_proofs_state(ys, operation_id, from, to)
+            .await
+    }
+
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), database::Error> {
+        self.pass_gate(GatedCall::TransactionWrite).await;
         self.inner.add_transaction(transaction).await
     }
 
@@ -1844,15 +1897,22 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
     }
 
     async fn update_saga(&self, saga: WalletSaga) -> Result<bool, database::Error> {
+        self.pass_gate(GatedCall::SagaUpdate).await;
+        if self.saga_updates.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.pass_gate(GatedCall::SecondSagaUpdate).await;
+        }
         self.inner.update_saga(saga).await
     }
 
     async fn delete_saga(&self, id: &Uuid) -> Result<(), database::Error> {
+        self.pass_gate(GatedCall::SagaDelete).await;
         self.inner.delete_saga(id).await
     }
 
     async fn get_incomplete_sagas(&self) -> Result<Vec<WalletSaga>, database::Error> {
-        self.inner.get_incomplete_sagas().await
+        let sagas = self.inner.get_incomplete_sagas().await;
+        self.pass_gate(GatedCall::SagaSnapshot).await;
+        sagas
     }
 
     async fn reserve_proofs(
@@ -1860,6 +1920,7 @@ impl WalletDatabase<database::Error> for GatedWalletDatabase {
         ys: Vec<PublicKey>,
         operation_id: &Uuid,
     ) -> Result<(), database::Error> {
+        self.pass_gate(GatedCall::ProofReservation).await;
         self.inner.reserve_proofs(ys, operation_id).await
     }
 

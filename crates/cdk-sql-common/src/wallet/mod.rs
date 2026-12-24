@@ -1000,6 +1000,53 @@ where
         Ok(())
     }
 
+    #[instrument(skip(self, ys))]
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<&uuid::Uuid>,
+        from: State,
+        to: State,
+    ) -> Result<usize, database::Error> {
+        if ys.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.pool.acquire().await?;
+        let ys = ys.iter().map(|y| y.to_bytes().to_vec()).collect();
+
+        let statement = match operation_id {
+            Some(operation_id) => query(
+                r#"
+                UPDATE proof
+                SET state = :to
+                WHERE y IN (:ys)
+                  AND state = :from
+                  AND used_by_operation = :operation_id
+                "#,
+            )?
+            .bind("operation_id", operation_id.to_string()),
+            None => query(
+                r#"
+                UPDATE proof
+                SET state = :to
+                WHERE y IN (:ys)
+                  AND state = :from
+                  AND used_by_operation IS NULL
+                "#,
+            )?,
+        };
+
+        let changed = statement
+            .bind_vec("ys", ys)?
+            .bind("from", from.to_string())
+            .bind("to", to.to_string())
+            .execute(&conn)
+            .await?;
+
+        Ok(changed)
+    }
+
     #[instrument(
         skip(self, transaction),
         fields(

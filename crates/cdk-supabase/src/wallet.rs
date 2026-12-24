@@ -1483,6 +1483,47 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         Ok(())
     }
 
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<&uuid::Uuid>,
+        from: State,
+        to: State,
+    ) -> Result<usize, DatabaseError> {
+        if ys.is_empty() {
+            return Ok(0);
+        }
+
+        let ys_str: Vec<String> = ys.iter().map(|y| hex::encode(y.to_bytes())).collect();
+        let owner = match operation_id {
+            Some(operation_id) => format!("eq.{}", url_encode(&operation_id.to_string())),
+            None => "is.null".to_string(),
+        };
+        // The conditions are part of the update, so the database checks them in
+        // the same statement that changes the rows.
+        let path = format!(
+            "rest/v1/proof?y=in.({})&state=eq.{}&used_by_operation={}",
+            ys_str.join(","),
+            url_encode(&from.to_string()),
+            owner
+        );
+
+        let (status, response_text) = self
+            .patch_request_returning(&path, &serde_json::json!({ "state": to.to_string() }))
+            .await?;
+
+        if !status.is_success() {
+            return Err(DatabaseError::Internal(format!(
+                "transition_proofs_state failed: HTTP {} - {}",
+                status, response_text
+            )));
+        }
+
+        let changed: Vec<serde_json::Value> = serde_json::from_str(&response_text)
+            .map_err(|e| DatabaseError::Internal(format!("transition_proofs_state: {e}")))?;
+        Ok(changed.len())
+    }
+
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), DatabaseError> {
         let item: TransactionTable = transaction.try_into()?;
         let (status, response_text) = self
