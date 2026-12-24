@@ -360,7 +360,7 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             )
             .await?;
 
-        let (mut pre_swap, counter_start, counter_end) = self
+        let created_swap = self
             .wallet
             .create_swap(
                 self.state_data.active_keyset_id,
@@ -370,6 +370,9 @@ impl<'a> ReceiveSaga<'a, Prepared> {
                 &fee_breakdown,
             )
             .await?;
+        let mut pre_swap = created_swap.pre_swap;
+        let counter_start = created_swap.counter_start;
+        let counter_end = created_swap.counter_end;
 
         // Determine if SigAll signing is needed
         let sig_flag = self.determine_sig_flag()?;

@@ -31,19 +31,20 @@
 //! | `[compensated]` | Swap rolled back, input proofs released back to wallet |
 //! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cdk_common::wallet::{
     KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
     WalletSagaState,
 };
 use tracing::instrument;
+use uuid::Uuid;
 
 use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::{nut10, Proofs, SpendingConditions, State};
+use crate::nuts::{Proofs, PublicKey, SpendingConditions, State};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
@@ -78,8 +79,25 @@ impl<'a> SwapSaga<'a, Initial> {
             state_data: Initial {
                 operation_id,
                 keyset_policy: Default::default(),
+                parent_operation_id: None,
             },
         }
+    }
+
+    /// Link this swap saga to a parent operation (e.g., a send preparation swap).
+    ///
+    /// When linked to a parent operation, the swap saga records `parent_operation_id`
+    /// in its persisted operation data, tags created send proofs with the parent's
+    /// operation ID, and leaves saga row deletion to the parent once the parent
+    /// finishes its own state transition.
+    pub fn with_parent_operation(mut self, parent_operation_id: Uuid) -> Self {
+        self.state_data.parent_operation_id = Some(parent_operation_id);
+        self
+    }
+
+    /// Operation ID assigned to this swap saga.
+    pub fn operation_id(&self) -> Uuid {
+        self.state_data.operation_id
     }
 
     /// Prepare the swap operation.
@@ -159,6 +177,10 @@ impl<'a> SwapSaga<'a, Initial> {
                 counter_start: None,
                 counter_end: None,
                 blinded_messages: None,
+                pre_mint_secrets: None,
+                send_blinded_secrets: None,
+                input_ys: Some(input_ys.clone()),
+                parent_operation_id: self.state_data.parent_operation_id,
             }),
         );
 
@@ -197,7 +219,7 @@ impl<'a> SwapSaga<'a, Initial> {
             }
         }
 
-        let (pre_swap, counter_start, counter_end) = match self
+        let created = match self
             .wallet
             .create_swap(
                 active_keyset_id,
@@ -236,8 +258,8 @@ impl<'a> SwapSaga<'a, Initial> {
         };
 
         if let OperationData::Swap(ref mut data) = saga.data {
-            data.counter_start = Some(counter_start);
-            data.counter_end = Some(counter_end);
+            data.counter_start = Some(created.counter_start);
+            data.counter_end = Some(created.counter_end);
         }
 
         Ok(SwapSaga {
@@ -248,7 +270,11 @@ impl<'a> SwapSaga<'a, Initial> {
                 send_amount,
                 input_ys,
                 spending_conditions,
-                pre_swap,
+                pre_swap: created.pre_swap,
+                proof_reservation,
+                parent_operation_id: self.state_data.parent_operation_id,
+                persisted_premints: created.persisted_premints,
+                send_blinded_secrets: created.send_blinded_secrets,
                 saga,
             },
         })
@@ -258,8 +284,10 @@ impl<'a> SwapSaga<'a, Initial> {
 impl<'a> SwapSaga<'a, Prepared> {
     /// Execute the swap operation.
     ///
-    /// Updates saga state for recovery, posts swap to mint, constructs new
-    /// proofs from response, updates database, and deletes saga record.
+    /// Updates saga state for recovery (persisting any non-deterministic
+    /// pre-mint secrets and send-output markers before contacting the mint),
+    /// posts swap to mint, constructs new proofs from response, updates
+    /// database, and deletes the saga record unless owned by a parent saga.
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<SwapSaga<'a, Finalized>, Error> {
         tracing::info!(
@@ -272,9 +300,17 @@ impl<'a> SwapSaga<'a, Prepared> {
         let operation_id = self.state_data.operation_id;
 
         let mut saga = self.state_data.saga.clone();
+        let (counter_start, counter_end) = match &saga.data {
+            OperationData::Swap(data) => (data.counter_start, data.counter_end),
+            _ => (None, None),
+        };
         saga.update_state(WalletSagaState::Swap(SwapSagaState::SwapRequested));
         if let OperationData::Swap(ref mut data) = saga.data {
             data.blinded_messages = Some(self.state_data.pre_swap.swap_request.outputs().clone());
+            data.pre_mint_secrets = (!self.state_data.persisted_premints.is_empty())
+                .then(|| self.state_data.persisted_premints.clone());
+            data.send_blinded_secrets = (!self.state_data.send_blinded_secrets.is_empty())
+                .then(|| self.state_data.send_blinded_secrets.clone());
         }
 
         if !self.wallet.localstore.update_saga(saga).await? {
@@ -291,7 +327,21 @@ impl<'a> SwapSaga<'a, Prepared> {
             Err(err) => {
                 if err.is_definitive_failure() {
                     tracing::error!("Failed to post swap request (definitive): {}", err);
-                    execute_compensations(&mut self.compensations).await?;
+                    match self.state_data.proof_reservation {
+                        ProofReservation::Reserve => {
+                            execute_compensations(&mut self.compensations).await?;
+                        }
+                        ProofReservation::Skip => {
+                            if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await
+                            {
+                                tracing::warn!(
+                                    "Failed to delete failed child swap saga {}: {}",
+                                    operation_id,
+                                    e
+                                );
+                            }
+                        }
+                    }
                 } else {
                     tracing::warn!("Failed to post swap request (ambiguous): {}.", err,);
                 }
@@ -320,131 +370,120 @@ impl<'a> SwapSaga<'a, Prepared> {
             &active_keys,
         )?;
 
-        let mut added_proofs = Vec::new();
-        let change_proofs;
-        let send_proofs;
-
-        let fee_and_amounts = self
-            .wallet
-            .get_keyset_fees_and_amounts_by_id(active_keyset_id)
-            .await?;
-
-        match self.state_data.send_amount {
-            Some(amount) => {
-                let (proofs_with_condition, proofs_without_condition): (Proofs, Proofs) =
-                    post_swap_proofs
-                        .into_iter()
-                        .partition(|p| nut10::Secret::try_from(&p.secret).is_ok());
-
-                let (mut proofs_to_send, proofs_to_keep) =
-                    match &self.state_data.spending_conditions {
-                        Some(_) => (proofs_with_condition, proofs_without_condition),
-                        None => {
-                            let mut all_proofs = proofs_without_condition;
-                            all_proofs.reverse();
-
-                            let mut proofs_to_send = Proofs::new();
-                            let mut proofs_to_keep = Proofs::new();
-                            // Match the denominations `create_swap` used for the
-                            // send outputs, not the change split target.
-                            let mut amount_split =
-                                amount.split_targeted(&SplitTarget::default(), &fee_and_amounts)?;
-
-                            for proof in all_proofs {
-                                if let Some(idx) =
-                                    amount_split.iter().position(|&a| a == proof.amount)
-                                {
-                                    proofs_to_send.push(proof);
-                                    amount_split.remove(idx);
-                                } else {
-                                    proofs_to_keep.push(proof);
-                                }
-                            }
-
-                            (proofs_to_send, proofs_to_keep)
-                        }
-                    };
-
-                if let Some(ephemeral_keys) = &self.state_data.pre_swap.p2bk_secret_keys {
-                    for (i, proof) in proofs_to_send.iter_mut().enumerate() {
-                        let e_key = if ephemeral_keys.len() == 1 {
-                            &ephemeral_keys[0]
-                        } else {
-                            &ephemeral_keys[i]
-                        };
-                        proof.p2pk_e = Some(e_key.public_key());
-                    }
-                }
-
-                let send_proofs_info = proofs_to_send
-                    .clone()
-                    .into_iter()
-                    .map(|proof| {
-                        ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())
-                    })
-                    .collect::<Result<Vec<ProofInfo>, _>>()?;
-                added_proofs = send_proofs_info;
-
-                change_proofs = proofs_to_keep;
-                send_proofs = Some(proofs_to_send);
-            }
-            None => {
-                change_proofs = post_swap_proofs;
-                send_proofs = None;
-            }
-        }
-
-        let keep_proofs = change_proofs
-            .into_iter()
-            .map(|proof| ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone()))
-            .collect::<Result<Vec<ProofInfo>, _>>()?;
-        added_proofs.extend(keep_proofs);
-        let derivation_by_secret: HashMap<&crate::secret::Secret, u32> = self
+        let p2pk_e_by_blinded_secret: HashMap<PublicKey, PublicKey> = self
             .state_data
-            .pre_swap
-            .pre_mint_secrets
-            .secrets
+            .persisted_premints
             .iter()
-            .filter_map(|premint| {
-                premint
-                    .derivation_index
-                    .map(|index| (&premint.secret, index))
+            .filter_map(|entry| {
+                entry
+                    .p2pk_e
+                    .map(|pk| (entry.pre_mint.blinded_message.blinded_secret, pk))
             })
             .collect();
-        for proof_info in &mut added_proofs {
-            proof_info.derivation_index =
-                derivation_by_secret.get(&proof_info.proof.secret).copied();
+
+        let send_blinded_set: HashSet<PublicKey> = self
+            .state_data
+            .send_blinded_secrets
+            .iter()
+            .copied()
+            .collect();
+
+        let mut added_proofs = Vec::new();
+        let mut send_proofs_vec = Proofs::new();
+
+        for (mut proof, premint) in post_swap_proofs
+            .into_iter()
+            .zip(self.state_data.pre_swap.pre_mint_secrets.secrets.iter())
+        {
+            let blinded_secret = premint.blinded_message.blinded_secret;
+            if let Some(ephemeral_pk) = p2pk_e_by_blinded_secret.get(&blinded_secret) {
+                proof.p2pk_e = Some(*ephemeral_pk);
+            }
+
+            let is_send =
+                self.state_data.send_amount.is_some() && send_blinded_set.contains(&blinded_secret);
+            let mut proof_info = if is_send {
+                send_proofs_vec.push(proof.clone());
+                let mut info =
+                    ProofInfo::new(proof, mint_url.clone(), State::Reserved, unit.clone())?;
+                info.used_by_operation = self.state_data.parent_operation_id;
+                info
+            } else {
+                ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone())?
+            };
+            proof_info.derivation_index = premint.derivation_index;
+            added_proofs.push(proof_info);
         }
 
-        // Add new proofs and mark input proofs as Spent (don't delete them)
-        self.wallet
-            .localstore
-            .update_proofs(added_proofs, vec![])
-            .await?;
-        self.wallet
-            .localstore
-            .update_proofs_state(self.state_data.input_ys.clone(), State::Spent)
-            .await?;
+        let send_proofs = self.state_data.send_amount.map(|_| send_proofs_vec);
 
-        clear_compensations(&mut self.compensations).await;
+        if self.state_data.parent_operation_id.is_some() {
+            let mut spent_inputs = self
+                .wallet
+                .localstore
+                .get_proofs_by_ys(self.state_data.input_ys.clone())
+                .await?;
+            for input in &mut spent_inputs {
+                input.state = State::Spent;
+                input.used_by_operation = None;
+            }
+            added_proofs.extend(spent_inputs);
+            self.wallet
+                .localstore
+                .update_proofs(added_proofs, vec![])
+                .await?;
+            clear_compensations(&mut self.compensations).await;
+        } else {
+            // Add new proofs and mark input proofs as Spent (don't delete them)
+            self.wallet
+                .localstore
+                .update_proofs(added_proofs, vec![])
+                .await?;
+            self.wallet
+                .localstore
+                .update_proofs_state(self.state_data.input_ys.clone(), State::Spent)
+                .await?;
 
-        if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await {
-            tracing::warn!(
-                "Failed to delete swap saga {}: {}. Will be cleaned up on recovery.",
-                operation_id,
-                e
-            );
+            clear_compensations(&mut self.compensations).await;
+
+            if let Err(e) = self.wallet.localstore.delete_saga(&operation_id).await {
+                tracing::warn!(
+                    "Failed to delete swap saga {}: {}. Will be cleaned up on recovery.",
+                    operation_id,
+                    e
+                );
+            }
         }
 
         Ok(SwapSaga {
             wallet: self.wallet,
             compensations: self.compensations,
-            state_data: Finalized { send_proofs },
+            state_data: Finalized {
+                operation_id,
+                send_proofs,
+                counter_start,
+                counter_end,
+            },
         })
     }
 }
 
 impl<'a> SwapSaga<'a, Finalized> {
+    /// Operation ID of this completed swap saga.
+    pub fn operation_id(&self) -> Uuid {
+        self.state_data.operation_id
+    }
+
+    /// Derivation counter start allocated for this swap.
+    pub fn counter_start(&self) -> Option<u32> {
+        self.state_data.counter_start
+    }
+
+    /// Derivation counter end allocated for this swap.
+    pub fn counter_end(&self) -> Option<u32> {
+        self.state_data.counter_end
+    }
+
     /// Consume the saga and return the send proofs
     pub fn into_send_proofs(self) -> Option<Proofs> {
         self.state_data.send_proofs

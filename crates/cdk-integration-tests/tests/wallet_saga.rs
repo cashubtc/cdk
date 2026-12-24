@@ -673,3 +673,599 @@ async fn test_send_with_swap_then_receive() -> Result<()> {
 
     Ok(())
 }
+
+// =============================================================================
+// Conditional Send Crash Recovery Tests (Fault-Injecting Mint Connector)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapFaultMode {
+    Normal,
+    /// Forward `post_swap` to the real mint and wait for commit, then withhold
+    /// the response with an ambiguous network error.
+    DropResponseAfterCommit,
+    /// Return an ambiguous network error before `post_swap` reaches the mint.
+    FailBeforeMint,
+}
+
+#[derive(Debug, Clone)]
+struct FaultInjectingMintConnector {
+    inner: std::sync::Arc<DirectMintConnection>,
+    mode: std::sync::Arc<std::sync::Mutex<SwapFaultMode>>,
+    swaps_committed_then_dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    restore_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FaultInjectingMintConnector {
+    fn new(mint: std::sync::Arc<cdk::Mint>, mode: SwapFaultMode) -> Self {
+        Self {
+            inner: std::sync::Arc::new(DirectMintConnection::new(mint)),
+            mode: std::sync::Arc::new(std::sync::Mutex::new(mode)),
+            swaps_committed_then_dropped: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                0,
+            )),
+            restore_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn set_mode(&self, mode: SwapFaultMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn swaps_committed_then_dropped(&self) -> usize {
+        self.swaps_committed_then_dropped
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn restore_calls(&self) -> usize {
+        self.restore_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl cdk::wallet::MintConnector for FaultInjectingMintConnector {
+    async fn resolve_dns_txt(&self, domain: &str) -> Result<Vec<String>, cdk::Error> {
+        self.inner.resolve_dns_txt(domain).await
+    }
+
+    async fn fetch_lnurl_pay_request(
+        &self,
+        url: &str,
+    ) -> Result<cdk::wallet::LnurlPayResponse, cdk::Error> {
+        self.inner.fetch_lnurl_pay_request(url).await
+    }
+
+    async fn fetch_lnurl_invoice(
+        &self,
+        url: &str,
+    ) -> Result<cdk::wallet::LnurlPayInvoiceResponse, cdk::Error> {
+        self.inner.fetch_lnurl_invoice(url).await
+    }
+
+    async fn get_mint_keys(&self) -> Result<Vec<cdk::nuts::KeySet>, cdk::Error> {
+        self.inner.get_mint_keys().await
+    }
+
+    async fn get_mint_keyset(
+        &self,
+        keyset_id: cdk::nuts::Id,
+    ) -> Result<cdk::nuts::KeySet, cdk::Error> {
+        self.inner.get_mint_keyset(keyset_id).await
+    }
+
+    async fn get_mint_keysets(&self) -> Result<cdk::nuts::KeysetResponse, cdk::Error> {
+        self.inner.get_mint_keysets().await
+    }
+
+    async fn post_mint_quote(
+        &self,
+        request: cdk_common::MintQuoteRequest,
+    ) -> Result<cdk_common::MintQuoteResponse<String>, cdk::Error> {
+        self.inner.post_mint_quote(request).await
+    }
+
+    async fn get_mint_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<cdk_common::MintQuoteResponse<String>, cdk::Error> {
+        self.inner.get_mint_quote_status(method, quote_id).await
+    }
+
+    async fn post_mint(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::MintRequest<String>,
+    ) -> Result<cdk::nuts::MintResponse, cdk::Error> {
+        self.inner.post_mint(method, request).await
+    }
+
+    async fn post_batch_check_mint_quote_status(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::BatchCheckMintQuoteRequest<String>,
+    ) -> Result<Vec<cdk_common::MintQuoteResponse<String>>, cdk::Error> {
+        self.inner
+            .post_batch_check_mint_quote_status(method, request)
+            .await
+    }
+
+    async fn post_batch_mint(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::BatchMintRequest<String>,
+    ) -> Result<cdk::nuts::MintResponse, cdk::Error> {
+        self.inner.post_batch_mint(method, request).await
+    }
+
+    async fn post_melt_quote(
+        &self,
+        request: cdk_common::MeltQuoteRequest,
+    ) -> Result<cdk_common::MeltQuoteCreateResponse<String>, cdk::Error> {
+        self.inner.post_melt_quote(request).await
+    }
+
+    async fn get_melt_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<cdk_common::MeltQuoteResponse<String>, cdk::Error> {
+        self.inner.get_melt_quote_status(method, quote_id).await
+    }
+
+    async fn post_melt(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::MeltRequest<String>,
+    ) -> Result<cdk_common::MeltQuoteResponse<String>, cdk::Error> {
+        self.inner.post_melt(method, request).await
+    }
+
+    async fn post_swap(
+        &self,
+        request: cdk::nuts::SwapRequest,
+    ) -> Result<cdk::nuts::SwapResponse, cdk::Error> {
+        let mode = *self.mode.lock().unwrap();
+        match mode {
+            SwapFaultMode::Normal => self.inner.post_swap(request).await,
+            SwapFaultMode::DropResponseAfterCommit => {
+                // Forward to the real mint so the swap commits atomically, then drop the response.
+                let _committed = self.inner.post_swap(request).await?;
+                self.swaps_committed_then_dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(cdk::Error::Custom(
+                    "simulated dropped swap response after mint commit".to_string(),
+                ))
+            }
+            SwapFaultMode::FailBeforeMint => Err(cdk::Error::Custom(
+                "simulated network failure before swap reached mint".to_string(),
+            )),
+        }
+    }
+
+    async fn get_mint_info(&self) -> Result<cdk::nuts::MintInfo, cdk::Error> {
+        self.inner.get_mint_info().await
+    }
+
+    async fn post_check_state(
+        &self,
+        request: cdk::nuts::CheckStateRequest,
+    ) -> Result<cdk::nuts::CheckStateResponse, cdk::Error> {
+        self.inner.post_check_state(request).await
+    }
+
+    async fn post_restore(
+        &self,
+        request: cdk::nuts::RestoreRequest,
+    ) -> Result<cdk::nuts::RestoreResponse, cdk::Error> {
+        self.restore_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.post_restore(request).await
+    }
+
+    async fn get_auth_wallet(&self) -> Option<cdk::wallet::AuthWallet> {
+        self.inner.get_auth_wallet().await
+    }
+
+    async fn set_auth_wallet(&self, wallet: Option<cdk::wallet::AuthWallet>) {
+        self.inner.set_auth_wallet(wallet).await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PersistentStoreKind {
+    Redb,
+    Sqlite,
+}
+
+async fn open_persistent_store(
+    kind: PersistentStoreKind,
+    dir: &std::path::Path,
+) -> Result<
+    std::sync::Arc<dyn cdk::cdk_database::WalletDatabase<cdk::cdk_database::Error> + Send + Sync>,
+> {
+    match kind {
+        PersistentStoreKind::Redb => {
+            let db = cdk_redb::WalletRedbDatabase::new(&dir.join("wallet.redb"))?;
+            Ok(std::sync::Arc::new(db))
+        }
+        PersistentStoreKind::Sqlite => {
+            let db =
+                cdk_sqlite::WalletSqliteDatabase::new(dir.join("wallet.sqlite").to_str().unwrap())
+                    .await?;
+            Ok(std::sync::Arc::new(db))
+        }
+    }
+}
+
+async fn run_conditional_send_recovery_after_dropped_swap_response(
+    store_kind: PersistentStoreKind,
+    conditions: cdk::nuts::SpendingConditions,
+    use_p2bk: bool,
+    receive_options: cdk::wallet::ReceiveOptions,
+) -> Result<()> {
+    use bip39::Mnemonic;
+    use cdk::nuts::{CurrencyUnit, State};
+    use cdk::wallet::WalletBuilder;
+    use cdk_common::wallet::{
+        OperationData, SendSagaState, TransactionDirection, TransactionStatus, WalletSagaState,
+    };
+
+    setup_tracing();
+    let mint = create_and_start_in_memory_test_mint().await?;
+    let mint_url: cdk::mint_url::MintUrl = mint
+        .mint_info()
+        .await?
+        .urls
+        .as_ref()
+        .unwrap()
+        .first()
+        .unwrap()
+        .parse()?;
+
+    let sender_seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let receiver_seed = Mnemonic::generate(12)?.to_seed_normalized("");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cdk-conditional-send-recovery-{:?}-{}",
+        store_kind,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir)?;
+
+    let send_op_id;
+    {
+        let sender_db = open_persistent_store(store_kind, &temp_dir).await?;
+        let connector =
+            FaultInjectingMintConnector::new(std::sync::Arc::clone(&mint), SwapFaultMode::Normal);
+        let sender = WalletBuilder::new()
+            .mint_url(mint_url.clone())
+            .unit(CurrencyUnit::Sat)
+            .localstore(sender_db.clone())
+            .seed(sender_seed)
+            .client(connector.clone())
+            .use_http_subscription()
+            .build()?;
+
+        fund_wallet(&sender, 100, None).await?;
+        assert_eq!(sender.total_balance().await?, Amount::from(100));
+
+        // Arm fault injection so the preparation swap commits at the mint and drops the response.
+        connector.set_mode(SwapFaultMode::DropResponseAfterCommit);
+
+        let prepared = sender
+            .prepare_send(
+                Amount::from(10),
+                SendOptions {
+                    conditions: Some(conditions),
+                    include_fee: true,
+                    use_p2bk,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        send_op_id = prepared.operation_id();
+
+        let confirm_result = prepared.confirm(None).await;
+        assert!(
+            confirm_result.is_err(),
+            "confirm must fail when swap response is withheld"
+        );
+        assert_eq!(
+            connector.swaps_committed_then_dropped(),
+            1,
+            "preparation swap must have committed on the mint"
+        );
+
+        // Both parent send saga (ProofsReserved) and child swap saga (SwapRequested)
+        // must be persisted before restart.
+        let incomplete_before = sender_db.get_incomplete_sagas().await?;
+        assert_eq!(incomplete_before.len(), 2);
+    }
+
+    // Reopen fresh wallet instance from persistent storage with a normal connector.
+    let reopened_db = open_persistent_store(store_kind, &temp_dir).await?;
+    let recovery_connector =
+        FaultInjectingMintConnector::new(std::sync::Arc::clone(&mint), SwapFaultMode::Normal);
+    let reopened_sender = WalletBuilder::new()
+        .mint_url(mint_url.clone())
+        .unit(CurrencyUnit::Sat)
+        .localstore(reopened_db.clone())
+        .seed(sender_seed)
+        .client(recovery_connector.clone())
+        .use_http_subscription()
+        .build()?;
+
+    let report = reopened_sender.recover_incomplete_sagas().await?;
+    assert_eq!(report.recovered, 1);
+    assert_eq!(report.compensated, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+    assert!(
+        recovery_connector.restore_calls() >= 1,
+        "recovery should restore blind signatures via NUT-09 /v1/restore"
+    );
+
+    // Sender unspent balance must reflect the 90 sat change on a zero-fee mint.
+    assert_eq!(reopened_sender.total_balance().await?, Amount::from(90));
+
+    // Only the parent send saga should remain, transitioned to TokenCreated (pending redemption).
+    // The child swap saga (with persisted pre-mint secrets) must be deleted.
+    let incomplete_after = reopened_db.get_incomplete_sagas().await?;
+    assert_eq!(incomplete_after.len(), 1);
+    let send_saga = &incomplete_after[0];
+    assert_eq!(send_saga.id, send_op_id);
+    assert_eq!(
+        send_saga.state,
+        WalletSagaState::Send(SendSagaState::TokenCreated)
+    );
+    assert_eq!(reopened_sender.get_pending_sends().await?, vec![send_op_id]);
+
+    let (token_str, send_proofs) = match &send_saga.data {
+        OperationData::Send(data) => (
+            data.token
+                .clone()
+                .expect("recovered send saga must contain outgoing token"),
+            data.proofs
+                .clone()
+                .expect("recovered send saga must contain outgoing proofs"),
+        ),
+        other => panic!("expected Send operation data, got {other:?}"),
+    };
+    assert_eq!(send_proofs.total_amount()?, Amount::from(10));
+
+    // Outgoing proofs must be PendingSpent owned by the send saga; change proofs must be Unspent with no owner.
+    let send_proof_infos = reopened_db.get_proofs_by_ys(send_proofs.ys()?).await?;
+    assert_eq!(send_proof_infos.len(), send_proofs.len());
+    for info in &send_proof_infos {
+        assert_eq!(info.state, State::PendingSpent);
+        assert_eq!(info.used_by_operation, Some(send_op_id));
+    }
+
+    let change_infos = reopened_db
+        .get_proofs(None, None, Some(vec![State::Unspent]), None)
+        .await?;
+    assert_eq!(
+        Amount::try_sum(change_infos.iter().map(|p| p.proof.amount))?,
+        Amount::from(90)
+    );
+    for info in &change_infos {
+        assert_eq!(info.used_by_operation, None);
+    }
+
+    // Outgoing transaction must exist and remain Pending before recipient redeems.
+    let outgoing_txs = reopened_sender
+        .list_transactions(Some(TransactionDirection::Outgoing))
+        .await?;
+    assert_eq!(outgoing_txs.len(), 1);
+    assert_eq!(outgoing_txs[0].saga_id, Some(send_op_id));
+    assert_eq!(outgoing_txs[0].amount, Amount::from(10));
+    assert_eq!(outgoing_txs[0].status, TransactionStatus::Pending);
+
+    // Recipient wallet redeems the recovered token for 10 sats.
+    let receiver_db = std::sync::Arc::new(cdk_sqlite::wallet::memory::empty().await?);
+    let receiver = WalletBuilder::new()
+        .mint_url(mint_url)
+        .unit(CurrencyUnit::Sat)
+        .localstore(receiver_db)
+        .seed(receiver_seed)
+        .client(DirectMintConnection::new(std::sync::Arc::clone(&mint)))
+        .use_http_subscription()
+        .build()?;
+
+    let received = receiver.receive(&token_str, receive_options).await?;
+    assert_eq!(received, Amount::from(10));
+    assert_eq!(receiver.total_balance().await?, Amount::from(10));
+
+    // Subsequent recovery settles the now-spent outgoing send saga and marks the transaction Completed.
+    let settle_report = reopened_sender.recover_incomplete_sagas().await?;
+    assert_eq!(settle_report.recovered, 1);
+    assert_eq!(settle_report.failed, 0);
+    assert!(reopened_db.get_incomplete_sagas().await?.is_empty());
+    assert!(reopened_sender.get_pending_sends().await?.is_empty());
+    assert_eq!(reopened_sender.total_balance().await?, Amount::from(90));
+
+    let settled_txs = reopened_sender
+        .list_transactions(Some(TransactionDirection::Outgoing))
+        .await?;
+    assert_eq!(settled_txs.len(), 1);
+    assert_eq!(settled_txs[0].status, TransactionStatus::Completed);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_p2pk_send_recovery_after_dropped_swap_response_redb() -> Result<()> {
+    use cdk::nuts::{SecretKey, SpendingConditions};
+    use cdk::wallet::ReceiveOptions;
+
+    let receiver_sk = SecretKey::generate();
+    let conditions = SpendingConditions::new_p2pk(receiver_sk.public_key(), None);
+    let receive_options = ReceiveOptions {
+        p2pk_signing_keys: vec![receiver_sk],
+        ..Default::default()
+    };
+
+    run_conditional_send_recovery_after_dropped_swap_response(
+        PersistentStoreKind::Redb,
+        conditions,
+        false,
+        receive_options,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_p2pk_send_recovery_after_dropped_swap_response_sqlite() -> Result<()> {
+    use cdk::nuts::{SecretKey, SpendingConditions};
+    use cdk::wallet::ReceiveOptions;
+
+    let receiver_sk = SecretKey::generate();
+    let conditions = SpendingConditions::new_p2pk(receiver_sk.public_key(), None);
+    let receive_options = ReceiveOptions {
+        p2pk_signing_keys: vec![receiver_sk],
+        ..Default::default()
+    };
+
+    run_conditional_send_recovery_after_dropped_swap_response(
+        PersistentStoreKind::Sqlite,
+        conditions,
+        false,
+        receive_options,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_htlc_send_recovery_after_dropped_swap_response_sqlite() -> Result<()> {
+    use cdk::nuts::SpendingConditions;
+    use cdk::wallet::ReceiveOptions;
+
+    let preimage = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let conditions = SpendingConditions::new_htlc(preimage.to_string(), None)?;
+    let receive_options = ReceiveOptions {
+        preimages: vec![preimage.to_string()],
+        ..Default::default()
+    };
+
+    run_conditional_send_recovery_after_dropped_swap_response(
+        PersistentStoreKind::Sqlite,
+        conditions,
+        false,
+        receive_options,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_p2bk_send_recovery_after_dropped_swap_response_redb() -> Result<()> {
+    use cdk::nuts::{SecretKey, SpendingConditions};
+    use cdk::wallet::ReceiveOptions;
+
+    let receiver_sk = SecretKey::generate();
+    let conditions = SpendingConditions::new_p2pk(receiver_sk.public_key(), None);
+    let receive_options = ReceiveOptions {
+        p2pk_signing_keys: vec![receiver_sk],
+        ..Default::default()
+    };
+
+    run_conditional_send_recovery_after_dropped_swap_response(
+        PersistentStoreKind::Redb,
+        conditions,
+        true,
+        receive_options,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_p2pk_send_recovery_compensates_when_swap_fails_before_mint() -> Result<()> {
+    use bip39::Mnemonic;
+    use cdk::nuts::{CurrencyUnit, SecretKey, SpendingConditions};
+    use cdk::wallet::WalletBuilder;
+    use cdk_common::wallet::TransactionDirection;
+
+    setup_tracing();
+    let mint = create_and_start_in_memory_test_mint().await?;
+    let mint_url: cdk::mint_url::MintUrl = mint
+        .mint_info()
+        .await?
+        .urls
+        .as_ref()
+        .unwrap()
+        .first()
+        .unwrap()
+        .parse()?;
+
+    let sender_seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let receiver_sk = SecretKey::generate();
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cdk-conditional-send-uncommitted-redb-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir)?;
+
+    {
+        let sender_db = open_persistent_store(PersistentStoreKind::Redb, &temp_dir).await?;
+        let connector =
+            FaultInjectingMintConnector::new(std::sync::Arc::clone(&mint), SwapFaultMode::Normal);
+        let sender = WalletBuilder::new()
+            .mint_url(mint_url.clone())
+            .unit(CurrencyUnit::Sat)
+            .localstore(sender_db)
+            .seed(sender_seed)
+            .client(connector.clone())
+            .use_http_subscription()
+            .build()?;
+
+        fund_wallet(&sender, 100, None).await?;
+        assert_eq!(sender.total_balance().await?, Amount::from(100));
+
+        // Fail post_swap before it ever reaches the mint (inputs stay Unspent at mint).
+        connector.set_mode(SwapFaultMode::FailBeforeMint);
+
+        let prepared = sender
+            .prepare_send(
+                Amount::from(10),
+                SendOptions {
+                    conditions: Some(SpendingConditions::new_p2pk(receiver_sk.public_key(), None)),
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        assert!(prepared.confirm(None).await.is_err());
+    }
+
+    // Reopen wallet from persistent storage with a working connector and recover.
+    let reopened_db = open_persistent_store(PersistentStoreKind::Redb, &temp_dir).await?;
+    let reopened_sender = WalletBuilder::new()
+        .mint_url(mint_url)
+        .unit(CurrencyUnit::Sat)
+        .localstore(reopened_db.clone())
+        .seed(sender_seed)
+        .client(DirectMintConnection::new(std::sync::Arc::clone(&mint)))
+        .use_http_subscription()
+        .build()?;
+
+    let report = reopened_sender.recover_incomplete_sagas().await?;
+    assert_eq!(report.compensated, 1);
+    assert_eq!(report.recovered, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+
+    // Full 100-sat balance must be restored with no leftover sagas or pending transactions.
+    assert_eq!(reopened_sender.total_balance().await?, Amount::from(100));
+    assert!(reopened_db.get_incomplete_sagas().await?.is_empty());
+    assert!(reopened_sender.get_pending_sends().await?.is_empty());
+    assert!(reopened_sender
+        .list_transactions(Some(TransactionDirection::Outgoing))
+        .await?
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
