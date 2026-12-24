@@ -5,11 +5,23 @@ CDK onchain payment backend using [BDK (Bitcoin Development Kit)](https://bitcoi
 ## Features
 
 - On-chain Bitcoin payments (receive and send)
-- BIP84 (Native SegWit) key derivation from a BIP39 mnemonic
+- BIP84 (Native SegWit) or Hashcover BIP 360 P2MR (`mr({pk_mr(...),pk_mr(shrincs(...))})`) key derivation from a BIP39 mnemonic
+- Operator-selectable **stateful** (compact FXMSS, store-then-sign counter in the BDK `KVStore`) or **stateless** (5,777-byte SLH-DSA) SHRINCS post-quantum signatures on Hashcover SHRINCSnet (`hashcover.space`)
+- Mode-aware fee estimation (stateful vs stateless SHRINCS witness weights and 43-vB P2MR change outputs)
+- Anti-rollback detection via `p2mr::highest_used_counter` and local Hashcover spend verification (`p2mr::verify_finalized_psbt_input`)
 - SQLite-backed wallet persistence via BDK
 - Blockchain sync via Bitcoin Core RPC, Electrum, or Esplora
 - Confirmation tracking for incoming and outgoing transactions
 - Pending transaction persistence via KV store
+
+## Hashcover P2MR & SHRINCS (Experimental)
+
+`cdk-bdk` uses [`SatoshiPortal/bdk-hashcover`](https://github.com/SatoshiPortal/bdk-hashcover) to support BIP 360 Pay-to-Merkle-Root outputs (`tb1z…` / `bcrt1z…`) with `OP_CHECKSHRINCS` under Hashcover's rules.
+
+- **SHRINCSnet endpoints:** Electrum `ssl://hashcover.space:50002`, Esplora `https://hashcover.space/api` (`Network::Signet`).
+- **Signing modes:** Select `ShrincsSigningMode::Stateful` (compact signatures, defaults to `balanced(10)` = 1,024 signatures at 691 bytes each) or `ShrincsSigningMode::Stateless` (5,777-byte signatures, no mutable state).
+- **State safety:** In stateful mode, counters are persisted durably before signing in the mint database's `KVStore` (`bdk/shrincs_state`) using atomic compare-and-swap (`kv_write_if_absent` / `kv_write_if_equals`), and startup outgoing signing waits for an initial chain sync + on-chain counter check (`p2mr::highest_used_counter`). Never restore the mint database from an older backup and resume stateful signing on the same key; when restoring from a backup or mnemonic alone, switch to `ShrincsSigningMode::Stateless` or rotate keys.
+- **Experimental warning:** SHRINCS has no published security proof yet and `bdk_shrincs` is unaudited. Do not use for real mainnet funds.
 
 ## Chain Sources
 

@@ -1,9 +1,170 @@
+use core::fmt;
 use std::time::Duration;
 
+use bdk_wallet::shrincs::Structure;
 use serde::{Deserialize, Serialize};
 
 /// Default average Bitcoin block interval used for delayed batch deadlines.
 pub const DEFAULT_TARGET_BLOCK_TIME_SECS: u64 = 600;
+
+/// Default FXMSS tree depth for balanced SHRINCS wallets (2^10 = 1,024 stateful signatures).
+pub const DEFAULT_SHRINCS_TREE_DEPTH: u8 = 10;
+
+/// Maximum supported balanced FXMSS tree depth (`bdk_shrincs::DEFAULT_MAX_LEAVES = 2^16`).
+pub const MAX_BALANCED_SHRINCS_TREE_DEPTH: u8 = 16;
+
+/// Operator-selected SHRINCS signing path for P2MR wallets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShrincsSigningMode {
+    /// Compact FXMSS stateful signatures (548–4,619 bytes), persisted via a
+    /// store-then-sign counter in the BDK KV store.
+    Stateful,
+    /// Stateless SLH-DSA signatures (5,777 bytes), requiring no mutable state.
+    Stateless,
+}
+
+impl ShrincsSigningMode {
+    /// Parse a signing mode from a configuration string.
+    pub fn from_config_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stateful" => Some(Self::Stateful),
+            "stateless" => Some(Self::Stateless),
+            _ => None,
+        }
+    }
+
+    /// Stable configuration name for this signing mode.
+    pub fn config_name(self) -> &'static str {
+        match self {
+            Self::Stateful => "stateful",
+            Self::Stateless => "stateless",
+        }
+    }
+}
+
+impl fmt::Display for ShrincsSigningMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.config_name())
+    }
+}
+
+/// FXMSS stateful tree shape for a SHRINCS keypair.
+///
+/// The tree shape and depth are committed to inside the 48-byte SHRINCS public
+/// key (`sf_root`), so they are immutable for an existing wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShrincsTreeShape {
+    /// Balanced tree (BXMSS): constant signature size, `2^depth` capacity.
+    #[default]
+    Balanced,
+    /// Unbalanced tree (UXMSS): smallest first signatures (548B), `depth + 1` capacity.
+    Unbalanced,
+}
+
+impl ShrincsTreeShape {
+    /// Parse a tree shape from a configuration string.
+    pub fn from_config_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(Self::Balanced),
+            "unbalanced" => Some(Self::Unbalanced),
+            _ => None,
+        }
+    }
+
+    /// Stable configuration name for this tree shape.
+    pub fn config_name(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Unbalanced => "unbalanced",
+        }
+    }
+}
+
+impl fmt::Display for ShrincsTreeShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.config_name())
+    }
+}
+
+/// Configuration for Hashcover BIP 360 P2MR wallets with SHRINCS signing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShrincsConfig {
+    /// Whether spends use the stateful FXMSS path or the stateless SLH-DSA path.
+    pub signing_mode: ShrincsSigningMode,
+    /// Shape of the FXMSS stateful tree committed in the SHRINCS public key.
+    pub tree_shape: ShrincsTreeShape,
+    /// Depth of the FXMSS stateful tree (`1..=16` for balanced, `1..=255` for unbalanced).
+    pub tree_depth: u8,
+    /// When `signing_mode` is `Stateful`, whether exhausting the stateful counter
+    /// automatically falls back to stateless signatures (5,777 bytes) instead of failing spends.
+    pub fallback_to_stateless_on_exhaustion: bool,
+}
+
+impl ShrincsConfig {
+    /// Create a P2MR SHRINCS config with recommended defaults (`balanced(10)` and
+    /// automatic stateless fallback on exhaustion).
+    pub fn new(signing_mode: ShrincsSigningMode) -> Self {
+        Self {
+            signing_mode,
+            tree_shape: ShrincsTreeShape::Balanced,
+            tree_depth: DEFAULT_SHRINCS_TREE_DEPTH,
+            fallback_to_stateless_on_exhaustion: true,
+        }
+    }
+
+    /// Build and validate the `bdk_wallet::shrincs::Structure` for this config.
+    pub fn structure(&self) -> Result<Structure, String> {
+        if self.tree_depth == 0 {
+            return Err("BDK shrincs.tree_depth must be >= 1".to_string());
+        }
+
+        match self.tree_shape {
+            ShrincsTreeShape::Balanced => {
+                if self.tree_depth > MAX_BALANCED_SHRINCS_TREE_DEPTH {
+                    return Err(format!(
+                        "BDK shrincs.tree_depth {} exceeds maximum {} for balanced trees",
+                        self.tree_depth, MAX_BALANCED_SHRINCS_TREE_DEPTH
+                    ));
+                }
+                Structure::balanced(self.tree_depth).map_err(|e| e.to_string())
+            }
+            ShrincsTreeShape::Unbalanced => Ok(Structure::unbalanced(self.tree_depth)),
+        }
+    }
+
+    /// Validate SHRINCS configuration invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        self.structure().map(|_| ())
+    }
+}
+
+/// Wallet descriptor and signing scheme selection for [`crate::CdkBdk`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WalletDescriptorConfig {
+    /// Legacy BIP 84 Native SegWit (`wpkh(...)`) wallet.
+    #[default]
+    Bip84,
+    /// Hashcover BIP 360 Pay-to-Merkle-Root (`mr({pk_mr(...),pk_mr(shrincs(...))})`)
+    /// wallet spending via SHRINCS (`OP_CHECKSHRINCS`).
+    P2mr(ShrincsConfig),
+}
+
+impl WalletDescriptorConfig {
+    /// Validate descriptor configuration invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Bip84 => Ok(()),
+            Self::P2mr(config) => config.validate(),
+        }
+    }
+
+    /// Returns `true` when configured for Hashcover P2MR + SHRINCS.
+    pub fn is_p2mr(&self) -> bool {
+        matches!(self, Self::P2mr(_))
+    }
+}
 
 /// Configuration for BDK fee estimation.
 ///

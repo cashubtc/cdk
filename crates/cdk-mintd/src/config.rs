@@ -416,6 +416,37 @@ impl Default for BatchConfig {
 }
 
 #[cfg(feature = "bdk")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BdkShrincsConfig {
+    /// SHRINCS signing path: `"stateful"` or `"stateless"`.
+    /// Must be explicitly configured by the operator when using P2MR.
+    #[serde(default)]
+    pub signing_mode: Option<String>,
+    /// FXMSS stateful tree shape: `"balanced"` (default) or `"unbalanced"`.
+    #[serde(default = "default_bdk_shrincs_tree_shape")]
+    pub tree_shape: String,
+    /// FXMSS stateful tree depth (default 10; balanced: 1..=16, unbalanced: 1..=255).
+    #[serde(default = "default_bdk_shrincs_tree_depth")]
+    pub tree_depth: u8,
+    /// Whether stateful exhaustion automatically falls back to stateless
+    /// signatures (5,777 bytes) instead of failing outgoing melts.
+    #[serde(default = "default_bdk_shrincs_fallback_on_exhaustion")]
+    pub fallback_to_stateless_on_exhaustion: bool,
+}
+
+#[cfg(feature = "bdk")]
+impl Default for BdkShrincsConfig {
+    fn default() -> Self {
+        Self {
+            signing_mode: None,
+            tree_shape: default_bdk_shrincs_tree_shape(),
+            tree_depth: default_bdk_shrincs_tree_depth(),
+            fallback_to_stateless_on_exhaustion: default_bdk_shrincs_fallback_on_exhaustion(),
+        }
+    }
+}
+
+#[cfg(feature = "bdk")]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Bdk {
     /// Fee percentage (e.g., 0.02 for 2%)
@@ -424,8 +455,15 @@ pub struct Bdk {
     /// Minimum reserve fee
     #[serde(default = "default_reserve_fee_min")]
     pub reserve_fee_min: Amount,
-    /// Bitcoin network (mainnet, testnet, signet, regtest)
+    /// Bitcoin network (mainnet, testnet, signet, shrincsnet, regtest)
     pub network: Option<String>,
+    /// Wallet descriptor type ("bip84" or "p2mr"). Defaults to "bip84", or
+    /// automatically "p2mr" when `network = "shrincsnet"` or `[bdk.shrincs]` is set.
+    #[serde(default)]
+    pub descriptor_type: Option<String>,
+    /// Hashcover BIP 360 P2MR / SHRINCS signing configuration.
+    #[serde(default)]
+    pub shrincs: Option<BdkShrincsConfig>,
     /// Chain source type ("esplora", "electrum", or "bitcoinrpc"; defaults to "bitcoinrpc")
     pub chain_source_type: Option<String>,
     /// Esplora URL (when chain_source_type = "esplora")
@@ -487,6 +525,8 @@ impl fmt::Debug for Bdk {
             .field("fee_percent", &self.fee_percent)
             .field("reserve_fee_min", &self.reserve_fee_min)
             .field("network", &self.network)
+            .field("descriptor_type", &self.descriptor_type)
+            .field("shrincs", &self.shrincs)
             .field("chain_source_type", &self.chain_source_type)
             .field(
                 "esplora_url",
@@ -520,6 +560,8 @@ impl Default for Bdk {
             fee_percent: default_fee_percent(),
             reserve_fee_min: default_reserve_fee_min(),
             network: None,
+            descriptor_type: None,
+            shrincs: None,
             chain_source_type: None,
             esplora_url: None,
             esplora_parallel_requests: default_bdk_esplora_parallel_requests(),
@@ -542,6 +584,74 @@ impl Default for Bdk {
 
 #[cfg(feature = "bdk")]
 impl Bdk {
+    /// Resolve and validate the BDK wallet descriptor configuration (BIP 84 vs
+    /// Hashcover BIP 360 P2MR with stateful/stateless SHRINCS).
+    pub fn descriptor_config(&self) -> Result<cdk_bdk::WalletDescriptorConfig, String> {
+        let is_shrincsnet = self
+            .network
+            .as_deref()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("shrincsnet"));
+
+        let use_p2mr = match self.descriptor_type.as_deref() {
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "bip84" => {
+                    if self.shrincs.is_some() {
+                        return Err(
+                            "BDK [bdk.shrincs] cannot be configured when descriptor_type is 'bip84'"
+                                .to_string(),
+                        );
+                    }
+                    false
+                }
+                "p2mr" => true,
+                other => {
+                    return Err(format!(
+                        "Unknown BDK descriptor_type '{other}'; expected bip84 or p2mr"
+                    ));
+                }
+            },
+            None => self.shrincs.is_some() || is_shrincsnet,
+        };
+
+        if !use_p2mr {
+            return Ok(cdk_bdk::WalletDescriptorConfig::Bip84);
+        }
+
+        let shrincs = self.shrincs.as_ref().ok_or_else(|| {
+            "BDK [bdk.shrincs] with signing_mode ('stateful' or 'stateless') must be set for P2MR wallets"
+                .to_string()
+        })?;
+
+        let signing_mode_str = shrincs.signing_mode.as_deref().ok_or_else(|| {
+            "BDK shrincs.signing_mode must be set to 'stateful' or 'stateless' for P2MR wallets"
+                .to_string()
+        })?;
+        let signing_mode =
+            cdk_bdk::ShrincsSigningMode::from_config_name(signing_mode_str).ok_or_else(|| {
+                format!(
+                    "Unknown BDK shrincs.signing_mode '{signing_mode_str}'; expected stateful or stateless"
+                )
+            })?;
+
+        let tree_shape = cdk_bdk::ShrincsTreeShape::from_config_name(&shrincs.tree_shape)
+            .ok_or_else(|| {
+                format!(
+                    "Unknown BDK shrincs.tree_shape '{}'; expected balanced or unbalanced",
+                    shrincs.tree_shape
+                )
+            })?;
+
+        let config = cdk_bdk::ShrincsConfig {
+            signing_mode,
+            tree_shape,
+            tree_depth: shrincs.tree_depth,
+            fallback_to_stateless_on_exhaustion: shrincs.fallback_to_stateless_on_exhaustion,
+        };
+        config.validate()?;
+
+        Ok(cdk_bdk::WalletDescriptorConfig::P2mr(config))
+    }
+
     /// Validate BDK settings that must be rejected before the backend starts.
     pub fn validate(&self) -> Result<(), String> {
         if self.num_confs == 0 {
@@ -562,9 +672,27 @@ impl Bdk {
         }
 
         validate_bdk_fee_options(&self.batch_config.fee_options)?;
+        self.descriptor_config()?;
 
         Ok(())
     }
+}
+
+#[cfg(feature = "bdk")]
+fn default_bdk_shrincs_tree_shape() -> String {
+    cdk_bdk::ShrincsTreeShape::Balanced
+        .config_name()
+        .to_string()
+}
+
+#[cfg(feature = "bdk")]
+fn default_bdk_shrincs_tree_depth() -> u8 {
+    cdk_bdk::DEFAULT_SHRINCS_TREE_DEPTH
+}
+
+#[cfg(feature = "bdk")]
+fn default_bdk_shrincs_fallback_on_exhaustion() -> bool {
+    true
 }
 
 #[cfg(feature = "bdk")]
@@ -1804,6 +1932,11 @@ keyset_refresh_interval_ms = 5000
     fn clear_bdk_env_vars() {
         std::env::remove_var(crate::env_vars::BDK_MNEMONIC_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_NETWORK_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_DESCRIPTOR_TYPE_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_SHRINCS_SIGNING_MODE_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_SHRINCS_TREE_SHAPE_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_SHRINCS_TREE_DEPTH_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_CHAIN_SOURCE_TYPE_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_ESPLORA_URL_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_ELECTRUM_URL_ENV_VAR);
@@ -2284,6 +2417,152 @@ target_block_time_secs = 300
         let err = bdk.validate().expect_err("zero send minimum should fail");
 
         assert!(err.contains("min_send_amount_sat"));
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn test_bdk_shrincs_toml_stateful_and_stateless_modes() {
+        use std::{env, fs};
+
+        for (mode, expected_mode) in [
+            ("stateful", cdk_bdk::ShrincsSigningMode::Stateful),
+            ("stateless", cdk_bdk::ShrincsSigningMode::Stateless),
+        ] {
+            let temp_dir = env::temp_dir().join(format!("cdk_test_bdk_shrincs_{mode}"));
+            fs::create_dir_all(&temp_dir).expect("create temp dir");
+            let config_path = temp_dir.join("config.toml");
+
+            let config_content = format!(
+                r#"
+[bdk]
+network = "shrincsnet"
+chain_source_type = "electrum"
+electrum_url = "ssl://hashcover.space:50002"
+
+[bdk.shrincs]
+signing_mode = "{mode}"
+tree_shape = "balanced"
+tree_depth = 12
+fallback_to_stateless_on_exhaustion = false
+"#
+            );
+            fs::write(&config_path, config_content).expect("write config");
+
+            let settings = Settings::try_new(Some(&config_path)).expect("load config");
+            let bdk = settings.bdk.expect("bdk config present");
+            bdk.validate().expect("shrincs config should validate");
+
+            match bdk.descriptor_config().expect("descriptor config") {
+                cdk_bdk::WalletDescriptorConfig::P2mr(cfg) => {
+                    assert_eq!(cfg.signing_mode, expected_mode);
+                    assert_eq!(cfg.tree_shape, cdk_bdk::ShrincsTreeShape::Balanced);
+                    assert_eq!(cfg.tree_depth, 12);
+                    assert!(!cfg.fallback_to_stateless_on_exhaustion);
+                }
+                cdk_bdk::WalletDescriptorConfig::Bip84 => panic!("expected P2mr descriptor config"),
+            }
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn test_bdk_shrincs_config_validation_rejects_invalid_combinations() {
+        // shrincsnet auto-selects p2mr and requires signing_mode
+        let missing_shrincs = Bdk {
+            network: Some("shrincsnet".to_string()),
+            ..Default::default()
+        };
+        assert!(missing_shrincs
+            .validate()
+            .expect_err("shrincsnet without [bdk.shrincs] must fail")
+            .contains("signing_mode"));
+
+        // bip84 cannot be combined with [bdk.shrincs]
+        let conflicting = Bdk {
+            network: Some("signet".to_string()),
+            descriptor_type: Some("bip84".to_string()),
+            shrincs: Some(BdkShrincsConfig {
+                signing_mode: Some("stateful".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(conflicting
+            .validate()
+            .expect_err("bip84 with [bdk.shrincs] must fail")
+            .contains("bip84"));
+
+        // Invalid signing_mode rejected
+        let bad_mode = Bdk {
+            network: Some("signet".to_string()),
+            descriptor_type: Some("p2mr".to_string()),
+            shrincs: Some(BdkShrincsConfig {
+                signing_mode: Some("hybrid".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_mode
+            .validate()
+            .expect_err("unknown signing_mode must fail")
+            .contains("signing_mode"));
+
+        // Balanced depth > 16 rejected
+        let bad_depth = Bdk {
+            network: Some("signet".to_string()),
+            descriptor_type: Some("p2mr".to_string()),
+            shrincs: Some(BdkShrincsConfig {
+                signing_mode: Some("stateful".to_string()),
+                tree_shape: "balanced".to_string(),
+                tree_depth: 17,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_depth
+            .validate()
+            .expect_err("balanced depth 17 must fail")
+            .contains("tree_depth"));
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn test_bdk_shrincs_env_var_overrides() {
+        let _guard = config_env_lock();
+        clear_bdk_env_vars();
+        std::env::set_var(crate::env_vars::ENV_ONCHAIN_BACKEND, "bdk");
+        std::env::set_var(crate::env_vars::BDK_NETWORK_ENV_VAR, "shrincsnet");
+        std::env::set_var(crate::env_vars::BDK_DESCRIPTOR_TYPE_ENV_VAR, "p2mr");
+        std::env::set_var(
+            crate::env_vars::BDK_SHRINCS_SIGNING_MODE_ENV_VAR,
+            "stateless",
+        );
+        std::env::set_var(
+            crate::env_vars::BDK_SHRINCS_TREE_SHAPE_ENV_VAR,
+            "unbalanced",
+        );
+        std::env::set_var(crate::env_vars::BDK_SHRINCS_TREE_DEPTH_ENV_VAR, "64");
+        std::env::set_var(
+            crate::env_vars::BDK_SHRINCS_FALLBACK_ON_EXHAUSTION_ENV_VAR,
+            "false",
+        );
+
+        let mut settings = Settings::default();
+        settings = settings.from_env().expect("env settings should parse");
+        clear_bdk_env_vars();
+
+        let bdk = settings.bdk.expect("bdk settings present");
+        match bdk.descriptor_config().expect("descriptor config") {
+            cdk_bdk::WalletDescriptorConfig::P2mr(cfg) => {
+                assert_eq!(cfg.signing_mode, cdk_bdk::ShrincsSigningMode::Stateless);
+                assert_eq!(cfg.tree_shape, cdk_bdk::ShrincsTreeShape::Unbalanced);
+                assert_eq!(cfg.tree_depth, 64);
+                assert!(!cfg.fallback_to_stateless_on_exhaustion);
+            }
+            cdk_bdk::WalletDescriptorConfig::Bip84 => panic!("expected P2mr config"),
+        }
     }
 
     #[cfg(all(feature = "fakewallet", feature = "bdk"))]

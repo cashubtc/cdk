@@ -18,10 +18,11 @@ esplora = ["dep:bdk_esplora"]
 
 [dependencies]
 async-trait.workspace = true
-bdk_wallet = { version = "3.2.0", default-features = false, features = ["std", "rusqlite", "keys-bip39"] }
+bdk_wallet = { git = "https://github.com/SatoshiPortal/bdk-hashcover", rev = "30a15c6995f0318682f0fbda78baf60ad2d5305c", default-features = false, features = ["std", "rusqlite"] }
 bdk_bitcoind_rpc = { version = "0.22.0", default-features = false, optional = true }
 bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls-ring"], optional = true }
 bdk_esplora = { version = "0.22.1", default-features = false, features = ["async-https-rustls", "tokio"], optional = true }
+bip39.workspace = true
 cdk-common = { workspace = true, features = ["mint"] }
 futures.workspace = true
 tokio.workspace = true 
