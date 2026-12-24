@@ -2417,6 +2417,96 @@ where
     assert_eq!(proofs.len(), 2);
 }
 
+/// Test that a state transition only touches proofs with the expected owner and
+/// state.
+pub async fn transition_proofs_state<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let proofs: Vec<_> = (0..5)
+        .map(|_| test_proof_info(test_keyset_id(), 100, test_mint_url()))
+        .collect();
+    let ys: Vec<_> = proofs.iter().map(|proof| proof.y).collect();
+    let [ours, spent, theirs, unowned, not_listed] = ys[..] else {
+        panic!("five proofs");
+    };
+    db.update_proofs(proofs, vec![]).await.unwrap();
+
+    let operation_id = uuid::Uuid::new_v4();
+    let other_operation = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![ours, spent, not_listed], &operation_id)
+        .await
+        .unwrap();
+    db.reserve_proofs(vec![theirs], &other_operation)
+        .await
+        .unwrap();
+    db.update_proofs_state(vec![spent], State::Spent)
+        .await
+        .unwrap();
+    db.update_proofs_state(vec![unowned], State::Reserved)
+        .await
+        .unwrap();
+
+    let unknown = test_proof_info(test_keyset_id(), 100, test_mint_url()).y;
+    let listed = vec![ours, spent, theirs, unowned, unknown];
+    let changed = db
+        .transition_proofs_state(
+            listed.clone(),
+            Some(&operation_id),
+            State::Reserved,
+            State::PendingSpent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let expected = [
+        (ours, State::PendingSpent, Some(operation_id)),
+        (spent, State::Spent, Some(operation_id)),
+        (theirs, State::Reserved, Some(other_operation)),
+        (unowned, State::Reserved, None),
+        (not_listed, State::Reserved, Some(operation_id)),
+    ];
+    for (y, state, owner) in expected {
+        let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(
+            (stored[0].state, stored[0].used_by_operation),
+            (state, owner)
+        );
+    }
+
+    // Without an operation, only proofs that have no owner match.
+    let changed = db
+        .transition_proofs_state(listed, None, State::Reserved, State::PendingSpent)
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let stored = db.get_proofs_by_ys(vec![unowned]).await.unwrap();
+    assert_eq!(stored[0].state, State::PendingSpent);
+    let stored = db.get_proofs_by_ys(vec![theirs]).await.unwrap();
+    assert_eq!(stored[0].state, State::Reserved);
+
+    let changed = db
+        .transition_proofs_state(vec![], None, State::Reserved, State::Unspent)
+        .await
+        .unwrap();
+    assert_eq!(changed, 0);
+
+    // A repeated proof counts once, also if its state stays the same.
+    for to in [State::Reserved, State::PendingSpent] {
+        let changed = db
+            .transition_proofs_state(
+                vec![theirs, theirs],
+                Some(&other_operation),
+                State::Reserved,
+                to,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+}
+
 /// Test releasing reserved proofs
 pub async fn release_proofs<DB>(db: DB)
 where
@@ -2675,6 +2765,7 @@ macro_rules! wallet_db_test {
             delete_saga,
             get_incomplete_sagas,
             reserve_proofs,
+            transition_proofs_state,
             release_proofs,
             release_proofs_preserves_spent,
             get_reserved_proofs,
