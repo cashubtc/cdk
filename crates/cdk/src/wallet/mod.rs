@@ -2533,6 +2533,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_retries_batch_after_mismatched_proof_states() {
+        use crate::nuts::{CheckStateResponse, ProofState, RestoreResponse};
+        use crate::wallet::test_utils::{
+            create_test_db, create_test_wallet_with_mock_seed, MockMintConnector,
+        };
+
+        let db = create_test_db().await;
+        let client = Arc::new(MockMintConnector::new());
+        client.mint_info.lock().unwrap().time = None;
+        client.enable_mint_signing();
+        let keyset_id = client.keysets.lock().unwrap()[0].id;
+        let seed = [7; 64];
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), client.clone(), seed).await;
+        let opts = NUT13Options::new(1, 2).unwrap();
+        let empty = || {
+            Ok(RestoreResponse {
+                outputs: vec![],
+                signatures: vec![],
+            })
+        };
+        let other_y = crate::dhke::hash_to_curve(b"other proof").unwrap();
+        for states in [vec![], vec![ProofState::from((other_y, State::Unspent))]] {
+            client.restore_responses.lock().unwrap().push_back(empty());
+            stage_restore_proof(&client, &seed, keyset_id, 1);
+            client.set_check_state_response(Ok(CheckStateResponse { states }));
+
+            let err = wallet.restore_with_opts(opts.clone()).await.unwrap_err();
+            let Error::RestoreInterrupted { partial, source } = err else {
+                panic!("expected interrupted restore, got {err}");
+            };
+            assert!(matches!(*source, Error::InvalidMintResponse(_)));
+            assert_eq!(partial.next_keyset_indices[&keyset_id], 1);
+            assert_eq!(partial.unspent, Amount::ZERO);
+            assert_eq!(db.increment_keyset_counter(&keyset_id, 0).await.unwrap(), 0);
+            assert_eq!(wallet.total_balance().await.unwrap(), Amount::ZERO);
+        }
+
+        stage_restore_proof(&client, &seed, keyset_id, 1);
+        client
+            .restore_responses
+            .lock()
+            .unwrap()
+            .extend([empty(), empty()]);
+        let resumed = wallet
+            .restore_with_opts(
+                opts.with_start(RestoreStart::KeysetIndices(HashMap::from([(keyset_id, 1)]))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.unspent, Amount::from(1));
+        assert_eq!(resumed.next_keyset_indices[&keyset_id], 2);
+    }
+
+    #[tokio::test]
     async fn restore_does_not_advance_counter_for_a_failed_batch() {
         use crate::wallet::test_utils::{
             create_test_db, create_test_wallet_with_mock_seed, MockMintConnector,

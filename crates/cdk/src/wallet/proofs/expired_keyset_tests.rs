@@ -357,25 +357,11 @@ async fn pending_expired_proofs_are_still_reconciled_with_the_mint() {
 
     fixture
         .client
-        .set_check_state_response(Ok(CheckStateResponse {
-            states: vec![
-                ProofState {
-                    y: spent_expired_y,
-                    state: State::Spent,
-                    witness: None,
-                },
-                ProofState {
-                    y: still_pending_expired_y,
-                    state: State::Pending,
-                    witness: None,
-                },
-                ProofState {
-                    y: active_y,
-                    state: State::Pending,
-                    witness: None,
-                },
-            ],
-        }));
+        .set_proof_state(spent_expired_y, State::Spent);
+    fixture
+        .client
+        .set_proof_state(still_pending_expired_y, State::Pending);
+    fixture.client.set_proof_state(active_y, State::Pending);
 
     let remaining = fixture.wallet.check_all_pending_proofs().await.unwrap();
 
