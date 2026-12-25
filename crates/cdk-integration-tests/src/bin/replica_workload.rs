@@ -1,11 +1,15 @@
 //! Workload against running mintd replicas that share one database.
 //!
-//! Run by `run.sh`; see the README next to this crate.
+//! Run by the replica lab; see `misc/replica-lab/README.md`.
 //!
 //! Set `LIVE_MINT_URLS` to the replicas' URLs, comma separated. The first is
 //! the URL wallets use as the mint's identity; every request goes to a
 //! randomly chosen replica, like a load balancer that does not pin sessions.
-//! `LIVE_DURATION_SECS` sets how long the workload runs (default 60).
+//! `LIVE_DURATION_SECS` sets how long the workload runs (default 60). It ends
+//! earlier once the file named by `LIVE_STOP_FILE` exists.
+//!
+//! While it runs, it prints a `PROGRESS` line every two seconds: the mints,
+//! swaps and melts each replica has completed so far.
 //!
 //! At the end the test recovers every output it ever blinded, through NUT-09
 //! restore for the wallets and for the hand-built double-spend swaps, and
@@ -16,6 +20,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -71,6 +76,46 @@ struct Stats {
     orphaned_estimate: AtomicU64,
 }
 
+/// Operations each replica completed, by [`Progress::KINDS`].
+struct Progress {
+    urls: Vec<String>,
+    done: Vec<[AtomicU64; 3]>,
+}
+
+impl Progress {
+    const KINDS: [&'static str; 3] = ["mint", "swap", "melt"];
+    const MINT: usize = 0;
+    const SWAP: usize = 1;
+    const MELT: usize = 2;
+
+    fn new(urls: &[String]) -> Self {
+        Self {
+            urls: urls.to_vec(),
+            done: urls.iter().map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn record(&self, replica: usize, kind: usize) {
+        self.done[replica][kind].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn summary(&self) -> serde_json::Value {
+        self.urls
+            .iter()
+            .zip(&self.done)
+            .map(|(url, done)| {
+                let counts: serde_json::Map<String, serde_json::Value> = Self::KINDS
+                    .iter()
+                    .zip(done)
+                    .map(|(kind, count)| (kind.to_string(), count.load(Ordering::Relaxed).into()))
+                    .collect();
+                (url.clone(), counts.into())
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+            .into()
+    }
+}
+
 /// What WebSocket subscribers on one replica saw of operations run on another.
 #[derive(Default)]
 struct BusStats {
@@ -84,6 +129,10 @@ struct BusStats {
     /// The socket stayed open and the final state never arrived, although the
     /// mint reports it.
     missed: AtomicU64,
+    /// The socket was closed and no replica accepted a new subscription in
+    /// time, although the mint reports the final state. The client was told to
+    /// resynchronize and has to poll.
+    refused: AtomicU64,
     /// The operation did not reach its final state, so nothing was expected.
     not_applicable: AtomicU64,
     /// The watch could not be set up.
@@ -91,6 +140,7 @@ struct BusStats {
     latencies_ms: std::sync::Mutex<Vec<u64>>,
     missed_details: std::sync::Mutex<Vec<String>>,
     resync_times: std::sync::Mutex<Vec<String>>,
+    refused_times: std::sync::Mutex<Vec<String>>,
 }
 
 fn clock() -> String {
@@ -98,7 +148,12 @@ fn clock() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("{:02}:{:02}:{:02}Z", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
 }
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -111,7 +166,10 @@ fn ws_url(base: &str) -> String {
     let base = base
         .strip_prefix("https://")
         .map(|rest| format!("wss://{rest}"))
-        .or_else(|| base.strip_prefix("http://").map(|rest| format!("ws://{rest}")))
+        .or_else(|| {
+            base.strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        })
         .unwrap_or_else(|| base.to_owned());
     format!("{base}/v1/ws")
 }
@@ -199,9 +257,7 @@ async fn await_final(
                     }
                 }
             }
-            Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
-                return Seen::Closed
-            }
+            Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return Seen::Closed,
             Ok(Some(Ok(_))) => {}
         }
     }
@@ -237,27 +293,36 @@ impl BusStats {
             }
             Seen::Closed => {
                 // Resubscribe, on the same replica if it is still there.
-                let mut resynced = false;
+                let mut resynced = None;
                 for attempt in 0..urls.len() * 3 {
                     let url = &urls[(watcher + attempt) % urls.len()];
                     if let Ok((_, states)) = open_watch(url, kind, filters).await {
-                        resynced = filters
-                            .iter()
-                            .all(|id| states.get(id).map(String::as_str) == Some(final_state));
+                        resynced = Some(
+                            filters
+                                .iter()
+                                .all(|id| states.get(id).map(String::as_str) == Some(final_state)),
+                        );
                         break;
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
-                if resynced {
-                    self.resynced.fetch_add(1, Ordering::Relaxed);
-                    self.resync_times
-                        .lock()
-                        .expect("resyncs")
-                        .push(format!("{} {kind} on {}", clock(), urls[watcher]));
-                } else if truth().await {
-                    self.record_missed(format!("{kind} closed and resubscribe stale on {}", urls[watcher]));
-                } else {
-                    self.not_applicable.fetch_add(1, Ordering::Relaxed);
+                let at = format!("{} {kind} on {}", clock(), urls[watcher]);
+                match resynced {
+                    Some(true) => {
+                        self.resynced.fetch_add(1, Ordering::Relaxed);
+                        self.resync_times.lock().expect("resyncs").push(at);
+                    }
+                    Some(false) if truth().await => self.record_missed(format!(
+                        "{kind} closed and resubscribe stale on {}",
+                        urls[watcher]
+                    )),
+                    None if truth().await => {
+                        self.refused.fetch_add(1, Ordering::Relaxed);
+                        self.refused_times.lock().expect("refused").push(at);
+                    }
+                    _ => {
+                        self.not_applicable.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             Seen::Silent => {
@@ -297,6 +362,7 @@ impl BusStats {
             "live": self.live.load(Ordering::Relaxed),
             "resynced": self.resynced.load(Ordering::Relaxed),
             "missed": self.missed.load(Ordering::Relaxed),
+            "refused": self.refused.load(Ordering::Relaxed),
             "not_applicable": self.not_applicable.load(Ordering::Relaxed),
             "setup_failed": self.setup_failed.load(Ordering::Relaxed),
             "latency_ms_p50": pct(50),
@@ -305,6 +371,7 @@ impl BusStats {
             "latency_ms_max": latencies.last().copied().unwrap_or(0),
             "missed_details": self.missed_details.lock().expect("missed").clone(),
             "resync_times": self.resync_times.lock().expect("resyncs").clone(),
+            "refused_times": self.refused_times.lock().expect("refused").clone(),
         })
     }
 }
@@ -321,6 +388,7 @@ struct Worker {
     clients: Vec<Connector>,
     urls: Vec<String>,
     bus: Arc<BusStats>,
+    progress: Arc<Progress>,
     wallet: Wallet,
     peer: Wallet,
     /// Seeds of `wallet` and `peer`.
@@ -384,10 +452,12 @@ impl Worker {
         })
         .await
         .context("quote paid")??;
-        self.reroute();
+        let (runner, _) = self.pick_pair();
+        self.wallet.set_client(self.clients[runner].clone());
         self.wallet
             .mint(&quote.id, SplitTarget::default(), None)
             .await?;
+        self.progress.record(runner, Progress::MINT);
         Ok(())
     }
 
@@ -432,7 +502,16 @@ impl Worker {
                     }
                 };
                 self.bus
-                    .settle(&self.urls, watcher, "proof_state", &ys, "SPENT", ws, started, truth)
+                    .settle(
+                        &self.urls,
+                        watcher,
+                        "proof_state",
+                        &ys,
+                        "SPENT",
+                        ws,
+                        started,
+                        truth,
+                    )
                     .await;
             }
             Err(err) => {
@@ -441,6 +520,7 @@ impl Worker {
             }
         }
         received?;
+        self.progress.record(runner, Progress::SWAP);
         // Hand the value back so the funding wallet keeps working.
         self.reroute();
         let back = self
@@ -486,7 +566,10 @@ impl Worker {
                     let client = client.clone();
                     let id = id.clone();
                     async move {
-                        match client.get_melt_quote_status(PaymentMethod::BOLT11, &id).await {
+                        match client
+                            .get_melt_quote_status(PaymentMethod::BOLT11, &id)
+                            .await
+                        {
                             Ok(cdk_common::melt::MeltQuoteResponse::Bolt11(status)) => {
                                 status.state == cdk::nuts::MeltQuoteState::Paid
                             }
@@ -496,7 +579,16 @@ impl Worker {
                     }
                 };
                 self.bus
-                    .settle(&self.urls, watcher, "bolt11_melt_quote", &filters, "PAID", ws, started, truth)
+                    .settle(
+                        &self.urls,
+                        watcher,
+                        "bolt11_melt_quote",
+                        &filters,
+                        "PAID",
+                        ws,
+                        started,
+                        truth,
+                    )
                     .await;
             }
             Err(err) => {
@@ -505,6 +597,7 @@ impl Worker {
             }
         }
         melted?;
+        self.progress.record(runner, Progress::MELT);
         Ok(())
     }
 
@@ -601,6 +694,7 @@ async fn main() -> Result<()> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(60),
     );
+    let stop_file = std::env::var_os("LIVE_STOP_FILE").map(PathBuf::from);
     let workers: usize = std::env::var("LIVE_WORKERS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -615,6 +709,16 @@ async fn main() -> Result<()> {
 
     let stats = Arc::new(Stats::default());
     let bus = Arc::new(BusStats::default());
+    let progress = Arc::new(Progress::new(&urls));
+    let reporter = tokio::spawn({
+        let progress = progress.clone();
+        async move {
+            loop {
+                println!("PROGRESS {}", progress.summary());
+                sleep(Duration::from_secs(2)).await;
+            }
+        }
+    });
     let deadline = Instant::now() + duration;
     let mut handles = Vec::new();
     for index in 0..workers {
@@ -623,6 +727,8 @@ async fn main() -> Result<()> {
         let identity = identity.clone();
         let urls = urls.clone();
         let bus = bus.clone();
+        let progress = progress.clone();
+        let stop_file = stop_file.clone();
         handles.push(tokio::spawn(async move {
             let new_wallet = |seed: [u8; 64]| {
                 let identity = identity.clone();
@@ -642,6 +748,7 @@ async fn main() -> Result<()> {
                 clients,
                 urls,
                 bus,
+                progress,
                 wallet: new_wallet(seeds[0]).await?,
                 peer: new_wallet(seeds[1]).await?,
                 seeds,
@@ -651,7 +758,8 @@ async fn main() -> Result<()> {
             if let Err(err) = worker.fund(4_096).await {
                 stats.error("fund", err);
             }
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !stop_file.as_ref().is_some_and(|file| file.exists())
+            {
                 let roll = random_in(0..100);
                 let amount = random_in(1..64);
                 let operation = async {
@@ -693,6 +801,8 @@ async fn main() -> Result<()> {
     for handle in handles {
         workers_done.push(handle.await??);
     }
+    reporter.abort();
+    println!("PROGRESS {}", progress.summary());
     let census = census(&clients[0], &mut workers_done, &stats).await?;
     let errors = stats.errors.lock().expect("errors").clone();
     let summary = serde_json::json!({
