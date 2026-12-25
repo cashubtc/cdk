@@ -544,7 +544,7 @@ backend = "ldk-node"
 
 [ldk_node]
 bitcoin_network = "signet"  # Use "mainnet" for production
-chain_source_type = "esplora"  # esplora, electrum, or bitcoinrpc
+chain_source_type = "esplora"  # esplora or bitcoinrpc
 esplora_url = "https://mutinynet.com/api"
 storage_dir_path = "/var/lib/cdk-mintd/ldk-node"
 ldk_node_mnemonic = "env:CDK_MINTD_LDK_NODE_MNEMONIC"

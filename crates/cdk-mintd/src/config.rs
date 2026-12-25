@@ -732,11 +732,11 @@ pub struct LdkNode {
     pub reserve_fee_min: Amount,
     /// Bitcoin network (mainnet, testnet, signet, regtest)
     pub bitcoin_network: Option<String>,
-    /// Chain source type (esplora, electrum, or bitcoinrpc)
+    /// Chain source type (esplora or bitcoinrpc)
     pub chain_source_type: Option<String>,
     /// Esplora URL (when chain_source_type = "esplora")
     pub esplora_url: Option<String>,
-    /// Electrum URL (when chain_source_type = "electrum")
+    /// Legacy Electrum URL. LDK Node 0.8 requires Esplora or Bitcoin Core RPC.
     pub electrum_url: Option<String>,
     /// Bitcoin RPC configuration (when chain_source_type = "bitcoinrpc")
     pub bitcoind_rpc_host: Option<String>,

@@ -202,6 +202,7 @@ pub async fn post_open_channel(
         form.amount_sats,
         push_msats,
         None,
+        None,
     );
 
     let content = match channel_result {

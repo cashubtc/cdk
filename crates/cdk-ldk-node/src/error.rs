@@ -13,6 +13,14 @@ pub enum Error {
     #[error("LDK Build error: {0}")]
     LdkBuild(#[from] ldk_node::BuildError),
 
+    /// Failed to load or create the node seed
+    #[error("LDK node entropy error: {0}")]
+    Entropy(#[from] ldk_node::entropy::EntropyError),
+
+    /// Legacy Electrum configuration
+    #[error("LDK Node 0.8 no longer supports Electrum. Use Esplora or Bitcoin Core RPC.")]
+    UnsupportedElectrum,
+
     /// Invalid description
     #[error("Invalid description")]
     InvalidDescription,

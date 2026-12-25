@@ -319,7 +319,7 @@ fn summarize_ldk_channels(node: &Node) -> String {
             };
             format!(
                 "peer={} usable={} ready={} confirmations={} inbound_msat={} outbound_msat={}",
-                channel.counterparty_node_id,
+                channel.counterparty.node_id,
                 channel.is_usable,
                 channel.is_channel_ready,
                 confirmations,
@@ -346,7 +346,7 @@ async fn wait_ldk_channels_usable(node: &Node, peer_ids: &[&str], max_checks: u3
             .copied()
             .filter(|peer_id| {
                 !channels.iter().any(|channel| {
-                    channel.counterparty_node_id.to_string() == *peer_id && channel.is_usable
+                    channel.counterparty.node_id.to_string() == *peer_id && channel.is_usable
                 })
             })
             .collect::<Vec<_>>();
@@ -374,11 +374,14 @@ async fn wait_ldk_channels_usable(node: &Node, peer_ids: &[&str], max_checks: u3
     )
 }
 
+/// Factory function that builds the setup LDK node once `bitcoind` is running.
+pub type LdkNodeFactory = Box<dyn FnOnce() -> anyhow::Result<Arc<Node>> + Send>;
+
 pub async fn start_regtest_end(
     work_dir: &Path,
-    sender: Sender<()>,
+    sender: Sender<Option<String>>,
     notify: Arc<Notify>,
-    ldk_node: Option<Arc<Node>>,
+    build_ldk_node: Option<LdkNodeFactory>,
     skip_ln: bool,
 ) -> anyhow::Result<()> {
     let mut bitcoind = init_bitcoind(work_dir);
@@ -393,7 +396,7 @@ pub async fn start_regtest_end(
 
     if skip_ln {
         // Send notification that regtest set up is complete
-        sender.send(()).expect("Could not send oneshot");
+        sender.send(None).expect("Could not send oneshot");
 
         // Wait until we are told to shutdown
         notify.notified().await;
@@ -448,6 +451,12 @@ pub async fn start_regtest_end(
     .await?;
 
     wait_for_ln_ready(&lnd_client).await?;
+
+    let ldk_node = match build_ldk_node {
+        Some(build) => Some(build()?),
+        None => None,
+    };
+    let ldk_node_id = ldk_node.as_ref().map(|node| node.node_id().to_string());
 
     if let Some(node) = ldk_node.as_ref() {
         tracing::info!("Starting ldk node");
@@ -633,7 +642,7 @@ pub async fn start_regtest_end(
     tracing::info!("Regtest channels active");
 
     // Send notification that regtest set up is complete
-    sender.send(()).expect("Could not send oneshot");
+    sender.send(ldk_node_id).expect("Could not send oneshot");
 
     // Wait until we are told to shutdown
     // If we return the bitcoind, lnd, and cln will be dropped and shutdown

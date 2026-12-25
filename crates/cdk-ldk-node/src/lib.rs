@@ -18,8 +18,8 @@ use cdk_common::redact::url_for_logs;
 use cdk_common::util::{hex, unix_time};
 use cdk_common::{Amount, CurrencyUnit, MeltOptions, MeltQuoteState, QuoteId};
 use futures::{Stream, StreamExt};
-use ldk_node::bitcoin::hashes::Hash;
 use ldk_node::bitcoin::Network;
+use ldk_node::entropy::NodeEntropy;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
@@ -46,9 +46,61 @@ const LDK_KV_PRIMARY_NAMESPACE: &str = "cdk_ldk_node_lightning_backend";
 const LDK_KV_BOLT12_OUTGOING_SECONDARY_NAMESPACE: &str = "bolt12_outgoing_payments";
 /// Maximum time a synchronous payment request waits for an LDK terminal event
 const PAYMENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum consecutive retries when reading payment details for an incoming
+/// `PaymentReceived` event before acknowledging it so the event queue advances.
+const PAYMENT_RECEIVED_MAX_READ_RETRIES: u32 = 5;
+/// Delay between consecutive retries for an unreadable `PaymentReceived` event.
+const PAYMENT_RECEIVED_READ_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Capacity for terminal outgoing payment notifications
 const PAYMENT_EVENT_CHANNEL_CAPACITY: usize = 64;
 const LDK_KV_BOLT12_CLEANUP_MARKER: &[u8] = b"cleanup-in-progress";
+
+/// Outcome of processing an LDK `PaymentReceived` event.
+#[derive(Debug, PartialEq, Eq)]
+enum PaymentReceivedOutcome {
+    /// Event was processed (or is non-retryable) and should be acknowledged.
+    Handled,
+    /// Payment details could not be read from LDK's store yet (store error or
+    /// missing record).
+    RetryableReadFailure(String),
+}
+
+/// Bounds consecutive unacknowledged retries for a single `PaymentReceived`
+/// event so a permanently unreadable payment record cannot wedge the LDK event
+/// queue.
+#[derive(Debug, Default)]
+struct PaymentReceivedRetryTracker {
+    last_payment_id: Option<PaymentId>,
+    consecutive_failures: u32,
+}
+
+impl PaymentReceivedRetryTracker {
+    /// Records a read failure for `payment_id`.
+    ///
+    /// Returns `Some(attempt)` while retries remain and the event should stay
+    /// unacknowledged, or `None` once the retry budget is exhausted and the
+    /// event should be acknowledged so the queue advances.
+    fn record_failure(&mut self, payment_id: PaymentId) -> Option<u32> {
+        if self.last_payment_id == Some(payment_id) {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        } else {
+            self.last_payment_id = Some(payment_id);
+            self.consecutive_failures = 1;
+        }
+
+        if self.consecutive_failures <= PAYMENT_RECEIVED_MAX_READ_RETRIES {
+            Some(self.consecutive_failures)
+        } else {
+            self.reset();
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_payment_id = None;
+        self.consecutive_failures = 0;
+    }
+}
 
 /// Result of looking up the payment id recorded for a bolt12 melt quote
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +141,7 @@ impl Bolt12QuotePaymentIdLookup {
 
 /// Whether an LDK BOLT12 send error can occur after dispatch was accepted.
 ///
-/// In `ldk-node` 0.7, [`ldk_node::NodeError::PersistenceFailed`] can be returned
+/// In `ldk-node` 0.8, [`ldk_node::NodeError::PersistenceFailed`] can be returned
 /// while persisting the payment record after `ChannelManager::pay_for_offer`
 /// accepted the payment. All other errors returned by the BOLT12 send methods
 /// occur before dispatch or after `pay_for_offer` rejected the attempt.
@@ -190,9 +242,7 @@ pub enum ChainSource {
     ///
     /// Contains the URL of the Esplora server endpoint
     Esplora(String),
-    /// Use an Electrum server for blockchain data
-    ///
-    /// Contains the URL of the Electrum server endpoint
+    /// Legacy configuration. LDK Node 0.8 rejects Electrum at build time.
     Electrum(String),
     /// Use Bitcoin Core RPC for blockchain data
     ///
@@ -276,7 +326,9 @@ impl CdkLdkNodeBuilder {
         self
     }
 
-    /// Builds the [`CdkLdkNode`] instance
+    /// Builds the [`CdkLdkNode`] instance.
+    ///
+    /// When called within Tokio, LDK Node requires a multi-thread runtime.
     ///
     /// # Errors
     /// Returns an error if the LDK node builder fails to create the node
@@ -284,22 +336,21 @@ impl CdkLdkNodeBuilder {
         let mut ldk = Builder::new();
         ldk.set_network(self.network);
         tracing::info!("Storage dir of node is {}", self.storage_dir_path);
+        let seed_path = format!("{}/keys_seed", self.storage_dir_path);
         ldk.set_storage_dir_path(self.storage_dir_path);
 
         match self.chain_source {
             ChainSource::Esplora(esplora_url) => {
                 ldk.set_chain_source_esplora(esplora_url, None);
             }
-            ChainSource::Electrum(electrum_url) => {
-                ldk.set_chain_source_electrum(electrum_url, None);
-            }
+            ChainSource::Electrum(_) => return Err(Error::UnsupportedElectrum),
             ChainSource::BitcoinRpc(BitcoinRpcConfig {
                 host,
                 port,
                 user,
                 password,
             }) => {
-                ldk.set_chain_source_bitcoind_rpc(host, port, user, password);
+                ldk.set_chain_source_bitcoind_rpc(host, port, user, password, None);
             }
         }
 
@@ -314,16 +365,17 @@ impl CdkLdkNodeBuilder {
         }
 
         ldk.set_node_alias("cdk-ldk-node".to_string())?;
-        // set the seed as bip39 entropy mnemonic
-        if let Some(seed) = self.seed {
-            ldk.set_entropy_bip39_mnemonic(seed, None);
-        }
         // set the announcement addresses
         if let Some(announcement_addresses) = self.announcement_addresses {
             ldk.set_announcement_addresses(announcement_addresses)?;
         }
 
-        let node = ldk.build()?;
+        // Keep the seed path and empty BIP39 passphrase used by LDK Node 0.7.
+        let entropy = match self.seed {
+            Some(seed) => NodeEntropy::from_seed_bytes(seed.to_seed("")),
+            None => NodeEntropy::from_seed_path(seed_path)?,
+        };
+        let node = ldk.build(entropy)?;
 
         tracing::info!("Creating tokio channel for payment notifications");
         let (sender, receiver) = tokio::sync::broadcast::channel(8);
@@ -353,6 +405,22 @@ impl CdkLdkNodeBuilder {
             events_cancel_token: CancellationToken::new(),
             web_addr: None,
         })
+    }
+}
+
+fn filtered_payments(
+    node: &Node,
+    filter: impl Fn(&PaymentDetails) -> bool,
+) -> Result<Vec<PaymentDetails>, Error> {
+    let mut payments = Vec::new();
+    let mut token = None;
+    loop {
+        let page = node.list_payments(token)?;
+        payments.extend(page.payments.into_iter().filter(&filter));
+        match page.next_page_token {
+            Some(next) => token = Some(next),
+            None => return Ok(payments),
+        }
     }
 }
 
@@ -433,6 +501,42 @@ impl CdkLdkNode {
         })
     }
 
+    fn collect_inbound_bolt11_payments<I>(
+        payment_identifier: &PaymentIdentifier,
+        payment_hash: &[u8; 32],
+        payments: I,
+    ) -> Result<Vec<WaitPaymentResponse>, payment::Error>
+    where
+        I: IntoIterator<Item = PaymentDetails>,
+    {
+        let payment_hash_hex = hex::encode(payment_hash);
+        let mut responses = Vec::new();
+
+        for payment_details in payments {
+            let matches_hash = payment_details.direction == PaymentDirection::Inbound
+                && payment_details.status == PaymentStatus::Succeeded
+                && matches!(
+                    &payment_details.kind,
+                    PaymentKind::Bolt11 { hash, .. } if &hash.0 == payment_hash
+                );
+
+            if !matches_hash {
+                continue;
+            }
+
+            let amount = payment_details
+                .amount_msat
+                .ok_or(Error::CouldNotGetPaymentAmount)?;
+            responses.push(WaitPaymentResponse {
+                payment_identifier: payment_identifier.clone(),
+                payment_amount: Amount::new(amount, CurrencyUnit::Msat),
+                payment_id: payment_hash_hex.clone(),
+            });
+        }
+
+        Ok(responses)
+    }
+
     fn select_bolt11_payment_details(
         payment_details: impl IntoIterator<Item = PaymentDetails>,
     ) -> Option<PaymentDetails> {
@@ -478,6 +582,7 @@ impl CdkLdkNode {
         let payment_details = self
             .inner
             .payment(&payment_id)
+            .map_err(Error::from)?
             .ok_or(Error::PaymentNotFound)?;
 
         if payment_details.status != PaymentStatus::Pending {
@@ -509,6 +614,7 @@ impl CdkLdkNode {
         let payment_details = self
             .inner
             .payment(&payment_id)
+            .map_err(Error::from)?
             .ok_or(Error::PaymentNotFound)?;
 
         if payment_details.status == PaymentStatus::Pending {
@@ -615,32 +721,24 @@ impl CdkLdkNode {
     }
 
     /// Handle payment received event
-    async fn handle_payment_received(
+    fn handle_payment_received(
         node: &Arc<Node>,
         sender: &tokio::sync::broadcast::Sender<WaitPaymentResponse>,
-        payment_id: Option<PaymentId>,
+        payment_id: PaymentId,
         payment_hash: PaymentHash,
         amount_msat: u64,
-    ) {
+    ) -> PaymentReceivedOutcome {
         tracing::info!(
             "Received payment for hash={} of amount={} msat",
             payment_hash,
             amount_msat
         );
 
-        let payment_id = match payment_id {
-            Some(id) => id,
-            None => {
-                tracing::warn!("Received payment without payment_id");
-                return;
-            }
-        };
-
         let payment_id_hex = hex::encode(payment_id.0);
 
         if amount_msat == 0 {
             tracing::warn!("Payment of no amount");
-            return;
+            return PaymentReceivedOutcome::Handled;
         }
 
         tracing::info!(
@@ -650,10 +748,14 @@ impl CdkLdkNode {
         );
 
         let payment_details = match node.payment(&payment_id) {
-            Some(details) => details,
-            None => {
-                tracing::error!("Could not find payment details for id={}", payment_id_hex);
-                return;
+            Ok(Some(details)) => details,
+            Ok(None) => {
+                return PaymentReceivedOutcome::RetryableReadFailure(
+                    "payment details not found in store".to_owned(),
+                );
+            }
+            Err(err) => {
+                return PaymentReceivedOutcome::RetryableReadFailure(err.to_string());
             }
         };
 
@@ -668,12 +770,12 @@ impl CdkLdkNode {
                 ),
                 None => {
                     tracing::error!("Bolt12 payment missing hash");
-                    return;
+                    return PaymentReceivedOutcome::Handled;
                 }
             },
             k => {
                 tracing::warn!("Received payment of kind {:?} which is not supported", k);
-                return;
+                return PaymentReceivedOutcome::Handled;
             }
         };
 
@@ -690,6 +792,7 @@ impl CdkLdkNode {
                 err
             ),
         }
+        PaymentReceivedOutcome::Handled
     }
 
     /// Set up event handling for the node
@@ -703,6 +806,7 @@ impl CdkLdkNode {
 
         tokio::spawn(async move {
             tracing::info!("Event handler loop started");
+            let mut payment_received_retries = PaymentReceivedRetryTracker::default();
             loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
@@ -717,45 +821,73 @@ impl CdkLdkNode {
                                 amount_msat,
                                 custom_records: _
                             } => {
-                                Self::handle_payment_received(
+                                match Self::handle_payment_received(
                                     &node,
                                     &sender,
                                     payment_id,
                                     payment_hash,
                                     amount_msat
-                                ).await;
+                                ) {
+                                    PaymentReceivedOutcome::Handled => {
+                                        payment_received_retries.reset();
+                                    }
+                                    PaymentReceivedOutcome::RetryableReadFailure(reason) => {
+                                        if let Some(attempt) =
+                                            payment_received_retries.record_failure(payment_id)
+                                        {
+                                            tracing::warn!(
+                                                payment_id = %payment_id,
+                                                attempt,
+                                                max_retries = PAYMENT_RECEIVED_MAX_READ_RETRIES,
+                                                "Could not read payment ({reason}); leaving event unacknowledged to retry"
+                                            );
+                                            tokio::select! {
+                                                _ = cancel_token.cancelled() => {
+                                                    tracing::info!("Event handler cancelled");
+                                                    break;
+                                                }
+                                                _ = tokio::time::sleep(PAYMENT_RECEIVED_READ_RETRY_DELAY) => {}
+                                            }
+                                            continue;
+                                        }
+
+                                        tracing::error!(
+                                            payment_id = %payment_id,
+                                            max_retries = PAYMENT_RECEIVED_MAX_READ_RETRIES,
+                                            "Could not read payment after retries ({reason}); acknowledging event so the LDK event queue can advance"
+                                        );
+                                    }
+                                }
                             }
                             Event::PaymentSuccessful {
                                 payment_id,
                                 payment_hash,
-                                payment_preimage: _,
-                                fee_paid_msat: _,
+                                ..
                             } => {
+                                payment_received_retries.reset();
                                 tracing::info!(
                                     payment_id = ?payment_id,
                                     payment_hash = %payment_hash,
                                     "LDK node payment succeeded"
                                 );
-                                if let Some(payment_id) = payment_id {
-                                    let _ = outgoing_payment_sender.send(payment_id);
-                                }
+                                let _ = outgoing_payment_sender.send(payment_id);
                             }
                             Event::PaymentFailed {
                                 payment_id,
                                 payment_hash,
                                 reason,
                             } => {
+                                payment_received_retries.reset();
                                 tracing::error!(
                                     payment_id = ?payment_id,
                                     payment_hash = ?payment_hash,
                                     reason = ?reason,
                                     "LDK node payment failed"
                                 );
-                                if let Some(payment_id) = payment_id {
-                                    let _ = outgoing_payment_sender.send(payment_id);
-                                }
+                                let _ = outgoing_payment_sender.send(payment_id);
                             }
                             event => {
+                                payment_received_retries.reset();
                                 tracing::debug!("Received other ldk node event: {:?}", event);
                             }
                         }
@@ -995,9 +1127,9 @@ impl MintPayment for CdkLdkNode {
                         let amount = offer.amount().ok_or(payment::Error::AmountMismatch)?;
 
                         match amount {
-                            ldk_node::lightning::offers::offer::Amount::Bitcoin {
-                                amount_msats,
-                            } => amount_msats.into(),
+                            lightning::offers::offer::Amount::Bitcoin { amount_msats } => {
+                                amount_msats.into()
+                            }
                             _ => return Err(payment::Error::AmountMismatch),
                         }
                     }
@@ -1042,7 +1174,21 @@ impl MintPayment for CdkLdkNode {
             OutgoingPaymentOptions::Bolt11(bolt11_options) => {
                 let bolt11 = bolt11_options.bolt11;
                 let payment_lookup_id =
-                    PaymentIdentifier::PaymentHash(bolt11.payment_hash().to_byte_array());
+                    PaymentIdentifier::PaymentHash(*bolt11.payment_hash().as_ref());
+                // CDK and LDK Node use different versions of the invoice types.
+                let bolt11 = match bolt11
+                    .to_string()
+                    .parse::<ldk_node::lightning_invoice::Bolt11Invoice>()
+                {
+                    Ok(invoice) => invoice,
+                    Err(err) => {
+                        tracing::warn!(
+                            payment_hash = %bolt11.payment_hash(),
+                            "Failed to convert BOLT11 invoice for LDK Node: {err}"
+                        );
+                        return Ok(outgoing_payment_failure_response(unit, payment_lookup_id));
+                    }
+                };
 
                 let send_params = match bolt11_options
                     .max_fee_amount
@@ -1118,9 +1264,26 @@ impl MintPayment for CdkLdkNode {
                 Self::make_payment_response_from_details(unit, payment_lookup_id, &payment_details)
             }
             OutgoingPaymentOptions::Bolt12(bolt12_options) => {
-                let offer = bolt12_options.offer;
                 let quote_id = bolt12_options.quote_id.clone();
                 let quote_payment_identifier = PaymentIdentifier::QuoteId(quote_id.clone());
+                let offer = match bolt12_options
+                    .offer
+                    .to_string()
+                    .parse::<ldk_node::lightning::offers::offer::Offer>()
+                {
+                    Ok(offer) => offer,
+                    Err(err) => {
+                        tracing::warn!(
+                            quote_id = %quote_id,
+                            error = ?err,
+                            "Failed to convert BOLT12 offer for LDK Node"
+                        );
+                        return Ok(outgoing_payment_failure_response(
+                            unit,
+                            quote_payment_identifier,
+                        ));
+                    }
+                };
 
                 let send_params = match bolt12_options
                     .max_fee_amount
@@ -1334,14 +1497,14 @@ impl MintPayment for CdkLdkNode {
         // Bolt12 offers are identified by offer id and can be paid more than
         // once, so collect every settled inbound payment for the offer.
         if let PaymentIdentifier::OfferId(offer_id) = payment_identifier {
-            let payments = self.inner.list_payments_with_filter(|p| {
+            let payments = filtered_payments(&self.inner, |p| {
                 p.direction == PaymentDirection::Inbound
                     && p.status == PaymentStatus::Succeeded
                     && matches!(
                         &p.kind,
                         PaymentKind::Bolt12Offer { offer_id: oid, .. } if oid.to_string() == *offer_id
                     )
-            });
+            })?;
 
             return Ok(payments
                 .into_iter()
@@ -1365,42 +1528,28 @@ impl MintPayment for CdkLdkNode {
                 .collect());
         }
 
-        let payment_id_str = match payment_identifier {
-            PaymentIdentifier::PaymentHash(hash) => hex::encode(hash),
-            PaymentIdentifier::CustomId(id) => id.clone(),
+        let payment_hash_bytes: [u8; 32] = match payment_identifier {
+            PaymentIdentifier::PaymentHash(hash) => *hash,
+            PaymentIdentifier::CustomId(id) => hex::decode(id)?
+                .try_into()
+                .map_err(|_| Error::InvalidPaymentIdLength)?,
             _ => return Err(Error::UnsupportedPaymentIdentifierType.into()),
         };
 
-        let payment_id = PaymentId(
-            hex::decode(&payment_id_str)?
-                .try_into()
-                .map_err(|_| Error::InvalidPaymentIdLength)?,
-        );
+        // LDK Node 0.8+ does not store unpaid BOLT11 invoices in the payment
+        // store and assigns inbound payments a PaymentId distinct from the
+        // payment hash, so look up settled inbound BOLT11 payments by hash and
+        // treat absence as unpaid (`Ok(vec![])`).
+        let payments = filtered_payments(&self.inner, |p| {
+            p.direction == PaymentDirection::Inbound
+                && p.status == PaymentStatus::Succeeded
+                && matches!(
+                    &p.kind,
+                    PaymentKind::Bolt11 { hash, .. } if hash.0 == payment_hash_bytes
+                )
+        })?;
 
-        let payment_details = self
-            .inner
-            .payment(&payment_id)
-            .ok_or(Error::PaymentNotFound)?;
-
-        if payment_details.direction == PaymentDirection::Outbound {
-            return Err(Error::InvalidPaymentDirection.into());
-        }
-
-        let amount = if payment_details.status == PaymentStatus::Succeeded {
-            payment_details
-                .amount_msat
-                .ok_or(Error::CouldNotGetPaymentAmount)?
-        } else {
-            return Ok(vec![]);
-        };
-
-        let response = WaitPaymentResponse {
-            payment_identifier: payment_identifier.clone(),
-            payment_amount: Amount::new(amount, CurrencyUnit::Msat),
-            payment_id: payment_id_str,
-        };
-
-        Ok(vec![response])
+        Self::collect_inbound_bolt11_payments(payment_identifier, &payment_hash_bytes, payments)
     }
 
     /// Check the status of an outgoing payment
@@ -1410,19 +1559,21 @@ impl MintPayment for CdkLdkNode {
     ) -> Result<MakePaymentResponse, Self::Err> {
         let payment_details = match request_lookup_id {
             PaymentIdentifier::PaymentHash(id_hash) => {
-                Self::select_bolt11_payment_details(self.inner.list_payments_with_filter(|p| {
+                Self::select_bolt11_payment_details(filtered_payments(&self.inner, |p| {
                     p.direction == PaymentDirection::Outbound
                         && matches!(&p.kind, PaymentKind::Bolt11 { hash, .. } if &hash.0 == id_hash)
-                }))
+                })?)
             }
-            PaymentIdentifier::PaymentId(id) => self.inner.payment(&PaymentId(*id)),
+            PaymentIdentifier::PaymentId(id) => {
+                self.inner.payment(&PaymentId(*id)).map_err(Error::from)?
+            }
             PaymentIdentifier::QuoteId(quote_id) => {
                 match read_bolt12_quote_payment_id(&self.kv_store, quote_id)
                     .await?
                     .resolve()
                 {
                     Bolt12QuotePaymentIdResolution::PaymentId(payment_id) => {
-                        self.inner.payment(&payment_id)
+                        self.inner.payment(&payment_id).map_err(Error::from)?
                     }
                     Bolt12QuotePaymentIdResolution::Status(status) => {
                         return Ok(MakePaymentResponse {
@@ -1691,6 +1842,7 @@ mod tests {
                 hash: PaymentHash([1; 32]),
                 preimage: None,
                 secret: None,
+                counterparty_skimmed_fee_msat: None,
             },
             amount_msat,
             fee_paid_msat: None,
@@ -1742,22 +1894,44 @@ mod tests {
         assert_eq!(response.total_spent, Amount::new(0, CurrencyUnit::Msat));
     }
 
-    #[tokio::test]
-    async fn payment_quotes_round_up_sat_principals() {
-        let storage = std::env::temp_dir().join(format!("cdk-ldk-rounding-{}", QuoteId::new()));
-        let node = CdkLdkNodeBuilder::new(
+    fn test_node_builder(storage: &tempfile::TempDir, kv_store: DynKVStore) -> CdkLdkNodeBuilder {
+        CdkLdkNodeBuilder::new(
             Network::Regtest,
             ChainSource::Esplora("http://127.0.0.1:1".to_owned()),
-            storage.to_str().unwrap().to_owned(),
+            storage.path().to_str().unwrap().to_owned(),
             FeeReserve {
                 min_fee_reserve: Amount::ZERO,
                 percent_fee_reserve: 0.0,
             },
             vec!["127.0.0.1:0".parse().unwrap()],
-            test_kv_store().await,
+            kv_store,
         )
-        .build()
-        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_seed_file_and_mnemonic_produce_same_node_id() {
+        let storage = tempfile::tempdir().unwrap();
+        let mnemonic = Mnemonic::from_entropy(&[7; 16]).unwrap();
+        let kv_store = test_kv_store().await;
+        let seed_path = storage.path().join("keys_seed");
+        let node = test_node_builder(&storage, kv_store.clone())
+            .with_seed(mnemonic.clone())
+            .build()
+            .unwrap();
+        let node_id = node.inner.node_id();
+        drop(node);
+        assert!(!seed_path.exists());
+        std::fs::write(seed_path, mnemonic.to_seed("")).unwrap();
+        let reopened = test_node_builder(&storage, kv_store).build().unwrap();
+        assert_eq!(reopened.inner.node_id(), node_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payment_quotes_round_up_sat_principals() {
+        let storage = tempfile::tempdir().unwrap();
+        let node = test_node_builder(&storage, test_kv_store().await)
+            .build()
+            .unwrap();
         for (msat, sat) in [(1, 1), (999, 1), (1_000, 1), (1_999, 2), (2_000, 2)] {
             let invoice = node
                 .inner
@@ -1777,14 +1951,14 @@ mod tests {
             for (unit, expected) in [(CurrencyUnit::Sat, sat), (CurrencyUnit::Msat, msat)] {
                 for options in [
                     OutgoingPaymentOptions::Bolt11(Box::new(Bolt11OutgoingPaymentOptions {
-                        bolt11: invoice.clone(),
+                        bolt11: invoice.to_string().parse().unwrap(),
                         max_fee_amount: None,
                         timeout_secs: None,
                         melt_options: None,
                         quote_id: QuoteId::new(),
                     })),
                     OutgoingPaymentOptions::Bolt12(Box::new(Bolt12OutgoingPaymentOptions {
-                        offer: offer.clone(),
+                        offer: offer.to_string().parse().unwrap(),
                         max_fee_amount: None,
                         timeout_secs: None,
                         melt_options: None,
@@ -1796,8 +1970,6 @@ mod tests {
                 }
             }
         }
-        drop(node);
-        std::fs::remove_dir_all(storage).unwrap();
     }
 
     #[test]
@@ -1843,6 +2015,103 @@ mod tests {
         .expect_err("paid payment details without amount should fail");
 
         assert!(matches!(err, payment::Error::Backend(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_incoming_bolt11_status_returns_empty_for_unpaid_invoice() {
+        let storage = tempfile::tempdir().unwrap();
+        let node = test_node_builder(&storage, test_kv_store().await)
+            .build()
+            .unwrap();
+
+        let created = node
+            .create_incoming_payment_request(IncomingPaymentOptions::Bolt11(
+                Bolt11IncomingPaymentOptions {
+                    description: Some("unpaid".to_owned()),
+                    amount: Amount::new(100, CurrencyUnit::Sat),
+                    unix_expiry: None,
+                },
+            ))
+            .await
+            .unwrap();
+
+        let payments = node
+            .check_incoming_payment_status(&created.request_lookup_id)
+            .await
+            .unwrap();
+
+        assert!(payments.is_empty());
+    }
+
+    #[test]
+    fn collect_inbound_bolt11_payments_matches_settled_payment_by_hash() {
+        let target_hash = [1; 32];
+        let other_hash = [3; 32];
+        let identifier = PaymentIdentifier::PaymentHash(target_hash);
+
+        let matching_settled = PaymentDetails {
+            id: PaymentId([9; 32]),
+            direction: PaymentDirection::Inbound,
+            ..test_payment_details(PaymentStatus::Succeeded, Some(100_000))
+        };
+        let matching_pending = PaymentDetails {
+            id: PaymentId([8; 32]),
+            direction: PaymentDirection::Inbound,
+            ..test_payment_details(PaymentStatus::Pending, Some(100_000))
+        };
+        let matching_outbound = test_payment_details(PaymentStatus::Succeeded, Some(100_000));
+        let other_settled = PaymentDetails {
+            id: PaymentId([7; 32]),
+            kind: PaymentKind::Bolt11 {
+                hash: PaymentHash(other_hash),
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            direction: PaymentDirection::Inbound,
+            ..test_payment_details(PaymentStatus::Succeeded, Some(50_000))
+        };
+
+        let responses = CdkLdkNode::collect_inbound_bolt11_payments(
+            &identifier,
+            &target_hash,
+            [
+                matching_pending,
+                matching_outbound,
+                other_settled,
+                matching_settled,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].payment_identifier, identifier);
+        assert_eq!(
+            responses[0].payment_amount,
+            Amount::new(100_000, CurrencyUnit::Msat)
+        );
+        assert_eq!(responses[0].payment_id, hex::encode(target_hash));
+    }
+
+    #[test]
+    fn payment_received_retry_tracker_bounds_retries_and_resets() {
+        let mut tracker = PaymentReceivedRetryTracker::default();
+        let first_id = PaymentId([1; 32]);
+        let second_id = PaymentId([2; 32]);
+
+        for expected in 1..=PAYMENT_RECEIVED_MAX_READ_RETRIES {
+            assert_eq!(tracker.record_failure(first_id), Some(expected));
+        }
+        // Exhausting the budget acknowledges the event and resets state.
+        assert_eq!(tracker.record_failure(first_id), None);
+        assert_eq!(tracker.record_failure(first_id), Some(1));
+
+        // Switching to a different payment id starts a fresh budget.
+        assert_eq!(tracker.record_failure(second_id), Some(1));
+        assert_eq!(tracker.record_failure(second_id), Some(2));
+
+        tracker.reset();
+        assert_eq!(tracker.record_failure(second_id), Some(1));
     }
 
     #[test]
@@ -2023,12 +2292,46 @@ mod tests {
         std::sync::Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap())
     }
 
-    #[tokio::test]
-    async fn duplicate_bolt12_claim_resolves_existing_state() {
+    async fn seed_payments(storage: &tempfile::TempDir, payments: &[PaymentDetails]) {
         use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
-        use ldk_node::lightning::offers::offer::Offer;
-        use ldk_node::lightning::util::persist::KVStoreSync;
+        use ldk_node::lightning::util::persist::KVStore;
         use ldk_node::lightning::util::ser::Writeable;
+
+        let store = SqliteStore::new(
+            storage.path().to_path_buf(),
+            Some(SQLITE_DB_FILE_NAME.to_string()),
+            Some(KV_TABLE_NAME.to_string()),
+        )
+        .unwrap();
+        for details in payments {
+            store
+                .write("payments", "", &hex::encode(details.id.0), details.encode())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filtered_payments_reads_all_pages() {
+        let storage = tempfile::tempdir().unwrap();
+        // LDK Node's SQLite store returns 50 records per page.
+        let payments: Vec<_> = (0..60)
+            .map(|id| test_payment_details_with_id([id; 32], PaymentStatus::Succeeded, id.into()))
+            .collect();
+        seed_payments(&storage, &payments).await;
+        let node = test_node_builder(&storage, test_kv_store().await)
+            .build()
+            .unwrap();
+        let results =
+            filtered_payments(&node.inner, |p| p.latest_update_timestamp % 2 == 0).unwrap();
+        let mut ids: Vec<_> = results.iter().map(|p| p.id.0[0]).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..60).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_bolt12_claim_resolves_existing_state() {
+        use ldk_node::lightning::offers::offer::Offer;
 
         let storage = tempfile::tempdir().unwrap();
         let offer: Offer = "lno1zcss9mk8y3wkklfvevcrszlmu23kfrxh49px20665dqwmn4p72pksese"
@@ -2039,6 +2342,7 @@ mod tests {
                 hash: Some(PaymentHash([1; 32])),
                 preimage: None,
                 secret: None,
+                counterparty_skimmed_fee_msat: None,
                 offer_id: offer.id(),
                 payer_note: None,
                 quantity: None,
@@ -2048,30 +2352,11 @@ mod tests {
         };
         // Seed a settled payment before constructing the node so the duplicate
         // dispatch exercises recovery from LDK's persisted payment store.
-        let store = SqliteStore::new(
-            storage.path().to_path_buf(),
-            Some(SQLITE_DB_FILE_NAME.to_string()),
-            Some(KV_TABLE_NAME.to_string()),
-        )
-        .unwrap();
-        store
-            .write("payments", "", &hex::encode(details.id.0), details.encode())
-            .unwrap();
-        drop(store);
+        seed_payments(&storage, std::slice::from_ref(&details)).await;
         let kv_store = test_kv_store().await;
-        let node = CdkLdkNodeBuilder::new(
-            Network::Regtest,
-            ChainSource::Esplora("http://127.0.0.1:1".to_string()),
-            storage.path().to_str().unwrap().to_string(),
-            FeeReserve {
-                min_fee_reserve: 0.into(),
-                percent_fee_reserve: 0.0,
-            },
-            vec!["127.0.0.1:0".parse().unwrap()],
-            kv_store.clone(),
-        )
-        .build()
-        .unwrap();
+        let node = test_node_builder(&storage, kv_store.clone())
+            .build()
+            .unwrap();
         for (stored, expected) in [
             (String::new(), Some(MeltQuoteState::Pending)),
             ("corrupt".to_string(), Some(MeltQuoteState::Unknown)),
@@ -2095,7 +2380,7 @@ mod tests {
                 .make_payment(
                     &CurrencyUnit::Sat,
                     OutgoingPaymentOptions::Bolt12(Box::new(Bolt12OutgoingPaymentOptions {
-                        offer: offer.clone(),
+                        offer: offer.to_string().parse().unwrap(),
                         max_fee_amount: None,
                         timeout_secs: None,
                         melt_options: None,

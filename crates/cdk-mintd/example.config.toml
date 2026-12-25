@@ -290,7 +290,7 @@ onchain_backend = "fakewallet"
 # fee_percent = 0.04         # Optional, defaults to 4%
 # reserve_fee_min = 4        # Optional, defaults to 4 sats
 # bitcoin_network = "signet"  # REQUIRED: mainnet, testnet, signet, regtest (no default)
-# chain_source_type = "esplora"  # esplora, electrum, bitcoinrpc
+# chain_source_type = "esplora"  # esplora, bitcoinrpc
 # 
 # # IMPORTANT: LDK Node Identity Configuration
 # # New nodes MUST use a dedicated, stable BIP39 mnemonic. Existing
@@ -322,9 +322,6 @@ onchain_backend = "fakewallet"
 # bitcoind_rpc_port = 18443
 # bitcoind_rpc_user = "testuser" 
 # bitcoind_rpc_password = "env:CDK_MINTD_LDK_BITCOIND_RPC_PASSWORD"
-#
-# # Electrum configuration (when chain_source_type = "electrum")
-# electrum_url = "tcp://127.0.0.1:50001"
 # 
 # # Node configuration
 # ldk_node_host = "127.0.0.1"
