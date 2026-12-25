@@ -27,14 +27,11 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste: required by uniffi-dart, see https://github.com/Uniffi-Dart/uniffi-dart/issues/201" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: required by fedimint-tonic-lnd, used only by cdk-integration-tests" },
 
-    # The optional `tor` feature of cdk-http-client depends on arti-hyper 0.19,
-    # the last release of that crate, which pins the arti 0.19 dependency tree.
-    # Remove these entries when the Tor transport moves off arti-hyper.
-    { id = "RUSTSEC-2026-0258", reason = "h2 0.3: required by hyper 0.14, via arti-hyper (tor feature)" },
-    { id = "RUSTSEC-2025-0009", reason = "ring 0.16: required by x509-signature, via tor-rtcompat 0.19 (tor feature)" },
-    { id = "RUSTSEC-2025-0010", reason = "ring 0.16 is unmaintained: required by x509-signature, via tor-rtcompat 0.19 (tor feature)" },
-    { id = "RUSTSEC-2024-0375", reason = "atty: required by env_logger 0.5, via arti-hyper (tor feature)" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime: required by arti-client 0.19 and env_logger 0.5 (tor feature)" },
+    # The optional `tor` feature of cdk-http-client depends on arti-client 0.22
+    # and tor-rtcompat 0.22.
+    { id = "RUSTSEC-2025-0009", reason = "ring 0.16: required by x509-signature, via tor-rtcompat 0.22 (tor feature)" },
+    { id = "RUSTSEC-2025-0010", reason = "ring 0.16 is unmaintained: required by x509-signature, via tor-rtcompat 0.22 (tor feature)" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: required by arti-client 0.22 (tor feature)" },
 
     # Vulnerabilities whose fixed releases are not semver-compatible with what
     # our dependencies accept. Remove each entry when its upgrade lands.
