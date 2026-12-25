@@ -1704,6 +1704,30 @@
             )
             itestHarnessBins;
 
+        # Chaos test for replicated mints, see misc/replica-lab. A package
+        # and not a check, so CI does not run it.
+        replicaLab = pkgs.callPackage ./misc/replica-lab {
+          # One derivation, so the dependencies the binaries share compile once.
+          binaries = craneLib.mkCargoDerivation (
+            commonCraneArgs
+            // {
+              pname = "cdk-replica-lab-binaries";
+              cargoArtifacts = workspaceDeps;
+              buildPhaseCargoCommand = ''
+                cargo build --release -p cdk-mintd --no-default-features --features postgres,redis,grpc-processor,management-rpc --bin cdk-mintd
+                cargo build --release -p cdk-payment-processor --no-default-features --features fake --bin cdk-payment-processor
+                cargo build --release -p cdk-mint-rpc --bin cdk-mint-cli
+                cargo build --release -p cdk-integration-tests --bin replica_workload
+              '';
+              installPhaseCommand = ''
+                install -Dt $out/bin target/release/{cdk-mintd,cdk-payment-processor,cdk-mint-cli,replica_workload}
+              '';
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+            }
+          );
+        };
+
         # Nextest archive for integration tests (pre-compiled test binaries)
         mkItestArchive = name: cargoExtraArgs: craneLib.mkCargoDerivation (
           commonCraneArgs
@@ -1802,6 +1826,14 @@
             bin = "cdk-cli";
             name = "cdk-cli";
             cargoExtraArgs = "-p cdk-cli --bin cdk-cli";
+          };
+        }
+        # Chaos test for replicated mints (Linux only, needs KVM)
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          replica-lab = replicaLab;
+          # A few faults of each kind, in about ten minutes.
+          replica-lab-quick = replicaLab.override {
+            faults = [ "F02" "F06" "F07" "F09" "F10" "F15" ];
           };
         }
         # macOS release binary packages (dynamically linked, Apple Silicon only)

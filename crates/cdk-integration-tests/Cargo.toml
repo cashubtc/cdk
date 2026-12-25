@@ -52,7 +52,7 @@ bitcoincore-rpc = "0.19.0"
 ldk-node.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, features = ["connect"] }
 tokio-util.workspace = true
 bitcoin = "0.32.0"
 clap = { workspace = true, features = ["derive"] }
