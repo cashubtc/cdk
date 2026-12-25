@@ -9,7 +9,7 @@ other CDK crates to avoid direct dependencies on a specific backend.
 
 - `bitreq` (default) - enables the bitreq backend and transport implementation
 - `reqwest` - enables the reqwest backend and transport implementation
-- `tor` - enables the Tor transport implementation
+- `tor` - enables the Tor transport implementation (MSRV is not tracked when enabled)
 
 Native builds must enable at least one HTTP backend: `bitreq` or `reqwest`.
 `bitreq` is the default. `cdk-common/http` enables it, and `cdk`'s `wallet` and

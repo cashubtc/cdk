@@ -27,16 +27,12 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste: required by uniffi-dart, see https://github.com/Uniffi-Dart/uniffi-dart/issues/201" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: required by fedimint-tonic-lnd, used only by cdk-integration-tests" },
 
-    # The optional `tor` feature of cdk-http-client depends on arti-client 0.22
-    # and tor-rtcompat 0.22.
-    { id = "RUSTSEC-2025-0009", reason = "ring 0.16: required by x509-signature, via tor-rtcompat 0.22 (tor feature)" },
-    { id = "RUSTSEC-2025-0010", reason = "ring 0.16 is unmaintained: required by x509-signature, via tor-rtcompat 0.22 (tor feature)" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime: required by arti-client 0.22 (tor feature)" },
+    # The optional `tor` feature of cdk-http-client depends on arti-client.
+    { id = "RUSTSEC-2026-0542", reason = "humantime: required by arti-client 0.49 (tor feature)" },
 
     # Vulnerabilities whose fixed releases are not semver-compatible with what
     # our dependencies accept. Remove each entry when its upgrade lands.
     { id = "RUSTSEC-2023-0071", reason = "rsa: required by jsonwebtoken, no fixed release in the 0.9 series" },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5: required by jsonwebtoken via p256 and p384" },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4: required by jsonwebtoken via ed25519-dalek; affects only the nightly-only AVX-512 backend" },
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys: fixed release needs rusqlite 0.41, which is above the MSRV" },
 ]

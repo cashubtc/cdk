@@ -130,7 +130,7 @@ pub async fn connect(
 /// Connect to a WebSocket endpoint through an Arti Tor client.
 #[cfg(feature = "tor")]
 pub(crate) async fn connect_tor(
-    tor_client: arti_client::TorClient<tor_rtcompat::PreferredRuntime>,
+    tor_client: std::sync::Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<(WsSender, WsReceiver), WsError> {

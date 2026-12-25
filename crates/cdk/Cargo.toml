@@ -26,6 +26,7 @@ mint = ["dep:futures", "cdk-common/mint", "cdk-common/http", "cdk-signatory"]
 bip353 = ["wallet", "cdk-common/bip353", "cdk-http-client?/bip353"]
 bench = []
 http_subscription = []
+# MSRV is not tracked with tor enabled
 tor = [
     "wallet",
     "cdk-http-client/tor",

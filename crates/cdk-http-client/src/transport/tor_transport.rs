@@ -216,7 +216,7 @@ where
 pub struct TorAsync {
     salt: [u8; 4],
     size: usize,
-    pool: Arc<OnceCell<Vec<TorClient<tor_rtcompat::PreferredRuntime>>>>,
+    pool: Arc<OnceCell<Vec<Arc<TorClient<tor_rtcompat::PreferredRuntime>>>>>,
 }
 
 impl fmt::Debug for TorAsync {
@@ -264,11 +264,14 @@ impl TorAsync {
 
     async fn ensure_pool(
         &self,
-    ) -> Result<Vec<TorClient<tor_rtcompat::PreferredRuntime>>, HttpError> {
+    ) -> Result<&[Arc<TorClient<tor_rtcompat::PreferredRuntime>>], HttpError> {
         let size = self.size;
         let pool_ref = self
             .pool
             .get_or_try_init(|| async move {
+                // `tor-rtcompat` 0.49 requires a process-default rustls
+                // CryptoProvider before constructing its `RustlsProvider`.
+                crate::backends::install_rustls_crypto_provider();
                 let base = TorClient::create_bootstrapped(TorClientConfig::default())
                     .await
                     .map_err(|e| HttpError::Other(e.to_string()))?;
@@ -276,10 +279,10 @@ impl TorAsync {
                 for _ in 0..size {
                     clients.push(base.isolated_client());
                 }
-                Ok::<Vec<TorClient<tor_rtcompat::PreferredRuntime>>, HttpError>(clients)
+                Ok::<Vec<Arc<TorClient<tor_rtcompat::PreferredRuntime>>>, HttpError>(clients)
             })
             .await?;
-        Ok(pool_ref.clone())
+        Ok(pool_ref.as_slice())
     }
 
     #[inline]
@@ -358,7 +361,7 @@ impl TorAsync {
             body.as_ref().map(|(bytes, _)| bytes.as_slice()),
             pool.len(),
         );
-        let client_for_request = pool[idx].clone();
+        let client_for_request = Arc::clone(&pool[idx]);
 
         let req = build_http_request(method, &endpoint, auth, body, accept)?;
 
@@ -448,7 +451,7 @@ impl Transport for TorAsync {
             .map_err(|e| crate::ws::WsError::Transient(e.to_string()))?;
         let idx = self.index_for_request(&Method::GET, &parsed_url, None, pool.len());
 
-        crate::ws::connect_tor(pool[idx].clone(), url, headers).await
+        crate::ws::connect_tor(Arc::clone(&pool[idx]), url, headers).await
     }
 
     async fn http_get(&self, url: Url, auth: Option<AuthToken>) -> Result<RawResponse, HttpError> {
@@ -540,6 +543,12 @@ mod tests {
     #[test]
     fn tls_connector_initializes_without_global_crypto_provider() {
         assert!(tls_connector().is_ok());
+    }
+
+    #[test]
+    fn preferred_runtime_initializes_after_installing_crypto_provider() {
+        crate::backends::install_rustls_crypto_provider();
+        assert!(tor_rtcompat::PreferredRuntime::create().is_ok());
     }
 
     #[tokio::test]
