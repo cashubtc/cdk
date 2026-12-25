@@ -63,7 +63,7 @@ pub enum Error {
 
     /// Database error
     #[error("Database error: {0}")]
-    Database(#[from] bdk_wallet::rusqlite::Error),
+    Database(#[from] sqlite_thin::Error),
 
     /// An existing-mint migration did not find the persisted BDK wallet.
     #[error("Persisted BDK wallet database is missing at {path}")]

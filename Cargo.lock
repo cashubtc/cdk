@@ -653,7 +653,6 @@ dependencies = [
  "bdk_core",
  "bitcoin",
  "miniscript",
- "rusqlite",
  "serde",
 ]
 
@@ -1267,6 +1266,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "sqlite-thin",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

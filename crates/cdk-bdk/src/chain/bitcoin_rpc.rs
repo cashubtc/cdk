@@ -536,13 +536,13 @@ mod tests {
     use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
     use bdk_wallet::bitcoin::constants::genesis_block;
     use bdk_wallet::bitcoin::{BlockHash, Network, TxOut};
-    use bdk_wallet::rusqlite::Connection;
     use bdk_wallet::template::Bip84;
     use bdk_wallet::{KeychainKind, Wallet};
     use serde_json::{json, Value};
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::sqlite_persist::SqliteWalletPersister;
 
     const TIP_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const BIRTHDAY_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -625,7 +625,7 @@ mod tests {
     }
 
     fn test_wallet() -> Arc<Mutex<WalletWithDb>> {
-        let mut db = Connection::open_in_memory().expect("database");
+        let mut db = SqliteWalletPersister::open_in_memory().expect("database");
         let key = bdk_wallet::bitcoin::bip32::Xpriv::new_master(Network::Regtest, &[42; 32])
             .expect("master key");
         let wallet = Wallet::create(
