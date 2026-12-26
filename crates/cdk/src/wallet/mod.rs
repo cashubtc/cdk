@@ -80,7 +80,8 @@ pub use auth::{AuthMintConnector, AuthWallet};
 #[cfg(all(feature = "bip353", not(target_arch = "wasm32")))]
 pub use bip321::resolve_bip353_payment_instruction;
 pub use bip321::{
-    parse_payment_instruction, Bip321UriBuilder, ParsedPaymentInstruction, PaymentRequestBip321Ext,
+    parse_payment_instruction, Bip321QueryParam, Bip321UriBuilder, ParsedPaymentInstruction,
+    PaymentRequestBip321Ext,
 };
 pub use builder::WalletBuilder;
 pub use cdk_common::wallet as types;
